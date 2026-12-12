@@ -296,6 +296,112 @@ def ws_device_home_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
     connection.send_result(msg["id"], {"ok": True, "did": did, "home": resolved or None})
 
 
+@make_ws_cmd("unihome/light_group_save", {
+    vol.Optional("group_id"): vol.Any(str, None),
+    vol.Required("name"): str,
+    vol.Optional("room"): vol.Any(str, None),
+    vol.Optional("home"): vol.Any(str, None),
+    vol.Required("entities"): [str],
+    vol.Optional("member_dids"): [str],
+    vol.Optional("all_mode", default=False): bool,
+}, pass_rt=True)
+def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Create or update a local UniHome Light Group (``light_groups`` live key)."""
+    from ..core.light_groups import _norm_entity_list, _slug_gid, normalize_light_groups
+
+    name = str(msg.get("name") or "").strip()[:120]
+    if not name:
+        connection.send_error(msg["id"], "invalid_format", "灯组名称不能为空")
+        return
+    entities = _norm_entity_list(msg.get("entities"))
+    if len(entities) < 2:
+        connection.send_error(msg["id"], "invalid_format", "请至少选择 2 个灯或开关实体组成灯组")
+        return
+
+    cur = normalize_light_groups(rt.option("light_groups"))
+    raw_id = str(msg.get("group_id") or "").strip().removeprefix("group.uh_")
+    if raw_id:
+        gid = _slug_gid(raw_id)
+    else:
+        base_gid = _slug_gid(name, fallback_seed="|".join(entities))
+        gid = base_gid
+        idx = 2
+        while gid in cur:
+            gid = f"{base_gid[:42]}_{idx}"
+            idx += 1
+
+    lg_mgr = getattr(rt, "light_groups", None)
+    member_dids = list(msg.get("member_dids") or ())
+    inferred_room = ""
+    inferred_home = ""
+    if lg_mgr is not None and callable(getattr(lg_mgr, "resolve_members_meta", None)):
+        member_dids, inferred_room, inferred_home = lg_mgr.resolve_members_meta(
+            entities, explicit_dids=member_dids
+        )
+    room_arg = msg.get("room")
+    room = (
+        (room_arg.strip()[:64] if room_arg.strip() else "")
+        if isinstance(room_arg, str)
+        else ((cur.get(gid) or {}).get("room") or inferred_room)
+    )
+    home_arg = msg.get("home")
+    home = (
+        (home_arg.strip()[:128] if home_arg.strip() else "")
+        if isinstance(home_arg, str)
+        else ((cur.get(gid) or {}).get("home") or inferred_home)
+    )
+    nxt = dict(cur)
+    nxt[gid] = {
+        "id": gid,
+        "name": name,
+        "room": room,
+        "home": home,
+        "entities": entities,
+        "member_dids": member_dids,
+        "all_mode": bool(msg.get("all_mode", False)),
+    }
+    norm_next = normalize_light_groups(nxt)
+    if gid not in norm_next:
+        connection.send_error(msg["id"], "invalid_format", "too many light groups or invalid configuration")
+        return
+    update_entry_options(hass, rt.entry, light_groups=norm_next)
+    if lg_mgr is not None and callable(getattr(lg_mgr, "apply_options", None)):
+        lg_mgr.apply_options()
+    push_fn = getattr(rt, "panel_push", None)
+    if callable(push_fn) and getattr(rt, "_panel_subs", None):
+        push_fn("devices", rt.devices_payload())
+    connection.send_result(msg["id"], {"ok": True, "did": f"group.uh_{gid}", "group": norm_next[gid]})
+
+
+@make_ws_cmd("unihome/light_group_delete", {
+    vol.Required("group_id"): str,
+}, pass_rt=True)
+def ws_light_group_delete(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Delete a configured UniHome Light Group and prune its HA entity/device."""
+    from ..core.light_groups import _slug_gid, normalize_light_groups
+
+    raw_id = str(msg.get("group_id") or "").strip().removeprefix("group.uh_")
+    if not raw_id:
+        connection.send_error(msg["id"], "invalid_format", "invalid group id")
+        return
+    cur = normalize_light_groups(rt.option("light_groups"))
+    gid = raw_id if raw_id in cur else _slug_gid(raw_id)
+    if gid not in cur:
+        connection.send_error(msg["id"], "not_found", "unknown light group")
+        return
+    nxt = {k: v for k, v in cur.items() if k != gid}
+    update_entry_options(hass, rt.entry, light_groups=nxt)
+    lg_mgr = getattr(rt, "light_groups", None)
+    if lg_mgr is not None and callable(getattr(lg_mgr, "apply_options", None)):
+        lg_mgr.apply_options()
+    if isinstance(getattr(rt, "_bridged_ha_cache", None), dict):
+        rt._bridged_ha_cache.pop(f"group.uh_{gid}", None)
+    push_fn = getattr(rt, "panel_push", None)
+    if callable(push_fn) and getattr(rt, "_panel_subs", None):
+        push_fn("devices", rt.devices_payload())
+    connection.send_result(msg["id"], {"ok": True, "deleted": gid})
+
+
 def _device_model_counts(rt: Any) -> dict[str, dict[str, Any]]:
     """Aggregate loaded hub device counts and localized names keyed by model."""
     pname_fn = getattr(rt, "product_name", None)

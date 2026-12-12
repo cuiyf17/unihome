@@ -368,7 +368,7 @@ const HVAC_ZH={off:"关闭",cool:"制冷",heat:"制热",dry:"除湿",fan_only:"�
 const FAN_ZH={auto:"自动",breeze:"微风",low:"低风","medium low":"中低",medium_low:"中低","medium-low":"中低",medium:"中风",mid:"中风",middle:"中风","medium high":"中高",medium_high:"中高","medium-high":"中高",high:"高风",basic:"标准","full speed":"强力",full_speed:"强力",quiet:"静音",silent:"静音",mute:"静音",turbo:"强力",strong:"强力",boost:"强力",full:"强力",sleep:"睡眠",natural:"自然风",gentle:"柔风",soft:"柔风",diffuse:"柔风"};
 const PRESET_ZH={none:"常规",normal:"常规",standard:"标准",smart:"智能","clothes drying":"干衣",clothes_drying:"干衣",continuous:"连续",eco:"节能",away:"离家",boost:"强力",turbo:"强力",comfort:"舒适",home:"在家",sleep:"睡眠",activity:"活动",quiet:"静音",silent:"静音",auto:"自动",baby:"母婴",health:"健康","wind free":"无风感","anti direct":"防直吹",heater:"电辅热"};
 const SWING_ZH={on:"开启",off:"关闭",vertical:"上下扫风",horizontal:"左右扫风",both:"立体扫风",auto:"自动扫风",all:"全向扫风",none:"定风"};
-const CONN_ZH={conn_mesh:"蓝牙 Mesh 网关",conn_ble:"蓝牙直连 (BLE)",conn_zigbee:"Zigbee 网关",conn_wifi:"Wi-Fi 局域网",conn_zhonghong:"中弘中央空调网关",mesh:"蓝牙 Mesh",ble:"蓝牙 (BLE)",zigbee:"Zigbee",wifi:"Wi-Fi",lan:"局域网直连",cloud:"米家云端",zhonghong:"中弘中央空调网关",haier:"海尔本地直连",home_connect:"Home Connect 云端",homeconnect:"博西局域网",aqara:"绿米局域网",esphome:"ESPHome 本地直连",matter:"Matter",thread:"Thread"};
+const CONN_ZH={conn_mesh:"蓝牙 Mesh 网关",conn_ble:"蓝牙直连 (BLE)",conn_zigbee:"Zigbee 网关",conn_wifi:"Wi-Fi 局域网",conn_zhonghong:"中弘中央空调网关",mesh:"蓝牙 Mesh",ble:"蓝牙 (BLE)",zigbee:"Zigbee",wifi:"Wi-Fi",lan:"局域网直连",cloud:"米家云端",zhonghong:"中弘中央空调网关",haier:"海尔本地直连",home_connect:"Home Connect 云端",homeconnect:"博西局域网",aqara:"绿米局域网",esphome:"ESPHome 本地直连",matter:"Matter",thread:"Thread",light_group:"本地联动灯组"};
 const ENT_ZH={switch:"开关","switch status":"电源开关",light:"照明开关","indicator light":"指示灯","physical controls locked":"童锁","child lock":"童锁","power-on state":"上电默认状态","default power-on state":"上电默认状态",firmware:"固件版本",battery:"电量","battery level":"电池电量",temperature:"温度","indoor temperature":"室内温度","target temperature":"目标温度","relative humidity":"相对湿度",humidity:"湿度",illumination:"光照度",illuminance:"光照度","motion detection":"人体移动","occupancy status":"存在状态","no motion duration":"无人持续时间",fault:"设备故障","device fault":"设备故障","air conditioner fault":"空调故障","air conditioner":"空调","working time":"运行时长","filter life level":"滤芯剩余寿命","fan level":"风速档位",mode:"运行模式","delay off":"延时关闭","flex switch":"凌动模式","wireless switch":"转无线开关","normal switch":"普通开关","inching switch":"点动开关","turn off indicator light":"关闭指示灯","night light":"夜灯开关","night light switch":"夜灯开关","color temperature":"色温",brightness:"亮度",volume:"音量",mute:"静音",smoke:"烟雾告警",gas:"燃气告警","water leak":"漏水检测",moisture:"浸水状态",door:"门磁状态",lock:"门锁状态",conductivity:"土壤电导率",formaldehyde:"甲醛浓度","idle time":"无人时长",power:"电源",remote:"遥控器",motion:"人体移动",led:"指示灯",sleep:"睡眠状态",supply:"供电","has someone duration":"有人持续时长","no one duration":"无人持续时长","customized property":"自定义属性","door open":"门状态","pause program":"暂停程序","resume program":"继续程序","start program":"启动程序","stop program":"停止程序","remaining time":"剩余时间","program progress":"程序进度","silence on demand":"按需静音",pair:"配对"};
 const STATE_ZH={...COMMON_STATE_ZH,"no faults":"无故障","no fault":"无故障",detected:"检测到",clear:"未检测到",occupied:"有人",unoccupied:"无人",breeze:"微风",low:"低","medium low":"中低",medium_low:"中低",medium:"中","medium high":"中高",medium_high:"中高",high:"高",quiet:"静音",silent:"静音",strong:"强力",turbo:"强力",boost:"强力",eco:"节能",comfort:"舒适",standard:"标准",sleep:"睡眠",natural:"自然风",warm:"暖光",cool:"冷光",daylight:"日光",default:"默认",remember:"断电记忆","power off":"默认关闭","power on":"默认开启","always on":"常亮","always off":"常灭","normal switch":"普通开关","wireless switch":"无线开关","flex switch":"凌动开关","inching switch":"点动开关",leak:"漏水告警",overheat:"过热告警",enabled:"已启用",disabled:"已禁用",false:"关闭",true:"开启","not charging":"未充电","authorized always":"始终允许","authorized when in use":"使用时允许",...HVAC_ZH};
 const EVENT_TYPE_ZH={click:"单击",single:"单击",single_click:"单击",press:"按压",short_press:"短按",double:"双击",double_click:"双击",double_press:"双击",hold:"长按",long_press:"长按",long_click:"长按",long_click_press:"长按",ring:"响铃",doorbell:"门铃",motion:"移动触发",detected:"检测到",cleared:"已恢复",opened:"已打开",closed:"已关闭",rotate:"旋转",shake:"摇一摇",flip:"翻转",locked:"已上锁",unlocked:"已解锁",alarm:"告警"};
@@ -586,6 +586,14 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .dlg-body>*{flex:none}
 .dlg-foot{display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px));background:color-mix(in oklab,var(--uh-s1) 96%,var(--uh-s2));border-top:1px solid var(--uh-div);flex:none}
 .prefs-rooms .ios-row{padding:8px 14px}
+.lg-list{max-height:240px;overflow-y:auto;border:1px solid var(--uh-div);border-radius:12px;background:color-mix(in oklab,var(--uh-s0) 76%,var(--uh-s1))}
+.lg-pick{display:flex;align-items:center;gap:10px;padding:8px 12px;cursor:pointer;border-bottom:1px solid color-mix(in oklab,var(--uh-div) 70%,transparent);font-size:13px}
+.lg-pick:last-child{border-bottom:none}
+.lg-pick:hover{background:color-mix(in oklab,var(--dlg-acc) 7%,transparent)}
+.lg-pick input[type=checkbox]{width:17px;height:17px;accent-color:var(--dlg-acc);flex:none;cursor:pointer}
+.lg-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.lg-meta b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lg-chips{display:flex;flex-wrap:wrap;gap:6px}
 @supports (container-type:scroll-state){
   .dlg-body{container-type:scroll-state}
   .dlg-body::before,.dlg-body::after{content:"";display:block;position:sticky;flex:none;height:10px;z-index:2;pointer-events:none;opacity:0;transition:opacity .2s}
@@ -1171,27 +1179,43 @@ function buildHeroStrip(dev, sensEnts, panel, esc, icon, isZh, hasHeroCtl, plat)
   return pills ? `<div class="mi-metric-strip${top4.length >= 3 ? " cols2" : ""}">${pills}</div>` : "";
 }
 
+function buildCamProxyUrl(panel, camEid, ts) {
+  if (!camEid) return "";
+  const camSt = panel?._hass?.states?.[camEid];
+  const attrs = camSt?.attributes || {};
+  const tok = String(attrs.access_token || "").trim();
+  const ep = String(attrs.entity_picture || "").trim();
+  const base = tok
+    ? `/api/camera_proxy/${encodeURIComponent(camEid)}?token=${encodeURIComponent(tok)}`
+    : (ep || `/api/camera_proxy/${encodeURIComponent(camEid)}`);
+  if (!ts) return base;
+  return `${base}${base.includes("?") ? "&" : "?"}t=${encodeURIComponent(ts)}`;
+}
+
 function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
   if (!camEid) return "";
   const isRtc = draft.rtc_eid === camEid;
   const rtcSt = isRtc ? (draft.rtc_state || "connecting") : "idle";
   const rtcErr = isRtc ? (draft.rtc_err || "") : "";
   const badgeTxt = isRtc ? (rtcSt === "error" ? (rtcErr || "Error") : (rtcSt === "live" ? "" : s.cam_webrtc_connecting)) : "";
-  const camSrc = draft.cam_ts ? `/api/camera_proxy/${encodeURIComponent(camEid)}?t=${draft.cam_ts}` : "";
+  const camSt = panel?._hass?.states?.[camEid];
+  const effTs = draft.cam_ts || (!draft.cam_err && (camSt?.attributes?.access_token || camSt?.attributes?.entity_picture) ? "1" : "");
+  const camSrc = effTs ? buildCamProxyUrl(panel, camEid, effTs) : "";
   const muted = draft.rtc_muted !== false;
+  const camBusy = !!draft.cam_busy;
   if (isRtc) syncHaWebRtcVideo(`dlg:${camEid}`, muted);
   return `<div class="mi-cam-wrap">
     <span class="mi-cam-badge"${badgeTxt ? "" : " hidden"}>${esc(badgeTxt)}</span>
     ${isRtc
       ? `<video class="mi-cam-video" id="uh-dlg-rtc-video" data-rtc-eid="${esc(camEid)}" width="1280" height="720" ${camSrc ? `poster="${esc(camSrc)}" ` : ""}autoplay playsinline ${muted ? "muted" : ""} controls preload="none"></video>`
-      : `${camSrc ? `<img class="mi-cam-img" src="${esc(camSrc)}" alt="${esc(name || "")}" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">` : ""}<div class="mi-cam-overlay"${camSrc ? ' style="background:linear-gradient(180deg,rgba(15,23,42,.1),rgba(15,23,42,.62))"' : ""}><button type="button" class="btn pri" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">${icon("play", 16)}${esc(s.cam_webrtc_play)}</button>${isZh ? `<small style="opacity:.88">${esc(s.cam_webrtc_idle)}</small>` : ""}</div>`}
+      : `${camSrc ? `<img class="mi-cam-img" src="${esc(camSrc)}" alt="" onerror="this.style.display='none'" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">` : ""}<div class="mi-cam-overlay"${camSrc ? ' style="background:linear-gradient(180deg,rgba(15,23,42,.1),rgba(15,23,42,.62))"' : ""}><button type="button" class="btn pri" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">${icon("play", 16)}${esc(s.cam_webrtc_play)}</button>${isZh ? `<small style="opacity:.88">${esc(s.cam_webrtc_idle)}</small>` : ""}</div>`}
   </div>
   <div class="dev-presets">
     ${isRtc
       ? `<button type="button" class="btn sm err" data-a="lazy" data-mod="device" data-fn="rtc_stop" data-eid="${esc(camEid)}">${icon("stop", 15)}${esc(s.cam_webrtc_stop)}</button>
          <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="rtc_mute" data-eid="${esc(camEid)}">${icon("speaker", 15)}${esc(muted ? s.cam_unmute : s.cam_mute)}</button>`
       : `<button type="button" class="btn pri sm" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">${icon("play", 15)}${esc(s.cam_webrtc_play)}</button>`}
-    <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="cam_refresh" data-eid="${esc(camEid)}">${icon("refresh", 15)}${esc(s.cam_refresh)}</button>
+    <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="cam_refresh" data-eid="${esc(camEid)}" ${camBusy ? "disabled" : ""}>${icon("refresh", 15, camBusy ? "spin" : "")}${esc(s.cam_refresh)}</button>
     <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="more_info" data-eid="${esc(camEid)}">${icon("camera-outline", 15)}${esc(s.cam_stream)}</button>
   </div>`;
 }
@@ -2423,6 +2447,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const whyText = panel && typeof panel._why === "function" ? panel._why(dev) : "";
   const pathLabel = (n) => {
     if (n === "home_connect") return isZh ? "Home Connect 云端" : "Home Connect Cloud";
+    if (n === "light_group") return isZh ? "本地联动灯组" : "Local Light Group";
     return panel && typeof panel._pathLabel === "function" ? panel._pathLabel(n) : n;
   };
 
@@ -2499,6 +2524,9 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     } else if (prim) {
       const heroHtml = renderHero(dev, prim, primSt, sensEnts, panel, s, esc, icon, lang, ctlEnts, d, deviceIcon);
       if (heroHtml) activeBody += heroHtml;
+      if (dev.protocol === "light_group" || (Array.isArray(dev.light_group_entities) && dev.light_group_entities.length)) {
+        activeBody += renderLightGroupMembersControl(dev, panel, esc, icon, isZh);
+      }
       const { main: restMain, sched: restSched, dis: restDisabled } = splitEnts(heroHtml ? ctlEnts.filter((e) => e !== prim) : ctlEnts);
       if (restMain.length) activeBody += iosGroup(icon("tune", 15), esc(s.other_ctl), restMain.map(ctlRow).join(""));
       activeBody += schedFold(restSched, "sched_open") + disabledFold(restDisabled, "tune", ctlRow, "ctl_dis_open", s.hidden_ctl_disabled);
@@ -2625,6 +2653,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     const lockCamChoices = Array.isArray(dev.camera_choices) ? dev.camera_choices : [];
     const lockCamGroup = isLockDev ? iosGroup(icon("camera-outline", 15), esc(s.lock_cam_title), `<div class="ios-row">${fieldHtml(esc(s.lock_cam_bind), `<select data-ch="dev_ctl" data-mode="lock_cam" data-did="${esc(dev.did)}"><option value="">${esc(s.lock_cam_none)}</option>${lockCamChoices.map((c) => opt(c.entity_id, `${c.name || c.entity_id} (${c.entity_id})`, dev.lock_camera_eid === c.entity_id, false, esc)).join("")}</select>`)}</div>`) : "";
     const genGroup = iosGroup(icon("home-import-outline", 15), esc(s.general_title), `<div class="ios-row"><div class="raw-grid">${fieldHtml(esc(s.dev_name), `<input type="text" data-bind="lazy.device.edit_name" value="${esc(d.edit_name !== undefined ? d.edit_name : (dev.name || ""))}">`)}${fieldHtml(esc(s.dev_room), `<input type="text" list="uh-rooms-dl" data-bind="lazy.device.edit_room" value="${esc(d.edit_room !== undefined ? d.edit_room : (dev.room || ""))}" placeholder="${esc(s.room_none)}"><datalist id="uh-rooms-dl">${roomsList.map((r) => `<option value="${esc(r)}"></option>`).join("")}</datalist>`)}${homeSelectField}</div>${ambigHint}<div>${db("save_general", esc(s.save_general), { cls: "btn pri sm", attrs: `data-did="${esc(dev.did)}"` })}</div></div>`) + lockCamGroup;
+    const lgDevGroup = renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh);
 
     const paths = dev.paths || [], fbSuffix = isZh ? " · 云端备用" : " · fallback";
     const pathOpts = [`<option value="">${esc(s.path_auto)}</option>`].concat(paths.map((p) => opt(p.name, `${pathLabel(p.name)}${p.routable === false ? fbSuffix : ""}${p.p50_ms != null ? ` · ${fmtMs(p.p50_ms)} ${s.ms}` : ""}`, dev.pinned === p.name, p.available === false || p.routable === false, esc)));
@@ -2650,7 +2679,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       <span>${esc(s.latency)}</span><span class="num">p50 ${fmtMs(dev.p50_ms)} · p95 ${fmtMs(dev.p95_ms)} ${esc(s.ms)}${dev.circuit === "open" ? ` · <span class="err">${esc(s.circuit_open)}</span>` : ""}</span>
       ${(dev.fallbacks || []).length ? `<span>${esc(s.fallbacks)}</span><span>${dev.fallbacks.map((f) => esc(pathLabel(f))).join(" → ")}</span>` : ""}
     </div></div>`, `<span class="f1"></span>${db("copy_txt", `${icon("text-box-outline", 13)}${esc(s.copy_summary)}`, { cls: "btn sm mi-copy-btn", attrs: `data-txt="${esc(diagSummary)}"` })}`);
-    activeBody = `${devSetGroup}${noiseFold}${genGroup}${netGroup}${infoGroup}${toolsGroup}${rawFold}`;
+    activeBody = `${devSetGroup}${noiseFold}${lgDevGroup}${genGroup}${netGroup}${infoGroup}${toolsGroup}${rawFold}`;
   }
 
   const isFav = !!(panel && panel._favs && panel._favs.has(dev.did));
@@ -2695,11 +2724,222 @@ function _orderedPrefsRooms(panel) {
   });
 }
 
+function _lightModeCaps(attrs, domain, isZh) {
+  const caps = [];
+  if (domain === "switch") return [isZh ? "开关" : "Switch"];
+  const ms = Array.isArray(attrs?.supported_color_modes) ? attrs.supported_color_modes : [];
+  if (ms.some((m) => ["rgb", "hs", "xy", "rgbw", "rgbww"].includes(m))) caps.push(isZh ? "彩光" : "RGB");
+  if (ms.includes("color_temp")) caps.push(isZh ? "色温" : "CCT");
+  if (ms.some((m) => ["brightness", "color_temp", "white"].includes(m))) caps.push(isZh ? "调光" : "Dim");
+  if (!caps.length) caps.push(isZh ? "开关" : "On/Off");
+  return caps;
+}
+
+function collectLightGroupCandidates(panel, isZh = true) {
+  const allDevs = panel?._devs || panel?._s?.devices || [];
+  const states = panel?._hass?.states || {};
+  const seen = new Set();
+  const out = [];
+  const lightSwRe = /灯|light|lamp|strip|bulb|downlight|ceiling|spot|night|筒灯|射灯|台灯|灯带|吸顶灯/i;
+  const skipSwRe = /lock|led|indicator|wireless|flex|inching|童锁|指示灯|无线|凌动|夜视|补光/i;
+  for (const dev of allDevs) {
+    if (!dev || String(dev.did || "").startsWith("group.") || dev.protocol === "light_group" || dev.protocol === "mesh_group") continue;
+    for (const e of dev.entities || []) {
+      const eid = String(e?.entity_id || "").trim().toLowerCase();
+      if (!eid || e.disabled || seen.has(eid)) continue;
+      const dom = eid.startsWith("light.") ? "light" : (eid.startsWith("switch.") ? "switch" : "");
+      if (!dom) continue;
+      const nm = `${dev.name || ""} ${e.name || ""} ${dev.model || ""}`;
+      if (dom === "switch" && (!lightSwRe.test(nm) || skipSwRe.test(`${e.key || ""} ${e.name || ""}`))) continue;
+      seen.add(eid);
+      const st = states[eid];
+      const attrs = st?.attributes || e.attributes || {};
+      const entClean = cleanEntName(e, isZh, dev.name);
+      const dispName = dev.name && entClean && entClean !== dev.name && !["照明开关", "Light", "light"].includes(entClean)
+        ? `${dev.name} · ${entClean}`
+        : (dev.name || entClean || eid);
+      out.push({
+        entity_id: eid,
+        did: dev.did || "",
+        name: dispName,
+        room: String(dev.room || "").trim(),
+        home: String(dev.home || "").trim(),
+        domain: dom,
+        caps: _lightModeCaps(attrs, dom, isZh),
+      });
+    }
+  }
+  out.sort((a, b) => (a.room || "\uffff").localeCompare(b.room || "\uffff", "zh-CN") || a.name.localeCompare(b.name, "zh-CN"));
+  return out;
+}
+
+function renderLightGroupMembersControl(dev, panel, esc, icon, isZh) {
+  const eids = Array.isArray(dev.light_group_entities) && dev.light_group_entities.length
+    ? dev.light_group_entities
+    : (dev.entities?.[0]?.attributes?.entity_id || []);
+  if (!Array.isArray(eids) || !eids.length) return "";
+  const allDevs = panel?._devs || panel?._s?.devices || [];
+  const states = panel?._hass?.states || {};
+  const byEid = new Map();
+  for (const x of allDevs) {
+    if (x.protocol === "light_group") continue;
+    for (const ent of x.entities || []) {
+      if (ent.entity_id) byEid.set(ent.entity_id, { dev: x, ent });
+    }
+  }
+  const rows = eids.map((eid) => {
+    const ref = byEid.get(eid);
+    const st = states[eid];
+    const dom = eid.startsWith("switch.") ? "switch" : "light";
+    const isOn = st?.state === "on";
+    const unavail = !st || st.state === "unavailable";
+    const br = isOn && st?.attributes?.brightness != null ? ` ${Math.round((st.attributes.brightness / 255) * 100)}%` : "";
+    const label = ref ? ref.dev.name : (st?.attributes?.friendly_name || eid);
+    const subRoom = ref?.dev?.room || "";
+    return `<div class="ios-row"><div class="ios-row-top">
+      <div class="ios-ic">${icon("lightbulb", 17, isOn ? "pri" : "muted")}</div>
+      <div class="ios-info"><b>${esc(label)}</b>${subRoom ? `<small>${esc(subRoom)}</small>` : `<small><code>${esc(eid)}</code></small>`}</div>
+      <span class="pill ${unavail ? "err" : (isOn ? "ok" : "")}">${esc(unavail ? (isZh ? "离线" : "Unavailable") : (isOn ? `${isZh ? "已开启" : "On"}${br}` : (isZh ? "已关闭" : "Off")))}</span>
+      <button type="button" class="btn sm ${isOn ? "" : "pri"}" ${unavail ? "disabled" : ""} data-a="svc" data-domain="${dom}" data-svc="${isOn ? "turn_off" : "turn_on"}" data-eid="${esc(eid)}">${esc(isOn ? (isZh ? "关闭" : "Off") : (isZh ? "开启" : "On"))}</button>
+    </div></div>`;
+  }).join("");
+  return iosGroup(
+    icon("lightbulb", 15),
+    `${isZh ? "组内成员灯具快捷控制" : "Member Lights"} (${eids.length})`,
+    rows,
+    `<span style="flex:1"></span><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="tab" data-tab="link">${icon("tune", 14)}${esc(isZh ? "管理成员" : "Edit Members")}</button>`,
+  );
+}
+
+function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid = "", showCancel = true }) {
+  const selected = new Set(Array.isArray(draft.lg_selected) ? draft.lg_selected : []);
+  const filterRoom = String(draft.lg_filter_room || "");
+  const allMode = !!draft.lg_all_mode;
+  const visible = filterRoom ? candidates.filter((c) => c.room === filterRoom) : candidates;
+  const candRooms = [...new Set(candidates.map((c) => c.room).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const listHtml = visible.length
+    ? `<div class="lg-list">${visible.map((c) => {
+        const chk = selected.has(c.entity_id);
+        return `<div class="lg-pick" role="checkbox" aria-checked="${chk}" tabindex="0" data-a="lazy" data-mod="device" data-fn="lg_toggle_ent" data-eid="${esc(c.entity_id)}">
+          <input type="checkbox" ${chk ? "checked" : ""} tabindex="-1" style="pointer-events:none">
+          <span class="lg-meta"><b>${esc(c.name)}</b><small class="muted">${c.room ? `${esc(c.room)} · ` : ""}<code>${esc(c.entity_id)}</code></small></span>
+          <span class="pill">${esc(c.caps.join("/"))}</span>
+        </div>`;
+      }).join("")}</div>`
+    : `<p class="muted" style="font-size:12.5px;margin:4px 0">${esc(isZh ? "当前筛选下暂无可选灯具或照明开关。" : "No lights or light switches match this filter.")}</p>`;
+
+  const filterBtns = candRooms.length
+    ? `<div class="lg-chips">
+        <button type="button" class="mi-seg-btn ${!filterRoom ? "on" : ""}" data-a="lazy" data-mod="device" data-fn="lg_filter_room" data-room="">${esc(isZh ? "全部房间" : "All")} (${candidates.length})</button>
+        ${candRooms.map((r) => {
+          const cnt = candidates.filter((c) => c.room === r).length;
+          return `<button type="button" class="mi-seg-btn ${filterRoom === r ? "on" : ""}" data-a="lazy" data-mod="device" data-fn="lg_filter_room" data-room="${esc(r)}">${esc(r)} (${cnt})</button>`;
+        }).join("")}
+      </div>`
+    : "";
+
+  return `<div class="ios-row" style="display:grid;gap:10px">
+    <div class="raw-grid">
+      ${fieldHtml(esc(isZh ? "灯组名称" : "Group Name"), `<input type="text" data-bind="lazy.device.lg_name" value="${esc(draft.lg_name ?? "")}" placeholder="${esc(isZh ? "例如：书房射灯组" : "e.g. Study Spotlights")}">`)}
+      ${fieldHtml(esc(isZh ? "所属房间" : "Room"), `<input type="text" list="uh-lg-rooms" data-bind="lazy.device.lg_room" value="${esc(draft.lg_room ?? "")}" placeholder="${esc(isZh ? "可选，支持自动推断" : "Optional")}" autocomplete="off"><datalist id="uh-lg-rooms">${rooms.map((r) => `<option value="${esc(r)}"></option>`).join("")}</datalist>`)}
+    </div>
+    <div class="ios-row-top" style="gap:10px">
+      <div class="ios-info"><b>${esc(isZh ? "全部成员开启才显示灯组开启" : "Group On Only When All Lights On")}</b><small>${esc(isZh ? "关闭时任一灯亮起即同步显示开启" : "When off, any lit member marks the group On")}</small></div>
+      <label><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="lg_all_mode" ${allMode ? "checked" : ""}></label>
+    </div>
+    ${filterBtns}
+    <div class="acts" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">
+      <span class="muted" style="font-size:12px">${esc(isZh ? `已选 ${selected.size} 盏（至少选 2 项）` : `Selected ${selected.size} (min 2)`)}</span>
+      <span style="display:flex;gap:6px">
+        ${visible.length >= 2 ? `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_room_sel_all" data-room="${esc(filterRoom)}">${esc(filterRoom ? `${isZh ? "全选" : "Select"} ${filterRoom}` : (isZh ? "全选当前列表" : "Select All"))}</button>` : ""}
+        ${selected.size ? `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_clear_sel">${esc(isZh ? "清空选择" : "Clear")}</button>` : ""}
+      </span>
+    </div>
+    ${listHtml}
+    <div class="acts" style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn sm pri" ${selected.size < 2 || !String(draft.lg_name || "").trim() ? "disabled" : ""} data-a="lazy" data-mod="device" data-fn="lg_save" data-gid="${esc(gid)}">${icon("check", 14)}${esc(gid ? (isZh ? "保存灯组修改" : "Save Group") : (isZh ? "创建并启用灯组" : "Create Light Group"))}</button>
+      ${gid ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="lg_delete" data-gid="${esc(gid)}">${icon("delete-outline", 14)}${esc(isZh ? "解散灯组" : "Delete Group")}</button>` : ""}
+      ${showCancel ? `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_cancel">${esc(isZh ? "取消" : "Cancel")}</button>` : ""}
+    </div>
+  </div>`;
+}
+
+function renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh) {
+  const isGroup = dev.protocol === "light_group" || String(dev.did || "").startsWith("group.uh_");
+  const candidates = collectLightGroupCandidates(panel, isZh);
+  const rooms = _orderedPrefsRooms(panel);
+  if (isGroup) {
+    const gid = String(dev.light_group_id || String(dev.did || "").replace(/^group\.uh_/, ""));
+    const activeDraft = d.lg_id === gid
+      ? d
+      : {
+          lg_id: gid,
+          lg_name: dev.name || gid,
+          lg_room: dev.room || "",
+          lg_all_mode: !!dev.light_group_all_mode,
+          lg_filter_room: dev.room || "",
+          lg_selected: Array.isArray(dev.light_group_entities) ? dev.light_group_entities : [],
+        };
+    return iosGroup(
+      icon("lightbulb", 15),
+      esc(isZh ? "灯组成员与联动规则" : "Light Group Members & Mode"),
+      renderLightGroupFormBody({ draft: activeDraft, candidates, rooms, esc, icon, isZh, gid, showCancel: false }),
+    );
+  }
+  const devEids = new Set((dev.entities || []).map((e) => String(e.entity_id || "").toLowerCase()).filter(Boolean));
+  const isCand = candidates.some((c) => devEids.has(c.entity_id));
+  if (!isCand) return "";
+  const allDevs = panel?._devs || panel?._s?.devices || [];
+  const joinedGroups = allDevs.filter((x) => {
+    if (x.protocol !== "light_group" && !String(x.did || "").startsWith("group.uh_")) return false;
+    const ms = new Set((x.group_members || []).map(String));
+    const es = new Set((x.light_group_entities || []).map((e) => String(e).toLowerCase()));
+    return ms.has(dev.did) || [...devEids].some((eid) => es.has(eid));
+  });
+  const rowsHtml = joinedGroups.map((g) => `<div class="ios-row ptr" data-a="lazy" data-mod="device" data-fn="open_did" data-did="${esc(g.did)}"><div class="ios-row-top"><div class="ios-ic">${icon("lightbulb", 16, "pri")}</div><div class="ios-info"><b>${esc(g.name || g.did)}</b><small>${esc(g.room || (isZh ? "未分配房间" : "No room"))} · ${(g.light_group_entities || g.group_members || []).length} ${esc(isZh ? "盏灯" : "lights")}</small></div>${icon("chevron-right", 16, "muted mi-rtl-flip")}</div></div>`).join("");
+  return iosGroup(
+    icon("lightbulb", 15),
+    esc(isZh ? "联动灯组" : "Light Groups"),
+    `${rowsHtml}<div class="ios-row"><div class="acts"><button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="lg_open_from_dev" data-did="${esc(dev.did)}">${icon("plus", 14)}${esc(isZh ? "以此灯创建 / 管理灯组" : "Create / Manage Light Group")}</button></div></div>`,
+  );
+}
+
 export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
   const isZh = isZhLang(lang);
   const dp = panel?._dp || { dh: "", lg: 0, hs: 0, ro: [] };
+  const draft = lazyDraft(panel, "device");
   const homes = typeof panel?._homes === "function" ? panel._homes() : [];
   const rooms = _orderedPrefsRooms(panel);
+  const allDevs = panel?._devs || panel?._s?.devices || [];
+  const lgGroups = allDevs.filter((x) => String(x.did || "").startsWith("group.uh_") || x.protocol === "light_group");
+  const candidates = collectLightGroupCandidates(panel, isZh);
+  const byRoom = new Map();
+  for (const c of candidates) {
+    if (!c.room) continue;
+    const arr = byRoom.get(c.room) || [];
+    arr.push(c);
+    byRoom.set(c.room, arr);
+  }
+  const quickRooms = [...byRoom.entries()].filter(([, arr]) => arr.length >= 2).sort((a, b) => b[1].length - a[1].length);
+  const lgListHtml = lgGroups.length
+    ? lgGroups.map((g) => {
+        const gid = String(g.light_group_id || String(g.did || "").replace(/^group\.uh_/, ""));
+        const mCnt = (g.light_group_entities || g.group_members || []).length;
+        return `<div class="ios-row"><div class="ios-row-top">
+          <div class="ios-ic">${icon("lightbulb", 17, g.online ? "pri" : "muted")}</div>
+          <div class="ios-info"><b>${esc(g.name || g.did)}</b><small>${esc(g.room || (isZh ? "自动房间" : "Auto room"))} · ${mCnt} ${esc(isZh ? "盏灯" : "lights")}${g.light_group_all_mode ? ` · ${isZh ? "全开判定" : "All-On"}` : ""}</small></div>
+          <div class="acts" style="display:flex;gap:4px">
+            <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="open_did" data-did="${esc(g.did)}">${esc(isZh ? "控制" : "Control")}</button>
+            <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_edit" data-gid="${esc(gid)}">${esc(isZh ? "编辑" : "Edit")}</button>
+            <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="lg_delete" data-gid="${esc(gid)}">${icon("delete-outline", 14)}</button>
+          </div>
+        </div></div>`;
+      }).join("")
+    : `<div class="ios-row"><div class="ios-info"><small>${esc(isZh ? "暂未创建自定义灯组，点右侧「+ 新建灯组」或下方同房间快捷建组。" : "No custom light groups yet. Use '+ New Group' or a room preset below.")}</small></div></div>`;
+  const quickRoomHtml = quickRooms.length
+    ? `<div class="ios-row"><div style="display:grid;gap:6px"><small class="muted">${esc(isZh ? "同房间一键建组：" : "1-click room presets:")}</small><div class="lg-chips">${quickRooms.map(([rm, items]) => `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_room_quick" data-room="${esc(rm)}">${icon("plus", 13)}${esc(rm)} (${items.length})</button>`).join("")}</div></div></div>`
+    : "";
+  const lgEditorHtml = draft.lg_editing ? renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid: String(draft.lg_id || ""), showCancel: true }) : "";
   const lgModes = [
     [0, isZh ? "全部灯光" : "All lights"],
     [1, isZh ? "隐藏灯组内单灯" : "Hide grouped lights"],
@@ -2736,6 +2976,12 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
         <div class="ios-row"><div class="ios-row-top"><div class="ios-ic">${icon("toggle-switch", 18)}</div><div class="ios-info"><b>${isZh ? "隐藏「开关」类设备" : "Hide Switch Devices"}</b><small>${isZh ? "默认隐藏开关卡片，点击分类标签仍可查看" : "Hide switch cards in room list; category filter still works"}</small></div>
           <label><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="prefs_hs" ${dp.hs ? "checked" : ""}></label>
         </div></div>
+      </div>
+      <div class="ios-group">
+        <div class="ios-hd">${icon("lightbulb", 15)}${esc(isZh ? "灯组配置与管理" : "Light Group Manager")}<span style="flex:1"></span><button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="lg_new">${icon("plus", 14)}${esc(isZh ? "新建灯组" : "New Group")}</button></div>
+        ${lgListHtml}
+        ${quickRoomHtml}
+        ${lgEditorHtml}
       </div>
       <div class="ios-group prefs-rooms">
         <div class="ios-hd">${icon("view-dashboard-outline", 15)}${isZh ? "房间排序" : "Room Order"}<span style="flex:1"></span><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="prefs_room_reset">${isZh ? "恢复默认排序" : "Reset order"}</button></div>
@@ -2786,6 +3032,7 @@ const _ACT_SVC = {
 };
 
 export async function handleAction({ fn, el, ds, panel }) {
+  const isZh = isZhLang(panel._effLang && panel._effLang());
   const s = loc(panel._effLang && panel._effLang());
   const draft = lazyDraft(panel, "device");
   const clearRtc = (eid) => {
@@ -2866,7 +3113,32 @@ export async function handleAction({ fn, el, ds, panel }) {
       if (ds.k) args.color_temp_kelvin = Number(ds.k);
       return panel._hass.callService("light", "turn_on", args);
     }
-    case "cam_refresh": draft.cam_ts = Date.now(); return panel._render();
+    case "cam_refresh": {
+      if (!ds.eid) return;
+      draft.cam_busy = true;
+      draft.cam_err = false;
+      panel._render();
+      try {
+        const res = await panel._ws("unihome/ecosystem_action", {
+          protocol: "video",
+          action: "refresh_still",
+          config: { entity_id: ds.eid },
+        });
+        if (res && res.has_image === false) {
+          draft.cam_err = true;
+          panel._toast(isZh ? "暂无抓拍画面，可直接点击实况直通观看" : "No snapshot available; use Live WebRTC");
+        } else {
+          draft.cam_err = false;
+          draft.cam_ts = Date.now();
+        }
+      } catch (_err) {
+        draft.cam_ts = Date.now();
+      } finally {
+        draft.cam_busy = false;
+        panel._render();
+      }
+      return;
+    }
     case "alarm_set": {
       const args = { entity_id: ds.eid };
       if (draft.alarm_code) args.code = String(draft.alarm_code);
@@ -2983,6 +3255,146 @@ export async function handleAction({ fn, el, ds, panel }) {
       panel._s.home = ""; panel._s.room = "";
       panel._toast(s.saved);
       return panel._render(1);
+    case "lg_new":
+      draft.lg_editing = "1";
+      draft.lg_id = "";
+      draft.lg_name = "";
+      draft.lg_room = "";
+      draft.lg_all_mode = false;
+      draft.lg_filter_room = "";
+      draft.lg_selected = [];
+      return panel._render(1);
+    case "lg_room_quick": {
+      const rm = ds.room || "";
+      const cands = collectLightGroupCandidates(panel, isZh).filter((c) => c.room === rm);
+      draft.lg_editing = "1";
+      draft.lg_id = "";
+      draft.lg_name = rm ? (isZh ? `${rm}灯组` : `${rm} Lights`) : "";
+      draft.lg_room = rm;
+      draft.lg_all_mode = false;
+      draft.lg_filter_room = rm;
+      draft.lg_selected = cands.map((c) => c.entity_id);
+      return panel._render(1);
+    }
+    case "lg_edit": {
+      const gid = String(ds.gid || "").replace(/^group\.uh_/, "");
+      const g = (panel?._devs || panel?._s?.devices || []).find(
+        (x) => (x.light_group_id === gid || x.did === `group.uh_${gid}`)
+      );
+      if (!g) return;
+      draft.lg_editing = "1";
+      draft.lg_id = gid;
+      draft.lg_name = g.name || gid;
+      draft.lg_room = g.room || "";
+      draft.lg_all_mode = !!g.light_group_all_mode;
+      draft.lg_filter_room = g.room || "";
+      draft.lg_selected = Array.isArray(g.light_group_entities) ? [...g.light_group_entities] : [];
+      return panel._render(1);
+    }
+    case "lg_open_from_dev": {
+      const srcDev = (panel?._devs || panel?._s?.devices || []).find((x) => x.did === ds.did);
+      const devEids = srcDev
+        ? (srcDev.entities || []).map((e) => String(e.entity_id || "").toLowerCase()).filter((eid) => eid.startsWith("light.") || eid.startsWith("switch."))
+        : [];
+      const rm = String(srcDev?.room || "").trim();
+      draft.lg_editing = "1";
+      draft.lg_id = "";
+      draft.lg_name = rm ? (isZh ? `${rm}灯组` : `${rm} Lights`) : `${srcDev?.name || ""}${isZh ? "灯组" : " Group"}`;
+      draft.lg_room = rm;
+      draft.lg_all_mode = false;
+      draft.lg_filter_room = rm;
+      draft.lg_selected = devEids.slice(0, 1);
+      if (panel._s) {
+        panel._s.devDid = "";
+        panel._s.devCfg = true;
+      }
+      return panel._render(1);
+    }
+    case "lg_cancel":
+      draft.lg_editing = "";
+      draft.lg_id = "";
+      return panel._render(1);
+    case "lg_filter_room":
+      draft.lg_filter_room = ds.room || "";
+      return panel._render(1);
+    case "lg_toggle_ent": {
+      const eid = String(ds.eid || "").trim().toLowerCase();
+      if (!eid) return;
+      const cur = Array.isArray(draft.lg_selected) ? [...draft.lg_selected] : [];
+      const idx = cur.indexOf(eid);
+      if (idx >= 0) cur.splice(idx, 1);
+      else cur.push(eid);
+      draft.lg_selected = cur;
+      return panel._render(1);
+    }
+    case "lg_room_sel_all": {
+      const rm = ds.room || "";
+      const cands = collectLightGroupCandidates(panel, isZh).filter((c) => !rm || c.room === rm);
+      const next = new Set(Array.isArray(draft.lg_selected) ? draft.lg_selected : []);
+      for (const c of cands) next.add(c.entity_id);
+      draft.lg_selected = [...next];
+      return panel._render(1);
+    }
+    case "lg_clear_sel":
+      draft.lg_selected = [];
+      return panel._render(1);
+    case "lg_save": {
+      const gid = String(ds.gid || draft.lg_id || "").trim();
+      const name = String(draft.lg_name || "").trim();
+      const entities = Array.isArray(draft.lg_selected) ? draft.lg_selected : [];
+      if (!name || entities.length < 2) {
+        panel._toast(isZh ? "请填写灯组名称并至少选择 2 个灯具" : "Enter a name and select at least 2 lights");
+        return;
+      }
+      const res = await panel._ws("unihome/light_group_save", {
+        ...(gid ? { group_id: gid } : {}),
+        name,
+        room: String(draft.lg_room || "").trim() || null,
+        entities,
+        all_mode: !!draft.lg_all_mode,
+      });
+      try {
+        const fresh = await panel._ws("unihome/devices");
+        if (fresh && Array.isArray(fresh.devices)) {
+          panel._setDevices?.(fresh);
+        }
+      } catch (_err) {
+        // Fallback when mock server omits unihome/devices refresh.
+      }
+      draft.lg_editing = "";
+      if (gid && panel._s?.devDid === `group.uh_${gid}` && res?.group) {
+        const curG = (panel?._devs || panel?._s?.devices || []).find((x) => x.did === panel._s.devDid);
+        if (curG) {
+          curG.name = res.group.name;
+          curG.room = res.group.room || null;
+          curG.light_group_entities = res.group.entities;
+          curG.group_members = res.group.member_dids;
+          curG.light_group_all_mode = !!res.group.all_mode;
+        }
+      }
+      panel._toast(isZh ? "灯组已保存并生效" : "Light group saved");
+      return panel._render(1);
+    }
+    case "lg_delete": {
+      const gid = String(ds.gid || draft.lg_id || "").trim().replace(/^group\.uh_/, "");
+      if (!gid) return;
+      await panel._ws("unihome/light_group_delete", { group_id: gid });
+      try {
+        const fresh = await panel._ws("unihome/devices");
+        if (fresh && Array.isArray(fresh.devices)) {
+          panel._setDevices?.(fresh);
+        }
+      } catch (_err) {
+        // Keep optimistic state on minimal mock transports.
+      }
+      if (panel._s?.devDid === `group.uh_${gid}`) {
+        panel._s.devDid = "";
+      }
+      draft.lg_editing = "";
+      draft.lg_id = "";
+      panel._toast(isZh ? "已解散灯组" : "Light group deleted");
+      return panel._render(1);
+    }
   }
 }
 
@@ -3039,5 +3451,10 @@ export async function handleChange({ el, ds, panel }) {
       panel._setDevPrefs?.({ hs: el.checked ? 1 : 0 });
       panel._toast(s.saved);
       return panel._render(1);
+    case "lg_all_mode": {
+      const draft = lazyDraft(panel, "device");
+      draft.lg_all_mode = !!el.checked;
+      return panel._render(1);
+    }
   }
 }

@@ -439,9 +439,14 @@ class UniHomeRuntime:
             known_hosts=sa.central_ssh_known_hosts(cfg_dir),
         )
         self.router_ble.set_proxies(self.option("ble_ssh_proxies") or ())
+        if self.mesh_pool is not None and callable(getattr(self.mesh_pool, "set_excluded_sources", None)):
+            self.mesh_pool.set_excluded_sources(self.router_ble.proxy_ids())
         from .ecosystems.sgcc_hub import SgccHub
 
         self.sgcc = SgccHub(hass, self)
+        from .core.light_groups import LightGroupManager
+
+        self.light_groups = LightGroupManager(hass, entry, self)
         from .video import VideoManager
 
         self.video = VideoManager(hass, entry, self)
@@ -1226,6 +1231,11 @@ class UniHomeRuntime:
                 h.cancel()
             room_handles.clear()
         try:
+            if getattr(self, "light_groups", None) is not None:
+                await self.light_groups.async_stop()
+        except Exception:
+            _LOG.debug("light group manager did not stop cleanly")
+        try:
             if getattr(self, "video", None) is not None:
                 await self.video.async_stop()
         except Exception:
@@ -1748,6 +1758,9 @@ class UniHomeRuntime:
             return
         items = list(rows if rows is not None else (self.option("ble_ssh_proxies") or ()))
         await mgr.async_apply(items, restore_removed=restore_removed)
+        pool = getattr(self, "mesh_pool", None)
+        if pool is not None and callable(getattr(pool, "set_excluded_sources", None)):
+            pool.set_excluded_sources(mgr.proxy_ids())
         if items and not getattr(mgr, "_running", False):
             await mgr.start()
         elif not items and getattr(mgr, "_running", False):
@@ -1976,13 +1989,24 @@ class UniHomeRuntime:
         from .core.proximity_room import predict_nearest_room_for_mac
 
         cat = xg3_catalog.load() if xg3_catalog.is_loaded() else None
+        rble = getattr(self, "router_ble", None)
+        rble_ids = rble.proxy_ids() if rble is not None and callable(getattr(rble, "proxy_ids", None)) else set()
+        rble_label_fn = getattr(rble, "label_for", None) if rble is not None else None
         out: list[dict[str, Any]] = []
         for raw in fn(max_age_s=max_age_s) or ():
             mac = _util.norm_mac_colon(raw.get("mac") or "")
             unprov = bool(raw.get("unprovisioned"))
+            is_mesh = bool(raw.get("is_mesh"))
             known_info = known_by_mac.get(mac)
             if not mac or (known_info is not None and not unprov):
                 continue
+            rssi_val = raw.get("rssi_ewma", raw.get("rssi"))
+            if known_info is None and not unprov and not is_mesh and rssi_val is not None:
+                try:
+                    if float(rssi_val) < -85.0:
+                        continue
+                except (TypeError, ValueError):
+                    pass
             pdid = int(raw.get("pdid") or 0)
             model = str(getattr(known_info, "model", "") or "") if known_info is not None else ""
             if not model and pdid and cat is not None:
@@ -1994,21 +2018,33 @@ class UniHomeRuntime:
             )
             if name == model:
                 name = ""
-            pred = predict_nearest_room_for_mac(self, mac, is_mesh=bool(raw.get("is_mesh")))
+            pred = predict_nearest_room_for_mac(self, mac, is_mesh=is_mesh)
             known_room = (room_of(known_info) or "") if known_info is not None else ""
+            best_proxy = str(raw.get("best_proxy") or raw.get("source_node") or "")
+            if best_proxy.startswith("router_ble:") or best_proxy in rble_ids:
+                proxy_kind = "router_ble"
+                proxy_label = (rble_label_fn(best_proxy) if callable(rble_label_fn) else "") or best_proxy
+            elif best_proxy == "local":
+                proxy_kind = "local"
+                proxy_label = best_proxy
+            else:
+                proxy_kind = "esphome"
+                proxy_label = best_proxy
             out.append({
                 "mac": mac,
                 "pdid": pdid,
                 "model": model,
                 "name": name,
-                "is_mesh": bool(raw.get("is_mesh")),
+                "is_mesh": is_mesh,
                 "unprovisioned": unprov,
                 "factory_reset": known_info is not None,
                 "known_name": str(getattr(known_info, "name", "") or "") if known_info is not None else "",
                 "known_room": known_room,
                 "encrypted": bool(raw.get("encrypted")),
-                "rssi": raw.get("rssi_ewma", raw.get("rssi")),
-                "best_proxy": str(raw.get("best_proxy") or raw.get("source_node") or ""),
+                "rssi": rssi_val,
+                "best_proxy": best_proxy,
+                "proxy_kind": proxy_kind,
+                "proxy_label": proxy_label,
                 "predicted_room": known_room or (pred[0] if pred is not None else ""),
                 "age_s": raw.get("age_s", 0.0),
             })
@@ -4132,6 +4168,9 @@ class UniHomeRuntime:
         video = getattr(self, "video", None)
         if video is not None:
             bridged.extend(video.collect_panel_device_rows())
+        lg_mgr = getattr(self, "light_groups", None)
+        if lg_mgr is not None:
+            bridged.extend(lg_mgr.collect_panel_device_rows())
         if self.is_esphome_enabled() and self.esphome_bridge is not None:
             existing_esp = dev_rows if not bridged else (bridged if not dev_rows else dev_rows + bridged)
             bridged.extend(
@@ -4341,6 +4380,11 @@ class UniHomeRuntime:
                 return dict(self._bridged_ha_cache[did])
         if did.startswith("video_") and getattr(self, "video", None) is not None:
             for row in self.video.collect_panel_device_rows():
+                self._bridged_ha_cache[str(row["did"])] = row
+            if did in self._bridged_ha_cache:
+                return dict(self._bridged_ha_cache[did])
+        if did.startswith("group.uh_") and getattr(self, "light_groups", None) is not None:
+            for row in self.light_groups.collect_panel_device_rows():
                 self._bridged_ha_cache[str(row["did"])] = row
             if did in self._bridged_ha_cache:
                 return dict(self._bridged_ha_cache[did])

@@ -392,6 +392,9 @@ async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry)
             rt.stop_ble_mesh_self_heal_watchdog()
         if entry.options.get("ble_ssh_proxies") != prev_opts.get("ble_ssh_proxies"):
             rt._spawn(rt.async_reload_router_ble_proxies(entry.options.get("ble_ssh_proxies")))
+        lg_mgr = getattr(rt, "light_groups", None)
+        if lg_mgr is not None:
+            lg_mgr.apply_options()
         video = getattr(rt, "video", None)
         if video is not None:
             video.apply_options()
@@ -487,6 +490,11 @@ async def async_remove_config_entry_device(
             sid = s.removeprefix("video_")
             video = getattr(rt, "video", None)
             if video is not None and sid in video.enabled_direct_sources():
+                return False
+        elif s.startswith("group.uh_"):
+            gid = s.removeprefix("group.uh_")
+            lg_mgr = getattr(rt, "light_groups", None)
+            if lg_mgr is not None and gid in lg_mgr.config():
                 return False
         elif s.startswith("cloud_scenes_") or s in active_dids:
             return False

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
 
 from custom_components.unihome.core.proximity_room import _esphome_proxy_room
@@ -211,3 +212,56 @@ async def test_router_ble_independent_control_toggle_and_status_payload(
     healer = MeshResetSelfHealer(_FakeOptRt())
     cfgs = healer._iter_router_rpc_configs(preferred_room="主卧")
     assert [c[1]["host"] for c in cfgs] == ["10.0.0.30", "10.0.0.38"]
+
+
+def test_short_router_proxy_id_excluded_from_esphome_pool_and_weak_neighbor_filtered():
+    from custom_components.unihome.runtime import UniHomeRuntime
+    from unihome.ble.ad import Advertisement
+    from unihome.ble.adapter import BleAdapter
+    from unihome.ble.router_ssh_proxy import RouterBleProxyManager
+    from unihome.core.bus import EventBus
+    from unihome.transports.esphome_mesh.state import MeshStateStore
+    from unihome.transports.esphome_mesh.pool import EspHomeProxyPool
+
+    adapter = BleAdapter(EventBus())
+    state = MeshStateStore()
+    pool = EspHomeProxyPool(adapter, state)
+    mgr = RouterBleProxyManager(lambda adv, pk: None)
+    mgr.set_proxies([{"host": "10.0.0.30", "proxy_id": "rp03", "name": "RP03 主卧", "room": "主卧"}])
+    pool.set_excluded_sources(mgr.proxy_ids())
+    assert pool.is_excluded_source("rp03") is True
+
+    # Inject a router BLE 0x1828 proxy adv with short proxy_id "rp03" -> must NOT pollute EspHomeProxyPool.
+    adv = Advertisement(
+        mac="AA:BB:CC:DD:EE:01",
+        address_type=1,
+        rssi=-65,
+        source_node="rp03",
+        service_data={0x1828: b"\x00\x01\x02\x03\x04\x05\x06\x07\x08"},
+    )
+    pool.ingest_advertisement(adv, proxy_key="rp03")
+    assert pool.adv_total == 0
+    assert pool._nearby_proxies == {}
+    assert "rp03" not in pool._health
+
+    # Weak unknown plain neighbor (-95 dBm) from rp03 is filtered out, while factory-reset / unprovisioned stay visible.
+    class _FakeBle:
+        @staticmethod
+        def unknown_candidates(max_age_s: float = 600.0):
+            return [
+                {"mac": "AA:BB:CC:9D:34:C0", "pdid": 35975, "is_mesh": False, "unprovisioned": False, "rssi": -95, "best_proxy": "rp03"},
+                {"mac": "AA:BB:CC:11:22:33", "pdid": 1234, "is_mesh": True, "unprovisioned": True, "rssi": -91, "best_proxy": "rp03"},
+            ]
+
+    fake_rt = SimpleNamespace(
+        stack=SimpleNamespace(ble=_FakeBle()),
+        hub=SimpleNamespace(devices={}),
+        router_ble=mgr,
+        product_name=lambda _m: "",
+    )
+    rows = UniHomeRuntime.ble_discovered_candidates(fake_rt)
+    assert len(rows) == 1
+    assert rows[0]["mac"].lower() == "aa:bb:cc:11:22:33"
+    assert rows[0]["proxy_kind"] == "router_ble"
+    assert rows[0]["proxy_label"] == "RP03 主卧"
+

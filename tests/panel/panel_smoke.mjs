@@ -1657,8 +1657,22 @@ try {
   const ecoVidHtml = ecoMod.renderEcosystems({
     ecoTab: "cameras", lang: "zh", icon: P.icon, esc: P.esc, busy: new Set(), draft: {},
     data: {
-      counts: { cameras: 1 },
-      video: { enabled: true, engine_running: false, engine_rss_mb: 0, active_streams: 0, p2p: { ready: true }, sources: [] },
+      counts: { cameras: 2 },
+      video: {
+        enabled: true, engine_running: false, engine_rss_mb: 0, active_streams: 0, p2p: { ready: true },
+        sources: [
+          {
+            id: "g2h_aa_bb_cc_c8_f3_0a", kind: "g2h_ram", name: "客厅摄像头", room: "客厅", brand: "Aqara",
+            model: "lumi.camera.gwagl02", host: "10.0.0.76", port: 554, path: "/14",
+            mac: "AA:BB:CC:C8:F3:0A", configured: true, enabled: true, entity_id: "camera.living_cam",
+          },
+          {
+            id: "g2h_10_0_0_76", kind: "g2h_ram", name: "Aqara G2H (F30A)", brand: "Aqara",
+            model: "lumi.camera.gwagl02", host: "10.0.0.76", port: 554, path: "/14",
+            mac: "", configured: false, enabled: false, telnet_open: false, rtsp_open: false,
+          },
+        ],
+      },
       cameras: [{
         entity_id: "camera.cateye", name: "智能猫眼", domain: "unihome", state: "idle", model: "loock.cateye.v02",
         entities: [
@@ -1676,6 +1690,81 @@ try {
   assert.match(ecoVidHtml, /设备状态与参数 \(6\)/);
   assert.match(ecoVidHtml, /移动侦测灵敏度/);
   assert.doesNotMatch(ecoVidHtml, /移动侦测侦测灵敏度/);
+  assert.match(ecoVidHtml, /客厅摄像头/);
+  assert.doesNotMatch(ecoVidHtml, /Aqara G2H \(F30A\)/);
+
+  // Authenticated camera_proxy URL token + Light Group explicit-member filtering & manager UI
+  const origDevState = { devs: el._s.devices, rooms: el._s.rooms, dp: { ...el._dp }, page: el._s.page, sub: el._s.sub, q: el._s.q, loc: el._s.loc, cat: el._s.cat, online: el._s.online, devCfg: el._s.devCfg, devDid: el._s.devDid, lazy: el._s.lazyDraft?.device, ws: hass.connection.sendMessagePromise };
+  hass.states["camera.door_cateye"] = { state: "idle", attributes: { access_token: "tok_abc_123" } };
+  hass.states["light.study_s1"] = { state: "on", attributes: { supported_color_modes: ["color_temp"], brightness: 180, color_temp_kelvin: 4000, min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500 } };
+  hass.states["light.study_s2"] = { state: "off", attributes: { supported_color_modes: ["color_temp"], min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500 } };
+  hass.states["light.study_desk"] = { state: "off", attributes: { supported_color_modes: ["brightness"] } };
+  hass.states["light.uh_study_spots"] = { state: "on", attributes: { supported_color_modes: ["color_temp"], brightness: 180, color_temp_kelvin: 4000, min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500 } };
+  const lgDevs = [
+    { did: "l_s1", name: "书房射灯1", room: "书房", model: "lemesh.light.wy0c15", protocol: "cloud_http", online: true, paths: [], entities: [{ entity_id: "light.study_s1", platform: "light", name: "书房射灯1", primary: true }] },
+    { did: "l_s2", name: "书房射灯2", room: "书房", model: "lemesh.light.wy0c15", protocol: "cloud_http", online: true, paths: [], entities: [{ entity_id: "light.study_s2", platform: "light", name: "书房射灯2", primary: true }] },
+    { did: "l_desk", name: "右台灯", room: "书房", model: "yeelink.light.mbulb3", protocol: "cloud_http", online: true, paths: [], entities: [{ entity_id: "light.study_desk", platform: "light", name: "右台灯", primary: true }] },
+    {
+      did: "group.uh_study_spots", name: "书房射灯组", room: "书房", model: "unihome.light.group", protocol: "light_group", category: "light", online: true,
+      paths: [{ name: "light_group", kind: "local", available: true }],
+      group_members: ["l_s1", "l_s2"],
+      light_group_id: "study_spots",
+      light_group_entities: ["light.study_s1", "light.study_s2"],
+      entities: [{ entity_id: "light.uh_study_spots", platform: "light", name: "书房射灯组", primary: true, attributes: { entity_id: ["light.study_s1", "light.study_s2"] } }],
+    },
+    {
+      did: "lock_door_1", name: "入户门锁", room: "走廊", model: "xiaomi.lock.s1", protocol: "ble", category: "lock", online: true,
+      lock_camera_eid: "camera.door_cateye", paths: [],
+      entities: [{ entity_id: "lock.door_1", platform: "lock", name: "入户门锁", primary: true }],
+    },
+  ];
+  el._setDevices({ devices: lgDevs, rooms: ["书房", "走廊"] });
+  Object.assign(el._s, { home: "", room: "", page: "devices", q: "", loc: "", cat: "", online: "" });
+  el._setDevPrefs({ dh: "", lg: 1, hs: 0, ro: [] });
+  const visAfterLg = el._filteredDevices().map((x) => x.did);
+  assert.ok(visAfterLg.includes("group.uh_study_spots"), "light group visible when lg=1");
+  assert.ok(visAfterLg.includes("l_desk"), "ungrouped desk lamp in same room stays visible when group has explicit members");
+  assert.ok(!visAfterLg.includes("l_s1") && !visAfterLg.includes("l_s2"), "explicit member lights hidden when lg=1");
+
+  const lockDlgHtml = Dev.renderDeviceDialog({
+    dev: lgDevs[4], panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+    localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+    lang: "zh", tab: "control", draft: {}, busy: new Set(),
+  });
+  assert.match(lockDlgHtml, /\/api\/camera_proxy\/camera\.door_cateye\?token=tok_abc_123(?:&amp;|&)t=/);
+
+  const prefsLgHtml = Dev.renderDevicePrefsDialog({ panel: el, esc: P.esc, icon: P.icon, lang: "zh" });
+  assert.match(prefsLgHtml, /灯组配置与管理/);
+  assert.match(prefsLgHtml, /书房射灯组/);
+  assert.match(prefsLgHtml, /lg_room_quick/);
+
+  const lgCtrlHtml = Dev.renderDeviceDialog({
+    dev: lgDevs[3], panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+    localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+    lang: "zh", tab: "control", draft: {}, busy: new Set(),
+  });
+  assert.match(lgCtrlHtml, /组内成员灯具快捷控制 \(2\)/);
+
+  const lgWsCalls = [];
+  hass.connection.sendMessagePromise = async (m) => {
+    lgWsCalls.push(m);
+    if (m.type === "unihome/light_group_save") return { ok: true, did: "group.uh_study", group: { id: "study", ...m } };
+    if (m.type === "unihome/devices") return { devices: lgDevs, rooms: ["书房", "走廊"] };
+    return { ok: true };
+  };
+  try {
+    await Dev.handleAction({ fn: "lg_room_quick", ds: { room: "书房" }, panel: el });
+    assert.equal(el._s.lazyDraft.device.lg_name, "书房灯组");
+    assert.equal(el._s.lazyDraft.device.lg_selected.length, 3);
+    await Dev.handleAction({ fn: "lg_save", ds: {}, panel: el });
+    assert.ok(lgWsCalls.some((m) => m.type === "unihome/light_group_save" && m.entities.length === 3));
+  } finally {
+    hass.connection.sendMessagePromise = origDevState.ws;
+    el._setDevices({ devices: origDevState.devs, rooms: origDevState.rooms });
+    el._setDevPrefs(origDevState.dp);
+    Object.assign(el._s, { page: origDevState.page, sub: origDevState.sub, q: origDevState.q, loc: origDevState.loc, cat: origDevState.cat, online: origDevState.online, devCfg: origDevState.devCfg, devDid: origDevState.devDid });
+    if (el._s.lazyDraft) el._s.lazyDraft.device = origDevState.lazy;
+  }
 }
 
 console.log("panel smoke ok");

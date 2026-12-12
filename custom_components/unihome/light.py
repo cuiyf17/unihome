@@ -260,4 +260,17 @@ class UniHomeLight(UniHomeEntity, LightEntity):
         await self.async_set_roles(values)
 
 
-async_setup_entry = make_platform_setup("light", UniHomeLight, esphome=True)
+async def _async_setup_light_groups(_hass: Any, entry: Any, async_add_entities: Any) -> None:
+    """Attach the dynamic local light group platform adder to ``rt.light_groups``."""
+    rt = getattr(entry, "runtime_data", None)
+    lg = getattr(rt, "light_groups", None) if rt is not None else None
+    if lg is not None:
+        lg.attach_light_platform(async_add_entities)
+
+
+async_setup_entry = make_platform_setup(
+    "light",
+    UniHomeLight,
+    esphome=True,
+    post_setup=_async_setup_light_groups,
+)
