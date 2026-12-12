@@ -146,6 +146,20 @@ def _prune_stale_entries(mapping: dict[tuple[str, str], Any], cutoff: float, *, 
         mapping.pop(next(iter(mapping)))
 
 
+def _find_cccd_handle(ch: Any) -> int:
+    """Resolve the 0x2902 CCCD handle from ``cccd_handle`` or GATT descriptors."""
+    direct = int(getattr(ch, "cccd_handle", 0) or 0)
+    if direct > 0:
+        return direct
+    for desc in getattr(ch, "descriptors", None) or ():
+        uuid = str(getattr(desc, "uuid", "") or "").strip().lower()
+        if uuid.startswith("00002902-") or uuid in ("2902", "0x2902"):
+            handle = int(getattr(desc, "handle", 0) or 0)
+            if handle > 0:
+                return handle
+    return 0
+
+
 def _is_stale_gatt_connect_error(exc: Exception, client: Any) -> bool:
     """Return True when a BLE connect failure indicates HCI ``0x3E`` or a stale/refused session."""
     code = int(getattr(exc, "error_code", 0) or getattr(client, "last_ble_error", 0) or 0)
@@ -1562,7 +1576,9 @@ class EspHomeProxyPool:
             return
         self._running = True
         if self._adv_unsub is None:
-            self._adv_unsub = self.adapter.add_adv_listener(self._on_adapter_adv)
+            self._adv_unsub = self.adapter.add_adv_listener(self._on_adapter_adv, relevant_only=True)
+        if self._mesh_unsub is None:
+            self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
         for key, cfg in list(self._configs.items()):
             if key not in self._shared_nodes and (key not in self._tasks or self._tasks[key].done()):
                 self._tasks[key] = asyncio.create_task(self._proxy_runner(cfg), name=f"mesh-proxy-{key}")
@@ -1614,6 +1630,8 @@ class EspHomeProxyPool:
                     await cl.ble_disconnect(sess.ble_addr_int)
         for k, cl in self._clients.items():
             self._snapshot_client_rtt(k, cl)
+        for nid in list(self._shared_nodes):
+            self._unbind_shared_node(nid)
         clients = list(self._clients.values())
         self._clients.clear()
         self._shared_nodes.clear()
@@ -1792,12 +1810,7 @@ class EspHomeProxyPool:
             h.observe_rssi(adv.rssi)
             if adv.mac:
                 norm_mac = adv.mac.strip().upper()
-                if (
-                    adv.mesh_proxy is not None
-                    or adv.mibeacon is not None
-                    or norm_mac in self._device_proxy_rssi
-                    or norm_mac in self._tracked_macs()
-                ):
+                if norm_mac in self._device_proxy_rssi or norm_mac in self._tracked_macs():
                     self.observe_device_rssi(norm_mac, snode, adv.rssi, now=now)
         mesh_proxy = adv.mesh_proxy
         nearby_entry: _NearbyProxy | None = None
@@ -2228,7 +2241,7 @@ class EspHomeProxyPool:
                                 h_in = int(getattr(ch, "handle", 0))
                             elif cu == GATT_PROXY_DATA_OUT_UUID:
                                 h_out = int(getattr(ch, "handle", 0))
-                                cccd_out = int(getattr(ch, "cccd_handle", 0) or 0)
+                                cccd_out = _find_cccd_handle(ch)
             if not h_in or not h_out:
                 self.last_gatt_error = f"{cand.ble_mac} missing 0x1828/0x2ADD/0x2ADE"
                 with contextlib.suppress(Exception):
@@ -2322,7 +2335,9 @@ class EspHomeProxyPool:
             deadline = time.monotonic() + max(5.0, float(timeout))
             health = self._health_for(cand.proxy_key)
             cached = self._gatt_handle_cache.get(cand.ble_mac)
-            can_use_cache = bool(cached is not None and getattr(client, "supports_remote_caching", False))
+            can_use_cache = bool(
+                cached is not None and getattr(client, "supports_remote_caching", False) and cached[2] > 0
+            )
             try:
                 async def _retry_stale(exc: EspHomeApiError) -> bool:
                     if (

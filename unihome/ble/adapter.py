@@ -158,6 +158,7 @@ class MeshNode:
     formats: dict[tuple[int, int], str] = field(default_factory=dict)  # (siid, piid) -> MIoT format
     ele_num: int = 1
     category: str = ""
+    mac: str = ""
 
 
 @dataclass(slots=True)
@@ -363,6 +364,9 @@ class BleAdapter:
                 if len(self._proxy_obs) >= _MAX_DEVS:
                     self._proxy_obs.pop(next(iter(self._proxy_obs)))
                 table = {}
+                self._proxy_obs[key] = table
+            else:
+                del self._proxy_obs[key]
                 self._proxy_obs[key] = table
         obs = table.get(source_node)
         if obs is None:
@@ -1109,16 +1113,22 @@ class BleAdapter:
                 self.stats["unknown_device"] += 1
                 continue
             elem_idx = self._mesh_elem_idx.get(m.src, 0)
-            obs_key = adv_mac or node.did
-            if adv_mac:
-                nmac = try_normalize_mac(adv_mac)
-                if nmac:
-                    self._unknown_seen.pop(nmac, None)
-            elif getattr(node, "mac", ""):
-                nmac = try_normalize_mac(node.mac)
-                if nmac:
-                    self._unknown_seen.pop(nmac, None)
-            self._record_proxy_obs(obs_key, source_node, rssi, ttl=m.ttl, won_dedup=True)
+            node_mac = try_normalize_mac(getattr(node, "mac", "")) if getattr(node, "mac", "") else ""
+            rx_mac = try_normalize_mac(adv_mac) if adv_mac else ""
+            if rx_mac:
+                self._unknown_seen.pop(rx_mac, None)
+            if node_mac:
+                self._unknown_seen.pop(node_mac, None)
+            if node_mac:
+                obs_key = node_mac if rx_mac == node_mac else node.did
+            elif rx_mac and m.ttl >= 5:
+                obs_key = rx_mac
+            else:
+                obs_key = node.did
+            if not rx_mac or (node_mac and rx_mac == node_mac) or m.ttl >= 5:
+                self._record_proxy_obs(obs_key, source_node, rssi, ttl=m.ttl, won_dedup=True)
+                if node_mac and obs_key != node.did:
+                    self._record_proxy_obs(node.did, source_node, rssi, ttl=m.ttl, won_dedup=True)
             n += self._publish_mesh(node, m, source, elem_idx=elem_idx)
         return n
 

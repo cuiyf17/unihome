@@ -666,6 +666,8 @@ class SgccHub:
 
     def account_records(self) -> dict[str, dict[str, Any]]:
         """Return non-redacted per-account snapshots keyed by account ID for HA sensor entities."""
+        if self._store_obj is None and not (self._dir / "history.json").is_file():
+            return {}
         override = str(self._cfg().get("tariff_override") or "")
         return {uid: self._build_account_record(uid, override) for uid in self._store.list_account_ids()}
 

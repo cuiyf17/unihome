@@ -158,6 +158,7 @@ class GreeLanClient:
     """Async UDP client handling Gree V1/V2 scan, bind, adaptive probe, status, and commands."""
 
     __slots__ = (
+        "_connect_lock",
         "_lock",
         "_proto",
         "_transport",
@@ -200,6 +201,7 @@ class GreeLanClient:
         self.initial_statuses: dict[str, dict[str, Any]] = {}
 
         self._lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._transport: asyncio.DatagramTransport | None = None
         self._proto: SingleWaiterDatagramProtocol | None = None
 
@@ -323,7 +325,9 @@ class GreeLanClient:
     async def discover_sub_devices(self) -> list[GreeSubDevice]:
         """Fetch paginated ``subDev`` list for gateways with ``subCnt > 0`` or gateway ``mid``."""
         if self.cipher is None or not self.bound:
-            await self.bind()
+            async with self._connect_lock:
+                if self.cipher is None or not self.bound:
+                    await self.bind()
         assert self.cipher is not None
         collected: list[GreeSubDevice] = []
         seen_macs: set[str] = set()
@@ -359,7 +363,9 @@ class GreeLanClient:
         parent_mac: str | None = None,
     ) -> dict[str, Any]:
         if self.cipher is None or not self.bound:
-            await self.bind()
+            async with self._connect_lock:
+                if self.cipher is None or not self.bound:
+                    await self.bind()
         assert self.cipher is not None
         pkt = build_status_packet(target_mac, cols, self.cipher, parent_mac=parent_mac)
         _outer, inner, _ = await self._exchange(pkt, cipher=self.cipher, expect_types={"dat"})
@@ -451,7 +457,9 @@ class GreeLanClient:
     ) -> dict[str, Any]:
         """Send an encrypted ``cmd`` write packet (including ``sub`` for sub-units)."""
         if self.cipher is None or not self.bound:
-            await self.bind()
+            async with self._connect_lock:
+                if self.cipher is None or not self.bound:
+                    await self.bind()
         assert self.cipher is not None
         sub = norm_mac_compact(sub_mac).lower() if sub_mac else None
         if sub == self.mac:

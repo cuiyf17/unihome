@@ -136,6 +136,8 @@ class HaierAccountManager:
         self._loaded = False
         self._creds: HaierCredentials | None = None
         self._locks: dict[str, asyncio.Lock] = {}
+        self._cloud_client_session: Any = None
+        self._cloud_client: HaierCloudClient | None = None
 
     def _cache_bucket(self) -> dict[str, Any]:
         return self.hass.data.setdefault(DOMAIN, {}).setdefault("_haier_account", {})
@@ -148,7 +150,10 @@ class HaierAccountManager:
             from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
             session = async_get_clientsession(self.hass)
-        return HaierCloudClient(session)
+        if self._cloud_client is None or self._cloud_client_session is not session:
+            self._cloud_client_session = session
+            self._cloud_client = HaierCloudClient(session)
+        return self._cloud_client
 
     async def async_load(self) -> HaierCredentials:
         eid = str(getattr(self.entry, "entry_id", DOMAIN))
@@ -429,14 +434,21 @@ class HaierAccountManager:
         """Discover Haier LAN appliances, fetch cloud inventory + localKeys, and update config."""
         creds = await self.async_load()
         client = self._client()
-        lan_found = await async_udiscovery_sweep(timeout=timeout)
-        cloud_devs = []
-        if creds.has_auth:
+
+        async def _fetch_cloud() -> list[Any]:
+            nonlocal creds
+            if not creds.has_auth:
+                return []
             _tok, upd, changed = await client.ensure_access_token(creds)
             if changed:
                 await self._save_creds(upd)
                 creds = upd
-            cloud_devs = await client.list_devices(creds)
+            return await client.list_devices(creds)
+
+        lan_found, cloud_devs = await asyncio.gather(
+            async_udiscovery_sweep(timeout=timeout),
+            _fetch_cloud(),
+        )
 
         cur = dict((self.entry.options or {}).get("haier") or {})
         devs = [dict(d) for d in (cur.get("devices") or ()) if isinstance(d, Mapping)]
@@ -457,7 +469,12 @@ class HaierAccountManager:
         lan_by_id = {_norm_did(i.device_id): i for i in lan_found if i.device_id}
 
         rt_obj = rt or getattr(self.entry, "runtime_data", None)
+        will_reload = bool(
+            (devs or cur)
+            and getattr(self.entry, "options", None) is not None
+        )
         all_ids: list[str] = list(dict.fromkeys([*lan_by_id.keys(), *cloud_by_id.keys()]))
+        pending_enrich: list[tuple[str, dict[str, Any], Any]] = []
         for did in all_ids:
             lan = lan_by_id.get(did)
             cld = cloud_by_id.get(did)
@@ -488,35 +505,45 @@ class HaierAccountManager:
                         rec["name"] = cld.name
                     if cld.model:
                         rec["model"] = cld.model
+            pending_enrich.append((did, rec, cld))
 
-            if refresh_keys and creds.has_auth and did:
-                try:
-                    new_key, new_vers = await client.fetch_local_key(creds, did)
-                    rec["key"] = new_key
-                    if new_vers is not None:
-                        rec["localkey_version"] = int(new_vers)
-                except Exception as err:
-                    _LOG.debug("Haier localKey fetch failed: %s", type(err).__name__)
-            eff_model = (cld.model if (cld is not None and cld.model) else str(rec.get("model") or "")).strip()
-            eff_title = (cld.name if (cld is not None and cld.name) else str(rec.get("name") or eff_model)).strip()
-            if eff_model and eff_model != "LHPA200-1.0HU1" and creds.has_auth and did and (eff_model not in HAIER_PROFILES or refresh_keys):
-                fetch_dm = getattr(client, "fetch_digital_model", None)
-                if callable(fetch_dm):
-                    with contextlib.suppress(Exception):
-                        raw_dm = await fetch_dm(creds, did)
-                        if raw_dm:
-                            register_profile(
-                                profile_from_digital_model(eff_model, eff_title or eff_model, raw_dm)
-                            )
-                            await self.async_save_digital_model(eff_model, eff_title or eff_model, raw_dm)
-                            if rt_obj is not None and hasattr(self.hass, "async_create_task"):
-                                self.hass.async_create_task(
-                                    async_apply_live_haier_profile(
-                                        rt_obj, eff_model, raw_did=did
-                                    )
+        sem = asyncio.Semaphore(4)
+        pending_dm_profiles: list[tuple[str, str]] = []
+
+        async def _enrich_one(did: str, rec: dict[str, Any], cld: Any) -> None:
+            async with sem:
+                if refresh_keys and creds.has_auth and did:
+                    try:
+                        new_key, new_vers = await client.fetch_local_key(creds, did)
+                        rec["key"] = new_key
+                        if new_vers is not None:
+                            rec["localkey_version"] = int(new_vers)
+                    except Exception as err:
+                        _LOG.debug("Haier localKey fetch failed: %s", type(err).__name__)
+                eff_model = (cld.model if (cld is not None and cld.model) else str(rec.get("model") or "")).strip()
+                eff_title = (cld.name if (cld is not None and cld.name) else str(rec.get("name") or eff_model)).strip()
+                if eff_model and eff_model != "LHPA200-1.0HU1" and creds.has_auth and did and (eff_model not in HAIER_PROFILES or refresh_keys):
+                    fetch_dm = getattr(client, "fetch_digital_model", None)
+                    if callable(fetch_dm):
+                        with contextlib.suppress(Exception):
+                            raw_dm = await fetch_dm(creds, did)
+                            if raw_dm:
+                                register_profile(
+                                    profile_from_digital_model(eff_model, eff_title or eff_model, raw_dm)
                                 )
+                                await self.async_save_digital_model(eff_model, eff_title or eff_model, raw_dm)
+                                pending_dm_profiles.append((eff_model, did))
+
+        if pending_enrich:
+            await asyncio.gather(*(_enrich_one(d_id, rec, cld) for d_id, rec, cld in pending_enrich))
 
         saved = {"enabled": bool(cur.get("enabled", False) or devs), "devices": devs}
+        will_reload = saved != cur and bool(cur or devs)
+        if pending_dm_profiles and not will_reload and rt_obj is not None and hasattr(self.hass, "async_create_task"):
+            for eff_model, dm_did in pending_dm_profiles:
+                self.hass.async_create_task(
+                    async_apply_live_haier_profile(rt_obj, eff_model, raw_did=dm_did)
+                )
         if rt_obj is not None:
             transports = getattr(getattr(rt_obj, "stack", None), "transports", None) or ()
             for d in devs:
@@ -531,7 +558,7 @@ class HaierAccountManager:
                     upd = getattr(tr, "hot_update_key", None)
                     if callable(upd):
                         upd(ident, key_val, vers_val)
-        if saved != cur and (cur or devs):
+        if will_reload:
             update_entry_options(self.hass, self.entry, haier=saved)
         return {
             "ok": True,

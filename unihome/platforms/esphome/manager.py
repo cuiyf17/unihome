@@ -1051,6 +1051,8 @@ class EspHomeManager:
         if not self._persistent:
             return []
         self._persistent_started = True
+        if not self._nodes:
+            return []
         started: list[str] = []
         rl_cls = self._resolve_reconnect_logic_cls()
         for node_id, rt in list(self._nodes.items()):

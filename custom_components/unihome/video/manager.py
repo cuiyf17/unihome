@@ -269,6 +269,8 @@ class VideoManager:
         self._g2h_auto_heal_tasks: dict[str, asyncio.Task[None]] = {}
         self._g2h_auto_heal_cooldown: dict[str, float] = {}
         self._last_reg_sync_sig: tuple[Any, ...] | None = None
+        self._initial_scan_handle: asyncio.TimerHandle | None = None
+        self._initial_scan_task: asyncio.Task[None] | None = None
 
     def config(self) -> dict[str, Any]:
         return normalize_video_options(self.runtime.option("video"))
@@ -279,11 +281,18 @@ class VideoManager:
         self._started = True
         self.supervisor.attach_stop_listener()
         self._try_register_provider()
-        if self.hass is not None:
-            spawn = getattr(self.hass, "async_create_task", None)
-            if callable(spawn):
-                with contextlib.suppress(Exception):
-                    spawn(self._async_initial_scan())
+        if self.hass is not None and self.config().get("sources"):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                def _kick() -> None:
+                    self._initial_scan_handle = None
+                    if self._started and not getattr(self.runtime, "_stopped", False):
+                        self._initial_scan_task = asyncio.create_task(self._async_initial_scan())
+
+                self._initial_scan_handle = loop.call_later(0.05, _kick)
 
     async def _async_initial_scan(self) -> None:
         with contextlib.suppress(Exception):
@@ -315,10 +324,21 @@ class VideoManager:
             _LOG.debug("deferred WebRTC provider registration (%s)", type(err).__name__)
 
     async def async_stop(self) -> None:
+        if self._initial_scan_handle is not None:
+            self._initial_scan_handle.cancel()
+            self._initial_scan_handle = None
+        scan_task, self._initial_scan_task = self._initial_scan_task, None
+        if scan_task is not None:
+            if not scan_task.done():
+                scan_task.cancel()
+            with contextlib.suppress(BaseException):
+                await scan_task
         unsub, self._provider_unsub = self._provider_unsub, None
         if callable(unsub):
             with contextlib.suppress(Exception):
                 unsub()
+        if self.provider is not None:
+            await self.provider.async_close_all_sessions()
         await self.supervisor.async_stop()
         await self.xiaomi.async_close()
         self._direct_entities.clear()
@@ -1556,6 +1576,8 @@ class VideoManager:
         sources = dict(cfg["sources"])
 
         if action == "hibernate":
+            if self.provider is not None:
+                await self.provider.async_close_all_sessions()
             await self.supervisor.async_stop()
             return {"ok": True, "video": await self.async_build_panel_summary()}
 

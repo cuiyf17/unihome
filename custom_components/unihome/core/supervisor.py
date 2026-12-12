@@ -521,6 +521,11 @@ class ReadScheduler:
         for h in self._stagger_handles:
             h.cancel()
         self._stagger_handles.clear()
+        for w in tuple(self._workers):
+            cancel = getattr(w, "cancel", None)
+            if callable(cancel):
+                cancel()
+        self._workers.clear()
 
 
 # ---------------------------------------------------------------------- events
@@ -863,7 +868,6 @@ class Supervisor:
             self.watch.all_up()
             and not reads._pending
             and not reads._pending_boot
-            and not getattr(reads, "_stagger_handles", None)
         )
         self._quiet = self._quiet + 1 if quiet else 0
         if self._quiet < CALM_AFTER:

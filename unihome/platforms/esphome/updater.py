@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from unihome.net.engine import kill_process
+from unihome.net.engine import kill_process, validate_host
 
 from .manager import is_fake_ip
 
@@ -294,7 +294,7 @@ def _pip_upgrade_cmd(py_exe: str, *pkgs: str, no_build_isolation: bool = False) 
 
 def _ota_checks(path: Path, cli_path: str | None) -> tuple[bool, str | None]:
     """Whether the YAML file exists and the CLI to run it with (the CLI is only looked up when it does)."""
-    if not path.is_file():
+    if path.is_symlink() or path.name.lower() in ("secrets.yaml", "secrets.yml") or not path.is_file():
         return False, None
     return True, cli_path or find_esphome_cli()
 
@@ -335,18 +335,26 @@ async def ota_update_node(
 
     cmd = [exe, "run", str(p), "--no-logs"]
     clean_host = str(host or "").strip()
-    valid_host = clean_host if clean_host and not is_fake_ip(clean_host) else ""
+    valid_host = ""
+    if clean_host and not is_fake_ip(clean_host):
+        try:
+            valid_host = validate_host(clean_host)
+        except ValueError:
+            return {"ok": False, "error": "Invalid host"}
     if valid_host:
         cmd.extend(["--device", valid_host])
 
     rc, out, err = await _run_exec(cmd, timeout_s=timeout_s)
-    combined = "\n".join(part for part in (out, err) if part)
+    from .config_manager import _redact_yaml_output
+
+    combined = _redact_yaml_output("\n".join(part for part in (out, err) if part))
     tail = _tail_lines(combined, 40)
     if rc != 0:
+        last_err = _redact_yaml_output(err.splitlines()[-1]) if err else f"esphome run exited with code {rc}"
         return {
             "ok": False,
             "returncode": rc,
-            "error": err.splitlines()[-1] if err else f"esphome run exited with code {rc}",
+            "error": last_err,
             "output": tail,
         }
     return {

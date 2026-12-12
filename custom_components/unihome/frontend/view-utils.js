@@ -473,7 +473,10 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     onState?.("error", "RTCPeerConnection unavailable");
     return;
   }
+  panel._stopRtc = stopAllHaWebRtc;
   const getVideoEl = typeof videoElOrGetter === "function" ? videoElOrGetter : () => videoElOrGetter;
+  const pre = { key, closed: false };
+  _ACTIVE_RTC.set(key, pre);
   const stream = typeof MediaStream !== "undefined"
     ? new MediaStream()
     : { _tracks: [], getTracks() { return this._tracks; }, addTrack(t) { this._tracks.push(t); } };
@@ -487,6 +490,12 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
       if (res && res.configuration) rtcCfg = res.configuration;
       _RTC_CFG_CACHE.set(entityId, rtcCfg);
     } catch { /* proceed with default ICE configuration */ }
+  }
+  if (pre.closed || _ACTIVE_RTC.get(key) !== pre) return;
+  const curStartEl = getVideoEl();
+  if (curStartEl && curStartEl.isConnected === false) {
+    if (_ACTIVE_RTC.get(key) === pre) _ACTIVE_RTC.delete(key);
+    return;
   }
 
   const muted = opts.muted !== false;

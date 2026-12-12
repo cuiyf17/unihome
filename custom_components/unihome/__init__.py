@@ -235,6 +235,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             raise ConfigEntryNotReady(f"UniHome settings are invalid: {e}") from e
 
         rt = rt_mod.UniHomeRuntime(hass, entry, stack, bus, account=account)
+        rt.applied_mode = options[CONF_MODE]
         rt.start()
         entry.runtime_data = rt
         try:
@@ -369,53 +370,87 @@ async def _ensure_ai_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: A
         await hass.config_entries.async_forward_entry_setups(entry, todo)
 
 
-async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
-    rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
-    if rt is not None and _canonical_stack_options(entry.options) == _canonical_stack_options(rt.applied_options):
-        prev_opts, rt.applied_options = rt.applied_options, dict(entry.options)
-        if (prev_opts.get("ble_bindkeys") or prev_opts.get("bindkeys")) != (
-            entry.options.get("ble_bindkeys") or entry.options.get("bindkeys")
-        ):
-            rt.invalidate_ble_cache()
-        rt.apply_pins()          # live changes (pins, import filters, display): no stack rebuild
-        await rt.async_apply_filters()
-        await rt.async_apply_display(prev_opts)
-        if entry.options.get("auto_enable_switch_flex_mode") and not prev_opts.get("auto_enable_switch_flex_mode"):
-            rt.schedule_switch_flex_mode(force=True)
-        rt.apply_ble_discovery_options()
-        if entry.options.get("ble_auto_discover_join", True) and not prev_opts.get("ble_auto_discover_join", True):
-            rt.schedule_ble_mesh_discover_join()
-        if entry.options.get("auto_assign_ble_mesh_room", True) and not prev_opts.get("auto_assign_ble_mesh_room", True):
-            rt.schedule_ble_mesh_room_assign()
-        if entry.options.get("ble_mesh_reset_self_heal", True):
-            rt.start_ble_mesh_self_heal_watchdog()
-        else:
-            rt.stop_ble_mesh_self_heal_watchdog()
-        if entry.options.get("ble_ssh_proxies") != prev_opts.get("ble_ssh_proxies"):
-            rt._spawn(rt.async_reload_router_ble_proxies(entry.options.get("ble_ssh_proxies")))
-        lg_mgr = getattr(rt, "light_groups", None)
-        if lg_mgr is not None:
-            apply_lg = getattr(lg_mgr, "apply_options_if_needed", None)
-            if callable(apply_lg):
-                apply_lg()
-            else:
-                lg_mgr.apply_options()
-        video = getattr(rt, "video", None)
-        if video is not None:
-            video.apply_options()
-        ai = _attached_ai(rt)
-        if ai is not None:
-            ai.apply_options()
-            await _ensure_ai_agent(hass, entry, rt)
-        elif isinstance(entry.options.get("ai"), Mapping) and entry.options["ai"].get("enabled"):
-            if getattr(rt, "ai", None) is not None:
-                await _ensure_ai_agent(hass, entry, rt)
-        return
+def _reload_lock_for(hass: HomeAssistant, _entry_id: str = "") -> asyncio.Lock:
     dom = hass.data.setdefault(DOMAIN, {})
     lock = dom.get("_reload_lock")
     if not isinstance(lock, asyncio.Lock):
         lock = dom["_reload_lock"] = asyncio.Lock()
+    return lock
+
+
+async def async_locked_reload(hass: HomeAssistant, entry_id: str) -> None:
+    """Serialize config-entry reloads across options listeners and WS handlers."""
+    async with _reload_lock_for(hass, entry_id):
+        get_entry = getattr(hass.config_entries, "async_get_entry", None)
+        if callable(get_entry) and get_entry(entry_id) is None:
+            return
+        await hass.config_entries.async_reload(entry_id)
+
+
+def _can_apply_options_live(entry: UniHomeConfigEntry) -> bool:
+    rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
+    cur_mode = entry.data.get(CONF_MODE, MODE_LOCAL)
+    return bool(
+        rt is not None
+        and cur_mode == getattr(rt, "applied_mode", cur_mode)
+        and _canonical_stack_options(entry.options) == _canonical_stack_options(rt.applied_options)
+    )
+
+
+async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
+    rt: UniHomeRuntime = entry.runtime_data  # type: ignore[assignment]
+    prev_opts, rt.applied_options = rt.applied_options, dict(entry.options)
+    if (prev_opts.get("ble_bindkeys") or prev_opts.get("bindkeys")) != (
+        entry.options.get("ble_bindkeys") or entry.options.get("bindkeys")
+    ):
+        rt.invalidate_ble_cache()
+    rt.apply_pins()          # live changes (pins, import filters, display): no stack rebuild
+    await rt.async_apply_filters()
+    await rt.async_apply_display(prev_opts)
+    if entry.options.get("auto_enable_switch_flex_mode") and not prev_opts.get("auto_enable_switch_flex_mode"):
+        rt.schedule_switch_flex_mode(force=True)
+    rt.apply_ble_discovery_options()
+    if entry.options.get("ble_auto_discover_join", True) and not prev_opts.get("ble_auto_discover_join", True):
+        rt.schedule_ble_mesh_discover_join()
+    if entry.options.get("auto_assign_ble_mesh_room", True) and not prev_opts.get("auto_assign_ble_mesh_room", True):
+        rt.schedule_ble_mesh_room_assign()
+    if entry.options.get("ble_mesh_reset_self_heal", True):
+        rt.start_ble_mesh_self_heal_watchdog()
+    else:
+        rt.stop_ble_mesh_self_heal_watchdog()
+    if entry.options.get("ble_ssh_proxies") != prev_opts.get("ble_ssh_proxies"):
+        rt._spawn(rt.async_reload_router_ble_proxies(entry.options.get("ble_ssh_proxies")))
+    lg_mgr = getattr(rt, "light_groups", None)
+    if lg_mgr is not None:
+        apply_lg = getattr(lg_mgr, "apply_options_if_needed", None)
+        if callable(apply_lg):
+            apply_lg()
+        else:
+            lg_mgr.apply_options()
+    video = getattr(rt, "video", None)
+    if video is not None:
+        video.apply_options()
+    ai = _attached_ai(rt)
+    if ai is not None:
+        ai.apply_options()
+        await _ensure_ai_agent(hass, entry, rt)
+    elif isinstance(entry.options.get("ai"), Mapping) and entry.options["ai"].get("enabled"):
+        if getattr(rt, "ai", None) is not None:
+            await _ensure_ai_agent(hass, entry, rt)
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
+    lock = _reload_lock_for(hass, entry.entry_id)
+    if not lock.locked() and _can_apply_options_live(entry):
+        await _apply_live_options(hass, entry)
+        return
     async with lock:
+        get_entry = getattr(hass.config_entries, "async_get_entry", None)
+        if callable(get_entry) and get_entry(entry.entry_id) is None:
+            return
+        if _can_apply_options_live(entry):
+            await _apply_live_options(hass, entry)
+            return
         await hass.config_entries.async_reload(entry.entry_id)
 
 

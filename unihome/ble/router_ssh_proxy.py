@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from unihome.ble.ad import Advertisement, has_relevant_ble_ad, parse_ad_structures
+from unihome.ble.ad import Advertisement, has_relevant_ble_ad, mac_from_int, parse_ad_structures
 from unihome.net.engine import finish_cleanup, kill_process, validate_host
 from unihome.transports.central_mips.ssh_bridge import (
     CentralSshConfig,
@@ -87,9 +87,10 @@ def parse_hci_le_adv_reports(
             rssi_byte = mv[off + 9 + data_len]
             rssi = rssi_byte - 256 if rssi_byte >= 128 else rssi_byte
             if data_len > 0 and rssi != 127:
-                raw_data = bytes(mv[off + 9 : off + 9 + data_len])
-                if not filter_relevant or has_relevant_ble_ad(raw_data):
-                    mac = bytes(mv[off + 2 : off + 8])[::-1].hex(":").upper()
+                ad_mv = mv[off + 9 : off + 9 + data_len]
+                if not filter_relevant or has_relevant_ble_ad(ad_mv):
+                    raw_data = bytes(ad_mv)
+                    mac = mac_from_int(int.from_bytes(mv[off + 2 : off + 8], "little"))
                     out.append(
                         parse_ad_structures(
                             mac,
@@ -116,9 +117,10 @@ def parse_hci_le_adv_reports(
             if end > n:
                 break
             if data_len > 0 and rssi != 127:
-                raw_data = bytes(mv[off + 24 : off + 24 + data_len])
-                if not filter_relevant or has_relevant_ble_ad(raw_data):
-                    mac = bytes(mv[off + 3 : off + 9])[::-1].hex(":").upper()
+                ad_mv = mv[off + 24 : off + 24 + data_len]
+                if not filter_relevant or has_relevant_ble_ad(ad_mv):
+                    raw_data = bytes(ad_mv)
+                    mac = mac_from_int(int.from_bytes(mv[off + 3 : off + 9], "little"))
                     out.append(
                         parse_ad_structures(
                             mac,
@@ -863,7 +865,7 @@ async def _exec_ssh_cmd(
     try:
         out, err = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError):
-        await kill_process(proc)
+        await finish_cleanup(kill_process(proc))
         raise
     return proc.returncode or 0, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
@@ -1345,6 +1347,9 @@ class RouterBleProxyManager:
                 to_stop.append((old, do_restore))
             else:
                 self._clients[pid].config = cfg
+        pending = [t for t in tuple(self._stop_tasks) if not t.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         for old, do_restore in to_stop:
             await old.stop(restore_router=do_restore)
 
@@ -1375,6 +1380,12 @@ class RouterBleProxyManager:
 
     async def stop(self, *, restore_router: bool = False) -> None:
         self._running = False
+        pending = [t for t in tuple(self._stop_tasks) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._stop_tasks.clear()
         clients = list(self._clients.values())
         self._clients.clear()
         if clients:

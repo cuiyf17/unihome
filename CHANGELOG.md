@@ -5,6 +5,19 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.3.8] - 2026-12-13
+
+### Added
+- **Light Group Joint On/Off Sync (`sync_on_off`) & HA Group-Only Exposure (`hide_members`) (`core/light_groups.py`, `ws/panel.py`, `frontend/device-view.js`)**: Automatically detect and reconcile split on/off member states caused by flex-switch (`灵动开关`) bounces after a `0.85s` debounce using group command target / majority / prior-consensus tie-breaking (ignoring offline members and capping at 2 retries + `15s` cooldown), and optionally hide group members (plus dedicated single-lamp sibling entities) via `RegistryEntryHider.INTEGRATION` + `exposed_entities` unexposure while preserving ungrouped multi-gang switch channels, `RegistryEntryHider.USER`, and active member controllability.
+
+### Fixed
+- **Light Group Editor, Runtime Lifecycle & Reload Serialization (`__init__.py`, `runtime.py`, `entity.py`, `core/cloud.py`, `core/supervisor.py`, `ws/common.py`, `ws/cloud.py`)**: Fix in-place device-dialog draft initialization for existing `group.uh_*` light groups, return `Task` from `UniHomeRuntime._spawn` so `ReadScheduler` tracks workers and cancels cleanly, flush armed `async_delay_save` snapshots in `CloudAccountManager.async_close`, unify `get_device_by_did` across HA `2026.9+` registries, preserve merged HA appliance fallback paths on 250ms route delta pushes, and serialize config-entry reloads under `_reload_lock` with `applied_mode` checks.
+- **BLE Mesh GATT, SIG Lighting & Router Proxy Fixes (`unihome/ble/mesh.py`, `adapter.py`, `router_ssh_proxy.py`, `transports/esphome_mesh/pool.py`, `transport.py`)**: Resolve `0x2902` CCCD handles from descriptors for `SharedProxyAdapter`, decode and correlate SIG Mesh `lightness` / `ctl` / `ctl_temp` transition targets, re-subscribe `_mesh_unsub` and `_unsub_mesh_learn` across restarts, switch `BleAdapter._proxy_obs` to true LRU while isolating relayed/random `0x2A` MACs, pass `relevant_only=True` on pool listeners, and drain `_stop_tasks` in `RouterBleProxyManager`.
+- **Ecosystems, LAN Protocols, Video & Release Minifier (`ecosystems/lan_brands.py`, `haier_cloud.py`, `ws/ecosystems.py`, `video/go2rtc.py`, `video/manager.py`, `platforms/haier/transport.py`, `gree/`, `esphome/updater.py`, `frontend/`, `scripts/build_release_zip.py`)**: Accept `"ip"` in Midea/Tuya discovery and `cipher_ver` in Gree discovery, enable local TCP-56800 `uhome_json` writes for non-`LHPA200` Haier models with cloud fallback, add `GreeLanClient._connect_lock` and multi-unit offline guards, tear down active WebRTC sessions on video stop/hibernate and pre-offer UI cancellation, validate/redact Haier WS & ESPHome OTA hosts/secrets, fix `renderMeshPoolCard` `isZh` `ReferenceError` and HA `data-theme` sync, and upgrade `build_release_zip.py` to recursive template-literal scanning.
+
+### Performance
+- **Lazy Cold-Start, Scoped Registry Indexing & Zero-Copy HCI Prefiltering (`runtime.py`, `video/`, `core/cloud.py`, `core/mesh_self_heal.py`, `ecosystems/sgcc_hub.py`, `esphome/manager.py`, `router_ssh_proxy.py`, `frontend/unihome-panel.js`)**: Defer heavy imports (`aiohttp`, `webrtc_models`, `cryptography`, `aioesphomeapi`, `router_ssh_proxy`, `ble.adapter`, `mesh_provision`, `sgcc`) and background video/Zeroconf scans until needed, scope `_on_ha_reg_updated` with `O(1)` `_get_external_reg_index`, prefilter HCI AD payloads via zero-copy `memoryview`, parallelize Haier/Gree startup, and memoize hot panel lookups.
+
 ## [0.3.7] - 2026-12-13
 
 ### Added

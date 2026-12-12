@@ -131,8 +131,10 @@ async def ws_cloud_logout(hass: HomeAssistant, connection: Any, msg: dict) -> No
     await rt.account.async_logout()
     rt.reload_scheduled = True
     update_entry_options(hass, rt.entry, auto_import_xh=False)
+    from .. import async_locked_reload
+
     rt.panel_push("cloud", rt.cloud_payload())
-    hass.async_create_task(hass.config_entries.async_reload(rt.entry.entry_id))
+    hass.async_create_task(async_locked_reload(hass, rt.entry.entry_id))
     connection.send_result(msg["id"], {"logged_in": False})
 
 

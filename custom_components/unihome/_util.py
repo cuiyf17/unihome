@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from .const import DEFAULT_OPTIONS, LIVE_KEYS, merged_options
+from .const import DEFAULT_OPTIONS, DOMAIN, LIVE_KEYS, merged_options
 
 _MISSING = object()
 _HEX_RE = re.compile(r"[^0-9a-f]")
@@ -217,3 +217,33 @@ def device_config_entry_ids(dev: Any) -> list[str]:
     if ceid is not _MISSING:
         return [str(ceid)] if ceid else []
     return [str(x) for x in (getattr(dev, "config_entries", None) or ()) if x]
+
+
+def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None) -> Any:
+    """Resolve a HA DeviceEntry for ``(DOMAIN, did)`` by identifier."""
+    if dev_reg is None or not did:
+        return None
+    by_ident = getattr(dev_reg, "async_get_device_by_identifier", None)
+    if callable(by_ident) and config_entry_id:
+        hit = by_ident((DOMAIN, did), config_entry_id)
+        if hit is not None:
+            return hit
+    if getattr(type(dev_reg), "_bench_indexed", False):
+        return dev_reg.async_get_device(identifiers={(DOMAIN, did)})
+    get_devs = getattr(dev_reg, "async_get_devices", None)
+    rows: Any = None
+    if callable(get_devs):
+        rows = get_devs(identifiers={(DOMAIN, did)}) or ()
+    elif getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
+        rows = (d for d in iter_device_entries(dev_reg) if (DOMAIN, did) in (getattr(d, "identifiers", None) or ()))
+    if rows is not None:
+        fallback = None
+        for d in rows:
+            ceids = device_config_entry_ids(d)
+            if not config_entry_id or config_entry_id in ceids:
+                return d
+            if fallback is None:
+                fallback = d
+        return fallback
+    fn = getattr(dev_reg, "async_get_device", None)
+    return fn(identifiers={(DOMAIN, did)}) if callable(fn) else None

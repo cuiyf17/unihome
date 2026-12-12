@@ -1755,6 +1755,36 @@ try {
   assert.match(prefsLgHtml, /书房射灯组/);
   assert.match(prefsLgHtml, /lg_room_quick/);
 
+  // Opening device dialog on group.uh_* in link (设备设置) tab seeds in-place draft and supports sync_on_off + hide_members
+  delete el._s.lazyDraft.device;
+  const lgSettingsHtml = Dev.renderDeviceDialog({
+    dev: lgDevs[3], panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+    localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+    lang: "zh", tab: "link", draft: undefined, busy: new Set(),
+  });
+  assert.match(lgSettingsHtml, /lg_toggle_ent/);
+  assert.match(lgSettingsHtml, /保持共同开关/);
+  assert.match(lgSettingsHtml, /在 HA 中仅暴露灯组/);
+
+  // Mesh pool router_ble candidate renders cleanly without ReferenceError
+  const poolCandHtml = Eco.renderEcosystems({
+    data: {
+      counts: { esphome: 1, esphome_connected: 1, appliances: 0, ble: 1, cameras: 0 },
+      esphome: { nodes: [] },
+      mesh_pool: {
+        proxies: [],
+        discovered_candidates: [{ mac: "AA:BB:CC:11:22:33", pdid: 3169, unprovisioned: true, proxy_kind: "router_ble", best_proxy: "router_ble:rn01", proxy_label: "rn01", rssi: -55 }],
+      },
+    },
+    busy: new Set(),
+    esc: P.esc,
+    icon: P.icon,
+    lang: "zh",
+    tab: "esphome",
+    draft: {},
+  });
+  assert.match(poolCandHtml, /路由器 SSH: rn01/);
+
   const lgCtrlHtml = Dev.renderDeviceDialog({
     dev: lgDevs[3], panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
     localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
@@ -1773,8 +1803,10 @@ try {
     await Dev.handleAction({ fn: "lg_room_quick", ds: { room: "书房" }, panel: el });
     assert.equal(el._s.lazyDraft.device.lg_name, "书房灯组");
     assert.equal(el._s.lazyDraft.device.lg_selected.length, 3);
+    el._onChange({ target: { dataset: { bind: "lazy.device.lg_sync_on_off" }, type: "checkbox", checked: true } });
+    el._onChange({ target: { dataset: { bind: "lazy.device.lg_hide_members" }, type: "checkbox", checked: true } });
     await Dev.handleAction({ fn: "lg_save", ds: {}, panel: el });
-    assert.ok(lgWsCalls.some((m) => m.type === "unihome/light_group_save" && m.entities.length === 3));
+    assert.ok(lgWsCalls.some((m) => m.type === "unihome/light_group_save" && m.entities.length === 3 && m.sync_on_off === true && m.hide_members === true));
   } finally {
     hass.connection.sendMessagePromise = origDevState.ws;
     el._setDevices({ devices: origDevState.devs, rooms: origDevState.rooms });

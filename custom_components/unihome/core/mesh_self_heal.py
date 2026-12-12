@@ -12,23 +12,37 @@ import ipaddress
 import json
 import logging
 import re
+import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from unihome.ble.mesh_provision import (
-    BleakClient,
-    BleakGattSession,
-    EspHomeGattSession,
-    ProvisionResult,
-    RouterMiioCloudRpc,
-    async_provision_mesh_secure,
-    select_best_esphome_proxies,
-)
+if TYPE_CHECKING:
+    from unihome.ble.mesh_provision import ProvisionResult
 
 from .. import _util
 from ..const import MESH_GATEWAY_MODEL_TOKENS
 from ..ecosystems.payload import find_mesh_pool_and_transport
 from .proximity_room import is_ble_or_mesh_device
+
+_MESH_PROVISION_EXPORTS = frozenset({
+    "BleakClient",
+    "BleakGattSession",
+    "EspHomeGattSession",
+    "ProvisionResult",
+    "RouterMiioCloudRpc",
+    "async_provision_mesh_secure",
+    "select_best_esphome_proxies",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MESH_PROVISION_EXPORTS:
+        from unihome.ble import mesh_provision as _mp
+
+        val = getattr(_mp, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _LOG = logging.getLogger(__name__)
 
@@ -1364,35 +1378,38 @@ class MeshResetSelfHealer:
         if len(net_key) != 16 or pdid <= 0 or not router_cfgs:
             return None, ""
 
+        mod = sys.modules[__name__]
         pool, _ = find_mesh_pool_and_transport(self.runtime)
         ble_adapter = getattr(getattr(self.runtime, "stack", None), "ble", None)
         sessions: list[tuple[str, Any, float]] = []
         if pool is not None:
-            for pkey, rssi, atype in select_best_esphome_proxies(
+            for pkey, rssi, atype in mod.select_best_esphome_proxies(
                 pool, snap.mac, did=snap.old_did, ble_adapter=ble_adapter
             )[:3]:
                 sessions.append(
                     (
                         pkey,
-                        EspHomeGattSession(pool, pkey, snap.mac, address_type=atype),
+                        mod.EspHomeGattSession(pool, pkey, snap.mac, address_type=atype),
                         8.0 if rssi <= -999 else 15.0,
                     )
                 )
-        if BleakClient is not None:
-            sessions.append(("local_bleak", BleakGattSession(snap.mac), 15.0))
+        if mod.BleakClient is not None:
+            sessions.append(("local_bleak", mod.BleakGattSession(snap.mac), 15.0))
         if not sessions:
             return None, ""
 
         last_res: ProvisionResult | None = None
         errs: list[str] = []
         rpc_err_tokens = ("cloud error", "router", "ssh", "miio_client")
+        rpc_cls = mod.RouterMiioCloudRpc
+        prov_fn = mod.async_provision_mesh_secure
         for router_label, rcfg in router_cfgs[:2]:
             saw_rpc_err = False
             try:
-                async with RouterMiioCloudRpc.from_router_config(rcfg) as rpc:
+                async with rpc_cls.from_router_config(rcfg) as rpc:
                     for proxy_label, sess, conn_to in sessions:
                         try:
-                            res = await async_provision_mesh_secure(
+                            res = await prov_fn(
                                 session=sess,
                                 cloud_rpc=rpc,
                                 mac=snap.mac,

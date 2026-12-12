@@ -574,11 +574,11 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .dlg-sub{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px;font-size:11.5px;color:var(--uh-sec)}
 .dlg-sub :is(.pill,.badge){align-self:center;display:inline-flex;align-items:center;min-height:22px;padding:2px 9px;border-radius:999px;font-size:11.5px;line-height:1.2}
 .dlg-close,.dlg-fav{width:32px;height:32px;border-radius:50%;border:0;background:color-mix(in oklab,var(--uh-sec) 11%,transparent);color:var(--uh-sec);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:background .15s,color .15s,transform .12s}
-.dlg-close:hover,.dlg-fav:hover{background:color-mix(in oklab,var(--uh-sec) 20%,transparent);color:var(--primary-text-color)}
+.dlg-close:hover,.dlg-fav:hover{background:color-mix(in oklab,var(--uh-sec) 20%,transparent);color:var(--primary-text-color,var(--uh-pt))}
 .dlg-fav.on{background:color-mix(in oklab,var(--dlg-acc) 18%,transparent);color:var(--dlg-acc)}
 .dev-tabs{display:flex;gap:2px;padding:0 12px;background:color-mix(in oklab,var(--uh-s1) 96%,var(--uh-s2));border-bottom:1px solid var(--uh-div);overflow-x:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;flex:none;scrollbar-width:none}.dev-tabs::-webkit-scrollbar{display:none}
 .dev-tabs [role="tab"]{position:relative;flex:none;display:inline-flex;align-items:center;gap:5px;background:none;border:0;color:var(--uh-sec);font:inherit;font-size:13px;font-weight:500;min-height:40px;padding:10px 11px;cursor:pointer;white-space:nowrap;transition:color .15s}
-.dev-tabs [role="tab"]:hover{color:var(--primary-text-color)}
+.dev-tabs [role="tab"]:hover{color:var(--primary-text-color,var(--uh-pt))}
 .dev-tabs [role="tab"][aria-selected="true"]{color:var(--uh-pri);font-weight:600}
 .dev-tabs [role="tab"][aria-selected="true"]::after{content:"";position:absolute;inset-inline:10px;bottom:0;border-block-end:2.5px solid currentColor;border-radius:2px}
 .dev-tabs .tcnt{font-size:10.5px;padding:1px 6px;border-radius:999px;background:color-mix(in oklab,currentColor 12%,transparent)}
@@ -607,25 +607,25 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .mi-stage.lit{background:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 6%,var(--uh-s1));border-color:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 28%,var(--uh-div))}
 .mi-stage-top{display:flex;align-items:center;gap:15px}
 .mi-lamp-orb{width:68px;height:68px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:color-mix(in oklab,var(--uh-sec) 10%,var(--uh-s1));color:var(--uh-sec);border:1px solid color-mix(in oklab,var(--uh-div) 92%,transparent);flex:none;transition:background .2s,color .2s,border-color .2s}
-.mi-lamp-orb.on{background:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 16%,var(--uh-s1));color:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 80%,var(--primary-text-color));border-color:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 36%,var(--uh-div))}
+.mi-lamp-orb.on{background:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 16%,var(--uh-s1));color:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 80%,var(--primary-text-color,var(--uh-pt)));border-color:color-mix(in oklab,var(--orb-c,var(--dlg-acc)) 36%,var(--uh-div))}
 .mi-stage-kpi{flex:1;min-inline-size:0}
 .mi-stage-kpi .big{font-size:28px;font-weight:700;letter-spacing:-.025em;line-height:1.1}
 .mi-stage-kpi .sub{font-size:12.5px;color:var(--uh-sec);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .mi-pwr{width:46px;height:46px;border-radius:50%;border:1px solid var(--uh-div);background:var(--uh-s2);color:var(--uh-sec);font-size:18px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:background .15s,color .15s,border-color .15s}
-.mi-pwr:hover:not([disabled]){border-color:color-mix(in oklab,var(--dlg-acc) 45%,var(--uh-div));color:var(--primary-text-color)}
+.mi-pwr:hover:not([disabled]){border-color:color-mix(in oklab,var(--dlg-acc) 45%,var(--uh-div));color:var(--primary-text-color,var(--uh-pt))}
 .mi-pwr.on{background:var(--dlg-acc);border-color:transparent;color:#fff}
 .mi-scenes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
-.mi-scene{display:flex;flex-direction:column;align-items:center;gap:5px;padding:10px 6px;border-radius:14px;border:1px solid var(--uh-div);background:color-mix(in oklab,var(--uh-s0) 78%,var(--uh-s1));color:var(--primary-text-color);font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background .15s,color .15s,border-color .15s}
+.mi-scene{display:flex;flex-direction:column;align-items:center;gap:5px;padding:10px 6px;border-radius:14px;border:1px solid var(--uh-div);background:color-mix(in oklab,var(--uh-s0) 78%,var(--uh-s1));color:var(--primary-text-color,var(--uh-pt));font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background .15s,color .15s,border-color .15s}
 .mi-scene:hover{border-color:color-mix(in oklab,var(--dlg-acc) 45%,var(--uh-div));background:color-mix(in oklab,var(--dlg-acc) 9%,var(--uh-s1))}
 .mi-scene.on{border-color:var(--dlg-acc);background:color-mix(in oklab,var(--dlg-acc) 14%,var(--uh-s1));color:var(--dlg-acc);font-weight:600}
 .uh-ctl-block{display:grid;gap:7px}
-.uh-ctl-hd{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:500;color:var(--primary-text-color)}
+.uh-ctl-hd{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:500;color:var(--primary-text-color,var(--uh-pt))}
 .uh-ctl-hd output{margin-inline-start:auto;flex:none;white-space:nowrap;font-weight:600;font-size:12.5px;color:var(--dlg-acc)}
 .uh-slider{-webkit-appearance:none;appearance:none;box-sizing:border-box;width:100%;height:34px;min-height:0;padding:0 5px;border-radius:12px;border:1px solid color-mix(in oklab,var(--uh-div) 86%,transparent);background-origin:padding-box;background-clip:padding-box;background-repeat:no-repeat;overflow:hidden;background-image:linear-gradient(90deg,color-mix(in oklab,var(--dlg-acc) 76%,transparent) calc(16px + (100% - 32px) * var(--p,.5)),color-mix(in oklab,var(--uh-sec) 12%,transparent) calc(16px + (100% - 32px) * var(--p,.5)));cursor:pointer}
 .uh-slider.kt{background-image:linear-gradient(90deg,hsl(30 95% 68%),hsl(42 85% 95%) 50%,hsl(206 92% 76%))}
-.uh-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:22px;height:22px;border-radius:50%;background:#fff;border:1.5px solid color-mix(in oklab,var(--uh-div) 75%,var(--primary-text-color))}
+.uh-slider::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:22px;height:22px;border-radius:50%;background:#fff;border:1.5px solid color-mix(in oklab,var(--uh-div) 75%,var(--primary-text-color,var(--uh-pt)))}
 .uh-slider::-moz-range-track{background:transparent;border:none}
-.uh-slider::-moz-range-thumb{width:22px;height:22px;border-radius:50%;background:#fff;border:1.5px solid color-mix(in oklab,var(--uh-div) 75%,var(--primary-text-color))}
+.uh-slider::-moz-range-thumb{width:22px;height:22px;border-radius:50%;background:#fff;border:1.5px solid color-mix(in oklab,var(--uh-div) 75%,var(--primary-text-color,var(--uh-pt)))}
 .uh-slider.kt::-webkit-slider-thumb,.uh-slider.kt::-moz-range-thumb{box-shadow:0 1px 3px rgba(0,0,0,.35)}
 .uh-slider:focus-visible{outline:2px solid var(--dlg-acc);outline-offset:2px}
 :dir(rtl) .uh-slider:not(.kt){background-image:linear-gradient(-90deg,color-mix(in oklab,var(--dlg-acc) 76%,transparent) calc(16px + (100% - 32px) * var(--p,.5)),color-mix(in oklab,var(--uh-sec) 12%,transparent) calc(16px + (100% - 32px) * var(--p,.5)))}
@@ -660,7 +660,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .mi-metric span:nth-child(2){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mi-metric.pri{background:color-mix(in oklab,var(--dlg-acc) 9%,var(--uh-s1));border-color:color-mix(in oklab,var(--dlg-acc) 32%,var(--uh-div))}
 .mi-seg-grid{display:flex;flex-wrap:wrap;gap:6px}
-.mi-seg-btn{border-radius:999px;padding:5px 12px;min-height:30px;font-size:12.5px;font-weight:500;border-color:color-mix(in oklab,var(--uh-div) 92%,var(--uh-bdr));background:color-mix(in oklab,var(--uh-s0) 72%,var(--uh-s2));color:var(--primary-text-color)}
+.mi-seg-btn{border-radius:999px;padding:5px 12px;min-height:30px;font-size:12.5px;font-weight:500;border-color:color-mix(in oklab,var(--uh-div) 92%,var(--uh-bdr));background:color-mix(in oklab,var(--uh-s0) 72%,var(--uh-s2));color:var(--primary-text-color,var(--uh-pt))}
 .mi-seg-btn:hover:not([disabled]){border-color:color-mix(in oklab,var(--dlg-acc) 50%,var(--uh-div));background:color-mix(in oklab,var(--dlg-acc) 12%,var(--uh-s1));color:var(--dlg-acc)}
 .mi-seg-btn.on,.mi-seg-btn.pri{background:var(--dlg-acc);color:#fff;border-color:transparent;font-weight:600}
 .mi-seg-btn.on:hover:not([disabled]),.mi-seg-btn.pri:hover:not([disabled]){background:var(--dlg-acc);color:#fff;filter:brightness(1.06)}
@@ -686,12 +686,12 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .route-flow .line{flex:1;height:2px;background:color-mix(in oklab,var(--uh-ok) 55%,var(--uh-div));position:relative}
 .aq-stage{background:color-mix(in oklab,var(--aq-c,var(--uh-ok)) 7%,var(--uh-s1));border:1px solid color-mix(in oklab,var(--aq-c,var(--uh-ok)) 28%,var(--uh-div));border-radius:20px;padding:16px;display:grid;gap:14px}
 .aq-hero{display:flex;align-items:center;gap:14px}
-.aq-orb{width:64px;height:64px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:color-mix(in oklab,var(--aq-c,var(--uh-ok)) 16%,var(--uh-s1));color:color-mix(in oklab,var(--aq-c,var(--uh-ok)) 82%,var(--primary-text-color));border:2px solid color-mix(in oklab,var(--aq-c,var(--uh-ok)) 45%,transparent);flex:none;font-weight:750;font-size:20px;line-height:1}
+.aq-orb{width:64px;height:64px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:color-mix(in oklab,var(--aq-c,var(--uh-ok)) 16%,var(--uh-s1));color:color-mix(in oklab,var(--aq-c,var(--uh-ok)) 82%,var(--primary-text-color,var(--uh-pt)));border:2px solid color-mix(in oklab,var(--aq-c,var(--uh-ok)) 45%,transparent);flex:none;font-weight:750;font-size:20px;line-height:1}
 .aq-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .aq-card{background:color-mix(in oklab,var(--uh-s1) 96%,var(--uh-s2));border:1px solid color-mix(in oklab,var(--uh-div) 90%,transparent);border-radius:16px;padding:12px 13px;display:grid;gap:8px;min-width:0}
 .aq-card.t2,.aq-card.t3{border-color:color-mix(in oklab,var(--aq-mc,#f59e0b) 42%,var(--uh-div));background:color-mix(in oklab,var(--aq-mc,#f59e0b) 5%,var(--uh-s1))}
 .aq-hd{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--uh-sec);min-width:0}
-.aq-hd b{color:var(--primary-text-color);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.aq-hd b{color:var(--primary-text-color,var(--uh-pt));font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .aq-val{display:flex;align-items:baseline;gap:4px;font-size:24px;font-weight:750;line-height:1.1;letter-spacing:-.02em}
 .aq-val small{font-size:12px;font-weight:500;color:var(--uh-sec)}
 .aq-bar{position:relative;height:7px;border-radius:999px;background:linear-gradient(90deg,#10b981 0 28%,#0ea5e9 34% 55%,#f59e0b 62% 80%,#ef4444 86% 100%);margin:2px 0}
@@ -700,7 +700,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .aq-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--uh-sec)}
 .ht-stage{background:color-mix(in oklab,var(--ht-c,#10b981) 7%,var(--uh-s1));border:1px solid color-mix(in oklab,var(--ht-c,#10b981) 26%,var(--uh-div));border-radius:20px;padding:16px 18px;display:grid;gap:14px}
 .ht-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.ht-comfort{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:color-mix(in oklab,var(--ht-c,#10b981) 15%,transparent);color:color-mix(in oklab,var(--ht-c,#10b981) 86%,var(--primary-text-color))}
+.ht-comfort{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:color-mix(in oklab,var(--ht-c,#10b981) 15%,transparent);color:color-mix(in oklab,var(--ht-c,#10b981) 86%,var(--primary-text-color,var(--uh-pt)))}
 .ht-meta-r{display:inline-flex;align-items:center;gap:8px;font-size:11.5px;color:var(--uh-sec)}
 .ht-hero-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0;background:color-mix(in oklab,var(--uh-s0) 64%,var(--uh-s1));border:1px solid color-mix(in oklab,var(--uh-div) 86%,transparent);border-radius:16px;overflow:hidden}
 .ht-hero-pair.single{grid-template-columns:minmax(0,1fr)}
@@ -720,7 +720,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .ht-chart-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .ht-seg{display:inline-flex;align-items:center;padding:2px;border-radius:10px;background:color-mix(in oklab,var(--uh-sec) 10%,transparent);gap:2px}
 .ht-seg button{border:0;background:none;color:var(--uh-sec);font:inherit;font-size:12px;font-weight:500;padding:4px 10px;min-height:28px;border-radius:8px;cursor:pointer;transition:background .15s,color .15s}
-.ht-seg button[aria-pressed="true"]{background:var(--uh-s1);color:var(--primary-text-color);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.ht-seg button[aria-pressed="true"]{background:var(--uh-s1);color:var(--primary-text-color,var(--uh-pt));font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
 .ht-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .ht-stat{padding:8px 10px;border-radius:12px;background:color-mix(in oklab,var(--uh-s0) 72%,var(--uh-s1));border:1px solid color-mix(in oklab,var(--uh-div) 80%,transparent);display:grid;gap:2px;min-inline-size:0}
 .ht-stat small{font-size:11px;color:var(--uh-sec)}
@@ -2055,7 +2055,7 @@ function _smoothSvgPath(coords) {
 function _evalComfortComposite(tVal, hVal, isZh, tempUnit = "°C") {
   const tC = tVal != null ? _toCelsius(tVal, tempUnit) : null;
   if (tC == null && hVal == null) {
-    return { color: "var(--muted)", label: isZh ? "暂无数据" : "No Data", adv: isZh ? "等待传感器上报" : "Waiting for sensor readings" };
+    return { color: "var(--uh-sec)", label: isZh ? "暂无数据" : "No Data", adv: isZh ? "等待传感器上报" : "Waiting for sensor readings" };
   }
   const cold = tC != null && tC < 18, hot = tC != null && tC > 26;
   const dry = hVal != null && hVal < 40, wet = hVal != null && hVal > 60;
@@ -2459,7 +2459,7 @@ export function classifyDeviceEntities(dev, ents, panel) {
 export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, localityOf, deviceType, deviceIcon, KIND_ICONS, lang, tab, draft, busy }) {
   const s = loc(lang);
   const isZh = isZhLang(lang);
-  const d = draft || {};
+  const d = draft || lazyDraft(panel, "device");
   if (d._did && d._did !== dev.did) {
     stopAllHaWebRtc("dlg:");
     d.rtc_eid = "";
@@ -2914,8 +2914,14 @@ function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, g
   const selected = new Set(Array.isArray(draft.lg_selected) ? draft.lg_selected : []);
   const filterRoom = String(draft.lg_filter_room || "");
   const allMode = !!draft.lg_all_mode;
+  const syncOnOff = !!draft.lg_sync_on_off;
+  const hideMembers = !!draft.lg_hide_members;
   const visible = filterRoom ? candidates.filter((c) => c.room === filterRoom) : candidates;
-  const candRooms = [...new Set(candidates.map((c) => c.room).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const roomCounts = new Map();
+  for (const c of candidates) {
+    if (c.room) roomCounts.set(c.room, (roomCounts.get(c.room) || 0) + 1);
+  }
+  const candRooms = [...roomCounts.keys()].sort((a, b) => a.localeCompare(b, "zh-CN"));
   const listHtml = visible.length
     ? `<div class="lg-list">${visible.map((c) => {
         const chk = selected.has(c.entity_id);
@@ -2930,10 +2936,7 @@ function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, g
   const filterBtns = candRooms.length
     ? `<div class="lg-chips">
         <button type="button" class="mi-seg-btn ${!filterRoom ? "on" : ""}" data-a="lazy" data-mod="device" data-fn="lg_filter_room" data-room="">${esc(isZh ? "全部房间" : "All")} (${candidates.length})</button>
-        ${candRooms.map((r) => {
-          const cnt = candidates.filter((c) => c.room === r).length;
-          return `<button type="button" class="mi-seg-btn ${filterRoom === r ? "on" : ""}" data-a="lazy" data-mod="device" data-fn="lg_filter_room" data-room="${esc(r)}">${esc(r)} (${cnt})</button>`;
-        }).join("")}
+        ${candRooms.map((r) => `<button type="button" class="mi-seg-btn ${filterRoom === r ? "on" : ""}" data-a="lazy" data-mod="device" data-fn="lg_filter_room" data-room="${esc(r)}">${esc(r)} (${roomCounts.get(r) || 0})</button>`).join("")}
       </div>`
     : "";
 
@@ -2945,6 +2948,14 @@ function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, g
     <div class="ios-row-top" style="gap:10px">
       <div class="ios-info"><b>${esc(isZh ? "全部成员开启才显示灯组开启" : "Group On Only When All Lights On")}</b><small>${esc(isZh ? "关闭时任一灯亮起即同步显示开启" : "When off, any lit member marks the group On")}</small></div>
       <label><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="lg_all_mode" ${allMode ? "checked" : ""}></label>
+    </div>
+    <div class="ios-row-top" style="gap:10px">
+      <div class="ios-info"><b>${esc(isZh ? "保持共同开关（防灵动开关抖动失步）" : "Keep Joint On/Off Sync (Anti-Flex Bounce)")}</b><small>${esc(isZh ? "组内个别灯因灵动开关抖动或丢包导致开关不同步时，自动补发对齐一致状态" : "Auto-resync straggler lights if flex-switch bounce causes split on/off state")}</small></div>
+      <label><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="lg_sync_on_off" ${syncOnOff ? "checked" : ""}></label>
+    </div>
+    <div class="ios-row-top" style="gap:10px">
+      <div class="ios-info"><b>${esc(isZh ? "在 HA 中仅暴露灯组（隐藏组内单灯）" : "Expose Only Light Group in HA (Hide Members)")}</b><small>${esc(isZh ? "在 Home Assistant 界面、语音助手与 HomeKit/Matter 桥接中自动隐藏组内单灯设备" : "Hide individual member lights in HA dashboards, Assist & bridges")}</small></div>
+      <label><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="lg_hide_members" ${hideMembers ? "checked" : ""}></label>
     </div>
     ${filterBtns}
     <div class="acts" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">
@@ -2965,27 +2976,36 @@ function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, g
 
 function renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh) {
   const isGroup = dev.protocol === "light_group" || String(dev.did || "").startsWith("group.uh_");
-  const candidates = collectLightGroupCandidates(panel, isZh);
-  const rooms = _orderedPrefsRooms(panel);
   if (isGroup) {
+    const candidates = collectLightGroupCandidates(panel, isZh);
+    const rooms = _orderedPrefsRooms(panel);
     const gid = String(dev.light_group_id || String(dev.did || "").replace(/^group\.uh_/, ""));
-    const activeDraft = d.lg_id === gid
-      ? d
-      : {
-          lg_id: gid,
-          lg_name: dev.name || gid,
-          lg_room: dev.room || "",
-          lg_all_mode: !!dev.light_group_all_mode,
-          lg_filter_room: dev.room || "",
-          lg_selected: Array.isArray(dev.light_group_entities) ? dev.light_group_entities : [],
-        };
+    if (d.lg_id !== gid) {
+      Object.assign(d, {
+        lg_id: gid,
+        lg_name: dev.name || gid,
+        lg_room: dev.room || "",
+        lg_all_mode: !!dev.light_group_all_mode,
+        lg_sync_on_off: !!dev.light_group_sync_on_off,
+        lg_hide_members: !!dev.light_group_hide_members,
+        lg_filter_room: dev.room || "",
+        lg_selected: Array.isArray(dev.light_group_entities) ? [...dev.light_group_entities] : [],
+      });
+    }
     return iosGroup(
       icon("lightbulb", 15),
       esc(isZh ? "灯组成员与联动规则" : "Light Group Members & Mode"),
-      renderLightGroupFormBody({ draft: activeDraft, candidates, rooms, esc, icon, isZh, gid, showCancel: false }),
+      renderLightGroupFormBody({ draft: d, candidates, rooms, esc, icon, isZh, gid, showCancel: false }),
     );
   }
-  const devEids = new Set((dev.entities || []).map((e) => String(e.entity_id || "").toLowerCase()).filter(Boolean));
+  const devEids = new Set(
+    (dev.entities || [])
+      .filter((e) => !e.disabled)
+      .map((e) => String(e.entity_id || "").toLowerCase())
+      .filter((eid) => eid.startsWith("light.") || eid.startsWith("switch.")),
+  );
+  if (!devEids.size) return "";
+  const candidates = collectLightGroupCandidates(panel, isZh);
   const isCand = candidates.some((c) => devEids.has(c.entity_id));
   if (!isCand) return "";
   const allDevs = panel?._devs || panel?._s?.devices || [];
@@ -2995,7 +3015,7 @@ function renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh) {
     const es = new Set((x.light_group_entities || []).map((e) => String(e).toLowerCase()));
     return ms.has(dev.did) || [...devEids].some((eid) => es.has(eid));
   });
-  const rowsHtml = joinedGroups.map((g) => `<div class="ios-row ptr" data-a="lazy" data-mod="device" data-fn="open_did" data-did="${esc(g.did)}"><div class="ios-row-top"><div class="ios-ic">${icon("lightbulb", 16, "pri")}</div><div class="ios-info"><b>${esc(g.name || g.did)}</b><small>${esc(g.room || (isZh ? "未分配房间" : "No room"))} · ${(g.light_group_entities || g.group_members || []).length} ${esc(isZh ? "盏灯" : "lights")}</small></div>${icon("chevron-right", 16, "muted mi-rtl-flip")}</div></div>`).join("");
+  const rowsHtml = joinedGroups.map((g) => `<div class="ios-row ptr" data-a="lazy" data-mod="device" data-fn="open_did" data-did="${esc(g.did)}"><div class="ios-row-top"><div class="ios-ic">${icon("lightbulb", 16, "pri")}</div><div class="ios-info"><b>${esc(g.name || g.did)}</b><small>${esc(g.room || (isZh ? "未分配房间" : "No room"))} · ${(g.light_group_entities || g.group_members || []).length} ${esc(isZh ? "盏灯" : "lights")}${g.light_group_sync_on_off ? ` · ${isZh ? "共同开关" : "Joint Sync"}` : ""}${g.light_group_hide_members ? ` · ${isZh ? "仅暴露灯组" : "HA Group-Only"}` : ""}</small></div>${icon("chevron-right", 16, "muted mi-rtl-flip")}</div></div>`).join("");
   return iosGroup(
     icon("lightbulb", 15),
     esc(isZh ? "联动灯组" : "Light Groups"),
@@ -3026,7 +3046,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
         const mCnt = (g.light_group_entities || g.group_members || []).length;
         return `<div class="ios-row"><div class="ios-row-top">
           <div class="ios-ic">${icon("lightbulb", 17, g.online ? "pri" : "muted")}</div>
-          <div class="ios-info"><b>${esc(g.name || g.did)}</b><small>${esc(g.room || (isZh ? "自动房间" : "Auto room"))} · ${mCnt} ${esc(isZh ? "盏灯" : "lights")}${g.light_group_all_mode ? ` · ${isZh ? "全开判定" : "All-On"}` : ""}</small></div>
+          <div class="ios-info"><b>${esc(g.name || g.did)}</b><small>${esc(g.room || (isZh ? "自动房间" : "Auto room"))} · ${mCnt} ${esc(isZh ? "盏灯" : "lights")}${g.light_group_all_mode ? ` · ${isZh ? "全开判定" : "All-On"}` : ""}${g.light_group_sync_on_off ? ` · ${isZh ? "共同开关" : "Joint Sync"}` : ""}${g.light_group_hide_members ? ` · ${isZh ? "仅暴露灯组" : "HA Group-Only"}` : ""}</small></div>
           <div class="acts" style="display:flex;gap:4px">
             <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="open_did" data-did="${esc(g.did)}">${esc(isZh ? "控制" : "Control")}</button>
             <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_edit" data-gid="${esc(gid)}">${esc(isZh ? "编辑" : "Edit")}</button>
@@ -3414,6 +3434,8 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_name = "";
       draft.lg_room = "";
       draft.lg_all_mode = false;
+      draft.lg_sync_on_off = false;
+      draft.lg_hide_members = false;
       draft.lg_filter_room = "";
       draft.lg_selected = [];
       return panel._render(1);
@@ -3425,6 +3447,8 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_name = rm ? (isZh ? `${rm}灯组` : `${rm} Lights`) : "";
       draft.lg_room = rm;
       draft.lg_all_mode = false;
+      draft.lg_sync_on_off = false;
+      draft.lg_hide_members = false;
       draft.lg_filter_room = rm;
       draft.lg_selected = cands.map((c) => c.entity_id);
       return panel._render(1);
@@ -3440,6 +3464,8 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_name = g.name || gid;
       draft.lg_room = g.room || "";
       draft.lg_all_mode = !!g.light_group_all_mode;
+      draft.lg_sync_on_off = !!g.light_group_sync_on_off;
+      draft.lg_hide_members = !!g.light_group_hide_members;
       draft.lg_filter_room = g.room || "";
       draft.lg_selected = Array.isArray(g.light_group_entities) ? [...g.light_group_entities] : [];
       return panel._render(1);
@@ -3455,6 +3481,8 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_name = rm ? (isZh ? `${rm}灯组` : `${rm} Lights`) : `${srcDev?.name || ""}${isZh ? "灯组" : " Group"}`;
       draft.lg_room = rm;
       draft.lg_all_mode = false;
+      draft.lg_sync_on_off = false;
+      draft.lg_hide_members = false;
       draft.lg_filter_room = rm;
       draft.lg_selected = devEids.slice(0, 1);
       if (panel._s) {
@@ -3506,6 +3534,8 @@ export async function handleAction({ fn, el, ds, panel }) {
         room: String(draft.lg_room || "").trim() || null,
         entities,
         all_mode: !!draft.lg_all_mode,
+        sync_on_off: !!draft.lg_sync_on_off,
+        hide_members: !!draft.lg_hide_members,
       });
       await _applyLightGroupSync(panel, res, res?.device || null, prevRev);
       draft.lg_editing = "";
@@ -3517,6 +3547,8 @@ export async function handleAction({ fn, el, ds, panel }) {
           curG.light_group_entities = res.group.entities;
           curG.group_members = res.group.member_dids;
           curG.light_group_all_mode = !!res.group.all_mode;
+          curG.light_group_sync_on_off = !!res.group.sync_on_off;
+          curG.light_group_hide_members = !!res.group.hide_members;
         }
       }
       panel._toast(isZh ? "灯组已保存并生效" : "Light group saved");
@@ -3600,6 +3632,16 @@ export async function handleChange({ el, ds, panel }) {
     case "lg_all_mode": {
       const draft = lazyDraft(panel, "device");
       draft.lg_all_mode = !!el.checked;
+      return panel._render(1);
+    }
+    case "lg_sync_on_off": {
+      const draft = lazyDraft(panel, "device");
+      draft.lg_sync_on_off = !!el.checked;
+      return panel._render(1);
+    }
+    case "lg_hide_members": {
+      const draft = lazyDraft(panel, "device");
+      draft.lg_hide_members = !!el.checked;
       return panel._render(1);
     }
     case "dev_home_room": {

@@ -12,13 +12,15 @@ import random
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from unihome.ble.router_ssh_proxy import RouterBleProxyManager
+if TYPE_CHECKING:
+    from unihome.ble.router_ssh_proxy import RouterBleProxyManager
 
 from . import _util
 from .core import badge as bdg
@@ -434,14 +436,14 @@ class UniHomeRuntime:
                     break
         self._mesh_mgr_detach: Callable[[], None] | None = None
         self._esphome_bridge: Any = None
-        cfg_dir = getattr(getattr(hass, "config", None), "config_dir", None)
-        self.router_ble = RouterBleProxyManager(
-            self._on_router_ble_adv,
-            known_hosts=sa.central_ssh_known_hosts(cfg_dir),
-        )
-        self.router_ble.set_proxies(self.option("ble_ssh_proxies") or ())
-        if self.mesh_pool is not None and callable(getattr(self.mesh_pool, "set_excluded_sources", None)):
-            self.mesh_pool.set_excluded_sources(self.router_ble.proxy_ids())
+        self._router_ble: RouterBleProxyManager | None = None
+        self._ext_reg_idx: Any = None
+        self._ext_reg_idx_fp: Any = None
+        self._ext_reg_gen: int = 0
+        if self.option("ble_ssh_proxies"):
+            rble = self.router_ble
+            if self.mesh_pool is not None and callable(getattr(self.mesh_pool, "set_excluded_sources", None)):
+                self.mesh_pool.set_excluded_sources(rble.proxy_ids())
         from .ecosystems.sgcc_hub import SgccHub
 
         self.sgcc = SgccHub(hass, self)
@@ -457,6 +459,26 @@ class UniHomeRuntime:
         from .core.device_notices import DeviceNotices
 
         self.notices = DeviceNotices(self)        # device added / removed notices
+
+    @property
+    def router_ble(self) -> RouterBleProxyManager:
+        """Return lazily instantiated SSH router BLE proxy manager."""
+        mgr = getattr(self, "_router_ble", None)
+        if mgr is None:
+            from unihome.ble.router_ssh_proxy import RouterBleProxyManager
+
+            cfg_dir = getattr(getattr(self.hass, "config", None), "config_dir", None)
+            mgr = RouterBleProxyManager(
+                self._on_router_ble_adv,
+                known_hosts=sa.central_ssh_known_hosts(cfg_dir),
+            )
+            mgr.set_proxies(self.option("ble_ssh_proxies") or ())
+            self._router_ble = mgr
+        return mgr
+
+    @router_ble.setter
+    def router_ble(self, value: RouterBleProxyManager | None) -> None:
+        self._router_ble = value
 
     @property
     def ai(self) -> Any:
@@ -595,7 +617,7 @@ class UniHomeRuntime:
         self.sgcc.start()
         self.apply_ble_discovery_options()
         if self.option("ble_mesh_reset_self_heal", True):
-            self._spawn(self.mesh_self_healer.async_load())
+            self._spawn(self._async_load_mesh_self_heal_if_saved())
         self.start_ble_mesh_self_heal_watchdog()
         if getattr(self, "video", None) is not None:
             self.video.start()
@@ -605,7 +627,7 @@ class UniHomeRuntime:
             self._spawn(self._async_warm_product_names())
         if self.is_esphome_enabled():
             self._spawn(self._async_start_esphome())
-        if self.option("ble_ssh_proxies"):
+        if getattr(self, "_router_ble", None) is not None or self.option("ble_ssh_proxies"):
             self._spawn(self.router_ble.start())
 
     def _start_seed_load(self) -> None:
@@ -778,19 +800,31 @@ class UniHomeRuntime:
         finally:
             self._product_names_warming = False
 
+    async def _async_load_mesh_self_heal_if_saved(self) -> None:
+        if getattr(self, "_stopped", False) or getattr(self, "entry", None) is None:
+            return
+        if getattr(self, "_mesh_self_healer", None) is None:
+            eid = str(getattr(self.entry, "entry_id", "") or "")
+            skey = f"unihome.{eid}.mesh_self_heal"
+            stores_mem = (getattr(self.hass, "data", None) or {}).get("_stores")
+            has_mem = isinstance(stores_mem, Mapping) and skey in stores_mem
+            if not has_mem:
+                cfg_path = getattr(getattr(self.hass, "config", None), "path", None)
+                if callable(cfg_path):
+                    try:
+                        spath = Path(cfg_path(".storage", skey))
+                        if not await _util.run_blocking(self.hass, spath.is_file):
+                            return
+                    except Exception:
+                        pass
+        await self.mesh_self_healer.async_load()
+
     async def _async_start_esphome(self) -> None:
         if not self.is_esphome_enabled():
             return
         from .ecosystems import async_sync_esphome_specs
 
         try:
-            try:
-                from homeassistant.components import zeroconf as ha_zc
-
-                zc = await ha_zc.async_get_instance(self.hass)
-                self.esphome.set_zeroconf_instance(zc)
-            except Exception:
-                pass
             esp_opt = self.option("esphome") or {}
             await async_sync_esphome_specs(
                 self.hass,
@@ -799,6 +833,14 @@ class UniHomeRuntime:
                 options=self.options,
             )
             nids = self.esphome.node_ids()
+            if nids:
+                try:
+                    from homeassistant.components import zeroconf as ha_zc
+
+                    zc = await ha_zc.async_get_instance(self.hass)
+                    self.esphome.set_zeroconf_instance(zc)
+                except Exception:
+                    pass
             for nid in nids:
                 self.esphome_bridge.sync_node_entities(nid, only_domain="update")
             if self.mesh_pool is not None and self._mesh_mgr_detach is None:
@@ -1265,8 +1307,8 @@ class UniHomeRuntime:
         except Exception:
             _LOG.debug("sgcc hub did not stop cleanly")
         try:
-            if getattr(self, "router_ble", None) is not None:
-                await self.router_ble.stop(restore_router=False)
+            if getattr(self, "_router_ble", None) is not None:
+                await self._router_ble.stop(restore_router=False)
         except Exception:
             _LOG.debug("router BLE proxy manager did not stop cleanly")
         me = asyncio.current_task()
@@ -1302,14 +1344,15 @@ class UniHomeRuntime:
             if callable(close):
                 await close()
 
-    def _spawn(self, coro: Any) -> None:
+    def _spawn(self, coro: Any) -> asyncio.Task[Any] | None:
         if getattr(self, "_stopped", False):
             if asyncio.iscoroutine(coro):
                 coro.close()
-            return
+            return None
         t = self.hass.async_create_task(coro)
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
+        return t
 
     def _schedule_memory_trim(self, delay_s: float = 45.0) -> None:
         if getattr(self, "_stopped", False):
@@ -1565,7 +1608,7 @@ class UniHomeRuntime:
             for ident_key in dict.fromkeys(
                 k for k in (f"esphome:{mac.upper()}" if mac else "", did, f"esphome:{mac}" if mac else "", f"esphome:{nid}") if k
             ):
-                dev = dev_reg.async_get_device(identifiers={(DOMAIN, ident_key)})
+                dev = _util.get_device_by_did(dev_reg, ident_key, getattr(self.entry, "entry_id", None))
                 if dev is not None:
                     break
             if dev is None or getattr(dev, "area_id", None):
@@ -3799,18 +3842,63 @@ class UniHomeRuntime:
                 else []
             ),
             "router_ble_proxies": (
-                self.router_ble.snapshot()
-                if getattr(self, "router_ble", None) is not None
+                self._router_ble.snapshot()
+                if getattr(self, "_router_ble", None) is not None
                 else []
             ),
         }
 
     @callback
-    def _on_ha_reg_updated(self, _ev: Any = None) -> None:
-        self._did_to_dev_id = None
+    def _on_ha_reg_updated(self, ev: Any = None) -> None:
+        event_type = getattr(ev, "event_type", None)
+        data = getattr(ev, "data", None)
         sig_cache = getattr(self, "_dev_reg_sig", None)
+        if event_type == "device_registry_updated" and isinstance(data, Mapping):
+            dev_id = data.get("device_id")
+            if dev_id:
+                dev_reg, _ = self._reg_lookups()
+                dev_entry = (
+                    dev_reg.async_get(dev_id)
+                    if dev_reg is not None and callable(getattr(dev_reg, "async_get", None))
+                    else None
+                )
+                idents = getattr(dev_entry, "identifiers", ()) or ()
+                uh_dids = [
+                    str(ident[1])
+                    for ident in idents
+                    if isinstance(ident, (tuple, list)) and len(ident) >= 2 and ident[0] == DOMAIN
+                ]
+                has_ext = any(
+                    isinstance(ident, (tuple, list)) and len(ident) >= 2 and ident[0] != DOMAIN
+                    for ident in idents
+                )
+                if uh_dids and not has_ext:
+                    idx = getattr(self, "_did_to_dev_id", None)
+                    for d in uh_dids:
+                        if isinstance(sig_cache, dict):
+                            sig_cache.pop(d, None)
+                        if isinstance(idx, dict):
+                            idx.pop(d, None)
+                    return
+                self._ext_reg_gen = int(getattr(self, "_ext_reg_gen", 0)) + 1
+                self._ext_reg_idx = None
+                self._ext_reg_idx_fp = None
+                idx = getattr(self, "_did_to_dev_id", None)
+                if isinstance(idx, dict):
+                    gone = [d for d, did_ref in idx.items() if did_ref == dev_id]
+                    for d in gone:
+                        idx.pop(d, None)
+                        if isinstance(sig_cache, dict):
+                            sig_cache.pop(d, None)
+                elif isinstance(sig_cache, dict):
+                    sig_cache.clear()
+                return
+        self._did_to_dev_id = None
         if sig_cache is not None:
             sig_cache.clear()
+        self._ext_reg_gen = int(getattr(self, "_ext_reg_gen", 0)) + 1
+        self._ext_reg_idx = None
+        self._ext_reg_idx_fp = None
 
     def _resolve_did_for_reg_entry(self, reg_entry: Any) -> str | None:
         uid = str(getattr(reg_entry, "unique_id", "") or "")
@@ -3892,6 +3980,7 @@ class UniHomeRuntime:
 
     def _invalidate_reg_cache(self) -> None:
         self._did_to_dev_id = None
+        self._ext_reg_gen = int(getattr(self, "_ext_reg_gen", 0)) + 1
         self._ext_reg_idx = None
         self._ext_reg_idx_fp = None
 
@@ -4474,9 +4563,32 @@ class UniHomeRuntime:
                 or getattr(info, "protocol", "") in _BRIDGED_PROTOCOLS
             )
         ):
-            from .ecosystems.appliances import merge_matched_ha_into_row
+            from .ecosystems.appliances import _active_bridged_entries, merge_matched_ha_into_row
 
-            merge_matched_ha_into_row(self.hass, state_row, include_entities=False, lang=self.language)
+            if _active_bridged_entries(self.hass):
+                tmp_keys: list[str] = []
+                for k, v in (
+                    ("mac", getattr(info, "mac", None)),
+                    ("model", getattr(info, "model", None)),
+                    ("name", getattr(info, "name", None)),
+                ):
+                    if v and k not in state_row:
+                        state_row[k] = v
+                        tmp_keys.append(k)
+                info_extra = getattr(info, "extra", None)
+                if isinstance(info_extra, Mapping):
+                    for k in ("ha_id", "vib"):
+                        v = info_extra.get(k)
+                        if v and k not in state_row:
+                            state_row[k] = v
+                            tmp_keys.append(k)
+                try:
+                    merge_matched_ha_into_row(
+                        self.hass, state_row, include_entities=False, lang=self.language
+                    )
+                finally:
+                    for k in tmp_keys:
+                        state_row.pop(k, None)
         return state_row, route
 
     def _missing_device_payload(self, did: str) -> dict[str, Any]:
@@ -4927,7 +5039,25 @@ class UniHomeRuntime:
         devices_map = getattr(dev_reg, "devices", None)
         if not isinstance(devices_map, Mapping):
             return None
-        fp = (id(dev_reg), len(devices_map), next(reversed(devices_map), None) if devices_map else None)
+        if getattr(self, "_unsubs", None):
+            fp: Any = (id(dev_reg), "gen", int(getattr(self, "_ext_reg_gen", 0)))
+        else:
+            fp = (
+                id(dev_reg),
+                tuple(
+                    (
+                        id(d),
+                        getattr(d, "area_id", None),
+                        getattr(d, "name_by_user", None),
+                        getattr(d, "disabled_by", None),
+                    )
+                    for d in _util.iter_device_entries(dev_reg)
+                    if not any(
+                        isinstance(i, (tuple, list)) and len(i) >= 2 and i[0] == DOMAIN
+                        for i in (getattr(d, "identifiers", ()) or ())
+                    )
+                ),
+            )
         if getattr(self, "_ext_reg_idx_fp", None) == fp:
             cached_idx = getattr(self, "_ext_reg_idx", None)
             if cached_idx is not None:
@@ -5287,28 +5417,7 @@ def reset_integration_version() -> None:
 
 def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None) -> Any:
     """Resolve a HA DeviceEntry for ``(DOMAIN, did)`` by identifier."""
-    if dev_reg is None or not did:
-        return None
-    by_ident = getattr(dev_reg, "async_get_device_by_identifier", None)
-    if callable(by_ident):
-        return by_ident((DOMAIN, did), config_entry_id)
-    get_devs = getattr(dev_reg, "async_get_devices", None)
-    rows: Any = None
-    if callable(get_devs):
-        rows = get_devs(identifiers={(DOMAIN, did)}) or ()
-    elif getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
-        rows = (d for d in _util.iter_device_entries(dev_reg) if (DOMAIN, did) in (getattr(d, "identifiers", None) or ()))
-    if rows is not None:
-        fallback = None
-        for d in rows:
-            ceids = _util.device_config_entry_ids(d)
-            if not config_entry_id or config_entry_id in ceids:
-                return d
-            if fallback is None:
-                fallback = d
-        return fallback
-    fn = getattr(dev_reg, "async_get_device", None)
-    return fn(identifiers={(DOMAIN, did)}) if callable(fn) else None
+    return _util.get_device_by_did(dev_reg, did, config_entry_id)
 
 
 def room_of(info: Any) -> str | None:

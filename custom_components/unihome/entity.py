@@ -1667,7 +1667,9 @@ class EntityManager:
                 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
                 dev_reg = dr.async_get(self.rt.hass)
-                dev_entry = dev_reg.async_get_device(identifiers={(DOMAIN, did)})
+                dev_entry = _util.get_device_by_did(
+                    dev_reg, did, getattr(self.rt.entry, "entry_id", None)
+                )
                 if dev_entry is not None:
                     return [
                         reg_e

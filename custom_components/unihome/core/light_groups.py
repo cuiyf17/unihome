@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import logging
 import re
+import time
 from typing import Any
 
 from homeassistant.components import light as ha_light
@@ -23,7 +24,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .._util import iter_device_entries, iter_entity_entries
+from .._util import get_device_by_did, iter_device_entries, iter_entity_entries
 from ..const import DOMAIN
 
 _LOG = logging.getLogger(__name__)
@@ -34,6 +35,12 @@ _MAX_GROUPS = 128
 _MAX_MEMBERS = 64
 _COLOR_CAPABLE_MODES = frozenset({"rgb", "hs", "xy", "rgbw", "rgbww"})
 _BRIGHT_CAPABLE_MODES = _COLOR_CAPABLE_MODES | frozenset({"brightness", "color_temp", "white"})
+_SYNC_DEBOUNCE_S = 0.85
+_SYNC_CMD_VERIFY_S = 1.0
+_SYNC_CMD_WINDOW_S = 3.5
+_MAX_SYNC_RETRIES = 2
+_SYNC_COOLDOWN_S = 15.0
+_EXPOSE_ASSISTANTS = ("conversation", "cloud.alexa", "cloud.google_assistant")
 
 
 def _slug_gid(raw: str, fallback_seed: str = "") -> str:
@@ -187,6 +194,8 @@ def normalize_light_groups(raw: Any) -> dict[str, dict[str, Any]]:
             "entities": entities,
             "member_dids": _norm_did_list(row.get("member_dids")),
             "all_mode": bool(row.get("all_mode", False)),
+            "sync_on_off": bool(row.get("sync_on_off", False)),
+            "hide_members": bool(row.get("hide_members", False)),
         }
         if len(out) >= _MAX_GROUPS:
             break
@@ -248,10 +257,21 @@ class UniHomeLightGroupEntity(LightEntity):
         "_cached_raw_states",
         "_cfg",
         "_coalesce_handle",
+        "_consensus_on",
         "_disabled",
         "_entity_ids",
+        "_group_cmd_until",
+        "_hide_members",
+        "_last_member_edge_on",
         "_last_written_edge",
         "_member_dids",
+        "_sync_cooldown_until",
+        "_sync_handle",
+        "_sync_on_off",
+        "_sync_retries",
+        "_sync_sending",
+        "_sync_task",
+        "_target_on",
         "_unsub_track",
         "group_id",
         "rt",
@@ -261,7 +281,7 @@ class UniHomeLightGroupEntity(LightEntity):
     _attr_name = None
     _attr_should_poll = False
     _unrecorded_attributes = getattr(LightEntity, "_unrecorded_attributes", frozenset()) | frozenset(
-        {"entity_id", "member_dids", "all_mode", "group_id"}
+        {"entity_id", "member_dids", "all_mode", "sync_on_off", "hide_members", "group_id"}
     )
 
     def __init__(self, rt: Any, group_id: str, cfg: Mapping[str, Any]) -> None:
@@ -274,12 +294,23 @@ class UniHomeLightGroupEntity(LightEntity):
         self._entity_ids: list[str] = list(cfg.get("entities") or ())
         self._member_dids: list[str] = list(cfg.get("member_dids") or ())
         self._all_mode: bool = bool(cfg.get("all_mode", False))
+        self._sync_on_off: bool = bool(cfg.get("sync_on_off", False))
+        self._hide_members: bool = bool(cfg.get("hide_members", False))
         self._disabled = False
         self._unsub_track: Callable[[], None] | None = None
         self._cached_mstates: list[tuple[str, Any]] | None = None
         self._cached_raw_states: list[Any] | None = None
         self._coalesce_handle: Any = None
         self._last_written_edge: tuple[bool | None, bool] | None = None
+        self._consensus_on: bool | None = None
+        self._target_on: bool | None = None
+        self._group_cmd_until: float = 0.0
+        self._last_member_edge_on: bool | None = None
+        self._sync_handle: Any = None
+        self._sync_task: asyncio.Task[None] | None = None
+        self._sync_retries: int = 0
+        self._sync_cooldown_until: float = 0.0
+        self._sync_sending: bool = False
 
     @property
     def unique_id(self) -> str:
@@ -304,11 +335,19 @@ class UniHomeLightGroupEntity(LightEntity):
         self._entity_ids = list(cfg.get("entities") or ())
         self._member_dids = list(cfg.get("member_dids") or ())
         self._all_mode = bool(cfg.get("all_mode", False))
+        self._sync_on_off = bool(cfg.get("sync_on_off", False))
+        self._hide_members = bool(cfg.get("hide_members", False))
         self._disabled = False
         self._cancel_coalesce()
+        self._cancel_sync_work()
+        self._sync_retries = 0
+        self._sync_cooldown_until = 0.0
+        self._target_on = None
+        self._group_cmd_until = 0.0
         self._cached_mstates = None
         self._cached_raw_states = None
         self._last_written_edge = None
+        self._refresh_consensus()
         if old_eids != self._entity_ids and getattr(self, "hass", None) is not None:
             self._resubscribe()
         if getattr(self, "hass", None) is not None:
@@ -324,8 +363,21 @@ class UniHomeLightGroupEntity(LightEntity):
             with contextlib.suppress(Exception):
                 handle.cancel()
 
+    def _cancel_sync_timer(self) -> None:
+        handle, self._sync_handle = self._sync_handle, None
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                handle.cancel()
+
+    def _cancel_sync_work(self) -> None:
+        self._cancel_sync_timer()
+        task, self._sync_task = self._sync_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
     def _unsub(self) -> None:
         self._cancel_coalesce()
+        self._cancel_sync_work()
         self._cached_mstates = None
         self._cached_raw_states = None
         self._last_written_edge = None
@@ -412,11 +464,146 @@ class UniHomeLightGroupEntity(LightEntity):
         )
         return (is_on_val, avail)
 
+    def _avail_on_off_members(self) -> tuple[list[str], list[str]]:
+        hass = getattr(self, "hass", None)
+        states = getattr(hass, "states", None) if hass is not None else None
+        if states is None or not self._entity_ids:
+            return [], []
+        on_eids: list[str] = []
+        off_eids: list[str] = []
+        for eid in self._entity_ids:
+            st = states.get(eid)
+            if st is None:
+                continue
+            val = str(getattr(st, "state", "") or "").strip().lower()
+            if val == "on":
+                on_eids.append(eid)
+            elif val == "off":
+                off_eids.append(eid)
+        return on_eids, off_eids
+
+    def _refresh_consensus(self) -> None:
+        on_eids, off_eids = self._avail_on_off_members()
+        if len(on_eids) + len(off_eids) >= 2 and (not on_eids or not off_eids):
+            self._consensus_on = bool(on_eids)
+            self._sync_retries = 0
+
+    def _schedule_sync_check(self, delay_s: float) -> None:
+        if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
+            return
+        self._cancel_sync_timer()
+        loop = getattr(self.hass, "loop", None)
+        if loop is None:
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+        if loop is not None and callable(getattr(loop, "call_later", None)):
+            self._sync_handle = loop.call_later(max(0.05, float(delay_s)), self._on_sync_timer)
+
     @callback
-    def _on_member_event(self, _event: Any = None) -> None:
+    def _on_sync_timer(self) -> None:
+        self._sync_handle = None
+        if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
+            return
+        prev = self._sync_task
+        if prev is not None and not prev.done():
+            return
+        spawn = getattr(self.hass, "async_create_task", None)
+        if not callable(spawn):
+            spawn = asyncio.create_task
+        task = spawn(self._async_enforce_sync_on_off())
+        self._sync_task = task
+
+        def _done(done_task: asyncio.Task[None]) -> None:
+            if self._sync_task is done_task:
+                self._sync_task = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_done)
+
+    async def _async_call_eids_on_off(self, eids: Sequence[str], turn_on: bool) -> None:
+        hass = getattr(self, "hass", None)
+        svcs = getattr(hass, "services", None) if hass is not None else None
+        if svcs is None or not eids:
+            return
+        svc = "turn_on" if turn_on else "turn_off"
+        ctx = getattr(self, "_context", None)
+        tasks: list[Any] = []
+        light_eids = [e for e in eids if e.startswith("light.")]
+        sw_eids = [e for e in eids if e.startswith("switch.")]
+        if light_eids:
+            tasks.append(svcs.async_call("light", svc, {"entity_id": light_eids}, blocking=True, context=ctx))
+        if sw_eids:
+            tasks.append(svcs.async_call("switch", svc, {"entity_id": sw_eids}, blocking=True, context=ctx))
+        if tasks:
+            await asyncio.gather(*tasks)
+
+    async def _async_enforce_sync_on_off(self) -> None:
+        if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
+            return
+        on_eids, off_eids = self._avail_on_off_members()
+        if not on_eids or not off_eids:
+            if len(on_eids) + len(off_eids) >= 2:
+                self._consensus_on = bool(on_eids)
+            self._sync_retries = 0
+            return
+        now = time.monotonic()
+        if now < self._sync_cooldown_until:
+            return
+        if self._sync_retries >= _MAX_SYNC_RETRIES:
+            self._sync_cooldown_until = now + _SYNC_COOLDOWN_S
+            self._sync_retries = 0
+            return
+        if self._target_on is not None and now < self._group_cmd_until:
+            want_on = self._target_on
+        elif len(on_eids) != len(off_eids):
+            want_on = len(on_eids) > len(off_eids)
+        elif self._consensus_on is not None:
+            want_on = not self._consensus_on
+        elif self._last_member_edge_on is not None:
+            want_on = self._last_member_edge_on
+        else:
+            want_on = True
+        stragglers = off_eids if want_on else on_eids
+        self._sync_retries += 1
+        self._sync_sending = True
+        try:
+            await self._async_call_eids_on_off(stragglers, want_on)
+        except Exception as err:
+            _LOG.debug("light group %s sync_on_off call failed: %s", self.group_id, err)
+        finally:
+            self._sync_sending = False
+        on2, off2 = self._avail_on_off_members()
+        if on2 and off2:
+            if not self._disabled:
+                self._schedule_sync_check(_SYNC_CMD_VERIFY_S)
+        else:
+            if len(on2) + len(off2) >= 2:
+                self._consensus_on = bool(on2)
+            self._sync_retries = 0
+
+    @callback
+    def _on_member_event(self, event: Any = None) -> None:
         hass = getattr(self, "hass", None)
         if self._disabled or hass is None:
             return
+        if event is not None:
+            ev_data = getattr(event, "data", None) or {}
+            old_s = str(getattr(ev_data.get("old_state"), "state", "") or "").lower()
+            new_s = str(getattr(ev_data.get("new_state"), "state", "") or "").lower()
+            if new_s in ("on", "off") and old_s != new_s:
+                self._last_member_edge_on = new_s == "on"
+                if not self._sync_sending and time.monotonic() >= self._sync_cooldown_until:
+                    self._sync_retries = 0
+        if self._sync_on_off:
+            on_eids, off_eids = self._avail_on_off_members()
+            if on_eids and off_eids:
+                self._schedule_sync_check(_SYNC_DEBOUNCE_S)
+            else:
+                self._cancel_sync_timer()
+                if len(on_eids) + len(off_eids) >= 2:
+                    self._consensus_on = bool(on_eids)
+                self._sync_retries = 0
         if self._coalesce_handle is not None:
             return
         cur_edge = self._fast_edge_pair()
@@ -435,6 +622,7 @@ class UniHomeLightGroupEntity(LightEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        self._refresh_consensus()
         self._resubscribe()
 
     async def async_will_remove_from_hass(self) -> None:
@@ -613,6 +801,8 @@ class UniHomeLightGroupEntity(LightEntity):
             "entity_id": list(self._entity_ids),
             "member_dids": list(self._member_dids),
             "all_mode": self._all_mode,
+            "sync_on_off": self._sync_on_off,
+            "hide_members": self._hide_members,
             "group_id": self.group_id,
         }
 
@@ -620,6 +810,10 @@ class UniHomeLightGroupEntity(LightEntity):
         hass = getattr(self, "hass", None)
         if hass is None or not self._entity_ids:
             return
+        self._target_on = True
+        self._group_cmd_until = time.monotonic() + _SYNC_CMD_WINDOW_S
+        self._sync_retries = 0
+        self._sync_cooldown_until = 0.0
         ctx = getattr(self, "_context", None)
         attr_t = getattr(ha_light, "ATTR_TRANSITION", "transition")
         tasks: list[Any] = []
@@ -672,11 +866,17 @@ class UniHomeLightGroupEntity(LightEntity):
             )
         if tasks:
             await asyncio.gather(*tasks)
+        if self._sync_on_off and not self._disabled:
+            self._schedule_sync_check(_SYNC_CMD_VERIFY_S)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         hass = getattr(self, "hass", None)
         if hass is None or not self._entity_ids:
             return
+        self._target_on = False
+        self._group_cmd_until = time.monotonic() + _SYNC_CMD_WINDOW_S
+        self._sync_retries = 0
+        self._sync_cooldown_until = 0.0
         ctx = getattr(self, "_context", None)
         attr_t = getattr(ha_light, "ATTR_TRANSITION", "transition")
         tasks: list[Any] = []
@@ -695,6 +895,8 @@ class UniHomeLightGroupEntity(LightEntity):
             )
         if tasks:
             await asyncio.gather(*tasks)
+        if self._sync_on_off and not self._disabled:
+            self._schedule_sync_check(_SYNC_CMD_VERIFY_S)
 
 
 class LightGroupManager:
@@ -708,6 +910,7 @@ class LightGroupManager:
         self._entities: dict[str, UniHomeLightGroupEntity] = {}
         self._last_reg_sync_sig: tuple[Any, ...] | None = None
         self._last_applied_config: dict[str, dict[str, Any]] | None = None
+        self._managed_hidden_eids: set[str] = set()
 
     def config(self) -> dict[str, dict[str, Any]]:
         return normalize_light_groups(self.runtime.option("light_groups"))
@@ -735,6 +938,7 @@ class LightGroupManager:
         self._light_adder = None
         self._last_reg_sync_sig = None
         self._last_applied_config = None
+        self._managed_hidden_eids.clear()
 
     def sync_entities(self) -> None:
         if self._light_adder is None:
@@ -761,6 +965,130 @@ class LightGroupManager:
         if to_add:
             self._light_adder(to_add)
         self._sync_registries()
+        self._last_applied_config = want
+
+    def _expand_group_hidden_entities(
+        self,
+        direct_eids: set[str],
+        *,
+        dreg: Any,
+        ereg: Any,
+        er_mod: Any,
+    ) -> set[str]:
+        """Expand member entity IDs to include dedicated single-lamp device sibling entities."""
+        expanded = set(direct_eids)
+        seen_devs: set[str] = set()
+        entries_for_dev = getattr(er_mod, "async_entries_for_device", None)
+        for eid in list(direct_eids):
+            reg_e = ereg.async_get(eid) if hasattr(ereg, "async_get") else None
+            dev_id = getattr(reg_e, "device_id", None) if reg_e is not None else None
+            if not dev_id or dev_id in seen_devs:
+                continue
+            seen_devs.add(dev_id)
+            dev = dreg.async_get(dev_id) if hasattr(dreg, "async_get") else None
+            if dev is None:
+                continue
+            idents = getattr(dev, "identifiers", ()) or ()
+            is_unihome_dev = any(
+                isinstance(pair, (tuple, list))
+                and len(pair) >= 2
+                and pair[0] == DOMAIN
+                and not str(pair[1]).startswith("group.uh_")
+                for pair in idents
+            )
+            if not is_unihome_dev or not callable(entries_for_dev):
+                continue
+            dev_ents = list(entries_for_dev(ereg, dev_id, include_disabled_entities=True))
+            ctrl_eids = [
+                str(getattr(e, "entity_id", "") or "")
+                for e in dev_ents
+                if getattr(e, "disabled_by", None) is None
+                and getattr(e, "entity_category", None) is None
+                and str(getattr(e, "entity_id", "") or "").split(".", 1)[0] in ("light", "switch")
+            ]
+            if ctrl_eids and all(ce in direct_eids for ce in ctrl_eids):
+                for e in dev_ents:
+                    seid = str(getattr(e, "entity_id", "") or "")
+                    if seid:
+                        expanded.add(seid)
+        return expanded
+
+    def _sync_member_hiding(
+        self,
+        want: Mapping[str, Mapping[str, Any]],
+        *,
+        dreg: Any,
+        ereg: Any,
+        er_mod: Any,
+        active_lg_eids: set[str],
+    ) -> None:
+        hider_cls = getattr(er_mod, "RegistryEntryHider", None)
+        int_hider = getattr(hider_cls, "INTEGRATION", "integration") if hider_cls is not None else "integration"
+        resolve_fn = getattr(er_mod, "async_resolve_entity_id", None)
+        direct_wanted: set[str] = set()
+        for gid, row in want.items():
+            if not row.get("hide_members"):
+                continue
+            own_eid = str(getattr(self._entities.get(gid), "entity_id", "") or "")
+            if not own_eid and hasattr(ereg, "async_get_entity_id"):
+                own_eid = str(ereg.async_get_entity_id("light", DOMAIN, f"unihome_lg_{gid}") or "")
+            for raw_eid in row.get("entities") or ():
+                eid = str(raw_eid or "").strip().lower()
+                if not eid:
+                    continue
+                if callable(resolve_fn):
+                    with contextlib.suppress(Exception):
+                        resolved = resolve_fn(ereg, eid)
+                        if resolved:
+                            eid = str(resolved).strip().lower()
+                if own_eid and eid == own_eid.lower():
+                    continue
+                direct_wanted.add(eid)
+        wanted_hidden = self._expand_group_hidden_entities(direct_wanted, dreg=dreg, ereg=ereg, er_mod=er_mod)
+        prev_eids = set(self._managed_hidden_eids)
+        if self._last_applied_config:
+            prev_direct: set[str] = set()
+            for row in self._last_applied_config.values():
+                if row.get("hide_members"):
+                    for raw_eid in row.get("entities") or ():
+                        if raw_eid:
+                            prev_direct.add(str(raw_eid).strip().lower())
+            if prev_direct:
+                prev_eids |= self._expand_group_hidden_entities(prev_direct, dreg=dreg, ereg=ereg, er_mod=er_mod)
+
+        upd_ent = getattr(ereg, "async_update_entity", None)
+        if not callable(upd_ent):
+            return
+
+        exposed_data = getattr(self.hass, "data", {})
+        ee_mod: Any = None
+        if isinstance(exposed_data, Mapping) and "homeassistant.exposed_entities" in exposed_data:
+            with contextlib.suppress(Exception):
+                from homeassistant.components.homeassistant import exposed_entities as ee_mod
+
+        for eid in wanted_hidden:
+            reg_e = ereg.async_get(eid) if hasattr(ereg, "async_get") else None
+            if reg_e is None:
+                continue
+            cur_hidden = getattr(reg_e, "hidden_by", None)
+            if cur_hidden is None:
+                upd_ent(eid, hidden_by=int_hider)
+                cur_hidden = int_hider
+            if cur_hidden == int_hider or str(cur_hidden) == str(int_hider):
+                self._managed_hidden_eids.add(eid)
+            if ee_mod is not None:
+                for assistant in _EXPOSE_ASSISTANTS:
+                    with contextlib.suppress(Exception):
+                        if ee_mod.async_should_expose(self.hass, assistant, eid):
+                            ee_mod.async_expose_entity(self.hass, assistant, eid, False)
+
+        for eid in (prev_eids - wanted_hidden) | (active_lg_eids - wanted_hidden):
+            reg_e = ereg.async_get(eid) if hasattr(ereg, "async_get") else None
+            if reg_e is not None:
+                cur_hidden = getattr(reg_e, "hidden_by", None)
+                if cur_hidden == int_hider or str(cur_hidden) == str(int_hider):
+                    upd_ent(eid, hidden_by=None)
+            self._managed_hidden_eids.discard(eid)
 
     def _sync_registries(self) -> None:
         if self.hass is None or getattr(self.runtime, "_stopped", False):
@@ -769,7 +1097,17 @@ class LightGroupManager:
         entry_id = getattr(self.entry, "entry_id", None)
         sig = (
             entry_id,
-            tuple((gid, row["name"], row["room"], tuple(row["entities"])) for gid, row in sorted(want.items())),
+            tuple(
+                (
+                    gid,
+                    row["name"],
+                    row["room"],
+                    tuple(row["entities"]),
+                    bool(row.get("sync_on_off", False)),
+                    bool(row.get("hide_members", False)),
+                )
+                for gid, row in sorted(want.items())
+            ),
         )
         if sig == self._last_reg_sync_sig:
             return
@@ -788,14 +1126,18 @@ class LightGroupManager:
                 if callable(ent_for_entry) and entry_id
                 else list(iter_entity_entries(ereg))
             )
+            active_lg_eids: set[str] = set()
             for reg_e in ent_entries:
                 if getattr(reg_e, "platform", "") != DOMAIN:
                     continue
                 if entry_id and getattr(reg_e, "config_entry_id", None) != entry_id:
                     continue
                 uid = str(getattr(reg_e, "unique_id", "") or "")
-                if uid.startswith("unihome_lg_") and uid not in valid_uids:
-                    ereg.async_remove(reg_e.entity_id)
+                if uid.startswith("unihome_lg_"):
+                    if uid not in valid_uids:
+                        ereg.async_remove(reg_e.entity_id)
+                    elif getattr(reg_e, "entity_id", None):
+                        active_lg_eids.add(str(reg_e.entity_id).lower())
 
             dev_for_entry = getattr(dr, "async_entries_for_config_entry", None)
             dev_entries = (
@@ -818,7 +1160,7 @@ class LightGroupManager:
                 if str(getattr(aobj, "name", "") or "").strip()
             }
             for gid, row in want.items():
-                dev = dreg.async_get_device(identifiers={(DOMAIN, f"group.uh_{gid}")})
+                dev = get_device_by_did(dreg, f"group.uh_{gid}", entry_id)
                 if dev is not None and callable(upd_dev):
                     kwargs: dict[str, Any] = {}
                     want_name = str(row.get("name") or gid)
@@ -829,6 +1171,13 @@ class LightGroupManager:
                         kwargs["area_id"] = want_area
                     if kwargs:
                         upd_dev(dev.id, **kwargs)
+            self._sync_member_hiding(
+                want,
+                dreg=dreg,
+                ereg=ereg,
+                er_mod=er,
+                active_lg_eids=active_lg_eids,
+            )
             self._last_reg_sync_sig = sig
         except Exception:
             self._last_reg_sync_sig = None
@@ -947,7 +1296,8 @@ class LightGroupManager:
         resolved_home: str | None = None,
     ) -> dict[str, Any]:
         did = f"group.uh_{gid}"
-        ha_dev = dreg.async_get_device(identifiers={(DOMAIN, did)}) if dreg is not None else None
+        entry_id = getattr(self.entry, "entry_id", None)
+        ha_dev = get_device_by_did(dreg, did, entry_id) if dreg is not None else None
         custom_name = str(getattr(ha_dev, "name_by_user", None) or "").strip() if ha_dev is not None else ""
         room = (
             area_map.get(str(getattr(ha_dev, "area_id", "") or ""), "")
@@ -988,6 +1338,8 @@ class LightGroupManager:
                 "entity_id": list(cfg_row["entities"]),
                 "member_dids": list(cfg_row.get("member_dids") or ()),
                 "all_mode": bool(cfg_row.get("all_mode", False)),
+                "sync_on_off": bool(cfg_row.get("sync_on_off", False)),
+                "hide_members": bool(cfg_row.get("hide_members", False)),
                 "group_id": gid,
             }
         ent_list = [{
@@ -1035,6 +1387,8 @@ class LightGroupManager:
             "light_group_id": gid,
             "light_group_entities": list(cfg_row["entities"]),
             "light_group_all_mode": bool(cfg_row.get("all_mode", False)),
+            "light_group_sync_on_off": bool(cfg_row.get("sync_on_off", False)),
+            "light_group_hide_members": bool(cfg_row.get("hide_members", False)),
         }
         home_val = str(cfg_row.get("home") or "").strip()
         if not home_val:
@@ -1085,13 +1439,14 @@ class LightGroupManager:
         resolved_by_gid: dict[str, str] = {}
         batch_home_fn = getattr(self.runtime, "resolve_devices_home_batch", None)
         if len(want) > 1 and callable(batch_home_fn):
+            entry_id = getattr(self.entry, "entry_id", None)
             need_gids: list[str] = []
             need_items: list[tuple[str, str | None]] = []
             for gid, cfg_row in want.items():
                 if str(cfg_row.get("home") or "").strip():
                     continue
                 did = f"group.uh_{gid}"
-                ha_dev = dreg.async_get_device(identifiers={(DOMAIN, did)}) if dreg is not None else None
+                ha_dev = get_device_by_did(dreg, did, entry_id) if dreg is not None else None
                 room = (
                     area_map.get(str(getattr(ha_dev, "area_id", "") or ""), "")
                     if ha_dev is not None

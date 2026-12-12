@@ -843,12 +843,48 @@ def decode_access(src: int, dst: int, access: bytes) -> MeshMessage | None:
         if op == OP_LEVEL_STATUS and len(p) >= 2:
             return MeshMessage(src, dst, "level", {"level": _I16_LE.unpack_from(p, 0)[0]})
         if op == OP_LIGHTNESS_STATUS and len(p) >= 2:
-            return MeshMessage(src, dst, "lightness", {"lightness": _U16_LE.unpack_from(p, 0)[0]})
+            present_li = _U16_LE.unpack_from(p, 0)[0]
+            data_li: dict[str, Any] = {"lightness": present_li}
+            if len(p) >= 5:
+                target_li = _U16_LE.unpack_from(p, 2)[0]
+                rem = int(p[4])
+                data_li["present_lightness"] = present_li
+                data_li["target_lightness"] = target_li
+                data_li["remaining_time"] = rem
+                if (rem & 0x3F) > 0:
+                    data_li["lightness"] = target_li
+            return MeshMessage(src, dst, "lightness", data_li)
         if op == OP_CTL_STATUS and len(p) >= 4:
             li, t = _HH_LE.unpack_from(p, 0)
-            return MeshMessage(src, dst, "ctl", {"lightness": li, "temperature": t})
+            data_ctl: dict[str, Any] = {"lightness": li, "temperature": t}
+            if len(p) >= 9:
+                t_li, t_temp = _HH_LE.unpack_from(p, 4)
+                rem = int(p[8])
+                data_ctl["present_lightness"] = li
+                data_ctl["present_temperature"] = t
+                data_ctl["target_lightness"] = t_li
+                data_ctl["target_temperature"] = t_temp
+                data_ctl["remaining_time"] = rem
+                if (rem & 0x3F) > 0:
+                    data_ctl["lightness"] = t_li
+                    data_ctl["temperature"] = t_temp
+            return MeshMessage(src, dst, "ctl", data_ctl)
         if op == OP_CTL_TEMP_STATUS and len(p) >= 2:
-            return MeshMessage(src, dst, "ctl_temp", {"temperature": _U16_LE.unpack_from(p, 0)[0]})
+            present_t = _U16_LE.unpack_from(p, 0)[0]
+            data_ct: dict[str, Any] = {"temperature": present_t}
+            if len(p) >= 4:
+                data_ct["delta_uv"] = _I16_LE.unpack_from(p, 2)[0]
+            if len(p) >= 9:
+                target_t = _U16_LE.unpack_from(p, 4)[0]
+                target_duv = _I16_LE.unpack_from(p, 6)[0]
+                rem = int(p[8])
+                data_ct["present_temperature"] = present_t
+                data_ct["target_temperature"] = target_t
+                data_ct["remaining_time"] = rem
+                if (rem & 0x3F) > 0:
+                    data_ct["temperature"] = target_t
+                    data_ct["delta_uv"] = target_duv
+            return MeshMessage(src, dst, "ctl_temp", data_ct)
         if op == OP_LIGHT_HSL_STATUS and len(p) >= 6:
             li, hue, sat = _HHH_LE.unpack_from(p, 0)
             rgb24 = hsl16_to_rgb24(hue, sat, li if 0 < li < 65535 else 32768)
@@ -1024,6 +1060,18 @@ class TxCorrelator:
             targets = ((msg.src, siid, aiid), (msg.src, 0, 0))
         elif msg.kind == "onoff":
             targets = ((msg.src, 2, 1), (msg.src, 0, 0))
+        elif msg.kind == "lightness":
+            targets = ((msg.src, 2, 2), (msg.src, 0, 0))
+        elif msg.kind == "ctl_temp":
+            targets = ((msg.src, 2, 3), (msg.src - 1, 2, 3), (msg.src + 1, 2, 3), (msg.src, 0, 0))
+        elif msg.kind == "ctl":
+            targets = (
+                (msg.src, 2, 2),
+                (msg.src, 2, 3),
+                (msg.src - 1, 2, 3),
+                (msg.src + 1, 2, 3),
+                (msg.src, 0, 0),
+            )
         elif msg.kind == "light_hsl":
             targets = ((msg.src, 2, 4), (msg.src, 2, 2), (msg.src, 0, 0))
         else:

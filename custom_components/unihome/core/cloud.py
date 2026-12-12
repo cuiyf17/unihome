@@ -33,6 +33,48 @@ from ..const import DOMAIN
 from .redact import MASK, mask_middle
 
 _LOG = logging.getLogger(__name__)
+_MISSING = object()
+
+
+class _LazyKeyProvider:
+    """Lazy ``KeyProvider`` deferring ``unihome.ble.adapter`` import until keys exist."""
+
+    __slots__ = ("_has_candidates", "_inner", "_load_entries")
+
+    def __init__(
+        self,
+        load_entries: Callable[[], list[Any]],
+        has_candidates: Callable[[], bool],
+    ) -> None:
+        self._load_entries = load_entries
+        self._has_candidates = has_candidates
+        self._inner: Any = None
+
+    def _ensure(self) -> Any:
+        if self._inner is None and self._has_candidates():
+            from unihome.ble.adapter import CachedKeyProvider
+
+            self._inner = CachedKeyProvider(self._load_entries())
+        return self._inner
+
+    def replace(self, entries: Iterable[Any]) -> None:
+        items = list(entries)
+        if not items and self._inner is None:
+            return
+        if self._inner is None:
+            from unihome.ble.adapter import CachedKeyProvider
+
+            self._inner = CachedKeyProvider(items)
+        else:
+            self._inner.replace(items)
+
+    def lookup(self, mac: str) -> Any:
+        inner = self._ensure()
+        return inner.lookup(mac) if inner is not None else None
+
+    def __len__(self) -> int:
+        inner = self._ensure()
+        return len(inner) if inner is not None else 0
 
 
 def _active_xiaomi_home_entries(hass: Any) -> list[Any]:
@@ -568,8 +610,9 @@ class CloudAccountManager:
         """Flush any deferred room-override snapshot save immediately."""
         if self._logged_out_marker or self._closed:
             return
-        if self._coalesced_save_task is not None or self._delay_save_armed or self._saved_sig is None:
-            await self._async_save_snapshot()
+        was_delay_armed = self._delay_save_armed
+        if self._coalesced_save_task is not None or was_delay_armed or self._saved_sig is None:
+            await self._async_save_snapshot(force=was_delay_armed)
 
     async def _async_save_snapshot(self, *, force: bool = False, delay_s: float = 0.0) -> None:
         store = getattr(self, "_snap_store", None)
@@ -1465,15 +1508,22 @@ class CloudAccountManager:
                 _LOG.debug("skipping malformed manual bindkey")
         return list(entries.values())
 
+    def _has_key_candidates(self) -> bool:
+        if self.data.get("devices") or self.data.get("bindkeys"):
+            return True
+        return bool(self._manual_bindkeys())
+
     def _refresh_keys(self) -> None:
         if self._keys is not None:
+            if not self._has_key_candidates() and getattr(self._keys, "_inner", _MISSING) is None:
+                return
             self._keys.replace(self.key_entries())
 
     def key_provider(self) -> Any:
         if self._keys is None:
-            from unihome.ble.adapter import CachedKeyProvider
-
-            self._keys = CachedKeyProvider(self.key_entries())
+            self._keys = _LazyKeyProvider(self.key_entries, self._has_key_candidates)
+            if self._has_key_candidates():
+                self._keys._ensure()
         return self._keys
 
     # ---------------------------------------------------------------------- login
@@ -2520,6 +2570,9 @@ class CloudAccountManager:
         return await self._sync(api, region, **kw)
 
     async def async_close(self) -> None:
+        if self._delay_save_armed or self._coalesced_save_task is not None:
+            with contextlib.suppress(Exception):
+                await self.async_flush_snapshot()
         self._closed = True
         self._invalidate_session()
         self._cancel_pending_save()

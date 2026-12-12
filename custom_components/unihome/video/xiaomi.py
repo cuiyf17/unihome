@@ -14,16 +14,6 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
-from cryptography.hazmat.primitives import padding as sym_padding
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    PublicFormat,
-)
-
 from .._util import close_obj as _close_obj
 from ..core.cloud import StoreTokenStore, make_qr_fetcher
 from unihome.net.engine import read_bounded_response
@@ -69,6 +59,14 @@ class _TwoFactorFlow:
 
 def generate_x25519_keypair_hex() -> tuple[str, str]:
     """Generate an ephemeral X25519 keypair and return ``(public_hex, private_hex)``."""
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        NoEncryption,
+        PrivateFormat,
+        PublicFormat,
+    )
+
     priv = X25519PrivateKey.generate()
     pub_bytes = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     priv_bytes = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
@@ -116,6 +114,9 @@ def decrypt_smartcamera_image(enc_bytes: bytes, ssecurity_b64: str, iv: bytes) -
     if not ssecurity_b64 or len(iv) != 16:
         return None
     with contextlib.suppress(Exception):
+        from cryptography.hazmat.primitives import padding as sym_padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
         aes_key = base64.b64decode(ssecurity_b64)
         if len(aes_key) not in (16, 24, 32):
             return None

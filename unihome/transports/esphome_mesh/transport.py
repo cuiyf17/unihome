@@ -317,6 +317,7 @@ class EspHomeMeshTransport(Transport):
                 formats=dict(d.formats),
                 ele_num=d.ele_num,
                 category=d.category,
+                mac=d.mac,
             )
             for d in self.state.devices.values()
             if d.pri_address > 0
@@ -650,6 +651,8 @@ class EspHomeMeshTransport(Transport):
             await self.state.flush(fsync=True)
         if self._esphome_manager is not None and self._mgr_detach is None:
             self._mgr_detach = self.pool.attach_esphome_manager(self._esphome_manager)
+        if self._unsub_mesh_learn is None:
+            self._unsub_mesh_learn = self.adapter.add_mesh_listener(self._learn_from_message)
         await self.pool.start()
         mark_connected(self)
         infos = await self.list_devices()
@@ -768,6 +771,12 @@ class EspHomeMeshTransport(Transport):
         if msg.kind == "miot_status":
             fmt = dev.formats.get((siid, piid), "")
             return meshmod.decode_miot_value(fmt, bytes(msg.data.get("raw") or b""))
+        if msg.kind == "lightness":
+            return round(msg.data["lightness"] * 100 / 65535)
+        if msg.kind == "ctl_temp":
+            return int(msg.data["temperature"])
+        if msg.kind == "ctl":
+            return int(msg.data["temperature"]) if piid == 3 else round(msg.data["lightness"] * 100 / 65535)
         if msg.kind == "light_hsl":
             return round(msg.data["lightness"] * 100 / 65535) if piid == 2 else msg.data.get("rgb")
         return msg.data

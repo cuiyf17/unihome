@@ -209,8 +209,27 @@ async def async_discover_aqara_whois(
     )
 
 
-def _ga(item: Any, attr: str, default: Any = "") -> str:
-    return _opt_str(getattr(item, attr, default))
+def _graw(item: Any, *attrs: str, default: Any = None) -> Any:
+    if isinstance(item, Mapping):
+        for attr in attrs:
+            val = item.get(attr)
+            if val not in (None, ""):
+                return val
+        return default
+    for attr in attrs:
+        val = getattr(item, attr, None)
+        if val not in (None, ""):
+            return val
+    return default
+
+
+def _ga(item: Any, *attrs: str, default: Any = "") -> str:
+    for attr in attrs:
+        raw = item.get(attr) if isinstance(item, Mapping) else getattr(item, attr, None)
+        s = _opt_str(raw)
+        if s:
+            return s
+    return _opt_str(default)
 
 
 def _set_if(rec: dict[str, Any], key: str, val: Any) -> None:
@@ -654,7 +673,7 @@ def _normalize_midea_discovery(item: Mapping[str, Any]) -> dict[str, Any]:
     ver = int(item.get("version") or 2)
     is_v3 = ver >= 3
     dtype = item.get("device_type") or item.get("type") or 0xAC
-    host = _opt_str(item.get("host"))
+    host = _opt_str(item.get("host") or item.get("ip") or item.get("address"))
     return _discovery_row(
         "midea", host, item.get("port"), 6444,
         mac=norm_mac_colon(_opt_str(item.get("mac"))),
@@ -671,32 +690,35 @@ def _normalize_brand_discovery(brand: str, item: Any) -> dict[str, Any]:
         return _normalize_midea_discovery(item)
     if brand == "aqara":
         return dict(item) if isinstance(item, Mapping) else {}
-    host = _ga(item, "host")
+    host = _ga(item, "host", "ip", "address")
     raw_mac = _ga(item, "mac")
     mac = norm_mac_colon(raw_mac)
-    port = getattr(item, "port", None)
+    port = _graw(item, "port")
     if brand == "gree":
         mid = _ga(item, "mid")
+        cver_raw = _graw(item, "cipher_version", "cipher_ver", default=1)
+        cver = int(cver_raw) if isinstance(cver_raw, (int, float, str)) and str(cver_raw).strip().isdigit() else 1
         return _discovery_row(
             brand, host, 7000 if port is None else port, 7000, mac=mac, device_id=raw_mac,
             name=_ga(item, "name") or f"Gree ({host})", model=_ga(item, "model") or mid,
-            version=f"v{getattr(item, 'cipher_version', 1)}", mid=mid, sub_cnt=int(getattr(item, "sub_cnt", 0) or 0),
+            version=_ga(item, "version") or f"v{cver}", cipher_version=cver, mid=mid,
+            sub_cnt=int(_graw(item, "sub_cnt", default=0) or 0),
         )
     if brand == "daikin":
         return _discovery_row(
             brand, host, 80 if port is None else port, 80, mac=mac, device_id=raw_mac or host,
             name=_ga(item, "name") or f"Daikin ({host})", model=_ga(item, "variant") or "daikin",
-            use_ssl=bool(getattr(item, "use_ssl", False)),
+            use_ssl=bool(_graw(item, "use_ssl", default=False)),
         )
     if brand == "broadlink":
-        devtype = int(getattr(item, "devtype", 0x4E2A) or 0x4E2A)
+        devtype = int(_graw(item, "devtype", default=0x4E2A) or 0x4E2A)
         return _discovery_row(
             brand, host, 80 if port is None else port, 80, mac=mac, device_id=raw_mac or host,
             name=_ga(item, "name") or f"Broadlink/AUX ({host})", model=_ga(item, "model") or f"0x{devtype:04X}",
             devtype=devtype,
         )
     if brand == "tuya":
-        gw_id, pk = _ga(item, "gw_id"), _ga(item, "product_key")
+        gw_id, pk = _ga(item, "gw_id", "id"), _ga(item, "product_key")
         return _discovery_row(
             brand, host, 6668 if port is None else port, 6668, device_id=gw_id,
             name=_ga(item, "name") or f"Tuya ({gw_id or host})", model=pk or "tuya.switch.lan",

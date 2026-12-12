@@ -345,9 +345,10 @@ class HaierLanClient:
         attrs = rsp.get("attrs")
         return dict(attrs) if isinstance(attrs, dict) else dict(rsp)
 
-    async def set_property(self, attr: str, value: Any) -> dict[str, Any]:
+    async def set_property(self, attr: str, value: Any, *, profile: Any = None) -> dict[str, Any]:
         """Write a writable attribute and return updated appliance state."""
-        hit = profile_key_index(profile_for(self.cfg.model)).get(attr)
+        prof = profile if profile is not None else profile_for(self.cfg.model)
+        hit = profile_key_index(prof).get(attr)
         spec = hit[1] if hit is not None else None
         if spec is None or not spec.writable:
             raise NotSupported(f"haier attribute not writable: {attr}")
@@ -1418,6 +1419,12 @@ class HaierLanTransport(Transport):
                         raise TransportError(str(err)) from err
                     continue
 
+                cloud_ready = bool(self._cloud_ws is not None and self._cloud_ws.connected)
+                use_lan_json = (
+                    eff_proto == "uhome_json"
+                    or (dev.json_client is not None and dev.json_client._writer is not None)
+                    or not cloud_ready
+                )
                 lan_items = []
                 for key, value, _, spec in items:
                     handled = await self._handle_lock_or_guard_locked(dev, key, value, spec)
@@ -1426,25 +1433,26 @@ class HaierLanTransport(Transport):
                         continue
                     attr_name = spec.key
                     norm_val = _norm_mode_value(is_lhpa200, attr_name, value)
-                    if not (is_lhpa200 and attr_name in _USS_WRITABLE_ATTRS):
+                    if not use_lan_json and not (is_lhpa200 and attr_name in _USS_WRITABLE_ATTRS) and spec.cloud_key and cloud_ready:
                         results[key] = await self._send_cloud_prop_locked(
                             dev, key, spec, norm_val, cloud_id
                         )
                         continue
-                    lan_items.append((key, value, attr_name, norm_val))
+                    lan_items.append((key, value, attr_name, norm_val, spec))
                 if not lan_items:
                     continue
 
+                dev_prof = self._profile_for_dev(dev)
                 client: HaierLanClient | None = None
                 reusable = False
                 try:
                     was_cached = dev.json_client is not None and dev.json_client._writer is not None
                     client, reusable = await self._acquire_lan_client_locked(dev)
                     self._note_resolved_client(dev, client)
-                    for idx_item, (key, value, attr_name, norm_val) in enumerate(lan_items):
+                    for idx_item, (key, value, attr_name, norm_val, _spec) in enumerate(lan_items):
                         t_cmd = self._clock()
                         try:
-                            rsp = await client.set_property(attr_name, value)
+                            rsp = await client.set_property(attr_name, value, profile=dev_prof)
                         except NotSupported:
                             raise
                         except Exception:
@@ -1454,7 +1462,7 @@ class HaierLanTransport(Transport):
                             t_cmd = self._clock()
                             client, reusable = await self._acquire_lan_client_locked(dev)
                             self._note_resolved_client(dev, client)
-                            rsp = await client.set_property(attr_name, value)
+                            rsp = await client.set_property(attr_name, value, profile=dev_prof)
                         self._last_op_rtt_ms[did] = max(0.0, (self._clock() - t_cmd) * 1000.0)
                         if isinstance(rsp, dict):
                             rc = rsp.get("code")
@@ -1478,9 +1486,20 @@ class HaierLanTransport(Transport):
                 except Exception as err:
                     if reusable:
                         await self._drop_json_client_locked(dev)
-                    self._set_dev_online(dev, False)
-                    self._record_error(err)
-                    raise TransportError(str(err)) from err
+                    pending_items = [row for row in lan_items if row[0] not in results]
+                    if (
+                        cloud_ready
+                        and pending_items
+                        and all(bool(row[4].cloud_key) for row in pending_items)
+                    ):
+                        for key, _value, _attr_name, norm_val, spec in pending_items:
+                            results[key] = await self._send_cloud_prop_locked(
+                                dev, key, spec, norm_val, cloud_id
+                            )
+                    else:
+                        self._set_dev_online(dev, False)
+                        self._record_error(err)
+                        raise TransportError(str(err)) from err
                 finally:
                     if client is not None and not reusable:
                         await client.close()

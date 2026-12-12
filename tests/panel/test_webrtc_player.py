@@ -391,6 +391,20 @@ const hcHtml = Eco.renderEcosystems({
 });
 assert.match(hcHtml, /<a class="btn sm pri" href="https:\/\/api\.home-connect\.cn\/security\/oauth\/authorize\?client_id=test"/);
 
+// 8. Pre-offer cancellation stops startHaWebRtc cleanly before RTCPeerConnection is created
+const peersBeforeAbort = peerInstances.length;
+const preVid = makeVideoEl("camera.cloud_cam_abort");
+let resolveCfg;
+const prePanel = {
+  _hass: { connection: { subscribeMessage: async () => () => {} }, states: { "camera.cloud_cam_abort": { state: "idle", attributes: {} } } },
+  _ws: () => new Promise((res) => { resolveCfg = res; }),
+};
+const preStartProm = VU.startHaWebRtc(prePanel, "camera.cloud_cam_abort", () => preVid, () => {}, "pre_abort_key");
+VU.stopHaWebRtc("pre_abort_key");
+resolveCfg({ configuration: { iceServers: [] } });
+await preStartProm;
+assert.equal(peerInstances.length, peersBeforeAbort, "stopping during get_client_config must abort peer creation");
+
 VU.stopAllHaWebRtc("eco:");
 console.log(JSON.stringify({ ok: true }));
 """

@@ -119,6 +119,69 @@ def _minify_html_static(chunk: str) -> str:
     return "".join(out)
 
 
+def _scan_quoted(src: str, pos: int, n: int) -> int:
+    q = src[pos]
+    pos += 1
+    while pos < n:
+        c = src[pos]
+        if c == "\\":
+            pos += 2
+            continue
+        if c == q or c in ("\r", "\n"):
+            return pos + 1
+        pos += 1
+    return pos
+
+
+def _scan_tpl_expr(src: str, pos: int, n: int) -> int:
+    """Scan a ``${...}`` template interpolation starting right after ``${``."""
+    depth = 1
+    while pos < n and depth > 0:
+        c = src[pos]
+        if c == "\\":
+            pos += 2
+            continue
+        if c in ("'", '"'):
+            pos = _scan_quoted(src, pos, n)
+            continue
+        if c == "`":
+            pos = _scan_tpl(src, pos, n)
+            continue
+        if c == "/" and pos + 1 < n:
+            nxt = src[pos + 1]
+            if nxt == "/":
+                nl = src.find("\n", pos + 2)
+                pos = n if nl == -1 else nl + 1
+                continue
+            if nxt == "*":
+                end = src.find("*/", pos + 2)
+                pos = n if end == -1 else end + 2
+                continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        pos += 1
+    return pos
+
+
+def _scan_tpl(src: str, pos: int, n: int) -> int:
+    """Scan a JS template literal starting at the opening backtick ``pos``."""
+    pos += 1
+    while pos < n:
+        c = src[pos]
+        if c == "\\":
+            pos += 2
+            continue
+        if c == "`":
+            return pos + 1
+        if c == "$" and pos + 1 < n and src[pos + 1] == "{":
+            pos = _scan_tpl_expr(src, pos + 2, n)
+            continue
+        pos += 1
+    return pos
+
+
 def _minify_tpl(
     tok: str,
     static_fn: Callable[[str], str],
@@ -154,31 +217,8 @@ def _minify_tpl(
                     _emit_static(inner[seg_start:i], before_expr=True, after_expr=seg_start > 0)
                 )
             expr_start = i
-            i += 2
-            depth = 1
-            while i < n and depth > 0:
-                c = inner[i]
-                if c == "\\":
-                    i += 2
-                    continue
-                if c in ("'", '"', "`"):
-                    q = c
-                    i += 1
-                    while i < n:
-                        if inner[i] == "\\":
-                            i += 2
-                            continue
-                        if inner[i] == q:
-                            i += 1
-                            break
-                        i += 1
-                    continue
-                if c == "{":
-                    depth += 1
-                elif c == "}":
-                    depth -= 1
-                i += 1
-            if depth == 0:
+            i = _scan_tpl_expr(inner, i + 2, n)
+            if i > expr_start + 2 and inner[i - 1] == "}":
                 minified = minify_js(inner[expr_start + 2 : i - 1]).rstrip("\n")
                 out.append(f"${{{minified}}}" if minified else inner[expr_start:i])
             else:
@@ -361,25 +401,7 @@ def minify_js(src: str) -> str:
         if ch == "`":
             tail = "".join(out[-6:])
             is_css = bool(re.search(r"\b(?:[A-Z0-9_]*CSS|[A-Z0-9_]*STYLES?)\s*=\s*$", tail))
-            j = i + 1
-            depth = 0
-            while j < n:
-                if src[j] == "\\":
-                    j += 2
-                    continue
-                if depth == 0 and src[j] == "`":
-                    j += 1
-                    break
-                if src[j] == "$" and j + 1 < n and src[j + 1] == "{":
-                    depth += 1
-                    j += 2
-                    continue
-                if depth > 0:
-                    if src[j] == "{":
-                        depth += 1
-                    elif src[j] == "}":
-                        depth -= 1
-                j += 1
+            j = _scan_tpl(src, i, n)
             tok = src[i:j]
             if is_css:
                 tok = (
@@ -387,8 +409,10 @@ def minify_js(src: str) -> str:
                     if "${" in tok
                     else "`" + _minify_css(tok[1:-1]) + "`"
                 )
-            elif "\n" in tok and "<" in tok:
+            elif re.search(r"</?[a-zA-Z][\w:-]*[\s>/]", tok):
                 tok = _minify_html_tpl(tok)
+            elif "${" in tok:
+                tok = _minify_tpl(tok, lambda s: s)
             out.append(tok)
             last_sig, last_word = "`", ""
             i = j

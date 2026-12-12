@@ -1,6 +1,7 @@
 """UniHome local LAN transport for Gree Wi-Fi air conditioners and commercial panels."""
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -170,12 +171,15 @@ class GreeTransport(BaseLanPlatformTransport):
             return
         self._register_spec(C.URN, C._build_spec_doc, C.MODEL)
         connected_pairs: list[tuple[GreeLanClient, list[ManagedLanDevice]]] = []
-        for client in self._clients:
-            try:
-                devs = await self._connect_client(client)
-                connected_pairs.append((client, devs))
-            except Exception as exc:
-                self._record_error(exc, disconnect=False)
+        results = await asyncio.gather(
+            *(self._connect_client(client) for client in self._clients),
+            return_exceptions=True,
+        )
+        for client, res in zip(self._clients, results, strict=False):
+            if isinstance(res, Exception):
+                self._record_error(res, disconnect=False)
+            else:
+                connected_pairs.append((client, res))
         await super().start()
         for client, devs in connected_pairs:
             self._apply_initial_statuses(client, devs)
@@ -186,21 +190,29 @@ class GreeTransport(BaseLanPlatformTransport):
 
     async def _on_device_offline(self, dev: ManagedLanDevice) -> None:
         client: GreeLanClient | None = dev.meta.get("client")
-        if client is not None:
-            await client.close()
+        if client is None:
+            return
+        if any(
+            other is not dev and other.meta.get("client") is client and other.online is True
+            for other in self._devs.values()
+        ):
+            return
+        await client.close()
 
     async def _poll_device(self, dev: ManagedLanDevice) -> None:
         client: GreeLanClient = dev.meta["client"]
         target_mac: str = dev.meta["target_mac"]
         if not client.bound:
-            t0 = self._clock()
-            devs = await self._connect_client(client)
-            self._record_rtt_since(t0)
-            self._apply_initial_statuses(client, devs)
-            for real_dev in devs:
-                if real_dev.online is not True:
-                    self._apply_reported(real_dev, {})
-            return
+            async with client._connect_lock:
+                if not client.bound:
+                    t0 = self._clock()
+                    devs = await self._connect_client(client)
+                    self._record_rtt_since(t0)
+                    self._apply_initial_statuses(client, devs)
+                    for real_dev in devs:
+                        if real_dev.online is not True:
+                            self._apply_reported(real_dev, {})
+                    return
         t0 = self._clock()
         raw = await client.get_status(target_mac)
         self._record_rtt_since(t0)

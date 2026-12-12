@@ -304,6 +304,8 @@ def ws_device_home_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
     vol.Required("entities"): [str],
     vol.Optional("member_dids"): [str],
     vol.Optional("all_mode", default=False): bool,
+    vol.Optional("sync_on_off"): bool,
+    vol.Optional("hide_members"): bool,
 }, pass_rt=True)
 def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Create or update a local UniHome Light Group (``light_groups`` live key)."""
@@ -368,6 +370,7 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
     else:
         home = "" if gid in cur else inferred_home
 
+    prev_group = cur.get(gid) or {}
     nxt = dict(cur)
     nxt[gid] = {
         "id": gid,
@@ -377,6 +380,8 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
         "entities": entities,
         "member_dids": member_dids,
         "all_mode": bool(msg.get("all_mode", False)),
+        "sync_on_off": bool(msg["sync_on_off"] if "sync_on_off" in msg else prev_group.get("sync_on_off", False)),
+        "hide_members": bool(msg["hide_members"] if "hide_members" in msg else prev_group.get("hide_members", False)),
     }
     norm_next = normalize_light_groups(nxt)
     if gid not in norm_next:

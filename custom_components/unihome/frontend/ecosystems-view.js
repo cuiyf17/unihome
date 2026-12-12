@@ -1159,7 +1159,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
   const addDrawer = addOpen ? `<div class="sub-card mb12" style="padding:12px">
     <div class="kv"><span>${icon("plus", 15)} <b>${esc(s.vid_add_title)}</b></span></div>
     <div class="form-grid mt8">
-      ${bs(esc, isZh ? "品牌模板" : "Brand Preset", "vid_new_preset", presetKey, [["custom", isZh ? "通用 RTSP / ONVIF" : "Generic RTSP / ONVIF"], ["ezviz", isZh ? "萤石 EZVIZ / 海康威视" : "EZVIZ / Hikvision"], ["tplink", "TP-Link / Tapo"], ["dahua", isZh ? "大华 / 乐橙 Imou" : "Dahua / Imou"]], { attrs: 'data-a="lazy" data-mod="ecosystems" data-fn="vid_preset"' })}
+      ${bs(esc, isZh ? "品牌模板" : "Brand Preset", "vid_new_preset", presetKey, [["custom", isZh ? "通用 RTSP / ONVIF" : "Generic RTSP / ONVIF"], ["ezviz", isZh ? "萤石 EZVIZ / 海康威视" : "EZVIZ / Hikvision"], ["tplink", "TP-Link / Tapo"], ["dahua", isZh ? "大华 / 乐橙 Imou" : "Dahua / Imou"]], { attrs: 'data-ch="lazy" data-mod="ecosystems" data-fn="vid_preset"' })}
       ${bf(esc, isZh ? "名称" : "Name", "vid_new_name", hd.vid_new_name || "", { ph: isZh ? "阳台摄像头" : "Balcony Cam", attrs: "" })}
       ${bf(esc, isZh ? "房间（可选）" : "Room", "vid_new_room", hd.vid_new_room || "", { ph: isZh ? "阳台" : "Balcony", attrs: "" })}
       ${bf(esc, isZh ? "IP 地址" : "Host IP", "vid_new_host", hd.vid_new_host || "", { ph: "10.0.0.50", attrs: `${NO_AUTO} inputmode="decimal"` })}
@@ -1734,6 +1734,7 @@ function renderHomeKitCard(ov, d, busy, s, esc, icon) {
 }
 
 function renderMeshPoolCard(data, d, busy, s, esc, icon) {
+  const isZh = s.connected === "已连接";
   const pool = data.mesh_pool || {};
   const mpBusy = busy && busy.has("mesh_pool");
   const proxies = Array.isArray(d.mesh_proxies) ? d.mesh_proxies : (Array.isArray(pool.proxies) ? pool.proxies : []);
@@ -1751,15 +1752,14 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
     const gattOk = isActive || (p.connected && (freeSlots == null || freeSlots > 0));
     const hasAdvTx = !!p.supports_adv_tx;
     const rssi = p.rssi ?? p.wifi_rssi;
-    const isZhRole = s.connected === "已连接";
     const rolePill = p.role === "primary"
-      ? `<span class="pill ok">${isZhRole ? "主节点" : "Primary"}</span>`
+      ? `<span class="pill ok">${isZh ? "主节点" : "Primary"}</span>`
       : (p.role === "secondary"
-        ? `<span class="pill pri">${isZhRole ? "备节点" : "Secondary"}</span>`
+        ? `<span class="pill pri">${isZh ? "备节点" : "Secondary"}</span>`
         : (p.role === "follower"
-          ? `<span class="pill pri">${isZhRole ? "协作备节点" : "Backup"}</span>`
+          ? `<span class="pill pri">${isZh ? "协作备节点" : "Backup"}</span>`
           : (p.role === "standby"
-            ? `<span class="pill">${isZhRole ? "待命" : "Standby"}</span>`
+            ? `<span class="pill">${isZh ? "待命" : "Standby"}</span>`
             : "")));
     return `<div class="row">
       <div class="name">
@@ -2451,6 +2451,8 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       }
       if (!keep("cameras")) {
         stopAllHaWebRtc("eco:");
+        if (panel._xmQrTimer) { clearInterval(panel._xmQrTimer); panel._xmQrTimer = 0; }
+        delete d.xm_login_id; delete d.xm_qr_img;
         delete d.eco_rtc_eid; delete d.eco_rtc_st; delete d.eco_rtc_err;
       }
       if (!keep("protocols")) {
@@ -3267,7 +3269,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       if (r && r.lan_brands) {
         eco.lan_brands = r.lan_brands;
         syncLanScan(r, "hue", host);
-        panel._toast(s.lan_hue_paired);
+        panel._toast(locStr.lan_hue_paired);
       }
     });
   }

@@ -5,22 +5,36 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import sys
 from collections.abc import Iterator, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
-
-from unihome.ble.router_ssh_proxy import (
-    RouterBleProxyConfig,
-    probe_router_ble_ssh,
-    restore_router_ble_ssh,
-)
 
 from .._util import accepts_kw, maybe_await, update_entry_options
 from ..core.stack_adapter import central_ssh_known_hosts
 from ..ecosystems.payload import find_mesh_pool_and_transport as _find_mesh_pool_and_transport
 from .common import _answer, _fail, _is_valid_port, _LOG, _resolve_masked_secret, make_ws_cmd
+
+if TYPE_CHECKING:
+    from unihome.ble.router_ssh_proxy import RouterBleProxyConfig
+
+_ROUTER_BLE_LAZY = frozenset({
+    "RouterBleProxyConfig",
+    "probe_router_ble_ssh",
+    "restore_router_ble_ssh",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _ROUTER_BLE_LAZY:
+        from unihome.ble import router_ssh_proxy as _rsp
+
+        val = getattr(_rsp, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _first_callable(obj: Any, *names: str) -> Any:
@@ -852,6 +866,9 @@ async def _handle_router_ble_action(
         None,
     )
 
+    ws_mod = sys.modules[__name__]
+    cfg_cls: Any = ws_mod.RouterBleProxyConfig
+
     def _merged_cfg(*, default_port: int = 22) -> RouterBleProxyConfig:
         base = dict(existing or {})
         raw_port = msg.get("port") if msg.get("port") is not None else raw_cfg.get("port")
@@ -860,7 +877,7 @@ async def _handle_router_ble_action(
         pw = _resolve_masked_secret(raw_pw, base.get("password"), keep=True) or ""
         host = raw_host or str(base.get("host") or "").strip()
         eff_pid = pid or str(base.get("proxy_id") or (f"router_ble:{host}" if host else "")).strip()
-        return RouterBleProxyConfig.from_dict(
+        return cfg_cls.from_dict(
             {
                 "proxy_id": eff_pid,
                 "host": host,
@@ -884,11 +901,11 @@ async def _handle_router_ble_action(
         mgr = getattr(rt, "router_ble", None)
         if mgr is not None and callable(getattr(mgr, "snapshot", None)):
             return list(mgr.snapshot())
-        return [RouterBleProxyConfig.from_dict(r, known_hosts=kh).redacted_dict() for r in rows]
+        return [cfg_cls.from_dict(r, known_hosts=kh).redacted_dict() for r in rows]
 
     if action == "probe_router_ble":
         cfg = _merged_cfg()
-        probe = await probe_router_ble_ssh(cfg)
+        probe = await ws_mod.probe_router_ble_ssh(cfg)
         connection.send_result(msg["id"], probe.to_dict())
         return True
 
@@ -955,7 +972,7 @@ async def _handle_router_ble_action(
                 await reload_fn(rows, restore_removed=False)
             except TypeError:
                 await reload_fn(rows)
-    res = await restore_router_ble_ssh(cfg)
+    res = await ws_mod.restore_router_ble_ssh(cfg)
     connection.send_result(msg["id"], {**res, "router_ble_proxies": _snapshot()})
     return True
 
@@ -1575,11 +1592,13 @@ async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: An
             _fail(connection, msg, err)
         return
 
+    from ..ecosystems.config import _clean_host
     from unihome.platforms.haier import probe_haier_lan
 
-    host = str(msg.get("host") or "").strip()
-    if not host:
-        connection.send_error(msg["id"], "invalid_args", "host is required")
+    try:
+        host = _clean_host(msg.get("host"), "haier host")
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_args", str(err))
         return
     port = msg.get("port", 56800)
     if not _is_valid_port(port):
@@ -1622,6 +1641,7 @@ async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: An
 def ws_haier_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Save, update, or remove a Haier local LAN appliance without echoing its key."""
     from ..ecosystems import redact_haier_devices
+    from ..ecosystems.config import _clean_host
 
     del_host = str(msg.get("delete_host") or "").strip()
     cur = dict(rt.option("haier") or {})
@@ -1634,9 +1654,10 @@ def ws_haier_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> N
         connection.send_result(msg["id"], {"ok": True, "haier_lan": redact_haier_devices(next_devs)})
         return
 
-    host = str(msg.get("host") or "").strip()
-    if not host:
-        connection.send_error(msg["id"], "invalid_args", "host is required")
+    try:
+        host = _clean_host(msg.get("host"), "haier host")
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_args", str(err))
         return
     port = msg.get("port", 56800)
     if not _is_valid_port(port):

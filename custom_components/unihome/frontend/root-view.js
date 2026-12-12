@@ -137,10 +137,11 @@ export async function loadSettings(panel) {
   const h = panel?._hass;
   if (!h?.connection?.sendMessagePromise) return;
   const isAdmin = h.user ? !!h.user.is_admin : true;
+  const hasRouterBle = Array.isArray(panel._s?.status?.router_ble_proxies);
   const [uVal, sVal, stVal] = await Promise.all([
     getFrontendCore(h, "frontend/get_user_data"),
     isAdmin ? getFrontendCore(h, "frontend/get_system_data") : Promise.resolve(null),
-    typeof panel._ws === "function" ? panel._ws("unihome/status").catch(() => null) : Promise.resolve(null),
+    !hasRouterBle && typeof panel._ws === "function" ? panel._ws("unihome/status").catch(() => null) : Promise.resolve(null),
   ]);
   if (stVal && Array.isArray(stVal.router_ble_proxies)) {
     (panel._s.status ||= {}).router_ble_proxies = stVal.router_ble_proxies;

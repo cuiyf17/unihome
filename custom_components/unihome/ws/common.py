@@ -13,7 +13,6 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from .._util import stack_options as _stack_options
 from .._util import update_entry_options
 from ..const import CONF_MODE, DOMAIN, MODE_CLOUD
 from ..core.redact import resolve_masked_secret
@@ -111,10 +110,18 @@ def _activate_cloud_after_login(hass: HomeAssistant, rt: Any) -> None:
         if changed_t:
             new_opts["transports"] = new_transports
 
+    from .. import _canonical_stack_options, async_locked_reload
+
+    applied_opts = getattr(rt, "applied_options", None) or {}
+    applied_mode = getattr(rt, "applied_mode", cur_data.get(CONF_MODE))
     data_changed = new_data != cur_data
     opts_changed = new_opts != cur_opts
-    will_reload = opts_changed and (
-        _stack_options(new_opts) != _stack_options(getattr(rt, "applied_options", None))
+    will_reload = (
+        (data_changed or opts_changed)
+        and (
+            new_data.get(CONF_MODE) != applied_mode
+            or _canonical_stack_options(new_opts) != _canonical_stack_options(applied_opts)
+        )
     )
     if data_changed or opts_changed:
         upd_kw: dict[str, Any] = {}
@@ -124,7 +131,7 @@ def _activate_cloud_after_login(hass: HomeAssistant, rt: Any) -> None:
             upd_kw["options"] = new_opts
         hass.config_entries.async_update_entry(entry, **upd_kw)
     if not will_reload:
-        hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+        hass.async_create_task(async_locked_reload(hass, entry.entry_id))
 
 
 def _rt_option(rt: Any, key: str, default: Any = None) -> Any:
