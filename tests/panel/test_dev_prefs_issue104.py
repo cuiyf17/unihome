@@ -65,7 +65,7 @@ const ids = (arr) => arr.map((x) => x.did).sort();
 assert.deepEqual(ids(panel._filteredDevices()), ["l1", "l2", "l3", "lg1", "sw1"]);
 
 panel._setDevPrefs({ lg: 1 });
-assert.deepEqual(ids(panel._filteredDevices()), ["l3", "lg1", "sw1"], "lg=1 hides grouped & same-room lights while keeping ungrouped room light");
+assert.deepEqual(ids(panel._filteredDevices()), ["l2", "l3", "lg1", "sw1"], "lg=1 hides grouped single lights while keeping ungrouped room light");
 
 panel._setDevPrefs({ lg: 2 });
 assert.deepEqual(ids(panel._filteredDevices()), ["lg1", "sw1"], "lg=2 shows light groups only among lights");

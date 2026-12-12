@@ -204,7 +204,7 @@ async def test_supervisor_request_many_proxy_exemption_and_note_push(hass, harne
     assert rt.available("proxy.gw1") is True
     assert rt.available("blt.123") is True
 
-    # Staggered delays delay + idx * 0.05
+    # Coalesced single wakeup timer at earliest deadline delay=0.2; staggered deadlines tracked in _deadlines
     scheduled: list[float] = []
     orig_call_later = hass.loop.call_later
 
@@ -217,10 +217,12 @@ async def test_supervisor_request_many_proxy_exemption_and_note_push(hass, harne
     reads.boot_read.clear()
     reads.last_read.clear()
     reads.request_many(["1001", "1002", "proxy.gw1"], delay=0.2, boot=False)
-    assert scheduled == [0.2, 0.25, 0.3]
-    assert len(reads._stagger_handles) == 3
+    assert scheduled == [0.2]
+    assert reads._handle is not None
+    assert set(reads._deadlines) == {"1001", "1002", "proxy.gw1"}
     reads.cancel()
-    assert reads._stagger_handles == set()
+    assert reads._handle is None
+    assert reads._deadlines == {}
 
     # async_set calls reads.note_push(did)
     pushed: list[str] = []

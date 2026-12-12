@@ -419,6 +419,10 @@ export function stopHaWebRtc(keyOrEl, opts = {}) {
   const keepVideoSrc = !!(opts && opts.keepVideoSrc);
   _ACTIVE_RTC.delete(rec.key);
   rec.closed = true;
+  if (rec.retryTimer) {
+    clearTimeout(rec.retryTimer);
+    rec.retryTimer = 0;
+  }
   if (rec.connectTimer) {
     clearTimeout(rec.connectTimer);
     rec.connectTimer = 0;
@@ -487,6 +491,8 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
 
   const muted = opts.muted !== false;
   const wantAudio = opts.audio === true || muted === false;
+  const retryCount = Number(opts._retryCount || 0);
+  const timeoutMs = retryCount > 0 ? 20000 : 25000;
   const pc = new RTCPeerConnection(rtcCfg);
   const rec = {
     key,
@@ -504,6 +510,7 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     isLive: false,
     syncQueued: false,
     connectTimer: 0,
+    retryTimer: 0,
     sessionId: "",
     pendingCand: [],
     remoteReady: false,
@@ -513,6 +520,28 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
   };
   _ACTIVE_RTC.set(key, rec);
   const emit = (state, msg = "") => { if (!rec.closed) onState?.(state, msg); };
+  const tryAutoRetry = () => {
+    if (retryCount >= 1 || rec.closed || rec.isLive) return false;
+    const curEl = getVideoEl();
+    if (!curEl || curEl.isConnected === false) return false;
+    emit("connecting", "正在重连…");
+    stopHaWebRtc(key);
+    const pendingEntry = {
+      key,
+      closed: false,
+      retryTimer: 0,
+      connectTimer: 0,
+      pc: null,
+      unsub: null,
+    };
+    pendingEntry.retryTimer = setTimeout(() => {
+      if (pendingEntry.closed || _ACTIVE_RTC.get(key) !== pendingEntry) return;
+      _ACTIVE_RTC.delete(key);
+      startHaWebRtc(panel, entityId, videoElOrGetter, onState, key, { ...opts, _retryCount: retryCount + 1 });
+    }, 250);
+    _ACTIVE_RTC.set(key, pendingEntry);
+    return true;
+  };
   const markLive = () => {
     if (rec.closed) return;
     if (rec.connectTimer) {
@@ -524,11 +553,11 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
   };
   rec.markLive = markLive;
   rec.connectTimer = setTimeout(() => {
-    if (!rec.closed && !rec.isLive) {
+    if (!rec.closed && !rec.isLive && !tryAutoRetry()) {
       emit("error", "WebRTC 连接超时");
       stopHaWebRtc(key);
     }
-  }, 15000);
+  }, timeoutMs);
   _attachRtcVideo(rec);
   syncHaWebRtcVideo(key, rec.muted);
 
@@ -571,7 +600,7 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
   pc.oniceconnectionstatechange = () => {
     const st = pc.iceConnectionState;
     if (st === "connected" || st === "completed") markLive();
-    else if (st === "failed") {
+    else if (st === "failed" && !tryAutoRetry()) {
       emit("error", "ICE 连接失败");
       stopHaWebRtc(key);
     }
@@ -579,7 +608,12 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
   pc.onconnectionstatechange = () => {
     const st = pc.connectionState;
     if (st === "connected") markLive();
-    else if (st === "failed" || st === "closed") {
+    else if (st === "failed") {
+      if (!tryAutoRetry()) {
+        emit("error", st);
+        stopHaWebRtc(key);
+      }
+    } else if (st === "closed") {
       emit("error", st);
       stopHaWebRtc(key);
     }

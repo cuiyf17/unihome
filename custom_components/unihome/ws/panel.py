@@ -307,15 +307,21 @@ def ws_device_home_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
 }, pass_rt=True)
 def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Create or update a local UniHome Light Group (``light_groups`` live key)."""
-    from ..core.light_groups import _norm_entity_list, _slug_gid, normalize_light_groups
+    from ..core.light_groups import (
+        _MAX_GROUPS,
+        _slug_gid,
+        detect_light_group_cycle,
+        normalize_light_groups,
+        validate_light_group_entities,
+    )
 
     name = str(msg.get("name") or "").strip()[:120]
     if not name:
         connection.send_error(msg["id"], "invalid_format", "灯组名称不能为空")
         return
-    entities = _norm_entity_list(msg.get("entities"))
-    if len(entities) < 2:
-        connection.send_error(msg["id"], "invalid_format", "请至少选择 2 个灯或开关实体组成灯组")
+    entities, ent_err = validate_light_group_entities(msg.get("entities"))
+    if ent_err:
+        connection.send_error(msg["id"], "invalid_format", ent_err)
         return
 
     cur = normalize_light_groups(rt.option("light_groups"))
@@ -330,7 +336,15 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
             gid = f"{base_gid[:42]}_{idx}"
             idx += 1
 
+    if gid not in cur and len(cur) >= _MAX_GROUPS:
+        connection.send_error(msg["id"], "invalid_format", "灯组数量已达上限")
+        return
+
     lg_mgr = getattr(rt, "light_groups", None)
+    if detect_light_group_cycle(gid, entities, cur, hass=hass, lg_mgr=lg_mgr):
+        connection.send_error(msg["id"], "invalid_format", "灯组不能包含自身或形成循环引用")
+        return
+
     member_dids = list(msg.get("member_dids") or ())
     inferred_room = ""
     inferred_home = ""
@@ -339,17 +353,21 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
             entities, explicit_dids=member_dids
         )
     room_arg = msg.get("room")
-    room = (
-        (room_arg.strip()[:64] if room_arg.strip() else "")
-        if isinstance(room_arg, str)
-        else ((cur.get(gid) or {}).get("room") or inferred_room)
-    )
+    if isinstance(room_arg, str) and room_arg.strip():
+        room = room_arg.strip()[:64]
+    elif room_arg is None:
+        room = (cur.get(gid) or {}).get("room") or inferred_room
+    else:
+        room = "" if gid in cur else inferred_room
+
     home_arg = msg.get("home")
-    home = (
-        (home_arg.strip()[:128] if home_arg.strip() else "")
-        if isinstance(home_arg, str)
-        else ((cur.get(gid) or {}).get("home") or inferred_home)
-    )
+    if isinstance(home_arg, str) and home_arg.strip():
+        home = home_arg.strip()[:128]
+    elif home_arg is None:
+        home = (cur.get(gid) or {}).get("home") or inferred_home
+    else:
+        home = "" if gid in cur else inferred_home
+
     nxt = dict(cur)
     nxt[gid] = {
         "id": gid,
@@ -365,12 +383,32 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
         connection.send_error(msg["id"], "invalid_format", "too many light groups or invalid configuration")
         return
     update_entry_options(hass, rt.entry, light_groups=norm_next)
-    if lg_mgr is not None and callable(getattr(lg_mgr, "apply_options", None)):
-        lg_mgr.apply_options()
+    if lg_mgr is not None:
+        apply_fn = getattr(lg_mgr, "apply_options_if_needed", None) or getattr(lg_mgr, "apply_options", None)
+        if callable(apply_fn):
+            apply_fn()
+    row_fn = getattr(lg_mgr, "panel_device_row", None) if lg_mgr is not None else None
+    group_row = row_fn(gid) if callable(row_fn) else None
+    if group_row is not None and isinstance(getattr(rt, "_bridged_ha_cache", None), dict):
+        rt._bridged_ha_cache[f"group.uh_{gid}"] = group_row
+    bump_fn = getattr(rt, "bump_devices_rev", None)
+    base_rev, rev = bump_fn() if callable(bump_fn) else (0, 0)
     push_fn = getattr(rt, "panel_push", None)
     if callable(push_fn) and getattr(rt, "_panel_subs", None):
-        push_fn("devices", rt.devices_payload())
-    connection.send_result(msg["id"], {"ok": True, "did": f"group.uh_{gid}", "group": norm_next[gid]})
+        if group_row is not None:
+            push_fn("devices_delta", {"items": [group_row], "base_rev": base_rev, "rev": rev})
+        else:
+            push_fn("devices", rt.devices_payload())
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "did": f"group.uh_{gid}",
+            "group": norm_next[gid],
+            **({"device": group_row} if group_row is not None else {}),
+            **({"base_rev": base_rev, "rev": rev} if rev else {}),
+        },
+    )
 
 
 @make_ws_cmd("unihome/light_group_delete", {
@@ -392,13 +430,20 @@ def ws_light_group_delete(hass: HomeAssistant, connection: Any, msg: dict, rt: A
     nxt = {k: v for k, v in cur.items() if k != gid}
     update_entry_options(hass, rt.entry, light_groups=nxt)
     lg_mgr = getattr(rt, "light_groups", None)
-    if lg_mgr is not None and callable(getattr(lg_mgr, "apply_options", None)):
-        lg_mgr.apply_options()
+    if lg_mgr is not None:
+        apply_fn = getattr(lg_mgr, "apply_options_if_needed", None) or getattr(lg_mgr, "apply_options", None)
+        if callable(apply_fn):
+            apply_fn()
     if isinstance(getattr(rt, "_bridged_ha_cache", None), dict):
         rt._bridged_ha_cache.pop(f"group.uh_{gid}", None)
+    bump_fn = getattr(rt, "bump_devices_rev", None)
+    base_rev, rev = bump_fn() if callable(bump_fn) else (0, 0)
     push_fn = getattr(rt, "panel_push", None)
     if callable(push_fn) and getattr(rt, "_panel_subs", None):
-        push_fn("devices", rt.devices_payload())
+        push_fn(
+            "devices_delta",
+            {"items": [{"did": f"group.uh_{gid}", "removed": True}], "base_rev": base_rev, "rev": rev},
+        )
     connection.send_result(msg["id"], {"ok": True, "deleted": gid})
 
 

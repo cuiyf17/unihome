@@ -180,6 +180,12 @@ class ReadScheduler:
         self.boot_read: dict[str, float] = {}      # last successful initial read
         self._handle: asyncio.TimerHandle | None = None
         self._stagger_handles: set[asyncio.TimerHandle] = set()
+        self._deadlines: dict[str, tuple[float, int]] = {}  # did -> (due_at, priority: 0=urgent, 1=staggered)
+        self._armed_due: float | None = None
+        self._urgent_q: collections.deque[str] = collections.deque()
+        self._stagger_q: collections.deque[str] = collections.deque()
+        self._queued_ready: set[str] = set()
+        self._workers: set[asyncio.Task[None]] = set()
         self._stopped = False
         self._next_silence = clock() + SILENCE_CHECK_S
         self.reads = 0
@@ -193,6 +199,7 @@ class ReadScheduler:
         self._gaps.pop(did, None)
         self._pending.discard(did)
         self._pending_boot.discard(did)
+        self._deadlines.pop(did, None)
         self.boot_read.pop(did, None)
 
     # -- input
@@ -245,65 +252,122 @@ class ReadScheduler:
             return False
         return True
 
+    def _reconcile_direct_mutations(self, now: float) -> None:
+        """Sync direct external test mutations on ``_pending`` / ``_pending_boot`` into ``_deadlines``."""
+        active = self._pending | self._pending_boot
+        for did in list(self._deadlines):
+            if did not in active:
+                self._deadlines.pop(did, None)
+        for did in active:
+            if did not in self._deadlines:
+                self._deadlines[did] = (now, 0)
+
+    def _arm_timer(self, now: float) -> None:
+        loop = getattr(getattr(self.rt, "hass", None), "loop", None)
+        if loop is None:
+            return
+        if not self._deadlines:
+            if self._handle is not None:
+                self._handle.cancel()
+                self._handle = None
+            self._armed_due = None
+            return
+        earliest = min(meta[0] for meta in self._deadlines.values())
+        if self._handle is not None and self._armed_due is not None and self._armed_due <= earliest + 1e-6:
+            return
+        if self._handle is not None:
+            self._handle.cancel()
+        self._armed_due = earliest
+        self._handle = loop.call_later(max(0.0, earliest - now), self._fire)
+
     def request(self, dids: Iterable[str], delay: float = RECONNECT_READ_DELAY_S, *,
                 boot: bool = False) -> None:
         """Queue one read per device. ``boot``: a path's first connect, which a recent
         initial read already covers."""
         if self._stopped:
             return
-        (self._pending_boot if boot else self._pending).update(dids)
-        if (self._pending or self._pending_boot) and self._handle is None:
-            self._handle = self.rt.hass.loop.call_later(delay, self._fire)
+        now = self.clock()
+        self._reconcile_direct_mutations(now)
+        due_at = now + max(0.0, float(delay))
+        target = self._pending_boot if boot else self._pending
+        for did in dids:
+            target.add(did)
+            prev = self._deadlines.get(did)
+            self._deadlines[did] = (min(prev[0], due_at) if prev is not None else due_at, 0)
+        self._arm_timer(now)
 
     def request_many(self, dids: Iterable[str], delay: float = RECONNECT_READ_DELAY_S, *,
                      boot: bool = False) -> None:
-        """Schedule staggered per-device reads at ``delay + idx * 0.05`` seconds."""
+        """Schedule staggered per-device reads at ``delay + idx * 0.05`` seconds with a single timer."""
         if self._stopped:
             return
         loop = getattr(getattr(self.rt, "hass", None), "loop", None)
         if loop is None:
             self.request(dids, delay=delay, boot=boot)
             return
-        pending = self._pending_boot if boot else self._pending
         now = self.clock()
+        self._reconcile_direct_mutations(now)
+        base = now + max(0.0, float(delay))
+        target = self._pending_boot if boot else self._pending
+        seen: set[str] = set()
         idx = 0
         for did in dids:
+            if did in seen:
+                continue
+            seen.add(did)
             if not self._eligible(did, boot=boot, now=now, count_skip=True):
                 continue
-            pending.add(did)
-            when = max(0.0, float(delay)) + idx * 0.05
+            when_at = base + idx * 0.05
             idx += 1
-            handle_box: list[asyncio.TimerHandle | None] = [None]
+            target.add(did)
+            prev = self._deadlines.get(did)
+            if prev is not None:
+                self._deadlines[did] = (min(prev[0], when_at), min(prev[1], 1))
+            else:
+                self._deadlines[did] = (when_at, 1)
+        if self._deadlines:
+            self._arm_timer(now)
 
-            def _fire_one(
-                d: str = did,
-                is_boot: bool = boot,
-                box: list[asyncio.TimerHandle | None] = handle_box,
-            ) -> None:
-                h = box[0]
-                if h is not None:
-                    self._stagger_handles.discard(h)
-                (self._pending_boot if is_boot else self._pending).discard(d)
-                if self._stopped:
-                    return
-                if not self._eligible(d, boot=is_boot, count_skip=True):
-                    return
-                self.last_read[d] = self.clock()
-                self.rt._spawn(self._read(d))
+    def _enqueue_due(self, items: list[tuple[str, int]]) -> None:
+        for did, prio in items:
+            if did in self._queued_ready:
+                if prio == 0:
+                    with contextlib.suppress(ValueError):
+                        self._stagger_q.remove(did)
+                        self._urgent_q.append(did)
+                continue
+            self._queued_ready.add(did)
+            (self._urgent_q if prio == 0 else self._stagger_q).append(did)
 
-            h = loop.call_later(when, _fire_one)
-            handle_box[0] = h
-            self._stagger_handles.add(h)
+    def _ensure_workers(self) -> None:
+        for t in list(self._workers):
+            if t.done():
+                self._workers.discard(t)
+        ready_n = len(self._urgent_q) + len(self._stagger_q)
+        want = min(READ_CONCURRENCY, ready_n) - len(self._workers)
+        for _ in range(max(0, want)):
+            t = self.rt._spawn(self._worker_loop())
+            if isinstance(t, asyncio.Task):
+                self._workers.add(t)
+                t.add_done_callback(self._workers.discard)
+
+    async def _worker_loop(self, *, ignore_stopped: bool = False) -> None:
+        while (ignore_stopped or not self._stopped) and (self._urgent_q or self._stagger_q):
+            did = self._urgent_q.popleft() if self._urgent_q else self._stagger_q.popleft()
+            self._queued_ready.discard(did)
+            await self._read(did)
 
     def _fire(self) -> None:
         self._handle = None
+        self._armed_due = None
         if self._stopped:
             return
-        # pick the devices here, so a batch that turns out empty (a path's boot connect right
-        # after the initial reads) costs no task and no extra loop wakeups
-        todo = self._take()
-        if todo:
-            self.rt._spawn(self._read_all(todo))
+        due = self._take_due(force_all=False)
+        if self._deadlines:
+            self._arm_timer(self.clock())
+        if due:
+            self._enqueue_due(due)
+            self._ensure_workers()
 
     def has_only_cloud_state(self, did: str) -> bool:
         """Return True when every cached OK value for *did* came from ``cloud_http``."""
@@ -345,32 +409,59 @@ class ReadScheduler:
         return last is None or self.clock() - last >= READ_MIN_GAP_S
 
     async def flush(self) -> int:
-        todo = self._take()
-        await self._read_all(todo)
-        return len(todo)
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+        self._armed_due = None
+        due = self._take_due(force_all=True)
+        if due:
+            self._enqueue_due(due)
+        total_ready = len(self._urgent_q) + len(self._stagger_q)
+        if total_ready:
+            slots = min(READ_CONCURRENCY, total_ready)
+            await asyncio.gather(*(self._worker_loop(ignore_stopped=True) for _ in range(slots)))
+        if self._workers:
+            await asyncio.gather(*tuple(self._workers), return_exceptions=True)
+        return len(due)
 
     async def _read_all(self, todo: list[str]) -> None:
         if todo:
-            await asyncio.gather(*(self._read(d) for d in todo))
+            for i in range(0, len(todo), READ_CONCURRENCY):
+                await asyncio.gather(*(self._read(d) for d in todo[i : i + READ_CONCURRENCY]))
 
-    def _take(self) -> list[str]:
-        """Empty the queue; the devices that are due for a read (marked as read now)."""
-        for h in self._stagger_handles:
-            h.cancel()
-        self._stagger_handles.clear()
-        if not self._pending and not self._pending_boot:
-            return []
-        boot = self._pending_boot - self._pending
-        dids = sorted(self._pending | self._pending_boot)
-        self._pending, self._pending_boot = set(), set()
+    def _take_due(self, *, force_all: bool = False) -> list[tuple[str, int]]:
+        """Extract due entries ordered by priority (urgent first), then deadline."""
         now = self.clock()
-        todo = []
-        for did in dids:
-            if not self._eligible(did, boot=(did in boot), now=now, count_skip=True):
+        self._reconcile_direct_mutations(now)
+        if not self._deadlines:
+            return []
+        due_items = [
+            (meta[1], meta[0], did)
+            for did, meta in self._deadlines.items()
+            if force_all or meta[0] <= now + 1e-6
+        ]
+        if not due_items:
+            return []
+        due_items.sort()
+        todo: list[tuple[str, int]] = []
+        for prio, _due_at, did in due_items:
+            self._deadlines.pop(did, None)
+            is_boot = (did in self._pending_boot) and (did not in self._pending)
+            self._pending.discard(did)
+            self._pending_boot.discard(did)
+            if not self._eligible(did, boot=is_boot, now=now, count_skip=True):
                 continue
             self.last_read[did] = now
-            todo.append(did)
+            todo.append((did, prio))
         return todo
+
+    def _take(self) -> list[str]:
+        """Empty the entire queue; returns due devices ordered by priority then deadline."""
+        if self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+        self._armed_due = None
+        return [did for did, _prio in self._take_due(force_all=True)]
 
     async def _read(self, did: str) -> None:
         async with self._sem:
@@ -415,6 +506,11 @@ class ReadScheduler:
         self._stopped = True
         self._pending.clear()
         self._pending_boot.clear()
+        self._deadlines.clear()
+        self._urgent_q.clear()
+        self._stagger_q.clear()
+        self._queued_ready.clear()
+        self._armed_due = None
         if self._handle is not None:
             self._handle.cancel()
             self._handle = None

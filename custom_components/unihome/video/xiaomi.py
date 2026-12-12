@@ -216,6 +216,7 @@ class XiaomiVideoAuth:
         self._2fa_sessions: dict[str, _TwoFactorFlow] = {}
         self._still_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
         self._still_cache_bytes = 0
+        self._still_inflight: dict[str, asyncio.Task[bytes | None]] = {}
         self._wake_retry_interval_s = 1.0
         self._post_wake_settle_s = 0.8
 
@@ -624,6 +625,10 @@ class XiaomiVideoAuth:
         """Clear dedicated Xiaomi video P2P QR session without touching the main account."""
         await self._dispose_qr_sessions()
         await self._dispose_2fa_sessions()
+        for task in list(self._still_inflight.values()):
+            if not task.done():
+                task.cancel()
+        self._still_inflight.clear()
         self._still_cache.clear()
         self._still_cache_bytes = 0
         await _close_obj(self._api)
@@ -640,6 +645,10 @@ class XiaomiVideoAuth:
     async def async_close(self) -> None:
         await self._dispose_qr_sessions()
         await self._dispose_2fa_sessions()
+        for task in list(self._still_inflight.values()):
+            if not task.done():
+                task.cancel()
+        self._still_inflight.clear()
         self._still_cache.clear()
         self._still_cache_bytes = 0
         await _close_obj(self._api)
@@ -827,14 +836,31 @@ class XiaomiVideoAuth:
 
     async def async_get_cloud_event_still(self, did: str, model: str, *, force: bool = False) -> bytes | None:
         """Fetch latest motion/doorbell thumbnail from smartcamera cloud without waking device."""
+        did_s = str(did or "").strip()
+        if not did_s:
+            return None
         if force:
-            self.invalidate_still(did)
+            self.invalidate_still(did_s)
+        else:
+            now = time.monotonic()
+            self._prune_still_cache(now)
+            cached = self._still_cache.get(did_s)
+            if cached is not None:
+                self._still_cache.move_to_end(did_s)
+                return cached[0]
+        inflight = self._still_inflight.get(did_s)
+        if inflight is not None and not inflight.done():
+            return await asyncio.shield(inflight)
+        task = asyncio.create_task(self._async_fetch_cloud_event_still(did_s, model))
+        self._still_inflight[did_s] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._still_inflight.get(did_s) is task:
+                self._still_inflight.pop(did_s, None)
+
+    async def _async_fetch_cloud_event_still(self, did: str, model: str) -> bytes | None:
         now = time.monotonic()
-        self._prune_still_cache(now)
-        cached = self._still_cache.get(did)
-        if cached is not None:
-            self._still_cache.move_to_end(did)
-            return cached[0]
         api = await self.async_get_api()
         if api is None:
             return None

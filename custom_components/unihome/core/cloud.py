@@ -22,7 +22,7 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import Any
 
 from unihome.net.engine import read_bounded_response
@@ -365,12 +365,26 @@ def _default_login_manager(region: str, token_store: Any) -> Any:
     )
 
 
-async def _default_sync(api: Any, region: str, client_id: str = "", want_central_cert: bool = True) -> Any:
+async def _default_sync(
+    api: Any,
+    region: str,
+    client_id: str = "",
+    want_central_cert: bool = True,
+    known_bindkeys: Mapping[str, str] | None = None,
+    known_dids: Collection[str] | None = None,
+    bindkey_dids: Iterable[str] | None = None,
+) -> Any:
     from unihome.transports.cloud import sync_account
 
     kw: dict[str, Any] = {"want_central_cert": want_central_cert}
     if client_id:
         kw["device_id"] = client_id
+    if known_bindkeys is not None:
+        kw["known_bindkeys"] = known_bindkeys
+    if known_dids is not None:
+        kw["known_dids"] = known_dids
+    if bindkey_dids is not None:
+        kw["bindkey_dids"] = bindkey_dids
     return await sync_account(api, region=region, **kw)
 
 
@@ -417,11 +431,38 @@ def _call_restore(
     return fn(region, token_store)
 
 
+class _CloudSyncCoordinator:
+    """Entry-scoped session epoch, snapshot version, and incremental singleflight coordinator."""
+
+    __slots__ = ("commit_lock", "inflight_inc", "session_epoch", "snapshot_version")
+
+    def __init__(self) -> None:
+        self.session_epoch: int = 0
+        self.snapshot_version: int = 0
+        self.commit_lock = asyncio.Lock()
+        self.inflight_inc: dict[tuple[Any, ...], asyncio.Task[dict[str, Any]]] = {}
+
+
+def _resolve_cloud_coordinator(hass: Any, entry_id: str) -> _CloudSyncCoordinator:
+    eid = str(entry_id or "").strip()
+    if eid and hass is not None and isinstance(getattr(hass, "data", None), dict):
+        coords = hass.data.setdefault(DOMAIN, {}).setdefault("_cloud_coords", {})
+        if isinstance(coords, dict):
+            coord = coords.get(eid)
+            if isinstance(coord, _CloudSyncCoordinator):
+                return coord
+            coord = _CloudSyncCoordinator()
+            coords[eid] = coord
+            return coord
+    return _CloudSyncCoordinator()
+
+
 class CloudAccountManager:
     def __init__(
         self,
         hass: Any,
         *,
+        entry_id: str = "",
         store_factory: Callable[[str], Any] | None = None,
         login_factory: Callable[[str, Any], Any] = _default_login_manager,
         sync: Callable[[Any, str], Awaitable[Any]] = _default_sync,
@@ -431,6 +472,8 @@ class CloudAccountManager:
         client_id: str = "",
     ) -> None:
         self.hass = hass
+        self.entry_id = str(entry_id or "")
+        self._coord = _resolve_cloud_coordinator(hass, self.entry_id)
         #: persistent install id (entry options ``central_client_id``): the hub MQTT client
         #: id and the input of the central cert CN. Never regenerated per run.
         self.client_id = str(client_id or "")
@@ -449,6 +492,9 @@ class CloudAccountManager:
         self._init_sync = sync
         self._sync_accepts_client_id = _accepts_kw(sync, "client_id")
         self._sync_accepts_want_cert = _accepts_kw(sync, "want_central_cert")
+        self._sync_accepts_known_bks = _accepts_kw(sync, "known_bindkeys")
+        self._sync_accepts_known_dids = _accepts_kw(sync, "known_dids")
+        self._sync_accepts_bk_dids = _accepts_kw(sync, "bindkey_dids")
         self._restore = restore
         self._init_restore = restore
         self._restore_accepts_3 = _restore_accepts_token_data(restore) if restore is not None else False
@@ -457,7 +503,12 @@ class CloudAccountManager:
         self.data: dict[str, Any] = {}
         self._saved_sig: str | None = None
         self._devices_cache: tuple[Any, Any, int, tuple[Any, ...]] | None = None
+        self._dev_index_cache: tuple[Any, int, dict[str, dict[str, Any]]] | None = None
         self._cert_exp_cache: tuple[Any, float | None] | None = None
+        self._delay_save_armed = False
+        self._coalesced_save_task: asyncio.Task[None] | None = None
+        self._logged_out_marker = False
+        self._closed = False
         self.api: Any = None
         self._keys: Any = None
         self._allow_session: bool = True
@@ -474,34 +525,96 @@ class CloudAccountManager:
 
     # ---------------------------------------------------------------- persistence
 
+    def _invalidate_session(self, *, bump_version: bool = True) -> int:
+        self._coord.session_epoch += 1
+        if bump_version:
+            self._coord.snapshot_version += 1
+        self._coord.inflight_inc.clear()
+        return self._coord.session_epoch
+
+    def _cancel_pending_save(self) -> None:
+        self._delay_save_armed = False
+        task = self._coalesced_save_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._coalesced_save_task = None
+
+    def _materialize_delayed_save(self) -> dict[str, Any]:
+        self._delay_save_armed = False
+        if self._logged_out_marker:
+            return {"logged_out": True}
+        self._saved_sig = _snapshot_sig(self.data)
+        return self.data
+
+    async def _run_coalesced_save(self) -> None:
+        try:
+            await asyncio.sleep(0)
+            if self._closed or self._logged_out_marker:
+                return
+            store = getattr(self, "_snap_store", None)
+            if store is None:
+                return
+            sig = _snapshot_sig(self.data)
+            if sig == self._saved_sig:
+                return
+            await store.async_save(self.data)
+            if not self._logged_out_marker:
+                self._saved_sig = sig
+        finally:
+            if self._coalesced_save_task is asyncio.current_task():
+                self._coalesced_save_task = None
+
+    async def async_flush_snapshot(self) -> None:
+        """Flush any deferred room-override snapshot save immediately."""
+        if self._logged_out_marker or self._closed:
+            return
+        if self._coalesced_save_task is not None or self._delay_save_armed or self._saved_sig is None:
+            await self._async_save_snapshot()
+
     async def _async_save_snapshot(self, *, force: bool = False, delay_s: float = 0.0) -> None:
         store = getattr(self, "_snap_store", None)
-        if store is None:
+        if store is None or self._logged_out_marker:
             return
+        if delay_s > 0.0:
+            self._saved_sig = None
+            delay_fn = getattr(store, "async_delay_save", None)
+            if callable(delay_fn):
+                if not self._delay_save_armed or force:
+                    self._delay_save_armed = True
+                    delay_fn(self._materialize_delayed_save, delay_s)
+                return
+            task = self._coalesced_save_task
+            if task is None or task.done():
+                with contextlib.suppress(RuntimeError):
+                    self._coalesced_save_task = asyncio.create_task(self._run_coalesced_save())
+                    return
+            else:
+                return
+        self._cancel_pending_save()
         sig = _snapshot_sig(self.data)
         if not force and sig == self._saved_sig:
             return
-        if delay_s > 0.0:
-            delay_fn = getattr(store, "async_delay_save", None)
-            if callable(delay_fn):
-                self._saved_sig = sig
-                delay_fn(lambda: self.data, delay_s)
-                return
         await store.async_save(self.data)
         self._saved_sig = sig
 
     async def async_load(self, *, auto_import: bool = True, allow_session: bool = True) -> None:
+        self._closed = False
         self._allow_session = bool(allow_session)
+        if not allow_session:
+            self._invalidate_session()
         raw = dict(await self._snap_store.async_load() or {})
         logged_out = bool(raw.get("logged_out"))
         self._devices_cache = None
+        self._dev_index_cache = None
         self._cert_exp_cache = None
         if logged_out and not raw.get("devices") and not raw.get("user_id") and not raw.get("auth_style"):
             self.data = {}
             self._saved_sig = None
+            self._logged_out_marker = True
         else:
             self.data = raw
             self._saved_sig = _snapshot_sig(self.data) if raw else None
+            self._logged_out_marker = False
         if not allow_session:
             old, self.api = self.api, None
             if old is not None:
@@ -654,20 +767,32 @@ class CloudAccountManager:
         new_api: Any = _MISSING,
         allow_session: bool | None = None,
     ) -> Any:
-        if allow_session is not None:
-            self._allow_session = allow_session
-        self.data = data
-        self._devices_cache = None
-        self._cert_exp_cache = None
         old = None
-        if new_api is not _MISSING:
-            old, self.api = self.api, new_api
-        await self._async_save_snapshot()
+        async with self._coord.commit_lock:
+            self._cancel_pending_save()
+            self._logged_out_marker = False
+            old_uid = str((self.data or {}).get("user_id") or "")
+            new_uid = str((data or {}).get("user_id") or "")
+            account_switched = bool(old_uid and new_uid and old_uid != new_uid)
+            api_replaced = new_api is not _MISSING and new_api is not self.api
+            self._coord.snapshot_version += 1
+            if api_replaced or account_switched:
+                self._coord.session_epoch += 1
+            self._coord.inflight_inc.clear()
+            if allow_session is not None:
+                self._allow_session = allow_session
+            self.data = data
+            self._devices_cache = None
+            self._dev_index_cache = None
+            self._cert_exp_cache = None
+            if new_api is not _MISSING:
+                old, self.api = self.api, new_api
+            await self._async_save_snapshot()
+            self._refresh_keys()
+            self._cert_renewed()
+            self._auth_restored()
         if old is not None and old is not new_api:
             await _close_obj(old)
-        self._refresh_keys()
-        self._cert_renewed()
-        self._auth_restored()
         return old
 
     def report_auth_error(self, exc: BaseException) -> None:
@@ -695,25 +820,34 @@ class CloudAccountManager:
 
     async def async_mark_logged_out(self) -> None:
         """Persist explicit opt-out / logout so startup skips xiaomi_home auto-import."""
+        self._cancel_pending_save()
+        self._logged_out_marker = True
         self._saved_sig = None
         await self._snap_store.async_save({"logged_out": True})
 
     async def async_logout(self) -> None:
-        if self._renewer is not None:
-            await self._renewer.stop()
-            self._renewer = None
+        logout_epoch = self._invalidate_session()
+        self._cancel_pending_save()
+        self._logged_out_marker = True
         old = self.api
         self.data, self.api = {}, None
         self._devices_cache = None
+        self._dev_index_cache = None
         self._cert_exp_cache = None
         self.auth_failed = False
         self._done.clear()
         self._syncing.clear()
+        if self._renewer is not None:
+            await self._renewer.stop()
+            self._renewer = None
         await _close_obj(old)
-        await self.async_mark_logged_out()
-        await self.token_store.clear()
-        self._refresh_keys()
-        self._cert_renewed()
+        async with self._coord.commit_lock:
+            if self._coord.session_epoch != logout_epoch:
+                return
+            await self.async_mark_logged_out()
+            await self.token_store.clear()
+            self._refresh_keys()
+            self._cert_renewed()
 
     @property
     def logged_in(self) -> bool:
@@ -822,13 +956,32 @@ class CloudAccountManager:
                 out.append((rname, hname))
         return out
 
-    async def async_record_device_room(self, did: str, room: str, home: str = "") -> None:
-        """Persist an inferred room locally for ``did`` while yielding to explicit cloud rooms."""
+    def _device_row_by_did(self) -> dict[str, dict[str, Any]]:
+        raw_devs = self.data.get("devices") or ()
+        cache = self._dev_index_cache
+        if cache is not None and cache[0] is raw_devs and cache[1] == len(raw_devs):
+            return cache[2]
+        index = {
+            str(r["did"]): r
+            for r in raw_devs
+            if isinstance(r, dict) and r.get("did")
+        }
+        self._dev_index_cache = (raw_devs, len(raw_devs), index)
+        return index
+
+    def _apply_room_override_item(
+        self,
+        did: str,
+        room: str,
+        home: str = "",
+        *,
+        dev_index: Mapping[str, dict[str, Any]] | None = None,
+    ) -> tuple[bool, bool]:
         d_str = str(did or "").strip()
         r_str = str(room or "").strip()
         h_str = str(home or "").strip()
         if not d_str or not r_str:
-            return
+            return False, False
         overrides = self.data.setdefault("room_overrides", {})
         if not isinstance(overrides, dict):
             overrides = {}
@@ -844,18 +997,66 @@ class CloudAccountManager:
         if changed:
             overrides[d_str] = {"room": r_str, "home": eff_home}
         row_changed = False
-        for row in self.data.get("devices") or ():
-            if isinstance(row, dict) and str(row.get("did") or "") == d_str and not row.get("room"):
-                row["room"] = r_str
-                if eff_home and not row.get("home"):
-                    row["home"] = eff_home
-                changed = True
-                row_changed = True
+        idx = dev_index if dev_index is not None else self._device_row_by_did()
+        row = idx.get(d_str)
+        if isinstance(row, dict) and not row.get("room"):
+            row["room"] = r_str
+            if eff_home and not row.get("home"):
+                row["home"] = eff_home
+            changed = True
+            row_changed = True
+        return changed, row_changed
+
+    async def async_record_device_room(self, did: str, room: str, home: str = "") -> None:
+        """Persist an inferred room locally for ``did`` while yielding to explicit cloud rooms."""
+        if self._logged_out_marker or self._closed:
+            return
+        changed, row_changed = self._apply_room_override_item(did, room, home)
         if row_changed:
             self._devices_cache = None
         if changed and getattr(self, "_snap_store", None) is not None:
             with contextlib.suppress(Exception):
                 await self._async_save_snapshot(delay_s=5.0)
+
+    async def async_record_device_rooms(
+        self,
+        entries: Iterable[tuple[str, str] | tuple[str, str, str]] | Mapping[str, Any],
+    ) -> int:
+        """Batch-persist inferred rooms locally with a single index scan and coalesced save."""
+        if self._logged_out_marker or self._closed:
+            return 0
+        if isinstance(entries, Mapping):
+            raw_items: Iterable[Any] = (
+                (did, val[0], val[1]) if isinstance(val, (tuple, list)) and len(val) >= 2 else (did, val, "")
+                for did, val in entries.items()
+            )
+        else:
+            raw_items = entries
+        dev_index = self._device_row_by_did()
+        changed_count = 0
+        any_row_changed = False
+        for item in raw_items:
+            if not isinstance(item, (tuple, list)) or len(item) < 2:
+                continue
+            did_v = item[0]
+            room_v = item[1]
+            home_v = item[2] if len(item) >= 3 else ""
+            changed, row_changed = self._apply_room_override_item(
+                str(did_v or ""),
+                str(room_v or ""),
+                str(home_v or ""),
+                dev_index=dev_index,
+            )
+            if changed:
+                changed_count += 1
+            if row_changed:
+                any_row_changed = True
+        if any_row_changed:
+            self._devices_cache = None
+        if changed_count and getattr(self, "_snap_store", None) is not None:
+            with contextlib.suppress(Exception):
+                await self._async_save_snapshot(delay_s=5.0)
+        return changed_count
 
     async def async_restore_cloud_device_metadata(
         self,
@@ -1328,16 +1529,24 @@ class CloudAccountManager:
         return {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
 
     async def async_sync_ble_mesh_keys(
-        self, dids: Iterable[str] | None = None, *, _persist: bool = True
+        self,
+        dids: Iterable[str] | None = None,
+        *,
+        _persist: bool = True,
+        _target_data: dict[str, Any] | None = None,
+        _api: Any = None,
     ) -> dict[str, Any]:
         """Sync BLE Mesh control keys from Xiaomi Cloud ``/v2/blemesh/*`` when available."""
-        if self.api is None:
+        api_obj = self.api if _api is None else _api
+        data_obj = self.data if _target_data is None else _target_data
+        if api_obj is None:
             return {"ok": False, "reason": "not_logged_in", "count": 0, "dids": []}
+        from unihome.ble.mibeacon import is_placeholder_bindkey as _is_ph_bk
         from unihome.transports.cloud.api import infer_device_protocol
 
         dev_by_did: dict[str, Mapping[str, Any]] = {
             str(r["did"]): r
-            for r in (self.data.get("devices") or ())
+            for r in (data_obj.get("devices") or ())
             if isinstance(r, Mapping) and r.get("did")
         }
 
@@ -1350,27 +1559,39 @@ class CloudAccountManager:
                 proto_by_did[did] = proto
             return proto
 
+        wanted_dids: set[str] | None = None
         if dids is not None:
+            norm_dids = [d for d in (str(x).strip() for x in dids) if d]
+            wanted_dids = set(norm_dids)
             target_dids = [
                 d
-                for d in (str(x).strip() for x in dids)
-                if d and (d not in dev_by_did or _row_proto(d, dev_by_did[d]) in ("mesh", "ble_mesh"))
+                for d in norm_dids
+                if d not in dev_by_did or _row_proto(d, dev_by_did[d]) in ("mesh", "ble_mesh")
             ]
         else:
             target_dids = [
                 did for did, r in dev_by_did.items() if _row_proto(did, r) in ("mesh", "ble_mesh")
             ]
 
-        if not target_dids and (dids is not None or dev_by_did):
+        existing_bks = data_obj.get("bindkeys") or {}
+        missing_ble = [
+            did
+            for did, r in dev_by_did.items()
+            if (wanted_dids is None or did in wanted_dids)
+            and (not existing_bks.get(did) or _is_ph_bk(str(existing_bks.get(did))))
+            and _row_proto(did, r) == "ble"
+        ]
+
+        if not target_dids and not (wanted_dids is not None and missing_ble) and (dids is not None or dev_by_did):
             return {"ok": True, "count": 0, "dids": []}
 
         parsed: dict[str, dict[str, Any]] = {}
         extra_bindkeys: dict[str, str] = {}
         primary_err: Exception | None = None
-        ctl_info_fn = getattr(self.api, "blemesh_ctl_info", None)
-        query_dev_fn = getattr(self.api, "blemesh_query_dev", None)
+        ctl_info_fn = getattr(api_obj, "blemesh_ctl_info", None)
+        query_dev_fn = getattr(api_obj, "blemesh_query_dev", None)
         try:
-            if callable(ctl_info_fn) and callable(query_dev_fn):
+            if target_dids and callable(ctl_info_fn) and callable(query_dev_fn):
                 parsed = await self._sync_ble_mesh_keys_v2(
                     target_dids,
                     dev_by_did,
@@ -1378,26 +1599,40 @@ class CloudAccountManager:
                     query_dev_fn=query_dev_fn,
                 )
 
-            if not parsed:
+            if target_dids and not parsed:
                 raw_body: Any = None
-                custom_fn = getattr(self.api, "ble_mesh_keys", None)
+                custom_fn = getattr(api_obj, "ble_mesh_keys", None)
                 if callable(custom_fn):
                     raw_body = await custom_fn(target_dids)
-                elif callable(getattr(self.api, "_call", None)):
+                elif callable(getattr(api_obj, "_call", None)):
                     payload: dict[str, Any] = {"dids": target_dids} if target_dids else {}
-                    raw_body = await self.api._call("/v2/blemesh/get_dev_mesh_ctl_info", payload)
+                    raw_body = await api_obj._call("/v2/blemesh/get_dev_mesh_ctl_info", payload)
                 if raw_body is not None:
                     parsed = _parse_ble_mesh_keys(raw_body)
         except Exception as exc:
             primary_err = exc
 
-        if not parsed:
+        if missing_ble and callable(direct_bk_fn := getattr(api_obj, "ble_bindkey", None)):
+            sem_bk_direct = asyncio.Semaphore(4)
+
+            async def _get_direct_bk(d: str) -> tuple[str, str | None]:
+                async with sem_bk_direct:
+                    try:
+                        return d, await direct_bk_fn(d)
+                    except Exception:
+                        return d, None
+
+            for d, bk_val in await asyncio.gather(*(_get_direct_bk(d) for d in missing_ble)):
+                if isinstance(bk_val, str) and bk_val and not _is_ph_bk(bk_val):
+                    extra_bindkeys[d] = bk_val
+
+        if (target_dids and not parsed) or (missing_ble and len(extra_bindkeys) < len(missing_ble)):
             leg_api = await self._open_sibling_legacy_api()
             if leg_api is not None:
                 try:
                     l_ctl = getattr(leg_api, "blemesh_ctl_info", None)
                     l_qdev = getattr(leg_api, "blemesh_query_dev", None)
-                    if callable(l_ctl) and callable(l_qdev):
+                    if target_dids and not parsed and callable(l_ctl) and callable(l_qdev):
                         parsed = await self._sync_ble_mesh_keys_v2(
                             target_dids,
                             dev_by_did,
@@ -1406,29 +1641,20 @@ class CloudAccountManager:
                             api_obj=leg_api,
                         )
                     l_bk_fn = getattr(leg_api, "ble_bindkey", None)
-                    if callable(l_bk_fn):
-                        from unihome.ble.mibeacon import is_placeholder_bindkey as _is_ph_bk
+                    rem_ble = [d for d in missing_ble if d not in extra_bindkeys]
+                    if rem_ble and callable(l_bk_fn):
+                        sem_bk = asyncio.Semaphore(4)
 
-                        existing_bks = self.data.get("bindkeys") or {}
-                        missing_ble = [
-                            did
-                            for did, r in dev_by_did.items()
-                            if (not existing_bks.get(did) or _is_ph_bk(str(existing_bks.get(did))))
-                            and _row_proto(did, r) == "ble"
-                        ]
-                        if missing_ble:
-                            sem_bk = asyncio.Semaphore(4)
+                        async def _get_bk(d: str) -> tuple[str, str | None]:
+                            async with sem_bk:
+                                try:
+                                    return d, await l_bk_fn(d)
+                                except Exception:
+                                    return d, None
 
-                            async def _get_bk(d: str) -> tuple[str, str | None]:
-                                async with sem_bk:
-                                    try:
-                                        return d, await l_bk_fn(d)
-                                    except Exception:
-                                        return d, None
-
-                            for d, bk_val in await asyncio.gather(*(_get_bk(d) for d in missing_ble)):
-                                if isinstance(bk_val, str) and bk_val and not _is_ph_bk(bk_val):
-                                    extra_bindkeys[d] = bk_val
+                        for d, bk_val in await asyncio.gather(*(_get_bk(d) for d in rem_ble)):
+                            if isinstance(bk_val, str) and bk_val and not _is_ph_bk(bk_val):
+                                extra_bindkeys[d] = bk_val
                     primary_err = None
                 except Exception as exc:
                     if primary_err is None:
@@ -1437,13 +1663,15 @@ class CloudAccountManager:
                     await _close_obj(leg_api)
             elif (
                 primary_err is None
+                and target_dids
+                and not extra_bindkeys
                 and not (callable(ctl_info_fn) and callable(query_dev_fn))
-                and not callable(getattr(self.api, "ble_mesh_keys", None))
-                and not callable(getattr(self.api, "_call", None))
+                and not callable(getattr(api_obj, "ble_mesh_keys", None))
+                and not callable(getattr(api_obj, "_call", None))
             ):
                 return {"ok": False, "reason": "unsupported_api", "count": 0, "dids": []}
 
-        if primary_err is not None and not parsed:
+        if primary_err is not None and not parsed and not extra_bindkeys:
             if is_auth_error(primary_err):
                 self.report_auth_error(primary_err)
             _LOG.debug("cloud blemesh key sync skipped: %s", type(primary_err).__name__)
@@ -1453,9 +1681,9 @@ class CloudAccountManager:
             from unihome.ble.mibeacon import is_placeholder_bindkey
 
             changed = False
-            bindkeys = self.data.get("bindkeys")
+            bindkeys = data_obj.get("bindkeys")
             if not isinstance(bindkeys, dict):
-                bindkeys = self.data["bindkeys"] = {}
+                bindkeys = data_obj["bindkeys"] = {}
             for did, bk in extra_bindkeys.items():
                 if not is_placeholder_bindkey(bk) and bindkeys.get(did) != bk:
                     bindkeys[did] = bk
@@ -1466,7 +1694,7 @@ class CloudAccountManager:
                     if bindkeys.get(did) != bk:
                         bindkeys[did] = bk
                         changed = True
-            raw_existing = self.data.get("ble_mesh_keys")
+            raw_existing = data_obj.get("ble_mesh_keys")
             existing: dict[str, dict[str, Any]] = (
                 {str(k): dict(v) for k, v in raw_existing.items() if isinstance(v, Mapping)}
                 if isinstance(raw_existing, Mapping)
@@ -1480,92 +1708,178 @@ class CloudAccountManager:
                     existing[did] = rec
                     changed = True
             if changed:
-                self.data["ble_mesh_keys"] = existing
-                if _persist:
+                data_obj["ble_mesh_keys"] = existing
+                if _persist and data_obj is self.data:
                     await self._async_save_snapshot()
                     self._refresh_keys()
-        return {"ok": True, "count": len(parsed), "dids": sorted(parsed)}
+        out_dids = sorted(set(parsed) | set(extra_bindkeys))
+        return {"ok": True, "count": len(out_dids), "dids": out_dids}
 
     async def async_refresh_devices_incremental(
-        self, *, refresh_mesh_dids: Iterable[str] = ()
+        self,
+        *,
+        refresh_mesh_dids: Iterable[str] = (),
+        refresh_ble_dids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Pull new cloud devices, rooms, BLE bindkeys, and BLE Mesh keys without renewing certs."""
-        lock = getattr(self, "_inc_sync_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._inc_sync_lock = lock
-        async with lock:
-            if self.api is None or not self._allow_session:
-                return {"ok": False, "reason": "not_logged_in", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
-            old_tokens = {
-                str(r["did"]): str(r.get("token") or "")
-                for r in (self.data.get("devices") or ())
-                if isinstance(r, Mapping) and r.get("did")
+        if self._closed or self.api is None or not self._allow_session:
+            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+        mesh_scope = tuple(sorted({str(d).strip() for d in refresh_mesh_dids if str(d).strip()}))
+        ble_scope = (
+            None
+            if refresh_ble_dids is None
+            else tuple(sorted({str(d).strip() for d in refresh_ble_dids if str(d).strip()}))
+        )
+        scope_key = (self._coord.session_epoch, id(self.api), mesh_scope, ble_scope)
+        existing = self._coord.inflight_inc.get(scope_key)
+        if existing is not None and not existing.done():
+            res = await asyncio.shield(existing)
+            return {
+                **res,
+                "added_dids": list(res.get("added_dids") or ()),
+                "updated_key_dids": list(res.get("updated_key_dids") or ()),
             }
-            old_dids = set(old_tokens)
-            old_bks = dict(self.data.get("bindkeys") or {})
-            old_mesh = self.ble_mesh_keys()
-            try:
-                snap = await self._run_sync(
-                    self.api,
-                    str(self.data.get("region") or "cn"),
-                    want_central_cert=False,
-                )
-            except Exception as exc:
-                if is_auth_error(exc):
-                    self.report_auth_error(exc)
-                _LOG.debug("incremental cloud device refresh failed: %s", type(exc).__name__)
-                return {"ok": False, "reason": type(exc).__name__, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
-            merged = snapshot_to_dict(snap)
-            old_uid = str(self.data.get("user_id") or "")
-            new_uid = str(merged.get("user_id") or "")
-            if not old_uid or not new_uid or old_uid == new_uid:
-                self._merge_same_user(merged, self.data)
-            added_dids = [
-                str(r["did"])
-                for r in (merged.get("devices") or ())
-                if isinstance(r, Mapping) and r.get("did") and str(r["did"]) not in old_dids
-            ]
-            new_bk_count = sum(
-                1 for k, v in (merged.get("bindkeys") or {}).items() if v and old_bks.get(k) != v
+        task = asyncio.create_task(self._run_incremental_refresh_once(mesh_scope, ble_scope))
+        self._coord.inflight_inc[scope_key] = task
+        try:
+            res = await asyncio.shield(task)
+        finally:
+            if self._coord.inflight_inc.get(scope_key) is task:
+                self._coord.inflight_inc.pop(scope_key, None)
+        return {
+            **res,
+            "added_dids": list(res.get("added_dids") or ()),
+            "updated_key_dids": list(res.get("updated_key_dids") or ()),
+        }
+
+    async def _run_incremental_refresh_once(
+        self,
+        mesh_scope: tuple[str, ...],
+        ble_scope: tuple[str, ...] | None,
+    ) -> dict[str, Any]:
+        start_epoch = self._coord.session_epoch
+        start_ver = self._coord.snapshot_version
+        start_api = self.api
+        base_data = self.data
+        if self._closed or start_api is None or not self._allow_session:
+            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+        old_tokens = {
+            str(r["did"]): str(r.get("token") or "")
+            for r in (base_data.get("devices") or ())
+            if isinstance(r, Mapping) and r.get("did")
+        }
+        old_dids = set(old_tokens)
+        old_bks = dict(base_data.get("bindkeys") or {})
+        old_mesh = self.ble_mesh_keys()
+        target_bk_dids = ble_scope if ble_scope is not None else (mesh_scope or None)
+        try:
+            sync_kw: dict[str, Any] = {"want_central_cert": False}
+            if _accepts_kw(self._run_sync, "known_bindkeys"):
+                sync_kw["known_bindkeys"] = old_bks
+            if _accepts_kw(self._run_sync, "known_dids"):
+                sync_kw["known_dids"] = old_dids
+            if _accepts_kw(self._run_sync, "bindkey_dids"):
+                sync_kw["bindkey_dids"] = target_bk_dids
+            snap = await self._run_sync(
+                start_api,
+                str(base_data.get("region") or "cn"),
+                **sync_kw,
             )
+        except Exception as exc:
+            if (
+                not self._closed
+                and self._coord.session_epoch == start_epoch
+                and self.api is start_api
+                and is_auth_error(exc)
+            ):
+                self.report_auth_error(exc)
+            _LOG.debug("incremental cloud device refresh failed: %s", type(exc).__name__)
+            return {"ok": False, "reason": type(exc).__name__, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+
+        if self._closed or self._coord.session_epoch != start_epoch or self.api is None or self.api is not start_api or not self._allow_session:
+            return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+        if self._coord.snapshot_version != start_ver:
+            return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+
+        merged = snapshot_to_dict(snap)
+        old_uid = str(base_data.get("user_id") or "")
+        new_uid = str(merged.get("user_id") or "")
+        if not old_uid or not new_uid or old_uid == new_uid:
+            self._merge_same_user(merged, base_data)
+        added_dids = [
+            str(r["did"])
+            for r in (merged.get("devices") or ())
+            if isinstance(r, Mapping) and r.get("did") and str(r["did"]) not in old_dids
+        ]
+        new_bk_count = sum(
+            1 for k, v in (merged.get("bindkeys") or {}).items() if v and old_bks.get(k) != v
+        )
+        sync_mesh_dids = sorted({*added_dids, *mesh_scope})
+        mesh_keys_added = 0
+        if sync_mesh_dids or not (merged.get("ble_mesh_keys") or {}):
+            mesh_kw: dict[str, Any] = {"_persist": False}
+            if _accepts_kw(self.async_sync_ble_mesh_keys, "_target_data"):
+                mesh_kw["_target_data"] = merged
+                if _accepts_kw(self.async_sync_ble_mesh_keys, "_api"):
+                    mesh_kw["_api"] = start_api
+                mres = await self.async_sync_ble_mesh_keys(sync_mesh_dids or None, **mesh_kw)
+            else:
+                # Backward-compatible path when a test monkeypatches async_sync_ble_mesh_keys.
+                self.data = merged
+                mres = await self.async_sync_ble_mesh_keys(sync_mesh_dids or None, **mesh_kw)
+                if self.data is merged:
+                    self.data = base_data
+            mesh_keys_added = int(mres.get("count") or 0) if isinstance(mres, Mapping) else 0
+
+        merged_mesh = merged.get("ble_mesh_keys") if isinstance(merged.get("ble_mesh_keys"), Mapping) else {}
+        updated_key_dids: set[str] = {
+            str(r["did"])
+            for r in (merged.get("devices") or ())
+            if isinstance(r, Mapping)
+            and r.get("did")
+            and str(r.get("token") or "")
+            and old_tokens.get(str(r["did"])) != str(r.get("token") or "")
+        }
+        updated_key_dids.update(
+            str(k)
+            for k, v in (merged.get("bindkeys") or {}).items()
+            if v and old_bks.get(k) != v
+        )
+        updated_key_dids.update(
+            str(k)
+            for k, v in merged_mesh.items()
+            if isinstance(v, Mapping)
+            and _mesh_binding_tuple(old_mesh.get(k)) != _mesh_binding_tuple(v)
+            and _has_mesh_device_binding(v)
+        )
+
+        async with self._coord.commit_lock:
+            if (
+                self._closed
+                or self._logged_out_marker
+                or self._coord.session_epoch != start_epoch
+                or self.api is None
+                or self.api is not start_api
+                or not self._allow_session
+            ):
+                return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            if self._coord.snapshot_version != start_ver:
+                return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            self._cancel_pending_save()
+            self._coord.snapshot_version += 1
             self.data = merged
             self._devices_cache = None
+            self._dev_index_cache = None
             self._cert_exp_cache = None
-            mesh_keys_added = 0
-            sync_mesh_dids = sorted(
-                {*added_dids, *(str(d).strip() for d in refresh_mesh_dids if str(d).strip())}
-            )
-            if sync_mesh_dids or not self.ble_mesh_keys():
-                mres = await self.async_sync_ble_mesh_keys(sync_mesh_dids or None, _persist=False)
-                mesh_keys_added = int(mres.get("count") or 0) if isinstance(mres, Mapping) else 0
-            updated_key_dids: set[str] = {
-                str(r["did"])
-                for r in (merged.get("devices") or ())
-                if isinstance(r, Mapping)
-                and r.get("did")
-                and str(r.get("token") or "")
-                and old_tokens.get(str(r["did"])) != str(r.get("token") or "")
-            }
-            updated_key_dids.update(
-                str(k)
-                for k, v in (self.data.get("bindkeys") or {}).items()
-                if v and old_bks.get(k) != v
-            )
-            updated_key_dids.update(
-                str(k)
-                for k, v in self.ble_mesh_keys().items()
-                if v and _mesh_binding_tuple(old_mesh.get(k)) != _mesh_binding_tuple(v) and _has_mesh_device_binding(v)
-            )
             await self._async_save_snapshot()
             self._refresh_keys()
-            return {
-                "ok": True,
-                "added_dids": added_dids,
-                "updated_keys": new_bk_count + mesh_keys_added,
-                "updated_key_dids": sorted(updated_key_dids),
-                "total_devices": len(self.data.get("devices") or ()),
-            }
+        return {
+            "ok": True,
+            "added_dids": added_dids,
+            "updated_keys": new_bk_count + mesh_keys_added,
+            "updated_key_dids": sorted(updated_key_dids),
+            "total_devices": len(self.data.get("devices") or ()),
+        }
 
     async def _open_sibling_legacy_api(self) -> Any | None:
         """Return a temporary LegacyApi from ``unihome.video_xiaomi_token`` if matching user_id."""
@@ -2137,16 +2451,31 @@ class CloudAccountManager:
 
     async def async_renew(self) -> dict[str, Any]:
         """Fetch devices, rooms, tokens and keys again with the saved session."""
-        if self.api is None:
+        if self._closed or self.api is None or not self._allow_session:
             raise LoginError("not logged in to the Xiaomi cloud")
+        start_epoch = self._coord.session_epoch
+        start_api = self.api
         region = self.data.get("region", "cn")
         old_uid = str(self.data.get("user_id") or "")
         try:
-            snap = await self._run_sync(self.api, region)
+            snap = await self._run_sync(start_api, region)
         except Exception as exc:
-            if is_auth_error(exc):
+            if (
+                not self._closed
+                and self._coord.session_epoch == start_epoch
+                and self.api is start_api
+                and is_auth_error(exc)
+            ):
                 self.report_auth_error(exc)
             raise LoginError(f"account sync failed: {type(exc).__name__}") from exc
+        if (
+            self._closed
+            or self._coord.session_epoch != start_epoch
+            or self.api is None
+            or self.api is not start_api
+            or not self._allow_session
+        ):
+            raise LoginError("cloud session changed during sync")
         merged = snapshot_to_dict(snap)
         new_uid = str(merged.get("user_id") or "")
         same_user = not old_uid or not new_uid or old_uid == new_uid
@@ -2155,21 +2484,45 @@ class CloudAccountManager:
         await self._commit_snapshot(merged)
         return self.summary()
 
-    async def _run_sync(self, api: Any, region: str, *, want_central_cert: bool = True) -> Any:
+    async def _run_sync(
+        self,
+        api: Any,
+        region: str,
+        *,
+        want_central_cert: bool = True,
+        known_bindkeys: Mapping[str, str] | None = None,
+        known_dids: Collection[str] | None = None,
+        bindkey_dids: Iterable[str] | None = None,
+    ) -> Any:
         kw: dict[str, Any] = {}
         if self._sync is self._init_sync:
             wants_cid = self._sync_accepts_client_id
             wants_cert_kw = self._sync_accepts_want_cert
+            wants_bk_known = self._sync_accepts_known_bks
+            wants_dids_known = self._sync_accepts_known_dids
+            wants_bk_dids = self._sync_accepts_bk_dids
         else:
             wants_cid = _accepts_kw(self._sync, "client_id")
             wants_cert_kw = _accepts_kw(self._sync, "want_central_cert")
+            wants_bk_known = _accepts_kw(self._sync, "known_bindkeys")
+            wants_dids_known = _accepts_kw(self._sync, "known_dids")
+            wants_bk_dids = _accepts_kw(self._sync, "bindkey_dids")
         if self.client_id and wants_cid:
             kw["client_id"] = self.client_id
         if not want_central_cert and wants_cert_kw:
             kw["want_central_cert"] = False
+        if known_bindkeys is not None and wants_bk_known:
+            kw["known_bindkeys"] = known_bindkeys
+        if known_dids is not None and wants_dids_known:
+            kw["known_dids"] = known_dids
+        if bindkey_dids is not None and wants_bk_dids:
+            kw["bindkey_dids"] = bindkey_dids
         return await self._sync(api, region, **kw)
 
     async def async_close(self) -> None:
+        self._closed = True
+        self._invalidate_session()
+        self._cancel_pending_save()
         if self._renewer is not None:
             await self._renewer.stop()
             self._renewer = None

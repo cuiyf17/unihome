@@ -722,7 +722,10 @@ async def test_bridged_dedup_room_adoption_migration_and_cache_hit_latency_filte
     dev_reg.async_update_device = _upd_dev
     dev_reg.async_get_or_create = _get_or_create
     ent_reg.async_update_entity = lambda eid, **kw: updated_ents.append((eid, kw))
-    er.async_entries_for_device = lambda _reg, did, **_kw: [e for e in ent_reg.entities.values() if e.device_id == did]
+    orig_entries_for_device = er.async_entries_for_device
+    er.async_entries_for_device = lambda reg, did, **_kw: [
+        e for e in (getattr(reg, "entities", None) or {}).values() if getattr(e, "device_id", None) == did
+    ]
 
     info = DeviceInfo(
         did="homeconnect:294050535841001629",
@@ -733,7 +736,10 @@ async def test_bridged_dedup_room_adoption_migration_and_cache_hit_latency_filte
         protocol="homeconnect",
         extra={"manufacturer": "Bosch", "ha_id": "294050535841001629", "vib": "SJS4HMB99C"},
     )
-    res_dev = rt.async_register_device(info)
+    try:
+        res_dev = rt.async_register_device(info)
+    finally:
+        er.async_entries_for_device = orig_entries_for_device
     assert res_dev.area_id == "kitchen"
     assert ("switch.bosch_kai_guan", {"new_unique_id": "homeconnect:294050535841001629_switch_2_1"}) in updated_ents
     assert any("new_identifiers" in kw for _, kw in updated_devs)

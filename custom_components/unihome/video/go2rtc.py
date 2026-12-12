@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 import contextlib
 from dataclasses import dataclass
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -79,6 +80,118 @@ _SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
 # Delay forwarding go2rtc host ICE candidates slightly after HAWebRTCAnswer because
 # HA Core's built-in <ha-web-rtc-player> does not await pc.setRemoteDescription(answer).
 _CANDIDATE_DELAY_S = 0.05
+_FAKE_IPV4_NET = ipaddress.ip_network("198.18.0.0/15")
+_CLASH_IPV6_NET = ipaddress.ip_network("fdfe:dcba:9876::/48")
+_TUN_IFACE_PREFIXES = ("utun", "tun", "tap", "ppp", "gif", "stf", "awdl", "llw", "anpi", "wg", "tailscale", "zt")
+_SKIP_BRIDGE_IFACE_PREFIXES = ("bridge", "docker", "veth", "br-")
+
+
+def _normalize_ip_token(addr_str: str) -> str:
+    return str(addr_str or "").strip().strip("[]").split("%", 1)[0]
+
+
+def _extract_candidate_ip(cand_str: str) -> str:
+    parts = str(cand_str or "").strip().split()
+    if len(parts) < 6:
+        return ""
+    head = parts[0].lower()
+    if head.startswith("a="):
+        head = head[2:]
+    return parts[4] if head.startswith("candidate:") else ""
+
+
+def _is_blocked_webrtc_ip(addr_str: str, extra_blocked: frozenset[str] = frozenset()) -> bool:
+    clean = _normalize_ip_token(addr_str)
+    if not clean:
+        return False
+    if clean in extra_blocked:
+        return True
+    if clean.lower().endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IPV4_NET:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _CLASH_IPV6_NET:
+        return True
+    return False
+
+
+def _candidate_sort_key(cand_str: str, preferred_ips: tuple[str, ...]) -> tuple[int, str]:
+    cip = _normalize_ip_token(_extract_candidate_ip(cand_str))
+    if cip == "127.0.0.1":
+        return (0, cip)
+    if cip in preferred_ips:
+        return (1, cip)
+    return (2, cip)
+
+
+def _discover_webrtc_network_profile() -> tuple[list[str], frozenset[str]]:
+    """Identify physical LAN IPv4s (preferred first) and blackholed TUN/VPN interface IPs."""
+    blocked: set[str] = set()
+    primary_ips: list[str] = []
+    for probe_dst in ("192.168.1.1", "192.168.0.1", "10.0.0.1", "172.16.0.1"):
+        with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((probe_dst, 80))
+            local_ip = str(s.getsockname()[0] or "").strip()
+            if local_ip and not local_ip.startswith("127.") and not _is_blocked_webrtc_ip(local_ip):
+                if local_ip not in primary_ips:
+                    primary_ips.append(local_ip)
+
+    iface_ips: list[str] = []
+    with contextlib.suppress(Exception):
+        import psutil  # optional; HA macOS/Linux envs provide psutil
+
+        addrs = psutil.net_if_addrs() or {}
+        stats = psutil.net_if_stats() or {}
+        for ifname, addr_list in addrs.items():
+            if_low = str(ifname or "").strip().lower()
+            st = stats.get(ifname)
+            is_up = True if st is None else bool(getattr(st, "isup", True))
+            is_tun = if_low.startswith(_TUN_IFACE_PREFIXES)
+            is_skip_bridge = if_low == "lo" or if_low.startswith(("lo", *_SKIP_BRIDGE_IFACE_PREFIXES))
+            for item in addr_list:
+                fam = getattr(item, "family", None)
+                clean_ip = _normalize_ip_token(str(getattr(item, "address", "") or ""))
+                if not clean_ip or clean_ip in ("127.0.0.1", "::1") or clean_ip.startswith("127."):
+                    continue
+                if is_tun:
+                    blocked.add(clean_ip)
+                    continue
+                if not is_up or is_skip_bridge or fam != socket.AF_INET:
+                    continue
+                if _is_blocked_webrtc_ip(clean_ip):
+                    continue
+                try:
+                    ip_obj = ipaddress.ip_address(clean_ip)
+                except ValueError:
+                    continue
+                if ip_obj.is_private and clean_ip not in iface_ips:
+                    iface_ips.append(clean_ip)
+
+    preferred: list[str] = []
+    for ip_s in (*primary_ips, *iface_ips):
+        if ip_s not in blocked and ip_s not in preferred:
+            preferred.append(ip_s)
+    return preferred, frozenset(blocked)
+
+
+def _pick_webrtc_port() -> int:
+    for _ in range(5):
+        with contextlib.suppress(OSError):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tsock:
+                tsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                tsock.bind(("0.0.0.0", 0))
+                port = int(tsock.getsockname()[1])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as usock:
+                usock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                usock.bind(("0.0.0.0", port))
+            return port
+    return 0
 
 
 def scrub_media_url(text: str) -> str:
@@ -129,7 +242,16 @@ def _prepare_sock_dir(existing: str | None) -> str:
     return sock_dir
 
 
-def _write_go2rtc_config(cfg_path: str, sock_path: str, rtsp_port: int, ffmpeg: str | None) -> None:
+def _write_go2rtc_config(
+    cfg_path: str,
+    sock_path: str,
+    rtsp_port: int,
+    ffmpeg: str | None,
+    *,
+    webrtc_port: int = 0,
+    candidates: Sequence[str] = (),
+) -> None:
+    listen_port = int(webrtc_port) if int(webrtc_port or 0) > 0 else 0
     lines = [
         "api:",
         '  listen: ""',
@@ -137,13 +259,23 @@ def _write_go2rtc_config(cfg_path: str, sock_path: str, rtsp_port: int, ffmpeg: 
         "rtsp:",
         f'  listen: "127.0.0.1:{rtsp_port}"',
         "webrtc:",
-        '  listen: ":0"',
+        f'  listen: ":{listen_port}"',
         "  ice_servers: []",
+    ]
+    if listen_port > 0 and candidates:
+        lines.append("  candidates:")
+        for cand in candidates:
+            lines.append(f"    - {json.dumps(str(cand))}")
+    lines.extend([
+        "  filters:",
+        "    networks:",
+        '      - "udp4"',
+        '      - "tcp4"',
         "hass:",
         '  config: ""',
         "log:",
         '  level: "warn"',
-    ]
+    ])
     if ffmpeg:
         lines.extend(["ffmpeg:", f"  bin: {json.dumps(ffmpeg)}"])
     body = ("\n".join(lines) + "\n").encode("utf-8")
@@ -313,18 +445,31 @@ class Go2RtcSupervisor:
         self._started_at: float | None = None
         self._stop_unsub: Callable[[], None] | None = None
         self._registered_streams: dict[str, tuple[str, ...]] = {}
+        self._blocked_webrtc_ips: frozenset[str] = frozenset()
+        self._preferred_webrtc_ips: tuple[str, ...] = ()
 
     def attach_stop_listener(self) -> None:
         if self._stop_unsub is not None or self.hass is None:
             return
         bus = getattr(self.hass, "bus", None)
-        listen = getattr(bus, "async_listen_once", None)
+        listen = getattr(bus, "async_listen", None)
         if callable(listen):
             async def _on_stop(_ev: Any) -> None:
-                self._stop_unsub = None
+                unsub, self._stop_unsub = self._stop_unsub, None
+                if callable(unsub):
+                    with contextlib.suppress(Exception):
+                        unsub()
                 await self.async_stop()
 
             self._stop_unsub = listen(EVENT_HOMEASSISTANT_STOP, _on_stop)
+            return
+        listen_once = getattr(bus, "async_listen_once", None)
+        if callable(listen_once):
+            async def _on_stop_once(_ev: Any) -> None:
+                self._stop_unsub = None
+                await self.async_stop()
+
+            self._stop_unsub = listen_once(EVENT_HOMEASSISTANT_STOP, _on_stop_once)
 
     @property
     def running(self) -> bool:
@@ -450,14 +595,43 @@ class Go2RtcSupervisor:
                 self._sock_path = str(Path(self._temp_dir) / "go2rtc.sock")
                 self._cfg_path = str(Path(self._temp_dir) / "go2rtc.yaml")
                 rtsp_port = await run_blocking(self.hass, _pick_loopback_port)
-                await run_blocking(self.hass, _write_go2rtc_config, self._cfg_path, self._sock_path, rtsp_port, ffmpeg)
+                lan_ips, blocked_ips = await run_blocking(self.hass, _discover_webrtc_network_profile)
+                webrtc_port = await run_blocking(self.hass, _pick_webrtc_port)
+                self._preferred_webrtc_ips = tuple(lan_ips)
+                self._blocked_webrtc_ips = blocked_ips
+                cands = (
+                    [f"127.0.0.1:{webrtc_port}", *[f"{ip}:{webrtc_port}" for ip in lan_ips]]
+                    if webrtc_port > 0
+                    else []
+                )
+                await run_blocking(
+                    self.hass,
+                    _write_go2rtc_config,
+                    self._cfg_path,
+                    self._sock_path,
+                    rtsp_port,
+                    ffmpeg,
+                    webrtc_port=webrtc_port,
+                    candidates=cands,
+                )
 
+                clean_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k.lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+                }
+                clean_env.update({
+                    "GOMEMLIMIT": "48MiB",
+                    "GOGC": "50",
+                    "NO_PROXY": "*",
+                    "no_proxy": "*",
+                })
                 self._proc = await asyncio.create_subprocess_exec(
                     binary,
                     "-c",
                     self._cfg_path,
                     cwd=self._temp_dir,
-                    env={**os.environ, "GOMEMLIMIT": "48MiB", "GOGC": "50"},
+                    env=clean_env,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -765,6 +939,9 @@ class UniHomeWebRTCProvider(CameraWebRTCProvider):
             self._sessions[session_id] = active_sess
             acquired_cleanup = False
 
+            blocked_ips = getattr(self._supervisor, "_blocked_webrtc_ips", frozenset())
+            preferred_ips = getattr(self._supervisor, "_preferred_webrtc_ips", ())
+
             async def _flush_candidates() -> None:
                 try:
                     await asyncio.sleep(_CANDIDATE_DELAY_S)
@@ -772,6 +949,12 @@ class UniHomeWebRTCProvider(CameraWebRTCProvider):
                         return
                     queued = list(active_sess.pending_candidates or ())
                     active_sess.pending_candidates = None
+                    queued.sort(
+                        key=lambda m: _candidate_sort_key(
+                            str(getattr(getattr(m, "candidate", None), "candidate", "") or ""),
+                            preferred_ips,
+                        )
+                    )
                     for cand_msg in queued:
                         send_message(cand_msg)
                 except asyncio.CancelledError:
@@ -782,6 +965,9 @@ class UniHomeWebRTCProvider(CameraWebRTCProvider):
                 if session_id not in self._sessions:
                     return
                 if isinstance(message, Go2RtcCandidate):
+                    cip = _extract_candidate_ip(message.candidate)
+                    if cip and _is_blocked_webrtc_ip(cip, blocked_ips):
+                        return
                     cand_msg = HAWebRTCCandidate(RTCIceCandidateInit(message.candidate))
                     if active_sess.pending_candidates is not None:
                         active_sess.pending_candidates.append(cand_msg)
@@ -841,6 +1027,10 @@ class UniHomeWebRTCProvider(CameraWebRTCProvider):
     ) -> None:
         _, _, Go2RtcCandidate, _, _ = _get_ws_primitives()
 
+        cand_str = str(getattr(candidate, "candidate", "") or "")
+        cip = _extract_candidate_ip(cand_str)
+        if cip and _is_blocked_webrtc_ip(cip, getattr(self._supervisor, "_blocked_webrtc_ips", frozenset())):
+            return
         sess = self._sessions.get(session_id)
         if sess is not None:
             await sess.ws_client.send(Go2RtcCandidate(candidate.candidate))

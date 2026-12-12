@@ -3032,6 +3032,34 @@ const _ACT_SVC = {
   mp_mute: ["media_player", "volume_mute", (ds) => ({ is_volume_muted: ds.cur !== "1" })],
 };
 
+async function _applyLightGroupSync(panel, res, fallbackItem, prevRev) {
+  const item = res?.device || fallbackItem;
+  const rev = res?.rev | 0;
+  const baseRev = res?.base_rev | 0;
+  const curRev = panel?._devRev | 0;
+  if (rev && curRev === rev) return;
+  if (rev && (!prevRev || baseRev === curRev) && item && typeof panel?._onPush === "function") {
+    panel._onPush({ event: "devices_delta", data: { items: [item], base_rev: baseRev || curRev, rev } });
+    return;
+  }
+  if (!rev && curRev > prevRev) return;
+  if (!rev && item && typeof panel?._onPush === "function") {
+    const hasMatch = !item.removed || (panel?._s?.devices || []).some((x) => x.did === item.did);
+    if (hasMatch) {
+      panel._onPush({ event: "device", data: item });
+      return;
+    }
+  }
+  try {
+    const fresh = await panel._ws("unihome/devices");
+    if (fresh && Array.isArray(fresh.devices)) {
+      panel._setDevices?.(fresh);
+    }
+  } catch (_err) {
+    // Fallback when mock server omits unihome/devices refresh.
+  }
+}
+
 export async function handleAction({ fn, el, ds, panel }) {
   const isZh = isZhLang(panel._effLang && panel._effLang());
   const s = loc(panel._effLang && panel._effLang());
@@ -3347,6 +3375,7 @@ export async function handleAction({ fn, el, ds, panel }) {
         panel._toast(isZh ? "请填写灯组名称并至少选择 2 个灯具" : "Enter a name and select at least 2 lights");
         return;
       }
+      const prevRev = panel?._devRev | 0;
       const res = await panel._ws("unihome/light_group_save", {
         ...(gid ? { group_id: gid } : {}),
         name,
@@ -3354,14 +3383,7 @@ export async function handleAction({ fn, el, ds, panel }) {
         entities,
         all_mode: !!draft.lg_all_mode,
       });
-      try {
-        const fresh = await panel._ws("unihome/devices");
-        if (fresh && Array.isArray(fresh.devices)) {
-          panel._setDevices?.(fresh);
-        }
-      } catch (_err) {
-        // Fallback when mock server omits unihome/devices refresh.
-      }
+      await _applyLightGroupSync(panel, res, res?.device || null, prevRev);
       draft.lg_editing = "";
       if (gid && panel._s?.devDid === `group.uh_${gid}` && res?.group) {
         const curG = (panel?._devs || panel?._s?.devices || []).find((x) => x.did === panel._s.devDid);
@@ -3379,15 +3401,14 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "lg_delete": {
       const gid = String(ds.gid || draft.lg_id || "").trim().replace(/^group\.uh_/, "");
       if (!gid) return;
-      await panel._ws("unihome/light_group_delete", { group_id: gid });
-      try {
-        const fresh = await panel._ws("unihome/devices");
-        if (fresh && Array.isArray(fresh.devices)) {
-          panel._setDevices?.(fresh);
-        }
-      } catch (_err) {
-        // Keep optimistic state on minimal mock transports.
-      }
+      const prevRev = panel?._devRev | 0;
+      const delRes = await panel._ws("unihome/light_group_delete", { group_id: gid });
+      await _applyLightGroupSync(
+        panel,
+        delRes,
+        { did: `group.uh_${gid}`, removed: true },
+        prevRev
+      );
       if (panel._s?.devDid === `group.uh_${gid}`) {
         panel._s.devDid = "";
       }

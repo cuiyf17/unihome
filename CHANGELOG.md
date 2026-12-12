@@ -5,6 +5,20 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.3.7] - 2026-12-13
+
+### Added
+- **Local Light Group Manager & Room Presets (`core/light_groups.py`, `light.py`, `ws/panel.py`, `frontend/device-view.js`, `unihome-panel.js`)**: Create, edit, and control local HA light groups combining `light.*` and light-type `switch.*` entities directly in the panel, with room preset inference, capability/parameter bucketing in `async_turn_on`, strict 2–64 member validation, and direct/transitive cycle detection.
+- **Proactive Aqara G2H RAM-RTSP Power-Cycle Auto-Heal (`video/manager.py`)**: Automatically re-patch opted-in G2H cameras (`auto_ram_rtsp=True`) in the background when Telnet `:23` is reachable but `:554` closed after a camera power loss/reboot, ready before WebRTC playback is requested.
+
+### Fixed
+- **WebRTC Clash Verge TUN / Fake-IP / Proxy Immunity & Cold-Start Resilience (`video/go2rtc.py`, `frontend/view-utils.js`)**: Detect physical LAN IPv4s and bind an explicit WebRTC port with `udp4`/`tcp4` filters, filter Fake-IP (`198.18.0.0/15`), `fdfe:dcba:9876::/48`, `169.254.*`, `fe80:*`, and `utun*`/`tun*` ICE candidates while prioritizing `127.0.0.1` + primary LAN candidates, strip proxy env vars (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, `NO_PROXY="*"`) when spawning `go2rtc`, widen WebRTC cold-start connect timeout to `25s` with 1 automatic transparent retry, and use `bus.async_listen` in `Go2RtcSupervisor.attach_stop_listener` to eliminate `Unable to remove unknown job listener` shutdown errors.
+- **G2H Discovery Deduplication, Smartcamera Encrypted Stills & Bounded HTTP Streams (`video/g2h.py`, `video/manager.py`, `video/xiaomi.py`, `unihome/net/engine.py`)**: Deduplicate G2H camera discovery across mDNS/config entries, decrypt encrypted Xiaomi smartcamera event stills, add camera image proxy authentication, and read full bounded `aiohttp` response streams without chunk truncation.
+- **Cloud Session Epoch Barriers & On-Demand BLE Bindkey Sync (`core/cloud.py`, `__init__.py`, `unihome/transports/cloud/account.py`)**: Guard incremental cloud refreshes against concurrent `renew`/`logout`/account-switch/unload barriers with singleflight coalescing, and skip redundant `ble_bindkey` RPCs when target DIDs already have keys.
+
+### Performance
+- **Batch Member Home Resolution, State Coalescing, Probe Singleflight & Identity Indexes (`runtime.py`, `core/light_groups.py`, `core/supervisor.py`, `video/manager.py`, `video/xiaomi.py`)**: Add `resolve_devices_home_batch` with HA custom area priority (avoiding full-Hub scans on light-group saves and multi-row `_flush_panel` pushes), coalesce multi-member light-group bursts with single-pass state snapshots while preserving instant switch edges, serialize `ReadScheduler` to one wake timer with urgent priority, defer cloud snapshot signatures via `async_record_device_rooms`, add a lazy external HA device-registry identity index, and deduplicate concurrent video host-port probes (`16` concurrency cap + short-TTL background refresh) and Xiaomi cloud event stills.
+
 ## [0.3.6] - 2026-12-12
 
 ### Added

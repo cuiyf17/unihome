@@ -404,6 +404,7 @@ class UniHomeRuntime:
         self._product_names_warming: bool = False
         self._product_names_preload_task: asyncio.Task[Any] | None = None
         self._bridged_ha_cache: dict[str, dict[str, Any]] = {}
+        self._devices_rev: int = 1
         self._ai: Any = _AI_UNSET
         self._stopped = False
         self._started_at: float = time.monotonic()
@@ -1687,6 +1688,7 @@ class UniHomeRuntime:
                     cloud_room_by_did = cached[2]
 
         assigned = 0
+        recorded_rooms: list[tuple[str, str, str]] = []
         for did in targets:
             if getattr(self, "_stopped", False) or did in self.excluded:
                 continue
@@ -1712,10 +1714,16 @@ class UniHomeRuntime:
                 info.extra["room"] = room_name
                 if home_name and not info.extra.get("home"):
                     info.extra["home"] = home_name
-            if acct is not None and callable(getattr(acct, "async_record_device_room", None)):
-                await acct.async_record_device_room(did, room_name, home_name)
+            recorded_rooms.append((did, room_name, home_name))
             assigned += 1
             _LOG.info("Auto-assigned BLE/Mesh device %s to room %s (%s)", did, room_name, why)
+        if recorded_rooms and acct is not None:
+            batch_fn = getattr(acct, "async_record_device_rooms", None)
+            if callable(batch_fn):
+                await batch_fn(recorded_rooms)
+            elif callable(getattr(acct, "async_record_device_room", None)):
+                for r_did, r_room, r_home in recorded_rooms:
+                    await acct.async_record_device_room(r_did, r_room, r_home)
         if assigned and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
             with contextlib.suppress(Exception):
                 self.panel_push("devices", self.devices_payload())
@@ -3249,6 +3257,13 @@ class UniHomeRuntime:
 
         return _unsub
 
+    def bump_devices_rev(self) -> tuple[int, int]:
+        """Advance and return ``(base_rev, rev)`` for versioned panel device deltas."""
+        cur = int(getattr(self, "_devices_rev", 1) or 1)
+        nxt = cur + 1
+        self._devices_rev = nxt
+        return cur, nxt
+
     def panel_push(self, event: str, data: Any) -> None:
         if not self._panel_subs:
             return
@@ -3286,22 +3301,23 @@ class UniHomeRuntime:
         manual_keys = {k.upper() for k in (self.option("ble_bindkeys") or {})} if need_full else set()
         dev_reg, area_reg = self._reg_lookups() if need_full else (None, None)
         ent_reg = self._ent_reg_lookup() if live else None
+        home_overrides = self._home_overrides() if need_full else None
+        room_homes = self._home_lookup_maps(overrides=home_overrides) if len(need_full) > 1 else None
+        items: list[dict[str, Any]] = []
         for did in ordered:
             if did not in live_map:
-                self.panel_push("device", {"did": did, "removed": True})
+                items.append({"did": did, "removed": True})
             elif did in state_only:
-                self.panel_push(
-                    "device",
+                items.append(
                     self.device_state_payload(
                         did,
                         _route=routes.get(did),
                         _transports=transports,
                         _ent_reg=ent_reg,
-                    ),
+                    )
                 )
             else:
-                self.panel_push(
-                    "device",
+                items.append(
                     self.device_payload(
                         did,
                         _route=routes.get(did),
@@ -3310,8 +3326,15 @@ class UniHomeRuntime:
                         _dev_reg=dev_reg,
                         _area_reg=area_reg,
                         _ent_reg=ent_reg,
-                    ),
+                        _home_overrides=home_overrides,
+                        _room_homes=room_homes,
+                    )
                 )
+        if len(items) == 1:
+            self.panel_push("device", items[0])
+        elif items:
+            base_rev, rev = self.bump_devices_rev()
+            self.panel_push("devices_delta", {"items": items, "base_rev": base_rev, "rev": rev})
 
     def sample_latency(self, rows: list[dict[str, Any]] | None = None) -> list[tuple[str, float]]:
         """Record one p50 sample per path; returns what was recorded."""
@@ -3869,6 +3892,8 @@ class UniHomeRuntime:
 
     def _invalidate_reg_cache(self) -> None:
         self._did_to_dev_id = None
+        self._ext_reg_idx = None
+        self._ext_reg_idx_fp = None
 
     def _reg_lookups(self) -> tuple[Any, Any]:
         try:
@@ -4097,23 +4122,38 @@ class UniHomeRuntime:
             return next(iter(known_homes))
         return ""
 
-    def resolve_device_home_for_did(self, did: str, room: str | None = None) -> str:
+    def resolve_device_home_for_did(
+        self,
+        did: str,
+        room: str | None = None,
+        *,
+        _home_overrides: Mapping[str, str] | None = None,
+        _room_homes: tuple[dict[str, set[str]], dict[str, set[str]], set[str]] | None = None,
+        _dev_reg: Any = None,
+        _area_reg: Any = None,
+    ) -> str:
         """Resolve effective home for ``did`` using current options, registry area, and account rooms."""
         hub = getattr(self, "hub", None)
-        info = hub.device(did) if hub is not None and callable(getattr(hub, "device", None)) else None
+        info = hub.device(did) if did and hub is not None and callable(getattr(hub, "device", None)) else None
         extra = getattr(info, "extra", None) if info is not None else None
         base_home = str(extra.get("home") or extra.get("home_name") or "").strip() if isinstance(extra, Mapping) else ""
         eff_room = str(room).strip() if room is not None else ""
         if room is None:
             if info is not None:
-                eff_room = str(self._reg_name_and_room(did, info)[1] or "").strip()
+                eff_room = str(
+                    self._reg_name_and_room(did, info, _dev_reg=_dev_reg, _area_reg=_area_reg)[1] or ""
+                ).strip()
             else:
                 cached = getattr(self, "_bridged_ha_cache", None)
                 crow = cached.get(did) if isinstance(cached, Mapping) else None
                 if isinstance(crow, Mapping):
                     ha_dev_id = str(crow.get("ha_device_id") or "").strip()
                     if ha_dev_id:
-                        dev_reg, area_reg = self._reg_lookups()
+                        dev_reg, area_reg = (
+                            (_dev_reg, _area_reg)
+                            if (_dev_reg is not None or _area_reg is not None)
+                            else self._reg_lookups()
+                        )
                         ha_dev = (
                             dev_reg.async_get(ha_dev_id)
                             if dev_reg is not None and callable(getattr(dev_reg, "async_get", None))
@@ -4128,14 +4168,85 @@ class UniHomeRuntime:
                             eff_room = str(getattr(area, "name", None) or "").strip()
                     if not eff_room:
                         eff_room = str(crow.get("room") or "").strip()
-        resolved = self._resolve_device_home(did, eff_room, base_home)
+        resolved = self._resolve_device_home(
+            did,
+            eff_room,
+            base_home,
+            overrides=_home_overrides,
+            room_homes=_room_homes,
+        )
         cached = getattr(self, "_bridged_ha_cache", None)
-        if isinstance(cached, Mapping) and did in cached and isinstance(cached[did], dict):
+        if did and isinstance(cached, Mapping) and did in cached and isinstance(cached[did], dict):
             if resolved:
                 cached[did]["home"] = resolved
             else:
                 cached[did].pop("home", None)
         return resolved
+
+    def resolve_devices_home_batch(self, items: Sequence[tuple[str, str | None]]) -> list[str]:
+        """Resolve effective homes for selected ``(did, room)`` pairs building room/home maps at most once."""
+        if not items:
+            return []
+        ovr = self._home_overrides()
+        dev_reg, area_reg = self._reg_lookups()
+        room_homes: tuple[dict[str, set[str]], dict[str, set[str]], set[str]] | None = None
+        out: list[str] = []
+        hub = getattr(self, "hub", None)
+        dev_fn = getattr(hub, "device", None) if hub is not None else None
+        cached = getattr(self, "_bridged_ha_cache", None)
+
+        def _ensure_room_homes() -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
+            nonlocal room_homes
+            if room_homes is None:
+                room_homes = self._home_lookup_maps(overrides=ovr)
+            return room_homes
+
+        for raw_did, raw_room in items:
+            did = str(raw_did or "").strip()
+            if did and did in ovr:
+                resolved = str(ovr[did] or "").strip()
+                if resolved and isinstance(cached, Mapping) and did in cached and isinstance(cached[did], dict):
+                    cached[did]["home"] = resolved
+                out.append(resolved)
+                continue
+            info = dev_fn(did) if (did and callable(dev_fn)) else None
+            extra = getattr(info, "extra", None) if info is not None else None
+            base_home = (
+                str(extra.get("home") or extra.get("home_name") or "").strip()
+                if isinstance(extra, Mapping)
+                else ""
+            )
+            if base_home:
+                if did and isinstance(cached, Mapping) and did in cached and isinstance(cached[did], dict):
+                    cached[did]["home"] = base_home
+                out.append(base_home)
+                continue
+            eff_room = str(raw_room).strip() if raw_room is not None else ""
+            if raw_room is None and info is not None:
+                eff_room = str(
+                    self._reg_name_and_room(did, info, _dev_reg=dev_reg, _area_reg=area_reg)[1] or ""
+                ).strip()
+            elif raw_room is None and did and isinstance(cached, Mapping):
+                crow = cached.get(did)
+                if isinstance(crow, Mapping):
+                    eff_room = str(crow.get("room") or "").strip()
+            if not eff_room:
+                if did and isinstance(cached, Mapping) and did in cached and isinstance(cached[did], dict):
+                    cached[did].pop("home", None)
+                out.append("")
+                continue
+            rh = _ensure_room_homes()
+            out.append(
+                self.resolve_device_home_for_did(
+                    did,
+                    room=eff_room,
+                    _home_overrides=ovr,
+                    _room_homes=rh,
+                    _dev_reg=dev_reg,
+                    _area_reg=area_reg,
+                )
+            )
+        return out
 
     def devices_payload(self) -> dict[str, Any]:
         from .ecosystems.appliances import collect_bridged_ha_devices
@@ -4209,6 +4320,7 @@ class UniHomeRuntime:
         return {
             "devices": dev_rows,
             "rooms": sorted(rooms_set),
+            "rev": int(getattr(self, "_devices_rev", 1) or 1),
         }
 
     def _routes_batch(self, dids: list[str]) -> dict[str, dict[str, Any]]:
@@ -4421,6 +4533,7 @@ class UniHomeRuntime:
         _area_reg: Any = None,
         _ent_reg: Any = None,
         _home_overrides: Mapping[str, str] | None = None,
+        _room_homes: tuple[dict[str, set[str]], dict[str, set[str]], set[str]] | None = None,
         _from_batch: bool = False,
     ) -> dict[str, Any]:
         """One ``unihome/devices`` row (docs/ui.md). Never carries tokens or keys."""
@@ -4440,7 +4553,13 @@ class UniHomeRuntime:
             ovr_val = str((_home_overrides or {}).get(did) or "").strip()
             dev_home = ovr_val or base_home
         else:
-            dev_home = self._resolve_device_home(did, dev_room, base_home, overrides=_home_overrides)
+            dev_home = self._resolve_device_home(
+                did,
+                dev_room,
+                base_home,
+                overrides=_home_overrides,
+                room_homes=_room_homes,
+            )
         row: dict[str, Any] = {
             **state_row,
             "name": dev_name,
@@ -4506,7 +4625,13 @@ class UniHomeRuntime:
 
             merge_matched_ha_into_row(self.hass, row, include_entities=True, lang=self.language)
             if not row.get("home") and row.get("room"):
-                inferred = self._resolve_device_home(did, str(row.get("room") or ""), base_home, overrides=_home_overrides)
+                inferred = self._resolve_device_home(
+                    did,
+                    str(row.get("room") or ""),
+                    base_home,
+                    overrides=_home_overrides,
+                    room_homes=_room_homes,
+                )
                 if inferred:
                     row["home"] = inferred
         return row
@@ -4796,6 +4921,50 @@ class UniHomeRuntime:
                 return migrated or legacy_dev
         return None
 
+    def _get_external_reg_index(
+        self, dev_reg: Any
+    ) -> tuple[dict[str, list[tuple[int, Any]]], dict[str, list[tuple[int, Any]]], dict[str, list[tuple[int, Any]]]] | None:
+        devices_map = getattr(dev_reg, "devices", None)
+        if not isinstance(devices_map, Mapping):
+            return None
+        fp = (id(dev_reg), len(devices_map), next(reversed(devices_map), None) if devices_map else None)
+        if getattr(self, "_ext_reg_idx_fp", None) == fp:
+            cached_idx = getattr(self, "_ext_reg_idx", None)
+            if cached_idx is not None:
+                return cached_idx
+        by_ident: dict[str, list[tuple[int, Any]]] = {}
+        by_mac: dict[str, list[tuple[int, Any]]] = {}
+        by_vib: dict[str, list[tuple[int, Any]]] = {}
+        for ord_idx, d in enumerate(_util.iter_device_entries(dev_reg)):
+            pairs = [
+                (item[0], item[1])
+                for item in (getattr(d, "identifiers", ()) or ())
+                if isinstance(item, (tuple, list)) and len(item) >= 2
+            ]
+            if any(ns == DOMAIN for ns, _ in pairs):
+                continue
+            item_entry = (ord_idx, d)
+            for _ns, ident in pairs:
+                ident_low = str(ident or "").strip().lower()
+                if not ident_low:
+                    continue
+                by_ident.setdefault(ident_low, []).append(item_entry)
+                norm_i = ident_low.replace(":", "").replace("-", "")
+                if norm_i != ident_low:
+                    by_ident.setdefault(norm_i, []).append(item_entry)
+            for conn in getattr(d, "connections", ()) or ():
+                if isinstance(conn, (tuple, list)) and len(conn) >= 2 and conn[0] == "mac":
+                    cmac = _util.norm_mac_colon(str(conn[1] or ""))
+                    if cmac:
+                        by_mac.setdefault(cmac, []).append(item_entry)
+            d_mod = str(getattr(d, "model", None) or "").strip().lower()
+            if len(d_mod) >= 4:
+                by_vib.setdefault(d_mod, []).append(item_entry)
+        idx = (by_ident, by_mac, by_vib)
+        self._ext_reg_idx = idx
+        self._ext_reg_idx_fp = fp
+        return idx
+
     def _find_matching_external_ha_device(self, dev_reg: Any, info: Any) -> Any:
         """Find an external non-UniHome HA device matching *info* by identifier, MAC, or 1:1 VIB."""
         extra = getattr(info, "extra", None) or {}
@@ -4844,32 +5013,54 @@ class UniHomeRuntime:
         want_mfg = str(extra.get("manufacturer") or "").strip().lower() if isinstance(extra, Mapping) else ""
 
         vib_matches: list[Any] = []
-        for d in _util.iter_device_entries(dev_reg):
-            if getattr(d, "disabled_by", None) is not None:
-                continue
-            pairs = [
-                (item[0], item[1])
-                for item in (getattr(d, "identifiers", ()) or ())
-                if isinstance(item, (tuple, list)) and len(item) >= 2
-            ]
-            if any(ns == DOMAIN for ns, _ in pairs):
-                continue
-            for _ns, ident in pairs:
-                ident_low = str(ident or "").strip().lower()
-                if not ident_low:
-                    continue
-                if ident_low in want_ids or ident_low.replace(":", "").replace("-", "") in want_ids:
-                    return d
+        ext_idx = self._get_external_reg_index(dev_reg)
+        if ext_idx is not None:
+            by_ident, by_mac, by_vib = ext_idx
+            direct_hits: list[tuple[int, Any]] = []
+            for wid in want_ids:
+                for pair in by_ident.get(wid, ()):
+                    if getattr(pair[1], "disabled_by", None) is None:
+                        direct_hits.append(pair)
             if want_mac:
-                for conn in getattr(d, "connections", ()) or ():
-                    if isinstance(conn, (tuple, list)) and len(conn) >= 2 and conn[0] == "mac":
-                        if _util.norm_mac_colon(str(conn[1] or "")) == want_mac:
-                            return d
+                for pair in by_mac.get(want_mac, ()):
+                    if getattr(pair[1], "disabled_by", None) is None:
+                        direct_hits.append(pair)
+            if direct_hits:
+                return min(direct_hits, key=lambda pair: pair[0])[1]
             if want_vib and len(want_vib) >= 4:
-                d_mod = str(getattr(d, "model", None) or "").strip().lower()
-                d_mfg = str(getattr(d, "manufacturer", None) or "").strip().lower()
-                if d_mod == want_vib and (not want_mfg or not d_mfg or d_mfg == want_mfg):
-                    vib_matches.append(d)
+                for _, d in by_vib.get(want_vib, ()):
+                    if getattr(d, "disabled_by", None) is not None:
+                        continue
+                    d_mfg = str(getattr(d, "manufacturer", None) or "").strip().lower()
+                    if not want_mfg or not d_mfg or d_mfg == want_mfg:
+                        vib_matches.append(d)
+        else:
+            for d in _util.iter_device_entries(dev_reg):
+                if getattr(d, "disabled_by", None) is not None:
+                    continue
+                pairs = [
+                    (item[0], item[1])
+                    for item in (getattr(d, "identifiers", ()) or ())
+                    if isinstance(item, (tuple, list)) and len(item) >= 2
+                ]
+                if any(ns == DOMAIN for ns, _ in pairs):
+                    continue
+                for _ns, ident in pairs:
+                    ident_low = str(ident or "").strip().lower()
+                    if not ident_low:
+                        continue
+                    if ident_low in want_ids or ident_low.replace(":", "").replace("-", "") in want_ids:
+                        return d
+                if want_mac:
+                    for conn in getattr(d, "connections", ()) or ():
+                        if isinstance(conn, (tuple, list)) and len(conn) >= 2 and conn[0] == "mac":
+                            if _util.norm_mac_colon(str(conn[1] or "")) == want_mac:
+                                return d
+                if want_vib and len(want_vib) >= 4:
+                    d_mod = str(getattr(d, "model", None) or "").strip().lower()
+                    d_mfg = str(getattr(d, "manufacturer", None) or "").strip().lower()
+                    if d_mod == want_vib and (not want_mfg or not d_mfg or d_mfg == want_mfg):
+                        vib_matches.append(d)
 
         if len(vib_matches) != 1:
             return None

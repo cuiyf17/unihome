@@ -55,6 +55,8 @@ _ALLOWED_KINDS = ("g2h_ram", "aqara_rtsp", "rtsp")
 _DIRECT_STILL_TTL_S = 65.0
 _DIRECT_STILL_MAX_ENTRIES = 12
 _AQARA_PRO_URL_TTL_S = 600.0
+_PANEL_PORT_CACHE_TTL_S = 10.0
+_HOST_PROBE_CONCURRENCY = 16
 
 
 def _default_port(kind: str) -> int:
@@ -260,6 +262,12 @@ class VideoManager:
         self._host_open_ports: dict[str, set[int]] = {}
         self._port_recheck_ts: dict[str, float] = {}
         self._port_recheck_inflight: set[str] = set()
+        self._host_probe_ts: dict[tuple[str, tuple[int, ...]], float] = {}
+        self._host_probe_inflight: dict[tuple[str, tuple[int, ...]], asyncio.Task[set[int]]] = {}
+        self._host_probe_sem: asyncio.Semaphore | None = None
+        self._config_epoch: int = 0
+        self._g2h_auto_heal_tasks: dict[str, asyncio.Task[None]] = {}
+        self._g2h_auto_heal_cooldown: dict[str, float] = {}
         self._last_reg_sync_sig: tuple[Any, ...] | None = None
 
     def config(self) -> dict[str, Any]:
@@ -332,6 +340,18 @@ class VideoManager:
         self._host_open_ports.clear()
         self._port_recheck_ts.clear()
         self._port_recheck_inflight.clear()
+        self._config_epoch += 1
+        self._host_probe_ts.clear()
+        for task in self._host_probe_inflight.values():
+            if not task.done():
+                task.cancel()
+        self._host_probe_inflight.clear()
+        self._host_probe_sem = None
+        for task in self._g2h_auto_heal_tasks.values():
+            if not task.done():
+                task.cancel()
+        self._g2h_auto_heal_tasks.clear()
+        self._g2h_auto_heal_cooldown.clear()
         self._last_reg_sync_sig = None
         self._scan_done = False
         self._started = False
@@ -377,12 +397,113 @@ class VideoManager:
                 cand["rtsp_open"] = cport in cur
         if prev != cur:
             self._push_panel_rows_for_host(norm_h)
+        self._maybe_schedule_g2h_auto_heal(norm_h, cur)
+
+    async def _async_probe_host_ports_shared(
+        self,
+        host: str,
+        ports: tuple[int, ...],
+        *,
+        timeout: float = 0.65,
+    ) -> set[int]:
+        norm_h = _norm_host(host)
+        ptuple = tuple(sorted(set(ports)))
+        if not norm_h or not ptuple:
+            return set()
+        key = (norm_h, ptuple)
+        inflight = self._host_probe_inflight.get(key)
+        if inflight is not None and not inflight.done():
+            return set(await asyncio.shield(inflight))
+        epoch = self._config_epoch
+
+        async def _run_probe() -> set[int]:
+            if self._host_probe_sem is None:
+                self._host_probe_sem = asyncio.Semaphore(_HOST_PROBE_CONCURRENCY)
+            async with self._host_probe_sem:
+                found = await async_probe_host_ports(host, ptuple, timeout=timeout)
+            open_set = set(found) if isinstance(found, set) else set()
+            if epoch == self._config_epoch and not getattr(self.runtime, "_stopped", False):
+                self._host_probe_ts[key] = time.monotonic()
+                self._record_host_ports(norm_h, open_set, replace_ports=ptuple)
+            return open_set
+
+        task = asyncio.create_task(_run_probe())
+        self._host_probe_inflight[key] = task
+
+        def _done(done_task: asyncio.Task[set[int]]) -> None:
+            if self._host_probe_inflight.get(key) is done_task:
+                self._host_probe_inflight.pop(key, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_done)
+        return set(await asyncio.shield(task))
+
+    def _maybe_schedule_g2h_auto_heal(self, norm_h: str, open_ports: set[int]) -> None:
+        if (
+            not self._started
+            or self.hass is None
+            or getattr(self.runtime, "_stopped", False)
+            or not norm_h
+            or 23 not in open_ports
+            or 554 in open_ports
+            or norm_h in self._g2h_auto_heal_tasks
+            or time.monotonic() < self._g2h_auto_heal_cooldown.get(norm_h, 0.0)
+        ):
+            return
+        target_row: dict[str, Any] | None = None
+        for cfg_row in self.enabled_direct_sources().values():
+            if (
+                str(cfg_row.get("kind") or "") == "g2h_ram"
+                and bool(cfg_row.get("auto_ram_rtsp", False))
+                and _norm_host(str(cfg_row.get("host") or "")) == norm_h
+            ):
+                target_row = dict(cfg_row)
+                break
+        if target_row is None:
+            return
+        spawn = getattr(self.hass, "async_create_task", None)
+        if not callable(spawn):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            spawn = asyncio.create_task
+        task = spawn(self._async_auto_heal_g2h_ram(norm_h, target_row))
+        self._g2h_auto_heal_tasks[norm_h] = task
+
+        def _done(done_task: asyncio.Task[None]) -> None:
+            if self._g2h_auto_heal_tasks.get(norm_h) is done_task:
+                self._g2h_auto_heal_tasks.pop(norm_h, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_done)
+
+    async def _async_auto_heal_g2h_ram(self, norm_h: str, row: Mapping[str, Any]) -> None:
+        self._g2h_auto_heal_cooldown[norm_h] = time.monotonic() + 60.0
+        lock = self._g2h_activate_locks.setdefault(norm_h, asyncio.Lock())
+        async with lock:
+            if getattr(self.runtime, "_stopped", False):
+                return
+            if time.monotonic() < self._g2h_rtsp_ready_until.get(norm_h, 0.0):
+                return
+            chan = str(row.get("path") or "/14").lstrip("/") or "14"
+            res = await async_enable_g2h_ram_rtsp(
+                norm_h,
+                user=str(row.get("telnet_user") or "root"),
+                channel=chan,
+            )
+            if res.get("ok"):
+                now = time.monotonic()
+                self._g2h_rtsp_ready_until[norm_h] = now + 120.0
+                self._host_probe_ts[(norm_h, (23, 554))] = now
+                self._record_host_ports(norm_h, {23, 554})
 
     async def _async_recheck_host_ports(self, norm_h: str, port: int) -> None:
         try:
             ports = tuple(sorted({23, 554, 8554, port}))
-            open_p = await async_probe_host_ports(norm_h, ports, timeout=0.35)
-            self._record_host_ports(norm_h, open_p, replace_ports=ports)
+            await self._async_probe_host_ports_shared(norm_h, ports, timeout=0.35)
         finally:
             self._port_recheck_inflight.discard(norm_h)
 
@@ -799,6 +920,8 @@ class VideoManager:
 
     def apply_options(self) -> None:
         """Apply live changes under ``options['video']`` without rebuilding MIoT stack."""
+        self._config_epoch += 1
+        self._host_probe_ts.clear()
         cfg = self.config()
         self.supervisor.idle_ttl_s = float(cfg["idle_ttl_s"])
         self.sync_direct_cameras()
@@ -1305,7 +1428,7 @@ class VideoManager:
         out.sort(key=lambda r: (r["name"].lower(), r["entity_id"]))
         return out
 
-    async def async_build_panel_summary(self) -> dict[str, Any]:
+    async def async_build_panel_summary(self, *, force_probe: bool = False) -> dict[str, Any]:
         """Assemble redacted ``video`` block for ``unihome/ecosystems`` with live port reachability."""
         if not self._scan_done and self.hass is not None:
             with contextlib.suppress(Exception):
@@ -1338,8 +1461,9 @@ class VideoManager:
             merged_row["configured"] = True
             merged[sid] = merged_row
 
-        # Concurrent lightweight TCP check so UI shows exact Telnet/RTSP port readiness per camera.
+        # Singleflight + short-TTL TCP checks so UI renders fast without N-request probe amplification.
         ports_needed: dict[str, set[int]] = {}
+        raw_host_by_norm: dict[str, str] = {}
         for item in merged.values():
             host_str = str(item.get("host") or "")
             if not host_str:
@@ -1355,32 +1479,51 @@ class VideoManager:
                 if 1 <= p_val <= 65535:
                     cfg_port = p_val
             eff_port = cfg_port or _default_port(kind)
-            pset = ports_needed.setdefault(host_str, set())
-            if kind == "g2h_ram":
-                pset.update((23, eff_port))
-            elif kind == "aqara_rtsp":
+            norm_h = _norm_host(host_str)
+            raw_host_by_norm.setdefault(norm_h, host_str)
+            pset = ports_needed.setdefault(norm_h, set())
+            if kind in ("g2h_ram", "aqara_rtsp"):
                 pset.update((23, eff_port))
             else:
                 pset.add(eff_port)
-        hosts = sorted(ports_needed)
-        if hosts:
+
+        ports_by_host: dict[str, set[int]] = {}
+        to_probe: list[tuple[str, tuple[int, ...]]] = []
+        now = time.monotonic()
+        spawn = getattr(self.hass, "async_create_task", None) if self.hass is not None else None
+        for norm_h in sorted(ports_needed):
+            ptuple = tuple(sorted(ports_needed[norm_h]))
+            key = (norm_h, ptuple)
+            ts = self._host_probe_ts.get(key)
+            if not force_probe and ts is not None and norm_h in self._host_open_ports:
+                cached_ports = set(self._host_open_ports[norm_h]) & set(ptuple)
+                ports_by_host[norm_h] = cached_ports
+                if (now - ts) >= _PANEL_PORT_CACHE_TTL_S and self._started and callable(spawn):
+                    with contextlib.suppress(Exception):
+                        spawn(self._async_probe_host_ports_shared(raw_host_by_norm[norm_h], ptuple, timeout=0.65))
+                elif (now - ts) >= _PANEL_PORT_CACHE_TTL_S and not self._started:
+                    to_probe.append((norm_h, ptuple))
+            else:
+                to_probe.append((norm_h, ptuple))
+
+        if to_probe:
             checks = await asyncio.gather(
-                *(async_probe_host_ports(h, tuple(sorted(ports_needed[h])), timeout=0.65) for h in hosts),
+                *(
+                    self._async_probe_host_ports_shared(raw_host_by_norm[nh], pt, timeout=0.65)
+                    for nh, pt in to_probe
+                ),
                 return_exceptions=True,
             )
-            ports_by_host = {
-                h: (c if isinstance(c, set) else set())
-                for h, c in zip(hosts, checks, strict=True)
-            }
-            for h, open_p in ports_by_host.items():
-                self._record_host_ports(h, open_p, replace_ports=tuple(sorted(ports_needed[h])))
-            for item in merged.values():
-                open_p = ports_by_host.get(str(item.get("host") or ""), set())
-                kind = str(item.get("kind") or "rtsp")
-                eff_port = int(item.get("port") or _default_port(kind))
-                if kind in ("g2h_ram", "aqara_rtsp"):
-                    item["telnet_open"] = 23 in open_p
-                item["rtsp_open"] = eff_port in open_p
+            for (nh, _pt), chk in zip(to_probe, checks, strict=True):
+                ports_by_host[nh] = set(chk) if isinstance(chk, set) else set()
+
+        for item in merged.values():
+            open_p = ports_by_host.get(_norm_host(str(item.get("host") or "")), set())
+            kind = str(item.get("kind") or "rtsp")
+            eff_port = int(item.get("port") or _default_port(kind))
+            if kind in ("g2h_ram", "aqara_rtsp"):
+                item["telnet_open"] = 23 in open_p
+            item["rtsp_open"] = eff_port in open_p
 
         # Attach bound HA camera entity_id if present.
         if self.hass is not None:
@@ -1456,7 +1599,7 @@ class VideoManager:
 
         if action == "scan":
             await self.async_scan(timeout=1.8)
-            return {"ok": True, "video": await self.async_build_panel_summary()}
+            return {"ok": True, "video": await self.async_build_panel_summary(force_probe=True)}
 
         if action == "xm_qr_start":
             reg = str(raw_cfg.get("region") or self.runtime.option("cloud_region") or "cn")
@@ -1514,7 +1657,7 @@ class VideoManager:
                 sources.pop(sid, None)
                 cfg["sources"] = sources
                 self._save_config(cfg)
-            return {"ok": True, "video": await self.async_build_panel_summary()}
+            return {"ok": True, "video": await self.async_build_panel_summary(force_probe=True)}
 
         if action == "save_source":
             sid = str(raw_cfg.get("id") or "").strip()
@@ -1571,7 +1714,7 @@ class VideoManager:
                 },
             })
             self._save_config(merged)
-            return {"ok": True, "source_id": sid, "video": await self.async_build_panel_summary()}
+            return {"ok": True, "source_id": sid, "video": await self.async_build_panel_summary(force_probe=True)}
 
         if action == "probe_source":
             sid = str(raw_cfg.get("id") or "").strip()
@@ -1645,7 +1788,7 @@ class VideoManager:
                         saved_row["room"] = str(raw_cfg["room"])
                     cfg["sources"] = {**sources, sid: saved_row}
                     self._save_config(normalize_video_options(cfg))
-                return {**res, "video": await self.async_build_panel_summary()}
+                return {**res, "video": await self.async_build_panel_summary(force_probe=True)}
 
             self._g2h_rtsp_ready_until.pop(host, None)
             res = await async_restore_g2h_ram_binary(
@@ -1658,7 +1801,7 @@ class VideoManager:
                 sources[sid] = {**sources[sid], "enabled": False}
                 cfg["sources"] = sources
                 self._save_config(normalize_video_options(cfg))
-            return {**res, "video": await self.async_build_panel_summary()}
+            return {**res, "video": await self.async_build_panel_summary(force_probe=True)}
 
         if action == "g2h_ir_led":
             sid = str(raw_cfg.get("id") or "").strip()

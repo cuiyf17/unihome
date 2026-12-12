@@ -87,6 +87,7 @@ def _account(hass: HomeAssistant, entry: ConfigEntry) -> Any:
 
     return CloudAccountManager(
         hass,
+        entry_id=entry.entry_id,
         fetch_qr=make_qr_fetcher(async_get_clientsession(hass)),
         manual_bindkeys=lambda: entry.options.get("ble_bindkeys") or entry.options.get("bindkeys") or {},
         client_id=str(entry.options.get(CONF_CENTRAL_CLIENT_ID) or ""),
@@ -394,7 +395,11 @@ async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry)
             rt._spawn(rt.async_reload_router_ble_proxies(entry.options.get("ble_ssh_proxies")))
         lg_mgr = getattr(rt, "light_groups", None)
         if lg_mgr is not None:
-            lg_mgr.apply_options()
+            apply_lg = getattr(lg_mgr, "apply_options_if_needed", None)
+            if callable(apply_lg):
+                apply_lg()
+            else:
+                lg_mgr.apply_options()
         video = getattr(rt, "video", None)
         if video is not None:
             video.apply_options()

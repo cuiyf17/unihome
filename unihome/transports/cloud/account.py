@@ -5,7 +5,7 @@ import asyncio
 import hashlib
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -224,8 +224,11 @@ class CloudAccount:
     or a restored token) and pulls the whole account in one call."""
 
     __slots__ = (
+        "_bindkey_dids",
         "_central_cn",
         "_existing_central_cert",
+        "_known_bindkeys",
+        "_known_dids",
         "_sem",
         "api",
         "device_id",
@@ -245,6 +248,9 @@ class CloudAccount:
         existing_central_cert: CentralCert | None = None,
         central_cn: Callable[[str, str], str] = default_central_cn,
         bindkey_concurrency: int = 4,
+        known_bindkeys: Mapping[str, str] | None = None,
+        known_dids: Collection[str] | None = None,
+        bindkey_dids: Iterable[str] | None = None,
     ) -> None:
         self.api = api
         self.region = region
@@ -254,6 +260,25 @@ class CloudAccount:
         self._existing_central_cert = existing_central_cert
         self._central_cn = central_cn
         self._sem = asyncio.Semaphore(max(1, bindkey_concurrency))
+        self._known_bindkeys: dict[str, str] | None = (
+            {
+                str(k): str(v)
+                for k, v in known_bindkeys.items()
+                if k and v and not is_placeholder_bindkey(str(v))
+            }
+            if known_bindkeys is not None
+            else None
+        )
+        self._known_dids: set[str] | None = (
+            {str(d).strip() for d in known_dids if str(d).strip()}
+            if known_dids is not None
+            else None
+        )
+        self._bindkey_dids: set[str] | None = (
+            {str(d).strip() for d in bindkey_dids if str(d).strip()}
+            if bindkey_dids is not None
+            else None
+        )
 
     async def _call_ble_bindkey(self, did: str, pdid: int = 0) -> str | None:
         key = await self.api.ble_bindkey(did)
@@ -344,7 +369,25 @@ class CloudAccount:
                     seen_scenes.setdefault(sc.id, sc)
             snap.scenes = list(seen_scenes.values())
 
-        ble_devs = [d for d in snap.devices if _is_ble(d)]
+        if self._known_bindkeys:
+            cur_dids = {d.did for d in snap.devices if d.did}
+            for did_k, bk_v in self._known_bindkeys.items():
+                if did_k in cur_dids:
+                    snap.ble_bindkeys[did_k] = bk_v
+        if self._bindkey_dids is not None:
+            ble_devs = [
+                d
+                for d in snap.devices
+                if _is_ble(d)
+                and (
+                    d.did in self._bindkey_dids
+                    or (self._known_dids is not None and d.did not in self._known_dids)
+                )
+            ]
+        elif self._known_bindkeys is not None:
+            ble_devs = [d for d in snap.devices if _is_ble(d) and d.did not in snap.ble_bindkeys]
+        else:
+            ble_devs = [d for d in snap.devices if _is_ble(d)]
         if ble_devs:
             # Probe the first BLE device alone so an HTTP 403/404 (or non-auth OAuth CloudError)
             # stops immediately instead of firing N parallel requests.
