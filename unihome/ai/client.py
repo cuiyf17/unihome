@@ -17,6 +17,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
+from unihome.net.engine import read_bounded_response
+
 from .presets import AI_PROTOCOLS, REASONING_EFFORTS, resolve_protocol
 
 _LOG = logging.getLogger(__name__)
@@ -323,7 +325,7 @@ async def request_bytes(
                 timeout=aiohttp.ClientTimeout(total=timeout),
                 **request_kw,
             ) as resp:
-                raw = await resp.content.read(max_bytes + 1)
+                raw = await read_bounded_response(resp, max_bytes) or b""
                 status = resp.status
                 ctype = str(resp.headers.get("Content-Type") or "")
     except TimeoutError:

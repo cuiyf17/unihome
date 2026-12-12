@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 from .._util import close_obj as _close_obj
 from ..core.cloud import StoreTokenStore, make_qr_fetcher
+from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.api import AuthError, CloudError, TwoFactorRequired
 from unihome.transports.cloud.legacy import LegacyApi, LegacyAuth, _strip
 from unihome.transports.cloud.regions import CloudEndpoints
@@ -916,11 +917,7 @@ class XiaomiVideoAuth:
                     if ctype and not ctype.startswith("image/"):
                         self._cache_still(did, None, now)
                         return None
-                    content = getattr(resp, "content", None)
-                    if content is not None and callable(getattr(content, "read", None)):
-                        data = await content.read(_EVENT_STILL_MAX_BYTES + 1)
-                    else:
-                        data = await resp.read()
+                    data = await read_bounded_response(resp, _EVENT_STILL_MAX_BYTES)
                     if (
                         isinstance(data, (bytes, bytearray))
                         and len(data) <= _EVENT_STILL_MAX_BYTES

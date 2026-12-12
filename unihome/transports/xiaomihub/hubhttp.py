@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from unihome.net.engine import read_bounded_response
 from unihome.net.jsonwire import loads_object
 
 if TYPE_CHECKING:
@@ -39,7 +40,7 @@ class HubHttp:
                 if resp.status != 200:
                     _LOG.debug("hubhttp GET %s -> HTTP %s", path, resp.status)
                     return None
-                raw = await resp.content.read(MAX_BODY + 1)
+                raw = await read_bounded_response(resp, MAX_BODY) or b""
         except (aiohttp.ClientError, OSError, TimeoutError) as exc:
             _LOG.debug("hubhttp GET %s failed: %s", path, type(exc).__name__)
             return None

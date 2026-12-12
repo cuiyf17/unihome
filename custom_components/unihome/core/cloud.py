@@ -25,6 +25,8 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
+from unihome.net.engine import read_bounded_response
+
 from .._util import accepts_kw as _accepts_kw
 from .._util import close_obj as _close_obj
 from ..const import DOMAIN
@@ -2507,8 +2509,8 @@ def make_qr_fetcher(session: Any, *, timeout: float = QR_TIMEOUT_S) -> Callable[
             async with session.get(url, allow_redirects=False) as r:
                 if r.status != 200:
                     return None
-                body = await r.content.read(QR_MAX_BYTES + 1)
-                if len(body) > QR_MAX_BYTES:
+                body = await read_bounded_response(r, QR_MAX_BYTES)
+                if not body or len(body) > QR_MAX_BYTES:
                     return None
                 ctype = (r.headers.get("Content-Type") or "image/png").split(";")[0].strip()
                 if not ctype.startswith("image/"):

@@ -17,6 +17,7 @@ import base64
 import contextlib
 import zlib
 
+from unihome.net.engine import read_bounded_response
 from unihome.platforms._lan_common import norm_mac_compact
 from unihome.platforms.haier.protocol import HaierProtocolError
 from unihome.platforms.haier.uss import CHINA_GW_HOST, CHINA_GW_PORT, fetch_china_local_key
@@ -294,7 +295,7 @@ class HaierCloudClient:
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=self.timeout),
                 ) as resp:
-                    raw = await resp.content.read(_MAX_BODY_BYTES + 1)
+                    raw = await read_bounded_response(resp, _MAX_BODY_BYTES) or b""
                     status = resp.status
         except TimeoutError:
             raise HaierCloudError("haier_timeout", "Haier cloud request timed out") from None

@@ -1878,6 +1878,59 @@ def test_xiaomi_smartcamera_aes_encrypted_event_still_and_refresh_action(monkeyp
     asyncio.run(_run())
 
 
+def test_go2rtc_read_frame_jpeg_reassembles_multichunk_stream_and_rejects_truncated_jpeg(monkeypatch):
+    import os
+    import tempfile
+    import aiohttp
+    from aiohttp import web
+    import custom_components.unihome.video.go2rtc as go2rtc_mod
+    from custom_components.unihome.video.go2rtc import Go2RtcSupervisor
+
+    full_jpeg = b"\xff\xd8" + (b"\x44" * 96000) + b"\xff\xd9"
+    trunc_jpeg = b"\xff\xd8" + (b"\x44" * 96000)
+    oversize_jpeg = b"\xff\xd8" + (b"\x44" * 40000) + b"\xff\xd9"
+    modes = {"full": full_jpeg, "trunc": trunc_jpeg, "oversize": oversize_jpeg}
+
+    async def _run():
+        async def _handler(request):
+            src = request.query.get("src", "full")
+            payload = modes[src]
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "image/jpeg"})
+            await resp.prepare(request)
+            for idx in range(0, len(payload), 8192):
+                await resp.write(payload[idx : idx + 8192])
+                await asyncio.sleep(0.001)
+            await resp.write_eof()
+            return resp
+
+        app = web.Application()
+        app.router.add_get("/api/frame.jpeg", _handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        with tempfile.TemporaryDirectory(prefix="g2r_", dir="/tmp") as tmpdir:
+            sock_path = os.path.join(tmpdir, "g.sock")
+            site = web.UnixSite(runner, sock_path)
+            await site.start()
+            sup = Go2RtcSupervisor(None)
+            try:
+                async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=sock_path)) as sess:
+                    got_full = await sup._read_frame_jpeg(sess, "http://localhost", "full")
+                    assert got_full == full_jpeg
+                    assert got_full.startswith(b"\xff\xd8") and got_full.endswith(b"\xff\xd9")
+
+                    got_trunc = await sup._read_frame_jpeg(sess, "http://localhost", "trunc")
+                    assert got_trunc is None
+
+                    monkeypatch.setattr(go2rtc_mod, "_SNAPSHOT_MAX_BYTES", 32768)
+                    got_over = await sup._read_frame_jpeg(sess, "http://localhost", "oversize")
+                    assert got_over is None
+            finally:
+                await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+
 
 
 

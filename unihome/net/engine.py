@@ -39,6 +39,37 @@ def chunked(items: Iterable[_T], size: int) -> Iterator[list[_T]]:
         yield buf
 
 
+async def read_bounded_response(resp: Any, max_bytes: int) -> bytes | None:
+    """Read an HTTP response body across all chunks up to ``max_bytes + 1`` bytes.
+
+    Uses ``content.iter_chunked`` on real ``aiohttp.StreamReader`` instances so
+    multi-chunk Unix/TCP/TLS streams are read completely to EOF while still aborting
+    immediately once ``max_bytes`` is exceeded; falls back to single-call ``content.read``
+    or ``resp.read`` for lightweight test doubles.
+    """
+    content = getattr(resp, "content", None)
+    iter_chunked = getattr(content, "iter_chunked", None)
+    if callable(iter_chunked):
+        buf = bytearray()
+        chunk_sz = max(1, min(65536, max_bytes + 1))
+        async for chunk in iter_chunked(chunk_sz):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return bytes(buf)
+        return bytes(buf)
+    read_content = getattr(content, "read", None)
+    if callable(read_content):
+        data = await read_content(max_bytes + 1)
+        return bytes(data) if isinstance(data, (bytes, bytearray)) else None
+    read_resp = getattr(resp, "read", None)
+    if callable(read_resp):
+        data = await read_resp()
+        return bytes(data) if isinstance(data, (bytes, bytearray)) else None
+    return None
+
+
 def record_connected(
     health: Any,
     *,

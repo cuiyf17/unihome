@@ -634,7 +634,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .dev-srow select{flex:1 1 0%;min-inline-size:0;max-inline-size:100%}
 .swatch.on{outline:2px solid var(--dlg-acc);outline-offset:2px}
 .mi-cam-wrap{position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--uh-div);background:#0b1220;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center}
-.mi-cam-img,.mi-cam-video{width:100%;height:100%;object-fit:cover;display:block;cursor:pointer;background:#0b1220}
+.mi-cam-img,.mi-cam-video{width:100%;height:100%;flex:none;object-fit:cover;display:block;cursor:pointer;background:#0b1220}
 .mi-cam-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:12px;text-align:center;color:#e2e8f0;background:linear-gradient(180deg,rgba(15,23,42,.35),rgba(15,23,42,.72))}
 .mi-cam-badge{position:absolute;top:10px;inset-inline-start:10px;z-index:2;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(15,23,42,.74);color:#f8fafc;backdrop-filter:blur(4px);pointer-events:none}
 .mi-cam-badge[hidden]{display:none !important}
@@ -1199,7 +1199,8 @@ function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
   const rtcErr = isRtc ? (draft.rtc_err || "") : "";
   const badgeTxt = isRtc ? (rtcSt === "error" ? (rtcErr || "Error") : (rtcSt === "live" ? "" : s.cam_webrtc_connecting)) : "";
   const camSt = panel?._hass?.states?.[camEid];
-  const effTs = draft.cam_ts || (!draft.cam_err && (camSt?.attributes?.access_token || camSt?.attributes?.entity_picture) ? "1" : "");
+  const tokTail = String(camSt?.attributes?.access_token || "").slice(-8);
+  const effTs = draft.cam_ts || (!draft.cam_err && (tokTail || camSt?.attributes?.entity_picture) ? (tokTail || "1") : "");
   const camSrc = effTs ? buildCamProxyUrl(panel, camEid, effTs) : "";
   const muted = draft.rtc_muted !== false;
   const camBusy = !!draft.cam_busy;

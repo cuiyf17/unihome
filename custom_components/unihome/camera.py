@@ -13,6 +13,7 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
 from unihome.core.values import safe_bool
+from unihome.net.engine import read_bounded_response
 
 from ._platform_helpers import const_role_method, make_platform_setup, video_device_info
 from .entity import UniHomeEntity, role_ref
@@ -309,13 +310,7 @@ class UniHomeCamera(UniHomeEntity, Camera):
                         ctype = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                         if ctype and not (ctype.startswith("image/") or ctype == "application/octet-stream"):
                             return None
-                    content = getattr(resp, "content", None)
-                    if content is not None and callable(getattr(content, "read", None)):
-                        data = await content.read(_SNAPSHOT_MAX_BYTES + 1)
-                    elif callable(getattr(resp, "read", None)):
-                        data = await resp.read()
-                    else:
-                        return None
+                    data = await read_bounded_response(resp, _SNAPSHOT_MAX_BYTES)
                     if not isinstance(data, (bytes, bytearray)) or not data or len(data) > _SNAPSHOT_MAX_BYTES:
                         return None
                     return bytes(data)

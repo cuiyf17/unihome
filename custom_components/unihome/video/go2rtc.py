@@ -27,7 +27,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from .._util import run_blocking
-from unihome.net.engine import kill_process
+from unihome.net.engine import kill_process, read_bounded_response
 
 EVENT_HOMEASSISTANT_STOP = getattr(_ha_const, "EVENT_HOMEASSISTANT_STOP", "homeassistant_stop")
 
@@ -521,15 +521,10 @@ class Go2RtcSupervisor:
         ) as r:
             if r.status != 200:
                 return None
-            content = getattr(r, "content", None)
-            if content is not None and callable(getattr(content, "read", None)):
-                data = await content.read(_SNAPSHOT_MAX_BYTES + 1)
-            else:
-                data = await r.read()
-            if not isinstance(data, (bytes, bytearray)) or len(data) > _SNAPSHOT_MAX_BYTES:
+            raw = await read_bounded_response(r, _SNAPSHOT_MAX_BYTES)
+            if not raw or len(raw) > _SNAPSHOT_MAX_BYTES:
                 return None
-            raw = bytes(data)
-            return raw if raw.startswith(b"\xff\xd8") else None
+            return raw if (raw.startswith(b"\xff\xd8") and b"\xff\xd9" in raw[-32:]) else None
 
     async def async_get_live_snapshot(self, stream_id: str) -> bytes | None:
         """Fetch a JPEG frame from an already-running registered stream without booting a second stream."""
