@@ -29,10 +29,11 @@ _STRIP_MAC_SUFFIX_RE = re.compile(
     r"\s*[-–—(（]\s*(?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}\s*[)）]?\s*$"
 )
 _RAW_G2H_NAME_RE = re.compile(
-    r"^(?:camera-hub-g2h(?:pro)?(?:-[0-9a-f]{1,6})?|aqara\s+camera\s+hub\s+g2h(?:\s+pro)?(?:\s+pair)?)$",
+    r"^(?:camera-hub-g2h(?:pro)?(?:-[0-9a-f]{1,6})?|aqara\s+camera\s+hub\s+g2h(?:\s+pro)?(?:\s+pair)?|aqara\s+g2h(?:\s+pro)?(?:\s*\([0-9a-f]{4}\))?)$",
     re.IGNORECASE,
 )
-_HEX4_SUFFIX_RE = re.compile(r"g2h(?:pro)?[-_\s]+([0-9a-f]{4})\b", re.IGNORECASE)
+_HEX4_SUFFIX_RE = re.compile(r"g2h(?:\s*pro)?[-_\s(]+([0-9a-f]{4})\b", re.IGNORECASE)
+_SLUG_MAC12_RE = re.compile(r"(?:^|_)((?:[0-9a-f]{2}_){5}[0-9a-f]{2}|[0-9a-f]{12})$", re.IGNORECASE)
 _LUMI_ID_MAC_RE = re.compile(r"^lumi\d*\.([0-9a-f]{12})$", re.IGNORECASE)
 _DIGEST_KV_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^\s,]+))')
 
@@ -782,6 +783,28 @@ def _mac_from_aqara_id(raw_id: str) -> str:
     return ":".join(hex12[i : i + 2] for i in range(0, 12, 2))
 
 
+def extract_g2h_hex4(
+    row: Mapping[str, Any] | None = None,
+    *,
+    mac: str = "",
+    name: str = "",
+    sid: str = "",
+) -> str:
+    """Return lowercase 4-hex MAC tail from MAC, Aqara G2H name suffix, or source ID."""
+    norm_mac = _norm_mac_colon(mac or str((row or {}).get("mac") or ""))
+    if norm_mac:
+        hex12 = norm_mac.replace(":", "")
+        if len(hex12) == 12:
+            return hex12[-4:].lower()
+    raw_name = name or str((row or {}).get("name") or "")
+    if raw_name and (hm := _HEX4_SUFFIX_RE.search(raw_name)):
+        return hm.group(1).lower()
+    raw_sid = sid or str((row or {}).get("id") or "")
+    if raw_sid and (sm := _SLUG_MAC12_RE.search(raw_sid)):
+        return sm.group(1).replace("_", "")[-4:].lower()
+    return ""
+
+
 def clean_camera_name(raw: str, *, kind: str = "", mac: str = "", model: str = "") -> str:
     """Return a clean user-facing camera name free of trailing MAC or raw mDNS suffixes."""
     cleaned = _STRIP_MAC_SUFFIX_RE.sub("", str(raw or "").strip()).strip()
@@ -1050,20 +1073,39 @@ def discover_local_video_candidates(
         host = _norm_host(str(clean_row.get("host") or ""))
         mac = _norm_mac_colon(str(clean_row.get("mac") or ""))
 
-        # Deduplicate across MAC-keyed and host-keyed sources for the same physical device.
+        # Deduplicate across MAC-keyed, host-keyed, and unambiguous G2H 4-hex suffix sources.
         existing_sid = ""
         if mac:
             existing_sid = sid_by_mac.get((kind, mac), "")
         if not existing_sid and host:
             existing_sid = sid_by_host.get((kind, host), "")
+        if not existing_sid and kind in ("g2h_ram", "aqara_rtsp"):
+            cand_hex4 = extract_g2h_hex4(clean_row, mac=mac, name=str(clean_row.get("name") or ""), sid=sid)
+            if cand_hex4:
+                hex4_matches = [
+                    k
+                    for k, v in out.items()
+                    if v.get("kind") == kind
+                    and extract_g2h_hex4(v, sid=k) == cand_hex4
+                    and (not mac or not _norm_mac_colon(str(v.get("mac") or "")))
+                    and not (host and _norm_host(str(v.get("host") or "")) and host != _norm_host(str(v.get("host") or "")))
+                ]
+                if len(hex4_matches) == 1:
+                    existing_sid = hex4_matches[0]
 
         target_sid = existing_sid or sid
         # Upgrade IP-keyed ID to stable MAC-keyed ID when MAC arrives later.
         if existing_sid and mac and sid.endswith(slug_source_id(mac)) and existing_sid != sid:
             old_row = out.pop(existing_sid)
-            for key_map, val_key in ((sid_by_mac, (kind, mac)), (sid_by_host, (kind, host))):
-                if key_map.get(val_key) == existing_sid:
-                    key_map[val_key] = sid
+            old_host = _norm_host(str(old_row.get("host") or ""))
+            for val_key in ((kind, mac), (kind, host), (kind, old_host)):
+                if not val_key[1]:
+                    continue
+                if val_key == (kind, mac):
+                    if sid_by_mac.get(val_key) == existing_sid:
+                        sid_by_mac[val_key] = sid
+                elif sid_by_host.get(val_key) == existing_sid:
+                    sid_by_host[val_key] = sid
             old_row["id"] = sid
             out[sid] = old_row
             target_sid = sid
@@ -1076,9 +1118,14 @@ def discover_local_video_candidates(
             for k, v in clean_row.items():
                 if k == "id":
                     continue
-                if v not in (None, "", False) and (
-                    not cur.get(k) or (k == "name" and _RAW_G2H_NAME_RE.match(str(cur.get(k) or "")))
-                ):
+                if k == "name" and v not in (None, "", False):
+                    cur_name = str(cur.get("name") or "")
+                    val_name = str(v)
+                    if not cur_name or (
+                        _RAW_G2H_NAME_RE.match(cur_name) and not _RAW_G2H_NAME_RE.match(val_name)
+                    ):
+                        cur[k] = v
+                elif v not in (None, "", False) and not cur.get(k):
                     cur[k] = v
         if mac:
             sid_by_mac[(kind, mac)] = target_sid
@@ -1224,22 +1271,39 @@ def discover_local_video_candidates(
                         room = hint_room
                     if not user_name and hint_name:
                         user_name = hint_name
-                    # Match disabled aqara_gateway hints by 4-hex suffix or host against live mDNS G2Hs.
-                    sfx_m = _HEX4_SUFFIX_RE.search(title)
-                    matched_sid = ""
-                    if sfx_m:
-                        sfx_low = sfx_m.group(1).lower()
-                        matched_sid = next(
-                            (k for k, v in out.items() if v.get("kind") == "g2h_ram" and k.endswith(sfx_low)),
-                            "",
+                    gw_kind = (
+                        "aqara_rtsp"
+                        if (
+                            model.lower() in _G2H_PRO_MODELS
+                            or "g2hpro" in title.lower().replace("-", "").replace(" ", "")
+                            or "g2h pro" in title.lower()
                         )
+                        else "g2h_ram"
+                    )
+                    # Match aqara_gateway hints by MAC, unambiguous 4-hex suffix, or host against mDNS G2Hs.
+                    matched_sid = sid_by_mac.get((gw_kind, mac), "") if mac else ""
+                    sfx_m = _HEX4_SUFFIX_RE.search(title)
+                    if not matched_sid and sfx_m:
+                        sfx_low = sfx_m.group(1).lower()
+                        sfx_matches = [
+                            k
+                            for k, v in out.items()
+                            if v.get("kind") == gw_kind
+                            and extract_g2h_hex4(v, sid=k) == sfx_low
+                            and not (host and _norm_host(str(v.get("host") or "")) and host != _norm_host(str(v.get("host") or "")))
+                        ]
+                        if len(sfx_matches) == 1:
+                            matched_sid = sfx_matches[0]
                     if not matched_sid and host:
-                        matched_sid = sid_by_host.get(("g2h_ram", host), "")
+                        matched_sid = sid_by_host.get((gw_kind, host), "")
                     if matched_sid:
                         if room and not out[matched_sid].get("room"):
                             out[matched_sid]["room"] = room
                         if user_name and _RAW_G2H_NAME_RE.match(str(out[matched_sid].get("name") or "")):
                             out[matched_sid]["name"] = user_name
+                        if mac and not out[matched_sid].get("mac"):
+                            prefix = "aqara_rtsp" if gw_kind == "aqara_rtsp" else "g2h"
+                            _upsert(f"{prefix}_{slug_source_id(mac)}", {**out[matched_sid], "mac": mac})
                         continue
                     if is_disabled or not host:
                         continue

@@ -676,11 +676,18 @@ def resolve_esphome_proxy_room(
         )
         if my_rssi is None or my_rssi < _PROXY_MIN_VOTE_RSSI:
             continue
+        rble = getattr(rt, "router_ble", None)
+        rble_ids = (
+            rble.proxy_ids()
+            if rble is not None and callable(getattr(rble, "proxy_ids", None))
+            else set()
+        )
         other_esp = [
             v
             for k, v in pscores.items()
             if _norm_proxy_key(k) not in alias_keys
             and k != "local"
+            and k not in rble_ids
             and not str(k).startswith("router_ble:")
         ]
         weight = 10.0 ** ((my_rssi + 90.0) / 15.0)

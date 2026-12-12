@@ -1380,6 +1380,15 @@ class RouterBleProxyManager:
         if clients:
             await asyncio.gather(*(c.stop(restore_router=restore_router) for c in clients), return_exceptions=True)
 
+    def proxy_ids(self) -> set[str]:
+        """Return configured and active router BLE proxy identifiers."""
+        return set(self._configs) | set(self._clients)
+
+    def label_for(self, proxy_id: str) -> str:
+        """Return human-readable label for a configured router BLE proxy."""
+        cfg = self._configs.get(proxy_id)
+        return (cfg.name or proxy_id) if cfg is not None else ""
+
     def room_for(self, proxy_id: str) -> str:
         cfg = self._configs.get(proxy_id)
         return cfg.room if cfg is not None else ""

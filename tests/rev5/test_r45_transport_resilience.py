@@ -204,16 +204,19 @@ async def test_cloud_http_throttles_outage_warnings_and_resets_on_recovery(caplo
 
 
 def test_smartcamera_host_regional_mappings() -> None:
-    assert smartcamera_host("tw") == "sg.smartcamera.api.io.mi.com"
-    assert smartcamera_host("TW") == "sg.smartcamera.api.io.mi.com"
-    assert smartcamera_host("in") == "in.smartcamera.api.io.mi.com"
-    assert smartcamera_host("i2") == "in.smartcamera.api.io.mi.com"
-    assert smartcamera_host("cn") == "smartcamera.api.io.mi.com"
-    assert smartcamera_host("sg") == "sg.smartcamera.api.io.mi.com"
-    assert smartcamera_host("de") == "de.smartcamera.api.io.mi.com"
-    assert smartcamera_host("us") == "us.smartcamera.api.io.mi.com"
-    assert smartcamera_host("ru") == "ru.smartcamera.api.io.mi.com"
-    assert CloudEndpoints.for_region("i2").smartcamera_api_base == "https://in.smartcamera.api.io.mi.com"
+    assert smartcamera_host("tw") == "sg.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("TW") == "sg.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("in") == "sg.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("i2") == "sg.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("cn") == "business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("sg") == "sg.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("de") == "de.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("us") == "us.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("ru") == "ru.business.smartcamera.api.io.mi.com"
+    assert smartcamera_host("cn", "processor") == "processor.smartcamera.api.io.mi.com"
+    assert smartcamera_host("de", "processor") == "de.processor.smartcamera.api.io.mi.com"
+    assert CloudEndpoints.for_region("i2").smartcamera_api_base == "https://sg.business.smartcamera.api.io.mi.com"
+    assert CloudEndpoints.for_region("cn").smartcamera_processor_base == "https://processor.smartcamera.api.io.mi.com"
     with pytest.raises(UnknownRegion):
         smartcamera_host("mars")
 

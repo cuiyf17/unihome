@@ -18,8 +18,9 @@ class UnknownRegion(ValueError):
     pass
 
 
-_SMARTCAMERA_REGION_MAP: dict[str, str] = {"tw": "sg", "i2": "in"}
-_SMARTCAMERA_REGIONS: frozenset[str] = frozenset({"cn", "de", "sg", "us", "ru", "in"})
+_SMARTCAMERA_REGION_MAP: dict[str, str] = {"tw": "sg", "i2": "sg", "in": "sg"}
+_SMARTCAMERA_REGIONS: frozenset[str] = frozenset({"cn", "de", "sg", "us", "ru"})
+_SMARTCAMERA_SERVICES: frozenset[str] = frozenset({"business", "processor"})
 
 
 def check_region(region: str) -> str:
@@ -33,13 +34,16 @@ def _prefixed(region: str, host: str, sep: str = ".") -> str:
     return host if region == "cn" else f"{region}{sep}{host}"
 
 
-def smartcamera_host(region: str) -> str:
+def smartcamera_host(region: str, service: str = "business") -> str:
     """Return the regional Xiaomi smart-camera API host, avoiding NXDOMAIN aliases."""
+    svc = (service or "business").strip().lower()
+    if svc not in _SMARTCAMERA_SERVICES:
+        raise ValueError(f"unknown smartcamera service {service!r}")
     raw = (region or "").strip().lower()
     mapped = _SMARTCAMERA_REGION_MAP.get(raw, raw)
     if mapped not in _SMARTCAMERA_REGIONS:
         check_region(region)
-    return _prefixed(mapped, "smartcamera.api.io.mi.com")
+    return _prefixed(mapped, f"{svc}.smartcamera.api.io.mi.com")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +58,13 @@ class CloudEndpoints:
 
     @property
     def smartcamera_api_base(self) -> str:
-        """HTTPS base URL for regional smart-camera endpoints."""
-        return f"https://{smartcamera_host(self.region)}"
+        """HTTPS base URL for regional smart-camera business endpoints."""
+        return f"https://{smartcamera_host(self.region, 'business')}"
+
+    @property
+    def smartcamera_processor_base(self) -> str:
+        """HTTPS base URL for regional smart-camera encrypted media endpoints."""
+        return f"https://{smartcamera_host(self.region, 'processor')}"
 
     @classmethod
     def for_region(cls, region: str) -> CloudEndpoints:

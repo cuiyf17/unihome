@@ -1660,5 +1660,225 @@ def test_go2rtc_real_binary_put_multi_source_and_delete():
     asyncio.run(_run())
 
 
+def test_panel_summary_deduplicates_mac_less_hap_mdns_g2h_against_saved_mac_sources(monkeypatch):
+    entries = [
+        SimpleNamespace(
+            domain="aqara_gateway",
+            entry_id="aq_corridor",
+            source="user",
+            disabled_by="user",
+            title="Camera-Hub-G2H",
+            data={"host": "10.0.0.47"},
+            options={},
+        ),
+        SimpleNamespace(
+            domain="aqara_gateway",
+            entry_id="aq_living",
+            source="user",
+            disabled_by="user",
+            title="Camera-Hub-G2H-F30A",
+            data={},
+            options={},
+        ),
+    ]
+    opts: dict[str, Any] = {
+        "video": {
+            "enabled": True,
+            "sources": {
+                "g2h_aa_bb_cc_c8_ef_c0": {
+                    "id": "g2h_aa_bb_cc_c8_ef_c0",
+                    "kind": "g2h_ram",
+                    "name": "走廊摄像头",
+                    "room": "走廊",
+                    "brand": "Aqara",
+                    "model": "lumi.camera.gwagl02",
+                    "host": "10.0.0.47",
+                    "port": 554,
+                    "path": "/14",
+                    "mac": "AA:BB:CC:C8:EF:C0",
+                    "enabled": True,
+                },
+                "g2h_aa_bb_cc_c8_f3_0a": {
+                    "id": "g2h_aa_bb_cc_c8_f3_0a",
+                    "kind": "g2h_ram",
+                    "name": "客厅摄像头",
+                    "room": "客厅",
+                    "brand": "Aqara",
+                    "model": "lumi.camera.gwagl02",
+                    "host": "10.0.0.76",
+                    "port": 554,
+                    "path": "/14",
+                    "mac": "AA:BB:CC:C8:F3:0A",
+                    "enabled": True,
+                },
+            },
+            "lock_cameras": {},
+        }
+    }
+    rt = SimpleNamespace(options=opts, option=lambda k, d=None: opts.get(k, d), excluded=set(), hub=SimpleNamespace(devices={}))
+    hass = SimpleNamespace(
+        data={},
+        async_create_task=lambda c: asyncio.create_task(c),
+        config_entries=SimpleNamespace(async_entries=lambda: entries),
+    )
+    mgr = VideoManager(hass, SimpleNamespace(options=opts, entry_id="e1"), rt, token_store=MemoryTokenStore())
+    mgr._scan_done = True
+    mgr._direct_entities["g2h_aa_bb_cc_c8_ef_c0"] = SimpleNamespace(entity_id="camera.corridor_cam")
+    mgr._direct_entities["g2h_aa_bb_cc_c8_f3_0a"] = SimpleNamespace(entity_id="camera.living_cam")
+    mgr._mdns_cache = [
+        {
+            "id": "g2h_10_0_0_47",
+            "kind": "g2h_ram",
+            "name": "Aqara G2H (EFC0)",
+            "brand": "Aqara",
+            "model": "lumi.camera.gwagl02",
+            "host": "10.0.0.47",
+            "port": 554,
+            "path": "/14",
+            "mac": "",
+            "telnet_open": True,
+            "rtsp_open": False,
+        },
+        {
+            "id": "g2h_10_0_0_76",
+            "kind": "g2h_ram",
+            "name": "Aqara G2H (F30A)",
+            "brand": "Aqara",
+            "model": "lumi.camera.gwagl02",
+            "host": "10.0.0.76",
+            "port": 554,
+            "path": "/14",
+            "mac": "",
+            "telnet_open": False,
+            "rtsp_open": False,
+        },
+    ]
+
+    monkeypatch.setattr(mgr.xiaomi, "async_status", lambda: asyncio.sleep(0, result={"ready": False, "source": None}))
+    monkeypatch.setattr(
+        "custom_components.unihome.video.manager.async_probe_host_ports",
+        lambda host, _ports, timeout=0.65: asyncio.sleep(0, result={23, 554} if host == "10.0.0.47" else set()),
+    )
+
+    summary = asyncio.run(mgr.async_build_panel_summary())
+    sources = summary["sources"]
+    assert len(sources) == 2
+    by_id = {r["id"]: r for r in sources}
+    assert set(by_id) == {"g2h_aa_bb_cc_c8_ef_c0", "g2h_aa_bb_cc_c8_f3_0a"}
+    assert by_id["g2h_aa_bb_cc_c8_ef_c0"]["entity_id"] == "camera.corridor_cam"
+    assert by_id["g2h_aa_bb_cc_c8_ef_c0"]["telnet_open"] is True
+    assert by_id["g2h_aa_bb_cc_c8_ef_c0"]["rtsp_open"] is True
+    assert by_id["g2h_aa_bb_cc_c8_f3_0a"]["name"] == "客厅摄像头"
+    assert by_id["g2h_aa_bb_cc_c8_f3_0a"]["room"] == "客厅"
+    assert by_id["g2h_aa_bb_cc_c8_f3_0a"]["entity_id"] == "camera.living_cam"
+    assert all(r["configured"] is True and r["enabled"] is True for r in sources)
+
+
+def test_xiaomi_smartcamera_aes_encrypted_event_still_and_refresh_action(monkeypatch):
+    import base64
+    from cryptography.hazmat.primitives import padding as sym_padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from custom_components.unihome.video.xiaomi import XiaomiVideoAuth
+
+    ssecurity_raw = b"0123456789abcdef"
+    ssecurity_b64 = base64.b64encode(ssecurity_raw).decode("ascii")
+    jpeg_plain = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01FAKE_CAT_EYE_JPEG\xff\xd9"
+    req_log: list[tuple[str, str, str | None, dict[str, Any]]] = []
+
+    class _FakeAuth:
+        async def session_token(self):
+            return {"user_id": "1001", "ssecurity": ssecurity_b64, "service_token": "svc_tok"}
+
+    class _FakeApi:
+        auth = _FakeAuth()
+
+        async def request_base(
+            self,
+            path: str,
+            payload: dict[str, Any],
+            *,
+            base_url: str | None = None,
+            plain_headers: bool = False,
+            method: str = "POST",
+            raw_bytes: bool = False,
+            extra_params=None,
+        ):
+            req_log.append((method, path, base_url, dict(payload)))
+            if path == "/common/app/get/eventlist":
+                assert method == "GET"
+                assert base_url == "https://business.smartcamera.api.io.mi.com"
+                return {
+                    "code": 0,
+                    "data": {
+                        "thirdPartPlayUnits": [
+                            {
+                                "createTime": 1760000000000,
+                                "fileId": "file_abc",
+                                "imgStoreId": "sto_xyz",
+                            }
+                        ]
+                    },
+                }
+            if path == "/miot/camera/app/v1/img":
+                assert method == "GET"
+                assert raw_bytes is True
+                assert base_url == "https://processor.smartcamera.api.io.mi.com"
+                assert extra_params == {"yetAnotherServiceToken": "svc_tok"}
+                iv = base64.b64decode(payload["segmentIv"])
+                padder = sym_padding.PKCS7(128).padder()
+                padded = padder.update(jpeg_plain) + padder.finalize()
+                enc = Cipher(algorithms.AES(ssecurity_raw), modes.CBC(iv)).encryptor()
+                return enc.update(padded) + enc.finalize()
+            raise AssertionError(f"unexpected path {path}")
+
+    async def _run():
+        xv = XiaomiVideoAuth(None, None)
+        xv._api = _FakeApi()
+        xv._loaded = True
+        img = await xv.async_get_cloud_event_still("397000173", "loock.cateye.v02")
+        assert img == jpeg_plain
+        assert len(req_log) == 2
+
+        # Second cached call skips network.
+        img2 = await xv.async_get_cloud_event_still("397000173", "loock.cateye.v02")
+        assert img2 == jpeg_plain
+        assert len(req_log) == 2
+
+        # VideoManager refresh_still clears cache and fetches image via HA camera component.
+        opts = {"video": {"enabled": True, "sources": {}, "lock_cameras": {}}}
+        rt = SimpleNamespace(options=opts, option=lambda k, d=None: opts.get(k, d), excluded=set())
+        hass = SimpleNamespace(data={}, async_create_task=lambda c: asyncio.create_task(c))
+        mgr = VideoManager(hass, SimpleNamespace(options=opts, entry_id="e1"), rt, token_store=MemoryTokenStore())
+        mgr.xiaomi = xv
+
+        async def _fake_get_img(_h, eid, timeout=8):
+            assert eid == "camera.ke_ting_zhi_neng_mao_yan"
+            return SimpleNamespace(content=await xv.async_get_cloud_event_still("397000173", "loock.cateye.v02"))
+
+        import homeassistant.components.camera as ha_cam
+        monkeypatch.setattr(ha_cam, "async_get_image", _fake_get_img, raising=False)
+        res = await mgr.async_handle_ws_action("refresh_still", {"config": {"entity_id": "camera.ke_ting_zhi_neng_mao_yan"}})
+        assert res["ok"] is True
+        assert res["has_image"] is True
+        assert len(req_log) == 4
+
+        import voluptuous as vol
+        from custom_components.unihome.ws.ecosystems import ws_ecosystem_action
+
+        raw_schema = getattr(ws_ecosystem_action, "_ws_schema", None)
+        if isinstance(raw_schema, dict):
+            validated = vol.Schema(raw_schema)({
+                "type": "unihome/ecosystem_action",
+                "protocol": "video",
+                "action": "refresh_still",
+                "config": {"entity_id": "camera.ke_ting_zhi_neng_mao_yan"},
+            })
+            assert validated["action"] == "refresh_still"
+
+    asyncio.run(_run())
+
+
+
+
 
 

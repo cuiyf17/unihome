@@ -115,6 +115,7 @@ async def ws_ecosystems(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
         "save_source",
         "delete_source",
         "probe_source",
+        "refresh_still",
         "xm_qr_start",
         "xm_qr_poll",
         "xm_pwd_login",

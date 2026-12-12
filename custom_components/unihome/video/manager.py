@@ -22,6 +22,7 @@ from .._util import (
 from ..const import DOMAIN
 from ..core.redact import MASK
 from .g2h import (
+    _RAW_G2H_NAME_RE,
     async_enable_g2h_ram_rtsp,
     async_fetch_aqara_pro_rtsp_urls,
     async_get_g2h_ir_led,
@@ -33,6 +34,7 @@ from .g2h import (
     build_rtsp_url,
     clean_camera_name,
     discover_local_video_candidates,
+    extract_g2h_hex4,
     ezviz_fallback_path,
     infer_rtsp_sub_path,
     slug_source_id,
@@ -72,6 +74,80 @@ def _strip_source_password(row: Mapping[str, Any]) -> dict[str, Any]:
     pw = clean.pop("password", "")
     clean["has_password"] = bool(pw)
     return clean
+
+
+def _find_matching_saved_g2h_sid(
+    sources: Mapping[str, Mapping[str, Any]],
+    *,
+    kind: str,
+    host: str,
+    mac: str,
+) -> str:
+    """Return existing saved G2H/G2H Pro sid matching non-conflicting MAC or host."""
+    if kind not in ("g2h_ram", "aqara_rtsp"):
+        return ""
+    norm_h = _norm_host(host)
+    norm_m = _norm_mac_colon(mac)
+    if norm_m:
+        for k, row in sources.items():
+            if str(row.get("kind") or "") == kind and _norm_mac_colon(str(row.get("mac") or "")) == norm_m:
+                return k
+    if norm_h:
+        for k, row in sources.items():
+            if str(row.get("kind") or "") != kind:
+                continue
+            r_host = _norm_host(str(row.get("host") or ""))
+            r_mac = _norm_mac_colon(str(row.get("mac") or ""))
+            if r_host == norm_h and not (norm_m and r_mac and norm_m != r_mac):
+                return k
+    return ""
+
+
+def _match_unconfigured_sid(
+    merged: Mapping[str, dict[str, Any]],
+    sid: str,
+    saved: Mapping[str, Any],
+) -> str:
+    """Return unconfigured discovery key matching *saved* without colliding across configured rows."""
+    if sid in merged and not merged[sid].get("configured"):
+        return sid
+    s_kind = str(saved.get("kind") or "")
+    s_host = _norm_host(str(saved.get("host") or ""))
+    s_mac = _norm_mac_colon(str(saved.get("mac") or ""))
+    s_port = int(saved.get("port") or _default_port(s_kind or "rtsp"))
+    unconfigured = [(k, v) for k, v in merged.items() if not v.get("configured")]
+    if s_mac:
+        for k, v in unconfigured:
+            v_kind = str(v.get("kind") or "")
+            v_port = int(v.get("port") or _default_port(v_kind or "rtsp"))
+            if _norm_mac_colon(str(v.get("mac") or "")) == s_mac and (v_kind == s_kind or v_port == s_port):
+                return k
+    if s_host:
+        for k, v in unconfigured:
+            v_kind = str(v.get("kind") or "")
+            v_host = _norm_host(str(v.get("host") or ""))
+            v_mac = _norm_mac_colon(str(v.get("mac") or ""))
+            v_port = int(v.get("port") or _default_port(v_kind or "rtsp"))
+            if v_host != s_host or (s_mac and v_mac and s_mac != v_mac):
+                continue
+            if s_kind == "rtsp" and v_kind == "rtsp" and v_port != s_port:
+                continue
+            if v_kind == s_kind or v_port == s_port:
+                return k
+    if s_kind in ("g2h_ram", "aqara_rtsp"):
+        s_hex4 = extract_g2h_hex4(saved, sid=sid)
+        if s_hex4:
+            matches = [
+                k
+                for k, v in unconfigured
+                if str(v.get("kind") or "") == s_kind
+                and not _norm_mac_colon(str(v.get("mac") or ""))
+                and extract_g2h_hex4(v, sid=k) == s_hex4
+                and not (s_host and _norm_host(str(v.get("host") or "")) and s_host != _norm_host(str(v.get("host") or "")))
+            ]
+            if len(matches) == 1:
+                return matches[0]
+    return ""
 
 
 def normalize_video_options(raw: Any) -> dict[str, Any]:
@@ -362,7 +438,20 @@ class VideoManager:
         sources = cfg["sources"]
         discovered = self._discovered_candidates()
         by_id = {c["id"]: c for c in discovered}
-        by_kind_host = {(c.get("kind"), c.get("host")): c for c in discovered if c.get("host")}
+        by_kind_mac = {
+            (c.get("kind"), _norm_mac_colon(str(c.get("mac") or ""))): c
+            for c in discovered
+            if c.get("mac")
+        }
+        by_kind_host = {(c.get("kind"), _norm_host(str(c.get("host") or ""))): c for c in discovered if c.get("host")}
+        hex4_buckets: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for c in discovered:
+            ck = str(c.get("kind") or "")
+            if ck in ("g2h_ram", "aqara_rtsp"):
+                ch4 = extract_g2h_hex4(c, sid=str(c.get("id") or ""))
+                if ch4:
+                    hex4_buckets.setdefault((ck, ch4), []).append(c)
+        by_kind_hex4 = {k: rows[0] for k, rows in hex4_buckets.items() if len(rows) == 1}
         changed = False
         if cfg.get("idle_ttl_s") == 180:
             cfg["idle_ttl_s"] = 45
@@ -370,19 +459,31 @@ class VideoManager:
         new_sources: dict[str, dict[str, Any]] = {}
         for sid, row in sources.items():
             cur = dict(row)
-            cand = by_id.get(sid) or by_kind_host.get((cur.get("kind"), cur.get("host")))
+            cur_kind = str(cur.get("kind") or "")
+            cur_mac = _norm_mac_colon(str(cur.get("mac") or ""))
+            cur_host = _norm_host(str(cur.get("host") or ""))
+            cand = (
+                by_id.get(sid)
+                or (by_kind_mac.get((cur_kind, cur_mac)) if cur_mac else None)
+                or (by_kind_host.get((cur_kind, cur_host)) if cur_host else None)
+            )
+            if cand is None and cur_kind in ("g2h_ram", "aqara_rtsp"):
+                cur_hex4 = extract_g2h_hex4(cur, sid=sid)
+                if cur_hex4:
+                    h_cand = by_kind_hex4.get((cur_kind, cur_hex4))
+                    if h_cand is not None:
+                        hc_host = _norm_host(str(h_cand.get("host") or ""))
+                        hc_mac = _norm_mac_colon(str(h_cand.get("mac") or ""))
+                        if not (cur_host and hc_host and cur_host != hc_host) and not (
+                            cur_mac and hc_mac and cur_mac != hc_mac
+                        ):
+                            cand = h_cand
             target_sid = sid
             if cand is not None:
                 cand_id = str(cand.get("id") or "")
                 cand_mac = _norm_mac_colon(str(cand.get("mac") or ""))
                 # Upgrade legacy host-keyed g2h_* entries once mDNS provides stable MAC.
-                if (
-                    cand_id
-                    and cand_id != sid
-                    and cand_mac
-                    and cur.get("kind") == "g2h_ram"
-                    and cand_id not in sources
-                ):
+                if cand_id and cand_id != sid and cand_mac and cur.get("kind") == "g2h_ram":
                     target_sid = cand_id
                     cur["id"] = cand_id
                     cur["mac"] = cand_mac
@@ -399,31 +500,53 @@ class VideoManager:
                     cur["host"] = cand_host
                     changed = True
                 cand_name = str(cand.get("name") or "").strip()
+                cur_name = str(cur.get("name") or "")
                 cleaned_cur = clean_camera_name(
-                    str(cur.get("name") or ""),
-                    kind=str(cur.get("kind") or ""),
+                    cur_name,
+                    kind=cur_kind,
                     mac=str(cur.get("mac") or ""),
                     model=str(cur.get("model") or ""),
                 )
-                if cand_name and (
-                    cleaned_cur != cur.get("name")
-                    or str(cur.get("name") or "").lower().startswith("camera-hub-g2h")
-                ):
-                    next_name = cand_name if not cand_name.lower().startswith("camera-hub-g2h") else cleaned_cur
-                    if next_name and next_name != cur.get("name"):
-                        cur["name"] = next_name
-                        changed = True
+                cand_is_raw = bool(cand_name and _RAW_G2H_NAME_RE.match(cand_name))
+                cur_is_raw = bool(not cur_name or _RAW_G2H_NAME_RE.match(cur_name))
+                next_name = ""
+                if cand_name and not cand_is_raw and cur_is_raw:
+                    next_name = cand_name
+                elif cur_is_raw and cleaned_cur != cur_name:
+                    next_name = cleaned_cur
+                if next_name and next_name != cur_name:
+                    cur["name"] = next_name
+                    changed = True
             else:
                 cleaned_cur = clean_camera_name(
                     str(cur.get("name") or ""),
-                    kind=str(cur.get("kind") or ""),
+                    kind=cur_kind,
                     mac=str(cur.get("mac") or ""),
                     model=str(cur.get("model") or ""),
                 )
                 if cleaned_cur and cleaned_cur != cur.get("name"):
                     cur["name"] = cleaned_cur
                     changed = True
-            new_sources[target_sid] = cur
+            prev_saved = new_sources.get(target_sid)
+            if prev_saved is not None:
+                merged_dup = dict(prev_saved)
+                for mk, mv in cur.items():
+                    if mk == "name":
+                        mv_str = str(mv or "")
+                        pv_str = str(merged_dup.get("name") or "")
+                        if mv_str and (
+                            not pv_str
+                            or not _RAW_G2H_NAME_RE.match(mv_str)
+                            or _RAW_G2H_NAME_RE.match(pv_str)
+                        ):
+                            merged_dup["name"] = mv_str
+                    elif mv not in (None, "") or not merged_dup.get(mk):
+                        merged_dup[mk] = mv
+                merged_dup["id"] = target_sid
+                new_sources[target_sid] = merged_dup
+                changed = True
+            else:
+                new_sources[target_sid] = cur
 
         if changed and self.hass is not None and self.entry is not None:
             norm_next = normalize_video_options({**cfg, "sources": new_sources})
@@ -1042,21 +1165,45 @@ class VideoManager:
         kind = str(row.get("kind") or "rtsp")
         host = str(row.get("host") or "")
         chan = str(row.get("path") or _default_path(kind))
-        # Quick preflight check avoids blocking if a camera is unreachable or lacks credentials.
-        probe = await async_probe_rtsp(
-            build_rtsp_url(
-                host=host,
-                port=int(row.get("port") or _default_port(kind)),
-                path=chan,
-                username=str(row.get("username") or ""),
-                password=str(row.get("password") or ""),
-            ),
-            timeout=1.2,
-            method="DESCRIBE",
-        )
-        if not probe.get("ok"):
-            return None
-        urls = self.build_source_stream_urls(row)
+        urls: list[str] = []
+        if kind == "aqara_rtsp" and not (row.get("username") or row.get("password")):
+            norm_h = _norm_host(host)
+            pro_chan = chan.lstrip("/") or "1080p"
+            cached_pro = self._aqara_pro_urls_cache.get((norm_h, pro_chan))
+            if cached_pro is not None and time.monotonic() < cached_pro[0]:
+                urls = list(cached_pro[1])
+            else:
+                open_p = await self._async_probe_ports_resilient(
+                    norm_h, (23,), first_timeout=0.5, retry_timeout=0.9
+                )
+                if 23 in open_p:
+                    with contextlib.suppress(Exception):
+                        urls = await async_fetch_aqara_pro_rtsp_urls(
+                            norm_h,
+                            user=str(row.get("telnet_user") or "root"),
+                            channel=pro_chan,
+                        )
+                        if urls:
+                            self._aqara_pro_urls_cache[(norm_h, pro_chan)] = (
+                                time.monotonic() + _AQARA_PRO_URL_TTL_S,
+                                list(urls),
+                            )
+        if not urls:
+            # Quick preflight check avoids blocking if a camera is unreachable or lacks credentials.
+            probe = await async_probe_rtsp(
+                build_rtsp_url(
+                    host=host,
+                    port=int(row.get("port") or _default_port(kind)),
+                    path=chan,
+                    username=str(row.get("username") or ""),
+                    password=str(row.get("password") or ""),
+                ),
+                timeout=1.2,
+                method="DESCRIBE",
+            )
+            if not probe.get("ok"):
+                return None
+            urls = self.build_source_stream_urls(row)
         if not urls:
             return None
         data = await self.supervisor.async_get_snapshot(f"still_{source_id}", urls)
@@ -1172,8 +1319,24 @@ class VideoManager:
 
         for sid, row in cfg["sources"].items():
             clean = _strip_source_password(row)
-            prev = merged.get(sid, {})
-            merged[sid] = {**prev, **clean, "configured": True}
+            disc_sid = _match_unconfigured_sid(merged, sid, clean)
+            prev = merged.pop(disc_sid, {}) if disc_sid else merged.get(sid, {})
+            merged_row = dict(prev)
+            for mk, mv in clean.items():
+                if mk == "name":
+                    val_name = str(mv or "")
+                    prev_name = str(prev.get("name") or "")
+                    if val_name and (
+                        not prev_name
+                        or not _RAW_G2H_NAME_RE.match(val_name)
+                        or _RAW_G2H_NAME_RE.match(prev_name)
+                    ):
+                        merged_row["name"] = val_name
+                elif mv not in (None, "") or not merged_row.get(mk):
+                    merged_row[mk] = mv
+            merged_row["id"] = sid
+            merged_row["configured"] = True
+            merged[sid] = merged_row
 
         # Concurrent lightweight TCP check so UI shows exact Telnet/RTSP port readiness per camera.
         ports_needed: dict[str, set[int]] = {}
@@ -1202,7 +1365,7 @@ class VideoManager:
         hosts = sorted(ports_needed)
         if hosts:
             checks = await asyncio.gather(
-                *(async_probe_host_ports(h, tuple(sorted(ports_needed[h])), timeout=0.35) for h in hosts),
+                *(async_probe_host_ports(h, tuple(sorted(ports_needed[h])), timeout=0.65) for h in hosts),
                 return_exceptions=True,
             )
             ports_by_host = {
@@ -1252,6 +1415,44 @@ class VideoManager:
         if action == "hibernate":
             await self.supervisor.async_stop()
             return {"ok": True, "video": await self.async_build_panel_summary()}
+
+        if action == "refresh_still":
+            cam_eid = str(raw_cfg.get("entity_id") or "").strip()
+            if not cam_eid:
+                raise ValueError("entity_id is required")
+            for dsid, ent in self._direct_entities.items():
+                if getattr(ent, "entity_id", "") == cam_eid:
+                    self._direct_still_cache.pop(dsid, None)
+            inval_did = False
+            if self.hass is not None:
+                with contextlib.suppress(Exception):
+                    from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+                    ereg = er.async_get(self.hass)
+                    reg_e = ereg.async_get(cam_eid)
+                    uid = str(getattr(reg_e, "unique_id", "") or "")
+                    if uid.startswith("unihome_video_"):
+                        self._direct_still_cache.pop(uid.removeprefix("unihome_video_"), None)
+                    dev_id = getattr(reg_e, "device_id", None) if reg_e is not None else None
+                    if dev_id:
+                        dev = dr.async_get(self.hass).async_get(dev_id)
+                        for ns, ident in (getattr(dev, "identifiers", ()) or ()):
+                            if ns == DOMAIN and isinstance(ident, str) and not ident.startswith("video_"):
+                                self.xiaomi.invalidate_still(ident)
+                                inval_did = True
+            if not inval_did:
+                self.xiaomi._still_cache.clear()
+                self.xiaomi._still_cache_bytes = 0
+            if self.hass is None:
+                return {"ok": True, "entity_id": cam_eid, "has_image": False}
+            try:
+                from homeassistant.components.camera import async_get_image
+
+                img = await async_get_image(self.hass, cam_eid, timeout=8)
+                has_img = bool(getattr(img, "content", None))
+                return {"ok": has_img, "entity_id": cam_eid, "has_image": has_img}
+            except Exception as err:
+                return {"ok": False, "entity_id": cam_eid, "has_image": False, "error": str(err)}
 
         if action == "scan":
             await self.async_scan(timeout=1.8)
@@ -1324,6 +1525,17 @@ class VideoManager:
             host = _norm_host(str(merged_in.get("host") or ""))
             if not host:
                 raise ValueError("摄像头 IP/主机地址不能为空")
+            if sid not in sources and kind in ("g2h_ram", "aqara_rtsp"):
+                matched_saved = _find_matching_saved_g2h_sid(
+                    sources,
+                    kind=kind,
+                    host=host,
+                    mac=str(merged_in.get("mac") or ""),
+                )
+                if matched_saved:
+                    sid = matched_saved
+                    existing = sources.get(sid) or {}
+                    merged_in = {**cand, **existing, **raw_cfg}
             if not sid:
                 port_val = int(merged_in.get("port") or _default_port(kind))
                 path_val = str(merged_in.get("path") or _default_path(kind)).strip()
@@ -1389,6 +1601,18 @@ class VideoManager:
             existing = sources.get(sid) or {}
             cand = next((c for c in self._discovered_candidates() if c["id"] == sid), {})
             host = _norm_host(str(raw_cfg.get("host") or existing.get("host") or cand.get("host") or ""))
+            if sid not in sources:
+                matched_saved = _find_matching_saved_g2h_sid(
+                    sources,
+                    kind="g2h_ram",
+                    host=host,
+                    mac=str(raw_cfg.get("mac") or cand.get("mac") or ""),
+                )
+                if matched_saved:
+                    sid = matched_saved
+                    existing = sources.get(sid) or {}
+                    if not host:
+                        host = _norm_host(str(existing.get("host") or ""))
             if not host:
                 raise ValueError("未找到 G2H 局域网地址")
             if sid:

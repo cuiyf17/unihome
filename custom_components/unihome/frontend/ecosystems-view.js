@@ -1000,15 +1000,74 @@ function renderHaCards(items, emptyMsg, iconName, s, { esc, icon, isZh }) {
 
 function buildUnifiedCameras(data) {
   const vid = data.video || {};
-  const sources = Array.isArray(vid.sources) ? vid.sources : [];
+  const rawSources = Array.isArray(vid.sources) ? vid.sources : [];
   const cams = Array.isArray(data.cameras) ? data.cameras : [];
   const matchedCamIds = new Set();
 
+  const normMac = (v) => String(v || "").replace(/[^0-9a-fA-F]/g, "").toUpperCase();
+  const normHost = (v) => String(v || "").trim().toLowerCase();
+  const g2hHex4 = (src) => {
+    const m = normMac(src && src.mac);
+    if (m.length === 12) return m.slice(-4);
+    const nm = String((src && src.name) || "").match(/G2H(?:\s*Pro)?[-_\s(]+([0-9a-fA-F]{4})\b/i);
+    if (nm) return nm[1].toUpperCase();
+    const idm = String((src && src.id) || "").replace(/[^0-9a-fA-F]/g, "");
+    return idm.length >= 12 ? idm.slice(-4).toUpperCase() : "";
+  };
+  const isPrimarySrc = (src) => !!(src && (src.configured || src.enabled || src.entity_id));
+
+  const ordered = [
+    ...rawSources.filter((s) => s && isPrimarySrc(s)),
+    ...rawSources.filter((s) => s && !isPrimarySrc(s)),
+  ];
+  const sources = [];
+  for (const raw of ordered) {
+    const src = { ...raw };
+    if (!isPrimarySrc(src)) {
+      const sKind = String(src.kind || "");
+      const sHost = normHost(src.host);
+      const sMac = normMac(src.mac);
+      const sPort = Number(src.port || (sKind === "aqara_rtsp" ? 8554 : 554));
+      let dup = sources.find((k) => {
+        const kMac = normMac(k.mac);
+        const kHost = normHost(k.host);
+        const kKind = String(k.kind || "");
+        const kPort = Number(k.port || (kKind === "aqara_rtsp" ? 8554 : 554));
+        if (sMac && kMac && sMac === kMac && (kKind === sKind || kPort === sPort)) return true;
+        if (sHost && kHost === sHost && !(sMac && kMac && sMac !== kMac)) {
+          if (sKind === "rtsp" && kKind === "rtsp" && sPort !== kPort) return false;
+          if (kKind === sKind || kPort === sPort) return true;
+        }
+        return false;
+      });
+      if (!dup && (sKind === "g2h_ram" || sKind === "aqara_rtsp") && !sMac) {
+        const hex4 = g2hHex4(src);
+        if (hex4) {
+          const hexMatches = sources.filter((k) => {
+            if (String(k.kind || "") !== sKind) return false;
+            const kHost = normHost(k.host);
+            if (sHost && kHost && sHost !== kHost) return false;
+            return g2hHex4(k) === hex4;
+          });
+          if (hexMatches.length === 1) dup = hexMatches[0];
+        }
+      }
+      if (dup) {
+        if (!dup.mac && src.mac) dup.mac = src.mac;
+        if (!dup.room && src.room) dup.room = src.room;
+        if (dup.telnet_open == null && src.telnet_open != null) dup.telnet_open = src.telnet_open;
+        if (dup.rtsp_open == null && src.rtsp_open != null) dup.rtsp_open = src.rtsp_open;
+        continue;
+      }
+    }
+    sources.push(src);
+  }
+
   const unified = sources.map((src) => {
-    const srcMac = String(src.mac || "").trim().toUpperCase();
+    const srcMac = normMac(src.mac);
     const cam = cams.find((c) => {
       if (src.entity_id && c.entity_id === src.entity_id) return true;
-      if (srcMac && c.mac && String(c.mac).trim().toUpperCase() === srcMac) return true;
+      if (srcMac && c.mac && normMac(c.mac) === srcMac) return true;
       return false;
     }) || null;
     if (cam) matchedCamIds.add(cam.entity_id || cam.id);
@@ -1734,7 +1793,10 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
     <div class="eco-sub-hdr">${esc(s.mp_cand_title)} (${esc(cands.length)})</div>
     ${cands.slice(0, 12).map((c) => {
       const badge = c.factory_reset ? s.mp_cand_reset : (c.unprovisioned ? s.mp_cand_unprov : (c.encrypted ? s.mp_cand_enc : s.mp_cand_plain));
-      return `<div class="row"><div class="name"><b>${esc(c.name || c.model || (c.pdid ? `PDID ${c.pdid}` : c.mac))}</b><span class="pill ${c.factory_reset || c.unprovisioned ? "warn" : "pri"}">${esc(badge)}</span>${c.predicted_room ? `<span class="pill ok">${esc(c.predicted_room)}</span>` : ""}<small><code>${esc(c.mac)}</code>${c.best_proxy ? ` · ${esc(c.best_proxy)}` : ""}${c.rssi != null ? ` · <span class="num">${esc(c.rssi)} dBm</span>` : ""}</small></div></div>`;
+      const srcTxt = c.proxy_kind === "router_ble"
+        ? `${isZh ? "路由器 SSH" : "Router SSH"}: ${c.proxy_label || c.best_proxy}`
+        : (c.proxy_label || c.best_proxy || "");
+      return `<div class="row"><div class="name"><b>${esc(c.name || c.model || (c.pdid ? `PDID ${c.pdid}` : c.mac))}</b><span class="pill ${c.factory_reset || c.unprovisioned ? "warn" : "pri"}">${esc(badge)}</span>${c.predicted_room ? `<span class="pill ok">${esc(c.predicted_room)}</span>` : ""}<small><code>${esc(c.mac)}</code>${srcTxt ? ` · ${esc(srcTxt)}` : ""}${c.rssi != null ? ` · <span class="num">${esc(c.rssi)} dBm</span>` : ""}</small></div></div>`;
     }).join("")}
   </div></div>` : "";
   const healBanner = healHist.length

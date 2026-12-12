@@ -11,7 +11,7 @@ import hashlib
 import secrets
 import string
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
@@ -335,12 +335,18 @@ class LegacyApi(CloudApi):
         *,
         base_url: str | None = None,
         plain_headers: bool = False,
+        method: str = "POST",
+        raw_bytes: bool = False,
+        extra_params: Mapping[str, str] | None = None,
     ):
+        http_method = method.upper()
         now = self._clock() if self._clock else None
         nonce = rc4.make_nonce(now, self.auth._rand)
         params, sn = rc4.encrypt_params(
-            "POST", path, tok["ssecurity"], nonce,
+            http_method, path, tok["ssecurity"], nonce,
             {"data": dumps_compact(payload)})
+        if extra_params:
+            params = {**params, **extra_params}
         uid = tok.get("user_id", "")
         svc_tok = tok["service_token"]
         cached = self._cookies_cache
@@ -355,17 +361,21 @@ class LegacyApi(CloudApi):
         else:
             cookies = cached[2]
         url = (base_url.rstrip("/") if base_url else self.auth.endpoints.legacy_api_base) + path
-        async with self.auth.session().post(
-            url,
-            data=params,
-            headers=self._headers(plain=plain_headers),
-            cookies=cookies,
-        ) as r:
+        hdrs = self._headers(plain=plain_headers)
+        sess = self.auth.session()
+        if http_method == "GET":
+            req_hdrs = {k: v for k, v in hdrs.items() if k.lower() != "content-type"} if "Content-Type" in hdrs else hdrs
+            req_ctx = sess.get(url, params=params, headers=req_hdrs, cookies=cookies, allow_redirects=True)
+        else:
+            req_ctx = sess.post(url, data=params, headers=hdrs, cookies=cookies)
+        async with req_ctx as r:
             if r.status in (401, 403, 426):
                 return r.status, None
             if r.status != 200:
                 raise CloudError(f"{path}: HTTP {r.status}", status=r.status)
             raw = await r.read()
+        if raw_bytes:
+            return 200, raw
         try:
             return 200, loads(rc4.decrypt(sn, raw))
         except ValueError as e:
@@ -392,8 +402,11 @@ class LegacyApi(CloudApi):
         *,
         base_url: str | None = None,
         plain_headers: bool = False,
+        method: str = "POST",
+        raw_bytes: bool = False,
+        extra_params: Mapping[str, str] | None = None,
     ) -> Any:
-        """Invoke an RC4-signed Xiaomi API endpoint with optional custom base URL and plain headers."""
+        """Invoke an RC4-signed Xiaomi API endpoint with optional custom base URL and HTTP method."""
         def _refresh(tok: dict[str, Any]) -> Any:
             if isinstance(self.auth, LegacyAuth):
                 return self.auth.session_token(relogin=True, failed_token=tok.get("service_token"))
@@ -401,7 +414,16 @@ class LegacyApi(CloudApi):
 
         return await self._call_with_refresh(
             path,
-            lambda tok: self._post_to(path, payload, tok, base_url=base_url, plain_headers=plain_headers),
+            lambda tok: self._post_to(
+                path,
+                payload,
+                tok,
+                base_url=base_url,
+                plain_headers=plain_headers,
+                method=method,
+                raw_bytes=raw_bytes,
+                extra_params=extra_params,
+            ),
             self.auth.session_token,
             _refresh,
             rejected_msg="session rejected after re-login",
@@ -409,7 +431,7 @@ class LegacyApi(CloudApi):
 
     async def device_list(self) -> list[DeviceInfo]:
         payload = {"getVirtualModel": True, "getHuamiDevices": 1, "get_split_device": True,
-                   "support_smart_home": True}
+                   "support_smart_home": True, "get_third_device": True}
         res = _result(await self._call(self.path_devices, payload), "device_list")
         devs = fold_split_devices([d for d in (parse_device(x) for x in device_rows(res, "device_list")) if d])
         self.register_device_models(devs)

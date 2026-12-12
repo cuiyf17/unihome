@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 import contextlib
 from dataclasses import dataclass
 import json
 import logging
+import os
 import time
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
+from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
     NoEncryption,
@@ -94,7 +98,33 @@ def _unwrap_result(body: Any) -> dict[str, Any]:
         msg = str(body.get("message") or f"code {code}")
         raise CloudError(f"xiaomi p2p error: {msg}", code=code)
     res = body.get("result")
-    return dict(res) if isinstance(res, Mapping) else dict(body)
+    if isinstance(res, Mapping):
+        return dict(res)
+    dat = body.get("data")
+    if isinstance(dat, Mapping):
+        return dict(dat)
+    return dict(body)
+
+
+def decrypt_smartcamera_image(enc_bytes: bytes, ssecurity_b64: str, iv: bytes) -> bytes | None:
+    """Decrypt AES-CBC + PKCS7 Xiaomi smartcamera thumbnail or pass through plain JPEG/PNG."""
+    if not enc_bytes:
+        return None
+    if enc_bytes.startswith((b"\xff\xd8", b"\x89PNG")):
+        return bytes(enc_bytes) if len(enc_bytes) <= _EVENT_STILL_MAX_BYTES else None
+    if not ssecurity_b64 or len(iv) != 16:
+        return None
+    with contextlib.suppress(Exception):
+        aes_key = base64.b64decode(ssecurity_b64)
+        if len(aes_key) not in (16, 24, 32):
+            return None
+        dec = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
+        padded = dec.update(enc_bytes) + dec.finalize()
+        unpad = sym_padding.PKCS7(128).unpadder()
+        plain = unpad.update(padded) + unpad.finalize()
+        if len(plain) <= _EVENT_STILL_MAX_BYTES and plain.startswith((b"\xff\xd8", b"\x89PNG")):
+            return bytes(plain)
+    return None
 
 
 def build_xiaomi_p2p_url(
@@ -649,14 +679,36 @@ class XiaomiVideoAuth:
         if popped is not None and popped[0] is not None:
             self._still_cache_bytes = max(0, self._still_cache_bytes - len(popped[0]))
 
-    async def _post_plain(self, path: str, payload: dict[str, Any], *, base_url: str | None = None) -> dict[str, Any]:
+    async def _post_plain(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        base_url: str | None = None,
+        method: str = "POST",
+        raw_bytes: bool = False,
+        extra_params: Mapping[str, str] | None = None,
+    ) -> Any:
         api = await self.async_get_api()
         if api is None:
             raise AuthError("请先在「多生态 -> 安防摄像」扫码授权米家视频 P2P（不影响现有中枢 OAuth 连接）")
         if hasattr(api, "request_base"):
-            body = await api.request_base(path, payload, base_url=base_url, plain_headers=True)
+            if method == "POST" and not raw_bytes and not extra_params:
+                body = await api.request_base(path, payload, base_url=base_url, plain_headers=True)
+            else:
+                body = await api.request_base(
+                    path,
+                    payload,
+                    base_url=base_url,
+                    plain_headers=True,
+                    method=method,
+                    raw_bytes=raw_bytes,
+                    extra_params=extra_params,
+                )
         else:
             body = await api._call(path, payload)
+        if raw_bytes:
+            return bytes(body) if isinstance(body, (bytes, bytearray)) else b""
         return _unwrap_result(body)
 
     async def _async_wake_p2p_device(
@@ -772,8 +824,10 @@ class XiaomiVideoAuth:
             async with asyncio.timeout(3.0):
                 await self.runtime.async_action(did, siid, aiid, ())
 
-    async def async_get_cloud_event_still(self, did: str, model: str) -> bytes | None:
+    async def async_get_cloud_event_still(self, did: str, model: str, *, force: bool = False) -> bytes | None:
         """Fetch latest motion/doorbell thumbnail from smartcamera cloud without waking device."""
+        if force:
+            self.invalidate_still(did)
         now = time.monotonic()
         self._prune_still_cache(now)
         cached = self._still_cache.get(did)
@@ -783,8 +837,10 @@ class XiaomiVideoAuth:
         api = await self.async_get_api()
         if api is None:
             return None
-        base = self._endpoints().smartcamera_api_base
+        ep = self._endpoints()
+        base = ep.smartcamera_api_base
         end_ms = int(time.time() * 1000) + 60_000
+        begin_ms = max(0, end_ms - 30 * 86_400_000)
         try:
             res = await self._post_plain(
                 "/common/app/get/eventlist",
@@ -795,13 +851,14 @@ class XiaomiVideoAuth:
                     "eventType": "Default",
                     "needMerge": True,
                     "sortType": "DESC",
-                    "region": self._endpoints().region.upper(),
+                    "region": ep.region.upper(),
                     "language": "zh_CN",
-                    "beginTime": 0,
+                    "beginTime": begin_ms,
                     "endTime": end_ms,
-                    "limit": 1,
+                    "limit": 2,
                 },
                 base_url=base,
+                method="GET",
             )
         except Exception as err:
             _LOG.debug("smartcamera eventlist unavailable for %s (%s)", did, type(err).__name__)
@@ -813,6 +870,35 @@ class XiaomiVideoAuth:
             self._cache_still(did, None, now)
             return None
         ev = events[0]
+        file_id = str(ev.get("fileId") or "").strip()
+        sto_id = str(ev.get("imgStoreId") or "").strip()
+        if file_id and sto_id:
+            try:
+                tok_fn = getattr(getattr(api, "auth", None), "session_token", None)
+                tok = await tok_fn() if callable(tok_fn) else {}
+                ssecurity = str((tok or {}).get("ssecurity") or "")
+                svc_tok = str((tok or {}).get("service_token") or "")
+                iv = os.urandom(16)
+                enc_raw = await self._post_plain(
+                    "/miot/camera/app/v1/img",
+                    {
+                        "did": str(did),
+                        "fileId": file_id,
+                        "stoId": sto_id,
+                        "segmentIv": base64.b64encode(iv).decode("ascii"),
+                    },
+                    base_url=ep.smartcamera_processor_base,
+                    method="GET",
+                    raw_bytes=True,
+                    extra_params={"yetAnotherServiceToken": svc_tok} if svc_tok else None,
+                )
+                plain = decrypt_smartcamera_image(enc_raw, ssecurity, iv)
+                if plain is not None:
+                    self._cache_still(did, plain, now)
+                    return plain
+            except Exception as err:
+                _LOG.debug("smartcamera encrypted image fetch failed (%s)", type(err).__name__)
+
         img_url = str(ev.get("imgStoreUrl") or ev.get("picUrl") or "").strip()
         if not img_url or not img_url.startswith("https://"):
             self._cache_still(did, None, now)
@@ -822,8 +908,8 @@ class XiaomiVideoAuth:
         try:
             sess = async_get_clientsession(self.hass)
             async with asyncio.timeout(5.0):
-                async with sess.get(img_url, allow_redirects=False) as resp:
-                    if resp.status != 200:
+                async with sess.get(img_url, allow_redirects=True) as resp:
+                    if resp.status != 200 or not str(getattr(resp, "url", img_url)).startswith("https://"):
                         self._cache_still(did, None, now)
                         return None
                     ctype = str(resp.headers.get("Content-Type") or "").lower()

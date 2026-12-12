@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field
 import hmac
@@ -674,6 +674,7 @@ class EspHomeProxyPool:
         self._configs: dict[str, ProxyConfig] = {}
         self._clients: dict[str, Any] = {}
         self._shared_nodes: set[str] = set()
+        self._excluded_sources: set[str] = set()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._proxy_disc_events: dict[str, asyncio.Event] = {}
         self._candidates: dict[tuple[str, str], ProxyCandidate] = {}
@@ -767,10 +768,34 @@ class EspHomeProxyPool:
     def _tracked_macs(self) -> frozenset[str]:
         return self._refresh_tracked_cache()[1]
 
+    def is_excluded_source(self, source_node: str | None) -> bool:
+        """Return True for non-ESPHome proxy sources (e.g. local radio or SSH router taps)."""
+        s = str(source_node or "").strip()
+        return not s or s == "local" or s.startswith("router_ble:") or s in self._excluded_sources
+
+    def set_excluded_sources(self, sources: Iterable[str] | None) -> None:
+        """Exclude non-ESPHome BLE source IDs (e.g. router SSH proxies) and purge stale caches."""
+        ex = {str(x).strip() for x in (sources or ()) if str(x).strip()}
+        self._excluded_sources = ex
+        if not ex:
+            return
+        for ck in [k for k in self._candidates if k[0] in ex]:
+            self._candidates.pop(ck, None)
+        for nk in [k for k in self._nearby_proxies if k[0] in ex]:
+            self._nearby_proxies.pop(nk, None)
+        for bk in [k for k in self._cand_backoff if k[0] in ex]:
+            self._cand_backoff.pop(bk, None)
+        for k in list(ex):
+            self._health.pop(k, None)
+            self._health_seeds.pop(k, None)
+        for pmap in self._device_proxy_rssi.values():
+            for k in ex:
+                pmap.pop(k, None)
+
     def _on_adapter_adv(self, adv: Advertisement) -> None:
         if self._in_adapter_forward or not adv.mesh_proxy:
             return
-        if str(adv.source_node or "").startswith("router_ble:"):
+        if self.is_excluded_source(adv.source_node):
             return
         if adv.source_node in self._shared_nodes and any(
             getattr(mgr, "_ble_adv_callback", None) == self.adapter.ingest_advertisement
@@ -1751,6 +1776,14 @@ class EspHomeProxyPool:
         """Process raw BLE adv from a proxy: track 0x1828 candidates & fan out to BleAdapter."""
         now = adv.rx_mono or time.monotonic()
         snode = proxy_key or adv.source_node
+        if snode and self.is_excluded_source(snode):
+            if forward_to_adapter:
+                self._in_adapter_forward = True
+                try:
+                    return self.adapter.ingest_advertisement(adv, source_node=snode)
+                finally:
+                    self._in_adapter_forward = False
+            return 0
         self.adv_total += 1
         if snode:
             h = self._health.get(snode)
