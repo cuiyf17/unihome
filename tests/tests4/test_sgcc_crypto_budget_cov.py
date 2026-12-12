@@ -110,9 +110,9 @@ def test_sm2_encrypt_retries_on_all_zero_kdf(monkeypatch: pytest.MonkeyPatch) ->
         return bytes(klen) if calls["n"] == 1 else real(z, klen)
 
     monkeypatch.setattr(sm, "_kdf", fake_kdf)
-    blob = sm.sm2_encrypt_raw(b"x", pub)
+    blob = sm.sm2_encrypt_raw(b"hello", pub)
     assert calls["n"] == 2
-    assert sm.sm2_decrypt_raw(blob, 7) == b"x"
+    assert sm.sm2_decrypt_raw(blob, 7) == b"hello"
     # a caller-supplied nonce that yields an all-zero keystream is rejected
     calls["n"] = 0
     monkeypatch.setattr(sm, "_kdf", lambda z, klen: bytes(klen))

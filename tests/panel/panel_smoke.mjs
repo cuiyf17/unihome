@@ -1585,6 +1585,9 @@ try {
   el._s.home = "-";
   const haierSetHtml = Dev.renderDeviceDialog({ dev: haierDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "link", draft: {}, busy: new Set() });
   assert.match(haierSetHtml, /data-bind="lazy\.device\.edit_home"/);
+  assert.match(haierSetHtml, /data-mode="dev_home_room"/);
+  assert.match(haierSetHtml, /HomeA - LivingRoom/);
+  assert.match(haierSetHtml, /HomeB - LivingRoom/);
   const ws106 = [];
   hass.connection.sendMessagePromise = async (m) => {
     ws106.push(m);
@@ -1605,6 +1608,20 @@ try {
     assert.equal(haierDev.room, "LivingRoom");
     assert.equal(haierDev.home, "HomeB");
     assert.ok(ws106.some((m) => m.type === "unihome/device_home_set" && m.did === "haier:aabbccddeeff" && m.home === "HomeB"));
+
+    // Issue #107: selecting via dev_home_room or typing "HomeA - LivingRoom" moves device out of unassigned into chosen home+room
+    await Dev.handleChange({ el: { value: "HomeA\tLivingRoom" }, ds: { mode: "dev_home_room" }, panel: el });
+    assert.equal(el._s.lazyDraft.device.edit_home, "HomeA");
+    assert.equal(el._s.lazyDraft.device.edit_room, "LivingRoom");
+    await Dev.handleAction({ fn: "save_general", ds: { did: "haier:aabbccddeeff" }, panel: el });
+    assert.equal(haierDev.home, "HomeA");
+    assert.equal(haierDev.room, "LivingRoom");
+
+    delete haierDev.home;
+    el._s.lazyDraft = { device: { edit_name: "海尔空调", edit_room: "HomeB - LivingRoom" } };
+    await Dev.handleAction({ fn: "save_general", ds: { did: "haier:aabbccddeeff" }, panel: el });
+    assert.equal(haierDev.home, "HomeB");
+    assert.equal(haierDev.room, "LivingRoom");
   } finally {
     hass.connection.sendMessagePromise = origWs;
     el._setDevices({ devices: origDevs, rooms: origRooms });

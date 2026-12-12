@@ -86,10 +86,14 @@ def _is_ecosystem_transport(t: Any) -> bool:
     return type(t).__name__ in _ECOSYSTEM_TRANSPORT_NAMES
 
 
+def _default_clock() -> float:
+    return time.monotonic()
+
+
 class DeviceNotices:
     def __init__(self, rt: Any, *, store: Any = None, debounce_s: float = DEBOUNCE_S,
                  max_wait_s: float = MAX_WAIT_S, seed_s: float = SEED_S,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = _default_clock) -> None:
         self.rt = rt
         self.hass = rt.hass
         self.entry_id = str(getattr(rt.entry, "entry_id", "") or "")

@@ -65,10 +65,14 @@ ISSUE_ESPHOME_CONFLICT = "esphome_ble_conflict"
 
 # ---------------------------------------------------------------------- paths
 
+def _default_clock() -> float:
+    return time.monotonic()
+
+
 class PathWatch:
     """Edge detector over ``transport.health.connected``, one record per transport instance."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, clock: Callable[[], float] = _default_clock) -> None:
         self.clock = clock
         self._up: dict[int, bool] = {}
         self._down_seen: dict[int, float] = {}       # last tick that saw the instance down
@@ -169,7 +173,7 @@ class PathWatch:
 class ReadScheduler:
     """Extra reads: after a path reconnects and for devices that went silent."""
 
-    def __init__(self, rt: Any, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, rt: Any, clock: Callable[[], float] = _default_clock) -> None:
         self.rt = rt
         self.clock = clock
         self.last_read: dict[str, float] = {}
@@ -565,7 +569,7 @@ class EventGate:
     its path kind's replay bound, or a duplicate args signature from another path within
     ``CROSS_PATH_WINDOW_S``."""
 
-    def __init__(self, watch: PathWatch, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, watch: PathWatch, clock: Callable[[], float] = _default_clock) -> None:
         self.watch = watch
         self.clock = clock
         self._seen: collections.OrderedDict[tuple, float] = collections.OrderedDict()
@@ -665,7 +669,7 @@ def cert_renewal_error(t: Any) -> str:
 class Supervisor:
     """Owns the timer and wires the parts above into the runtime."""
 
-    def __init__(self, rt: Any, domain: str, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, rt: Any, domain: str, clock: Callable[[], float] = _default_clock) -> None:
         self.rt = rt
         self.clock = clock
         self.watch = PathWatch(clock)

@@ -116,12 +116,34 @@ assert.equal(panel._dp.dh, "HomeB");
 assert.equal(panel._s.home, "HomeB");
 await D.handleChange({ el: { checked: true }, ds: { mode: "prefs_hs" }, panel });
 assert.equal(panel._dp.hs, 1);
-await D.handleAction({ fn: "prefs_room_move", ds: { room: "客厅", dir: "top" }, panel });
-assert.equal(panel._dp.ro[0], "客厅");
-await D.handleAction({ fn: "prefs_room_move", ds: { room: "客厅", dir: "down" }, panel });
-assert.equal(panel._dp.ro[1], "客厅");
-await D.handleAction({ fn: "prefs_room_move", ds: { room: "客厅", dir: "up" }, panel });
-assert.equal(panel._dp.ro[0], "客厅");
+assert.ok(dlgZh.includes("房间排序（家庭 - 房间）") && dlgZh.includes("HomeA - 客厅") && dlgZh.includes("HomeB - 主卧"));
+await D.handleAction({ fn: "prefs_room_move", ds: { room: "HomeA · 客厅", dir: "top" }, panel });
+assert.equal(panel._dp.ro[0], "HomeA · 客厅");
+await D.handleAction({ fn: "prefs_room_move", ds: { room: "HomeA · 客厅", dir: "down" }, panel });
+assert.equal(panel._dp.ro[1], "HomeA · 客厅");
+await D.handleAction({ fn: "prefs_room_move", ds: { room: "HomeA · 客厅", dir: "up" }, panel });
+assert.equal(panel._dp.ro[0], "HomeA · 客厅");
+
+// 6. Issue #108: multi-home duplicate room names ("HomeB · 客厅" vs "HomeA · 客厅") sort independently by home-room
+globalThis.localStorage.removeItem("uh_dev_cfg_v1");
+const dupPanel = new P.UniHomePanel();
+dupPanel._hass = panel._hass;
+dupPanel._s.page = "devices";
+dupPanel._s.status = {};
+dupPanel._setDevices({
+  devices: [
+    { did: "da", name: "A客厅灯", home: "HomeA", room: "客厅", model: "yeelink.light.v1", category: "light", online: true, entities: [{ entity_id: "light.a", platform: "light", primary: true }] },
+    { did: "db", name: "B客厅灯", home: "HomeB", room: "客厅", model: "yeelink.light.v1", category: "light", online: true, entities: [{ entity_id: "light.b", platform: "light", primary: true }] },
+  ],
+  rooms: ["客厅"],
+});
+const dupDlg = D.renderDevicePrefsDialog({ panel: dupPanel, icon, lang: "zh" });
+assert.ok(dupDlg.includes("HomeA - 客厅") && dupDlg.includes("HomeB - 客厅"));
+await D.handleAction({ fn: "prefs_room_move", ds: { room: "HomeB · 客厅", dir: "top" }, panel: dupPanel });
+assert.equal(dupPanel._dp.ro[0], "HomeB · 客厅");
+const dupHtml = dupPanel._dt().h;
+assert.ok(dupHtml.indexOf("<h2>HomeB · 客厅") > 0 && dupHtml.indexOf("<h2>HomeA · 客厅") > dupHtml.indexOf("<h2>HomeB · 客厅"));
+
 await D.handleAction({ fn: "prefs_room_reset", ds: {}, panel });
 assert.deepEqual(panel._dp.ro, []);
 await D.handleAction({ fn: "prefs_reset_all", ds: {}, panel });

@@ -9,6 +9,7 @@ that matches the tag as the GitHub release notes.
 
 ### Added
 - **Local Light Group Manager & Room Presets (`core/light_groups.py`, `light.py`, `ws/panel.py`, `frontend/device-view.js`, `unihome-panel.js`)**: Create, edit, and control local HA light groups combining `light.*` and light-type `switch.*` entities directly in the panel, with room preset inference, capability/parameter bucketing in `async_turn_on`, strict 2–64 member validation, and direct/transitive cycle detection.
+- **Multi-Home `Home - Room` Assignment & Scoped Room Ordering (#107, #108) (`frontend/device-view.js`, `frontend/unihome-panel.js`)**: Add a `家庭 - 所在房间` (`Home - Room`) selector and `<datalist>` entries in Device Settings (plus direct `Home - Room` parsing on save so duplicate room names like `客厅` across homes assign both HA area and Home without leaving devices in `未归属`), and scope Devices View Preferences -> Room Order (`家庭 - 房间`) and `_rmCmp` per `(home, room)` pair.
 - **Proactive Aqara G2H RAM-RTSP Power-Cycle Auto-Heal (`video/manager.py`)**: Automatically re-patch opted-in G2H cameras (`auto_ram_rtsp=True`) in the background when Telnet `:23` is reachable but `:554` closed after a camera power loss/reboot, ready before WebRTC playback is requested.
 
 ### Fixed

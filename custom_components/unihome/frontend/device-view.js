@@ -2358,6 +2358,47 @@ function _roomHomeCandidates(panel, roomName) {
   return { matched: [...matched], allHomes: [...allHomesSet].sort() };
 }
 
+function _collectHomeRoomCatalog(panel) {
+  const allDevs = (panel && (panel._devs || (panel._s && panel._s.devices))) || [];
+  const baseHomes = typeof panel?._homes === "function" ? panel._homes() : [];
+  const byHome = new Map();
+  for (const h of baseHomes) {
+    const hs = String(h || "").trim();
+    if (hs) byHome.set(hs, new Set());
+  }
+  const cloudHomes = panel?._s?.status?.cloud?.account?.homes || panel?._s?.cloud?.homes;
+  if (Array.isArray(cloudHomes)) {
+    for (const hm of cloudHomes) {
+      const hname = String(hm?.name || "").trim();
+      if (!hname) continue;
+      if (!byHome.has(hname)) byHome.set(hname, new Set());
+      for (const r of hm.rooms || hm.roomlist || []) {
+        const rname = String((typeof r === "string" ? r : r?.name) || "").trim();
+        if (rname) byHome.get(hname).add(rname);
+      }
+    }
+  }
+  const unassignedRooms = new Set();
+  for (const x of allDevs) {
+    const h = String(x?.home || "").trim();
+    const r = String(x?.room || "").trim();
+    if (h && !byHome.has(h)) byHome.set(h, new Set());
+    if (h && r) byHome.get(h).add(r);
+    else if (r) unassignedRooms.add(r);
+  }
+  const coveredRooms = new Set();
+  for (const rs of byHome.values()) for (const r of rs) coveredRooms.add(r);
+  for (const r of panel?._s?.rooms || []) {
+    const rs = String(r || "").trim();
+    if (rs && !coveredRooms.has(rs)) unassignedRooms.add(rs);
+  }
+  return {
+    homes: [...byHome.keys()].sort((a, b) => a.localeCompare(b, "zh-CN")),
+    byHome,
+    unassignedRooms,
+  };
+}
+
 export function classifyDeviceEntities(dev, ents, panel) {
   const isRouterDev = /\.router\.|minet/i.test((dev && dev.model) || "");
   const isRouterKpi = (e) => isRouterDev && e.platform === "sensor" && /连接设备|下载|上传|connected|download|upload/i.test(`${e.key || ""} ${e.name || ""}`);
@@ -2641,10 +2682,48 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
         ${d.raw_out ? `<pre>${esc(d.raw_out)}</pre>` : ""}
       </div></details>` : "";
     const roomsList = (panel && panel._s && panel._s.rooms) || [];
-    const homesList = (panel && typeof panel._homes === "function" ? panel._homes() : []) || [];
+    const catalog = _collectHomeRoomCatalog(panel);
+    const homesList = catalog.homes;
     const curRoomVal = String(d.edit_room !== undefined ? d.edit_room : (dev.room || "")).trim();
     const curHomeVal = String(d.edit_home !== undefined ? d.edit_home : (dev.home || "")).trim();
     const homeChoices = curHomeVal && !homesList.includes(curHomeVal) ? [...homesList, curHomeVal] : homesList;
+    const dlEntries = [];
+    if (homeChoices.length > 1) {
+      const seenDl = new Set();
+      for (const h of homeChoices) {
+        const hrs = new Set(catalog.byHome.get(h) || []);
+        if (!hrs.size) for (const r of roomsList) if (r) hrs.add(r);
+        for (const r of [...hrs].sort((a, b) => a.localeCompare(b, "zh-CN"))) {
+          const val = `${h} - ${r}`;
+          if (!seenDl.has(val)) { seenDl.add(val); dlEntries.push(val); }
+        }
+      }
+      for (const r of roomsList) {
+        if (r && !seenDl.has(r)) { seenDl.add(r); dlEntries.push(r); }
+      }
+    } else {
+      for (const r of roomsList) if (r) dlEntries.push(r);
+    }
+    const homeRoomField = homeChoices.length > 1
+      ? (() => {
+          const optGroups = homeChoices.map((h) => {
+            const hrs = new Set(catalog.byHome.get(h) || []);
+            if (curHomeVal === h && curRoomVal) hrs.add(curRoomVal);
+            if (!hrs.size) for (const r of roomsList) if (r) hrs.add(r);
+            const sortedHrs = [...hrs].sort((a, b) => a.localeCompare(b, "zh-CN"));
+            if (!sortedHrs.length) return "";
+            return `<optgroup label="${esc(h)}">${sortedHrs.map((r) => opt(`${h}\t${r}`, `${h} - ${r}`, curHomeVal === h && curRoomVal === r, false, esc)).join("")}</optgroup>`;
+          }).join("");
+          const ambigOpt = (!curHomeVal && curRoomVal)
+            ? `<option value="__ambig__" selected disabled>${esc((isZh ? "未归属 - " : "Unassigned - ") + curRoomVal)}</option>`
+            : "";
+          return fieldHtml(
+            esc(isZh ? "家庭 - 所在房间" : "Home - Room"),
+            `<select data-ch="dev_ctl" data-mode="dev_home_room" data-did="${esc(dev.did)}"><option value="" ${!curHomeVal && !curRoomVal ? "selected" : ""}>${esc(s.room_none)}</option>${ambigOpt}${optGroups}</select>`,
+            "span2",
+          );
+        })()
+      : "";
     const homeSelectField = homeChoices.length
       ? fieldHtml(esc(s.dev_home), `<select data-bind="lazy.device.edit_home"><option value="">${esc(s.home_auto)}</option>${homeChoices.map((h) => opt(h, h, curHomeVal === h, false, esc)).join("")}</select>`, "span2")
       : "";
@@ -2653,7 +2732,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       : "";
     const lockCamChoices = Array.isArray(dev.camera_choices) ? dev.camera_choices : [];
     const lockCamGroup = isLockDev ? iosGroup(icon("camera-outline", 15), esc(s.lock_cam_title), `<div class="ios-row">${fieldHtml(esc(s.lock_cam_bind), `<select data-ch="dev_ctl" data-mode="lock_cam" data-did="${esc(dev.did)}"><option value="">${esc(s.lock_cam_none)}</option>${lockCamChoices.map((c) => opt(c.entity_id, `${c.name || c.entity_id} (${c.entity_id})`, dev.lock_camera_eid === c.entity_id, false, esc)).join("")}</select>`)}</div>`) : "";
-    const genGroup = iosGroup(icon("home-import-outline", 15), esc(s.general_title), `<div class="ios-row"><div class="raw-grid">${fieldHtml(esc(s.dev_name), `<input type="text" data-bind="lazy.device.edit_name" value="${esc(d.edit_name !== undefined ? d.edit_name : (dev.name || ""))}">`)}${fieldHtml(esc(s.dev_room), `<input type="text" list="uh-rooms-dl" data-bind="lazy.device.edit_room" value="${esc(d.edit_room !== undefined ? d.edit_room : (dev.room || ""))}" placeholder="${esc(s.room_none)}"><datalist id="uh-rooms-dl">${roomsList.map((r) => `<option value="${esc(r)}"></option>`).join("")}</datalist>`)}${homeSelectField}</div>${ambigHint}<div>${db("save_general", esc(s.save_general), { cls: "btn pri sm", attrs: `data-did="${esc(dev.did)}"` })}</div></div>`) + lockCamGroup;
+    const genGroup = iosGroup(icon("home-import-outline", 15), esc(s.general_title), `<div class="ios-row"><div class="raw-grid">${fieldHtml(esc(s.dev_name), `<input type="text" data-bind="lazy.device.edit_name" value="${esc(d.edit_name !== undefined ? d.edit_name : (dev.name || ""))}">`)}${fieldHtml(esc(s.dev_room), `<input type="text" list="uh-rooms-dl" data-bind="lazy.device.edit_room" value="${esc(curRoomVal)}" placeholder="${esc(s.room_none)}"><datalist id="uh-rooms-dl">${dlEntries.map((r) => `<option value="${esc(r)}"></option>`).join("")}</datalist>`)}${homeRoomField}${homeSelectField}</div>${ambigHint}<div>${db("save_general", esc(s.save_general), { cls: "btn pri sm", attrs: `data-did="${esc(dev.did)}"` })}</div></div>`) + lockCamGroup;
     const lgDevGroup = renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh);
 
     const paths = dev.paths || [], fbSuffix = isZh ? " · 云端备用" : " · fallback";
@@ -2715,6 +2794,25 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
 
 function _orderedPrefsRooms(panel) {
   const dp = panel?._dp || {};
+  const { homes, byHome, unassignedRooms } = _collectHomeRoomCatalog(panel);
+  if (homes.length > 1) {
+    const items = [];
+    for (const h of homes) {
+      for (const r of [...(byHome.get(h) || [])]) items.push(`${h} · ${r}`);
+    }
+    const covered = new Set();
+    for (const rs of byHome.values()) for (const r of rs) covered.add(r);
+    for (const r of [...unassignedRooms]) {
+      if (!covered.has(r)) items.push(r);
+    }
+    if (typeof panel?._rmCmp === "function") return items.sort((a, b) => panel._rmCmp(a, b, ""));
+    const ro = Array.isArray(dp.ro) ? dp.ro : [];
+    return items.sort((a, b) => {
+      const ia = ro.indexOf(a), ib = ro.indexOf(b);
+      if ((ia >= 0 || ib >= 0) && ia !== ib) return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib);
+      return a.localeCompare(b, "zh-CN");
+    });
+  }
   const rooms = [...(panel?._s?.rooms || [])];
   if (typeof panel?._rmCmp === "function") return rooms.sort((a, b) => panel._rmCmp(a, b));
   const ro = Array.isArray(dp.ro) ? dp.ro : [];
@@ -2950,11 +3048,14 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
     ? `<div class="ios-row"><div class="ios-row-top"><div class="ios-ic">${icon("home-automation", 18)}</div><div class="ios-info"><b>${isZh ? "默认显示家庭" : "Default Home"}</b><small>${isZh ? "多家庭时打开设备页默认选中该家庭" : "Selected automatically on Devices view"}</small></div><select data-ch="dev_ctl" data-mode="prefs_home">${opt("", isZh ? "全部家庭" : "All homes", !dp.dh, false, esc)}${homes.map((h) => opt(h, h, dp.dh === h, false, esc)).join("")}</select></div></div>`
     : `<div class="ios-row"><div class="ios-row-top"><div class="ios-ic">${icon("home-automation", 18)}</div><div class="ios-info"><b>${isZh ? "默认显示家庭" : "Default Home"}</b><small>${isZh ? "仅单个家庭时无需切换，已自动显示当前家庭" : "Single home detected; auto-selected"}</small></div></div></div>`;
   const roomRows = rooms.length
-    ? rooms.map((rm, idx) => `<div class="ios-row"><div class="ios-row-top"><div class="ios-info"><b>${esc(rm)}</b></div><div class="acts" style="display:flex;gap:4px">
+    ? rooms.map((rm, idx) => {
+        const dispRm = homes.length > 1 && rm.includes(" · ") ? rm.replace(" · ", " - ") : rm;
+        return `<div class="ios-row"><div class="ios-row-top"><div class="ios-info"><b>${esc(dispRm)}</b></div><div class="acts" style="display:flex;gap:4px">
         <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="prefs_room_move" data-room="${esc(rm)}" data-dir="top" ${idx === 0 ? "disabled" : ""} title="${isZh ? "置顶" : "Top"}">${isZh ? "置顶" : "Top"}</button>
         <button type="button" class="ib" data-a="lazy" data-mod="device" data-fn="prefs_room_move" data-room="${esc(rm)}" data-dir="up" ${idx === 0 ? "disabled" : ""} aria-label="${isZh ? "上移" : "Move up"}">${icon("arrow-up", 16)}</button>
         <button type="button" class="ib" data-a="lazy" data-mod="device" data-fn="prefs_room_move" data-room="${esc(rm)}" data-dir="down" ${idx === rooms.length - 1 ? "disabled" : ""} aria-label="${isZh ? "下移" : "Move down"}">${icon("arrow-down", 16)}</button>
-      </div></div></div>`).join("")
+      </div></div></div>`;
+      }).join("")
     : `<div class="ios-row"><div class="ios-info"><small>${isZh ? "暂无已分配房间" : "No rooms found"}</small></div></div>`;
 
   return `<div class="dlg-shell">
@@ -2985,7 +3086,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
         ${lgEditorHtml}
       </div>
       <div class="ios-group prefs-rooms">
-        <div class="ios-hd">${icon("view-dashboard-outline", 15)}${isZh ? "房间排序" : "Room Order"}<span style="flex:1"></span><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="prefs_room_reset">${isZh ? "恢复默认排序" : "Reset order"}</button></div>
+        <div class="ios-hd">${icon("view-dashboard-outline", 15)}${isZh ? (homes.length > 1 ? "房间排序（家庭 - 房间）" : "房间排序") : (homes.length > 1 ? "Room Order (Home - Room)" : "Room Order")}<span style="flex:1"></span><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="prefs_room_reset">${isZh ? "恢复默认排序" : "Reset order"}</button></div>
         ${roomRows}
       </div>
     </div>
@@ -3190,7 +3291,22 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "save_general": {
       const dev = (panel._s.devices || []).find((x) => x.did === ds.did);
       const newName = String(draft.edit_name !== undefined ? draft.edit_name : (dev ? dev.name : "")).trim();
-      const newRoom = String(draft.edit_room !== undefined ? draft.edit_room : (dev ? dev.room || "" : "")).trim();
+      let newRoom = String(draft.edit_room !== undefined ? draft.edit_room : (dev ? dev.room || "" : "")).trim();
+      const allKnownHomes = _collectHomeRoomCatalog(panel).homes;
+      let parsedHome = "";
+      if (newRoom) {
+        for (const kh of allKnownHomes) {
+          for (const sep of [" - ", " · "]) {
+            const pfx = `${kh}${sep}`;
+            if (newRoom.startsWith(pfx)) {
+              parsedHome = kh;
+              newRoom = newRoom.slice(pfx.length).trim();
+              break;
+            }
+          }
+          if (parsedHome) break;
+        }
+      }
       const hasHomeEdit = draft.edit_home !== undefined;
       const editHome = hasHomeEdit ? String(draft.edit_home || "").trim() : undefined;
       const prevHome = String((dev && dev.home) || "").trim();
@@ -3207,16 +3323,19 @@ export async function handleAction({ fn, el, ds, panel }) {
         }
         await panel._ws("config/device_registry/update", { device_id: haDev.id, name_by_user: newName || null, area_id: areaId });
       }
-      let nextHome = prevHome;
-      if (hasHomeEdit && editHome !== prevHome) {
-        const hRes = await panel._ws("unihome/device_home_set", { did: ds.did, home: editHome, room: newRoom || null });
-        if (hRes && Object.prototype.hasOwnProperty.call(hRes, "home")) nextHome = String(hRes.home || "").trim();
-        else nextHome = editHome;
-      }
+      const explicitHome = parsedHome || (hasHomeEdit ? editHome : undefined);
+      let nextHome = explicitHome !== undefined ? explicitHome : prevHome;
       const { matched: roomMatched, allHomes } = _roomHomeCandidates(panel, newRoom);
       if (!nextHome && newRoom) {
         if (roomMatched.length === 1) nextHome = roomMatched[0];
         else if (roomMatched.length === 0 && allHomes.length === 1) nextHome = allHomes[0];
+        else if (roomMatched.length > 1 && panel?._s?.home && panel._s.home !== "-" && roomMatched.includes(panel._s.home)) {
+          nextHome = panel._s.home;
+        }
+      }
+      if ((explicitHome !== undefined && explicitHome !== prevHome) || (nextHome && nextHome !== prevHome)) {
+        const hRes = await panel._ws("unihome/device_home_set", { did: ds.did, home: nextHome, room: newRoom || null });
+        if (hRes && Object.prototype.hasOwnProperty.call(hRes, "home")) nextHome = String(hRes.home || "").trim();
       }
       if (dev) {
         if (newName) dev.name = newName;
@@ -3269,9 +3388,14 @@ export async function handleAction({ fn, el, ds, panel }) {
       panel._toast(s.saved);
       return panel._render(1);
     case "prefs_room_move": {
-      const room = ds.room || "", dir = ds.dir || "up", list = _orderedPrefsRooms(panel), idx = list.indexOf(room);
+      const rawRm = String(ds.room || "").trim();
+      const normRm = rawRm.replace(/^(.+?)\s+-\s+(.+)$/, "$1 · $2");
+      const dir = ds.dir || "up", list = _orderedPrefsRooms(panel);
+      let idx = list.indexOf(rawRm);
+      if (idx < 0) idx = list.indexOf(normRm);
+      if (idx < 0 && rawRm) idx = list.findIndex((x) => x.endsWith(` · ${rawRm}`));
       if (idx < 0) return;
-      if (dir === "top" && idx > 0) { list.splice(idx, 1); list.unshift(room); }
+      if (dir === "top" && idx > 0) { const [item] = list.splice(idx, 1); list.unshift(item); }
       else if (dir === "up" && idx > 0) [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
       else if (dir === "down" && idx < list.length - 1) [list[idx], list[idx + 1]] = [list[idx + 1], list[idx]];
       else return;
@@ -3476,6 +3600,20 @@ export async function handleChange({ el, ds, panel }) {
     case "lg_all_mode": {
       const draft = lazyDraft(panel, "device");
       draft.lg_all_mode = !!el.checked;
+      return panel._render(1);
+    }
+    case "dev_home_room": {
+      const draft = lazyDraft(panel, "device");
+      const v = String(el.value || "");
+      if (v === "__ambig__") return;
+      if (!v) {
+        draft.edit_home = "";
+        draft.edit_room = "";
+      } else {
+        const ti = v.indexOf("\t");
+        draft.edit_home = ti >= 0 ? v.slice(0, ti).trim() : "";
+        draft.edit_room = ti >= 0 ? v.slice(ti + 1).trim() : v.trim();
+      }
       return panel._render(1);
     }
   }
