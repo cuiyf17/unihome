@@ -319,3 +319,32 @@ async def test_steward_with_real_service_never_runs_risky(hub, fake_ai, session)
     assert all(w[0] != "1004" for w in hub.writes)
     assert len(res["plan"]["steps"]) == 3 and res["pending_confirm"]
     assert "home steward" in fake_ai.requests[0]["messages"][0]["content"]
+
+
+async def test_steward_never_auto_runs_heater_or_essential_plug(hub, fake_ai, session):
+    from unihome.core.spec import parse_spec
+
+    from .conftest import _prop, _svc, spec_doc
+
+    plug_doc = spec_doc("outlet", [_svc(2, "switch", [_prop(1, "on", "bool")])])
+    hub.specs["2001"] = parse_spec(plug_doc)
+    hub.names["2001"] = "加热器开关"
+    hub.values[PropKey("2001", 2, 1)] = True
+    hub.specs["2002"] = parse_spec(plug_doc)
+    hub.names["2002"] = "冰箱插座"
+    hub.values[PropKey("2002", 2, 1)] = True
+
+    client = ChatClient(session, fake_ai.base_url, model="m", retry_delay=0)
+    svc = AiService(client=lambda: client, catalog=lambda: hub.catalog(["2001", "2002"]),
+                    executor=Executor(hub, cooldown_s=0))
+    st = Steward(svc, clock=Clock())
+    st.configure(enabled=True)
+    fake_ai.reply({"actions": [
+        {"device": "d1", "prop": "switch.on", "value": False},
+        {"device": "d2", "prop": "switch.on", "value": False},
+    ], "reply": "Turned off switches", "reason": "save energy"})
+
+    res = await st.run_once()
+    assert hub.writes == []
+    assert len(res["pending_confirm"]) == 2
+    assert 'Never touch devices with "risk"' in st.status()["prompt"]

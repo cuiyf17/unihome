@@ -5,6 +5,17 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.2] - 2026-12-13
+
+### Added
+- **Built-in AI Steward System Prompt Viewer (`ai-view.js`, `unihome/ai/steward.py`)**: Add a collapsible viewer for the built-in AI Steward system prompt inside the AI Rules & Audit tab (omitted from diagnostics exports).
+- **One-Click XiaoAI HA Dashboard TTS YAML (`device-view.js`)**: Add a `Copy HA Dashboard YAML` (`复制 HA 仪表盘 YAML`) button in the XiaoAI speaker control panel generating a native zero-polling `input_text` + `script` + Lovelace card configuration for `unihome.intelligent_speaker`.
+
+### Fixed
+- **Xiaomi Multimode Gateway (`gateway_root`) Startup Ping-RTT Race (`unihome/transports/gateway_root/mqtt_bridge.py`)**: Complete a short-timeout warm broker ping (`on_pre_connected`) before signaling ready so initial child-device reads have a valid `link_ms` cap, add cold-start high-latency fast recovery plus isolated spike dampening in `_on_ping_rtt`, retry failed initial pings on short `(0.5s, 1.5s, 3.0s)` backoff, and record clamped `op_rtt` on mesh-group fallback and `call_action`.
+- **Direct RTSP/ONVIF Camera Offline Accuracy & DHCP Sync (`custom_components/unihome/video/manager.py`)**: Mark direct RTSP/ONVIF cameras offline in real time when live stream or still probes fail (preserving the 60s negative still cache), allow throttled background recovery when reachable again, and reconcile MAC-verified DHCP IP changes across all direct camera kinds.
+- **AI Steward Heater & Essential-Load Safety Guard (`unihome/ai/catalog.py`, `steward.py`, `service.py`, `custom_components/unihome/ai/control.py`)**: Infer `heater`, `valve`, and `lock` risk classes from smart switch/plug device names (e.g., `加热器开关`, `取暖器插座`) and enforce panel confirmation in Steward mode for thermal or continuous essential loads (`冰箱`, `鱼缸`, `路由器`, `光猫`, `NAS`, etc.).
+
 ## [0.4.1] - 2026-12-13
 
 ### Fixed

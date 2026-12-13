@@ -61,6 +61,26 @@ _RISK_WORDS: tuple[tuple[str, frozenset[str]], ...] = (
 _NOT_RISKY_SERVICES = frozenset({"physical-controls-locked", "screen-lock", "child-lock",
                                  "indicator-light", "alarm-clock"})
 
+# High-precision device-name patterns for smart switches/plugs controlling hazardous loads
+# (applied only when MIoT kind/services do not already assign a risk class).
+_RISK_NAME_PATTERNS: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = (
+    (
+        RISK_HEATER,
+        ("加热", "取暖", "电暖", "暖风", "暖气", "地暖", "水暖", "电热", "浴霸", "热水器", "热得快", "壁炉"),
+        re.compile(r"\b(?:heater|warmer|radiator|boiler|fireplace)\b", re.IGNORECASE),
+    ),
+    (
+        RISK_VALVE,
+        ("燃气阀", "煤气阀", "水阀", "电磁阀"),
+        re.compile(r"\b(?:gas[- ]?valve|water[- ]?valve)\b", re.IGNORECASE),
+    ),
+    (
+        RISK_LOCK,
+        ("门锁", "指纹锁", "智能锁"),
+        re.compile(r"\b(?:door[- ]?lock|smart[- ]?lock)\b", re.IGNORECASE),
+    ),
+)
+
 # actions never offered to the model on any device
 _UNSAFE_ACTION_WORDS = ("reset", "reboot", "restart", "restore", "unbind", "delete", "format",
                         "upgrade", "firmware", "factory", "erase", "pair", "unpair", "ota")
@@ -87,8 +107,8 @@ def clean_text(v: Any, limit: int = NAME_LEN) -> str:
     return " ".join(s.split())[:limit]
 
 
-def risk_of(kind: str, services: Iterable[str] = ()) -> str | None:
-    """Risk class from the MIoT device type and its service names, or ``None``."""
+def risk_of(kind: str, services: Iterable[str] = (), name: str = "") -> str | None:
+    """Risk class from the MIoT device type, service names, or hazard load name, or ``None``."""
     k = (kind or "").strip().lower()
     names = [k]
     names.extend(
@@ -98,6 +118,12 @@ def risk_of(kind: str, services: Iterable[str] = ()) -> str | None:
         for n in names:
             if n in words:
                 return cls
+    if name:
+        cleaned = clean_text(name, 80)
+        if cleaned:
+            for cls, zh_words, en_re in _RISK_NAME_PATTERNS:
+                if any(w in cleaned for w in zh_words) or en_re.search(cleaned):
+                    return cls
     return None
 
 
@@ -246,7 +272,7 @@ def device_from_spec(
             (writable if p.writable else readonly).append(ap)
     props = tuple((writable + readonly)[:MAX_PROPS_PER_DEVICE])
 
-    risk = risk_of(kind, services)
+    risk = risk_of(kind, services, name)
     actions: list[AiAction] = []
     for svc in spec.services.values():
         for a in svc.actions.values():

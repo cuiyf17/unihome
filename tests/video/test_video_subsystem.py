@@ -1930,6 +1930,123 @@ def test_go2rtc_read_frame_jpeg_reassembles_multichunk_stream_and_rejects_trunca
     asyncio.run(_run())
 
 
+def test_direct_rtsp_camera_flips_offline_on_dial_fail_and_recovers(monkeypatch):
+    from custom_components.unihome.video import manager as vm_mod
+
+    opts: dict[str, Any] = {
+        "video": {
+            "enabled": True,
+            "sources": {
+                "onvif_cam": {
+                    "id": "onvif_cam",
+                    "kind": "rtsp",
+                    "name": "厨房摄像头",
+                    "room": "厨房",
+                    "brand": "TP-Link",
+                    "model": "TL-IPC55AE",
+                    "host": "192.168.1.143",
+                    "port": 554,
+                    "path": "/stream1",
+                    "sub_path": "/stream2",
+                    "mac": "68:77:24:83:2f:d9",
+                    "enabled": True,
+                }
+            },
+            "lock_cameras": {},
+        }
+    }
+    pushed: list[tuple[str, Any]] = []
+    rt = SimpleNamespace(
+        options=opts,
+        option=lambda k, d=None: opts.get(k, d),
+        excluded=set(),
+        _bridged_ha_cache={},
+        _panel_subs=[object()],
+        _has_panel_subs=lambda: True,
+        panel_push=lambda ev, data: pushed.append((ev, data)),
+    )
+    mgr = VideoManager(SimpleNamespace(data={}), SimpleNamespace(options=opts, entry_id="e1"), rt, token_store=MemoryTokenStore())
+    cam = SimpleNamespace(
+        source_id="onvif_cam",
+        entity_id="camera.chu_fang_she_xiang_tou",
+        stream_source=lambda: asyncio.sleep(0, result="rtsp://192.168.1.143:554/stream1"),
+    )
+
+    # Initial unprobed RTSP state reports optimistic online=True.
+    rows0 = mgr.collect_panel_device_rows(allow_recheck=False)
+    assert rows0[0]["online"] is True
+    assert rows0[0]["paths"][0]["available"] is True
+
+    # Dial failure during stream resolve marks the camera offline and pushes live delta.
+    monkeypatch.setattr(vm_mod, "async_probe_rtsp", lambda *_a, **_kw: asyncio.sleep(0, result={"ok": False, "status": 0}))
+
+    async def _run() -> None:
+        urls = await mgr.async_resolve_live_stream(cam, "")
+        assert urls == [
+            "rtsp://192.168.1.143:554/stream1",
+            "rtsp://192.168.1.143:554/stream2",
+        ]
+
+    asyncio.run(_run())
+    rows1 = mgr.collect_panel_device_rows(allow_recheck=False)
+    assert rows1[0]["online"] is False
+    assert rows1[0]["paths"][0]["available"] is False
+    assert pushed[-1][0] == "device" and pushed[-1][1]["online"] is False
+
+    # Recovering port :554 flips the camera back to online=True and pushes again.
+    mgr._record_host_ports("192.168.1.143", {554}, replace_ports=(554,))
+    rows2 = mgr.collect_panel_device_rows(allow_recheck=False)
+    assert rows2[0]["online"] is True
+    assert rows2[0]["paths"][0]["available"] is True
+    assert pushed[-1][0] == "device" and pushed[-1][1]["online"] is True
+
+
+def test_reconcile_saved_sources_updates_mac_matched_rtsp_dhcp_ip():
+    opts: dict[str, Any] = {
+        "video": {
+            "enabled": True,
+            "sources": {
+                "onvif_68_77_24_83_2f_d9": {
+                    "id": "onvif_68_77_24_83_2f_d9",
+                    "kind": "rtsp",
+                    "name": "厨房摄像头",
+                    "brand": "TP-Link",
+                    "model": "TL-IPC55AE",
+                    "host": "192.168.1.143",
+                    "port": 554,
+                    "path": "/stream1",
+                    "mac": "68:77:24:83:2f:d9",
+                    "enabled": True,
+                }
+            },
+            "lock_cameras": {},
+        }
+    }
+    saved: list[dict[str, Any]] = []
+    rt = SimpleNamespace(
+        options=opts,
+        option=lambda k, d=None: opts.get(k, d),
+        excluded=set(),
+        _bridged_ha_cache={},
+    )
+    mgr = VideoManager(SimpleNamespace(data={}), SimpleNamespace(options=opts, entry_id="e1"), rt, token_store=MemoryTokenStore())
+    mgr._save_config = lambda cfg: saved.append(cfg)  # type: ignore[method-assign]
+    mgr._mdns_cache = [
+        {
+            "id": "onvif_68_77_24_83_2f_d9",
+            "kind": "rtsp",
+            "host": "192.168.1.166",
+            "port": 554,
+            "path": "/stream1",
+            "mac": "68:77:24:83:2f:d9",
+            "rtsp_open": True,
+        }
+    ]
+    mgr._reconcile_saved_sources()
+    assert saved
+    assert saved[-1]["sources"]["onvif_68_77_24_83_2f_d9"]["host"] == "192.168.1.166"
+
+
 
 
 

@@ -67,6 +67,30 @@ def test_risk_of(kind, services, want):
     assert risk_of(kind, services) == want
 
 
+@pytest.mark.parametrize("name,want", [
+    ("加热器开关", "heater"),
+    ("取暖器插座", "heater"),
+    ("Space Heater Plug", "heater"),
+    ("鱼缸加热棒", "heater"),
+    ("燃气阀开关", "valve"),
+    ("大门门锁开关", "lock"),
+    ("暖光吸顶灯", None),
+    ("加湿器插座", None),
+    ("Kettle Plug", None),
+    ("Desk Lamp", None),
+])
+def test_risk_of_from_plug_name(name, want):
+    assert risk_of("outlet", ["switch"], name) == want
+
+
+def test_device_from_spec_infers_heater_risk_from_plug_name():
+    from .conftest import _prop, _svc, spec_doc
+
+    plug_spec = parse_spec(spec_doc("outlet", [_svc(2, "switch", [_prop(1, "on", "bool")])]))
+    d = device_from_spec("2001", "加热器开关", plug_spec)
+    assert d.risk == "heater"
+
+
 def test_good_plan(hub):
     cat = hub.catalog()
     plan = validate_plan({"actions": [
