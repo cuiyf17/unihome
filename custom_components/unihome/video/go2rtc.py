@@ -593,7 +593,7 @@ class Go2RtcSupervisor:
                 line = await stream.readline()
                 if not line:
                     break
-                text = line.decode("utf-8", errors="ignore").rstrip()
+                text = scrub_media_url(line.decode("utf-8", errors="ignore").rstrip())
                 if text:
                     self._stderr_tail.append(text)
         except asyncio.CancelledError:
@@ -690,12 +690,12 @@ class Go2RtcSupervisor:
                                 self._schedule_idle_timer()
                                 return self._session, "http://localhost"
                     except Exception as exc:
-                        last_err = str(exc)
+                        last_err = scrub_media_url(str(exc))
                     await asyncio.sleep(0.005)
 
                 if not last_err and self._stderr_tail:
                     last_err = "\n".join(self._stderr_tail).strip()
-                raise HomeAssistantError(f"go2rtc 按需启动失败: {last_err or 'Unix socket timeout'}")
+                raise HomeAssistantError(f"go2rtc 按需启动失败: {scrub_media_url(last_err) or 'Unix socket timeout'}")
             except BaseException:
                 await self._cleanup_process(remove_dir=False)
                 raise
@@ -829,7 +829,12 @@ class UniHomeWebRTCProvider:
         self._get_stream_codecs = get_stream_codecs
         self._sessions: dict[str, _ActiveSession] = {}
         self._inflight_sessions: set[str] = set()
+        self._inflight_streams: dict[str, str] = {}
         self._aborted_sessions: set[str] = set()
+        self._opened_streams: set[str] = set()
+        self._stream_gen: dict[str, int] = {}
+        self._stream_cleaned_gen: dict[str, int] = {}
+        self._pending_teardowns: dict[str, int] = {}
 
     @property
     def domain(self) -> str:
@@ -858,13 +863,62 @@ class UniHomeWebRTCProvider:
             pass
         return True
 
-    async def handle_async_webrtc_cleanup(self, stream_id: str, camera: Camera, ws_client: Any = None) -> None:
+    def _stream_in_use(self, stream_id: str, *, exclude_session_id: str | None = None) -> bool:
+        """Return True while any other active or non-aborted inflight session targets *stream_id*."""
+        if any(
+            sid != exclude_session_id and s.stream_id == stream_id
+            for sid, s in self._sessions.items()
+        ):
+            return True
+        return any(
+            sid != exclude_session_id
+            and st_id == stream_id
+            and sid not in self._aborted_sessions
+            for sid, st_id in self._inflight_streams.items()
+        )
+
+    def _begin_stream_teardown(self, stream_id: str) -> int:
+        gen = self._stream_gen.get(stream_id, 0)
+        self._pending_teardowns[stream_id] = self._pending_teardowns.get(stream_id, 0) + 1
+        return gen
+
+    def _finish_stream_teardown(self, stream_id: str) -> None:
+        rem = self._pending_teardowns.get(stream_id, 0) - 1
+        if rem > 0:
+            self._pending_teardowns[stream_id] = rem
+            return
+        self._pending_teardowns.pop(stream_id, None)
+        if not self._stream_in_use(stream_id) and not any(
+            st_id == stream_id for st_id in self._inflight_streams.values()
+        ):
+            if stream_id in self._stream_cleaned_gen:
+                self._stream_gen[stream_id] = self._stream_cleaned_gen.pop(stream_id) + 1
+
+    async def handle_async_webrtc_cleanup(
+        self,
+        stream_id: str,
+        camera: Camera,
+        ws_client: Any = None,
+        *,
+        session_id: str | None = None,
+        stream_gen: int | None = None,
+    ) -> None:
         if ws_client is not None:
             with contextlib.suppress(Exception):
                 await ws_client.close()
-        still_used = any(s.stream_id == stream_id for s in self._sessions.values())
-        if not still_used:
+        still_used = self._stream_in_use(stream_id, exclude_session_id=session_id)
+        if still_used:
+            return
+        cur_gen = self._stream_gen.get(stream_id, 0) if stream_gen is None else stream_gen
+        if cur_gen != self._stream_gen.get(stream_id, 0):
+            return
+        if self._stream_cleaned_gen.get(stream_id) == cur_gen:
+            return
+        self._stream_cleaned_gen[stream_id] = cur_gen
+        self._opened_streams.discard(stream_id)
+        try:
             await self._supervisor.async_delete_stream(stream_id)
+        finally:
             await self._on_close(camera)
 
     async def async_handle_async_webrtc_offer(
@@ -879,16 +933,39 @@ class UniHomeWebRTCProvider:
         Go2RtcWsClient, Go2RtcAnswer, Go2RtcCandidate, WebRTCOffer, WsError = _get_ws_primitives()
         stream_id = _STREAM_ID_RE.sub("_", str(getattr(camera, "entity_id", "") or f"cam_{id(camera)}"))
 
+        cur_gen = self._stream_gen.get(stream_id, 0)
+        if self._stream_cleaned_gen.get(stream_id) == cur_gen:
+            cur_gen += 1
+            self._stream_gen[stream_id] = cur_gen
+            self._stream_cleaned_gen.pop(stream_id, None)
+        offer_stream_gen = cur_gen
+
         self._supervisor.acquire_stream_ref()
         self._inflight_sessions.add(session_id)
+        self._inflight_streams[session_id] = stream_id
         self._aborted_sessions.discard(session_id)
         acquired_cleanup = True
         resolved_opened = False
         registered_stream = False
+        session_registered = False
         ws_client: Any = None
         prewarm_task: asyncio.Task[tuple[aiohttp.ClientSession, str]] | None = None
         if not getattr(self._supervisor, "running", False) and getattr(self._supervisor, "_binary_override", None) != "":
             prewarm_task = asyncio.create_task(self._supervisor.ensure_started())
+
+        async def _cleanup_if_needed(client: Any = None) -> None:
+            if registered_stream or resolved_opened or stream_id in self._opened_streams:
+                await self.handle_async_webrtc_cleanup(
+                    stream_id,
+                    camera,
+                    client,
+                    session_id=session_id,
+                    stream_gen=offer_stream_gen,
+                )
+            elif client is not None:
+                with contextlib.suppress(Exception):
+                    await client.close()
+
         try:
             sources = await (
                 self._resolve_stream(camera, offer_sdp)
@@ -896,6 +973,8 @@ class UniHomeWebRTCProvider:
                 else self._resolve_stream(camera)
             )
             resolved_opened = bool(sources)
+            if resolved_opened:
+                self._opened_streams.add(stream_id)
             if session_id in self._aborted_sessions:
                 if prewarm_task is not None:
                     if not prewarm_task.done():
@@ -903,8 +982,7 @@ class UniHomeWebRTCProvider:
                     with contextlib.suppress(BaseException):
                         await prewarm_task
                     prewarm_task = None
-                if resolved_opened:
-                    await self._on_close(camera)
+                await _cleanup_if_needed()
                 return
             if not sources:
                 if prewarm_task is not None:
@@ -919,7 +997,7 @@ class UniHomeWebRTCProvider:
             prewarm_task = None
             session, base_url = await (pt if pt is not None else self._supervisor.ensure_started())
             if session_id in self._aborted_sessions:
-                await self._on_close(camera)
+                await _cleanup_if_needed()
                 return
 
             # Omit ffmpeg fallback producers whenever the camera stream codecs already match client capabilities.
@@ -951,6 +1029,9 @@ class UniHomeWebRTCProvider:
             need_opus_fallback = wants_audio and not native_g711_audio
             has_ff_fn = getattr(self._supervisor, "async_has_ffmpeg", None)
             has_ff = await has_ff_fn() if callable(has_ff_fn) else bool(getattr(self._supervisor, "_ffmpeg", None))
+            if session_id in self._aborted_sessions:
+                await _cleanup_if_needed()
+                return
             if (need_opus_fallback or need_h264_fallback) and has_ff:
                 q_id = quote(stream_id, safe="")
                 if need_h264_fallback:
@@ -967,8 +1048,9 @@ class UniHomeWebRTCProvider:
             ):
                 await self._supervisor.async_set_stream(stream_id, reg_sources)
                 registered_stream = True
+                self._opened_streams.add(stream_id)
             if session_id in self._aborted_sessions:
-                await self.handle_async_webrtc_cleanup(stream_id, camera)
+                await _cleanup_if_needed()
                 return
 
             ws_client = Go2RtcWsClient(session, base_url, source=stream_id)
@@ -980,6 +1062,7 @@ class UniHomeWebRTCProvider:
                 pending_candidates=[],
             )
             self._sessions[session_id] = active_sess
+            session_registered = True
             acquired_cleanup = False
 
             blocked_ips = getattr(self._supervisor, "_blocked_webrtc_ips", frozenset())
@@ -1029,29 +1112,45 @@ class UniHomeWebRTCProvider:
             ws_client.subscribe(on_messages)
             config = camera.async_get_webrtc_client_configuration()
             await ws_client.send(WebRTCOffer(offer_sdp, config.configuration.ice_servers))
+        except asyncio.CancelledError:
+            popped = self._sessions.pop(session_id, None)
+            if popped is not None:
+                if popped.flush_task is not None and not popped.flush_task.done():
+                    popped.flush_task.cancel()
+                await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client, session_id=session_id)
+                acquired_cleanup = True
+            elif not session_registered:
+                await _cleanup_if_needed(ws_client)
+            raise
         except HomeAssistantError as err:
             if session_id in self._aborted_sessions:
-                if registered_stream or resolved_opened:
-                    await self.handle_async_webrtc_cleanup(stream_id, camera, ws_client)
+                await _cleanup_if_needed(ws_client)
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
                 if popped.flush_task is not None and not popped.flush_task.done():
                     popped.flush_task.cancel()
-                await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client)
+                await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client, session_id=session_id)
                 acquired_cleanup = True
+            elif not session_registered:
+                await _cleanup_if_needed(ws_client)
+            else:
+                return
             send_message(ErrCls("unihome_webrtc_offer_failed", scrub_media_url(str(err))))
         except Exception as err:
             if session_id in self._aborted_sessions:
-                if registered_stream or resolved_opened:
-                    await self.handle_async_webrtc_cleanup(stream_id, camera, ws_client)
+                await _cleanup_if_needed(ws_client)
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
                 if popped.flush_task is not None and not popped.flush_task.done():
                     popped.flush_task.cancel()
-                await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client)
+                await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client, session_id=session_id)
                 acquired_cleanup = True
+            elif not session_registered:
+                await _cleanup_if_needed(ws_client)
+            else:
+                return
             _LOG.warning("UniHome WebRTC offer failed for %s: %s", getattr(camera, "entity_id", "?"), scrub_media_url(str(err)))
             send_message(ErrCls("unihome_webrtc_offer_failed", scrub_media_url(str(err)) or type(err).__name__))
         finally:
@@ -1061,7 +1160,15 @@ class UniHomeWebRTCProvider:
                 with contextlib.suppress(BaseException):
                     await prewarm_task
             self._inflight_sessions.discard(session_id)
+            self._inflight_streams.pop(session_id, None)
             self._aborted_sessions.discard(session_id)
+            if (
+                self._pending_teardowns.get(stream_id, 0) == 0
+                and not self._stream_in_use(stream_id)
+                and not any(st_id == stream_id for st_id in self._inflight_streams.values())
+                and stream_id in self._stream_cleaned_gen
+            ):
+                self._stream_gen[stream_id] = self._stream_cleaned_gen.pop(stream_id) + 1
             if acquired_cleanup:
                 self._supervisor.release_stream_ref()
 
@@ -1082,24 +1189,34 @@ class UniHomeWebRTCProvider:
     def async_close_session(self, session_id: str) -> None:
         sess = self._sessions.pop(session_id, None)
         if sess is not None:
+            gen = self._begin_stream_teardown(sess.stream_id)
             spawn = getattr(self._hass, "async_create_task", None) or asyncio.create_task
-            spawn(self._async_teardown_session(sess))
+            spawn(self._async_teardown_session(sess, stream_gen=gen))
             return
         if session_id in self._inflight_sessions:
             self._aborted_sessions.add(session_id)
 
-    async def _async_teardown_session(self, sess: _ActiveSession) -> None:
+    async def _async_teardown_session(
+        self,
+        sess: _ActiveSession,
+        *,
+        stream_gen: int | None = None,
+    ) -> None:
+        owns_pending = stream_gen is not None
+        eff_gen = stream_gen if stream_gen is not None else self._begin_stream_teardown(sess.stream_id)
         try:
             if sess.flush_task is not None and not sess.flush_task.done():
                 sess.flush_task.cancel()
-            with contextlib.suppress(Exception):
-                await sess.ws_client.close()
-            # Only drop the producer if no other active WebRTC viewer watches the same camera.
-            still_used = any(s.stream_id == sess.stream_id for s in self._sessions.values())
-            if not still_used:
-                await self._supervisor.async_delete_stream(sess.stream_id)
-                await self._on_close(sess.camera)
+            await self.handle_async_webrtc_cleanup(
+                sess.stream_id,
+                sess.camera,
+                sess.ws_client,
+                session_id=getattr(sess, "session_id", None),
+                stream_gen=eff_gen,
+            )
         finally:
+            if owns_pending or stream_gen is None:
+                self._finish_stream_teardown(sess.stream_id)
             self._supervisor.release_stream_ref()
 
     async def async_close_all_sessions(self) -> None:
@@ -1107,8 +1224,13 @@ class UniHomeWebRTCProvider:
         self._aborted_sessions.update(self._inflight_sessions)
         sessions = list(self._sessions.values())
         self._sessions.clear()
+        self._opened_streams.clear()
         if sessions:
-            await asyncio.gather(*(self._async_teardown_session(sess) for sess in sessions), return_exceptions=True)
+            pairs = [(sess, self._begin_stream_teardown(sess.stream_id)) for sess in sessions]
+            await asyncio.gather(
+                *(self._async_teardown_session(sess, stream_gen=gen) for sess, gen in pairs),
+                return_exceptions=True,
+            )
 
     async def async_register_camera(self, camera: Camera) -> None:
         return

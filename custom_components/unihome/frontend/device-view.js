@@ -182,6 +182,14 @@ const L = {
     sent: "指令已下发",
     spec: "MIoT 规格",
     ms: "毫秒",
+    lg_member_set: "设置",
+    lg_member_set_tip: "打开该成员设备的完整设置",
+    lg_member_missing: "未找到该成员对应的可访问设备，可能已移除或无权限",
+    lg_member_unavail_tag: "设备不存在或无权限",
+    lg_return_group: "返回原灯组",
+    lg_return_editor: "返回灯组管理",
+    lg_return_missing: "原灯组已不存在或无权限访问",
+    lg_selected_other: "已选成员（当前筛选外或未在候选列表）",
   },
   en: {
     tab_control: "Control",
@@ -361,6 +369,14 @@ const L = {
     sent: "Command sent",
     spec: "Spec",
     ms: "ms",
+    lg_member_set: "Settings",
+    lg_member_set_tip: "Open full device settings for this member",
+    lg_member_missing: "Member device not found or not accessible",
+    lg_member_unavail_tag: "Not found / No access",
+    lg_return_group: "Back to Light Group",
+    lg_return_editor: "Back to Group Manager",
+    lg_return_missing: "Original light group no longer exists or is inaccessible",
+    lg_selected_other: "Selected members (outside current filter or candidate list)",
   },
 };
 
@@ -587,13 +603,25 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .dlg-foot{display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px));background:color-mix(in oklab,var(--uh-s1) 96%,var(--uh-s2));border-top:1px solid var(--uh-div);flex:none}
 .prefs-rooms .ios-row{padding:8px 14px}
 .lg-list{max-height:240px;overflow-y:auto;border:1px solid var(--uh-div);border-radius:12px;background:color-mix(in oklab,var(--uh-s0) 76%,var(--uh-s1))}
+.lg-pick-row{display:flex;align-items:center;gap:6px;padding-inline-end:8px;border-bottom:1px solid color-mix(in oklab,var(--uh-div) 70%,transparent)}
+.lg-pick-row:last-child{border-bottom:none}
 .lg-pick{display:flex;align-items:center;gap:10px;padding:8px 12px;cursor:pointer;border-bottom:1px solid color-mix(in oklab,var(--uh-div) 70%,transparent);font-size:13px}
+.lg-pick-row .lg-pick{flex:1;min-width:0;border-bottom:none}
 .lg-pick:last-child{border-bottom:none}
 .lg-pick:hover{background:color-mix(in oklab,var(--dlg-acc) 7%,transparent)}
 .lg-pick input[type=checkbox]{width:17px;height:17px;accent-color:var(--dlg-acc);flex:none;cursor:pointer}
 .lg-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .lg-meta b{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lg-chips{display:flex;flex-wrap:wrap;gap:6px}
+.lg-mem-acts{display:flex;align-items:center;gap:6px;flex:none}
+.lg-set-btn{flex:none;white-space:nowrap}
+.lg-sel-extra{display:grid;gap:6px}
+.dlg-backbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 16px;background:color-mix(in oklab,var(--dlg-acc) 7%,var(--uh-s1));border-bottom:1px solid var(--uh-div);flex:none}
+.dlg-back-btn{max-width:100%;min-width:0;display:inline-flex;align-items:center;gap:4px}
+.dlg-back-btn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lg-back-ic{transform:scaleX(-1);flex:none}
+:dir(rtl) .lg-back-ic{transform:none}
+.dlg-back-eid{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
 @supports (container-type:scroll-state){
   .dlg-body{container-type:scroll-state}
   .dlg-body::before,.dlg-body::after{content:"";display:block;position:sticky;flex:none;height:10px;z-index:2;pointer-events:none;opacity:0;transition:opacity .2s}
@@ -761,6 +789,11 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
   .route-flow{flex-wrap:wrap;gap:6px}
   .route-flow .line{min-width:12px}
   .ios-row-top .spark{display:none}
+  .lg-mem-top{flex-wrap:wrap}
+  .lg-mem-acts{flex:1 0 100%;justify-content:flex-end;flex-wrap:wrap;padding-inline-start:42px}
+  .lg-pick-row{flex-wrap:wrap;padding-bottom:6px}
+  .lg-pick-row .lg-pick{flex:1 1 180px}
+  .lg-pick-row .lg-set-btn{margin-inline-start:auto}
 }
 @media (pointer:coarse){.mi-seg-btn{min-height:38px;padding:7px 14px}}
 @media (prefers-reduced-motion:reduce){dialog.dev-dlg[open],.mi-lamp-orb,.mi-curt-l,.mi-curt-r{transition:none !important;animation:none !important}}
@@ -802,6 +835,7 @@ export function initDialog(dlg, panel) {
   dlg.addEventListener("close", () => {
     stopAllHaWebRtc("dlg:");
     if (panel._s.devDid || panel._s.devCfg) { panel._s.devDid = ""; panel._s.devTab = ""; panel._s.devCfg = 0; }
+    if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
     if (panel._scrim) panel._scrim.hidden = true;
     dlg.classList?.remove("ios-sheet");
     dlg.replaceChildren();
@@ -2594,7 +2628,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     const { main: featMain, sched: featSched, dis: featDisabled } = splitEnts(featEnts);
     const featBody = featMain.length
       ? `<div class="ios-row hint"><small class="muted">${esc(s.cfg_hint)}</small></div>${featMain.map(ctlRow).join("")}`
-      : (!featSched.length && !featDisabled.length && !dispCount ? `<div class="ios-row"><span class="muted" style="font-size:13px">${esc(s.cfg_empty)}</span></div>` : "");
+      : (!featSched.length && !featDisabled.length && !dispCount ? `<div class="ios-row"><span class="muted" style="font-size:13px">${esc(s.cfg_empty)}</span><div class="acts" style="margin-top:4px">${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}${devSetTabCount ? ` (${devSetTabCount})` : ""}`, { cls: "btn sm pri", attrs: 'data-tab="link"' })}${hasControls ? db("tab", `${icon("tune", 14)}${esc(s.tab_control)}`, { attrs: 'data-tab="control"' }) : ""}</div></div>` : "");
     activeBody = `${featBody ? iosGroup(icon("tune", 15), esc(s.cfg_title), featBody) : ""}${schedFold(featSched, "cfg_sched_open")}${disabledFold(featDisabled, "tune", ctlRow, "cfg_dis_open", s.hidden_feat_disabled)}${renderDispBlock(dev, s, esc, icon, isZh, panel)}`;
   } else if (activeTab === "sensors") {
     const sensActive = sensEnts.filter((e) => !e.disabled), sensDisabled = sensEnts.filter((e) => e.disabled);
@@ -2763,6 +2797,15 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   }
 
   const isFav = !!(panel && panel._favs && panel._favs.has(dev.did));
+  const lgRet = d.lg_return && (d.lg_return.devDid || d.lg_return.devCfg) ? d.lg_return : null;
+  const lgBackTitle = lgRet
+    ? (lgRet.devCfg
+        ? `${s.lg_return_editor}${lgRet.label ? ` · ${lgRet.label}` : ""}`
+        : `${s.lg_return_group}${lgRet.label ? ` · ${lgRet.label}` : ""}`)
+    : "";
+  const lgBackBar = lgRet
+    ? `<div class="dlg-backbar"><button type="button" class="btn sm dlg-back-btn" data-a="lazy" data-mod="device" data-fn="lg_return">${icon("chevron-right", 15, "lg-back-ic")}<span>${esc(lgBackTitle)}</span></button>${lgRet.memberEid ? `<small class="dlg-back-eid muted"><code>${esc(lgRet.memberEid)}</code></small>` : ""}</div>`
+    : "";
 
   return `<div class="dlg-shell ${active ? "lit" : ""}" style="--dlg-acc:${accVar}">
     <div class="dlg-grab" aria-hidden="true"></div>
@@ -2779,6 +2822,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       <button type="button" id="uh-dev-fav" class="dlg-fav ${isFav ? "on" : ""}" data-a="fav" data-did="${esc(dev.did)}" aria-pressed="${isFav}" title="${esc(s.fav)}" aria-label="${esc(s.fav)}">${isFav ? icon("check", 17) : icon("plus", 17)}</button>
       <button type="button" class="dlg-close" data-a="dev_close" title="${esc(s.close)}" aria-label="${esc(s.close)}">${icon("close", 18)}</button>
     </div>
+    ${lgBackBar}
     <div class="dev-tabs" role="tablist" aria-label="${esc(dev.name || dev.did)}">
       ${tabs.map(([id, ic, label, cnt]) => {
         const sel = id === activeTab;
@@ -2834,8 +2878,55 @@ function _lightModeCaps(attrs, domain, isZh) {
   return caps;
 }
 
+function _authorizedDevices(panel) {
+  if (Array.isArray(panel?._devs)) return panel._devs;
+  const raw = panel?._s?.devices;
+  return Array.isArray(raw) ? raw.filter((d) => d && !d.excluded) : [];
+}
+
+function _buildLightGroupMemberMap(panel) {
+  const byEid = new Map();
+  for (const dev of _authorizedDevices(panel)) {
+    if (!dev || !dev.did) continue;
+    if (dev.protocol === "light_group" || String(dev.did).startsWith("group.uh_")) continue;
+    for (const ent of dev.entities || []) {
+      const eid = String(ent?.entity_id || "").trim().toLowerCase();
+      if (!eid || byEid.has(eid)) continue;
+      byEid.set(eid, { dev, ent });
+    }
+  }
+  return byEid;
+}
+
+function resolveLightGroupMember(panel, rawEid) {
+  const eid = String(rawEid || "").trim().toLowerCase();
+  if (!eid) return null;
+  const hit = _buildLightGroupMemberMap(panel).get(eid);
+  return hit && hit.dev?.did ? hit : null;
+}
+
+function _formatMemberLabel(ref, st, eid, isZh) {
+  if (!ref) return st?.attributes?.friendly_name || eid;
+  const devName = ref.dev?.name || "";
+  const entClean = ref.ent ? cleanEntName(ref.ent, isZh, devName) : "";
+  if (devName && entClean && entClean !== devName && !["照明开关", "电源开关", "开关", "Light", "light", "Switch", "switch"].includes(entClean)) {
+    return `${devName} · ${entClean}`;
+  }
+  return devName || entClean || eid;
+}
+
+function _cloneLgDraft(src) {
+  const out = {};
+  if (!src || typeof src !== "object") return out;
+  for (const [k, v] of Object.entries(src)) {
+    if (k === "lg_return" || k === "rtc_eid" || k === "rtc_state" || k === "rtc_err") continue;
+    out[k] = Array.isArray(v) ? [...v] : v;
+  }
+  return out;
+}
+
 function collectLightGroupCandidates(panel, isZh = true) {
-  const allDevs = panel?._devs || panel?._s?.devices || [];
+  const allDevs = _authorizedDevices(panel);
   const states = panel?._hass?.states || {};
   const seen = new Set();
   const out = [];
@@ -2873,33 +2964,37 @@ function collectLightGroupCandidates(panel, isZh = true) {
 }
 
 function renderLightGroupMembersControl(dev, panel, esc, icon, isZh) {
+  const s = loc(isZh ? "zh" : "en");
   const eids = Array.isArray(dev.light_group_entities) && dev.light_group_entities.length
     ? dev.light_group_entities
     : (dev.entities?.[0]?.attributes?.entity_id || []);
   if (!Array.isArray(eids) || !eids.length) return "";
-  const allDevs = panel?._devs || panel?._s?.devices || [];
   const states = panel?._hass?.states || {};
-  const byEid = new Map();
-  for (const x of allDevs) {
-    if (x.protocol === "light_group") continue;
-    for (const ent of x.entities || []) {
-      if (ent.entity_id) byEid.set(ent.entity_id, { dev: x, ent });
-    }
-  }
-  const rows = eids.map((eid) => {
-    const ref = byEid.get(eid);
-    const st = states[eid];
+  const byEid = _buildLightGroupMemberMap(panel);
+  const rows = eids.map((rawEid) => {
+    const eid = String(rawEid || "").trim().toLowerCase();
+    const ref = byEid.get(eid) || null;
+    const st = states[eid] || states[rawEid];
     const dom = eid.startsWith("switch.") ? "switch" : "light";
     const isOn = st?.state === "on";
-    const unavail = !st || st.state === "unavailable";
+    const unavail = !st || st.state === "unavailable" || (ref && ref.dev.online === false);
     const br = isOn && st?.attributes?.brightness != null ? ` ${Math.round((st.attributes.brightness / 255) * 100)}%` : "";
-    const label = ref ? ref.dev.name : (st?.attributes?.friendly_name || eid);
-    const subRoom = ref?.dev?.room || "";
-    return `<div class="ios-row"><div class="ios-row-top">
+    const label = _formatMemberLabel(ref, st, eid || rawEid, isZh);
+    const subParts = [];
+    if (ref?.dev?.room) subParts.push(esc(ref.dev.room));
+    if (!ref) subParts.push(`<span class="err">${esc(s.lg_member_unavail_tag)}</span>`);
+    if (!subParts.length || !ref || (ref.dev.entities || []).filter((e) => e.platform === "switch" || e.platform === "light").length > 1) {
+      subParts.push(`<code>${esc(eid || rawEid)}</code>`);
+    }
+    const setAria = `${s.lg_member_set}: ${label}`;
+    return `<div class="ios-row lg-mem-row"><div class="ios-row-top lg-mem-top">
       <div class="ios-ic">${icon("lightbulb", 17, isOn ? "pri" : "muted")}</div>
-      <div class="ios-info"><b>${esc(label)}</b>${subRoom ? `<small>${esc(subRoom)}</small>` : `<small><code>${esc(eid)}</code></small>`}</div>
-      <span class="pill ${unavail ? "err" : (isOn ? "ok" : "")}">${esc(unavail ? (isZh ? "离线" : "Unavailable") : (isOn ? `${isZh ? "已开启" : "On"}${br}` : (isZh ? "已关闭" : "Off")))}</span>
-      <button type="button" class="btn sm ${isOn ? "" : "pri"}" ${unavail ? "disabled" : ""} data-a="svc" data-domain="${dom}" data-svc="${isOn ? "turn_off" : "turn_on"}" data-eid="${esc(eid)}">${esc(isOn ? (isZh ? "关闭" : "Off") : (isZh ? "开启" : "On"))}</button>
+      <div class="ios-info"><b>${esc(label)}</b><small>${subParts.join(" · ")}</small></div>
+      <div class="lg-mem-acts">
+        <span class="pill ${unavail ? "err" : (isOn ? "ok" : "")}">${esc(unavail ? (isZh ? "离线" : "Unavailable") : (isOn ? `${isZh ? "已开启" : "On"}${br}` : (isZh ? "已关闭" : "Off")))}</span>
+        <button type="button" class="btn sm lg-set-btn" data-a="lazy" data-mod="device" data-fn="lg_member_settings" data-eid="${esc(eid || rawEid)}" title="${esc(ref ? s.lg_member_set_tip : s.lg_member_missing)}" aria-label="${esc(setAria)}">${icon("cog-outline", 14)}<span>${esc(s.lg_member_set)}</span></button>
+        <button type="button" class="btn sm ${isOn ? "" : "pri"}" ${unavail ? "disabled" : ""} data-a="svc" data-domain="${dom}" data-svc="${isOn ? "turn_off" : "turn_on"}" data-eid="${esc(eid || rawEid)}">${esc(isOn ? (isZh ? "关闭" : "Off") : (isZh ? "开启" : "On"))}</button>
+      </div>
     </div></div>`;
   }).join("");
   return iosGroup(
@@ -2910,27 +3005,60 @@ function renderLightGroupMembersControl(dev, panel, esc, icon, isZh) {
   );
 }
 
-function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid = "", showCancel = true }) {
-  const selected = new Set(Array.isArray(draft.lg_selected) ? draft.lg_selected : []);
+function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid = "", showCancel = true, panel = null }) {
+  const s = loc(isZh ? "zh" : "en");
+  const selectedList = (Array.isArray(draft.lg_selected) ? draft.lg_selected : []).map((x) => String(x || "").trim().toLowerCase()).filter(Boolean);
+  const selected = new Set(selectedList);
   const filterRoom = String(draft.lg_filter_room || "");
   const allMode = !!draft.lg_all_mode;
   const syncOnOff = !!draft.lg_sync_on_off;
   const hideMembers = !!draft.lg_hide_members;
   const visible = filterRoom ? candidates.filter((c) => c.room === filterRoom) : candidates;
+  const visibleSet = new Set(visible.map((c) => c.entity_id));
+  const candByEid = new Map(candidates.map((c) => [c.entity_id, c]));
+  const byEid = panel ? _buildLightGroupMemberMap(panel) : new Map();
+  const states = panel?._hass?.states || {};
   const roomCounts = new Map();
   for (const c of candidates) {
     if (c.room) roomCounts.set(c.room, (roomCounts.get(c.room) || 0) + 1);
   }
   const candRooms = [...roomCounts.keys()].sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const renderPickRow = (item, chk) => {
+    const eid = item.entity_id;
+    const ref = item.ref !== undefined ? item.ref : (byEid.get(eid) || null);
+    const missing = panel && !ref;
+    const setAria = `${s.lg_member_set}: ${item.name}`;
+    const capsBadge = item.caps && item.caps.length ? `<span class="pill">${esc(item.caps.join("/"))}</span>` : "";
+    const metaSub = `${item.room ? `${esc(item.room)} · ` : ""}${missing ? `<span class="err">${esc(s.lg_member_unavail_tag)}</span> · ` : ""}<code>${esc(eid)}</code>`;
+    return `<div class="lg-pick-row ${chk ? "sel" : ""}">
+      <div class="lg-pick" role="checkbox" aria-checked="${chk}" tabindex="0" data-a="lazy" data-mod="device" data-fn="lg_toggle_ent" data-eid="${esc(eid)}">
+        <input type="checkbox" ${chk ? "checked" : ""} tabindex="-1" style="pointer-events:none">
+        <span class="lg-meta"><b>${esc(item.name)}</b><small class="muted">${metaSub}</small></span>
+        ${capsBadge}
+      </div>
+      ${chk ? `<button type="button" class="btn sm lg-set-btn" data-a="lazy" data-mod="device" data-fn="lg_member_settings" data-eid="${esc(eid)}" title="${esc(missing ? s.lg_member_missing : s.lg_member_set_tip)}" aria-label="${esc(setAria)}">${icon("cog-outline", 14)}<span>${esc(s.lg_member_set)}</span></button>` : ""}
+    </div>`;
+  };
+  const extraSelected = selectedList.filter((eid) => !visibleSet.has(eid)).map((eid) => {
+    const cand = candByEid.get(eid);
+    if (cand) return cand;
+    const ref = byEid.get(eid) || null;
+    const st = states[eid];
+    const dom = eid.startsWith("switch.") ? "switch" : "light";
+    return {
+      entity_id: eid,
+      did: ref?.dev?.did || "",
+      name: _formatMemberLabel(ref, st, eid, isZh),
+      room: String(ref?.dev?.room || "").trim(),
+      caps: ref ? _lightModeCaps(st?.attributes || ref.ent?.attributes || {}, dom, isZh) : [],
+      ref,
+    };
+  });
+  const extraSelHtml = extraSelected.length
+    ? `<div class="lg-sel-extra"><small class="muted">${esc(s.lg_selected_other)} (${extraSelected.length})</small><div class="lg-list">${extraSelected.map((c) => renderPickRow(c, true)).join("")}</div></div>`
+    : "";
   const listHtml = visible.length
-    ? `<div class="lg-list">${visible.map((c) => {
-        const chk = selected.has(c.entity_id);
-        return `<div class="lg-pick" role="checkbox" aria-checked="${chk}" tabindex="0" data-a="lazy" data-mod="device" data-fn="lg_toggle_ent" data-eid="${esc(c.entity_id)}">
-          <input type="checkbox" ${chk ? "checked" : ""} tabindex="-1" style="pointer-events:none">
-          <span class="lg-meta"><b>${esc(c.name)}</b><small class="muted">${c.room ? `${esc(c.room)} · ` : ""}<code>${esc(c.entity_id)}</code></small></span>
-          <span class="pill">${esc(c.caps.join("/"))}</span>
-        </div>`;
-      }).join("")}</div>`
+    ? `<div class="lg-list">${visible.map((c) => renderPickRow(c, selected.has(c.entity_id))).join("")}</div>`
     : `<p class="muted" style="font-size:12.5px;margin:4px 0">${esc(isZh ? "当前筛选下暂无可选灯具或照明开关。" : "No lights or light switches match this filter.")}</p>`;
 
   const filterBtns = candRooms.length
@@ -2965,6 +3093,7 @@ function renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, g
         ${selected.size ? `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_clear_sel">${esc(isZh ? "清空选择" : "Clear")}</button>` : ""}
       </span>
     </div>
+    ${extraSelHtml}
     ${listHtml}
     <div class="acts" style="display:flex;gap:8px;flex-wrap:wrap">
       <button type="button" class="btn sm pri" ${selected.size < 2 || !String(draft.lg_name || "").trim() ? "disabled" : ""} data-a="lazy" data-mod="device" data-fn="lg_save" data-gid="${esc(gid)}">${icon("check", 14)}${esc(gid ? (isZh ? "保存灯组修改" : "Save Group") : (isZh ? "创建并启用灯组" : "Create Light Group"))}</button>
@@ -2995,7 +3124,7 @@ function renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh) {
     return iosGroup(
       icon("lightbulb", 15),
       esc(isZh ? "灯组成员与联动规则" : "Light Group Members & Mode"),
-      renderLightGroupFormBody({ draft: d, candidates, rooms, esc, icon, isZh, gid, showCancel: false }),
+      renderLightGroupFormBody({ draft: d, candidates, rooms, esc, icon, isZh, gid, showCancel: false, panel }),
     );
   }
   const devEids = new Set(
@@ -3058,7 +3187,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
   const quickRoomHtml = quickRooms.length
     ? `<div class="ios-row"><div style="display:grid;gap:6px"><small class="muted">${esc(isZh ? "同房间一键建组：" : "1-click room presets:")}</small><div class="lg-chips">${quickRooms.map(([rm, items]) => `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_room_quick" data-room="${esc(rm)}">${icon("plus", 13)}${esc(rm)} (${items.length})</button>`).join("")}</div></div></div>`
     : "";
-  const lgEditorHtml = draft.lg_editing ? renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid: String(draft.lg_id || ""), showCancel: true }) : "";
+  const lgEditorHtml = draft.lg_editing ? renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid: String(draft.lg_id || ""), showCancel: true, panel }) : "";
   const lgModes = [
     [0, isZh ? "全部灯光" : "All lights"],
     [1, isZh ? "隐藏灯组内单灯" : "Hide grouped lights"],
@@ -3120,6 +3249,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
 function closeDlg(panel) {
   stopAllHaWebRtc("dlg:");
   panel._s.devDid = "";
+  if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
   panel._tsC = null;
   if (panel._closeDlg) panel._closeDlg();
   else if (panel._dlg && panel._dlg.open) panel._dlg.close();
@@ -3498,6 +3628,66 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "lg_filter_room":
       draft.lg_filter_room = ds.room || "";
       return panel._render(1);
+    case "lg_member_settings": {
+      const eid = String(ds.eid || "").trim().toLowerCase();
+      const ref = resolveLightGroupMember(panel, eid);
+      if (!ref || !ref.dev?.did) {
+        panel._toast?.(s.lg_member_missing);
+        return;
+      }
+      const targetDid = ref.dev.did;
+      const fromCfg = !panel._s?.devDid && !!panel._s?.devCfg;
+      const curDid = String(panel._s?.devDid || "");
+      const curDev = curDid ? _authorizedDevices(panel).find((x) => x.did === curDid) : null;
+      const curTab = String(panel._s?.devTab || (curDev ? "control" : ""));
+      const retLabel = fromCfg
+        ? String(draft.lg_name || "").trim()
+        : String(curDev?.name || draft.lg_name || curDid).trim();
+      const retCtx = (fromCfg || curDid)
+        ? {
+            devDid: fromCfg ? "" : curDid,
+            devTab: fromCfg ? "" : curTab,
+            devCfg: fromCfg ? 1 : 0,
+            label: retLabel,
+            memberEid: eid,
+            draft: _cloneLgDraft(draft),
+          }
+        : null;
+      stopAllHaWebRtc("dlg:");
+      if (!panel._s.lazyDraft) panel._s.lazyDraft = {};
+      panel._s.lazyDraft.device = retCtx ? { _did: targetDid, lg_return: retCtx } : { _did: targetDid };
+      panel._s.devCfg = 0;
+      panel._s.devDid = targetDid;
+      panel._s.devTab = "settings";
+      const b = panel._dlg?.querySelector?.(".dlg-body");
+      if (b) b.scrollTop = 0;
+      const ts = panel._dlg?.querySelector?.(".dev-tabs");
+      if (ts) ts.scrollLeft = 0;
+      return panel._render(1);
+    }
+    case "lg_return": {
+      const ret = draft.lg_return;
+      if (!ret || (!ret.devDid && !ret.devCfg)) return;
+      if (!ret.devCfg && ret.devDid) {
+        const exists = _authorizedDevices(panel).some((x) => x.did === ret.devDid);
+        if (!exists) {
+          delete draft.lg_return;
+          panel._toast?.(s.lg_return_missing);
+          return panel._render(1);
+        }
+      }
+      stopAllHaWebRtc("dlg:");
+      if (!panel._s.lazyDraft) panel._s.lazyDraft = {};
+      panel._s.lazyDraft.device = _cloneLgDraft(ret.draft);
+      panel._s.devCfg = ret.devCfg ? 1 : 0;
+      panel._s.devDid = ret.devCfg ? "" : String(ret.devDid || "");
+      panel._s.devTab = ret.devCfg ? "" : String(ret.devTab || "control");
+      const b = panel._dlg?.querySelector?.(".dlg-body");
+      if (b) b.scrollTop = 0;
+      const ts = panel._dlg?.querySelector?.(".dev-tabs");
+      if (ts) ts.scrollLeft = 0;
+      return panel._render(1);
+    }
     case "lg_toggle_ent": {
       const eid = String(ds.eid || "").trim().toLowerCase();
       if (!eid) return;

@@ -548,6 +548,7 @@ class CloudAccountManager:
         self._dev_index_cache: tuple[Any, int, dict[str, dict[str, Any]]] | None = None
         self._cert_exp_cache: tuple[Any, float | None] | None = None
         self._delay_save_armed = False
+        self._dirty_snapshot = False
         self._coalesced_save_task: asyncio.Task[None] | None = None
         self._logged_out_marker = False
         self._closed = False
@@ -583,9 +584,11 @@ class CloudAccountManager:
 
     def _materialize_delayed_save(self) -> dict[str, Any]:
         self._delay_save_armed = False
+        self._dirty_snapshot = False
         if self._logged_out_marker:
             return {"logged_out": True}
-        self._saved_sig = _snapshot_sig(self.data)
+        # Do not mark _saved_sig as confirmed persisted here: HA Store calls data_func
+        # before disk I/O and swallows WriteError internally.
         return self.data
 
     async def _run_coalesced_save(self) -> None:
@@ -597,11 +600,17 @@ class CloudAccountManager:
             if store is None:
                 return
             sig = _snapshot_sig(self.data)
-            if sig == self._saved_sig:
+            if not self._dirty_snapshot and sig == self._saved_sig:
                 return
             await store.async_save(self.data)
             if not self._logged_out_marker:
                 self._saved_sig = sig
+                self._dirty_snapshot = False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._dirty_snapshot = True
+            _LOG.warning("deferred cloud snapshot save failed: %s", type(exc).__name__)
         finally:
             if self._coalesced_save_task is asyncio.current_task():
                 self._coalesced_save_task = None
@@ -611,21 +620,36 @@ class CloudAccountManager:
         if self._logged_out_marker or self._closed:
             return
         was_delay_armed = self._delay_save_armed
-        if self._coalesced_save_task is not None or was_delay_armed or self._saved_sig is None:
-            await self._async_save_snapshot(force=was_delay_armed)
+        was_dirty = self._dirty_snapshot
+        if (
+            self._coalesced_save_task is not None
+            or was_delay_armed
+            or was_dirty
+            or (self._saved_sig is None and bool(self.data))
+        ):
+            await self._async_save_snapshot(force=was_delay_armed or was_dirty)
 
     async def _async_save_snapshot(self, *, force: bool = False, delay_s: float = 0.0) -> None:
         store = getattr(self, "_snap_store", None)
         if store is None or self._logged_out_marker:
             return
         if delay_s > 0.0:
+            if self._delay_save_armed and not force:
+                return
+            if not force and not self._dirty_snapshot and self._saved_sig is not None:
+                if _snapshot_sig(self.data) == self._saved_sig:
+                    return
             self._saved_sig = None
+            self._dirty_snapshot = True
             delay_fn = getattr(store, "async_delay_save", None)
             if callable(delay_fn):
-                if not self._delay_save_armed or force:
+                try:
                     self._delay_save_armed = True
                     delay_fn(self._materialize_delayed_save, delay_s)
-                return
+                    return
+                except Exception as exc:
+                    self._delay_save_armed = False
+                    _LOG.warning("cloud snapshot delay_save arm failed: %s", type(exc).__name__)
             task = self._coalesced_save_task
             if task is None or task.done():
                 with contextlib.suppress(RuntimeError):
@@ -635,10 +659,15 @@ class CloudAccountManager:
                 return
         self._cancel_pending_save()
         sig = _snapshot_sig(self.data)
-        if not force and sig == self._saved_sig:
+        if not force and not self._dirty_snapshot and sig == self._saved_sig:
             return
-        await store.async_save(self.data)
+        try:
+            await store.async_save(self.data)
+        except Exception:
+            self._dirty_snapshot = True
+            raise
         self._saved_sig = sig
+        self._dirty_snapshot = False
 
     async def async_load(self, *, auto_import: bool = True, allow_session: bool = True) -> None:
         self._closed = False
@@ -653,10 +682,12 @@ class CloudAccountManager:
         if logged_out and not raw.get("devices") and not raw.get("user_id") and not raw.get("auth_style"):
             self.data = {}
             self._saved_sig = None
+            self._dirty_snapshot = False
             self._logged_out_marker = True
         else:
             self.data = raw
             self._saved_sig = _snapshot_sig(self.data) if raw else None
+            self._dirty_snapshot = False
             self._logged_out_marker = False
         if not allow_session:
             old, self.api = self.api, None
@@ -864,6 +895,7 @@ class CloudAccountManager:
     async def async_mark_logged_out(self) -> None:
         """Persist explicit opt-out / logout so startup skips xiaomi_home auto-import."""
         self._cancel_pending_save()
+        self._dirty_snapshot = False
         self._logged_out_marker = True
         self._saved_sig = None
         await self._snap_store.async_save({"logged_out": True})
@@ -2570,9 +2602,11 @@ class CloudAccountManager:
         return await self._sync(api, region, **kw)
 
     async def async_close(self) -> None:
-        if self._delay_save_armed or self._coalesced_save_task is not None:
-            with contextlib.suppress(Exception):
+        if self._delay_save_armed or self._coalesced_save_task is not None or self._dirty_snapshot:
+            try:
                 await self.async_flush_snapshot()
+            except Exception as exc:
+                _LOG.warning("cloud snapshot flush on close failed: %s", type(exc).__name__)
         self._closed = True
         self._invalidate_session()
         self._cancel_pending_save()

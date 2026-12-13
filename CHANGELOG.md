@@ -5,6 +5,20 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.3.9] - 2026-12-13
+
+### Added
+- **Direct Settings Access & Return Bar for Light Group Members (`frontend/device-view.js`, `tests/panel/panel_smoke.mjs`)**: Add a per-member `Settings` (`设置`) entry inside light-group member lists and the member-management picker (including cross-room/out-of-filter selected members) so grouped lights remain directly configurable even when hidden in HA, paired with a responsive `Back to Light Group` / `Back to Group Manager` return bar that preserves unsaved light-group drafts without cross-contamination and handles missing/inaccessible members gracefully.
+
+### Fixed
+- **WebRTC Multi-Viewer Lifecycle & Per-Stream Teardown Deduplication (`video/go2rtc.py`)**: Track concurrent in-flight offers per stream and reuse per-stream lifecycle cleanup across early-abort and failure paths so a second viewer aborting during resolve/startup never stops an active or concurrently negotiating viewer's camera stream, while the last viewer failing in `ensure_started` / setup still releases the battery camera; deduplicate `async_delete_stream` and `_on_close` per stream generation across `async_close_all_sessions`, same-tick multi-close, and staggered WebSocket closes without swallowing cleanup errors, and scrub `go2rtc` stderr/error URLs.
+- **Video Unload Writeback Guards & Stale In-Flight Still Isolation (`video/manager.py`)**: Guard manual `async_scan`, background host-port rechecks, shared port probes, and G2H RAM-RTSP auto-heal with stop/epoch checks so in-flight tasks resuming after `async_stop` never write back into caches, options, or HA registries; invalidate and generation-tag in-flight direct camera still fetches on `save_source`, `delete_source`, `refresh_still`, `apply_options`, and `async_stop` so late frames from a previous source path cannot poison the new source cache.
+- **Bounded Direct Still Byte Budget & RTSP Codec Cache Pruning (`video/manager.py`)**: Enforce a total `12 MiB` byte budget (`12` entries, `65s` TTL) on `_direct_still_cache` — cutting worst-case memory from `48 MiB` (`12 × 4 MiB`) to `12 MiB` while keeping 12-camera `512 KiB–1 MiB` TTL rotations cache-hit without thrashing — with consistent byte accounting across insert, replace, expiry, LRU eviction, invalidation, and stop (returning valid oversized frames directly without caching), and convert `_rtsp_codecs_cache` / `_aqara_pro_urls_cache` to bounded LRU caches that actively prune expired entries and scrub credentials from cache keys.
+- **Cloud Snapshot Persistence Deduplication & Retry Accounting (`core/cloud.py`)**: Skip arming redundant delayed snapshot writes when content matches `_saved_sig`, keep `_dirty_snapshot` armed and log warnings when coalesced `async_save` raises so `async_flush_snapshot` / `async_close` retries flushing, and avoid prematurely marking `_saved_sig` as confirmed persisted inside `_materialize_delayed_save` (noting HA `Store` handles `WriteError` internally during background writes).
+
+### Performance
+- **Host-Targeted & Batched Video Panel Row Updates (`video/manager.py`)**: Filter `collect_panel_device_rows` by affected `hosts` (preserving multi-channel cameras on the same host), batch port changes in `async_scan` and `async_build_panel_summary` into a single panel row build per batch instead of rebuilding all rows per host (`O(N²)` -> `O(N)`), and skip row reconstruction when no panel subscribers are active (only evicting stale `_bridged_ha_cache` entries).
+
 ## [0.3.8] - 2026-12-13
 
 ### Added

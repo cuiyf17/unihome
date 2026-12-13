@@ -11,7 +11,7 @@ from custom_components.unihome.core.cloud import CloudAccountManager
 from custom_components.unihome.core.supervisor import ReadScheduler
 from custom_components.unihome.ecosystems.lan_brands import _normalize_brand_discovery
 from custom_components.unihome.runtime import UniHomeRuntime
-from custom_components.unihome.video.go2rtc import UniHomeWebRTCProvider
+from custom_components.unihome.video.go2rtc import UniHomeWebRTCProvider, _ActiveSession
 from custom_components.unihome.video.manager import VideoManager
 from scripts.build_release_zip import minify_js
 from unihome.ble import mesh as meshmod
@@ -213,8 +213,8 @@ async def test_haier_non_lhpa200_uhome_json_executes_locally_and_video_teardown(
         on_close=AsyncMock(),
     )
     ws_cli = SimpleNamespace(close=AsyncMock())
-    sess_mock = SimpleNamespace(flush_task=None, ws_client=ws_cli, stream_id="cam1", camera=SimpleNamespace())
-    prov._sessions["s1"] = sess_mock  # type: ignore[assignment]
+    sess_mock = _ActiveSession(session_id="s1", stream_id="cam1", camera=SimpleNamespace(), ws_client=ws_cli)
+    prov._sessions["s1"] = sess_mock
     await prov.async_close_all_sessions()
     ws_cli.close.assert_awaited_once()
     sup_mock.async_delete_stream.assert_awaited_once_with("cam1")

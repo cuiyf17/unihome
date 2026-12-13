@@ -54,7 +54,12 @@ DEFAULT_VIDEO_OPTIONS: dict[str, Any] = {
 _ALLOWED_KINDS = ("g2h_ram", "aqara_rtsp", "rtsp")
 _DIRECT_STILL_TTL_S = 65.0
 _DIRECT_STILL_MAX_ENTRIES = 12
+# 12 MiB total budget caps worst-case memory (down from 48 MiB for 12 x 4 MiB frames)
+# while holding 12 cameras at 512 KiB-1 MiB each across TTL rotations without thrashing.
+_DIRECT_STILL_MAX_BYTES = 12 * 1024 * 1024
+_RTSP_CODECS_CACHE_MAX_ENTRIES = 128
 _AQARA_PRO_URL_TTL_S = 600.0
+_AQARA_PRO_URL_MAX_ENTRIES = 64
 _PANEL_PORT_CACHE_TTL_S = 10.0
 _HOST_PROBE_CONCURRENCY = 16
 
@@ -252,16 +257,24 @@ class VideoManager:
         self._scan_done = False
         self._scan_lock: asyncio.Lock | None = None
         self._started = False
+        self._stopped = False
+        self._stop_epoch: int = 0
         self._g2h_rtsp_ready_until: dict[str, float] = {}
         self._g2h_activate_locks: dict[str, asyncio.Lock] = {}
-        self._aqara_pro_urls_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
+        self._aqara_pro_urls_cache: OrderedDict[tuple[str, str], tuple[float, list[str]]] = OrderedDict()
         self._direct_still_cache: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
+        self._direct_still_cache_bytes: int = 0
         self._direct_still_inflight: dict[str, asyncio.Task[bytes | None]] = {}
-        self._rtsp_codecs_cache: dict[str, tuple[float, tuple[str, ...], int]] = {}
+        self._direct_still_gen: dict[str, int] = {}
+        self._direct_still_source_sigs: dict[str, tuple[Any, ...]] = {
+            sid: self._direct_source_still_sig(row) for sid, row in cfg["sources"].items()
+        }
+        self._rtsp_codecs_cache: OrderedDict[str, tuple[float, tuple[str, ...], int]] = OrderedDict()
         self._stream_codecs_by_cam: dict[str, tuple[str, ...]] = {}
         self._host_open_ports: dict[str, set[int]] = {}
         self._port_recheck_ts: dict[str, float] = {}
         self._port_recheck_inflight: set[str] = set()
+        self._port_recheck_tasks: dict[str, asyncio.Task[None]] = {}
         self._host_probe_ts: dict[tuple[str, tuple[int, ...]], float] = {}
         self._host_probe_inflight: dict[tuple[str, tuple[int, ...]], asyncio.Task[set[int]]] = {}
         self._host_probe_sem: asyncio.Semaphore | None = None
@@ -272,12 +285,34 @@ class VideoManager:
         self._initial_scan_handle: asyncio.TimerHandle | None = None
         self._initial_scan_task: asyncio.Task[None] | None = None
 
+    @staticmethod
+    def _direct_source_still_sig(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        return (
+            bool(row.get("enabled", True)),
+            str(row.get("kind") or "rtsp"),
+            _norm_host(str(row.get("host") or "")),
+            int(row.get("port") or 0),
+            str(row.get("path") or ""),
+            str(row.get("sub_path") or ""),
+            str(row.get("username") or ""),
+            str(row.get("password") or ""),
+            str(row.get("telnet_user") or "root"),
+        )
+
+    def _is_stopped(self, stop_epoch: int | None = None) -> bool:
+        return (
+            self._stopped
+            or bool(getattr(self.runtime, "_stopped", False))
+            or (stop_epoch is not None and self._stop_epoch != stop_epoch)
+        )
+
     def config(self) -> dict[str, Any]:
         return normalize_video_options(self.runtime.option("video"))
 
     def start(self) -> None:
         if self._started:
             return
+        self._stopped = False
         self._started = True
         self.supervisor.attach_stop_listener()
         self._try_register_provider()
@@ -289,7 +324,7 @@ class VideoManager:
             if loop is not None:
                 def _kick() -> None:
                     self._initial_scan_handle = None
-                    if self._started and not getattr(self.runtime, "_stopped", False):
+                    if self._started and not self._is_stopped():
                         self._initial_scan_task = asyncio.create_task(self._async_initial_scan())
 
                 self._initial_scan_handle = loop.call_later(0.05, _kick)
@@ -324,6 +359,10 @@ class VideoManager:
             _LOG.debug("deferred WebRTC provider registration (%s)", type(err).__name__)
 
     async def async_stop(self) -> None:
+        self._stopped = True
+        self._started = False
+        self._stop_epoch += 1
+        self._config_epoch += 1
         if self._initial_scan_handle is not None:
             self._initial_scan_handle.cancel()
             self._initial_scan_handle = None
@@ -350,52 +389,76 @@ class VideoManager:
         self._g2h_rtsp_ready_until.clear()
         self._g2h_activate_locks.clear()
         self._aqara_pro_urls_cache.clear()
-        self._direct_still_cache.clear()
-        for task in self._direct_still_inflight.values():
+        self._clear_direct_still_cache()
+        for task in list(self._direct_still_inflight.values()):
             if not task.done():
                 task.cancel()
         self._direct_still_inflight.clear()
+        self._direct_still_gen.clear()
+        self._direct_still_source_sigs.clear()
         self._rtsp_codecs_cache.clear()
         self._stream_codecs_by_cam.clear()
         self._host_open_ports.clear()
         self._port_recheck_ts.clear()
+        for task in list(self._port_recheck_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._port_recheck_tasks.clear()
         self._port_recheck_inflight.clear()
-        self._config_epoch += 1
         self._host_probe_ts.clear()
-        for task in self._host_probe_inflight.values():
+        for task in list(self._host_probe_inflight.values()):
             if not task.done():
                 task.cancel()
         self._host_probe_inflight.clear()
         self._host_probe_sem = None
-        for task in self._g2h_auto_heal_tasks.values():
+        for task in list(self._g2h_auto_heal_tasks.values()):
             if not task.done():
                 task.cancel()
         self._g2h_auto_heal_tasks.clear()
         self._g2h_auto_heal_cooldown.clear()
         self._last_reg_sync_sig = None
         self._scan_done = False
-        self._started = False
 
-    def _push_panel_rows_for_host(self, norm_h: str) -> None:
-        rows = self.collect_panel_device_rows(allow_recheck=False)
-        want_dids = {
-            f"video_{sid}"
-            for sid, cfg_row in self.enabled_direct_sources().items()
-            if _norm_host(str(cfg_row.get("host") or "")) == norm_h
-        }
-        if not want_dids:
+    def _has_panel_subscribers(self) -> bool:
+        has_subs_fn = getattr(self.runtime, "_has_panel_subs", None)
+        if callable(has_subs_fn):
+            return bool(has_subs_fn())
+        if hasattr(self.runtime, "_panel_subs"):
+            return bool(getattr(self.runtime, "_panel_subs", None))
+        return callable(getattr(self.runtime, "panel_push", None))
+
+    def _push_panel_rows_for_hosts(self, norm_hosts: set[str] | frozenset[str]) -> None:
+        if self._is_stopped() or not norm_hosts:
+            return
+        want_hosts = {h for h in norm_hosts if h}
+        if not want_hosts:
             return
         bridged_cache = getattr(self.runtime, "_bridged_ha_cache", None)
+        has_cache_dict = isinstance(bridged_cache, dict)
+        has_subs = self._has_panel_subscribers()
+        if not has_subs:
+            if has_cache_dict and bridged_cache:
+                for sid, cfg_row in self.enabled_direct_sources().items():
+                    if _norm_host(str(cfg_row.get("host") or "")) in want_hosts:
+                        bridged_cache.pop(f"video_{sid}", None)
+            return
+        rows = self.collect_panel_device_rows(allow_recheck=False, hosts=want_hosts)
+        if not rows:
+            return
         push_fn = getattr(self.runtime, "panel_push", None)
         for row in rows:
             did = str(row.get("did") or "")
-            if did not in want_dids:
+            if not did:
                 continue
-            if isinstance(bridged_cache, dict):
+            if has_cache_dict:
                 bridged_cache[did] = row
             if callable(push_fn):
                 with contextlib.suppress(Exception):
                     push_fn("device", row)
+
+    def _push_panel_rows_for_host(self, norm_h: str) -> None:
+        if norm_h:
+            self._push_panel_rows_for_hosts({norm_h})
 
     def _record_host_ports(
         self,
@@ -403,10 +466,13 @@ class VideoManager:
         open_ports: set[int],
         *,
         replace_ports: tuple[int, ...] = (),
-    ) -> None:
+        push: bool = True,
+    ) -> bool:
+        if self._is_stopped():
+            return False
         norm_h = _norm_host(host)
         if not norm_h:
-            return
+            return False
         prev = self._host_open_ports.get(norm_h)
         cur = ((set(prev) - set(replace_ports)) if prev is not None else set()) | set(open_ports)
         self._host_open_ports[norm_h] = cur
@@ -415,9 +481,11 @@ class VideoManager:
                 cand["telnet_open"] = 23 in cur
                 cport = int(cand.get("port") or _default_port(str(cand.get("kind") or "rtsp")))
                 cand["rtsp_open"] = cport in cur
-        if prev != cur:
+        changed = prev != cur
+        if changed and push:
             self._push_panel_rows_for_host(norm_h)
         self._maybe_schedule_g2h_auto_heal(norm_h, cur)
+        return changed
 
     async def _async_probe_host_ports_shared(
         self,
@@ -425,7 +493,10 @@ class VideoManager:
         ports: tuple[int, ...],
         *,
         timeout: float = 0.65,
+        push: bool = True,
     ) -> set[int]:
+        if self._is_stopped():
+            return set()
         norm_h = _norm_host(host)
         ptuple = tuple(sorted(set(ports)))
         if not norm_h or not ptuple:
@@ -435,16 +506,19 @@ class VideoManager:
         if inflight is not None and not inflight.done():
             return set(await asyncio.shield(inflight))
         epoch = self._config_epoch
+        stop_epoch = self._stop_epoch
 
         async def _run_probe() -> set[int]:
             if self._host_probe_sem is None:
                 self._host_probe_sem = asyncio.Semaphore(_HOST_PROBE_CONCURRENCY)
             async with self._host_probe_sem:
+                if self._is_stopped(stop_epoch):
+                    return set()
                 found = await async_probe_host_ports(host, ptuple, timeout=timeout)
             open_set = set(found) if isinstance(found, set) else set()
-            if epoch == self._config_epoch and not getattr(self.runtime, "_stopped", False):
+            if epoch == self._config_epoch and not self._is_stopped(stop_epoch):
                 self._host_probe_ts[key] = time.monotonic()
-                self._record_host_ports(norm_h, open_set, replace_ports=ptuple)
+                self._record_host_ports(norm_h, open_set, replace_ports=ptuple, push=push)
             return open_set
 
         task = asyncio.create_task(_run_probe())
@@ -463,7 +537,7 @@ class VideoManager:
         if (
             not self._started
             or self.hass is None
-            or getattr(self.runtime, "_stopped", False)
+            or self._is_stopped()
             or not norm_h
             or 23 not in open_ports
             or 554 in open_ports
@@ -501,10 +575,13 @@ class VideoManager:
         task.add_done_callback(_done)
 
     async def _async_auto_heal_g2h_ram(self, norm_h: str, row: Mapping[str, Any]) -> None:
+        stop_epoch = self._stop_epoch
+        if self._is_stopped(stop_epoch):
+            return
         self._g2h_auto_heal_cooldown[norm_h] = time.monotonic() + 60.0
         lock = self._g2h_activate_locks.setdefault(norm_h, asyncio.Lock())
         async with lock:
-            if getattr(self.runtime, "_stopped", False):
+            if self._is_stopped(stop_epoch):
                 return
             if time.monotonic() < self._g2h_rtsp_ready_until.get(norm_h, 0.0):
                 return
@@ -514,14 +591,17 @@ class VideoManager:
                 user=str(row.get("telnet_user") or "root"),
                 channel=chan,
             )
-            if res.get("ok"):
+            if res.get("ok") and not self._is_stopped(stop_epoch):
                 now = time.monotonic()
                 self._g2h_rtsp_ready_until[norm_h] = now + 120.0
                 self._host_probe_ts[(norm_h, (23, 554))] = now
                 self._record_host_ports(norm_h, {23, 554})
 
     async def _async_recheck_host_ports(self, norm_h: str, port: int) -> None:
+        stop_epoch = self._stop_epoch
         try:
+            if self._is_stopped(stop_epoch):
+                return
             ports = tuple(sorted({23, 554, 8554, port}))
             await self._async_probe_host_ports_shared(norm_h, ports, timeout=0.35)
         finally:
@@ -553,13 +633,22 @@ class VideoManager:
 
     async def async_scan(self, *, timeout: float = 1.6) -> list[dict[str, Any]]:
         """Run active mDNS + TCP :23/:554/:8554 scan and reconcile saved camera metadata."""
+        stop_epoch = self._stop_epoch
+        if self._is_stopped(stop_epoch):
+            return []
         if self._scan_lock is None:
             self._scan_lock = asyncio.Lock()
         async with self._scan_lock:
-            self._mdns_cache = await async_scan_lan_video_candidates(self.hass, timeout=timeout)
+            if self._is_stopped(stop_epoch):
+                return []
+            scanned = await async_scan_lan_video_candidates(self.hass, timeout=timeout)
+            if self._is_stopped(stop_epoch):
+                return []
+            self._mdns_cache = scanned
             self._scan_done = True
             self._reconcile_saved_sources()
             self._sync_direct_registries()
+            changed_hosts: set[str] = set()
             for cand in self._mdns_cache:
                 ch = str(cand.get("host") or "")
                 if not ch:
@@ -569,11 +658,18 @@ class VideoManager:
                     open_p.add(23)
                 if cand.get("rtsp_open"):
                     open_p.add(int(cand.get("port") or _default_port(str(cand.get("kind") or "rtsp"))))
-                self._record_host_ports(ch, open_p, replace_ports=(23, 554, 8554))
+                if self._record_host_ports(ch, open_p, replace_ports=(23, 554, 8554), push=False):
+                    norm_h = _norm_host(ch)
+                    if norm_h:
+                        changed_hosts.add(norm_h)
+            if changed_hosts and not self._is_stopped(stop_epoch):
+                self._push_panel_rows_for_hosts(changed_hosts)
             return list(self._mdns_cache)
 
     def _reconcile_saved_sources(self) -> None:
         """Migrate legacy IP-keyed G2H sources and align saved camera metadata."""
+        if self._is_stopped():
+            return
         orig_cfg = self.config()
         cfg = {**orig_cfg, "sources": dict(orig_cfg["sources"])}
         sources = cfg["sources"]
@@ -696,7 +792,7 @@ class VideoManager:
 
     def _sync_direct_registries(self) -> None:
         """Align HA device names/areas and prune deleted ``video_*`` registry leftovers."""
-        if self.hass is None or getattr(self.runtime, "_stopped", False):
+        if self.hass is None or self._is_stopped():
             return
         cfg = self.config()
         want = self.enabled_direct_sources()
@@ -798,9 +894,23 @@ class VideoManager:
             self._last_reg_sync_sig = None
             _LOG.warning("direct camera registry sync failed", exc_info=True)
 
-    def collect_panel_device_rows(self, *, allow_recheck: bool = True) -> list[dict[str, Any]]:
+    def collect_panel_device_rows(
+        self,
+        *,
+        allow_recheck: bool = True,
+        hosts: set[str] | frozenset[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """Return managed direct cameras formatted as UniHome main ``设备`` rows."""
         want = self.enabled_direct_sources()
+        if hosts is not None:
+            want_hosts = {h for h in hosts if h}
+            if not want_hosts:
+                return []
+            want = {
+                sid: row
+                for sid, row in want.items()
+                if _norm_host(str(row.get("host") or "")) in want_hosts
+            }
         if not want:
             return []
         dreg = ereg = areg = None
@@ -859,6 +969,7 @@ class VideoManager:
                 path_lbl = "RTSP 直通"
             if (
                 allow_recheck
+                and not self._is_stopped()
                 and kind in ("g2h_ram", "aqara_rtsp")
                 and norm_h
                 and (live_ports is None or not (rtsp_open or telnet_open))
@@ -868,8 +979,21 @@ class VideoManager:
             ):
                 self._port_recheck_ts[norm_h] = now
                 self._port_recheck_inflight.add(norm_h)
-                with contextlib.suppress(Exception):
-                    spawn(self._async_recheck_host_ports(norm_h, cfg_port))
+                try:
+                    task = spawn(self._async_recheck_host_ports(norm_h, cfg_port))
+                except Exception:
+                    self._port_recheck_inflight.discard(norm_h)
+                else:
+                    if isinstance(task, asyncio.Task):
+                        self._port_recheck_tasks[norm_h] = task
+
+                        def _recheck_done(done_task: asyncio.Task[None], _nh: str = norm_h) -> None:
+                            if self._port_recheck_tasks.get(_nh) is done_task:
+                                self._port_recheck_tasks.pop(_nh, None)
+                            if not done_task.cancelled():
+                                done_task.exception()
+
+                        task.add_done_callback(_recheck_done)
             ir_eid = ""
             if kind == "g2h_ram":
                 ir_sw = self._ir_switches.get(sid)
@@ -943,6 +1067,18 @@ class VideoManager:
         self._config_epoch += 1
         self._host_probe_ts.clear()
         cfg = self.config()
+        new_sigs = {
+            sid: self._direct_source_still_sig(row) for sid, row in cfg["sources"].items()
+        }
+        prev_sigs = self._direct_still_source_sigs
+        if not cfg["enabled"]:
+            for sid in set(self._direct_still_cache) | set(self._direct_still_inflight) | set(prev_sigs):
+                self._invalidate_direct_still(sid)
+        else:
+            for sid in set(prev_sigs) | set(new_sigs) | set(self._direct_still_cache) | set(self._direct_still_inflight):
+                if prev_sigs.get(sid) != new_sigs.get(sid):
+                    self._invalidate_direct_still(sid)
+        self._direct_still_source_sigs = new_sigs
         self.supervisor.idle_ttl_s = float(cfg["idle_ttl_s"])
         self.sync_direct_cameras()
 
@@ -1069,13 +1205,13 @@ class VideoManager:
         if 23 not in open_p:
             raise HomeAssistantError(f"G2H ({host}) 尚未开启 Telnet (:23)")
         res = await async_set_g2h_ir_led(host, enabled, user=str(row.get("telnet_user") or "root"))
-        if res.get("ok"):
+        if res.get("ok") and not self._is_stopped():
             ir_on = bool(res.get("ir_on"))
             self._ir_state_by_sid[sid] = ir_on
             sw = self._ir_switches.get(sid)
             if sw is not None and callable(getattr(sw, "set_cached_state", None)):
                 sw.set_cached_state(ir_on)
-            self._record_host_ports(host, {23})
+            self._record_host_ports(host, {23}, push=False)
             self._push_panel_rows_for_host(host)
         return res
 
@@ -1107,10 +1243,45 @@ class VideoManager:
     def get_last_stream_codecs(self, camera: Any) -> tuple[str, ...]:
         return self._stream_codecs_by_cam.get(self._cam_cache_key(camera), ())
 
+    def _prune_rtsp_codecs_cache(self, now: float) -> None:
+        for key, (exp, _codecs, _status) in list(self._rtsp_codecs_cache.items()):
+            if now >= exp:
+                self._rtsp_codecs_cache.pop(key, None)
+
+    def _cache_rtsp_codecs(
+        self,
+        cache_key: str,
+        exp: float,
+        codecs: tuple[str, ...],
+        status: int,
+        now: float,
+    ) -> None:
+        self._prune_rtsp_codecs_cache(now)
+        self._rtsp_codecs_cache.pop(cache_key, None)
+        while len(self._rtsp_codecs_cache) >= _RTSP_CODECS_CACHE_MAX_ENTRIES:
+            self._rtsp_codecs_cache.popitem(last=False)
+        self._rtsp_codecs_cache[cache_key] = (exp, codecs, status)
+
+    def _prune_aqara_pro_urls_cache(self, now: float) -> None:
+        for key, (exp, _urls) in list(self._aqara_pro_urls_cache.items()):
+            if now >= exp:
+                self._aqara_pro_urls_cache.pop(key, None)
+
+    def _cache_aqara_pro_urls(self, key: tuple[str, str], urls: list[str], now: float) -> None:
+        self._prune_aqara_pro_urls_cache(now)
+        self._aqara_pro_urls_cache.pop(key, None)
+        while len(self._aqara_pro_urls_cache) >= _AQARA_PRO_URL_MAX_ENTRIES:
+            self._aqara_pro_urls_cache.popitem(last=False)
+        self._aqara_pro_urls_cache[key] = (now + _AQARA_PRO_URL_TTL_S, list(urls))
+
     async def _async_get_rtsp_codecs(self, url: str) -> tuple[tuple[str, ...], int]:
         now = time.monotonic()
-        cached = self._rtsp_codecs_cache.get(url)
+        stop_epoch = self._stop_epoch
+        self._prune_rtsp_codecs_cache(now)
+        cache_key = scrub_media_url(url)
+        cached = self._rtsp_codecs_cache.get(cache_key)
         if cached is not None and now < cached[0]:
+            self._rtsp_codecs_cache.move_to_end(cache_key)
             return cached[1], cached[2]
         with contextlib.suppress(Exception):
             res = await async_probe_rtsp(url, timeout=1.0, method="DESCRIBE")
@@ -1118,7 +1289,9 @@ class VideoManager:
             if res.get("ok"):
                 codecs = tuple(str(c).upper() for c in (res.get("codecs") or ()))
                 ttl = 600.0 if codecs else 60.0
-                self._rtsp_codecs_cache[url] = (now + ttl, codecs, status)
+                if not self._is_stopped(stop_epoch):
+                    done_now = time.monotonic()
+                    self._cache_rtsp_codecs(cache_key, done_now + ttl, codecs, status, done_now)
                 return codecs, status
             return (), status
         return (), 0
@@ -1188,8 +1361,11 @@ class VideoManager:
                     self._stream_codecs_by_cam[cam_key] = tuple(str(c).upper() for c in (probe.get("codecs") or ()))
                     return urls
             cache_key = (host, chan)
+            now_pro = time.monotonic()
+            self._prune_aqara_pro_urls_cache(now_pro)
             cached_pro = self._aqara_pro_urls_cache.get(cache_key)
-            if cached_pro is not None and time.monotonic() < cached_pro[0]:
+            if cached_pro is not None and now_pro < cached_pro[0]:
+                self._aqara_pro_urls_cache.move_to_end(cache_key)
                 self._stream_codecs_by_cam[cam_key] = ("H264", "PCMA")
                 return list(cached_pro[1])
             open_p = await self._async_probe_ports_resilient(host, (23,))
@@ -1200,9 +1376,10 @@ class VideoManager:
                     channel=chan,
                 )
                 if urls:
-                    self._aqara_pro_urls_cache[cache_key] = (time.monotonic() + _AQARA_PRO_URL_TTL_S, list(urls))
-                    self._record_host_ports(host, {23, port})
-                    self._stream_codecs_by_cam[cam_key] = ("H264", "PCMA")
+                    if not self._is_stopped():
+                        self._cache_aqara_pro_urls(cache_key, urls, time.monotonic())
+                        self._record_host_ports(host, {23, port})
+                        self._stream_codecs_by_cam[cam_key] = ("H264", "PCMA")
                     return urls
             raise HomeAssistantError(
                 f"G2H Pro ({host}) 机身 8554 端口使用系统动态密钥（Aqara App 不显示该密码）；为 G2H Pro 开启 Telnet (:23) 后无需填密码即可自动读取密钥无损直通，HomeKit 不受影响"
@@ -1282,19 +1459,70 @@ class VideoManager:
     async def async_get_xiaomi_still(self, did: str, model: str) -> bytes | None:
         return await self.xiaomi.async_get_cloud_event_still(did, model)
 
+    def _drop_direct_still(self, source_id: str) -> None:
+        popped = self._direct_still_cache.pop(source_id, None)
+        if popped is not None:
+            self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(popped[0]))
+
+    def _clear_direct_still_cache(self) -> None:
+        self._direct_still_cache.clear()
+        self._direct_still_cache_bytes = 0
+
+    def _invalidate_direct_still(self, source_id: str, *, cancel_inflight: bool = True) -> None:
+        if not source_id:
+            return
+        self._direct_still_gen[source_id] = self._direct_still_gen.get(source_id, 0) + 1
+        self._drop_direct_still(source_id)
+        task = self._direct_still_inflight.pop(source_id, None)
+        if cancel_inflight and task is not None and not task.done():
+            task.cancel()
+
     def _prune_direct_still_cache(self, now: float) -> None:
-        for k, (_data, ts) in list(self._direct_still_cache.items()):
+        for k, (data, ts) in list(self._direct_still_cache.items()):
             if (now - ts) >= _DIRECT_STILL_TTL_S:
                 self._direct_still_cache.pop(k, None)
+                self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(data))
 
     def _cache_direct_still(self, source_id: str, data: bytes, now: float) -> None:
         self._prune_direct_still_cache(now)
-        self._direct_still_cache.pop(source_id, None)
-        while len(self._direct_still_cache) >= _DIRECT_STILL_MAX_ENTRIES:
-            self._direct_still_cache.popitem(last=False)
+        self._drop_direct_still(source_id)
+        data_len = len(data)
+        if data_len <= 0 or data_len > _DIRECT_STILL_MAX_BYTES:
+            return
+        while self._direct_still_cache and (
+            len(self._direct_still_cache) >= _DIRECT_STILL_MAX_ENTRIES
+            or (self._direct_still_cache_bytes + data_len > _DIRECT_STILL_MAX_BYTES)
+        ):
+            _, (evicted, _) = self._direct_still_cache.popitem(last=False)
+            self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(evicted))
         self._direct_still_cache[source_id] = (data, now)
+        self._direct_still_cache_bytes += data_len
 
-    async def _async_fetch_direct_still(self, source_id: str, row: Mapping[str, Any]) -> bytes | None:
+    def _direct_still_result_valid(
+        self,
+        source_id: str,
+        *,
+        stop_epoch: int | None,
+        gen: int | None,
+    ) -> bool:
+        if self._is_stopped(stop_epoch):
+            return False
+        if gen is not None and self._direct_still_gen.get(source_id, 0) != gen:
+            return False
+        return source_id in self.enabled_direct_sources()
+
+    async def _async_fetch_direct_still(
+        self,
+        source_id: str,
+        row: Mapping[str, Any],
+        *,
+        stop_epoch: int | None = None,
+        gen: int | None = None,
+    ) -> bytes | None:
+        if stop_epoch is None:
+            stop_epoch = self._stop_epoch
+        if gen is None:
+            gen = self._direct_still_gen.get(source_id, 0)
         ent = self._direct_entities.get(source_id)
         eid = str(getattr(ent, "entity_id", "") or "")
         if eid:
@@ -1303,7 +1531,8 @@ class VideoManager:
             if callable(live_fn):
                 live_data = await live_fn(live_stream_id)
                 if live_data:
-                    self._cache_direct_still(source_id, live_data, time.monotonic())
+                    if self._direct_still_result_valid(source_id, stop_epoch=stop_epoch, gen=gen):
+                        self._cache_direct_still(source_id, live_data, time.monotonic())
                     return live_data
         kind = str(row.get("kind") or "rtsp")
         host = str(row.get("host") or "")
@@ -1312,25 +1541,25 @@ class VideoManager:
         if kind == "aqara_rtsp" and not (row.get("username") or row.get("password")):
             norm_h = _norm_host(host)
             pro_chan = chan.lstrip("/") or "1080p"
+            now_pro = time.monotonic()
+            self._prune_aqara_pro_urls_cache(now_pro)
             cached_pro = self._aqara_pro_urls_cache.get((norm_h, pro_chan))
-            if cached_pro is not None and time.monotonic() < cached_pro[0]:
+            if cached_pro is not None and now_pro < cached_pro[0]:
+                self._aqara_pro_urls_cache.move_to_end((norm_h, pro_chan))
                 urls = list(cached_pro[1])
             else:
                 open_p = await self._async_probe_ports_resilient(
                     norm_h, (23,), first_timeout=0.5, retry_timeout=0.9
                 )
-                if 23 in open_p:
+                if 23 in open_p and not self._is_stopped(stop_epoch):
                     with contextlib.suppress(Exception):
                         urls = await async_fetch_aqara_pro_rtsp_urls(
                             norm_h,
                             user=str(row.get("telnet_user") or "root"),
                             channel=pro_chan,
                         )
-                        if urls:
-                            self._aqara_pro_urls_cache[(norm_h, pro_chan)] = (
-                                time.monotonic() + _AQARA_PRO_URL_TTL_S,
-                                list(urls),
-                            )
+                        if urls and not self._is_stopped(stop_epoch):
+                            self._cache_aqara_pro_urls((norm_h, pro_chan), urls, time.monotonic())
         if not urls:
             # Quick preflight check avoids blocking if a camera is unreachable or lacks credentials.
             probe = await async_probe_rtsp(
@@ -1347,14 +1576,16 @@ class VideoManager:
             if not probe.get("ok"):
                 return None
             urls = self.build_source_stream_urls(row)
-        if not urls:
+        if not urls or self._is_stopped(stop_epoch):
             return None
         data = await self.supervisor.async_get_snapshot(f"still_{source_id}", urls)
-        if data:
+        if data and self._direct_still_result_valid(source_id, stop_epoch=stop_epoch, gen=gen):
             self._cache_direct_still(source_id, data, time.monotonic())
         return data
 
     async def async_get_direct_still(self, source_id: str) -> bytes | None:
+        if self._is_stopped():
+            return None
         row = self.enabled_direct_sources().get(source_id)
         if not row:
             return None
@@ -1365,9 +1596,13 @@ class VideoManager:
             self._direct_still_cache.move_to_end(source_id)
             return cached[0]
         inflight = self._direct_still_inflight.get(source_id)
-        if inflight is not None:
+        if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
-        task = asyncio.create_task(self._async_fetch_direct_still(source_id, row))
+        stop_epoch = self._stop_epoch
+        gen = self._direct_still_gen.get(source_id, 0)
+        task = asyncio.create_task(
+            self._async_fetch_direct_still(source_id, row, stop_epoch=stop_epoch, gen=gen)
+        )
         self._direct_still_inflight[source_id] = task
 
         def _cleanup_inflight(done_task: asyncio.Task[bytes | None]) -> None:
@@ -1527,15 +1762,29 @@ class VideoManager:
                 to_probe.append((norm_h, ptuple))
 
         if to_probe:
+            prev_ports = {
+                nh: (set(self._host_open_ports[nh]) if nh in self._host_open_ports else None)
+                for nh, _pt in to_probe
+            }
             checks = await asyncio.gather(
                 *(
-                    self._async_probe_host_ports_shared(raw_host_by_norm[nh], pt, timeout=0.65)
+                    self._async_probe_host_ports_shared(
+                        raw_host_by_norm[nh],
+                        pt,
+                        timeout=0.65,
+                        push=False,
+                    )
                     for nh, pt in to_probe
                 ),
                 return_exceptions=True,
             )
+            changed_hosts: set[str] = set()
             for (nh, _pt), chk in zip(to_probe, checks, strict=True):
                 ports_by_host[nh] = set(chk) if isinstance(chk, set) else set()
+                if nh in self._host_open_ports and prev_ports.get(nh) != self._host_open_ports.get(nh):
+                    changed_hosts.add(nh)
+            if changed_hosts:
+                self._push_panel_rows_for_hosts(changed_hosts)
 
         for item in merged.values():
             open_p = ports_by_host.get(_norm_host(str(item.get("host") or "")), set())
@@ -1587,7 +1836,7 @@ class VideoManager:
                 raise ValueError("entity_id is required")
             for dsid, ent in self._direct_entities.items():
                 if getattr(ent, "entity_id", "") == cam_eid:
-                    self._direct_still_cache.pop(dsid, None)
+                    self._invalidate_direct_still(dsid)
             inval_did = False
             if self.hass is not None:
                 with contextlib.suppress(Exception):
@@ -1597,7 +1846,7 @@ class VideoManager:
                     reg_e = ereg.async_get(cam_eid)
                     uid = str(getattr(reg_e, "unique_id", "") or "")
                     if uid.startswith("unihome_video_"):
-                        self._direct_still_cache.pop(uid.removeprefix("unihome_video_"), None)
+                        self._invalidate_direct_still(uid.removeprefix("unihome_video_"))
                     dev_id = getattr(reg_e, "device_id", None) if reg_e is not None else None
                     if dev_id:
                         dev = dr.async_get(self.hass).async_get(dev_id)
@@ -1674,7 +1923,7 @@ class VideoManager:
             sid = str(raw_cfg.get("id") or "").strip()
             if not sid:
                 raise ValueError("source id is required")
-            self._direct_still_cache.pop(sid, None)
+            self._invalidate_direct_still(sid)
             if sid in sources:
                 sources.pop(sid, None)
                 cfg["sources"] = sources
@@ -1720,7 +1969,7 @@ class VideoManager:
                 final_pw = str(existing.get("password") or cand.get("password") or "")
             else:
                 final_pw = raw_pw
-            self._direct_still_cache.pop(sid, None)
+            self._invalidate_direct_still(sid)
             merged = normalize_video_options({
                 **cfg,
                 "sources": {
@@ -1781,7 +2030,7 @@ class VideoManager:
             if not host:
                 raise ValueError("未找到 G2H 局域网地址")
             if sid:
-                self._direct_still_cache.pop(sid, None)
+                self._invalidate_direct_still(sid)
             if action == "g2h_enable":
                 chan = str(raw_cfg.get("path") or existing.get("path") or "/14").lstrip("/") or "14"
                 res = await async_enable_g2h_ram_rtsp(

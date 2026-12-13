@@ -1807,6 +1807,235 @@ try {
     el._onChange({ target: { dataset: { bind: "lazy.device.lg_hide_members" }, type: "checkbox", checked: true } });
     await Dev.handleAction({ fn: "lg_save", ds: {}, panel: el });
     assert.ok(lgWsCalls.some((m) => m.type === "unihome/light_group_save" && m.entities.length === 3 && m.sync_on_off === true && m.hide_members === true));
+
+    // Light Group sub-member settings navigation, exact entity_id->did mapping, draft return, offline/missing/unauthorized, zh/en & narrow CSS
+    const svcCalls = [];
+    const origCallService = hass.callService;
+    hass.callService = async (...args) => { svcCalls.push(args); return {}; };
+    try {
+      hass.states["light.study_offline"] = { state: "unavailable", attributes: { friendly_name: "离线灯带" } };
+      hass.states["switch.hall_1"] = { state: "off", attributes: { friendly_name: "走廊左键" } };
+      hass.states["switch.hall_2"] = { state: "on", attributes: { friendly_name: "走廊筒灯键" } };
+      hass.states["switch.bed_1"] = { state: "off", attributes: { friendly_name: "卧室主键" } };
+      hass.states["light.excluded_secret"] = { state: "on", attributes: { friendly_name: "已排除灯" } };
+      const richLgDevs = [
+        {
+          did: "l_s1", name: "书房射灯1", room: "书房", model: "lemesh.light.wy0c15", protocol: "cloud_http", online: true, paths: [],
+          entities: [
+            { entity_id: "light.study_s1", platform: "light", name: "书房射灯1", primary: true },
+            { entity_id: "switch.study_s1_night", platform: "switch", name: "夜灯模式", entity_category: "config" },
+            { entity_id: "select.study_s1_power_on", platform: "select", key: "power_on_state", name: "上电默认状态", entity_category: "config", options: ["default", "on", "off"] },
+          ],
+        },
+        {
+          did: "l_offline", name: "书房离线灯带", room: "书房", model: "yeelink.light.strip6", protocol: "miio_lan", online: false, paths: [],
+          entities: [
+            { entity_id: "light.study_offline", platform: "light", name: "书房离线灯带", primary: true },
+            { entity_id: "switch.study_offline_flex", platform: "switch", key: "flex_switch", name: "凌动开关", entity_category: "config" },
+          ],
+        },
+        {
+          did: "sw_bed_2g", name: "卧室双键开关", room: "走廊", model: "lumi.switch.b2nacn02", protocol: "mesh", online: true, paths: [],
+          entities: [
+            { entity_id: "switch.bed_1", platform: "switch", name: "卧室主灯", primary: true },
+            { entity_id: "switch.bed_2", platform: "switch", name: "卧室辅助灯", primary: true },
+          ],
+        },
+        {
+          did: "sw_hall_3g", name: "走廊三键开关", room: "走廊", model: "lumi.switch.b3nacn01", protocol: "mesh", online: true, paths: [],
+          entities: [
+            { entity_id: "switch.hall_1", platform: "switch", name: "左键灯", primary: true },
+            { entity_id: "switch.hall_2", platform: "switch", name: "中键筒灯", primary: true },
+            { entity_id: "switch.hall_3", platform: "switch", name: "右键灯", primary: true },
+            { entity_id: "switch.hall_led", platform: "switch", key: "indicator_light", name: "指示灯", entity_category: "config" },
+          ],
+        },
+        {
+          did: "l_excluded", name: "隐藏排除灯", room: "书房", model: "yeelink.light.lamp4", protocol: "cloud_http", online: true, excluded: true, paths: [],
+          entities: [{ entity_id: "light.excluded_secret", platform: "light", name: "隐藏排除灯", primary: true }],
+        },
+        {
+          did: "l_desk", name: "右台灯", room: "书房", model: "yeelink.light.mbulb3", protocol: "cloud_http", online: true, paths: [],
+          entities: [{ entity_id: "light.study_desk", platform: "light", name: "右台灯", primary: true }],
+        },
+        {
+          did: "group.uh_study_mix", name: "书房联动灯组", room: "书房", model: "unihome.light.group", protocol: "light_group", category: "light", online: true,
+          paths: [{ name: "light_group", kind: "local", available: true }],
+          // Deliberately mismatched group_members order to ensure entity_id mapping never uses fallback index
+          group_members: ["sw_bed_2g", "l_s1"],
+          light_group_id: "study_mix",
+          light_group_entities: ["light.study_s1", "light.study_offline", "switch.hall_2", "light.ghost_missing", "light.excluded_secret"],
+          light_group_hide_members: true,
+          entities: [{ entity_id: "light.uh_study_mix", platform: "light", name: "书房联动灯组", primary: true, attributes: { entity_id: ["light.study_s1", "light.study_offline", "switch.hall_2", "light.ghost_missing", "light.excluded_secret"] } }],
+        },
+      ];
+      const grpDev = richLgDevs[6];
+      el._setDevices({ devices: richLgDevs, rooms: ["书房", "走廊"] });
+      Object.assign(el._s, { home: "", room: "", page: "devices", q: "", loc: "", cat: "", online: "" });
+
+      // Test both lg=1 (hide member lights) and lg=2 (light groups only) + hs=1 (hide switches)
+      for (const lgMode of [1, 2]) {
+        el._setDevPrefs({ dh: "", lg: lgMode, hs: 1, ro: [] });
+        const visDids = el._filteredDevices().map((x) => x.did);
+        assert.ok(visDids.includes("group.uh_study_mix"), `group visible when lg=${lgMode}`);
+        assert.ok(!visDids.includes("l_s1") && !visDids.includes("l_offline") && !visDids.includes("sw_hall_3g"), `members hidden in list when lg=${lgMode}`);
+
+        el._s.devCfg = 0;
+        el._s.devDid = grpDev.did;
+        el._s.devTab = "control";
+        el._s.lazyDraft.device = {};
+
+        // 1) Group control tab renders Settings button for every member (including offline), and offline keeps Settings enabled while toggle is disabled
+        const ctrlZh = Dev.renderDeviceDialog({
+          dev: grpDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+          localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+          lang: "zh", tab: "control", draft: el._s.lazyDraft.device, busy: new Set(),
+        });
+        assert.match(ctrlZh, /data-fn="lg_member_settings" data-eid="light\.study_s1"/);
+        assert.match(ctrlZh, /data-fn="lg_member_settings" data-eid="light\.study_offline"/);
+        assert.match(ctrlZh, /data-fn="lg_member_settings" data-eid="switch\.hall_2"/);
+        assert.match(ctrlZh, /走廊三键开关 · 中键筒灯/);
+        // Offline member: Settings button has no disabled attribute, toggle button IS disabled
+        assert.doesNotMatch(ctrlZh, /disabled[^>]*data-fn="lg_member_settings" data-eid="light\.study_offline"/);
+        assert.match(ctrlZh, /disabled[^>]*data-a="svc" data-domain="light" data-svc="turn_on" data-eid="light\.study_offline"/);
+        // English rendering
+        const ctrlEn = Dev.renderDeviceDialog({
+          dev: grpDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+          localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+          lang: "en", tab: "control", draft: el._s.lazyDraft.device, busy: new Set(),
+        });
+        assert.match(ctrlEn, />Settings</);
+        assert.match(ctrlEn, /Not found \/ No access/);
+
+        // 2) Click Settings on multi-gang switch member -> lands directly on sw_hall_3g settings (NOT sw_bed_2g), no toggle service called, lg/hide_members unchanged
+        const prevSvcLen = svcCalls.length;
+        await Dev.handleAction({ fn: "lg_member_settings", ds: { eid: "switch.hall_2" }, panel: el });
+        assert.equal(svcCalls.length, prevSvcLen, "opening member settings must not trigger light/switch toggle");
+        assert.equal(el._s.devDid, "sw_hall_3g", "multi-gang switch entity_id must map to exact device did");
+        assert.equal(el._s.devTab, "settings", "must land directly on member settings tab");
+        assert.equal(el._dp.lg, lgMode, "lg display preference must remain unchanged");
+        assert.equal(grpDev.light_group_hide_members, true, "group hide_members preference must remain unchanged");
+
+        // Member dialog renders return bar + can visit settings, link, and control tabs while keeping return bar
+        for (const memTab of ["settings", "link", "control"]) {
+          await Dev.handleAction({ fn: "tab", ds: { tab: memTab }, panel: el });
+          assert.equal(el._s.devTab, memTab);
+          const memHtmlZh = Dev.renderDeviceDialog({
+            dev: richLgDevs[3], panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+            localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+            lang: "zh", tab: el._s.devTab, draft: el._s.lazyDraft.device, busy: new Set(),
+          });
+          assert.match(memHtmlZh, /data-fn="lg_return"/, `return bar stays visible on member ${memTab} tab`);
+          assert.match(memHtmlZh, /返回原灯组 · 书房联动灯组/);
+          assert.match(memHtmlZh, /switch\.hall_2/);
+        }
+        const memHtmlEn = Dev.renderDeviceDialog({
+          dev: richLgDevs[3], panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+          localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+          lang: "en", tab: "settings", draft: el._s.lazyDraft.device, busy: new Set(),
+        });
+        assert.match(memHtmlEn, /Back to Light Group · 书房联动灯组/);
+
+        // Return to original light group control tab
+        await Dev.handleAction({ fn: "lg_return", ds: {}, panel: el });
+        assert.equal(el._s.devDid, grpDev.did);
+        assert.equal(el._s.devTab, "control");
+        assert.equal(el._dp.lg, lgMode);
+        assert.equal(grpDev.light_group_hide_members, true);
+      }
+
+      // 3) Offline member settings still opens offline member device dialog
+      el._s.devDid = grpDev.did;
+      el._s.devTab = "control";
+      el._s.lazyDraft.device = {};
+      await Dev.handleAction({ fn: "lg_member_settings", ds: { eid: "light.study_offline" }, panel: el });
+      assert.equal(el._s.devDid, "l_offline", "offline member opens its own settings");
+      assert.equal(el._s.devTab, "settings");
+      await Dev.handleAction({ fn: "lg_return", ds: {}, panel: el });
+      assert.equal(el._s.devDid, grpDev.did);
+
+      // 4) Missing / excluded (unauthorized) member shows explicit toast and NEVER maps to another device
+      el._s.devDid = grpDev.did;
+      el._s.devTab = "control";
+      el._s.toast = "";
+      await Dev.handleAction({ fn: "lg_member_settings", ds: { eid: "light.ghost_missing" }, panel: el });
+      assert.equal(el._s.devDid, grpDev.did, "missing entity must not navigate to any fallback device");
+      assert.equal(el._s.devTab, "control");
+      assert.match(el._s.toast || "", /未找到该成员对应的可访问设备/);
+
+      el._s.toast = "";
+      await Dev.handleAction({ fn: "lg_member_settings", ds: { eid: "light.excluded_secret" }, panel: el });
+      assert.equal(el._s.devDid, grpDev.did, "excluded/unauthorized entity must not navigate to any fallback device");
+      assert.match(el._s.toast || "", /未找到该成员对应的可访问设备/);
+
+      // 5) Manage members (link tab) shows Settings on selected members (including cross-room/orphan selected), preserves unsaved draft across round-trip
+      el._s.devDid = grpDev.did;
+      el._s.devTab = "link";
+      el._s.lazyDraft.device = {};
+      const linkHtml = Dev.renderDeviceDialog({
+        dev: grpDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+        localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+        lang: "zh", tab: "link", draft: el._s.lazyDraft.device, busy: new Set(),
+      });
+      assert.match(linkHtml, /class="lg-pick-row sel"[\s\S]*data-fn="lg_member_settings" data-eid="light\.study_s1"/);
+      assert.match(linkHtml, /data-fn="lg_member_settings" data-eid="switch\.hall_2"/, "cross-room selected member still accessible in manage members");
+      // Unselected candidate (light.study_desk) must NOT render a Settings button
+      assert.doesNotMatch(linkHtml, /data-fn="lg_member_settings" data-eid="light\.study_desk"/);
+
+      // Mutate unsaved draft in group link tab
+      el._s.lazyDraft.device.lg_name = "书房未保存草稿名";
+      el._s.lazyDraft.device.lg_all_mode = true;
+      el._s.lazyDraft.device.lg_sync_on_off = true;
+      el._s.lazyDraft.device.lg_hide_members = false;
+      el._s.lazyDraft.device.lg_selected = ["light.study_s1", "light.study_desk", "switch.hall_2"];
+      el._s.lazyDraft.device.lg_filter_room = "走廊";
+
+      await Dev.handleAction({ fn: "lg_member_settings", ds: { eid: "light.study_s1" }, panel: el });
+      assert.equal(el._s.devDid, "l_s1");
+      assert.equal(el._s.devTab, "settings");
+      // Edit member's own draft to verify no cross-contamination
+      el._s.lazyDraft.device.edit_name = "成员临时编辑名";
+      await Dev.handleAction({ fn: "lg_return", ds: {}, panel: el });
+      assert.equal(el._s.devDid, grpDev.did);
+      assert.equal(el._s.devTab, "link");
+      assert.equal(el._s.lazyDraft.device.lg_name, "书房未保存草稿名");
+      assert.equal(el._s.lazyDraft.device.lg_all_mode, true);
+      assert.equal(el._s.lazyDraft.device.lg_sync_on_off, true);
+      assert.equal(el._s.lazyDraft.device.lg_hide_members, false);
+      assert.equal(el._s.lazyDraft.device.lg_filter_room, "走廊");
+      assert.deepEqual(el._s.lazyDraft.device.lg_selected, ["light.study_s1", "light.study_desk", "switch.hall_2"]);
+      assert.equal(el._s.lazyDraft.device.edit_name, undefined, "member draft must not leak back to group draft");
+
+      // 6) Prefs dialog Light Group Manager (devCfg=1) round-trip preserves editor & unsaved draft
+      el._s.devDid = "";
+      el._s.devTab = "";
+      el._s.devCfg = 1;
+      el._s.lazyDraft.device = {};
+      await Dev.handleAction({ fn: "lg_edit", ds: { gid: "study_mix" }, panel: el });
+      el._s.lazyDraft.device.lg_name = "配置页编辑草稿";
+      await Dev.handleAction({ fn: "lg_member_settings", ds: { eid: "light.study_s1" }, panel: el });
+      assert.equal(el._s.devCfg, 0);
+      assert.equal(el._s.devDid, "l_s1");
+      assert.equal(el._s.devTab, "settings");
+      const fromCfgHtml = Dev.renderDeviceDialog({
+        dev: richLgDevs[0], panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline,
+        localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+        lang: "zh", tab: "settings", draft: el._s.lazyDraft.device, busy: new Set(),
+      });
+      assert.match(fromCfgHtml, /返回灯组管理 · 配置页编辑草稿/);
+      await Dev.handleAction({ fn: "lg_return", ds: {}, panel: el });
+      assert.equal(el._s.devCfg, 1);
+      assert.equal(el._s.devDid, "");
+      assert.equal(el._s.lazyDraft.device.lg_editing, "1");
+      assert.equal(el._s.lazyDraft.device.lg_name, "配置页编辑草稿");
+
+      // 7) Narrow-screen responsive rules present in Dev.STYLES
+      assert.match(Dev.STYLES, /\.dlg-backbar\{/);
+      assert.match(Dev.STYLES, /\.lg-mem-top\{flex-wrap:wrap\}/);
+      assert.match(Dev.STYLES, /\.lg-pick-row\{flex-wrap:wrap/);
+    } finally {
+      hass.callService = origCallService;
+    }
   } finally {
     hass.connection.sendMessagePromise = origDevState.ws;
     el._setDevices({ devices: origDevState.devs, rooms: origDevState.rooms });
