@@ -33,3 +33,33 @@ def test_redact_api_key_anywhere():
     assert plain not in json.dumps(out)
     assert out["entry"]["options"]["ai"]["api_key"] == REDACTED
     assert out["x"][0]["apikey"] == REDACTED and out["entry"]["options"]["ai"]["base_url"] == "x"
+
+
+async def test_ai_manager_devices_infers_heater_risk_and_diag_omits_steward_prompt(
+    harness, session, fake_ai,
+):
+    from custom_components.unihome.diagnostics import async_get_config_entry_diagnostics
+    from tests.ha.conftest import DOMAIN, light_info, plug_info
+    from unihome.core.types import TransportKind
+
+    harness.add(
+        TransportKind.XIAOMIHUB,
+        [light_info(), plug_info(name="加热器开关")],
+        state={("1001", 2, 1): False, ("1002", 2, 1): False},
+    )
+    harness.probe_open.add(("127.0.0.1", 1883))
+    data = harness.hass.data.setdefault(DOMAIN, {})
+    data["ai_session"] = session
+    data["ai_detect_candidates"] = [fake_ai.base_url]
+    entry = await harness.setup(options={"ai": _ai_on(fake_ai)})
+    rt = entry.runtime_data
+    await rt.hub.ensure_spec("1001")
+    await rt.hub.ensure_spec("1002")
+
+    devs = {d["did"]: d for d in rt.ai.devices()}
+    assert devs["1002"]["risk"] == "heater"
+    assert devs["1001"]["risk"] is None
+    assert "prompt" in rt.ai.status()["steward"]
+
+    diag = await async_get_config_entry_diagnostics(harness.hass, entry)
+    assert "prompt" not in diag["ai"]["steward"]

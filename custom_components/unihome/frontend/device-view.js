@@ -102,6 +102,8 @@ const L = {
     speaker_silent: "静默回复",
     speaker_send: "发送指令",
     speaker_ok: "已发送到小爱音箱",
+    speaker_copy_yaml: "复制 HA 仪表盘 YAML",
+    speaker_yaml_copied: "已复制小爱播报 YAML（零后台开销原生方案）",
     other_ctl: "更多控制项",
     sched_title: "定时与预约",
     no_controls: "该设备为传感/联动设备，请查看「状态与日志」或「功能设置」。",
@@ -287,6 +289,8 @@ const L = {
     speaker_silent: "Silent reply",
     speaker_send: "Send",
     speaker_ok: "Sent to XiaoAI speaker",
+    speaker_copy_yaml: "Copy HA Dashboard YAML",
+    speaker_yaml_copied: "Copied XiaoAI TTS YAML (native zero-polling setup)",
     other_ctl: "Additional Controls",
     sched_title: "Schedules",
     no_controls: "Sensor or automation device. View Status & Logs or Settings.",
@@ -2682,7 +2686,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
           ${fieldHtml(esc(s.op_mode), `<select data-bind="lazy.device.spk_mode">${opt("play", s.speaker_play, d.spk_mode !== "execute" && d.spk_mode !== "wake_up", false, esc)}${opt("execute", s.speaker_exec, d.spk_mode === "execute", false, esc)}${opt("wake_up", s.speaker_wake, d.spk_mode === "wake_up", false, esc)}</select>`)}
           <label class="tog-row" style="align-self:end"><input type="checkbox" class="sw" data-bind="lazy.device.spk_silent" ${d.spk_silent ? "checked" : ""}><span>${esc(s.speaker_silent)}</span></label>
         </div>
-        <div>${db("spk_send", `${icon("play", 15)}${esc(s.speaker_send)}`, { cls: "btn pri sm", attrs: `data-did="${esc(dev.did)}"` })}</div>
+        <div class="acts">${db("spk_send", `${icon("play", 15)}${esc(s.speaker_send)}`, { cls: "btn pri sm", attrs: `data-did="${esc(dev.did)}"` })}${db("spk_copy_yaml", `${icon("text-box-outline", 15)}${esc(s.speaker_copy_yaml)}`, { cls: "btn sm", attrs: `data-did="${esc(dev.did)}" data-name="${esc(dev.name || dev.did)}"` })}</div>
       </div>`);
     }
     if (children.length) {
@@ -3615,6 +3619,46 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "spk_send":
       await panel._hass.callService("unihome", "intelligent_speaker", { did: ds.did, text: String(draft.spk_text || "").trim(), mode: draft.spk_mode || "play", silent: !!draft.spk_silent });
       return panel._toast(s.speaker_ok);
+    case "spk_copy_yaml": {
+      const didStr = String(ds.did || "").replace(/["\\\r\n]/g, "").trim();
+      const suffix = (didStr.replace(/[^a-zA-Z0-9]+/g, "").slice(-6) || "speaker").toLowerCase();
+      const spkName = String(ds.name || didStr || "XiaoAI").replace(/["\\\r\n]/g, " ").trim();
+      const helperId = `xiaoai_tts_${suffix}`;
+      const scriptId = `xiaoai_tts_speak_${suffix}`;
+      const yaml = [
+        "# 1) 添加到 configuration.yaml（然后重启或在「开发者工具 -> YAML」重载）",
+        "input_text:",
+        `  ${helperId}:`,
+        `    name: "${spkName} 播报内容"`,
+        "    max: 255",
+        "",
+        "script:",
+        `  ${scriptId}:`,
+        `    alias: "${spkName} 语音播报"`,
+        "    sequence:",
+        "      - action: unihome.intelligent_speaker",
+        "        data:",
+        `          did: "${didStr}"`,
+        "          mode: play",
+        `          text: "{{ states('input_text.${helperId}') }}"`,
+        "      - action: input_text.set_value",
+        "        target:",
+        `          entity_id: input_text.${helperId}`,
+        '        data:',
+        '          value: ""',
+        "",
+        "# 2) 仪表盘卡片 YAML（添加卡片 -> 手动输入代码）",
+        "# type: entities",
+        `# title: ${spkName}`,
+        "# entities:",
+        `#   - entity: input_text.${helperId}`,
+        `#     name: 播报文字`,
+        `#   - entity: script.${scriptId}`,
+        `#     name: 立即播报`,
+      ].join("\n");
+      await copyText(yaml, panel, s.speaker_yaml_copied);
+      return undefined;
+    }
     case "raw_get": case "raw_set": case "raw_act": {
       const siid = Number(draft.raw_siid ?? 2), num2 = Number(draft.raw_piid ?? 1);
       const p = fn === "raw_get" ? null : parseJsonOrPrim(draft.raw_val);

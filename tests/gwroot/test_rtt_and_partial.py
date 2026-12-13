@@ -163,3 +163,117 @@ async def test_sleepy_zigbee_expanded_models_fast_no_value(bus, fake_mqtt):
     assert elapsed < 0.2
     assert all(r.code == CODE_NO_VALUE for r in res)
     assert not any(tp == "zigbee/recv" for tp, _ in fake_mqtt.published)
+
+
+async def test_warm_ping_completes_before_connected_clamps_first_get_props(bus, fake_mqtt):
+    ping_cbs = []
+
+    def on_ping(cb):
+        ping_cbs.append(cb)
+
+    async def ping(timeout: float = 5.0) -> float:
+        for cb in ping_cbs:
+            cb(2.4)
+        return 2.4
+
+    fake_mqtt.on_ping = on_ping
+    fake_mqtt.ping = ping
+
+    dev = DeviceInfo(did="lumi.switch1", model="lumi.switch.b2lacn02")
+    t = GatewayRootTransport(
+        bus,
+        GatewayRootConfig(get_timeout=3.0, partial_grace=0.05, devices=[dev]),
+        mqtt_client=fake_mqtt,
+    )
+    await t.start()
+    try:
+        assert t._has_ping_rtt is True
+        assert t.health.rtt_ms_ewma == 2.4
+
+        async def slow_zigbee_responder():
+            for _ in range(50):
+                if any(tp == "zigbee/recv" for tp, _ in fake_mqtt.published):
+                    break
+                await asyncio.sleep(0.002)
+            await asyncio.sleep(0.08)
+            await fake_mqtt.feed("zigbee/send", {
+                "cmd": "read_rsp",
+                "did": "lumi.switch1",
+                "mi_spec": [{"siid": 2, "piid": 1, "value": True}],
+            })
+
+        resp = asyncio.ensure_future(slow_zigbee_responder())
+        res = await t.get_props([PropKey("lumi.switch1", 2, 1)])
+        await resp
+        assert res[0].value is True
+        assert t.pop_op_rtt_ms("lumi.switch1") == 2.4
+    finally:
+        await t.stop()
+
+
+async def test_cold_start_ping_spike_recovers_fast_and_isolated_spike_dampened(bus, fake_mqtt):
+    ping_cbs = []
+    samples = [280.0, 2.2]
+
+    def on_ping(cb):
+        ping_cbs.append(cb)
+
+    async def ping(timeout: float = 5.0) -> float:
+        rtt = samples.pop(0) if samples else 2.2
+        for cb in ping_cbs:
+            cb(rtt)
+        return rtt
+
+    fake_mqtt.on_ping = on_ping
+    fake_mqtt.ping = ping
+
+    t = GatewayRootTransport(bus, GatewayRootConfig(get_timeout=3.0), mqtt_client=fake_mqtt)
+    await t.start()
+    try:
+        # Cold-start spike (>=40ms) is immediately replaced by confirmation ping (<40% of stalled value).
+        assert t._has_ping_rtt is True
+        assert t.health.rtt_ms_ewma is not None and t.health.rtt_ms_ewma < 5.0
+
+        # Isolated runtime event-loop spike is dampened instead of jumping straight to 90+ ms.
+        t._on_ping_rtt(300.0)
+        assert t._rtt_spike_pending is True
+        assert t.health.rtt_ms_ewma is not None and t.health.rtt_ms_ewma < 15.0
+
+        t._on_ping_rtt(2.2)
+        assert t._rtt_spike_pending is False
+        assert t.health.rtt_ms_ewma < 10.0
+    finally:
+        await t.stop()
+
+
+async def test_failed_initial_ping_retries_quickly(bus, fake_mqtt):
+    attempts = 0
+    ping_cbs = []
+
+    def on_ping(cb):
+        ping_cbs.append(cb)
+
+    async def flaky_ping(timeout: float = 5.0) -> float:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("boot stall")
+        for cb in ping_cbs:
+            cb(1.8)
+        return 1.8
+
+    fake_mqtt.on_ping = on_ping
+    fake_mqtt.ping = flaky_ping
+
+    t = GatewayRootTransport(bus, GatewayRootConfig(get_timeout=3.0), mqtt_client=fake_mqtt)
+    await t.start()
+    try:
+        for _ in range(80):
+            if t._has_ping_rtt:
+                break
+            await asyncio.sleep(0.02)
+        assert attempts >= 2
+        assert t._has_ping_rtt is True
+        assert t.health.rtt_ms_ewma is not None and t.health.rtt_ms_ewma < 5.0
+    finally:
+        await t.stop()

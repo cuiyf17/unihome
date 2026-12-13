@@ -316,7 +316,7 @@ async def async_get_config_entry_diagnostics(
                 if isinstance(raw_steward, Mapping):
                     last = raw_steward.get("last")
                     steward_diag: Any = {
-                        **raw_steward,
+                        **{k: v for k, v in raw_steward.items() if k != "prompt"},
                         "last": ({k: v for k, v in last.items() if k != "answer"}
                                  if isinstance(last, Mapping) else last),
                     }

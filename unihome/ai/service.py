@@ -335,6 +335,12 @@ class AiService:
             return out
         if max_steps is not None and len(plan.steps) > max_steps:
             plan.steps = plan.steps[:max_steps]
+        if source == "steward" and plan.steps:
+            from .steward import is_steward_protected_name
+
+            for step in plan.steps:
+                if not step.needs_confirm and is_steward_protected_name(step.name):
+                    step.needs_confirm = True
         out["plan"] = plan.to_dict()
         reason = plan.reason or clean_text(text, 80)
         if fast is not None:

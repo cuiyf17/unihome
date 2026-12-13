@@ -345,7 +345,7 @@ ${pend.length ? pend.map((p) => `<div class="row" style="display:block"><ol clas
   });
 
   const rulesInner = cachedTab("rules", [
-    resolvedLang, esc, icon, rules, devs, on, d.rule || "", steward, data.settings?.ai_steward,
+    resolvedLang, esc, icon, rules, devs, on, d.rule || "", steward, d.steward_prompt_open, data.settings?.ai_steward,
     data.audit, data.audit?.length, data.audit?.[0], b.has("ai:compile"),
   ], () => {
     const names = new Map(devs.map((x) => [x.did, x.name || x.did]));
@@ -362,7 +362,8 @@ ${rules.length ? rules.map((r) => ruleCard(r, name, s, esc, icon, isZh)).join(""
 <p class="muted">${esc(s.steward_hint)}</p>
 ${aiSw("steward", !!(data.settings && data.settings.ai_steward), s.steward_title, esc)}
 <div class="kv mt10"><span>${esc(s.steward_every)}</span><span class="num">${esc(Math.round((steward.interval_s || 900) / 60))} ${esc(s.min)}</span>
-<span>${esc(s.steward_last)}</span><span>${last ? `${esc(last.answer || "–")}${last.error ? ` <span class="err">${esc(last.error)}</span>` : ""}` : "–"}</span></div></div>`;
+<span>${esc(s.steward_last)}</span><span>${last ? `${esc(last.answer || "–")}${last.error ? ` <span class="err">${esc(last.error)}</span>` : ""}` : "–"}</span></div>
+${steward.prompt ? detailsBox("ai-details", "lazy.ai.steward_prompt_open", !!d.steward_prompt_open, `${icon("text-box-outline", 15)}<span>${esc(isZh ? "查看内置系统提示词 (Prompt)" : "View built-in system prompt")}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}`, `<pre style="white-space:pre-wrap;font-size:12px;margin:8px 0 0">${esc(steward.prompt)}</pre>`) : ""}</div>`;
 
     const audit = data.audit || [], seen = new Set();
     const auditRows = audit.map((r) => {

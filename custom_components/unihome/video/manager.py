@@ -485,6 +485,7 @@ class VideoManager:
         *,
         replace_ports: tuple[int, ...] = (),
         push: bool = True,
+        invalidate_still: bool = True,
     ) -> bool:
         if self._is_stopped():
             return False
@@ -504,11 +505,12 @@ class VideoManager:
             self._port_recheck_failures.pop(norm_h, None)
             self._port_recheck_next_ts.pop(norm_h, None)
         if changed:
-            for sid, cfg_row in self.config()["sources"].items():
-                if _norm_host(str(cfg_row.get("host") or "")) == norm_h and (
-                    sid in self._direct_still_cache or sid in self._direct_still_inflight
-                ):
-                    self._invalidate_direct_still(sid, cancel_inflight=False)
+            if invalidate_still:
+                for sid, cfg_row in self.config()["sources"].items():
+                    if _norm_host(str(cfg_row.get("host") or "")) == norm_h and (
+                        sid in self._direct_still_cache or sid in self._direct_still_inflight
+                    ):
+                        self._invalidate_direct_still(sid, cancel_inflight=False)
             if push:
                 self._push_panel_rows_for_host(norm_h)
         self._maybe_schedule_g2h_auto_heal(norm_h, cur)
@@ -787,7 +789,8 @@ class VideoManager:
                     cur["room"] = cand_room
                     changed = True
                 cand_host = _norm_host(str(cand.get("host") or ""))
-                if cand_host and cur.get("kind") == "g2h_ram" and cand_host != cur.get("host"):
+                mac_verified = bool(cand_mac and cur_mac and cand_mac == cur_mac)
+                if cand_host and cand_host != cur.get("host") and (cur.get("kind") == "g2h_ram" or mac_verified):
                     cur["host"] = cand_host
                     changed = True
                 cand_name = str(cand.get("name") or "").strip()
@@ -1014,6 +1017,12 @@ class VideoManager:
             else:
                 telnet_open = mdns_hit.get("telnet_open")
                 rtsp_open = True if g2h_ready else mdns_hit.get("rtsp_open")
+            if live_ports is None:
+                is_online = True
+            elif kind == "rtsp":
+                is_online = bool(rtsp_open)
+            else:
+                is_online = bool(rtsp_open or telnet_open)
             if kind == "g2h_ram":
                 is_ready = bool(rtsp_open or telnet_open or (rtsp_open is None and telnet_open is None))
                 path_lbl = "G2H 内存直通" if is_ready else "G2H (待开启 Telnet)"
@@ -1025,9 +1034,11 @@ class VideoManager:
             if (
                 allow_recheck
                 and not self._is_stopped()
-                and kind in ("g2h_ram", "aqara_rtsp")
                 and norm_h
-                and (live_ports is None or not (rtsp_open or telnet_open))
+                and (
+                    (kind in ("g2h_ram", "aqara_rtsp") and (live_ports is None or not (rtsp_open or telnet_open)))
+                    or (kind == "rtsp" and live_ports is not None and not rtsp_open)
+                )
                 and callable(spawn)
                 and now >= self._port_recheck_next_ts.get(norm_h, 0.0)
                 and (norm_h not in self._port_recheck_ts or now - self._port_recheck_ts[norm_h] >= 15.0)
@@ -1096,10 +1107,10 @@ class VideoManager:
                 "protocol": "webrtc_direct",
                 "parent_did": "",
                 "category": "camera",
-                "online": True,
+                "online": is_online,
                 "local": True,
                 "path": path_lbl,
-                "paths": [{"name": path_lbl, "kind": "webrtc_direct", "available": True, "p50_ms": None, "history": []}],
+                "paths": [{"name": path_lbl, "kind": "webrtc_direct", "available": is_online, "p50_ms": None, "history": []}],
                 "p50_ms": None,
                 "p95_ms": None,
                 "badge": {
@@ -1530,13 +1541,20 @@ class VideoManager:
                     if fb_urls:
                         urls = fb_urls
                         if len(urls) >= 2 and offer_low and "h265/90000" not in offer_low:
-                            (c0, _st0), (c1, _st1) = await asyncio.gather(
+                            (c0, st0), (c1, _st1) = await asyncio.gather(
                                 self._async_get_rtsp_codecs(urls[0]),
                                 self._async_get_rtsp_codecs(urls[1]),
                             )
                         else:
-                            c0, _st0 = await self._async_get_rtsp_codecs(urls[0])
+                            c0, st0 = await self._async_get_rtsp_codecs(urls[0])
                             c1 = ()
+                host_s = str(row.get("host") or "")
+                cfg_port = int(row.get("port") or _default_port(str(row.get("kind") or "rtsp")))
+                if host_s:
+                    if c0 or st0 > 0:
+                        self._record_host_ports(host_s, {cfg_port})
+                    else:
+                        self._record_host_ports(host_s, set(), replace_ports=(cfg_port,))
                 if (
                     len(urls) >= 2
                     and offer_low
@@ -1693,10 +1711,11 @@ class VideoManager:
                             self._cache_aqara_pro_urls((norm_h, pro_chan), urls, time.monotonic())
         if not urls:
             # Quick preflight check avoids blocking if a camera is unreachable or lacks credentials.
+            cfg_port = int(row.get("port") or _default_port(kind))
             probe = await async_probe_rtsp(
                 build_rtsp_url(
                     host=host,
-                    port=int(row.get("port") or _default_port(kind)),
+                    port=cfg_port,
                     path=chan,
                     username=str(row.get("username") or ""),
                     password=str(row.get("password") or ""),
@@ -1704,6 +1723,11 @@ class VideoManager:
                 timeout=1.2,
                 method="DESCRIBE",
             )
+            if host and not self._is_stopped(stop_epoch):
+                if probe.get("ok") or probe.get("status"):
+                    self._record_host_ports(host, {cfg_port}, invalidate_still=False)
+                else:
+                    self._record_host_ports(host, set(), replace_ports=(cfg_port,), invalidate_still=False)
             if not probe.get("ok"):
                 if self._direct_still_result_valid(source_id, stop_epoch=stop_epoch, gen=gen):
                     self._cache_direct_still(source_id, None, time.monotonic())

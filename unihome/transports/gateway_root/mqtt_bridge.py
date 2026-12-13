@@ -19,7 +19,7 @@ import contextlib
 import logging
 import os
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import islice
@@ -182,6 +182,7 @@ class MqttBridge:
         self.clock: Callable[[], float] = time.monotonic
         self.connected = False
         self.on_state: Callable[[bool], None] | None = None  # transport health hook
+        self.on_pre_connected: Callable[[], Awaitable[None]] | None = None
         self.on_error: Callable[[BaseException], None] | None = None
         self._stopping = False
         self._reconnect_task: asyncio.Task | None = None
@@ -391,14 +392,17 @@ class MqttBridge:
             if self.config.subscribe_topics == DEFAULT_SUB_TOPICS and "central/report" not in topics:
                 topics.append("central/report")
             await self.client.subscribe(topics)
+            if self._disconnect_grace is not None:
+                self._disconnect_grace.cancel()
+                self._disconnect_grace = None
+            self._connected_at = self.clock()
+            if self.on_pre_connected is not None:
+                with contextlib.suppress(Exception):
+                    await self.on_pre_connected()
         except BaseException:
             with contextlib.suppress(Exception):
                 await self.client.disconnect()
             raise
-        if self._disconnect_grace is not None:
-            self._disconnect_grace.cancel()
-            self._disconnect_grace = None
-        self._connected_at = self.clock()
         self._set_connected(True)
 
     async def stop(self) -> None:
@@ -1096,6 +1100,7 @@ class GatewayRootTransport(Transport):
             instance_id=f"{self.config.host}:{self.config.port}",
         )
         self.bridge.on_state = self._on_bridge_state
+        self.bridge.on_pre_connected = self._warm_ping_before_ready
         self.bridge.on_error = self._on_bridge_error
         self._peers: tuple[GatewayRootTransport, ...] = ()
         self._excluded: set[str] = set()
@@ -1103,28 +1108,73 @@ class GatewayRootTransport(Transport):
         self._last_op_rtt_ms: dict[str, float] = {}
         self._has_ping_rtt = False
         self._rtt_from_op = False
+        self._rtt_spike_pending = False
+        self._ping_cb_count = 0
+        self._ping_probe_task: asyncio.Task[None] | None = None
         on_ping_reg = getattr(getattr(self.bridge, "client", None), "on_ping", None)
         if callable(on_ping_reg):
             on_ping_reg(self._on_ping_rtt)
 
+    def _cancel_ping_probe(self) -> None:
+        task, self._ping_probe_task = self._ping_probe_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
     def _on_ping_rtt(self, rtt_ms: float) -> None:
+        self._ping_cb_count += 1
+        ms = max(0.0, float(rtt_ms))
         if self._rtt_from_op:
             # Drop the initial op-level RTT estimate once real broker PINGRESP arrives.
             self._rtt_from_op = False
+            self._rtt_spike_pending = False
             self.health.rtt_ms_ewma = None
+            self._has_ping_rtt = True
+            self._record_rtt(ms, clock=None)
+            return
+        cur = self.health.rtt_ms_ewma
+        if cur is not None and cur >= 40.0 and ms < cur * 0.4:
+            # Recover immediately from a cold-start event-loop stall once normal low-latency pings arrive.
+            self._rtt_spike_pending = False
+            self.health.rtt_ms_ewma = None
+            self._has_ping_rtt = True
+            self._record_rtt(ms, clock=None)
+            return
+        if self._has_ping_rtt and cur is not None and ms > max(cur * 5.0, 50.0) and not self._rtt_spike_pending:
+            self._rtt_spike_pending = True
+            self._record_rtt(min(ms, max(cur * 2.5, 25.0)), clock=None)
+            return
+        self._rtt_spike_pending = False
         self._has_ping_rtt = True
-        self._record_rtt(rtt_ms, clock=None)
+        self._record_rtt(ms, clock=None)
+
+    async def _warm_ping_before_ready(self) -> None:
+        ping_fn = getattr(getattr(self.bridge, "client", None), "ping", None)
+        if not callable(ping_fn):
+            return
+        with contextlib.suppress(Exception):
+            before = self._ping_cb_count
+            rtt = float(await ping_fn(timeout=0.5))
+            if self._ping_cb_count == before:
+                self._on_ping_rtt(rtt)
+        if self._has_ping_rtt and (self.health.rtt_ms_ewma or 0.0) >= 40.0:
+            await asyncio.sleep(0)
+            with contextlib.suppress(Exception):
+                before = self._ping_cb_count
+                rtt2 = float(await ping_fn(timeout=0.5))
+                if self._ping_cb_count == before:
+                    self._on_ping_rtt(rtt2)
 
     async def ping(self, timeout: float = 5.0) -> float:
         """Measure MQTT broker link RTT via PINGREQ/PINGRESP."""
         self._require_connected()
         fn = getattr(getattr(self.bridge, "client", None), "ping", None)
         if callable(fn):
+            before = self._ping_cb_count
             try:
                 rtt = float(await fn(timeout=timeout))
             except (MqttError, OSError, TimeoutError) as exc:
                 raise TransportError(f"gateway_root ping failed: {exc}") from exc
-            if self.health.rtt_ms_ewma is None:
+            if self._ping_cb_count == before:
                 self._on_ping_rtt(rtt)
             return rtt
         return float(self.health.rtt_ms_ewma or 0.0)
@@ -1132,23 +1182,59 @@ class GatewayRootTransport(Transport):
     def _schedule_ping_probe(self) -> None:
         if not callable(getattr(getattr(self.bridge, "client", None), "ping", None)):
             return
+        if (
+            self._has_ping_rtt
+            and self.health.rtt_ms_ewma is not None
+            and self.health.rtt_ms_ewma < 40.0
+        ):
+            return
+        self._cancel_ping_probe()
         with contextlib.suppress(RuntimeError):
             loop = asyncio.get_running_loop()
 
             async def _probe() -> None:
-                with contextlib.suppress(Exception):
-                    await self.ping(timeout=2.0)
+                ok = False
+                for delay in (0.0, 0.5, 1.5, 3.0):
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
+                    if not self.bridge.connected:
+                        return
+                    try:
+                        await self.ping(timeout=2.0)
+                        ok = True
+                        break
+                    except Exception:
+                        continue
+                if not ok:
+                    return
+                for _ in range(2):
+                    if not self.bridge.connected or (self.health.rtt_ms_ewma or 0.0) < 40.0:
+                        return
+                    await asyncio.sleep(0.25)
+                    if not self.bridge.connected:
+                        return
+                    with contextlib.suppress(Exception):
+                        await self.ping(timeout=2.0)
 
             task = loop.create_task(_probe(), name="gwroot-ping-probe")
+            self._ping_probe_task = task
             bg_tasks = getattr(self.bridge, "_bg_tasks", None)
             if isinstance(bg_tasks, set):
                 bg_tasks.add(task)
                 task.add_done_callback(bg_tasks.discard)
 
+            def _clear_task(done_t: asyncio.Task[None]) -> None:
+                if self._ping_probe_task is done_t:
+                    self._ping_probe_task = None
+
+            task.add_done_callback(_clear_task)
+
     def _on_bridge_error(self, exc: BaseException) -> None:
         mark_error(self, exc, count=True, disconnect=True)
         self.health.state = "connecting"
         self._has_ping_rtt = False
+        self._rtt_spike_pending = False
+        self._cancel_ping_probe()
 
     def set_peers(self, peers: Iterable[GatewayRootTransport]) -> None:
         """Register sibling ``GatewayRootTransport`` instances for multi-gateway Mesh failover."""
@@ -1163,6 +1249,8 @@ class GatewayRootTransport(Transport):
             self.health.connected = False
             self.health.state = "connecting"
             self._has_ping_rtt = False
+            self._rtt_spike_pending = False
+            self._cancel_ping_probe()
         gw_did = self.bridge._gateway_did()
         if gw_did:
             self.bridge._emit_avail(gw_did, connected)
@@ -1173,8 +1261,11 @@ class GatewayRootTransport(Transport):
         self.health.connected = self.bridge.connected
 
     async def stop(self) -> None:
+        self._cancel_ping_probe()
         await self.bridge.stop()
         self._last_op_rtt_ms.clear()
+        self._has_ping_rtt = False
+        self._rtt_spike_pending = False
         self.health.connected = False
         self.health.state = "idle"
 
@@ -1341,6 +1432,7 @@ class GatewayRootTransport(Transport):
                     member_by_did.setdefault(m_did, []).append(pv)
                     member_want[(m_did, v.key.siid, v.key.piid)] = pv
             if member_want:
+                fb_t0 = time.monotonic()
                 m_echoes = await self._publish_and_collect(
                     set(member_want),
                     self.config.set_timeout,
@@ -1351,6 +1443,12 @@ class GatewayRootTransport(Transport):
                     pace_every=4,
                     pace_delay=0.02,
                 )
+                fb_ms = max(0.0, (time.monotonic() - fb_t0) * 1000.0)
+                link_ms = (
+                    float(self.health.rtt_ms_ewma)
+                    if self._has_ping_rtt and self.health.rtt_ms_ewma is not None
+                    else None
+                )
                 for idx, v, members in fallback_items:
                     ok_any = any(
                         (e := m_echoes.get((m_did, v.key.siid, v.key.piid))) is not None and e.code in (0, 1)
@@ -1360,6 +1458,7 @@ class GatewayRootTransport(Transport):
                         ok_pv = PropValue(key=v.key, value=v.value, code=0, source=self.kind)
                         out[idx] = ok_pv
                         self.bridge._emit_prop(ok_pv)
+                        self._set_op_rtt(v.key.did, min(fb_ms, link_ms) if link_ms is not None else fb_ms)
         return out
 
     async def call_action(self, call: ActionCall) -> dict:
@@ -1395,6 +1494,7 @@ class GatewayRootTransport(Transport):
                 return {"code": 0, "did": call.did, "siid": call.siid, "aiid": call.aiid}
             topic = self.config.zigbee_send_topic
             payload = zigbee_conv.encode_action(call)
+        t0 = time.monotonic()
         try:
             await self.bridge.publish(topic, payload)
         except TimeoutError as exc:
@@ -1407,6 +1507,9 @@ class GatewayRootTransport(Transport):
             if "timeout" in str(exc).lower() or isinstance(exc.__cause__, TimeoutError):
                 raise AmbiguousTransportError(f"gateway_root action timed out: {exc}") from exc
             raise TransportError(str(exc)) from exc
+        if self._has_ping_rtt and self.health.rtt_ms_ewma is not None:
+            act_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+            self._set_op_rtt(call.did, min(act_ms, float(self.health.rtt_ms_ewma)))
         return {"code": 0, "did": call.did, "siid": call.siid, "aiid": call.aiid}
 
     @property

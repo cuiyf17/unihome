@@ -139,7 +139,7 @@ class AiManager:
         self._cat: Catalog | None = None
         self._cat_at = 0.0
         self._cat_dirty = True
-        self._risk_cache: dict[str, tuple[Any, str | None]] = {}
+        self._risk_cache: dict[str, tuple[Any, str, str | None]] = {}
         self._executor: Executor | None = None
         self._service: AiService | None = None
         self._engine: RuleEngine | None = None
@@ -860,15 +860,17 @@ class AiManager:
         actions_on = self._executor.enabled if self._executor is not None else (
             self.enabled and bool(self.cfg.get("actions_enabled", True))
         )
-        steward_st = (
-            self._steward.status()
-            if self._steward is not None
-            else {
+        if self._steward is not None:
+            steward_st = self._steward.status()
+        else:
+            from unihome.ai.steward import STEWARD_PROMPT
+
+            steward_st = {
                 "enabled": self.enabled and bool(self.cfg.get("steward")),
                 "interval_s": max(300, int(self.cfg.get("steward_interval_s") or 900)),
                 "last": None,
+                "prompt": STEWARD_PROMPT,
             }
-        )
         from unihome.ai.presets import preset_payload, resolve_protocol
 
         proto = resolve_protocol(str(self.cfg.get("protocol") or "auto"), base)
@@ -895,20 +897,28 @@ class AiManager:
         allowed = self._allowed_set
         spec_for = self.hub.spec_for
         cache = self._risk_cache
+        dev_reg, area_reg = self.rt._reg_lookups()
+        name_and_room = self.rt._reg_name_and_room
         out = []
         for did, info in devs.items():
+            reg_name, _room = name_and_room(did, info, _dev_reg=dev_reg, _area_reg=area_reg)
+            display_name = reg_name or info.name or info.model or did
             spec = spec_for(did)
             risk = None
             if spec is not None:
                 cached = cache.get(did)
-                if cached is not None and cached[0] is spec:
-                    risk = cached[1]
+                if cached is not None and cached[0] is spec and cached[1] == display_name:
+                    risk = cached[2]
                 else:
-                    risk = risk_of(_slug(spec.urn.name), (svc.name for svc in spec.services.values()))
-                    cache[did] = (spec, risk)
+                    risk = risk_of(
+                        _slug(spec.urn.name),
+                        (svc.name for svc in spec.services.values()),
+                        display_name,
+                    )
+                    cache[did] = (spec, display_name, risk)
             out.append({
                 "did": did,
-                "name": info.name or info.model or did,
+                "name": display_name,
                 "allowed": did in allowed,
                 "risk": risk,
                 "has_spec": spec is not None,
