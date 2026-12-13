@@ -15,9 +15,11 @@ from unihome.ble.adapter import BleAdapter, MeshNode
 from unihome.ble.router_ssh_proxy import (
     _ROUTER_STREAM_LUA,
     _ROUTER_TAP_LUA,
+    TAP_VERSION,
     RouterBleProxyClient,
     RouterBleProxyConfig,
-    _build_tap_and_stream_sh,
+    _build_ensure_tap_sh,
+    _build_stream_sh,
 )
 from unihome.ble.sources import (
     ATC_PVVX_UUID128,
@@ -712,7 +714,11 @@ async def test_router_ssh_proxy_lua_filter_buffer_cap_and_single_ssh() -> None:
     assert "p.poll(fds, 250)" in _ROUTER_TAP_LUA
     assert "fds[uart].events.IN = (to_pty.len < 65536)" in _ROUTER_TAP_LUA
     assert "OUT_CAP = 65536" in _ROUTER_STREAM_LUA
-    assert "TAP_READY" in _build_tap_and_stream_sh() and "TAP_READY_STREAM" in _build_tap_and_stream_sh()
+    assert 'arg[2] and ("TAP_READY " .. arg[2] .. "\\n") or "TAP_READY_STREAM\\n"' in _ROUTER_STREAM_LUA
+    stream_sh = _build_stream_sh()
+    assert len(stream_sh.encode("utf-8")) < 8192
+    assert f"TAP_VER={TAP_VERSION}" in stream_sh and "TAP_NOT_READY" in stream_sh
+    assert "TAP_READY" in _build_ensure_tap_sh()
 
     # Apple 4C00 dropped; FE95 / 2A / FCD2 / SwitchBot 0969 pass
     apple_ad = b"\x02\x01\x06\x05\xff\x4c\x00\x02\x15"
@@ -762,7 +768,69 @@ async def test_router_ssh_proxy_lua_filter_buffer_cap_and_single_ssh() -> None:
     await asyncio.sleep(0.05)
     assert cli.connected is True
     assert len(spawns) == 1
+    assert len(spawns[0][-1].encode("utf-8")) < 8192
     await cli.stop(restore_router=False)
+
+    # Legacy RSA fallback + TAP_NOT_READY -> _ensure_tap_oneshot() -> stream reconnect
+    rsa_spawns: list[list[str]] = []
+    ensured_calls = 0
+
+    class _NegotiateProc:
+        def __init__(self, stdout_lines: bytes, stderr_bytes: bytes = b"") -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(stdout_lines)
+            if not stderr_bytes:
+                pass
+            self.stderr = _FakeStderr()
+            if stderr_bytes:
+                buf = [stderr_bytes]
+
+                async def _read_err(_n: int) -> bytes:
+                    out, buf[0] = buf[0], b""
+                    return out
+
+                self.stderr.read = _read_err  # type: ignore[method-assign]
+            self.returncode = None
+            if not stdout_lines:
+                self.stdout.feed_eof()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdout.feed_eof()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self.stdout.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _negotiate_spawn(argv, _env):
+        rsa_spawns.append(list(argv))
+        idx = len(rsa_spawns)
+        if idx == 1:
+            return _NegotiateProc(b"", b"no matching host key type found. Their offer: ssh-rsa\r\n")
+        if idx == 2:
+            return _NegotiateProc(b"TAP_NOT_READY\n")
+        return _NegotiateProc(b"TAP_READY reused=1 pid=10 miio_bt=20\n")
+
+    cli2 = RouterBleProxyClient(RouterBleProxyConfig(host="10.0.0.38"), lambda _a, _p: None, spawn_fn=_negotiate_spawn)
+
+    async def _fake_ensure() -> None:
+        nonlocal ensured_calls
+        ensured_calls += 1
+
+    cli2._ensure_tap_oneshot = _fake_ensure  # type: ignore[method-assign]
+    cli2.start()
+    await asyncio.sleep(0.08)
+    assert cli2.connected is True
+    assert cli2._legacy_rsa is True
+    assert ensured_calls == 1
+    assert len(rsa_spawns) == 3
+    assert "HostKeyAlgorithms=+ssh-rsa" not in rsa_spawns[0]
+    assert "HostKeyAlgorithms=+ssh-rsa" in rsa_spawns[1]
+    assert "HostKeyAlgorithms=+ssh-rsa" in rsa_spawns[2]
+    await cli2.stop(restore_router=False)
 
 
 def test_mesh_decoder_ingest_beacon_clears_net_dedup_on_iv_bump(monkeypatch) -> None:

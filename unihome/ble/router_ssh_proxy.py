@@ -41,7 +41,7 @@ from unihome.transports.central_mips.ssh_bridge import (
 
 _LOG = logging.getLogger(__name__)
 
-TAP_VERSION = "1"
+TAP_VERSION = "2"
 TAP_MAGIC = b"UH"
 _MAX_TAP_PAYLOAD = 1024
 _HEARTBEAT_TIMEOUT_S = 75.0
@@ -581,7 +581,7 @@ local p = require("posix")
 local sp = arg[1]
 local cli = assert(p.socket(p.AF_UNIX, p.SOCK_STREAM, 0))
 assert(p.connect(cli, {family = p.AF_UNIX, path = sp}))
-p.write(1, "TAP_READY_STREAM\n")
+p.write(1, arg[2] and ("TAP_READY " .. arg[2] .. "\n") or "TAP_READY_STREAM\n")
 p.fcntl(cli, p.F_SETFL, p.O_NONBLOCK)
 p.fcntl(0, p.F_SETFL, p.O_NONBLOCK)
 p.fcntl(1, p.F_SETFL, p.O_NONBLOCK)
@@ -701,9 +701,7 @@ pcall(p.close, cli)
 '''.strip()
 
 
-def _build_ensure_tap_sh(*, exit_on_ready: bool = True) -> str:
-    reused_tail = "    exit 0\n" if exit_on_ready else "    NEED_TAP=0\n"
-    start_tail = "    exit 0\n" if exit_on_ready else "    NEED_TAP=0\n"
+def _build_ensure_tap_sh() -> str:
     return (
         f"TAP_VER={shlex.quote(TAP_VERSION)}\n"
         r'''
@@ -712,19 +710,16 @@ PIDF=/tmp/unihome_bt_tap.pid
 VERF=/tmp/unihome_bt_tap.ver
 LUAF=/tmp/unihome_bt_tap.lua
 RUNF=/tmp/unihome_bt_tap_run.sh
-NEED_TAP=1
 
 if [ -S "$SOCK" ] && [ -f "$PIDF" ] && [ "$(cat "$VERF" 2>/dev/null)" = "$TAP_VER" ]; then
   TP=$(cat "$PIDF" 2>/dev/null)
   if [ -n "$TP" ] && kill -0 "$TP" 2>/dev/null && lua -e 'local p=require("posix"); local s=p.socket(p.AF_UNIX,p.SOCK_STREAM,0); local ok=p.connect(s,{family=p.AF_UNIX,path="/tmp/unihome_bt_tap.sock"}); pcall(p.close,s); os.exit(ok==0 and 0 or 1)' 2>/dev/null; then
     MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
     echo "TAP_READY reused=1 pid=$TP miio_bt=${MP:-0}"
-'''
-        + reused_tail
-        + r'''  fi
+    exit 0
+  fi
 fi
 
-if [ "$NEED_TAP" = 1 ]; then
 MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
 TTY=""
 if [ -n "$MP" ]; then
@@ -816,33 +811,32 @@ while [ $k -lt 50 ]; do
     TP=$(cat "$PIDF" 2>/dev/null)
     MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
     echo "TAP_READY reused=0 pid=${TP:-0} miio_bt=${MP:-0}"
-'''
-        + start_tail
-        + r'''  fi
+    exit 0
+  fi
   usleep 100000 2>/dev/null || sleep 1
   k=$((k+1))
 done
-if [ "$NEED_TAP" = 1 ]; then
-  echo "TAP_START_TIMEOUT"
-  tail -n 20 /tmp/unihome_bt_tap.log 2>/dev/null || true
-  exit 3
-fi
-fi
+echo "TAP_START_TIMEOUT"
+tail -n 20 /tmp/unihome_bt_tap.log 2>/dev/null || true
+exit 3
 '''
     )
 
 
 def _build_stream_sh() -> str:
     return (
-        "[ -S /tmp/unihome_bt_tap.sock ] || { echo TAP_NOT_READY; exit 2; }\n"
+        f"TAP_VER={shlex.quote(TAP_VERSION)}\n"
+        "SOCK=/tmp/unihome_bt_tap.sock\n"
+        "PIDF=/tmp/unihome_bt_tap.pid\n"
+        "VERF=/tmp/unihome_bt_tap.ver\n"
+        'if [ ! -S "$SOCK" ] || [ ! -f "$PIDF" ] || [ "$(cat "$VERF" 2>/dev/null)" != "$TAP_VER" ]; then echo TAP_NOT_READY; exit 2; fi\n'
+        'TP=$(cat "$PIDF" 2>/dev/null)\n'
+        '[ -n "$TP" ] && kill -0 "$TP" 2>/dev/null || { echo TAP_NOT_READY; exit 2; }\n'
+        'MP=$(pidof miio_bt 2>/dev/null | awk \'{print $1}\')\n'
         "umask 077\ncat > /tmp/unihome_bt_stream.lua <<'__UH_STREAM_LUA__'\n"
         + _ROUTER_STREAM_LUA
-        + "\n__UH_STREAM_LUA__\ntrap '' PIPE\nexec lua /tmp/unihome_bt_stream.lua /tmp/unihome_bt_tap.sock\n"
+        + '\n__UH_STREAM_LUA__\ntrap \'\' PIPE\nexec lua /tmp/unihome_bt_stream.lua "$SOCK" "reused=1 pid=$TP miio_bt=${MP:-0}"\n'
     )
-
-
-def _build_tap_and_stream_sh() -> str:
-    return _build_ensure_tap_sh(exit_on_ready=False) + "\n" + _build_stream_sh()
 
 
 _ROUTER_RESTORE_SH = r'''
@@ -1071,6 +1065,7 @@ async def _run_ssh_oneshot(
     runner: CmdRunner | None = None,
     timeout: float | None = None,
     stdin_bytes: bytes | None = None,
+    legacy_rsa: bool = False,
 ) -> tuple[int, str, str, bool]:
     v = cfg.validated()
     ssh_cfg = v.to_ssh_config()
@@ -1087,10 +1082,10 @@ async def _run_ssh_oneshot(
     try:
         if v.password or v.known_hosts:
             env = await asyncio.to_thread(_prepare_ssh_env, v.password, v.known_hosts, askpass_holder)
-        argv = _base_ssh_argv(ssh_cfg, legacy_rsa=False) + [f"{v.user}@{v.host}", remote_cmd]
+        argv = _base_ssh_argv(ssh_cfg, legacy_rsa=legacy_rsa) + [f"{v.user}@{v.host}", remote_cmd]
         rc, out, err = await _call(argv)
-        legacy = False
-        if rc != 0 and needs_legacy_rsa(err):
+        legacy = legacy_rsa
+        if not legacy_rsa and rc != 0 and needs_legacy_rsa(err):
             legacy = True
             argv2 = _base_ssh_argv(ssh_cfg, legacy_rsa=True) + [f"{v.user}@{v.host}", remote_cmd]
             rc, out, err = await _call(argv2)
@@ -1279,6 +1274,7 @@ class RouterBleProxyClient:
             "sh -s",
             stdin_bytes=_build_ensure_tap_sh().encode("utf-8"),
             timeout=self.config.connect_timeout + 15.0,
+            legacy_rsa=self._legacy_rsa,
         )
         if legacy:
             self._legacy_rsa = True
@@ -1293,52 +1289,85 @@ class RouterBleProxyClient:
         ssh_cfg = cfg.to_ssh_config()
         askpass_holder: list[str] = []
         env: dict[str, str] | None = None
-        stream_cmd = _build_tap_and_stream_sh()
+        stream_cmd = _build_stream_sh()
         err_task: asyncio.Task[None] | None = None
+        ensured_tap = False
         try:
-            if cfg.password or cfg.known_hosts:
-                env = await asyncio.to_thread(_prepare_ssh_env, cfg.password, cfg.known_hosts, askpass_holder)
-                if askpass_holder:
-                    self._askpass = askpass_holder[0]
-            argv = _base_ssh_argv(ssh_cfg, legacy_rsa=self._legacy_rsa) + [
-                f"{cfg.user}@{cfg.host}",
-                stream_cmd,
-            ]
-            self._err_tail = ""
-            if self._spawn_fn is not None:
-                self._proc = await self._spawn_fn(argv, env)
-            else:
-                self._proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
-                )
-            stderr = getattr(self._proc, "stderr", None)
-            if stderr is not None and callable(getattr(stderr, "read", None)):
-                err_task = asyncio.create_task(self._drain_stderr(stderr))
-            stdout = self._proc.stdout
-            assert stdout is not None
+            for _phase in range(3):
+                if self._stop_ev.is_set():
+                    return
+                if (cfg.password or cfg.known_hosts) and not askpass_holder:
+                    env = await asyncio.to_thread(_prepare_ssh_env, cfg.password, cfg.known_hosts, askpass_holder)
+                    if askpass_holder:
+                        self._askpass = askpass_holder[0]
+                argv = _base_ssh_argv(ssh_cfg, legacy_rsa=self._legacy_rsa) + [
+                    f"{cfg.user}@{cfg.host}",
+                    stream_cmd,
+                ]
+                self._err_tail = ""
+                if self._spawn_fn is not None:
+                    self._proc = await self._spawn_fn(argv, env)
+                else:
+                    self._proc = await asyncio.create_subprocess_exec(
+                        *argv,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                    )
+                stderr = getattr(self._proc, "stderr", None)
+                if stderr is not None and callable(getattr(stderr, "read", None)):
+                    err_task = asyncio.create_task(self._drain_stderr(stderr))
+                stdout = self._proc.stdout
+                assert stdout is not None
 
-            # Wait for the handshake banner ("TAP_READY ...").
-            ready = False
-            banner_deadline = time.monotonic() + cfg.connect_timeout + 10.0
-            while not self._stop_ev.is_set():
-                rem = banner_deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError("router BLE tap startup timeout")
-                raw_line = await asyncio.wait_for(stdout.readline(), timeout=rem)
-                if not raw_line:
-                    raise ConnectionError(self._err_tail.strip() or "ssh stream closed before TAP_READY")
-                text = raw_line.decode("utf-8", "replace").strip()
-                if self._parse_ready_line(text):
-                    ready = True
-                    break
-                if text in ("NO_TTY", "TAP_START_TIMEOUT") or text.startswith("ERR"):
-                    raise RuntimeError(text)
-            if not ready:
-                return
+                # Wait for the single-line handshake banner ("TAP_READY ..." or "TAP_NOT_READY").
+                ready = False
+                need_retry_rsa = False
+                need_ensure_tap = False
+                banner_deadline = time.monotonic() + cfg.connect_timeout + 10.0
+                while not self._stop_ev.is_set():
+                    rem = banner_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("router BLE tap startup timeout")
+                    raw_line = await asyncio.wait_for(stdout.readline(), timeout=rem)
+                    if not raw_line:
+                        if err_task is not None:
+                            with contextlib.suppress(Exception):
+                                await asyncio.wait_for(err_task, timeout=0.5)
+                        if not self._legacy_rsa and needs_legacy_rsa(self._err_tail):
+                            self._legacy_rsa = True
+                            need_retry_rsa = True
+                            break
+                        raise ConnectionError(self._err_tail.strip() or "ssh stream closed before TAP_READY")
+                    text = raw_line.decode("utf-8", "replace").strip()
+                    if text == "TAP_NOT_READY":
+                        if not ensured_tap:
+                            need_ensure_tap = True
+                            break
+                        raise RuntimeError(text)
+                    if self._parse_ready_line(text):
+                        ready = True
+                        break
+                    if text in ("NO_TTY", "TAP_START_TIMEOUT") or text.startswith("ERR"):
+                        raise RuntimeError(text)
+                if need_retry_rsa or need_ensure_tap:
+                    await self._kill_proc()
+                    if err_task is not None:
+                        if not err_task.done():
+                            err_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await err_task
+                        err_task = None
+                    if need_ensure_tap:
+                        await self._ensure_tap_oneshot()
+                        ensured_tap = True
+                    continue
+                if not ready:
+                    return
+                break
+            else:
+                raise ConnectionError(self._err_tail.strip() or "router BLE tap handshake retries exhausted")
 
             # Auth has succeeded once TAP_READY arrived; remove askpass immediately.
             ap, self._askpass = self._askpass, None

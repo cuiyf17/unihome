@@ -5,6 +5,11 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.1] - 2026-12-13
+
+### Fixed
+- **OpenWrt / Dropbear SSH Router BLE Proxy (`ble/router_ssh_proxy.py`)**: Keep the SSH `exec` command under `4 KB` (`_build_stream_sh()`) instead of sending the `16.5 KB` combined tap script over the SSH command line (which exceeded Dropbear's `16 KiB` command limit and closed the connection immediately on RN01/RP03), restore automatic `needs_legacy_rsa` (`ssh-rsa`) negotiation during `_run_once()`, stream `_build_ensure_tap_sh()` safely via `sh -s` stdin on `TAP_NOT_READY`, and bump `TAP_VERSION` to `"2"` with single-line `TAP_READY` banner handshaking.
+
 ## [0.4.0] - 2026-12-13
 
 ### Performance
