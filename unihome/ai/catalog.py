@@ -15,14 +15,16 @@ import math
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 from typing import Any
 
 from unihome.core.spec import INT_FORMATS, NUMERIC_FORMATS, DeviceSpec, SpecProperty
 
 MAX_DEVICES = 60
-MAX_CHARS = 24_000
-MAX_PROPS_PER_DEVICE = 16
+MAX_CHARS = 60_000
+# 单个设备的字符预算：防止属性极多的设备吃光全局预算
+MAX_CHARS_PER_DEVICE = 12_000
+MAX_PROPS_PER_DEVICE = 128
 MAX_ACTIONS_PER_DEVICE = 6
 MAX_ENUM = 24
 MAX_ARGS = 4
@@ -244,7 +246,10 @@ def device_from_spec(
                 continue
             ap = _ai_prop(ident(svc.name, p.name, svc.siid), p, state.get((p.siid, p.piid)))
             (writable if p.writable else readonly).append(ap)
-    props = tuple((writable + readonly)[:MAX_PROPS_PER_DEVICE])
+    # 带单位的只读属性（温度/湿度/电量…）优先，避免被大量可写属性挤掉
+    sensors = [x for x in readonly if x.unit]
+    rest = [x for x in readonly if not x.unit]
+    props = tuple((sensors + writable + rest)[:MAX_PROPS_PER_DEVICE])
 
     risk = risk_of(kind, services)
     actions: list[AiAction] = []
@@ -334,6 +339,12 @@ def build_catalog(
             continue
         alias = f"d{len(cat.devices) + 1}"
         text = json.dumps(device_prompt(alias, d), ensure_ascii=False, separators=(",", ":"))
+        if len(text) > MAX_CHARS_PER_DEVICE and d.props:
+            trimmed = d.props
+            while trimmed and len(text) > MAX_CHARS_PER_DEVICE:
+                trimmed = trimmed[:-1]
+                text = json.dumps(device_prompt(alias, replace(d, props=trimmed)), ensure_ascii=False, separators=(",", ":"))
+            d = replace(d, props=trimmed)
         if size + len(text) + 1 > max_chars:
             cat.omitted += 1
             continue
