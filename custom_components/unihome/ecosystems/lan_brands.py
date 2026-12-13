@@ -898,6 +898,14 @@ async def async_scan_lan_brands(
                     row["ha_has_credentials"] = True
             discovered.append(_strip_device_secrets(row))
 
+    owned = _ha_midea_owned(hass)
+    if owned:
+        discovered = [
+            r
+            for r in discovered
+            if not (r.get("brand") == "midea" and _owned_by_ha(r, owned))
+        ]
+
     discovered.sort(
         key=lambda r: (
             str(r.get("brand") or ""),
@@ -1162,23 +1170,80 @@ def dedup_stored_brand_devices(
     return deduped
 
 
+def _ha_midea_owned(hass: Any) -> set[str]:
+    """Hosts/MACs already handled by an active ``midea_ac_lan`` / ``midea_ac`` HA entry.
+
+    Those integrations hold the token+key a V3 appliance needs; UniHome's own midea
+    driver has none, so a second device for the same appliance can never connect and
+    would only anchor an "offline" row in front of the working HA entities.
+    """
+    out: set[str] = set()
+    entries_fn = getattr(getattr(hass, "config_entries", None), "async_entries", None)
+    if not callable(entries_fn):
+        return out
+    for domain in ("midea_ac_lan", "midea_ac"):
+        try:
+            entries = entries_fn(domain) or ()
+        except Exception:  # noqa: BLE001 - never break startup on a registry hiccup
+            continue
+        for entry in entries:
+            if getattr(entry, "disabled_by", None) is not None:
+                continue
+            data = getattr(entry, "data", None) or {}
+            if not isinstance(data, Mapping):
+                continue
+            for key in ("ip_address", "host", "address"):
+                host = _opt_str(data.get(key)).lower()
+                if host:
+                    out.add(host)
+            mac = norm_mac_colon(_opt_str(data.get("mac")))
+            if mac:
+                out.add(mac)
+    return out
+
+
+def _owned_by_ha(item: Mapping[str, Any], owned: set[str]) -> bool:
+    if not owned:
+        return False
+    host = _opt_str(item.get("host")).lower()
+    if host and host in owned:
+        return True
+    mac = norm_mac_colon(_opt_str(item.get("mac")))
+    return bool(mac and mac in owned)
+
+
 def sanitize_stored_lan_brands(hass: Any, entry: Any) -> bool:
-    """Collapse duplicate stored LAN brand device records in entry.options before stack build."""
+    """Clean stored LAN brand records before the stack build.
+
+    Collapses duplicates and drops ``midea`` records whose appliance is already covered
+    by an active ``midea_ac_lan`` / ``midea_ac`` HA entry (see :func:`_ha_midea_owned`).
+    """
     opts = getattr(entry, "options", None)
     if not isinstance(opts, Mapping):
         return False
+    owned = _ha_midea_owned(hass)
     updates: dict[str, Any] = {}
     for brand in LAN_BRANDS:
         bcfg = opts.get(brand)
         if not isinstance(bcfg, Mapping):
             continue
         raw_devs = bcfg.get("devices")
-        if not isinstance(raw_devs, list) or len(raw_devs) <= 1:
+        if not isinstance(raw_devs, list):
             continue
         devs = [dict(d) for d in raw_devs if isinstance(d, Mapping)]
-        deduped = dedup_stored_brand_devices(brand, devs)
-        if len(deduped) != len(raw_devs) or deduped != devs:
-            updates[brand] = {**bcfg, "devices": deduped}
+        changed = False
+        if brand == "midea" and owned:
+            kept = [d for d in devs if not _owned_by_ha(d, owned)]
+            if len(kept) != len(devs):
+                devs = kept
+                changed = True
+        if len(devs) > 1:
+            deduped = dedup_stored_brand_devices(brand, devs)
+            if deduped != devs:
+                devs = deduped
+                changed = True
+        if changed or len(devs) != len(raw_devs):
+            updates[brand] = {**bcfg, "devices": devs}
     if updates:
         update_entry_options(hass, entry, **updates)
         return True

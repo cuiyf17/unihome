@@ -141,7 +141,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
 
     ensure_client_id(hass, entry)
     if any(
-        isinstance(v, Mapping) and isinstance(v.get("devices"), list) and len(v["devices"]) > 1
+        isinstance(v, Mapping) and isinstance(v.get("devices"), list) and len(v["devices"]) > 0
         for v in entry.options.values()
     ):
         from .ecosystems.lan_brands import sanitize_stored_lan_brands
