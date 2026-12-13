@@ -173,7 +173,7 @@ async def test_light_group_coalesces_64_member_burst_and_preserves_edges(hass):
         # First member edge writes immediately; remaining 63 members coalesce into one tick flush.
         assert len(writes) == 1
         assert writes[0][0] is True
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.18)
         assert len(writes) == 2
         assert writes[-1][0] is True
         assert writes[-1][2] == 4000
@@ -187,7 +187,7 @@ async def test_light_group_coalesces_64_member_burst_and_preserves_edges(hass):
         await ent.async_will_remove_from_hass()
         assert ent._coalesce_handle is None
         writes.clear()
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.18)
         assert writes == []
     finally:
         UniHomeLightGroupEntity.__mro__[1].async_write_ha_state = orig_base

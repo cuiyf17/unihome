@@ -31,7 +31,7 @@ CORE_PKG = ROOT / "unihome"
 CORE_REQUIREMENTS = ("cryptography>=41", "aiohttp>=3.9")
 _SKIP_DIRS = {"__pycache__", ".pytest_cache", "_lib"}
 _SKIP_SUFFIXES = {".pyc", ".pyo"}
-_SKIP_NAMES = {".DS_Store", "demo.html", "strings.json"}
+_SKIP_NAMES = {".DS_Store", "demo.html", "strings.json", "device_icons.json", "logo.svg"}
 _SKIP_CORE_NAMES = {".DS_Store", "README.md"}
 _SKIP_CORE_TOP_DIRS = {"daemon"}
 _SKIP_CORE_RELS = {
@@ -115,7 +115,10 @@ def _minify_html_static(chunk: str) -> str:
             flags=re.S | re.I,
         )
         p = re.sub(r">\s+<", "><", p)
-        out.append(re.sub(r"\s*\n[ \t]*", " ", p))
+        p = re.sub(r">\s*\n[ \t]*$", ">", p)
+        p = re.sub(r"^\s*\n[ \t]*<", "<", p)
+        p = re.sub(r"\s*\n[ \t]*", " ", p)
+        out.append(re.sub(r"[ \t]{2,}", " ", p))
     return "".join(out)
 
 
@@ -1138,16 +1141,23 @@ def build(tag: str, out: Path) -> Path:
     entries = _entries()
     locale_keys = _locale_key_tables()
     out.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for p, name in entries:
-            arcname, data, ctype = _transform_entry(p, name, manifest, locale_keys)
-            info = zipfile.ZipInfo(arcname, _FIXED_TIME)
-            info.compress_type = ctype
-            info.external_attr = 0o644 << 16
-            if ctype == zipfile.ZIP_DEFLATED:
-                z.writestr(info, data, compresslevel=9)
-            else:
-                z.writestr(info, data)
+    tmp_out = out.with_suffix(f"{out.suffix}.tmp")
+    try:
+        with zipfile.ZipFile(tmp_out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for p, name in entries:
+                arcname, data, ctype = _transform_entry(p, name, manifest, locale_keys)
+                info = zipfile.ZipInfo(arcname, _FIXED_TIME)
+                info.compress_type = ctype
+                info.external_attr = 0o644 << 16
+                if ctype == zipfile.ZIP_DEFLATED:
+                    z.writestr(info, data, compresslevel=9)
+                else:
+                    z.writestr(info, data)
+        tmp_out.replace(out)
+    except BaseException:
+        if tmp_out.exists():
+            tmp_out.unlink()
+        raise
     return out
 
 

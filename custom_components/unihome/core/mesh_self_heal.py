@@ -23,6 +23,7 @@ from .. import _util
 from ..const import MESH_GATEWAY_MODEL_TOKENS
 from ..ecosystems.payload import find_mesh_pool_and_transport
 from .proximity_room import is_ble_or_mesh_device
+from .supervisor import is_sleepy_or_passive_device
 
 _MESH_PROVISION_EXPORTS = frozenset({
     "BleakClient",
@@ -52,6 +53,10 @@ _FLEX_ENABLED_VAL_RE = re.compile(r"^(?:on|open|enable|enabled|1|true)$", re.I)
 _DEFAULT_POWER_PROP_RE = re.compile(r"^(?:default|default[-_]?power[-_]?on[-_]?state)$")
 _NEG_CACHE_TTL_S = 3600.0
 _MAC_COOLDOWN_S = 60.0
+_MAC_COOLDOWN_SCHEDULE_S = (60.0, 120.0, 300.0, 900.0, 1800.0)
+_MAX_GATT_RETRIES = 5
+_RECENT_OFFLINE_WINDOW_S = 900.0
+_SAVE_DEBOUNCE_S = 3.0
 _MAX_META_RETRIES = 5
 _CRED_HASH_PREFIX = "b2b:"
 _MESH_BINDING_FIELDS = ("dev_key", "unicast_addr", "pri_address", "net_key", "app_key")
@@ -167,7 +172,7 @@ class KnownDeviceSnapshot:
             **{f: getattr(self, f) for f in (*_SNAP_STR_FIELDS, "had_flex_on", "had_user_name", "detected_ts")},
             "subclass_id": self.subclass_id,
             "power_on_prop": list(self.power_on_prop) if self.power_on_prop is not None else None,
-            "entity_map": [[d, s, eid] for (d, s), eid in self.entity_map.items()],
+            "entity_map": [[d, s, eid] for (d, s), eid in sorted(self.entity_map.items())],
         }
 
     @classmethod
@@ -373,6 +378,11 @@ def _find_default_power_prop(spec: Any, cur_val_fn: Callable[[int, int], Any]) -
     return None
 
 
+def _self_heal_payload_sig(payload: Mapping[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+
+
 class MeshResetSelfHealer:
     """Detects factory-reset BLE Mesh devices and restores them into Xiaomi Cloud & HA."""
 
@@ -383,8 +393,14 @@ class MeshResetSelfHealer:
         "_rescan_delay_s",
         "_config_retry_delay_s",
         "_lock",
+        "_save_lock",
         "_neg_cache",
         "_mac_cooldown",
+        "_mac_cooldown_step",
+        "_mac_gatt_attempts",
+        "_last_beacon_ts",
+        "_offline_seen_at",
+        "_logged_warn_keys",
         "_history",
         "_snapshots",
         "_pending_reset_macs",
@@ -392,6 +408,9 @@ class MeshResetSelfHealer:
         "_known_macs_cache",
         "_store",
         "_store_loaded",
+        "_persisted_sig",
+        "_save_timer",
+        "_save_dirty",
         "_require_live_read",
         "_last_pending_sync_ts",
         "_mac_restore_locks",
@@ -415,8 +434,14 @@ class MeshResetSelfHealer:
         self._rescan_delay_s = float(rescan_delay_s)
         self._config_retry_delay_s = float(config_retry_delay_s)
         self._lock = asyncio.Lock()
+        self._save_lock = asyncio.Lock()
         self._neg_cache: dict[str, float] = {}
         self._mac_cooldown: dict[str, float] = {}
+        self._mac_cooldown_step: dict[str, int] = {}
+        self._mac_gatt_attempts: dict[str, int] = {}
+        self._last_beacon_ts: dict[str, float] = {}
+        self._offline_seen_at: dict[str, float] = {}
+        self._logged_warn_keys: dict[Any, Any] = {}
         self._history: deque[dict[str, Any]] = deque(maxlen=20)
         self._snapshots: dict[str, KnownDeviceSnapshot] = {}
         self._pending_reset_macs: dict[str, dict[str, Any]] = {}
@@ -424,6 +449,9 @@ class MeshResetSelfHealer:
         self._known_macs_cache: frozenset[str] | None = None
         self._store = store
         self._store_loaded = False
+        self._persisted_sig: str | None = None
+        self._save_timer: asyncio.TimerHandle | None = None
+        self._save_dirty = False
         self._require_live_read = bool(require_live_read)
         self._last_pending_sync_ts: float = -999.0
         self._mac_restore_locks: dict[str, asyncio.Lock] = {}
@@ -450,6 +478,101 @@ class MeshResetSelfHealer:
             return self._store
         return None
 
+    def _build_persist_payload(self) -> dict[str, Any]:
+        return {
+            "pending": {m: dict(self._pending_reset_macs[m]) for m in sorted(self._pending_reset_macs)},
+            "snapshots": {
+                m: self._snapshots[m].to_dict()
+                for m in sorted(self._pending_reset_macs)
+                if m in self._snapshots
+            },
+            "history": list(self._history),
+        }
+
+    def _cancel_save_timer(self) -> None:
+        h = self._save_timer
+        if h is not None:
+            h.cancel()
+            self._save_timer = None
+
+    def _fire_scheduled_save(self) -> None:
+        self._save_timer = None
+        if getattr(self.runtime, "_stopped", False):
+            return
+        spawn = getattr(self.runtime, "_spawn", None)
+        if callable(spawn):
+            with contextlib.suppress(Exception):
+                spawn(self.async_save())
+                return
+        with contextlib.suppress(RuntimeError):
+            asyncio.create_task(self.async_save())
+
+    def _spawn_save(self) -> None:
+        self._cancel_save_timer()
+        self._save_dirty = False
+        if self._get_store() is None:
+            return
+        self._fire_scheduled_save()
+
+    def _warn_once_per_change(self, key: Any, signature: Any, msg: str, *args: Any) -> None:
+        if self._logged_warn_keys.get(key) != signature:
+            if len(self._logged_warn_keys) >= 512:
+                self._logged_warn_keys.clear()
+            self._logged_warn_keys[key] = signature
+            _LOG.warning(msg, *args)
+        else:
+            _LOG.debug(msg, *args)
+
+    def _clear_warn_keys_for_mac(self, mac: str) -> None:
+        if not self._logged_warn_keys:
+            return
+        for k in [k for k in self._logged_warn_keys if isinstance(k, tuple) and mac in k]:
+            self._logged_warn_keys.pop(k, None)
+
+    def _mac_cooldown_wait_s(self, mac: str) -> float:
+        step = self._mac_cooldown_step.get(mac, 0)
+        if step <= 0:
+            return 0.0
+        idx = min(step - 1, len(_MAC_COOLDOWN_SCHEDULE_S) - 1)
+        return _MAC_COOLDOWN_SCHEDULE_S[idx]
+
+    def _is_mac_on_cooldown(self, mac: str, now: float) -> bool:
+        ts = self._mac_cooldown.get(mac)
+        if ts is None:
+            return False
+        wait_s = self._mac_cooldown_wait_s(mac) or _MAC_COOLDOWN_S
+        return (now - ts) < wait_s
+
+    def _record_mac_attempt(self, mac: str, now: float) -> None:
+        self._mac_cooldown[mac] = now
+        self._mac_cooldown_step[mac] = self._mac_cooldown_step.get(mac, 0) + 1
+
+    def _has_recent_offline_mesh_switch(self, now: float) -> bool:
+        rt = self.runtime
+        hub_devs = getattr(getattr(rt, "hub", None), "devices", None)
+        if not isinstance(hub_devs, Mapping) or not hub_devs:
+            return False
+        spec_fn = getattr(rt.hub, "spec_for", None)
+        excluded = getattr(rt, "excluded", ()) or ()
+        recent = False
+        seen_dids: set[str] = set()
+        for did, info in hub_devs.items():
+            if did in excluded or not is_ble_or_mesh_device(info):
+                continue
+            spec = spec_fn(did) if callable(spec_fn) else None
+            if is_sleepy_or_passive_device(info, spec):
+                continue
+            seen_dids.add(did)
+            if getattr(info, "online", None) is False:
+                first_ts = self._offline_seen_at.setdefault(did, now)
+                if (now - first_ts) <= _RECENT_OFFLINE_WINDOW_S:
+                    recent = True
+            else:
+                self._offline_seen_at.pop(did, None)
+        for stale_did in [d for d in self._offline_seen_at if d not in seen_dids]:
+            self._offline_seen_at.pop(stale_did, None)
+        return recent
+
     async def async_load(self) -> None:
         """Load persisted self-heal snapshots, pending tasks, and history from HA Store."""
         if self._store_loaded:
@@ -462,7 +585,9 @@ class MeshResetSelfHealer:
         with contextlib.suppress(Exception):
             raw = await st.async_load()
         if not isinstance(raw, Mapping):
+            self._persisted_sig = _self_heal_payload_sig(self._build_persist_payload())
             return
+        migrated_legacy = False
         for mac_k, sraw in (raw.get("snapshots") or {}).items():
             if not isinstance(sraw, Mapping):
                 continue
@@ -470,9 +595,12 @@ class MeshResetSelfHealer:
             if mac and mac not in self._snapshots:
                 snap = KnownDeviceSnapshot.from_dict(sraw)
                 snap.mac = mac
-                snap.old_token = _hash_cred(snap.old_token)
-                snap.old_bindkey = _hash_cred(snap.old_bindkey)
-                snap.old_mesh_key_fp = _normalize_legacy_mesh_fp(snap.old_mesh_key_fp)
+                raw_tok, raw_bk, raw_fp = snap.old_token, snap.old_bindkey, snap.old_mesh_key_fp
+                snap.old_token = _hash_cred(raw_tok)
+                snap.old_bindkey = _hash_cred(raw_bk)
+                snap.old_mesh_key_fp = _normalize_legacy_mesh_fp(raw_fp)
+                if (snap.old_token, snap.old_bindkey, snap.old_mesh_key_fp) != (raw_tok, raw_bk, raw_fp):
+                    migrated_legacy = True
                 self._snapshots[mac] = snap
         for mac_k, praw in (raw.get("pending") or {}).items():
             mac = _util.norm_mac_colon(str(mac_k or ""))
@@ -498,6 +626,8 @@ class MeshResetSelfHealer:
             for h in raw["history"]:
                 if isinstance(h, Mapping):
                     self._history.append(dict(h))
+        if not migrated_legacy:
+            self._persisted_sig = _self_heal_payload_sig(self._build_persist_payload())
         for mac, rec in list(self._pending_reset_macs.items()):
             if rec.get("stage") == "metadata_pending":
                 continue
@@ -509,30 +639,54 @@ class MeshResetSelfHealer:
         st = self._get_store()
         if st is None:
             return
-        payload = {
-            "pending": {m: dict(v) for m, v in self._pending_reset_macs.items()},
-            "snapshots": {
-                m: s.to_dict()
-                for m, s in self._snapshots.items()
-                if m in self._pending_reset_macs
-            },
-            "history": list(self._history),
-        }
-        with contextlib.suppress(Exception):
-            await st.async_save(payload)
+        self._cancel_save_timer()
+        async with self._save_lock:
+            payload = self._build_persist_payload()
+            sig = _self_heal_payload_sig(payload)
+            if sig == self._persisted_sig:
+                self._save_dirty = False
+                return
+            try:
+                await st.async_save(payload)
+            except Exception:
+                self._save_dirty = True
+                return
+            self._persisted_sig = sig
+            self._save_dirty = False
 
-    def _schedule_save(self) -> None:
+    def _schedule_save(self, *, delay_s: float = _SAVE_DEBOUNCE_S) -> None:
+        self._save_dirty = True
         if self._get_store() is None:
             return
-        spawn = getattr(self.runtime, "_spawn", None)
-        if callable(spawn):
-            with contextlib.suppress(Exception):
-                spawn(self.async_save())
+        if self._save_timer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            spawn = getattr(self.runtime, "_spawn", None)
+            if callable(spawn):
+                with contextlib.suppress(Exception):
+                    spawn(self.async_save())
+            return
+        self._save_timer = loop.call_later(max(0.0, delay_s), self._fire_scheduled_save)
+
+    async def async_flush_save(self) -> None:
+        """Cancel any debounced save timer and flush dirty state immediately."""
+        self._cancel_save_timer()
+        if self._save_dirty:
+            await self.async_save()
+
+    async_close = async_flush_save
 
     def _drop_mac(self, mac: str) -> bool:
         snap = self._snapshots.pop(mac, None)
         self._neg_cache.pop(mac, None)
         self._mac_cooldown.pop(mac, None)
+        self._mac_cooldown_step.pop(mac, None)
+        self._mac_gatt_attempts.pop(mac, None)
+        self._last_beacon_ts.pop(mac, None)
+        self._mac_restore_locks.pop(mac, None)
+        self._clear_warn_keys_for_mac(mac)
         was_pending = self._pending_reset_macs.pop(mac, None) is not None
         if was_pending and snap is not None and snap.old_did:
             self._sync_mesh_reset_state(snap.old_did, False)
@@ -582,6 +736,10 @@ class MeshResetSelfHealer:
         if not norm or not self.is_known_mac(norm):
             return None
         if norm in self._pending_reset_macs and norm in self._snapshots:
+            # A fresh unprovisioned BLE beacon unlocks active GATT retry limits.
+            self._mac_gatt_attempts.pop(norm, None)
+            self._mac_cooldown_step.pop(norm, None)
+            self._mac_cooldown.pop(norm, None)
             return self._snapshots.get(norm)
         snaps = self.refresh_known_snapshots()
         now = time.time()
@@ -591,7 +749,7 @@ class MeshResetSelfHealer:
         added_pending = norm not in self._pending_reset_macs
         if added_pending:
             self._pending_reset_macs[norm] = {"ts": now, "stage": "detected", "target_did": "", "last_error": ""}
-            self._schedule_save()
+            self._spawn_save()
         if snap is not None and snap.old_did:
             self._sync_mesh_reset_state(snap.old_did, True)
         if added_pending:
@@ -663,7 +821,6 @@ class MeshResetSelfHealer:
     ) -> dict[str, Any] | None:
         self._last_meta_failures.pop(snap.mac, None)
         self._set_pending_state(snap.mac, stage="rebound", target_did=restored_did)
-        await self.async_save()
         if not await self._restore_runtime_and_ha(snap, restored_did, restored_info):
             self._last_meta_failures.pop(snap.mac, None)
             return None
@@ -700,6 +857,11 @@ class MeshResetSelfHealer:
             }
         else:
             self._pending_reset_macs.pop(snap.mac, None)
+            self._mac_cooldown.pop(snap.mac, None)
+            self._mac_cooldown_step.pop(snap.mac, None)
+            self._mac_gatt_attempts.pop(snap.mac, None)
+            self._last_beacon_ts.pop(snap.mac, None)
+            self._clear_warn_keys_for_mac(snap.mac)
             if restored_did != snap.old_did:
                 self._snapshots.pop(snap.mac, None)
             entry = {
@@ -1423,7 +1585,9 @@ class MeshResetSelfHealer:
                             )
                         except Exception as exc:
                             err_msg = str(exc) or exc.__class__.__name__
-                            _LOG.warning(
+                            self._warn_once_per_change(
+                                ("prov_exc", snap.mac, router_label, proxy_label),
+                                err_msg,
                                 "Mesh 1.0 secure provision failed (%s / %s -> %s): %s",
                                 router_label,
                                 proxy_label,
@@ -1438,7 +1602,9 @@ class MeshResetSelfHealer:
                         if res.ok or res.device_confirmed:
                             return res, f"{router_label}/{proxy_label}"
                         err_msg = res.error or "mesh_v1_prov_failed"
-                        _LOG.warning(
+                        self._warn_once_per_change(
+                            ("prov_res", snap.mac, router_label, proxy_label),
+                            err_msg,
                             "Mesh 1.0 secure provision failed (%s / %s -> %s): %s",
                             router_label,
                             proxy_label,
@@ -1452,12 +1618,19 @@ class MeshResetSelfHealer:
                     break
             except Exception as exc:
                 err_msg = str(exc) or exc.__class__.__name__
-                _LOG.warning("Router cloud RPC %s unavailable for %s: %s", router_label, snap.mac, err_msg)
+                self._warn_once_per_change(
+                    ("router_rpc", snap.mac, router_label),
+                    err_msg,
+                    "Router cloud RPC %s unavailable for %s: %s",
+                    router_label,
+                    snap.mac,
+                    err_msg,
+                )
                 errs.append(f"{router_label}:{err_msg}")
 
         if errs:
             self._set_pending_state(snap.mac, stage="mesh_v1_prov_failed", last_error=" | ".join(errs)[:240])
-            await self.async_save()
+            self._schedule_save()
         return last_res, ""
 
     def _pick_live_read_prop(self, spec: Any) -> tuple[int, int]:
@@ -1497,8 +1670,13 @@ class MeshResetSelfHealer:
 
     async def _verify_live_read(self, did: str, spec: Any) -> bool:
         """Read one live property preferring direct Mesh RPC, else bypassing hub cache."""
-        siid, piid = self._pick_live_read_prop(spec)
         hub = getattr(self.runtime, "hub", None)
+        dev_fn = getattr(hub, "device", None)
+        hub_devs = getattr(hub, "devices", None)
+        info = dev_fn(did) if callable(dev_fn) else (hub_devs.get(did) if isinstance(hub_devs, Mapping) else None)
+        if info is not None and is_sleepy_or_passive_device(info, spec):
+            return True
+        siid, piid = self._pick_live_read_prop(spec)
         get_props = getattr(hub, "get_props", None)
         _pool, mesh_tr = find_mesh_pool_and_transport(self.runtime)
         tr_get = getattr(mesh_tr, "get_props", None) if mesh_tr is not None else None
@@ -1734,7 +1912,7 @@ class MeshResetSelfHealer:
                         }
                     changed = True
         if changed:
-            await self.async_save()
+            self._schedule_save()
         if retried:
             self._push_devices()
         return retried
@@ -1773,7 +1951,7 @@ class MeshResetSelfHealer:
         if snap.old_did and snap.old_did != probe_did:
             self._sync_mesh_reset_state(snap.old_did, False, notify=True)
         self._pending_reset_macs.pop(mac, None)
-        await self.async_save()
+        self._schedule_save()
         return None
 
     async def _restore_runtime_and_ha(
@@ -2058,10 +2236,31 @@ class MeshResetSelfHealer:
                             cmac = _util.norm_mac_colon(str(cand["mac"]))
                             if cmac:
                                 discovered_reset_macs.add(cmac)
-                                self.note_reset_detected(cmac)
+                                cand_ts = cand.get("last_seen")
+                                if isinstance(cand_ts, (int, float)) and not isinstance(cand_ts, bool):
+                                    prev_ts = self._last_beacon_ts.get(cmac, -1.0)
+                                    if float(cand_ts) > prev_ts:
+                                        self._last_beacon_ts[cmac] = float(cand_ts)
+                                        if prev_ts >= 0.0:
+                                            self._mac_gatt_attempts.pop(cmac, None)
+                                if cmac not in self._pending_reset_macs or cmac not in self._snapshots:
+                                    self.note_reset_detected(cmac)
             if norm_target and not self._has_fresh_registered_evidence(norm_target):
-                self.note_reset_detected(norm_target)
-            hits_by_mac = await self._scan_with_retry(norm_target)
+                if norm_target not in self._pending_reset_macs or norm_target not in self._snapshots:
+                    self.note_reset_detected(norm_target)
+            now = time.monotonic()
+            has_active_pending = any(
+                not (isinstance(rec, Mapping) and rec.get("stage") == "metadata_pending")
+                for rec in self._pending_reset_macs.values()
+            )
+            should_scan = bool(
+                force
+                or norm_target
+                or has_active_pending
+                or discovered_reset_macs
+                or self._has_recent_offline_mesh_switch(now)
+            )
+            hits_by_mac = await self._scan_with_retry(norm_target) if should_scan else {}
             snaps = self.refresh_known_snapshots()
             meta_retried = await self._retry_pending_metadata(force=force)
             if not snaps:
@@ -2080,7 +2279,7 @@ class MeshResetSelfHealer:
             now = time.monotonic()
             if self._mac_cooldown:
                 for expired_mac in [
-                    m for m, ts in self._mac_cooldown.items() if (now - ts) >= _MAC_COOLDOWN_S
+                    m for m in list(self._mac_cooldown) if not self._is_mac_on_cooldown(m, now)
                 ]:
                     self._mac_cooldown.pop(expired_mac, None)
             healed: list[dict[str, Any]] = list(meta_retried)
@@ -2100,17 +2299,17 @@ class MeshResetSelfHealer:
                     registered_verify_macs.add(mac)
                     continue
                 cur_now = time.monotonic()
-                if not force and (cur_now - self._mac_cooldown.get(mac, -999.0)) < _MAC_COOLDOWN_S:
+                if not force and self._is_mac_on_cooldown(mac, cur_now):
                     continue
                 gw_attempted_macs.add(mac)
                 chosen = await self._provision_via_best_gateway(hits)
                 if chosen is None:
                     continue
-                self._mac_cooldown[mac] = time.monotonic()
+                self._record_mac_attempt(mac, time.monotonic())
                 restored_did, restored_info = await self._refresh_and_find_did(snap)
                 if not restored_did or restored_info is None:
                     self._set_pending_state(mac, stage="bind_unconfirmed", last_error="cloud_rejoin_unconfirmed")
-                    await self.async_save()
+                    self._schedule_save()
                     continue
                 entry = await self._complete_restore(snap, restored_did, restored_info, chosen.gw_name)
                 if entry is None:
@@ -2144,7 +2343,9 @@ class MeshResetSelfHealer:
                 if snap is None:
                     continue
                 if self._has_fresh_registered_evidence(mac):
-                    _LOG.warning(
+                    self._warn_once_per_change(
+                        ("fresh_reg_block", mac),
+                        snap.name,
                         "Blocking Mesh 1.0 re-provision for %s (%s): fresh registered=1 / 0x1828 evidence present; verifying cloud & live state",
                         snap.name,
                         mac,
@@ -2152,9 +2353,12 @@ class MeshResetSelfHealer:
                     registered_verify_macs.add(mac)
                     continue
                 cur_now = time.monotonic()
-                if not force and (cur_now - self._mac_cooldown.get(mac, -999.0)) < _MAC_COOLDOWN_S:
+                if not force and self._is_mac_on_cooldown(mac, cur_now):
                     continue
-                self._mac_cooldown[mac] = cur_now
+                if not force and self._mac_gatt_attempts.get(mac, 0) >= _MAX_GATT_RETRIES:
+                    continue
+                self._record_mac_attempt(mac, cur_now)
+                self._mac_gatt_attempts[mac] = self._mac_gatt_attempts.get(mac, 0) + 1
                 res, gw_label = await self._try_mesh_v1_secure_provision(snap)
                 if res is None or not (res.ok or res.device_confirmed):
                     continue
@@ -2178,7 +2382,7 @@ class MeshResetSelfHealer:
                         target_did=res.did,
                         last_error="cloud_rejoin_unconfirmed",
                     )
-                    await self.async_save()
+                    self._schedule_save()
                     continue
                 entry = await self._complete_restore(snap, restored_did, restored_info, gw_label)
                 if entry is None:
@@ -2195,8 +2399,8 @@ class MeshResetSelfHealer:
                     entry["flex_restored"],
                 )
             for mac in gw_attempted_macs:
-                if mac not in healed_macs:
-                    self._mac_cooldown.setdefault(mac, time.monotonic())
+                if mac not in healed_macs and mac not in self._mac_cooldown:
+                    self._record_mac_attempt(mac, time.monotonic())
 
             if self._pending_reset_macs:
                 for entry in await self._sync_and_restore_pending_rebounds(

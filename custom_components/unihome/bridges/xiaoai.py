@@ -328,17 +328,27 @@ class XiaoAiManager:
         return s
 
     async def async_set_speaker(self, did: str, enabled: bool) -> BridgeSettings:
-        from unihome.voice.xiaoai_bridge import parse_settings
+        from unihome.voice.xiaoai_bridge import DEVICE_LIST_TTL_S, parse_settings
 
         await self.async_load()
         in_list = did in self.settings.speakers
         if bool(enabled) == in_list:
             return self.settings
         if enabled:
-            known = {d.miot_did for d in await self.bridge.speakers()}
-            if did not in known:
-                err_cls = globals().get("XiaoAiSettingsError") or _make_settings_error_cls()
-                raise err_cls("this speaker is not in the cloud account")
+            devs_cache = getattr(self.bridge, "_devices", None)
+            devs_at = getattr(self.bridge, "_devices_at", None)
+            clock_fn = getattr(self.bridge, "_clock", self._clock)
+            cache_fresh = (
+                isinstance(devs_cache, Mapping)
+                and did in devs_cache
+                and devs_at is not None
+                and 0.0 <= (float(clock_fn()) - float(devs_at)) < DEVICE_LIST_TTL_S
+            )
+            if not cache_fresh:
+                known = {d.miot_did for d in await self.bridge.speakers()}
+                if did not in known:
+                    err_cls = globals().get("XiaoAiSettingsError") or _make_settings_error_cls()
+                    raise err_cls("this speaker is not in the cloud account")
             cur = [*self.settings.speakers, did]
         else:
             cur = [d for d in self.settings.speakers if d != did]

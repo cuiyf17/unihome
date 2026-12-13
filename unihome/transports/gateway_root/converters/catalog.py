@@ -18,7 +18,6 @@ for ``"a.b.c"``. Real MIoT siids stay below 256, so the two ranges never collide
 from __future__ import annotations
 
 import gzip
-import json
 import re
 import threading
 from collections.abc import Iterator, Mapping
@@ -27,6 +26,8 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from unihome.net.jsonwire import loads as _json_loads
 
 DATA = Path(__file__).resolve().parent / "data" / "xg3_devices.json.gz"
 _EMPTY_MAP: Mapping[str, Any] = MappingProxyType({})
@@ -53,6 +54,7 @@ _V_SUFFIX_RE = re.compile(r"\.v\d+$")
 
 # ------------------------------------------------------------------ addressing
 
+@lru_cache(maxsize=512)
 def lumi_key(res_name: str) -> tuple[int, int] | None:
     """``"4.1.85"`` -> synthetic ``(siid, piid)``; ``None`` if not a lumi resource name."""
     m = _LUMI_RE.match(res_name) if isinstance(res_name, str) else None
@@ -87,6 +89,7 @@ class MiRef:
         return self.siid, self.iid
 
 
+@lru_cache(maxsize=512, typed=True)
 def parse_mi(mi: Any) -> MiRef | None:
     if isinstance(mi, bool):
         return None
@@ -574,8 +577,8 @@ def load() -> Catalog:
         return _CATALOG
     with _LOAD_LOCK:
         if _CATALOG is None:
-            with gzip.open(DATA, "rt", encoding="utf-8") as fh:
-                _CATALOG = Catalog(json.load(fh))
+            with gzip.open(DATA, "rb") as fh:
+                _CATALOG = Catalog(_json_loads(fh.read()))
         return _CATALOG
 
 

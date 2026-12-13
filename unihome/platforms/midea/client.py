@@ -31,14 +31,6 @@ class MideaConfig:
     is_fe: bool | None = None
     timeout: float = 2.5
 
-    @property
-    def effective_version(self) -> int:
-        if self.version in (2, 3):
-            return int(self.version)
-        if self.token and self.key:
-            return 3
-        return 2
-
 
 def _hex_or_bytes(value: str | bytes | None) -> bytes:
     if value is None:
@@ -307,29 +299,6 @@ class MideaLanClient:
         for raw in reversed(frames):
             try:
                 return P.decode_ac_state(raw)
-            except S.MideaProtocolError:
-                continue
-        return None
-
-    async def set_cc_state(
-        self,
-        *,
-        is_fe: bool | None = None,
-        controls: list[tuple[P.CCControlId | int, int]] | None = None,
-        **legacy_kwargs: Any,
-    ) -> P.CCState | None:
-        """Send either an 0xFE TLV or legacy 0xC3 control frame for 0xCC devices."""
-        use_fe = self.is_fe_format if is_fe is None else is_fe
-        if use_fe and controls is not None:
-            frame = P.build_cc_fe_set(controls)
-        else:
-            frame = P.build_cc_legacy_set(**legacy_kwargs)
-        frames = await self.send_frame(frame)
-        for raw in reversed(frames):
-            try:
-                state = P.decode_cc_state(raw)
-                self.is_fe_format = state.is_fe_format
-                return state
             except S.MideaProtocolError:
                 continue
         return None

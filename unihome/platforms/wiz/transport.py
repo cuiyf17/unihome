@@ -49,9 +49,17 @@ class WizTransport(BaseLanPlatformTransport):
         client: WizLanClient = dev.meta["client"]
         t0 = self._clock()
         pilot = await client.get_pilot()
-        if not client.system_config:
+        if not client.system_config and t0 >= float(dev.meta.get("syscfg_next_at") or 0.0):
             with contextlib.suppress(Exception):
                 await client.get_system_config()
+            if client.system_config:
+                dev.meta["syscfg_fail_streak"] = 0
+                dev.meta["syscfg_next_at"] = 0.0
+            else:
+                streak = int(dev.meta.get("syscfg_fail_streak") or 0) + 1
+                dev.meta["syscfg_fail_streak"] = streak
+                delay = min(300.0, max(self._poll_interval, 15.0) * (2 ** min(streak - 1, 4)))
+                dev.meta["syscfg_next_at"] = t0 + delay
         self._record_rtt_since(t0)
 
         self._update_dev_mac(dev, client.mac or str(pilot.get("mac") or ""), lower_compact=True)

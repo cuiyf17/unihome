@@ -194,7 +194,6 @@ _DOMAIN_LABELS: dict[str, str] = {
 
 _ZIGBEE_BACKENDS = frozenset({"auto", "zha", "zigbee2mqtt", "deconz"})
 HOMEKIT_INBOUND_DOMAINS = frozenset({"homekit_controller"})
-HOMEKIT_OUTBOUND_DOMAINS = frozenset({"homekit"})
 
 
 def homekit_direction(domain: str) -> str:

@@ -30,10 +30,92 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from unihome.core.customizes.hints import device_hints
+
 from .stack_adapter import kind_str
 
 _LOG = logging.getLogger(__name__)
 _LOCAL_DIRECT_KINDS = frozenset({"miio_lan", "central_mips", "gateway_root", "xiaomihub"})
+_SLEEPY_PROTOCOLS = frozenset({"ble", "bt"})
+_MAINS_ACTUATOR_SERVICES = frozenset({
+    "switch", "light", "outlet", "curtain", "fan", "air-conditioner",
+    "thermostat", "heater", "humidifier", "dehumidifier", "air-purifier",
+    "airer", "vacuum", "water-heater", "kettle", "cooker", "washer",
+    "dishwasher", "oven", "microwave", "motor-controller", "valve",
+})
+_SLEEPY_MODEL_TOKENS = (
+    ".lock.", "doorbell", "cateye", "sensor_magnet", ".magnet",
+    "sensor_motion", ".motion.", "sensor_wleak", "water_leak", "wleak",
+    "sensor_smoke", ".smoke", "sensor_ht", "thermometer", "hygrometer",
+)
+_SLEEPY_URN_TOKENS = (
+    ":lock:", ":video-doorbell:", ":doorbell:", ":cateye:",
+    ":magnet-sensor:", ":motion-sensor:", ":water-leak:", ":water-leak-sensor:",
+    ":submersion-sensor:", ":smoke-sensor:", ":temperature-humidity-sensor:",
+)
+_SLEEPY_SPEC_SERVICES = frozenset({
+    "lock", "video-doorbell", "doorbell", "magnet-sensor", "motion-sensor",
+    "water-leak", "water-leak-sensor", "submersion-sensor", "smoke-sensor",
+    "temperature-humidity-sensor",
+})
+_ZIGBEE_SLEEPY_MODELS = (".lock.", "doorbell", "cateye")
+_ZIGBEE_SLEEPY_URNS = (":lock:", ":video-doorbell:", ":doorbell:", ":cateye:")
+_ZIGBEE_SLEEPY_SVCS = frozenset({"lock", "video-doorbell", "doorbell"})
+
+
+def is_sleepy_or_passive_device(info: Any, spec: Any = None, hints: Any = None) -> bool:
+    """Return True if *info* is a sleepy/passive device that must not be wake-polled."""
+    if hints is not None and bool(getattr(hints, "unreadable", False)):
+        return True
+    if info is None:
+        return False
+    did = str(getattr(info, "did", "") or "")
+    if did.startswith("blt."):
+        return True
+    extra = getattr(info, "extra", None)
+    if isinstance(extra, Mapping) and (extra.get("sleepy") or extra.get("battery_powered") or extra.get("passive")):
+        return True
+    model = str(getattr(info, "model", "") or "").strip()
+    if hints is None and model:
+        with contextlib.suppress(Exception):
+            spec_arg = spec if (spec is not None and hasattr(spec, "services")) else None
+            hints = device_hints(spec_arg, model)
+        if hints is not None and bool(getattr(hints, "unreadable", False)):
+            return True
+    services = getattr(spec, "services", None)
+    svc_names = (
+        {str(getattr(svc, "name", "") or "").lower() for svc in services.values()}
+        if isinstance(services, Mapping)
+        else set()
+    )
+    if svc_names & _MAINS_ACTUATOR_SERVICES:
+        return False
+    proto = str(getattr(info, "protocol", "") or "").strip().lower()
+    if proto in _SLEEPY_PROTOCOLS:
+        return True
+    model_low = model.lower()
+    urn_low = str(
+        getattr(info, "urn", "") or getattr(getattr(spec, "urn", None), "raw", "") or ""
+    ).strip().lower()
+    if proto == "zigbee":
+        # Gateway-cached Zigbee sensors report via powered gateway RAM; only locks/doorbells are wake-guarded.
+        if (
+            model_low.startswith("lock.")
+            or any(tok in model_low for tok in _ZIGBEE_SLEEPY_MODELS)
+            or any(tok in urn_low for tok in _ZIGBEE_SLEEPY_URNS)
+            or bool(svc_names & _ZIGBEE_SLEEPY_SVCS)
+        ):
+            return True
+        return False
+    if model_low.startswith("lock.") or any(tok in model_low for tok in _SLEEPY_MODEL_TOKENS):
+        return True
+    if any(tok in urn_low for tok in _SLEEPY_URN_TOKENS):
+        return True
+    if svc_names & _SLEEPY_SPEC_SERVICES:
+        return True
+    if "battery" in svc_names and proto != "cloud" and "camera-control" not in svc_names:
+        return True
+    return False
 
 TICK_S = 1.0                    # path health look for paths that cannot notify (and after wake())
 CALM_TICK_S = 5.0               # ... while every path stays up and nothing is queued
@@ -244,11 +326,14 @@ class ReadScheduler:
             if seen is not None and clk - seen < READ_MIN_GAP_S:
                 return False
         info = self.rt.hub.device(did)
-        if info is None or did in self.rt.excluded or (
-            info.online is False and not did.startswith(("blt.", "proxy."))
-        ):
+        if info is None or did in self.rt.excluded:
             return False
-        if self.rt.hub.spec_for(did) is None:
+        spec = self.rt.hub.spec_for(did)
+        if spec is None:
+            return False
+        if is_sleepy_or_passive_device(info, spec):
+            return False
+        if info.online is False and not did.startswith("proxy."):
             return False
         if not self.due(did):
             if count_skip:
@@ -428,11 +513,6 @@ class ReadScheduler:
             await asyncio.gather(*tuple(self._workers), return_exceptions=True)
         return len(due)
 
-    async def _read_all(self, todo: list[str]) -> None:
-        if todo:
-            for i in range(0, len(todo), READ_CONCURRENCY):
-                await asyncio.gather(*(self._read(d) for d in todo[i : i + READ_CONCURRENCY]))
-
     def _take_due(self, *, force_all: bool = False) -> list[tuple[str, int]]:
         """Extract due entries ordered by priority (urgent first), then deadline."""
         now = self.clock()
@@ -459,14 +539,6 @@ class ReadScheduler:
             todo.append((did, prio))
         return todo
 
-    def _take(self) -> list[str]:
-        """Empty the entire queue; returns due devices ordered by priority then deadline."""
-        if self._handle is not None:
-            self._handle.cancel()
-            self._handle = None
-        self._armed_due = None
-        return [did for did, _prio in self._take_due(force_all=True)]
-
     async def _read(self, did: str) -> None:
         async with self._sem:
             self.reads += 1
@@ -484,7 +556,8 @@ class ReadScheduler:
         self._next_silence = now + SILENCE_CHECK_S
         push_list = list(push_dids)
         push_set = set(push_list)
-        hub_devs = getattr(getattr(self.rt, "hub", None), "devices", None)
+        hub = getattr(self.rt, "hub", None)
+        hub_devs = getattr(hub, "devices", None)
         excluded = getattr(self.rt, "excluded", ()) or ()
         if isinstance(hub_devs, Mapping) and hub_devs:
             stale = [
@@ -494,8 +567,14 @@ class ReadScheduler:
             ]
             for d in stale:
                 self.forget(d)
+        dev_fn = getattr(hub, "device", None)
+        spec_fn = getattr(hub, "spec_for", None)
         quiet = []
         for did in push_list:
+            info = dev_fn(did) if callable(dev_fn) else None
+            spec = spec_fn(did) if callable(spec_fn) else None
+            if info is not None and is_sleepy_or_passive_device(info, spec):
+                continue
             heard = max(self._last_push.get(did, -1.0), self.last_read.get(did, -1.0),
                         self.boot_read.get(did, -1.0))
             if heard < 0:
@@ -632,10 +711,8 @@ class IssueTracker:
         self._cleared.discard(issue_id)
         if self.active.get(issue_id) == ph:
             return
-        try:
-            from homeassistant.helpers import issue_registry as ir
-        except ImportError:
-            return
+        from homeassistant.helpers import issue_registry as ir
+
         self.active[issue_id] = ph
         ir.async_create_issue(
             self.hass, self.domain, issue_id, is_fixable=False, is_persistent=False,
@@ -647,10 +724,8 @@ class IssueTracker:
         if not was_active and issue_id in self._cleared:
             return
         self._cleared.add(issue_id)
-        try:
-            from homeassistant.helpers import issue_registry as ir
-        except ImportError:
-            return
+        from homeassistant.helpers import issue_registry as ir
+
         ir.async_delete_issue(self.hass, self.domain, issue_id)
 
     def clear_all(self) -> None:
@@ -967,17 +1042,44 @@ class Supervisor:
 
     def on_path_back(self, t: Any, *, boot: bool = False) -> None:
         excluded = getattr(self.rt, "excluded", ())
-        dids = []
-        for did in self.rt.hub.devices:
+        hub = self.rt.hub
+        hub_devs = getattr(hub, "devices", None) or {}
+        dev_fn = getattr(hub, "device", None)
+        spec_fn = getattr(hub, "spec_for", None)
+        dids: list[str] = []
+        any_can_reach = False
+        for did in hub_devs:
             if did in excluded:
                 continue
             try:
-                if t.can_reach(did):
-                    dids.append(did)
+                if not t.can_reach(did):
+                    continue
             except Exception:
                 continue
+            any_can_reach = True
+            info = dev_fn(did) if callable(dev_fn) else hub_devs.get(did)
+            spec = spec_fn(did) if callable(spec_fn) else None
+            if info is not None and is_sleepy_or_passive_device(info, spec):
+                continue
+            dids.append(did)
+        if not any_can_reach and (callable(getattr(t, "push_dids", None)) or hasattr(t, "_watched")):
+            push_fn = getattr(t, "push_dids", None)
+            try:
+                watched = set(push_fn()) if callable(push_fn) else set(getattr(t, "_watched", ()) or ())
+            except Exception:
+                watched = set()
+            for did in hub_devs:
+                if did in excluded or did not in watched:
+                    continue
+                info = dev_fn(did) if callable(dev_fn) else hub_devs.get(did)
+                spec = spec_fn(did) if callable(spec_fn) else None
+                if info is not None and is_sleepy_or_passive_device(info, spec):
+                    continue
+                dids.append(did)
         if not boot:
             _LOG.info("%s is back: re-reading %d device(s)", kind_str(t.kind), len(dids))
+        if not dids:
+            return
         if kind_str(getattr(t, "kind", "")) in _LOCAL_DIRECT_KINDS:
             upgrade_dids: list[str] = []
             regular_dids: list[str] = []

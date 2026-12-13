@@ -103,6 +103,7 @@ class RouterConfig:
     hedge_default_delay: float = 0.050  # used before p95 is known
     hedge_min_delay: float = 0.005
     hedge_max_delay: float = 1.0
+    hedge_disabled_kinds: frozenset[TransportKind] = frozenset({K.ESPHOME_MESH})
 
     # circuit breaker, per (stats_name, did) and transport-level burst breaker
     breaker_failures: int = 3           # consecutive failures that open the circuit

@@ -12,7 +12,13 @@ from typing import Any
 from unihome.platforms.matter_bridge import BridgeFilter, build_filter_preview
 
 from .._util import iter_device_entries, iter_entity_entries
-from .matter_bridge import _area_name_map, _collect_ha_entities, _entity_category_str, matter_bridge_manager
+from .matter_bridge import (
+    _area_name_map,
+    _collect_ha_entities,
+    _entity_category_str,
+    matter_bridge_manager,
+    matter_bridge_summary,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -636,7 +642,12 @@ async def async_apply_exposure_preset(
     }
 
 
-def bridges_summary(hass: Any, entry: Any = None) -> dict[str, Any]:
+def bridges_summary(
+    hass: Any,
+    entry: Any = None,
+    *,
+    matter_bridge: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build synchronous, zero-network summary of HomeKit Bridges & HA exposure for payload."""
     hk_bridges = inspect_homekit_bridges(hass)
     exposure = inspect_native_exposure(hass)
@@ -649,6 +660,7 @@ def bridges_summary(hass: Any, entry: Any = None) -> dict[str, Any]:
             "over_budget": any(b["accessory_count"] >= HOMEKIT_MAX_ACCESSORIES for b in hk_bridges),
             "bridges": hk_bridges,
         },
+        "matter_bridge": matter_bridge_summary(hass, entry, cached_summary=matter_bridge),
         "exposure": exposure,
         "overlap_count": len(overlaps),
     }

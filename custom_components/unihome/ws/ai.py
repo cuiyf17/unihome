@@ -109,21 +109,35 @@ def ws_ai_settings_get(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
 
 @make_ws_cmd("unihome/ai_settings_set", {vol.Required("options"): dict}, pass_rt=True, attr="ai")
 def ws_ai_settings_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
-    from ..core.settings import AI_FIELDS, SettingsError, apply_flat
+    from ..const import fast_copy
+    from ..core.settings import AI_FIELDS, SettingsError, apply_flat, compact_stored_options
 
     ai = rt.ai
     opts = msg.get("options")
     if not isinstance(opts, dict) or any(k not in AI_FIELDS for k in opts):
         connection.send_error(msg["id"], "invalid_settings", "only AI settings here")
         return
+    cur_opts = dict(ai.rt.entry.options)
     try:
-        new = apply_flat(opts, dict(ai.rt.entry.options))
+        new = apply_flat(opts, cur_opts)
     except SettingsError as e:
         connection.send_error(msg["id"], "invalid_settings", str(e))
         return
-    if new != ai.rt.entry.options:
-        hass.config_entries.async_update_entry(ai.rt.entry, options=new)
-    ai.apply_options()
+    compact = compact_stored_options(new, cur_opts)
+    if compact != cur_opts:
+        if isinstance(getattr(rt, "applied_options", None), dict) and "ai" in compact:
+            rt.applied_options["ai"] = fast_copy(compact["ai"])
+        hass.config_entries.async_update_entry(ai.rt.entry, options=compact)
+        ai.apply_options()
+        if ai.enabled and (
+            not ai.agent_loaded
+            or (ai.stt_cfg.enabled and not ai.stt_loaded)
+            or (ai.tts_cfg.enabled and not ai.tts_loaded)
+            or (ai.task_cfg.enabled and not ai.task_loaded)
+        ):
+            from .. import _ensure_ai_agent
+
+            ai._spawn(_ensure_ai_agent(hass, rt.entry, rt))
     connection.send_result(msg["id"], _ai_settings(ai))
 
 

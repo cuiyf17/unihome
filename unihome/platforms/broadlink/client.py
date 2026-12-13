@@ -94,6 +94,7 @@ class BroadlinkLanClient:
     """Async UDP client for Broadlink / AUX HVAC and Broadlink Smart Plug devices."""
 
     __slots__ = (
+        "_ac_info_supported",
         "_authenticated",
         "_count",
         "_create_endpoint",
@@ -129,6 +130,7 @@ class BroadlinkLanClient:
         self.session_id: int = 0
         self._session_key: bytes = P.INIT_KEY
         self._authenticated: bool = False
+        self._ac_info_supported: bool | None = None
         self._count: int = random.randint(0x8000, 0xFFFF)
         self._lock = asyncio.Lock()
         self._transport: asyncio.DatagramTransport | None = None
@@ -196,12 +198,10 @@ class BroadlinkLanClient:
             if proto._waiter is fut:
                 proto.set_waiter(None)
 
-    async def hello(self) -> P.HelloResponse:
-        """Send a ``0x30``-byte UDP hello packet to the configured host and update metadata."""
-        async with self._lock:
-            resp = await self._udp_exchange(
-                lambda lip, lport: P.build_hello_packet(local_ip=lip, local_port=lport)
-            )
+    async def _hello_locked(self) -> P.HelloResponse:
+        resp = await self._udp_exchange(
+            lambda lip, lport: P.build_hello_packet(local_ip=lip, local_port=lport)
+        )
         parsed = P.parse_hello_response(resp, host=self.cfg.host, port=int(self.cfg.port))
         self.devtype = parsed.devtype
         self.mac = parsed.mac_hex
@@ -211,37 +211,45 @@ class BroadlinkLanClient:
         self.is_locked = parsed.is_locked
         return parsed
 
+    async def hello(self) -> P.HelloResponse:
+        """Send a ``0x30``-byte UDP hello packet to the configured host and update metadata."""
+        async with self._lock:
+            return await self._hello_locked()
+
+    async def _auth_locked(self) -> P.AuthSession:
+        if not self.mac:
+            await self._hello_locked()
+        self.session_id = 0
+        self._session_key = P.INIT_KEY
+        self._authenticated = False
+        req = P.pack_packet(
+            self.devtype,
+            P.PACKET_AUTH,
+            self._next_count(),
+            self._mac_bytes or self.mac,
+            0,
+            P.build_auth_payload(),
+            key=P.INIT_KEY,
+            iv=P.INIT_IV,
+        )
+        resp = await self._udp_exchange(lambda _lip, _lport: req)
+        pkt = P.unpack_packet(resp, key=P.INIT_KEY, iv=P.INIT_IV)
+        session = P.parse_auth_payload(pkt.payload)
+        self.session_id = session.device_id
+        self._session_key = session.session_key
+        self._authenticated = True
+        return session
+
     async def auth(self) -> P.AuthSession:
         """Execute ``0x0065`` zero-account local auth and capture session ID and AES key."""
-        if not self.mac:
-            await self.hello()
         async with self._lock:
-            self.session_id = 0
-            self._session_key = P.INIT_KEY
-            self._authenticated = False
-            req = P.pack_packet(
-                self.devtype,
-                P.PACKET_AUTH,
-                self._next_count(),
-                self._mac_bytes or self.mac,
-                0,
-                P.build_auth_payload(),
-                key=P.INIT_KEY,
-                iv=P.INIT_IV,
-            )
-            resp = await self._udp_exchange(lambda _lip, _lport: req)
-            pkt = P.unpack_packet(resp, key=P.INIT_KEY, iv=P.INIT_IV)
-            session = P.parse_auth_payload(pkt.payload)
-            self.session_id = session.device_id
-            self._session_key = session.session_key
-            self._authenticated = True
-            return session
+            return await self._auth_locked()
 
     async def _send_cmd(self, payload: bytes, *, retry_auth: bool = True) -> P.BroadlinkPacket:
-        if not self._authenticated:
-            await self.auth()
         try:
             async with self._lock:
+                if not self._authenticated:
+                    await self._auth_locked()
                 req = P.pack_packet(
                     self.devtype,
                     P.PACKET_CMD,
@@ -258,7 +266,6 @@ class BroadlinkLanClient:
             if not retry_auth:
                 raise
             self._authenticated = False
-            await self.auth()
             return await self._send_cmd(payload, retry_auth=False)
 
     # ------------------------------------------------------------------ AUX HVAC
@@ -313,8 +320,12 @@ class BroadlinkLanClient:
         if self.resolved_model == C.MODEL_AC:
             state = await self.get_ac_state()
             ac_info: P.AuxAcInfo | None = None
-            with contextlib.suppress(P.BroadlinkProtocolError, TimeoutError, OSError):
-                ac_info = await self.get_ac_info()
+            if self._ac_info_supported is not False:
+                try:
+                    ac_info = await self.get_ac_info()
+                    self._ac_info_supported = True
+                except (P.BroadlinkProtocolError, TimeoutError, OSError):
+                    self._ac_info_supported = False
             return {"kind": "hvac", "state": state, "ac_info": ac_info}
 
         plug = await self.check_power()

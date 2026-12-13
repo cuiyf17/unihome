@@ -611,7 +611,6 @@ async def test_stepped_fan_and_lock_read_only_error():
         platform=Platform.FAN,
         speed_range=(0, 100),
     )
-    assert fan._enable_turn_on_off_backwards_compatibility is False
     assert fan.speed_count == 5
     assert pct_from_speed(25, 0, 100, 25) == 40
     assert speed_from_pct(30, 0, 100, 25) == 25

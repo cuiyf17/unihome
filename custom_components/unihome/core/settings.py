@@ -17,6 +17,7 @@ from typing import Any
 
 from ..const import (
     CLOUD_REGIONS,
+    DEFAULT_OPTIONS,
     LOG_LEVELS,
     PANEL_HIDEABLE_TABS,
     TRANSPORT_KINDS,
@@ -238,7 +239,7 @@ def _build_schema() -> list[dict[str, Any]]:
                _l("通断器开关自动开启灵动模式", "Auto-enable flex mode on switches"),
                _l("开启后自动将所有支持的通断器与墙面开关设为灵动/凌动模式，新接入设备也会自动应用",
                   "Automatically enables flex switch mode on all supported relay and wall switches, including newly added devices")),
-        _field("log_level", "select", "info", "general", _l("日志级别", "Log level"), options=list(LOG_LEVELS)),
+        _field("log_level", "select", "warning", "general", _l("日志级别", "Log level"), options=list(LOG_LEVELS)),
         _field("hide_energy_tab", "bool", False, "panel", _l("隐藏「能源」标签页", "Hide Energy tab"),
                _l("不需要国网/南网电费面板时可隐藏;未启用时后台零开销",
                   "Hide the Energy tab when unused (zero background overhead when unconfigured)")),
@@ -340,9 +341,15 @@ def schema(*, keys: Iterable[str] | None = None, copy: bool = True) -> list[dict
     return fast_copy(rows) if copy else rows
 
 
-def ai_schema() -> list[dict[str, Any]]:
-    """Return deep-copied schema entries for AI settings."""
-    return schema(keys=AI_FIELDS)
+def compact_stored_options(full: Mapping[str, Any], prev: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Drop keys from *full* that were absent from *prev* and match ``DEFAULT_OPTIONS``."""
+    prev_map: Mapping[str, Any] = prev if isinstance(prev, Mapping) else {}
+    out: dict[str, Any] = {}
+    for k, v in full.items():
+        if k not in prev_map and k in DEFAULT_OPTIONS and v == DEFAULT_OPTIONS[k]:
+            continue
+        out[k] = v
+    return out
 
 
 def clear_schema_cache() -> None:
@@ -735,9 +742,9 @@ __all__ = [
     "ZH_GW",
     "ZH_PORT",
     "ZH_TRANSPORTS",
-    "ai_schema",
     "apply_flat",
     "clear_schema_cache",
+    "compact_stored_options",
     "flat_options",
     "host_ok",
     "norm_mac",

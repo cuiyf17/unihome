@@ -279,7 +279,7 @@ class MatterBridgeManager:
     def __init__(self, hass: HomeAssistant, entry_id: str = DOMAIN) -> None:
         self.hass = hass
         self.entry_id = str(entry_id or DOMAIN)
-        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
+        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY, private=True)
         self._config: dict[str, Any] | None = None
 
     def _bucket(self) -> dict[str, dict[str, Any]]:
@@ -311,15 +311,17 @@ class MatterBridgeManager:
 
     async def async_load(self) -> dict[str, Any]:
         bucket = self._bucket()
+        if self._config is not None and (not bucket or self.entry_id in bucket):
+            return dict(self._config)
         if self.entry_id in bucket:
             self._config = dict(bucket[self.entry_id])
-            return self._config
+            return dict(self._config)
         raw = await self._store.async_load()
         entry_raw = raw.get(self.entry_id) if isinstance(raw, Mapping) and "base_url" not in raw else raw
         cfg = _normalize_config(entry_raw)
         bucket[self.entry_id] = cfg
         self._config = cfg
-        return cfg
+        return dict(cfg)
 
     async def _async_save(self, cfg: dict[str, Any]) -> dict[str, Any]:
         norm = _normalize_config(cfg)
@@ -504,17 +506,17 @@ class MatterBridgeManager:
     async def async_probe(self) -> dict[str, Any]:
         """Probe configured Matter bridge daemon, list bridges, and inspect devices."""
         cfg = await self.async_load()
-        client = self._client(cfg)
-        probe = await client.probe_health()
-        selected_id = str(cfg.get("selected_bridge_id") or "")
-        devices: list[dict[str, Any]] = []
-        if probe.reachable and probe.bridges:
-            target_id = selected_id or str(probe.bridges[0].get("id") or "")
-            if target_id:
-                try:
-                    devices = await client.get_bridge_devices(target_id)
-                except Exception as err:
-                    _LOG.debug("bridge devices lookup skipped: %s", err)
+        async with self._client(cfg) as client:
+            probe = await client.probe_health()
+            selected_id = str(cfg.get("selected_bridge_id") or "")
+            devices: list[dict[str, Any]] = []
+            if probe.reachable and probe.bridges:
+                target_id = selected_id or str(probe.bridges[0].get("id") or "")
+                if target_id:
+                    try:
+                        devices = await client.get_bridge_devices(target_id)
+                    except Exception as err:
+                        _LOG.debug("bridge devices lookup skipped: %s", err)
         return {
             "probe": probe.to_dict(),
             "devices": devices,
@@ -559,41 +561,41 @@ class MatterBridgeManager:
     ) -> dict[str, Any]:
         """Create, update, delete, or control (start/stop/restart) a remote Matter bridge."""
         cfg = await self.async_load()
-        client = self._client(cfg)
         act = str(action or "").strip().lower()
         bid = str(bridge_id or cfg.get("selected_bridge_id") or "").strip()
-        if act == "create":
-            req = dict(payload) if isinstance(payload, Mapping) else export_hamh_bridge_config(
-                cfg["bridge_name"],
-                int(cfg["bridge_port"]),
-                cfg["filter"],
-                country_code=cfg["country_code"],
-            )
-            created = await client.create_bridge(req)
-            if created.get("id"):
-                cfg_next = dict(cfg)
-                cfg_next["selected_bridge_id"] = str(created["id"])
-                await self._async_save(cfg_next)
-            return {"bridge": created, "probe": (await client.probe_health()).to_dict()}
-        if not bid:
-            raise MatterBridgeClientError("bridge_id is required")
-        if act == "update":
-            req = dict(payload) if isinstance(payload, Mapping) else export_hamh_bridge_config(
-                cfg["bridge_name"],
-                int(cfg["bridge_port"]),
-                cfg["filter"],
-                country_code=cfg["country_code"],
-            )
-            updated = await client.update_bridge(bid, req)
-            return {"bridge": updated, "probe": (await client.probe_health()).to_dict()}
-        if act == "delete":
-            ok = await client.delete_bridge(bid)
-            return {"deleted": ok, "probe": (await client.probe_health()).to_dict()}
-        if act in ("start", "stop", "restart"):
-            res = await client.control_bridge(bid, act)
-            return {"result": res, "probe": (await client.probe_health()).to_dict()}
-        if act == "devices":
-            return {"devices": await client.get_bridge_devices(bid)}
+        async with self._client(cfg) as client:
+            if act == "create":
+                req = dict(payload) if isinstance(payload, Mapping) else export_hamh_bridge_config(
+                    cfg["bridge_name"],
+                    int(cfg["bridge_port"]),
+                    cfg["filter"],
+                    country_code=cfg["country_code"],
+                )
+                created = await client.create_bridge(req)
+                if created.get("id"):
+                    cfg_next = dict(cfg)
+                    cfg_next["selected_bridge_id"] = str(created["id"])
+                    await self._async_save(cfg_next)
+                return {"bridge": created, "probe": (await client.probe_health()).to_dict()}
+            if not bid:
+                raise MatterBridgeClientError("bridge_id is required")
+            if act == "update":
+                req = dict(payload) if isinstance(payload, Mapping) else export_hamh_bridge_config(
+                    cfg["bridge_name"],
+                    int(cfg["bridge_port"]),
+                    cfg["filter"],
+                    country_code=cfg["country_code"],
+                )
+                updated = await client.update_bridge(bid, req)
+                return {"bridge": updated, "probe": (await client.probe_health()).to_dict()}
+            if act == "delete":
+                ok = await client.delete_bridge(bid)
+                return {"deleted": ok, "probe": (await client.probe_health()).to_dict()}
+            if act in ("start", "stop", "restart"):
+                res = await client.control_bridge(bid, act)
+                return {"result": res, "probe": (await client.probe_health()).to_dict()}
+            if act == "devices":
+                return {"devices": await client.get_bridge_devices(bid)}
         raise MatterBridgeClientError(f"unsupported action: {act}")
 
     async def async_google_sync(self) -> dict[str, Any]:
@@ -647,7 +649,8 @@ class MatterBridgeManager:
         if not reachable:
             data = getattr(self.hass, "data", None)
             if isinstance(data, dict) and callable((data.get(DOMAIN) or {}).get(INJECT_BRIDGE_CLIENT)):
-                probe = await self._client(cfg).probe_health()
+                async with self._client(cfg) as probe_client:
+                    probe = await probe_client.probe_health()
                 if probe.reachable:
                     reachable = [probe.to_dict()]
 
@@ -685,53 +688,52 @@ class MatterBridgeManager:
             "merge_companion_sensors": True,
             "expose_unavailable": False,
         }
-        await self.async_save_config(
-            {
-                "enabled": True,
-                "backend": target_backend,
-                "base_url": target_url,
-                "filter": flt_dict,
-            }
-        )
-        cfg_saved = await self.async_load()
-        client = self._client(cfg_saved)
-        probe = await client.probe_health()
-        bridge: dict[str, Any] = {}
-        selected_id = str(cfg_saved.get("selected_bridge_id") or "")
-        if probe.bridges:
-            bridge = next(
-                (b for b in probe.bridges if str(b.get("id") or "") == selected_id),
-                probe.bridges[0],
-            )
-            bid = str(bridge.get("id") or "")
-            if bid and not (bridge.get("commissioning") or {}).get("qr_svg") and probe.backend == "hamh":
-                try:
-                    full_bridge = await client.get_bridge(bid)
-                    if full_bridge:
-                        bridge = full_bridge
-                except Exception:
-                    pass
-        elif (probe.backend or target_backend) == "hamh":
-            req = export_hamh_bridge_config(
-                cfg_saved["bridge_name"],
-                int(cfg_saved["bridge_port"]),
-                cfg_saved["filter"],
-                country_code=cfg_saved["country_code"],
-            )
-            bridge = await client.create_bridge(req)
+        save_patch: dict[str, Any] = {
+            "enabled": True,
+            "backend": target_backend,
+            "base_url": target_url,
+            "filter": flt_dict,
+        }
+        cfg_saved = _normalize_config({**cfg, **save_patch})
+        async with self._client(cfg_saved) as client:
             probe = await client.probe_health()
-            bid = str(bridge.get("id") or "")
-            if bid and not (bridge.get("commissioning") or {}).get("qr_svg"):
-                try:
-                    full_bridge = await client.get_bridge(bid)
-                    if full_bridge:
-                        bridge = full_bridge
-                except Exception:
-                    pass
+            bridge: dict[str, Any] = {}
+            selected_id = str(cfg_saved.get("selected_bridge_id") or "")
+            if probe.bridges:
+                bridge = next(
+                    (b for b in probe.bridges if str(b.get("id") or "") == selected_id),
+                    probe.bridges[0],
+                )
+                bid = str(bridge.get("id") or "")
+                if bid and not (bridge.get("commissioning") or {}).get("qr_svg") and probe.backend == "hamh":
+                    try:
+                        full_bridge = await client.get_bridge(bid)
+                        if full_bridge:
+                            bridge = full_bridge
+                    except Exception:
+                        pass
+            elif (probe.backend or target_backend) == "hamh":
+                req = export_hamh_bridge_config(
+                    cfg_saved["bridge_name"],
+                    int(cfg_saved["bridge_port"]),
+                    cfg_saved["filter"],
+                    country_code=cfg_saved["country_code"],
+                )
+                bridge = await client.create_bridge(req)
+                probe = await client.probe_health()
+                bid = str(bridge.get("id") or "")
+                if bid and not (bridge.get("commissioning") or {}).get("qr_svg"):
+                    try:
+                        full_bridge = await client.get_bridge(bid)
+                        if full_bridge:
+                            bridge = full_bridge
+                    except Exception:
+                        pass
 
         bid = str(bridge.get("id") or "")
         if bid and bid != selected_id:
-            await self.async_save_config({"selected_bridge_id": bid})
+            save_patch["selected_bridge_id"] = bid
+        await self.async_save_config(save_patch)
 
         comm = dict(bridge.get("commissioning") or {})
         return {
@@ -746,6 +748,29 @@ class MatterBridgeManager:
             "detected": detected,
             "summary": await self.async_summary(include_pairing_svg=True),
         }
+
+
+def matter_bridge_summary(
+    hass: Any,
+    entry: Any = None,
+    *,
+    cached_summary: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build synchronous, zero-I/O Matter Bridge summary for bridges_summary."""
+    if isinstance(cached_summary, Mapping) and "config" in cached_summary:
+        return dict(cached_summary)
+    eid = str(getattr(entry, "entry_id", DOMAIN) or DOMAIN)
+    data = getattr(hass, "data", None)
+    bucket = (data.get(DOMAIN) or {}).get("_matter_bridge") if isinstance(data, Mapping) else None
+    cfg = _normalize_config(bucket.get(eid) if isinstance(bucket, Mapping) else None)
+    pub = dict(cfg)
+    tok = str(pub.pop("auth_token", "") or "")
+    pub["has_auth_token"] = bool(tok)
+    pub["masked_token"] = "••••" if tok else ""
+    return {
+        "config": pub,
+        "native_ha": _ha_native_status(hass),
+    }
 
 
 def matter_bridge_manager(hass: HomeAssistant, entry: Any = None) -> MatterBridgeManager:
@@ -778,4 +803,5 @@ __all__ = [
     "MatterBridgeManager",
     "async_quick_setup",
     "matter_bridge_manager",
+    "matter_bridge_summary",
 ]

@@ -20,9 +20,9 @@ from typing import Any
 from unihome.ble.ad import (
     Advertisement,
     _uuid_to_u16,
-    has_relevant_ble_ad,
     mac_from_int,
     parse_ad_structures,
+    parse_relevant_ad_structures,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -898,23 +898,34 @@ class EspHomeManager:
                 raw_data = getattr(item, "data", None)
                 try:
                     addr_int = addr if type(addr) is int else None
-                    if tracked is not None and raw_data is not None:
-                        is_tracked = addr_int is not None and addr_int in tracked
-                        if not is_tracked and not has_relevant_ble_ad(raw_data):
-                            continue
-                    mac = addr if isinstance(addr, str) else mac_from_int(int(addr))
                     rssi = _fast_int(getattr(item, "rssi", -75), -75)
                     atype = _fast_int(getattr(item, "address_type", 0), 0)
                     if raw_data is not None:
-                        adv = parse_ad_structures(
-                            mac,
-                            rssi,
-                            raw_data if type(raw_data) is bytes else bytes(raw_data),
-                            address_type=atype,
-                            source_node=node_id,
-                            rx_mono=now,
-                        )
+                        raw_bytes = raw_data if type(raw_data) is bytes else bytes(raw_data)
+                        is_tracked = tracked is not None and addr_int is not None and addr_int in tracked
+                        if tracked is not None and not is_tracked:
+                            adv = parse_relevant_ad_structures(
+                                addr_int if addr_int is not None else str(addr),
+                                rssi,
+                                raw_bytes,
+                                address_type=atype,
+                                source_node=node_id,
+                                rx_mono=now,
+                            )
+                            if adv is None:
+                                continue
+                        else:
+                            mac = addr if isinstance(addr, str) else mac_from_int(int(addr))
+                            adv = parse_ad_structures(
+                                mac,
+                                rssi,
+                                raw_bytes,
+                                address_type=atype,
+                                source_node=node_id,
+                                rx_mono=now,
+                            )
                     else:
+                        mac = addr if isinstance(addr, str) else mac_from_int(int(addr))
                         raw_sdata = getattr(item, "service_data", None) or {}
                         sdata: dict[int, bytes] = {}
                         for k, v in raw_sdata.items():
@@ -1203,38 +1214,35 @@ class EspHomeManager:
     ) -> bool:
         """Invoke a discovered ESPHome user service on *node_id* over the shared client."""
         rt = await self._ensure_connected_for_cmd(node_id)
+        src_data = data or {}
+        send_adv_args: list[bytes] | bytes | None = None
+        exec_fn: Any = None
+        svc: Any = None
+        payload: dict[str, Any] | None = None
+
         async with rt.lock:
-            if rt.client is None or not rt.connected:
+            client = rt.client
+            if client is None or not rt.connected:
                 raise RuntimeError(f"esphome_node_disconnected:{node_id}")
             svc = rt.services.get(service_name)
             if svc is None:
                 return False
             rt.last_active = time.monotonic()
-            src_data = data or {}
-            if service_name == "send_mesh_pdu" and callable(getattr(rt.client, "send_adv_mesh_pdu", None)):
+            if service_name == "send_mesh_pdu" and callable(getattr(client, "send_adv_mesh_pdu", None)):
                 raw_pdus = src_data.get("net_pdus")
                 if isinstance(raw_pdus, (list, tuple)) and raw_pdus:
-                    pdu_list = [p if type(p) is bytes else bytes(p) for p in raw_pdus]
-                    try:
-                        return bool(await rt.client.send_adv_mesh_pdu(pdu_list))
-                    except TypeError:
-                        ok_any = False
-                        for item in pdu_list:
-                            if await rt.client.send_adv_mesh_pdu(item):
-                                ok_any = True
-                        return ok_any
-                pdu_raw = src_data.get("net_pdu")
-                if isinstance(pdu_raw, (bytes, bytearray)):
-                    return bool(
-                        await rt.client.send_adv_mesh_pdu(
-                            pdu_raw if type(pdu_raw) is bytes else bytes(pdu_raw)
-                        )
-                    )
-                pdu_hex = str(src_data.get("pdu_hex") or "")
-                if pdu_hex:
-                    return bool(await rt.client.send_adv_mesh_pdu(bytes.fromhex(pdu_hex)))
-            exec_fn = getattr(rt.client, "execute_service", None)
-            if callable(exec_fn):
+                    send_adv_args = [p if type(p) is bytes else bytes(p) for p in raw_pdus]
+                elif isinstance(src_data.get("net_pdu"), (bytes, bytearray)):
+                    pdu_raw = src_data["net_pdu"]
+                    send_adv_args = pdu_raw if type(pdu_raw) is bytes else bytes(pdu_raw)
+                else:
+                    pdu_hex = str(src_data.get("pdu_hex") or "")
+                    if pdu_hex:
+                        send_adv_args = bytes.fromhex(pdu_hex)
+            if send_adv_args is None:
+                exec_fn = getattr(client, "execute_service", None)
+                if not callable(exec_fn):
+                    return False
                 arg_names = {
                     str(getattr(a, "name", "") or "")
                     for a in (getattr(svc, "args", None) or ())
@@ -1261,11 +1269,23 @@ class EspHomeManager:
                         payload["pdu_hex"] = synth_hex
                 else:
                     payload = dict(src_data)
-                res = exec_fn(svc, payload)
-                if asyncio.iscoroutine(res):
-                    await res
-                return True
-            return False
+
+        if send_adv_args is not None:
+            if isinstance(send_adv_args, list):
+                try:
+                    return bool(await client.send_adv_mesh_pdu(send_adv_args))
+                except TypeError:
+                    ok_any = False
+                    for item in send_adv_args:
+                        if await client.send_adv_mesh_pdu(item):
+                            ok_any = True
+                    return ok_any
+            return bool(await client.send_adv_mesh_pdu(send_adv_args))
+
+        res = exec_fn(svc, payload)
+        if asyncio.iscoroutine(res):
+            await res
+        return True
 
     async def send_switch(self, node_id: str, key: int, state: bool) -> None:
         await self._run_client_cmd(node_id, lambda c: c.switch_command(int(key), bool(state)))

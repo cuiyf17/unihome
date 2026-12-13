@@ -364,6 +364,8 @@ class MqttBridge:
 
     async def start(self) -> None:
         self._stopping = False
+        if not _cat_conv.is_loaded():
+            await asyncio.to_thread(_cat_conv.load)
         self.client.on_message(self._on_message)
         hook = getattr(self.client, "on_close", None)
         if callable(hook):
@@ -633,58 +635,73 @@ class MqttBridge:
             return
         self._handle_zigbee_item(raw, raw)
 
-    def _process_zigbee_pairing_meta(self, raw: dict[str, Any]) -> None:
-        """Record Zigbee pairing metadata cleanly, tolerating empty ``template_id``."""
-        candidates: list[dict[str, Any]] = [raw]
-        data_sub = raw.get("data")
-        if isinstance(data_sub, dict):
-            candidates.append(data_sub)
-        for key in ("params", "res_list", "results"):
-            items = raw.get(key)
-            if isinstance(items, list):
-                candidates.extend(it for it in items if isinstance(it, dict))
+    def _scan_zigbee_meta_and_status(
+        self, raw: dict[str, Any], raw_did: str | None, cmd: Any
+    ) -> bool:
+        """Record Zigbee pairing metadata and handle 8.0.2102 status in one pass.
 
-        raw_did = raw.get("did")
-        for obj in candidates:
+        Returns True when *raw_did* was marked offline and report decoding should stop.
+        """
+        is_pair_cmd = cmd in ("pair", "join", "add")
+
+        def _apply_meta(obj: dict[str, Any]) -> None:
+            if not (is_pair_cmd or "template_id" in obj or "model" in obj or "pdid" in obj):
+                return
             did = obj.get("did") if isinstance(obj.get("did"), str) and obj.get("did") else raw_did
             if not isinstance(did, str) or not did or did in self._excluded:
-                continue
-            has_meta = any(k in obj for k in ("template_id", "model", "pdid")) or raw.get("cmd") in ("pair", "join", "add")
-            if not has_meta:
-                continue
+                return
             self._touch(did)
             dev = self.devices.get(did)
             if dev is None:
-                continue
+                return
             model_val = obj.get("model")
             if isinstance(model_val, str) and model_val.strip() and not dev.model:
                 dev.model = model_val.strip()
             tpl = obj.get("template_id")
             if tpl is None or (isinstance(tpl, str) and not tpl.strip()):
-                continue
+                return
             if is_strict_int(tpl):
                 dev.extra["template_id"] = tpl
             elif isinstance(tpl, str):
                 s = tpl.strip()
                 dev.extra["template_id"] = int(s) if s.isdigit() else s
 
-    def _handle_zigbee_item(self, raw: dict | None, decoded: dict | bytes) -> None:
-        if isinstance(raw, dict):
-            self._process_zigbee_pairing_meta(raw)
-        raw_did = raw.get("did") if isinstance(raw, dict) else None
-        if isinstance(raw, dict) and isinstance(raw_did, str) and raw_did:
-            for k in ("params", "results", "res_list"):
-                items = raw.get(k)
-                if not isinstance(items, list):
+        _apply_meta(raw)
+        data_sub = raw.get("data")
+        if isinstance(data_sub, dict):
+            _apply_meta(data_sub)
+        check_status = isinstance(raw_did, str) and bool(raw_did)
+        offline = False
+        for k in ("params", "results", "res_list"):
+            items = raw.get(k)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
                     continue
-                for item in items:
-                    if isinstance(item, dict) and item.get("res_name") == "8.0.2102":
-                        val = str(item.get("value") or "").strip().lower()
-                        if val == "offline":
-                            self._mark_offline(raw_did)
-                            return
-                        if val == "online" and raw_did not in self._excluded:
-                            self._touch(raw_did)
+                _apply_meta(item)
+                if check_status and item.get("res_name") == "8.0.2102":
+                    val = str(item.get("value") or "").strip().lower()
+                    if val == "offline":
+                        offline = True
+                    elif val == "online" and raw_did not in self._excluded:
+                        assert isinstance(raw_did, str)
+                        self._touch(raw_did)
+        if offline:
+            assert isinstance(raw_did, str)
+            self._mark_offline(raw_did)
+            return True
+        return False
+
+    def _process_zigbee_pairing_meta(self, raw: dict[str, Any]) -> None:
+        """Record Zigbee pairing metadata cleanly, tolerating empty ``template_id``."""
+        self._scan_zigbee_meta_and_status(raw, None, raw.get("cmd"))
+
+    def _handle_zigbee_item(self, raw: dict | None, decoded: dict | bytes) -> None:
+        raw_did = raw.get("did") if isinstance(raw, dict) else None
+        cmd = raw.get("cmd") if isinstance(raw, dict) else None
+        if isinstance(raw, dict) and self._scan_zigbee_meta_and_status(raw, raw_did, cmd):
+            return
         dev = self.devices.get(raw_did) if isinstance(raw_did, str) else None
         model = (dev.model or None) if dev is not None else None
         m_low = (model or "").strip().lower()
@@ -696,7 +713,6 @@ class MqttBridge:
         is_miot_motion, is_miot_magnet, is_miot_wleak, is_miot_smoke, switch_siid_map = (
             _zigbee_model_traits(m_low, has_urn) if dev is not None else (False, False, False, False, {})
         )
-        cmd = raw.get("cmd") if isinstance(raw, dict) else None
         rev_miot = zigbee_conv.lumi_miot_reverse_map(model) if has_urn else {}
         for pv in zigbee_conv.decode_report(decoded, res_map=self.config.res_map, model=model):
             if pv.key.did in self._excluded:
@@ -735,7 +751,16 @@ class MqttBridge:
                     self._emit_event(Event(did=pv.key.did, siid=2, eiid=2, source=pv.source), channel="zigbee")
             elif is_miot_smoke and switch_lumi is not None and (pv.key.siid, pv.key.piid) == switch_lumi and pv.value:
                 self._emit_event(Event(did=pv.key.did, siid=2, eiid=1, source=pv.source), channel="zigbee")
-        if cmd in ("report", "event", None):
+        if cmd in ("report", "event", None) and (
+            not isinstance(raw, dict)
+            or "mi_spec_event" in raw
+            or "mi_spec" in raw
+            or (
+                not self.config.res_map
+                and model
+                and any(k in raw for k in ("params", "results", "res_list"))
+            )
+        ):
             for ev in zigbee_conv.decode_event(decoded, res_map=self.config.res_map, model=model):
                 self._emit_event(ev, channel="zigbee")
                 target_siid = switch_siid_map.get((ev.siid, ev.eiid))
@@ -831,11 +856,34 @@ class MqttBridge:
             self._gw_did_dirty = False
         return self._gw_did_cache
 
+    def _has_group_payload_keys(self, obj: dict[str, Any]) -> bool:
+        if "group_did" in obj or "group_id" in obj or "members" in obj or "member_dids" in obj:
+            return True
+        did = obj.get("did")
+        return isinstance(did, str) and (
+            did.startswith("group.")
+            or _cat_conv.model_kind(getattr(self.devices.get(did), "model", None)) == "mesh_group"
+        )
+
     def _observe_mesh_group_payload(self, data: dict[str, Any]) -> None:
         """Cache mesh group membership when reported on ``miio/report`` or ``central/report``."""
+        relevant = self._has_group_payload_keys(data)
+        sub_p = data.get("params")
+        sub_r = data.get("result")
+        if not relevant:
+            for sub in (sub_p, sub_r):
+                if isinstance(sub, dict) and self._has_group_payload_keys(sub):
+                    relevant = True
+                    break
+                if isinstance(sub, list) and any(
+                    isinstance(it, dict) and self._has_group_payload_keys(it) for it in sub
+                ):
+                    relevant = True
+                    break
+        if not relevant:
+            return
         containers: list[dict[str, Any]] = [data]
-        for key in ("params", "result"):
-            sub = data.get(key)
+        for sub in (sub_p, sub_r):
             if isinstance(sub, dict):
                 containers.append(sub)
             elif isinstance(sub, list):
@@ -917,15 +965,15 @@ class MqttBridge:
                     self._touch(did)
                 elif code in (CODE_MESH_OFFLINE, -704030013):
                     self.heard.discard(did)
-                for cb in tuple(self._write_ack_cbs):
-                    with contextlib.suppress(Exception):
-                        cb(did, siid, piid, code)
+                if self._write_ack_cbs:
+                    for cb in tuple(self._write_ack_cbs):
+                        with contextlib.suppress(Exception):
+                            cb(did, siid, piid, code)
             return
 
         raw_obj = loads_object(payload)
         if raw_obj is None:
             return
-        self._observe_mesh_group_payload(raw_obj)
         if self._handle_miio_sync(raw_obj):
             return
 
@@ -941,6 +989,8 @@ class MqttBridge:
             for ev in events:
                 self._emit_event(ev, channel="miio")
             return
+
+        self._observe_mesh_group_payload(raw_obj)
 
         is_rpc_result = (
             "result" in raw_obj
@@ -992,9 +1042,10 @@ class MqttBridge:
         self._touch(pv.key.did)
         if pv.origin is None:
             pv.origin = self.instance_id
-        for cb in tuple(self._prop_cbs):
-            with contextlib.suppress(Exception):
-                cb(pv)
+        if self._prop_cbs:
+            for cb in tuple(self._prop_cbs):
+                with contextlib.suppress(Exception):
+                    cb(pv)
         self.bus.publish(PROP, pv)
 
     def _touch(self, did: str) -> None:
@@ -1191,7 +1242,7 @@ class GatewayRootTransport(Transport):
         if not (self.bridge.connected and did not in self._excluded and did in self.bridge.devices):
             return False
         if self._is_mesh_group(did):
-            return did in self.bridge.heard or bool(self.bridge.mesh_group_members_for(did))
+            return did in self.bridge.heard or bool(self.bridge.mesh_group_members.get(did))
         if self._is_foreign_unheard_mesh(did):
             dev = self.bridge.devices.get(did)
             gw_did = self.bridge._gateway_did()
@@ -1515,7 +1566,7 @@ class GatewayRootTransport(Transport):
     ) -> dict[tuple[str, int, int], PropValue]:
         """Listen for ``want`` first (so no reply is missed), publish one request per device
         (miio topic for the gateway itself, zigbee topic otherwise), return what came back."""
-        collector, unsub = self._start_collect(
+        done, got, unsub = self._begin_collect(
             want, timeout, write_values=write_values, partial_grace=partial_grace, hit_ts=hit_ts,
         )
         sent_ids: list[int] = []
@@ -1540,7 +1591,11 @@ class GatewayRootTransport(Transport):
                     await self.bridge.publish(self.config.zigbee_send_topic, zigbee_encode(did, items))
                 if pace_every > 0 and sent_n % pace_every == 0 and sent_n < len(by_did):
                     await asyncio.sleep(pace_delay)
-            return await collector
+            if not done.done():
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(timeout):
+                        await done
+            return got
         except MqttError as exc:
             raise TransportError(f"gateway_root publish failed: {exc}") from exc
         finally:
@@ -1549,10 +1604,10 @@ class GatewayRootTransport(Transport):
                 self.bridge.pending_miio_reads.discard(rid)
                 self.bridge.pending_miio_targets.pop(rid, None)
             unsub()
-            if not collector.done():
-                collector.cancel()
+            if not done.done():
+                done.cancel()
 
-    def _start_collect(
+    def _begin_collect(
         self,
         want: set[tuple[str, int, int]],
         timeout: float,
@@ -1560,16 +1615,14 @@ class GatewayRootTransport(Transport):
         write_values: Mapping[tuple[str, int, int], PropValue] | None = None,
         partial_grace: float | None = None,
         hit_ts: dict[tuple[str, int, int], float] | None = None,
-    ) -> tuple[asyncio.Future[dict[tuple[str, int, int], PropValue]], Callable[[], None]]:
-        """Subscribe to PROP *now* (synchronously) and return a task that
-        resolves with the matching values once all arrived, after partial_grace, or on timeout."""
+    ) -> tuple[asyncio.Future[None], dict[tuple[str, int, int], PropValue], Callable[[], None]]:
+        """Subscribe to PROP synchronously without allocating a wrapper Task."""
         got: dict[tuple[str, int, int], PropValue] = {}
         loop = asyncio.get_running_loop()
+        done: asyncio.Future[None] = loop.create_future()
         if not want:
-            f: asyncio.Future = loop.create_future()
-            f.set_result(got)
-            return f, lambda: None
-        done = loop.create_future()
+            done.set_result(None)
+            return done, got, lambda: None
         grace_handle: asyncio.TimerHandle | None = None
 
         def _arm_grace() -> None:
@@ -1643,15 +1696,46 @@ class GatewayRootTransport(Transport):
             if unsub_ack is not None:
                 unsub_ack()
 
-        async def _wait() -> dict[tuple[str, int, int], PropValue]:
-            try:
-                await asyncio.wait_for(done, timeout)
-            except TimeoutError:
-                pass
-            finally:
-                _unsub_all()
-            return got
+        return done, got, _unsub_all
 
-        task = loop.create_task(_wait())
-        task.add_done_callback(lambda _t: _unsub_all())  # also when cancelled before it ran
-        return task, _unsub_all
+    def _start_collect(
+        self,
+        want: set[tuple[str, int, int]],
+        timeout: float,
+        *,
+        write_values: Mapping[tuple[str, int, int], PropValue] | None = None,
+        partial_grace: float | None = None,
+        hit_ts: dict[tuple[str, int, int], float] | None = None,
+    ) -> tuple[asyncio.Future[dict[tuple[str, int, int], PropValue]], Callable[[], None]]:
+        """Subscribe to PROP *now* (synchronously) and return a future that
+        resolves with the matching values once all arrived, after partial_grace, or on timeout."""
+        loop = asyncio.get_running_loop()
+        done, got, unsub = self._begin_collect(
+            want, timeout, write_values=write_values, partial_grace=partial_grace, hit_ts=hit_ts,
+        )
+        res_fut: asyncio.Future[dict[tuple[str, int, int], PropValue]] = loop.create_future()
+        if done.done():
+            unsub()
+            res_fut.set_result(got)
+            return res_fut, lambda: None
+
+        def _finish() -> None:
+            unsub()
+            if not res_fut.done():
+                res_fut.set_result(got)
+
+        timeout_handle = loop.call_later(timeout, _finish)
+
+        def _on_done(_f: asyncio.Future[None]) -> None:
+            timeout_handle.cancel()
+            _finish()
+
+        done.add_done_callback(_on_done)
+
+        def _cancel_and_unsub() -> None:
+            timeout_handle.cancel()
+            if not done.done():
+                done.cancel()
+            unsub()
+
+        return res_fut, _cancel_and_unsub

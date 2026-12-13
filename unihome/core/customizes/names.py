@@ -20,7 +20,6 @@ from functools import lru_cache
 from unihome.core.spec import DeviceSpec, SpecAction, SpecProperty, SpecService
 
 _NON_WORD = re.compile(r"\W+")
-_GLOB_CHARS = "*?["
 _LABEL_PAREN_RE = re.compile(r"\s*[（(]([^（）()]+)[）)]")
 _LABEL_BITMASK_RE = re.compile(
     r"(?:[，,;；:\s]+字节(?:\s*\[|\d|$)|[，,;；:\s]*字节\s*\[|[，,;；:\s]*(?<![a-z])bit\d+\s*[-:：]?|^字节(?:\s*\[|\d|$)|^(?<![a-z])bit\d+\s*[-:：]?).*$",

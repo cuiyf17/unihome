@@ -1301,7 +1301,8 @@ class HaierLanTransport(Transport):
             by_did.setdefault(entry[0].did, []).append(entry)
 
         results: dict[PropKey, PropValue] = {}
-        for did, items in by_did.items():
+
+        async def _write_did(did: str, items: list[tuple[PropKey, Any, _HaierDev, Any]]) -> None:
             dev = self._devs[did]
             cloud_id = dev.cfg.mac or did.removeprefix("haier:")
             is_lhpa200 = self._is_lhpa200(dev)
@@ -1380,7 +1381,7 @@ class HaierLanTransport(Transport):
                                 )
                             self._record_error(err)
                             raise TransportError(str(err)) from err
-                continue
+                return
 
             async with dev.lock:
                 eff_proto = (dev.resolved_proto or dev.cfg.protocol).strip().lower()
@@ -1417,7 +1418,7 @@ class HaierLanTransport(Transport):
                         self._set_dev_online(dev, False)
                         self._record_error(err)
                         raise TransportError(str(err)) from err
-                    continue
+                    return
 
                 cloud_ready = bool(self._cloud_ws is not None and self._cloud_ws.connected)
                 use_lan_json = (
@@ -1440,7 +1441,7 @@ class HaierLanTransport(Transport):
                         continue
                     lan_items.append((key, value, attr_name, norm_val, spec))
                 if not lan_items:
-                    continue
+                    return
 
                 dev_prof = self._profile_for_dev(dev)
                 client: HaierLanClient | None = None
@@ -1503,6 +1504,18 @@ class HaierLanTransport(Transport):
                 finally:
                     if client is not None and not reusable:
                         await client.close()
+
+        if len(by_did) == 1:
+            did, items = next(iter(by_did.items()))
+            await _write_did(did, items)
+        elif by_did:
+            outcomes = await asyncio.gather(
+                *(_write_did(did, items) for did, items in by_did.items()),
+                return_exceptions=True,
+            )
+            for err in outcomes:
+                if isinstance(err, BaseException):
+                    raise err
         return [results[key] for key, _, _, _ in parsed]
 
     async def call_action(self, call: ActionCall) -> Any:

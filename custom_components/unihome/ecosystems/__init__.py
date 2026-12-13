@@ -563,9 +563,6 @@ async def async_build_ecosystems_payload(
     haier_account: dict[str, Any] = {"logged_in": False}
     matter_bridge: dict[str, Any] = {"enabled": False}
     if hass is not None:
-        from .haier_cloud import haier_manager
-        from .matter_bridge import matter_bridge_manager
-
         if entry is None and runtime is not None:
             entry = getattr(runtime, "entry", None)
         if entry is None:
@@ -574,15 +571,56 @@ async def async_build_ecosystems_payload(
                 entry = u_entries[0] if u_entries else None
             except Exception:
                 entry = None
+        opts_map = options if isinstance(options, Mapping) else {}
+        haier_opt = opts_map.get("haier") if isinstance(opts_map.get("haier"), Mapping) else {}
+        eco_opt = opts_map.get("ecosystems") if isinstance(opts_map.get("ecosystems"), Mapping) else {}
+        matter_opt = eco_opt.get("matter") if isinstance(eco_opt.get("matter"), Mapping) else {}
+        hass_data = getattr(hass, "data", None)
+        dom_data = hass_data.get("unihome") if isinstance(hass_data, Mapping) else None
+        dom_map = dom_data if isinstance(dom_data, Mapping) else {}
+        ce = getattr(hass, "config_entries", None)
+        has_ha_haier = False
+        has_ha_matter = False
+        if ce is not None and callable(getattr(ce, "async_entries", None)):
+            with contextlib.suppress(Exception):
+                has_ha_haier = bool(ce.async_entries("haier"))
+                has_ha_matter = bool(ce.async_entries("matter"))
+        need_haier = entry is not None and (
+            bool(haier_opt.get("devices"))
+            or bool(haier_opt.get("enabled"))
+            or has_ha_haier
+            or "_haier_managers" in dom_map
+            or "_haier_account" in dom_map
+            or "haier_cloud_client" in dom_map
+        )
+        need_matter = (
+            bool(opts_map.get("matter_bridge"))
+            or bool(matter_opt.get("enabled"))
+            or has_ha_matter
+            or "_matter_bridge_managers" in dom_map
+            or "_matter_bridge" in dom_map
+            or "matter_bridge_client_factory" in dom_map
+        )
         try:
-            mb_mgr = matter_bridge_manager(hass, entry)
-            if entry is not None:
-                haier_account, matter_bridge = await asyncio.gather(
-                    haier_manager(hass, entry).async_status(),
-                    mb_mgr.async_summary(),
-                )
-            else:
-                matter_bridge = await mb_mgr.async_summary()
+            coros: list[Any] = []
+            tags: list[str] = []
+            if need_haier:
+                from .haier_cloud import haier_manager
+
+                coros.append(haier_manager(hass, entry).async_status())
+                tags.append("haier")
+            if need_matter:
+                from .matter_bridge import matter_bridge_manager
+
+                coros.append(matter_bridge_manager(hass, entry).async_summary())
+                tags.append("matter")
+            if coros:
+                res_list = await asyncio.gather(*coros)
+                for tag, val in zip(tags, res_list, strict=True):
+                    if tag == "haier":
+                        haier_account = val
+                    else:
+                        matter_bridge = val
         except Exception:
             pass
 

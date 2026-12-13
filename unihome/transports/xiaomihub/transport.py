@@ -138,6 +138,11 @@ class XiaomiHubTransport(Transport):
         self._ssl_ctx_cache: dict[tuple[str, bool], ssl.SSLContext] = {}
         self._unsub: Any = None
 
+    def _set_op_rtt(self, did: str, rtt_ms: float) -> None:
+        if did not in self._last_op_rtt_ms and len(self._last_op_rtt_ms) >= 4096:
+            self._last_op_rtt_ms.pop(next(iter(self._last_op_rtt_ms)), None)
+        self._last_op_rtt_ms[did] = rtt_ms
+
     def pop_op_rtt_ms(self, did: str) -> float | None:
         """Return and clear the latest wire RTT (ms) measured for *did*."""
         return self._last_op_rtt_ms.pop(did, None)
@@ -241,19 +246,43 @@ class XiaomiHubTransport(Transport):
                                               settle_s=min(1.0, self.cfg.rediscover_min_s)))
 
     async def _find_and_connect(self) -> MqttClient | None:
+        last_good = self._last_good
+        auth_failed = False
+        if last_good is not None:
+            try:
+                res = await self._probe_candidate(last_good, defer_auth_state=True)
+            except AuthError:
+                auth_failed = True
+                res = None
+            if res is not None:
+                client, topics, buf, end_probe = res
+                self._activate_candidate(last_good, client, topics, buf, end_probe)
+                return client
+
         bridge = await self._probe_hub_http()
-        cands = build_candidates(self.cfg, bridge, self._last_good)
+        cands = build_candidates(self.cfg, bridge, None)
+        if last_good is not None:
+            cands = [c for c in cands if c != last_good]
         if not cands:
+            if auth_failed:
+                self._state = "auth_required"
+                mark_error(self, "broker refused credentials")
             return None
         if len(cands) == 1:
-            res = await self._probe_candidate(cands[0])
+            try:
+                res = await self._probe_candidate(cands[0], defer_auth_state=True)
+            except AuthError:
+                auth_failed = True
+                res = None
             if res is None:
+                if auth_failed:
+                    self._state = "auth_required"
+                    mark_error(self, "broker refused credentials")
                 return None
             client, topics, buf, end_probe = res
             self._activate_candidate(cands[0], client, topics, buf, end_probe)
             return client
 
-        auth_failed = False
         tasks: dict[
             asyncio.Task[tuple[MqttClient, P.Topics, list[tuple[str, bytes, bool]], Callable[[], None]] | None],
             int,
@@ -821,8 +850,9 @@ class XiaomiHubTransport(Transport):
                     out[i].value = w.fut.result()
                     wire_ms = max(0.0, (time.monotonic() - w.sent_at) * 1000.0)
                     link_ms = getattr(self.health, "rtt_ms_ewma", None)
-                    self._last_op_rtt_ms[vals[i].key.did] = (
-                        min(wire_ms, float(link_ms)) if link_ms is not None else wire_ms
+                    self._set_op_rtt(
+                        vals[i].key.did,
+                        min(wire_ms, float(link_ms)) if link_ms is not None else wire_ms,
                     )
                 else:
                     out[i].code = P.ERR_TIMEOUT
@@ -845,5 +875,5 @@ class XiaomiHubTransport(Transport):
             raise TransportError(str(exc)) from exc
         wire_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
         link_ms = getattr(self.health, "rtt_ms_ewma", None)
-        self._last_op_rtt_ms[call.did] = float(link_ms) if link_ms is not None else wire_ms
+        self._set_op_rtt(call.did, float(link_ms) if link_ms is not None else wire_ms)
         return {"code": 0, "queued": True, "out": []}

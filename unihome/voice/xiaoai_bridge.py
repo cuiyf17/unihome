@@ -199,6 +199,7 @@ class XiaoAiBridge:
         self.requests = 0
         self.last_error = ""
         self._stopped = False
+        self._auth_ok = False
 
     def __repr__(self) -> str:
         return f"XiaoAiBridge(state={self.state!r}, speakers={len(self.settings.speakers)})"
@@ -319,29 +320,70 @@ class XiaoAiBridge:
             return min(MAX_BACKOFF_S, max(self._round_s() * 4, 30.0))
         self.state = "polling"
         now = self._clock()
+        targets: list[tuple[_Speaker, MinaDevice]] = []
         for did in self.settings.speakers:
             sp = self._speakers.get(did)
             dev = self._devices.get(did)
             if sp is None or dev is None or now < sp.next_at:
                 continue
-            self.requests += 1
-            try:
-                recs = await self.client.conversations(dev, limit=RECORDS_PER_POLL)
-            except MinaAuthError as e:
-                return self._auth_failed(e)
-            except MinaError as e:
-                err_name = type(e).__name__
-                sp.fails += 1
-                sp.errors[err_name] = sp.errors.get(err_name, 0) + 1
-                sp.next_at = self._clock() + min(MAX_BACKOFF_S, self._round_s() * 2 ** sp.fails)
-                self.last_error = err_name
-                continue
-            sp.fails = 0
-            sp.next_at = 0.0
-            self._on_records(sp, dev, recs)
+            targets.append((sp, dev))
+        if targets:
+            sem = asyncio.Semaphore(4)
+            auth_failed = False
+
+            async def _poll_one(
+                sp: _Speaker, dev: MinaDevice
+            ) -> tuple[_Speaker, MinaDevice, list[Record] | BaseException]:
+                nonlocal auth_failed
+                async with sem:
+                    if auth_failed or self._stopped:
+                        return sp, dev, []
+                    self.requests += 1
+                    try:
+                        recs = await self.client.conversations(dev, limit=RECORDS_PER_POLL)
+                        self._auth_ok = True
+                        return sp, dev, recs
+                    except MinaAuthError as exc:
+                        auth_failed = True
+                        return sp, dev, exc
+                    except Exception as exc:
+                        return sp, dev, exc
+
+            results: list[tuple[_Speaker, MinaDevice, list[Record] | BaseException]] = []
+            rest_targets = targets
+            if not self._auth_ok:
+                first_res = await _poll_one(*targets[0])
+                results.append(first_res)
+                if isinstance(first_res[2], MinaAuthError):
+                    return self._auth_failed(first_res[2])
+                rest_targets = targets[1:]
+            if rest_targets:
+                results.extend(await asyncio.gather(*(_poll_one(sp, dev) for sp, dev in rest_targets)))
+            auth_err: MinaAuthError | None = None
+            for sp, dev, res in results:
+                if isinstance(res, MinaAuthError):
+                    if auth_err is None:
+                        auth_err = res
+                    continue
+                if isinstance(res, MinaError):
+                    err_name = type(res).__name__
+                    sp.fails += 1
+                    sp.errors[err_name] = sp.errors.get(err_name, 0) + 1
+                    sp.next_at = self._clock() + min(MAX_BACKOFF_S, self._round_s() * 2 ** sp.fails)
+                    self.last_error = err_name
+                    continue
+                if isinstance(res, BaseException):
+                    raise res
+                sp.fails = 0
+                sp.next_at = 0.0
+                if res or not auth_failed:
+                    self._on_records(sp, dev, res)
+            if auth_err is not None:
+                return self._auth_failed(auth_err)
         return self._round_s()
 
     def _auth_failed(self, e: BaseException) -> float:
+        self._auth_ok = False
         self.state = "auth_failed"
         self.last_error = type(e).__name__
         return AUTH_BACKOFF_S

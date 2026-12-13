@@ -65,7 +65,6 @@ _SPACE_SEP_RE = re.compile(r"[\s_\-]+")
 _LEGACY_SUBDEV_TAIL_RE = re.compile(r"@\d+$")
 _TAIL_DIGITS_RE = re.compile(r"(\d+)$")
 _CO2_RE = re.compile(r"carbon_dioxide|\bco2\b", re.I)
-_PM25_RE = re.compile(r"pm25|pm2_5|pm2\.5", re.I)
 _AQ_MODEL_RE = re.compile(r"bry88ab151k|air[_.\s-]?(?:sensor|monitor)|空气检测", re.I)
 _AUX_SWITCH_RE = re.compile(r"adaptive|led|indicator|lock|child|restart|指示灯|童锁|按键锁|采样|key[_ -]?lock|btn[_ -]?lock|button[_ -]?lock", re.I)
 _AUX_LIGHT_RE = re.compile(
@@ -504,11 +503,12 @@ class _UniHomeEspEntity(_EspBaseEntity):
 class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
     """Bridged ESPHome numeric or text sensor."""
 
-    __slots__ = ("_dec",)
+    __slots__ = ("_dec", "_coalesce_handle")
     _unrecorded_attributes = frozenset({"full_value"})
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
+        self._coalesce_handle: Any = None
         is_text = esp_kind == "text_sensor"
         self._dec: int | None = None
         self._attr_device_class = _coerce_enum(SensorDeviceClass, getattr(info, "device_class", None))
@@ -525,6 +525,67 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
             elif sc not in (None, 0, ""):
                 self._attr_state_class = _coerce_enum(SensorStateClass, str(getattr(sc, "name", sc)))
             self._attr_force_update = bool(getattr(info, "force_update", False))
+
+    def _cancel_coalesce(self) -> None:
+        handle = self._coalesce_handle
+        if handle is not None:
+            self._coalesce_handle = None
+            cancel = getattr(handle, "cancel", None)
+            if callable(cancel):
+                cancel()
+
+    def _flush_coalesced_write(self) -> None:
+        self._coalesce_handle = None
+        if not self._can_write_state():
+            return
+        snap = (self.available, self.native_value)
+        if snap == self._last_snap:
+            return
+        self._last_snap = snap
+        self.async_write_ha_state()
+
+    def _schedule_coalesced_write(self) -> None:
+        if self._coalesce_handle is not None:
+            return
+        loop = getattr(self.hass, "loop", None)
+        if loop is None:
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+        call_later = getattr(loop, "call_later", None) if loop is not None else None
+        if callable(call_later):
+            self._coalesce_handle = call_later(5.0, self._flush_coalesced_write)
+        else:
+            self._flush_coalesced_write()
+
+    def notify_state(self) -> None:
+        if not self._can_write_state():
+            self._cancel_coalesce()
+            return
+        if getattr(self, "_attr_force_update", False):
+            self._cancel_coalesce()
+            self.async_write_ha_state()
+            return
+        avail = self.available
+        val = self.native_value
+        snap = (avail, val)
+        prev = self._last_snap
+        if snap == prev:
+            self._cancel_coalesce()
+            return
+        if prev is None or prev[0] != avail or prev[1] is None or val is None:
+            self._cancel_coalesce()
+            self._last_snap = snap
+            self.async_write_ha_state()
+            return
+        self._schedule_coalesced_write()
+
+    def add_to_platform_abort(self) -> None:
+        self._cancel_coalesce()
+        super().add_to_platform_abort()
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._cancel_coalesce()
+        await super().async_will_remove_from_hass()
 
     @property
     def native_value(self) -> Any:
@@ -1825,6 +1886,7 @@ class EspHomeHaBridge:
         "_unsub_node",
         "_unsub_entry_changed",
         "__dict__",
+        "_startup_reclaimed",
     )
 
     def __init__(self, runtime: Any) -> None:
@@ -1839,6 +1901,7 @@ class EspHomeHaBridge:
         self._latest_cli_version: str = ""
         self._reclaim_task: Any = None
         self._reclaim_dirty: bool = False
+        self._startup_reclaimed: bool = False
         self._handover_tasks: dict[str, Any] = {}
         self._unsub_state = self._manager.add_state_listener(self._on_state_frame)
         self._unsub_node = self._manager.add_node_listener(self._on_node_state)
@@ -2169,7 +2232,9 @@ class EspHomeHaBridge:
     def register_platform(self, domain: str, async_add_entities: Callable[[list[Entity]], None]) -> None:
         """Register an entity adder for *domain* and flush any already-known nodes."""
         self._adders[domain] = async_add_entities
-        self.reclaim_suffixed_entities(domain=domain)
+        if not self._startup_reclaimed:
+            self._startup_reclaimed = True
+            self.reclaim_suffixed_entities()
         for node_id in self._manager.node_ids():
             self.sync_node_entities(node_id, only_domain=domain, _reclaim_suffix=False)
 

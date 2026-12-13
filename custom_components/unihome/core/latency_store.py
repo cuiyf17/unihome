@@ -74,8 +74,8 @@ def _seeds_within_epsilon(
     cur: Mapping[str, Mapping[str, float]],
     prev: Mapping[str, Mapping[str, float]] | None,
     *,
-    abs_tol_ms: float = 0.5,
-    rel_tol: float = 0.10,
+    abs_tol_ms: float = 1.0,
+    rel_tol: float = 0.20,
 ) -> bool:
     if prev is None:
         return False
@@ -98,8 +98,8 @@ def _op_seeds_within_epsilon(
     cur: Mapping[str, Mapping[str, Mapping[str, float]]],
     prev: Mapping[str, Mapping[str, Mapping[str, float]]] | None,
     *,
-    abs_tol_ms: float = 0.5,
-    rel_tol: float = 0.10,
+    abs_tol_ms: float = 1.0,
+    rel_tol: float = 0.20,
 ) -> bool:
     if prev is None:
         return not cur
@@ -265,6 +265,21 @@ async def async_load_seeds(
             count += int(seed_fn(flat_filtered))
         except Exception as err:
             _LOG.debug("latency seed apply failed: %s", type(err).__name__)
+    cache = _get_cache(hass)
+    if cache is not None:
+        cache[1] = {str(d): dict(p) for d, p in flat_filtered.items()}
+        cache[2] = (
+            {str(d): {str(s): dict(o) for s, o in p.items()} for d, p in op_filtered.items()}
+            if op_filtered
+            else None
+        )
+        cache[3] = (
+            float(saved_at)
+            if not isinstance(saved_at, bool)
+            and isinstance(saved_at, (int, float))
+            and math.isfinite(float(saved_at))
+            else None
+        )
     _LOG.debug("loaded %d router latency seed(s)", count)
     return count
 
@@ -335,7 +350,9 @@ async def async_save_seeds(
         if saved_at is not None:
             ts_ok = cache[3] == save_ts
         else:
-            ts_ok = save_ts is None or (cache[3] is not None and abs(save_ts - float(cache[3])) < 86400.0)
+            ts_ok = save_ts is None or (
+                cache[3] is not None and abs(save_ts - float(cache[3])) < 3 * 86400.0
+            )
         if same_seeds and same_ops and ts_ok:
             return 0
     store = _make_store(hass)

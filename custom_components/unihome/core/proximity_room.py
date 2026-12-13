@@ -191,11 +191,49 @@ def _accumulate_adapter_scores(
                     scores[node_id] = rssi
 
 
-def _collect_proxy_rssi(rt: Any, mac: str, did: str, *, max_age_s: float = 600.0) -> dict[str, float]:
+def _index_pool_candidates(pool: Any, cutoff: float) -> dict[str, dict[str, float]]:
+    """Pre-index ``pool._candidates`` as ``{norm_mac: {proxy_key: best_rssi}}``."""
+    cands_by_mac: dict[str, dict[str, float]] = {}
+    cands = getattr(pool, "_candidates", None) if pool is not None else None
+    if not isinstance(cands, Mapping):
+        return cands_by_mac
+    for (pkey, bmac), cand in cands.items():
+        if not pkey or getattr(cand, "last_seen", 0.0) < cutoff:
+            continue
+        nmac = _util.norm_mac_colon(str(bmac))
+        if not nmac:
+            continue
+        rssi = _finite_rssi(getattr(cand, "ema_rssi", None))
+        if rssi is None:
+            rssi = _finite_rssi(getattr(cand, "rssi", None))
+        if rssi is None:
+            continue
+        by_p = cands_by_mac.setdefault(nmac, {})
+        if pkey not in by_p or rssi > by_p[pkey]:
+            by_p[pkey] = rssi
+    return cands_by_mac
+
+
+def _collect_proxy_rssi(
+    rt: Any,
+    mac: str,
+    did: str,
+    *,
+    max_age_s: float = 600.0,
+    adapters: list[Any] | None = None,
+    cands_by_mac: Mapping[str, Mapping[str, float]] | None = None,
+    cutoff: float | None = None,
+) -> dict[str, float]:
     """Return ``{proxy_key: rssi}`` combining BleAdapter EWMA, pool device RSSI, and 0x1828 candidates."""
     scores: dict[str, float] = {}
-    cutoff = time.monotonic() - max_age_s
-    _accumulate_adapter_scores(_iter_adapters(rt), mac, did, cutoff, scores)
+    eff_cutoff = (time.monotonic() - max_age_s) if cutoff is None else cutoff
+    _accumulate_adapter_scores(
+        _iter_adapters(rt) if adapters is None else adapters,
+        mac,
+        did,
+        eff_cutoff,
+        scores,
+    )
 
     norm_mac = _util.norm_mac_colon(mac)
     pool = getattr(rt, "mesh_pool", None)
@@ -206,7 +244,7 @@ def _collect_proxy_rssi(rt: Any, mac: str, did: str, *, max_age_s: float = 600.0
             if not isinstance(pmap, Mapping):
                 continue
             for pkey, sample in pmap.items():
-                if not pkey or getattr(sample, "last_seen", 0.0) < cutoff:
+                if not pkey or getattr(sample, "last_seen", 0.0) < eff_cutoff:
                     continue
                 rssi = _finite_rssi(getattr(sample, "ema_rssi", None))
                 if rssi is None:
@@ -214,20 +252,27 @@ def _collect_proxy_rssi(rt: Any, mac: str, did: str, *, max_age_s: float = 600.0
                 if rssi is not None and (pkey not in scores or rssi > scores[pkey]):
                     scores[pkey] = rssi
 
-    cands = getattr(pool, "_candidates", None) if pool is not None else None
-    if norm_mac and isinstance(cands, Mapping):
-        for (pkey, bmac), cand in cands.items():
-            if not pkey or getattr(cand, "last_seen", 0.0) < cutoff:
-                continue
-            if _util.norm_mac_colon(str(bmac)) != norm_mac:
-                continue
-            rssi = _finite_rssi(getattr(cand, "ema_rssi", None))
-            if rssi is None:
-                rssi = _finite_rssi(getattr(cand, "rssi", None))
-            if rssi is None:
-                continue
-            if pkey not in scores or rssi > scores[pkey]:
-                scores[pkey] = rssi
+    if norm_mac:
+        if cands_by_mac is not None:
+            if by_p := cands_by_mac.get(norm_mac):
+                for pkey, rssi in by_p.items():
+                    if pkey not in scores or rssi > scores[pkey]:
+                        scores[pkey] = rssi
+        else:
+            cands = getattr(pool, "_candidates", None) if pool is not None else None
+            if isinstance(cands, Mapping):
+                for (pkey, bmac), cand in cands.items():
+                    if not pkey or getattr(cand, "last_seen", 0.0) < eff_cutoff:
+                        continue
+                    if _util.norm_mac_colon(str(bmac)) != norm_mac:
+                        continue
+                    rssi = _finite_rssi(getattr(cand, "ema_rssi", None))
+                    if rssi is None:
+                        rssi = _finite_rssi(getattr(cand, "rssi", None))
+                    if rssi is None:
+                        continue
+                    if pkey not in scores or rssi > scores[pkey]:
+                        scores[pkey] = rssi
     return scores
 
 
@@ -409,24 +454,7 @@ def _nearby_device_vote(
     else:
         adapters = _iter_adapters(rt)
         cutoff = time.monotonic() - 600.0
-        cands_by_mac: dict[str, dict[str, float]] = {}
-        pool = getattr(rt, "mesh_pool", None)
-        cands = getattr(pool, "_candidates", None) if pool is not None else None
-        if isinstance(cands, Mapping):
-            for (pkey, bmac), cand in cands.items():
-                if not pkey or getattr(cand, "last_seen", 0.0) < cutoff:
-                    continue
-                nmac = _util.norm_mac_colon(str(bmac))
-                if not nmac:
-                    continue
-                rssi = _finite_rssi(getattr(cand, "ema_rssi", None))
-                if rssi is None:
-                    rssi = _finite_rssi(getattr(cand, "rssi", None))
-                if rssi is None:
-                    continue
-                by_p = cands_by_mac.setdefault(nmac, {})
-                if pkey not in by_p or rssi > by_p[pkey]:
-                    by_p[pkey] = rssi
+        cands_by_mac = _index_pool_candidates(getattr(rt, "mesh_pool", None), cutoff)
         if not adapters and not cands_by_mac:
             return ""
         for peer in devices:
@@ -644,9 +672,26 @@ def resolve_esphome_proxy_room(
             area_reg = area_reg or ar.async_get(hass)
 
     alias_keys, node_macs = _esphome_node_aliases(rt, node_id)
+    adapters = _iter_adapters(rt)
+    cutoff = time.monotonic() - max_age_s
+    cands_by_mac = _index_pool_candidates(getattr(rt, "mesh_pool", None), cutoff)
+    rble = getattr(rt, "router_ble", None)
+    rble_ids = (
+        rble.proxy_ids()
+        if rble is not None and callable(getattr(rble, "proxy_ids", None))
+        else set()
+    )
     best_fwd: tuple[float, str, str] | None = None
     for nmac in node_macs:
-        pscores = _collect_proxy_rssi(rt, nmac, f"esphome:{nmac}", max_age_s=max_age_s)
+        pscores = _collect_proxy_rssi(
+            rt,
+            nmac,
+            f"esphome:{nmac}",
+            max_age_s=max_age_s,
+            adapters=adapters,
+            cands_by_mac=cands_by_mac,
+            cutoff=cutoff,
+        )
         for pkey, prssi in pscores.items():
             if not pkey or pkey == "local" or _norm_proxy_key(pkey) in alias_keys:
                 continue
@@ -667,7 +712,15 @@ def resolve_esphome_proxy_room(
         if not proom:
             continue
         pmac = str(getattr(peer, "mac", "") or "")
-        pscores = _collect_proxy_rssi(rt, pmac, pdid, max_age_s=max_age_s)
+        pscores = _collect_proxy_rssi(
+            rt,
+            pmac,
+            pdid,
+            max_age_s=max_age_s,
+            adapters=adapters,
+            cands_by_mac=cands_by_mac,
+            cutoff=cutoff,
+        )
         if not pscores:
             continue
         my_rssi = max(
@@ -676,12 +729,6 @@ def resolve_esphome_proxy_room(
         )
         if my_rssi is None or my_rssi < _PROXY_MIN_VOTE_RSSI:
             continue
-        rble = getattr(rt, "router_ble", None)
-        rble_ids = (
-            rble.proxy_ids()
-            if rble is not None and callable(getattr(rble, "proxy_ids", None))
-            else set()
-        )
         other_esp = [
             v
             for k, v in pscores.items()

@@ -8,6 +8,7 @@ from typing import Any
 
 from homeassistant.components import cover as ha_cover
 from homeassistant.components.cover import ATTR_POSITION, CoverDeviceClass, CoverEntity, CoverEntityFeature
+from homeassistant.core import callback
 
 from unihome.core.values import safe_float
 
@@ -64,6 +65,7 @@ class UniHomeCover(UniHomeEntity, CoverEntity):
         "_range",
         "_target2current",
         "_tilt_range",
+        "_view_cache",
     )
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
@@ -114,10 +116,22 @@ class UniHomeCover(UniHomeEntity, CoverEntity):
             if set_tilt_flag:
                 f |= set_tilt_flag
         self._attr_supported_features = f
+        self._view_cache: dict[str, Any] | None = None
+
+    @callback
+    def _on_push(self, kind: str, payload: Any = None) -> None:
+        if kind == "display":
+            self._view_cache = None
+        super()._on_push(kind, payload)
 
     @property
     def _view(self) -> dict[str, Any]:
-        return self.rt.display(self.unique_id, "cover") or {}
+        if getattr(getattr(self, "rt", None), "entry", None) is None:
+            return self.rt.display(self.unique_id, "cover") or {}
+        cached = getattr(self, "_view_cache", None)
+        if cached is None:
+            cached = self._view_cache = self.rt.display(self.unique_id, "cover") or {}
+        return cached
 
     def _position_with_view(self, view: Mapping[str, Any]) -> int | None:
         use_target = (self._target2current and self.has("target_position")) or not self.has("position")

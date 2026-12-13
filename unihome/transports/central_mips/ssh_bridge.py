@@ -25,6 +25,7 @@ import re
 import shlex
 import socket
 import stat
+import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, fields
@@ -239,13 +240,35 @@ def _pick_free_loopback_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _askpass_dir() -> str | None:
+    """Return '/dev/shm' on Linux when writable and executable (not mounted noexec), else None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK)):
+        return None
+    st_vfs = getattr(os, "statvfs", None)
+    if callable(st_vfs):
+        try:
+            if st_vfs("/dev/shm").f_flag & getattr(os, "ST_NOEXEC", 8):
+                return None
+        except OSError:
+            return None
+    return "/dev/shm"
+
+
 def _make_askpass(password: str, holder: list[str] | None = None) -> tuple[str, dict[str, str]]:
     """Create an ephemeral SSH_ASKPASS script that reads the password from a 0600 file.
 
     The password is never in ``ssh``'s environment (readable through ``/proc/<pid>/environ``
     by the same uid for the whole tunnel lifetime). It sits in ``<script>.pw`` (mode 0600), which
     ``_remove_askpass`` deletes as soon as authentication is over."""
-    fd, path = tempfile.mkstemp(prefix="uh-askpass-")
+    shm = _askpass_dir()
+    try:
+        fd, path = tempfile.mkstemp(prefix="uh-askpass-", dir=shm)
+    except OSError:
+        if shm is None:
+            raise
+        fd, path = tempfile.mkstemp(prefix="uh-askpass-")
     if holder is not None:
         holder.append(path)
     pw_path = path + ".pw"
@@ -314,6 +337,7 @@ def _base_ssh_argv(cfg: CentralSshConfig, *, legacy_rsa: bool = False) -> list[s
         "-p", str(cfg.port),
         "-o", f"ConnectTimeout={int(cfg.connect_timeout)}",
         "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "IPQoS=lowdelay",
     ]
     if cfg.known_hosts:
         # quoted for paths with spaces; "%" would otherwise be read as an ssh token

@@ -18,6 +18,7 @@ from unihome.net.engine import (
     finish_cleanup,
     safe_close_writer,
     unix_socket_present,
+    writer_needs_drain,
 )
 from unihome.transports._common import is_loopback_host, is_strict_int
 
@@ -177,11 +178,12 @@ class LinkClient:
             if w is None or self._closing or self.closed.is_set():
                 raise LinkError("link not open")
             w.write(frame)
-            try:
-                async with asyncio.timeout(self._write_timeout):
-                    await w.drain()
-            except TimeoutError:
-                timed_out = True
+            if writer_needs_drain(w):
+                try:
+                    async with asyncio.timeout(self._write_timeout):
+                        await w.drain()
+                except TimeoutError:
+                    timed_out = True
         if timed_out:
             await self._abort(LinkError("write timeout"))
             raise LinkError("write timeout")

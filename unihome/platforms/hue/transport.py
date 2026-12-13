@@ -39,6 +39,7 @@ class HueTransport(BaseLanPlatformTransport):
         self._converter = C.CONVERTER
         self._register_spec(C.URN, C.get_spec_doc, C.MODEL)
         self._sync_lock = asyncio.Lock()
+        self._bridge_locks: list[asyncio.Lock] = []
         self._last_sync_at = 0.0
         self._external_session = session
         self._bridges: list[tuple[HueConfig, HueBridgeClient]] = []
@@ -46,6 +47,7 @@ class HueTransport(BaseLanPlatformTransport):
         for cfg in cfg_list:
             client = HueBridgeClient(cfg, session=session)
             self._bridges.append((cfg, client))
+            self._bridge_locks.append(asyncio.Lock())
             self._bridge_sync.append((0, 0.0))
 
     def _upsert_light(
@@ -129,37 +131,65 @@ class HueTransport(BaseLanPlatformTransport):
             dev.pending for dev in self._devices.values() if dev.meta.get("client") is client
         )
 
-    async def _sync_all_bridges(self) -> None:
-        async with self._sync_lock:
-            for idx, (cfg, client) in enumerate(self._bridges):
-                if not self._started:
-                    break
-                now = self._clock()
-                fail_streak, next_sync_at = self._bridge_sync[idx]
-                if next_sync_at > now and (
-                    fail_streak > 0 or (client.listening and not self._bridge_has_pending(client))
-                ):
-                    continue
-                try:
-                    await self._sync_bridge(cfg, client)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    fail_streak += 1
-                    base = max(0.5, self._poll_interval)
-                    backoff = min(base * (2 ** min(fail_streak - 1, 5)), base * 6.0)
-                    self._bridge_sync[idx] = (fail_streak, self._clock() + backoff)
-                    for dev in self._devices.values():
-                        if dev.meta.get("client") is client:
-                            self._set_online(dev, False)
-                    self._record_error(exc, disconnect=False)
+    def _should_schedule_readback(self, dev: ManagedLanDevice) -> bool:
+        if not dev.pending:
+            return False
+        client: HueBridgeClient | None = dev.meta.get("client")
+        return not (client is not None and client.listening)
+
+    def _set_bridge_next_poll_at(self, client: HueBridgeClient, next_at: float) -> None:
+        for dev in self._devices.values():
+            if dev.meta.get("client") is client and not dev.pending:
+                dev.next_poll_at = next_at
+
+    async def _sync_one_bridge(self, idx: int, cfg: HueConfig, client: HueBridgeClient) -> None:
+        async with self._bridge_locks[idx]:
+            if not self._started:
+                return
+            now = self._clock()
+            fail_streak, next_sync_at = self._bridge_sync[idx]
+            if next_sync_at > now and (
+                fail_streak > 0 or (client.listening and not self._bridge_has_pending(client))
+            ):
+                self._set_bridge_next_poll_at(client, next_sync_at)
+                return
+            try:
+                await self._sync_bridge(cfg, client)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                fail_streak += 1
+                base = max(0.5, self._poll_interval)
+                backoff = min(base * (2 ** min(fail_streak - 1, 5)), base * 6.0)
+                next_at = self._clock() + backoff
+                self._bridge_sync[idx] = (fail_streak, next_at)
+                for dev in self._devices.values():
+                    if dev.meta.get("client") is client:
+                        dev.next_poll_at = next_at
+                        self._set_online(dev, False)
+                self._record_error(exc, disconnect=False)
+            else:
+                if client.listening and not self._bridge_has_pending(client):
+                    next_at = self._clock() + max(self._poll_interval, 300.0)
                 else:
-                    if client.listening and not self._bridge_has_pending(client):
-                        next_at = self._clock() + max(self._poll_interval, 60.0)
-                    else:
-                        next_at = 0.0
-                    self._bridge_sync[idx] = (0, next_at)
-            self._last_sync_at = self._clock()
+                    next_at = 0.0
+                self._bridge_sync[idx] = (0, next_at)
+                self._set_bridge_next_poll_at(client, next_at)
+
+    async def _sync_all_bridges(self) -> None:
+        if not self._bridges:
+            return
+        if len(self._bridges) == 1:
+            cfg, client = self._bridges[0]
+            await self._sync_one_bridge(0, cfg, client)
+        else:
+            await asyncio.gather(
+                *(
+                    self._sync_one_bridge(idx, cfg, client)
+                    for idx, (cfg, client) in enumerate(self._bridges)
+                )
+            )
+        self._last_sync_at = self._clock()
 
     async def start(self) -> None:
         await self._attach_owned_http_session(
@@ -167,7 +197,18 @@ class HueTransport(BaseLanPlatformTransport):
             external_attr=True,
         )
         await super().start()
-        await self._sync_all_bridges()
+        if self._bridges:
+            loop = asyncio.get_running_loop()
+            tasks = [
+                loop.create_task(self._sync_one_bridge(idx, cfg, client))
+                for idx, (cfg, client) in enumerate(self._bridges)
+            ]
+            budget = min(0.8, max((float(cfg.timeout) for cfg, _ in self._bridges), default=0.8))
+            _done, pending = await asyncio.wait(tasks, timeout=budget)
+            for task in pending:
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+            self._last_sync_at = self._clock()
 
     async def stop(self) -> None:
         await super().stop()
@@ -178,9 +219,12 @@ class HueTransport(BaseLanPlatformTransport):
         await self._close_clients(clients, clear_external=True)
 
     async def _run_poll_cycle(self) -> None:
-        if self._clock() - self._last_sync_at < 0.5:
-            return
-        await self._sync_all_bridges()
+        now = self._clock()
+        if now - self._last_sync_at >= 0.5:
+            await self._sync_all_bridges()
+        for (_cfg, client), (_streak, next_sync_at) in zip(self._bridges, self._bridge_sync, strict=False):
+            if next_sync_at > now:
+                self._set_bridge_next_poll_at(client, next_sync_at)
 
     async def _poll_device(self, dev: ManagedLanDevice) -> None:
         client: HueBridgeClient = dev.meta["client"]

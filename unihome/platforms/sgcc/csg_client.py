@@ -428,10 +428,11 @@ class CSGApi:
         first = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
         bal = first.get("balance")
         arrears = first.get("arrears")
+        amt_time = str(first.get("amtTime") or first.get("updateTime") or first.get("queryTime") or "")
         return {
             "sumMoney": str(bal) if bal is not None else "",
             "historyOwe": str(arrears) if arrears is not None else "0",
-            "amtTime": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "amtTime": amt_time,
         }
 
     def month_bills(self, acct: dict[str, Any], year: int) -> dict[str, Any]:

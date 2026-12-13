@@ -212,7 +212,7 @@ class UniHomeLight(UniHomeEntity, LightEntity):
         return tf * 1000.0 if unit in ("ms", "milliseconds") else tf
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        values: dict[str, Any] = {}
+        values: dict[str, Any] = {"on": True} if self.is_on is not True else {}
         tv = self._transition_value(kwargs)
         if tv is not None:
             values["transition"] = tv
@@ -248,7 +248,7 @@ class UniHomeLight(UniHomeEntity, LightEntity):
             self._last_mode = ColorMode.RGB
         if ATTR_EFFECT in kwargs and self.has("mode"):
             values["mode"] = self.lookup("mode", kwargs[ATTR_EFFECT])
-        if not values or self.is_on is not True:
+        if not values:
             values["on"] = True
         await self.async_set_roles(values)
 

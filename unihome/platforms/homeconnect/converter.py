@@ -399,9 +399,6 @@ class HomeConnectConverter:
     def __init__(self, features: Any = None) -> None:
         self._idx = build_feature_index(features)
 
-    def update_features(self, features: Any) -> None:
-        self._idx = build_feature_index(features)
-
     def decode(self, payload: Any, *, device: DeviceInfo) -> tuple[list[PropValue], list[Event]]:
         if not isinstance(payload, list):
             return [], []

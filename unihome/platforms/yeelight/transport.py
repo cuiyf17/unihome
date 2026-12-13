@@ -1,6 +1,7 @@
 """UniHome persistent TCP + push transport for Yeelight Wi-Fi lights."""
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -63,6 +64,24 @@ class YeelightTransport(BaseLanPlatformTransport):
         mdev = self._devices.get(did)
         if mdev is not None and self._started:
             self._set_online(mdev, False)
+
+    def _should_schedule_readback(self, dev: ManagedLanDevice) -> bool:
+        if not dev.pending:
+            return False
+        client: YeelightLanClient | None = dev.meta.get("client")
+        return not (client is not None and client.connected)
+
+    async def _poll_one(
+        self,
+        dev: ManagedLanDevice,
+        sem: asyncio.Semaphore | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        await super()._poll_one(dev, sem, force=force)
+        client: YeelightLanClient | None = dev.meta.get("client")
+        if client is not None and client.connected and dev.online is True and not dev.pending:
+            dev.next_poll_at = max(dev.next_poll_at, self._clock() + max(self._poll_interval, 300.0))
 
     async def _poll_device(self, dev: ManagedLanDevice) -> None:
         client: YeelightLanClient = dev.meta["client"]

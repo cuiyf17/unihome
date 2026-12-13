@@ -185,9 +185,22 @@ def event_attributes(ev: Any, spec: Any = None) -> dict[str, Any]:
 class UniHomeEvent(UniHomeEntity, EventEntity):
     __slots__ = ("_event_refs",)
 
-    _unrecorded_attributes = getattr(EventEntity, "_unrecorded_attributes", frozenset()) | frozenset(
-        {"received_at", "arguments", "source"}
-    )
+    _unrecorded_attributes = frozenset({
+        "received_at",
+        "arguments",
+        "source",
+        "source_name",
+        "angle",
+        "side",
+        "from_side",
+        "illuminance",
+        "battery",
+        "duration",
+        "timestamp",
+        "key_id",
+        "method",
+        *(f"arg_{i}" for i in range(1, 33)),
+    })
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)

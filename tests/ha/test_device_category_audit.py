@@ -428,7 +428,7 @@ async def test_device_trigger_survives_runtime_reload_via_dispatcher(hass) -> No
 @pytest.mark.asyncio
 async def test_mqtt_immediate_session_close_and_mesh_state_store_reserve(tmp_path) -> None:
     store = MeshStateStore(tmp_path / "mesh.json", auto_load=False)
-    assert SEQ_BLOCK_RESERVE == 256
+    assert SEQ_BLOCK_RESERVE == 4096
     assert "_loaded" in MeshStateStore.__slots__
     assert "_reserved_seq" in MeshStateStore.__slots__
     assert store._loaded is False

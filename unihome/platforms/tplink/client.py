@@ -19,6 +19,10 @@ from unihome.platforms._lan_common import (
 
 from . import protocol as P
 
+_GET_SYSINFO_AND_EMETER_FRAME = P.pack_tcp_frame(
+    P.encode_json_command({"system": {"get_sysinfo": {}}, "emeter": {"get_realtime": {}}})
+)
+
 
 @dataclass(slots=True)
 class TpLinkConfig:
@@ -68,6 +72,7 @@ class TpLinkLanClient(LanHttpSessionMixin):
         "_klap_session",
         "_open_connection",
         "_owns_session",
+        "_req_timeout",
         "_session",
         "_supports_emeter",
         "cfg",
@@ -92,6 +97,7 @@ class TpLinkLanClient(LanHttpSessionMixin):
         self._base = format_http_base_url(cfg.host, cfg.port)
         self._klap_session: P.KlapSession | None = None
         self._klap_lock = asyncio.Lock()
+        self._req_timeout = aiohttp.ClientTimeout(total=max(0.5, float(cfg.timeout)))
         self._supports_emeter: bool | None = None
         self.sysinfo: dict[str, Any] = {}
         self.mac = norm_mac_compact(cfg.mac) if cfg.mac else ""
@@ -145,6 +151,7 @@ class TpLinkLanClient(LanHttpSessionMixin):
         async with session.post(
             f"{base}/app/handshake1",
             data=klap.handshake1_payload(),
+            timeout=self._req_timeout,
         ) as resp1:
             if resp1.status in (401, 403):
                 raise P.TpLinkAuthError(f"KLAP handshake1 rejected with HTTP {resp1.status}")
@@ -161,6 +168,7 @@ class TpLinkLanClient(LanHttpSessionMixin):
             f"{base}/app/handshake2",
             data=hs2_body,
             cookies=cookies,
+            timeout=self._req_timeout,
         ) as resp2:
             if resp2.status in (401, 403):
                 raise P.TpLinkAuthError("KLAP handshake2 rejected (check username/password)")
@@ -184,6 +192,7 @@ class TpLinkLanClient(LanHttpSessionMixin):
             params={"seq": str(seq)},
             data=enc_body,
             cookies=cookies,
+            timeout=self._req_timeout,
         ) as resp:
             raw = await resp.read()
             return resp.status, raw, seq, klap
@@ -229,7 +238,10 @@ class TpLinkLanClient(LanHttpSessionMixin):
                 self.name = nick
 
     async def _query_kasa_status(self) -> dict[str, Any]:
-        resp = await self._send_kasa_frame(P.GET_SYSINFO_FRAME)
+        combined = self._supports_emeter is not False and not (self.sysinfo and self._is_bulb())
+        resp = await self._send_kasa_frame(
+            _GET_SYSINFO_AND_EMETER_FRAME if combined else P.GET_SYSINFO_FRAME
+        )
         sys_sec = resp.get("system")
         sysinfo = sys_sec.get("get_sysinfo") if isinstance(sys_sec, Mapping) else None
         if not isinstance(sysinfo, Mapping):
@@ -258,14 +270,28 @@ class TpLinkLanClient(LanHttpSessionMixin):
                         gt = ls_sec["get_light_state"]
                         if gt.get("err_code", 0) == 0:
                             light_state = gt if isinstance(gt, dict) else dict(gt)
-        elif has_emeter:
-            with contextlib.suppress(P.TpLinkProtocolError, OSError, TimeoutError):
-                em_resp = await self._send_kasa_frame(P.GET_EMETER_FRAME)
-                em_sec = em_resp.get("emeter")
-                if isinstance(em_sec, Mapping) and isinstance(em_sec.get("get_realtime"), Mapping):
-                    rt = em_sec["get_realtime"]
-                    if rt.get("err_code", 0) == 0:
-                        emeter = rt if isinstance(rt, dict) else dict(rt)
+        else:
+            em_sec = resp.get("emeter") if combined else None
+            if isinstance(em_sec, Mapping) and isinstance(em_sec.get("get_realtime"), Mapping):
+                rt = em_sec["get_realtime"]
+                if rt.get("err_code", 0) == 0:
+                    emeter = rt if isinstance(rt, dict) else dict(rt)
+                    self._supports_emeter = True
+                else:
+                    self._supports_emeter = False
+            elif has_emeter and self._supports_emeter is not False:
+                with contextlib.suppress(P.TpLinkProtocolError, OSError, TimeoutError):
+                    em_resp = await self._send_kasa_frame(P.GET_EMETER_FRAME)
+                    em_sec = em_resp.get("emeter")
+                    if isinstance(em_sec, Mapping) and isinstance(em_sec.get("get_realtime"), Mapping):
+                        rt = em_sec["get_realtime"]
+                        if rt.get("err_code", 0) == 0:
+                            emeter = rt if isinstance(rt, dict) else dict(rt)
+                            self._supports_emeter = True
+                        else:
+                            self._supports_emeter = False
+            elif not has_emeter:
+                self._supports_emeter = False
 
         return {
             "protocol": "kasa",

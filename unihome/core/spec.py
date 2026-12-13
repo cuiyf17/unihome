@@ -11,20 +11,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import math
 import os
 import re
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote as _url_quote
 
 from unihome.core._io import atomic_write_json
+from unihome.net.jsonwire import loads as _json_loads
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -667,6 +668,7 @@ class SpecFetcher(Protocol):
 
 
 TRANSLATION_RETRY_S = 3600.0     # a failed translation fetch is retried after this long
+_TRANS_CACHE_MAX = 64
 
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -688,7 +690,6 @@ class SpecLoader:
     """
 
     __slots__ = (
-        "__dict__",
         "_dir",
         "_fetcher",
         "_generation",
@@ -706,6 +707,8 @@ class SpecLoader:
         "_trans_failed",
         "_trans_inflight",
         "_trans_picked",
+        "__dict__",
+        "patch_paths",
         "patches",
     )
 
@@ -720,6 +723,7 @@ class SpecLoader:
         #: :class:`unihome.core.customizes.spec_patch.SpecPatches` applied to every instance
         #: document before it is parsed (cached documents stay unpatched on disk)
         self.patches = patches
+        self.patch_paths: tuple[str, ...] = ()
         self._fetcher = fetcher
         if cache_dir:
             from pathlib import Path
@@ -736,7 +740,7 @@ class SpecLoader:
         self._has_disk_index: bool = False
         self._stale_index_doc: dict[str, Any] | None = None
         self._index_lock = asyncio.Lock()
-        self._trans: dict[str, dict[str, dict[str, str]]] = {}     # urn -> raw {lang: {tag: text}}
+        self._trans: dict[str, Mapping[str, dict[str, str]]] = {}     # urn -> raw {lang: {tag: text}}
         self._trans_picked: dict[tuple[str, tuple[str, ...]], tuple[int, dict[str, str]]] = {}
         self._trans_failed: dict[str, float] = {}
         self._trans_inflight: dict[str, asyncio.Future[dict[str, dict[str, str]]]] = {}
@@ -922,11 +926,13 @@ class SpecLoader:
         self._trans_picked[ckey] = (raw_id, picked)
         return dict(picked)
 
-    async def raw_translations(self, urn: str) -> dict[str, dict[str, str]]:
+    async def raw_translations(self, urn: str) -> Mapping[str, dict[str, str]]:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         if urn in self._trans:
             doc = self._trans.pop(urn)
+            if type(doc) is not MappingProxyType:
+                doc = MappingProxyType(doc)
             self._trans[urn] = doc
             return doc
         task = self._trans_inflight.get(urn)
@@ -934,7 +940,7 @@ class SpecLoader:
             task = asyncio.ensure_future(self._load_translations(urn))
             self._trans_inflight[urn] = task
 
-            def _cleanup(t: asyncio.Future[dict[str, dict[str, str]]], u: str = urn) -> None:
+            def _cleanup(t: asyncio.Future[Mapping[str, dict[str, str]]], u: str = urn) -> None:
                 if self._trans_inflight.get(u) is t:
                     del self._trans_inflight[u]
                 if not t.cancelled():
@@ -950,20 +956,20 @@ class SpecLoader:
         for u_old in [u for u, ts in self._trans_failed.items() if ts <= cutoff]:
             del self._trans_failed[u_old]
 
-    async def _load_translations(self, urn: str) -> dict[str, dict[str, str]]:
+    async def _load_translations(self, urn: str) -> Mapping[str, dict[str, str]]:
         path = self._lang_path(urn)
         if path is not None:
             doc = await asyncio.to_thread(_read_json, path)
             if isinstance(doc, dict):
-                doc = _clean_translations(doc)
-                self._trans[urn] = doc
-                if len(self._trans) > 4 and self._dir is not None:
+                cleaned = MappingProxyType(_clean_translations(doc))
+                self._trans[urn] = cleaned
+                if len(self._trans) > _TRANS_CACHE_MAX and self._dir is not None:
                     self._trans.pop(next(iter(self._trans)), None)
-                return doc
+                return cleaned
         fetch = getattr(self._fetcher, "fetch_translations", None)
         now = time.time()
         if not callable(fetch) or now - self._trans_failed.get(urn, -1e9) < TRANSLATION_RETRY_S:
-            return {}
+            return MappingProxyType({})
         try:
             data = await fetch(urn)
         except Exception as e:
@@ -976,15 +982,16 @@ class SpecLoader:
                     for u_old, _ in sorted(self._trans_failed.items(), key=lambda kv: kv[1])[:drop_n]:
                         del self._trans_failed[u_old]
             _LOG.info("spec translations for %s not fetched: %s", urn, type(e).__name__)
-            return {}
-        data = _clean_translations(data)
-        self._trans[urn] = data
-        if len(self._trans) > 4 and self._dir is not None:
+            return MappingProxyType({})
+        cleaned_data = _clean_translations(data)
+        proxy = MappingProxyType(cleaned_data)
+        self._trans[urn] = proxy
+        if len(self._trans) > _TRANS_CACHE_MAX and self._dir is not None:
             # Keep RAM footprint tiny: disk cache already stores every fetched lang file.
             self._trans.pop(next(iter(self._trans)), None)
         if path is not None:
-            await asyncio.to_thread(_write_json, path, data)
-        return data
+            await asyncio.to_thread(_write_json, path, cleaned_data)
+        return proxy
 
     def _reset_transient_caches(self, has_index: bool) -> int:
         self._prune_trans_failed(time.time())
@@ -1056,7 +1063,9 @@ class SpecLoader:
         spec = self._parse(doc, urn=urn)
         path = self._instance_path(urn)
         if path is not None:
-            await asyncio.to_thread(_write_json, path, doc)
+            old_doc = await asyncio.to_thread(_read_json, path)
+            if old_doc != doc:
+                await asyncio.to_thread(_write_json, path, doc)
         self._specs[urn] = spec
         self._trans.pop(urn, None)
         self._drop_trans_picked(urn)
@@ -1126,9 +1135,22 @@ class SpecLoader:
                     best_models = self._apply_index(items)
                     self._index_loaded_at = now
                     if index_path is not None:
-                        await asyncio.to_thread(
-                            _write_json, index_path, {"fetched_at": now, "models": best_models}
-                        )
+                        if (
+                            cached is not None
+                            and "models" in cached
+                            and cached["models"] == best_models
+                            and index_path.is_file()
+                        ):
+                            try:
+                                await asyncio.to_thread(os.utime, index_path, (now, now))
+                            except OSError:
+                                await asyncio.to_thread(
+                                    _write_json, index_path, {"fetched_at": now, "models": best_models}
+                                )
+                        else:
+                            await asyncio.to_thread(
+                                _write_json, index_path, {"fetched_at": now, "models": best_models}
+                            )
                         self._has_disk_index = True
                     return
             if cached:
@@ -1205,7 +1227,7 @@ def _index_doc(doc: Any) -> dict[str, Any] | None:
 
 def _read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_bytes())
+        return _json_loads(path.read_bytes())
     except FileNotFoundError:
         return None
     except (OSError, ValueError):

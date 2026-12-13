@@ -25,7 +25,7 @@ def _matches_existing_nofollow(
 ) -> bool:
     """Return True if regular non-symlink *path* already has identical bytes."""
     expected_len = len(raw)
-    if expected_len > 1024 * 1024:
+    if expected_len > 4 * 1024 * 1024:
         return False
     flags = (
         os.O_RDONLY

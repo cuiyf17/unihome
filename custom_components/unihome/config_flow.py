@@ -166,18 +166,7 @@ class UniHomeConfigFlow(CloudLoginSteps, ReauthSteps, ConfigFlow, domain=DOMAIN)
         if str(getattr(discovery_info, "type", "") or "") in _AQARA_SERVICES:
             return await self._aqara_discovered(discovery_info)
         if _is_standby_central_discovery(discovery_info):
-            host = _zeroconf_host(discovery_info)
             entries = self._async_current_entries()
-            if host:
-                for entry in entries:
-                    hosts = list(entry.options.get("central_hosts") or [])
-                    filtered = [
-                        h for h in hosts
-                        if not (isinstance(h, dict) and not h.get("manual") and str(h.get("host") or "").strip() == host)
-                    ]
-                    if len(filtered) != len(hosts):
-                        self.hass.config_entries.async_update_entry(
-                            entry, options={**entry.options, "central_hosts": filtered})
             return self.async_abort(reason="already_configured" if entries else "no_host")
         central = _central_from_discovery(discovery_info)
         if central is None:

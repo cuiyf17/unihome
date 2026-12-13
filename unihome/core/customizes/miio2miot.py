@@ -255,11 +255,6 @@ _SET_METHOD_SHAPES: dict[str, Any] = {
 }
 
 
-def _set_shape(tpl: str, value: Any) -> list[Any] | None:
-    fn = _SET_SHAPES.get(_norm_tpl(tpl))
-    return fn(value) if fn else None
-
-
 @dataclass(slots=True)
 class MiioModelMap:
     model: str

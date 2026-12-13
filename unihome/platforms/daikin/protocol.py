@@ -141,11 +141,6 @@ def is_onecta_unsupported(basic_info: Mapping[str, str]) -> bool:
     return ver is not None and ver < MIN_ONECTA_LOCAL_API_VERSION
 
 
-def default_control_state(variant: str = VARIANT_BRP069) -> dict[str, str]:
-    """Return baseline ``set_control_info`` sibling defaults for *variant*."""
-    return dict(_DEFAULT_AIRBASE_STATE if variant == VARIANT_AIRBASE else _DEFAULT_BRP069_STATE)
-
-
 def _needs_numeric_stemp(mode_wire: str, variant: str) -> bool:
     if variant == VARIANT_AIRBASE:
         return mode_wire in ("1", "2", "3")

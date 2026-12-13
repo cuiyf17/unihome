@@ -31,7 +31,6 @@ const L = {
     target_temp: "目标温度",
     current_temp: "室内温度",
     water_temp: "当前水温",
-    wh_status: "工作状态",
     fan_mode: "风速档位",
     swing_mode: "扫风方向",
     hswing_mode: "左右扫风",
@@ -91,7 +90,6 @@ const L = {
     unlock: "远程解锁",
     locked: "门锁已安全上锁",
     unlocked: "门锁已开启",
-    confirm_unlock: "确认要远程解锁门锁吗？",
     volume: "音量",
     play_pause: "播放/暂停",
     press: "执行",
@@ -218,7 +216,6 @@ const L = {
     target_temp: "Target",
     current_temp: "Indoor",
     water_temp: "Water Temp",
-    wh_status: "Status",
     fan_mode: "Fan",
     swing_mode: "Swing",
     hswing_mode: "Horiz. Swing",
@@ -278,7 +275,6 @@ const L = {
     unlock: "Unlock",
     locked: "Locked securely",
     unlocked: "Unlocked",
-    confirm_unlock: "Unlock this smart lock remotely?",
     volume: "Volume",
     play_pause: "Play / Pause",
     press: "Trigger",
@@ -657,7 +653,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .uh-slider.kt::-webkit-slider-thumb,.uh-slider.kt::-moz-range-thumb{box-shadow:0 1px 3px rgba(0,0,0,.35)}
 .uh-slider:focus-visible{outline:2px solid var(--dlg-acc);outline-offset:2px}
 :dir(rtl) .uh-slider:not(.kt){background-image:linear-gradient(-90deg,color-mix(in oklab,var(--dlg-acc) 76%,transparent) calc(16px + (100% - 32px) * var(--p,.5)),color-mix(in oklab,var(--uh-sec) 12%,transparent) calc(16px + (100% - 32px) * var(--p,.5)))}
-:dir(rtl) .ios-row-top>.mdi-rtlmir,:dir(rtl) .mi-rtl-flip{transform:scaleX(-1)}
+:dir(rtl) .mi-rtl-flip{transform:scaleX(-1)}
 .ios-row select,.uh-ctl-block select{min-inline-size:0;max-inline-size:min(196px,48%);min-height:34px;padding:5px 10px;font-size:13px;overflow:hidden;text-overflow:ellipsis}
 .dev-srow select{flex:1 1 0%;min-inline-size:0;max-inline-size:100%}
 .swatch.on{outline:2px solid var(--dlg-acc);outline-offset:2px}
@@ -861,26 +857,55 @@ export function initDialog(dlg, panel) {
     panel._s.devTab = next;
     const b = dlg.querySelector(".dlg-body");
     if (b) b.scrollTop = 0;
-    panel._render(1);
+    if (panel._renderDlg) panel._renderDlg(); else panel._render(1);
     requestAnimationFrame(() => { const n = dlg.querySelector(`#uh-tab-${next}`); if (n) n.focus(); });
   });
-  const _updateHtScrub = (wrap, clientX) => {
+  const _getHtScrub = (wrap) => {
+    const raw = wrap?.dataset?.pts || "";
+    let st = wrap?._htScrub;
+    if (st && st.raw === raw) return st;
     let pts;
-    try { pts = JSON.parse(wrap.dataset.pts || "[]"); } catch { return; }
-    if (!Array.isArray(pts) || !pts.length) return;
-    const svg = wrap.querySelector("svg.ht-svg");
-    const rect = svg ? svg.getBoundingClientRect() : wrap.getBoundingClientRect();
+    try { pts = JSON.parse(raw || "[]"); } catch { return null; }
+    if (!Array.isArray(pts) || !pts.length) return null;
+    st = {
+      raw,
+      pts,
+      svg: wrap.querySelector("svg.ht-svg"),
+      line: wrap.querySelector("[data-ht-cross]"),
+      dot1: wrap.querySelector("[data-ht-dot1]"),
+      dot2: wrap.querySelector("[data-ht-dot2]"),
+      tip: wrap.querySelector(".ht-tooltip"),
+      rect: null,
+      raf: 0,
+      lastX: 0,
+    };
+    wrap._htScrub = st;
+    return st;
+  };
+  const _refreshHtRect = (wrap) => {
+    const st = _getHtScrub(wrap);
+    if (!st) return null;
+    const tgt = st.svg || wrap;
+    st.rect = tgt.getBoundingClientRect ? tgt.getBoundingClientRect() : null;
+    return st;
+  };
+  const _updateHtScrub = (wrap, clientX) => {
+    const st = _getHtScrub(wrap);
+    if (!st) return;
+    const rect = st.rect || (st.svg || wrap).getBoundingClientRect?.();
     if (!rect || rect.width <= 0) return;
+    st.rect = rect;
+    const pts = st.pts;
     const vbX = Math.max(0, Math.min(480, ((clientX - rect.left) / rect.width) * 480));
-    let best = pts[0], bestDist = Math.abs(pts[0].x - vbX);
-    for (let i = 1; i < pts.length; i++) {
-      const dist = Math.abs(pts[i].x - vbX);
-      if (dist < bestDist) { best = pts[i]; bestDist = dist; }
+    let lo = 0, hi = pts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pts[mid].x < vbX) lo = mid + 1;
+      else hi = mid;
     }
-    const line = wrap.querySelector("[data-ht-cross]");
-    const dot1 = wrap.querySelector("[data-ht-dot1]");
-    const dot2 = wrap.querySelector("[data-ht-dot2]");
-    const tip = wrap.querySelector(".ht-tooltip");
+    let best = pts[lo];
+    if (lo > 0 && Math.abs(pts[lo - 1].x - vbX) <= Math.abs(best.x - vbX)) best = pts[lo - 1];
+    const { line, dot1, dot2, tip } = st;
     if (line) { line.setAttribute("x1", best.x.toFixed(1)); line.setAttribute("x2", best.x.toFixed(1)); line.removeAttribute("hidden"); }
     if (dot1 && best.y1 != null) { dot1.setAttribute("cx", best.x.toFixed(1)); dot1.setAttribute("cy", best.y1.toFixed(1)); dot1.removeAttribute("hidden"); }
     if (dot2 && best.y2 != null) { dot2.setAttribute("cx", best.x.toFixed(1)); dot2.setAttribute("cy", best.y2.toFixed(1)); dot2.removeAttribute("hidden"); }
@@ -892,25 +917,40 @@ export function initDialog(dlg, panel) {
       tip.style.transform = pct > 65 ? "translateX(-92%)" : "translateX(-12%)";
     }
   };
+  dlg.addEventListener("pointerenter", (ev) => {
+    const wrap = ev.target && ev.target.closest && ev.target.closest(".ht-svg-wrap");
+    if (wrap) _refreshHtRect(wrap);
+  }, true);
   dlg.addEventListener("pointermove", (ev) => {
     const wrap = ev.target && ev.target.closest && ev.target.closest(".ht-svg-wrap");
-    if (wrap) _updateHtScrub(wrap, ev.clientX);
+    if (!wrap) return;
+    const st = _getHtScrub(wrap);
+    if (!st) return;
+    st.lastX = ev.clientX;
+    if (st.raf) return;
+    st.raf = requestAnimationFrame(() => {
+      st.raf = 0;
+      _updateHtScrub(wrap, st.lastX);
+    });
   });
   dlg.addEventListener("pointerdown", (ev) => {
     const wrap = ev.target && ev.target.closest && ev.target.closest(".ht-svg-wrap");
-    if (wrap) _updateHtScrub(wrap, ev.clientX);
+    if (wrap) {
+      _refreshHtRect(wrap);
+      _updateHtScrub(wrap, ev.clientX);
+    }
   });
   dlg.addEventListener("pointerleave", (ev) => {
     const wrap = ev.target && ev.target.closest && ev.target.closest(".ht-svg-wrap");
     if (!wrap) return;
-    const line = wrap.querySelector("[data-ht-cross]");
-    const dot1 = wrap.querySelector("[data-ht-dot1]");
-    const dot2 = wrap.querySelector("[data-ht-dot2]");
-    const tip = wrap.querySelector(".ht-tooltip");
-    if (line) line.setAttribute("hidden", "");
-    if (dot1) dot1.setAttribute("hidden", "");
-    if (dot2) dot2.setAttribute("hidden", "");
-    if (tip) tip.hidden = true;
+    const st = _getHtScrub(wrap);
+    if (!st) return;
+    if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
+    st.rect = null;
+    if (st.line) st.line.setAttribute("hidden", "");
+    if (st.dot1) st.dot1.setAttribute("hidden", "");
+    if (st.dot2) st.dot2.setAttribute("hidden", "");
+    if (st.tip) st.tip.hidden = true;
   }, true);
 }
 
@@ -1870,6 +1910,12 @@ export function renderAirQualityStage(dev, sensEnts, ctlEnts, featEnts, panel, s
 const _HT_CACHE = new Map();
 const _HT_INFLIGHT = new Map();
 const _HT_TTL_MS = 60_000;
+const _HT_MAX = 32;
+const _htCacheSet = (key, val) => {
+  if (_HT_CACHE.has(key)) _HT_CACHE.delete(key);
+  else if (_HT_CACHE.size >= _HT_MAX) _HT_CACHE.delete(_HT_CACHE.keys().next().value);
+  _HT_CACHE.set(key, val);
+};
 
 function _extractHtEntities(sensEnts) {
   let tempEnt = null, humEnt = null, batEnt = null;
@@ -1974,7 +2020,11 @@ function _ensureHtHistory(panel, did, tempEid, humEid, range) {
   if (!panel || typeof panel._ws !== "function" || !eids.length) return { status: "empty", series: {} };
   const key = `${did}:${range}:${eids.join(",")}`;
   const cached = _HT_CACHE.get(key);
-  if (cached && (Date.now() - cached.at) < _HT_TTL_MS) return { status: "ready", series: cached.series };
+  if (cached && (Date.now() - cached.at) < _HT_TTL_MS) {
+    _HT_CACHE.delete(key);
+    _HT_CACHE.set(key, cached);
+    return { status: "ready", series: cached.series };
+  }
   if (_HT_INFLIGHT.has(key)) return { status: cached ? "ready" : "loading", series: cached ? cached.series : {} };
 
   const now = new Date();
@@ -2022,12 +2072,15 @@ function _ensureHtHistory(panel, did, tempEid, humEid, range) {
         for (const eid of missing) series[eid] = _normHistoryRows(fbRes?.[eid]);
       }
     }
-    _HT_CACHE.set(key, { at: Date.now(), series });
+    _htCacheSet(key, { at: Date.now(), series });
   })().catch(() => {
-    _HT_CACHE.set(key, { at: Date.now() - (_HT_TTL_MS - 10_000), series: {} });
+    _htCacheSet(key, { at: Date.now() - (_HT_TTL_MS - 10_000), series: {} });
   }).finally(() => {
     _HT_INFLIGHT.delete(key);
-    if (panel?._s?.devDid === did && typeof panel._render === "function") panel._render(1);
+    if (panel?._s?.devDid === did) {
+      if (typeof panel._renderDlg === "function") panel._renderDlg();
+      else if (typeof panel._render === "function") panel._render(1);
+    }
   });
   _HT_INFLIGHT.set(key, p);
   return { status: cached ? "ready" : "loading", series: cached ? cached.series : {} };
@@ -2392,15 +2445,26 @@ function _roomHomeCandidates(panel, roomName) {
   return { matched: [...matched], allHomes: [...allHomesSet].sort() };
 }
 
+const _HR_CAT_CACHE = new WeakMap();
+const _LG_MAP_CACHE = new WeakMap();
+const _LG_CAND_CACHE = new WeakMap();
+
 function _collectHomeRoomCatalog(panel) {
-  const allDevs = (panel && (panel._devs || (panel._s && panel._s.devices))) || [];
+  const devs = Array.isArray(panel?._devs) ? panel._devs : null;
+  const v = panel?._3 ?? 0;
+  const rooms = panel?._s?.rooms;
+  const cloudHomes = panel?._s?.status?.cloud?.account?.homes || panel?._s?.cloud?.homes;
+  const hit = panel && typeof panel === "object" ? _HR_CAT_CACHE.get(panel) : null;
+  if (devs && hit && hit.devs === devs && hit.v === v && hit.rooms === rooms && hit.cloudHomes === cloudHomes) {
+    return hit.val;
+  }
+  const allDevs = devs || (panel?._s?.devices) || [];
   const baseHomes = typeof panel?._homes === "function" ? panel._homes() : [];
   const byHome = new Map();
   for (const h of baseHomes) {
     const hs = String(h || "").trim();
     if (hs) byHome.set(hs, new Set());
   }
-  const cloudHomes = panel?._s?.status?.cloud?.account?.homes || panel?._s?.cloud?.homes;
   if (Array.isArray(cloudHomes)) {
     for (const hm of cloudHomes) {
       const hname = String(hm?.name || "").trim();
@@ -2422,15 +2486,19 @@ function _collectHomeRoomCatalog(panel) {
   }
   const coveredRooms = new Set();
   for (const rs of byHome.values()) for (const r of rs) coveredRooms.add(r);
-  for (const r of panel?._s?.rooms || []) {
+  for (const r of rooms || []) {
     const rs = String(r || "").trim();
     if (rs && !coveredRooms.has(rs)) unassignedRooms.add(rs);
   }
-  return {
+  const val = {
     homes: [...byHome.keys()].sort((a, b) => a.localeCompare(b, "zh-CN")),
     byHome,
     unassignedRooms,
   };
+  if (devs && panel && typeof panel === "object") {
+    _HR_CAT_CACHE.set(panel, { devs, v, rooms, cloudHomes, val });
+  }
+  return val;
 }
 
 export function classifyDeviceEntities(dev, ents, panel) {
@@ -2885,6 +2953,10 @@ function _authorizedDevices(panel) {
 }
 
 function _buildLightGroupMemberMap(panel) {
+  const devs = Array.isArray(panel?._devs) ? panel._devs : null;
+  const v = panel?._3 ?? 0;
+  const hit = panel && typeof panel === "object" ? _LG_MAP_CACHE.get(panel) : null;
+  if (devs && hit && hit.devs === devs && hit.v === v) return hit.val;
   const byEid = new Map();
   for (const dev of _authorizedDevices(panel)) {
     if (!dev || !dev.did) continue;
@@ -2895,6 +2967,7 @@ function _buildLightGroupMemberMap(panel) {
       byEid.set(eid, { dev, ent });
     }
   }
+  if (devs && panel && typeof panel === "object") _LG_MAP_CACHE.set(panel, { devs, v, val: byEid });
   return byEid;
 }
 
@@ -2925,22 +2998,37 @@ function _cloneLgDraft(src) {
   return out;
 }
 
+const _LIGHT_SW_RE = /灯|light|lamp|strip|bulb|downlight|ceiling|spot|night|筒灯|射灯|台灯|灯带|吸顶灯/i;
+const _SKIP_SW_RE = /lock|led|indicator|wireless|flex|inching|童锁|指示灯|无线|凌动|夜视|补光/i;
+
+function _lightGroupCandEid(dev, e) {
+  const eid = String(e?.entity_id || "").trim().toLowerCase();
+  if (!eid || e.disabled) return "";
+  const dom = eid.startsWith("light.") ? "light" : (eid.startsWith("switch.") ? "switch" : "");
+  if (!dom) return "";
+  if (dom === "switch") {
+    const nm = `${dev.name || ""} ${e.name || ""} ${dev.model || ""}`;
+    if (!_LIGHT_SW_RE.test(nm) || _SKIP_SW_RE.test(`${e.key || ""} ${e.name || ""}`)) return "";
+  }
+  return eid;
+}
+
 function collectLightGroupCandidates(panel, isZh = true) {
-  const allDevs = _authorizedDevices(panel);
+  const devs = Array.isArray(panel?._devs) ? panel._devs : null;
+  const v = panel?._3 ?? 0;
+  const hit = panel && typeof panel === "object" ? _LG_CAND_CACHE.get(panel) : null;
+  const slot = isZh ? "zh" : "en";
+  if (devs && hit && hit.devs === devs && hit.v === v && hit[slot]) return hit[slot];
+  const allDevs = devs || _authorizedDevices(panel);
   const states = panel?._hass?.states || {};
   const seen = new Set();
   const out = [];
-  const lightSwRe = /灯|light|lamp|strip|bulb|downlight|ceiling|spot|night|筒灯|射灯|台灯|灯带|吸顶灯/i;
-  const skipSwRe = /lock|led|indicator|wireless|flex|inching|童锁|指示灯|无线|凌动|夜视|补光/i;
   for (const dev of allDevs) {
     if (!dev || String(dev.did || "").startsWith("group.") || dev.protocol === "light_group" || dev.protocol === "mesh_group") continue;
     for (const e of dev.entities || []) {
-      const eid = String(e?.entity_id || "").trim().toLowerCase();
-      if (!eid || e.disabled || seen.has(eid)) continue;
-      const dom = eid.startsWith("light.") ? "light" : (eid.startsWith("switch.") ? "switch" : "");
-      if (!dom) continue;
-      const nm = `${dev.name || ""} ${e.name || ""} ${dev.model || ""}`;
-      if (dom === "switch" && (!lightSwRe.test(nm) || skipSwRe.test(`${e.key || ""} ${e.name || ""}`))) continue;
+      const eid = _lightGroupCandEid(dev, e);
+      if (!eid || seen.has(eid)) continue;
+      const dom = eid.startsWith("switch.") ? "switch" : "light";
       seen.add(eid);
       const st = states[eid];
       const attrs = st?.attributes || e.attributes || {};
@@ -2960,6 +3048,11 @@ function collectLightGroupCandidates(panel, isZh = true) {
     }
   }
   out.sort((a, b) => (a.room || "\uffff").localeCompare(b.room || "\uffff", "zh-CN") || a.name.localeCompare(b.name, "zh-CN"));
+  if (devs && panel && typeof panel === "object") {
+    const rec = hit && hit.devs === devs && hit.v === v ? hit : { devs, v };
+    rec[slot] = out;
+    _LG_CAND_CACHE.set(panel, rec);
+  }
   return out;
 }
 
@@ -3127,15 +3220,16 @@ function renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh) {
       renderLightGroupFormBody({ draft: d, candidates, rooms, esc, icon, isZh, gid, showCancel: false, panel }),
     );
   }
-  const devEids = new Set(
-    (dev.entities || [])
-      .filter((e) => !e.disabled)
-      .map((e) => String(e.entity_id || "").toLowerCase())
-      .filter((eid) => eid.startsWith("light.") || eid.startsWith("switch.")),
-  );
-  if (!devEids.size) return "";
-  const candidates = collectLightGroupCandidates(panel, isZh);
-  const isCand = candidates.some((c) => devEids.has(c.entity_id));
+  if (dev.excluded || String(dev.did || "").startsWith("group.") || dev.protocol === "light_group" || dev.protocol === "mesh_group") return "";
+  const devEids = new Set();
+  let isCand = false;
+  for (const e of dev.entities || []) {
+    if (e.disabled) continue;
+    const eid = String(e.entity_id || "").trim().toLowerCase();
+    if (!eid || (!eid.startsWith("light.") && !eid.startsWith("switch."))) continue;
+    devEids.add(eid);
+    if (!isCand && _lightGroupCandEid(dev, e)) isCand = true;
+  }
   if (!isCand) return "";
   const allDevs = panel?._devs || panel?._s?.devices || [];
   const joinedGroups = allDevs.filter((x) => {
@@ -3315,6 +3409,7 @@ export async function handleAction({ fn, el, ds, panel }) {
   const isZh = isZhLang(panel._effLang && panel._effLang());
   const s = loc(panel._effLang && panel._effLang());
   const draft = lazyDraft(panel, "device");
+  const renderDlg = () => (panel._renderDlg ? panel._renderDlg() : panel._render(1));
   const clearRtc = (eid) => {
     if (eid) stopHaWebRtc(`dlg:${eid}`); else stopAllHaWebRtc("dlg:");
     draft.rtc_eid = ""; draft.rtc_state = ""; draft.rtc_err = "";
@@ -3325,29 +3420,29 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "tab": {
       stopAllHaWebRtc("dlg:"); draft.rtc_eid = ""; panel._s.devTab = ds.tab || "control";
       const b = panel._dlg?.querySelector?.(".dlg-body"); if (b) b.scrollTop = 0;
-      return panel._render(1);
+      return renderDlg();
     }
     case "open_did":
       if (ds.did) {
         stopAllHaWebRtc("dlg:"); panel._s.lazyDraft.device = {}; panel._s.devDid = ds.did; panel._s.devTab = "";
         const b = panel._dlg?.querySelector?.(".dlg-body"); if (b) b.scrollTop = 0;
         const ts = panel._dlg?.querySelector?.(".dev-tabs"); if (ts) ts.scrollLeft = 0;
-        return panel._render(1);
+        return renderDlg();
       }
       return;
     case "ht_metric":
       draft.ht_metric = ["temp", "hum", "both"].includes(ds.val) ? ds.val : "temp";
-      return panel._render(1);
+      return renderDlg();
     case "ht_range":
       draft.ht_range = ["24h", "7d", "30d"].includes(ds.val) ? ds.val : "24h";
-      return panel._render(1);
+      return renderDlg();
     case "rtc_start": {
       const camEid = ds.eid || "";
       if (!camEid) return;
       stopAllHaWebRtc("dlg:");
       const openDid = panel._s?.devDid;
       draft._did = openDid; draft.rtc_eid = camEid; draft.rtc_state = "connecting"; draft.rtc_err = "";
-      panel._render(1);
+      renderDlg();
       startHaWebRtc(panel, camEid, () => {
         const v = panel._dlg?.querySelector?.("#uh-dlg-rtc-video");
         return v && v.dataset?.rtcEid === camEid ? v : null;
@@ -3366,7 +3461,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       }, `dlg:${camEid}`, { muted: draft.rtc_muted !== false });
       return;
     }
-    case "rtc_stop": clearRtc(ds.eid || ""); return panel._render(1);
+    case "rtc_stop": clearRtc(ds.eid || ""); return renderDlg();
     case "rtc_mute": {
       const camEid = ds.eid || draft.rtc_eid || "";
       draft.rtc_muted = !(draft.rtc_muted !== false);
@@ -3376,10 +3471,10 @@ export async function handleAction({ fn, el, ds, panel }) {
         panel._dlg._lastHtml = panel._dlg.innerHTML;
         return;
       }
-      return panel._render(1);
+      return renderDlg();
     }
     case "more_info":
-      if (draft.rtc_eid && String(ds.eid || "").startsWith("camera.")) { clearRtc(); panel._render(1); }
+      if (draft.rtc_eid && String(ds.eid || "").startsWith("camera.")) { clearRtc(); renderDlg(); }
       return openMoreInfo(panel, ds.eid);
     case "go_customizes":
       closeDlg(panel);
@@ -3531,7 +3626,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       const r = await panel._hass.callService("unihome", svc, payload, undefined, true, true);
       draft.raw_out = JSON.stringify(r?.response ?? r ?? (fn === "raw_get" ? {} : { ok: true }), null, 2);
       if (toastMsg) panel._toast(toastMsg);
-      return panel._render();
+      return renderDlg();
     }
     case "prefs_lg":
       panel._setDevPrefs?.({ lg: Math.max(0, Math.min(2, Number(ds.val) || 0)) });
@@ -3568,7 +3663,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_hide_members = false;
       draft.lg_filter_room = "";
       draft.lg_selected = [];
-      return panel._render(1);
+      return renderDlg();
     case "lg_room_quick": {
       const rm = ds.room || "";
       const cands = collectLightGroupCandidates(panel, isZh).filter((c) => c.room === rm);
@@ -3581,7 +3676,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_hide_members = false;
       draft.lg_filter_room = rm;
       draft.lg_selected = cands.map((c) => c.entity_id);
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_edit": {
       const gid = String(ds.gid || "").replace(/^group\.uh_/, "");
@@ -3598,7 +3693,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_hide_members = !!g.light_group_hide_members;
       draft.lg_filter_room = g.room || "";
       draft.lg_selected = Array.isArray(g.light_group_entities) ? [...g.light_group_entities] : [];
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_open_from_dev": {
       const srcDev = (panel?._devs || panel?._s?.devices || []).find((x) => x.did === ds.did);
@@ -3619,15 +3714,15 @@ export async function handleAction({ fn, el, ds, panel }) {
         panel._s.devDid = "";
         panel._s.devCfg = true;
       }
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_cancel":
       draft.lg_editing = "";
       draft.lg_id = "";
-      return panel._render(1);
+      return renderDlg();
     case "lg_filter_room":
       draft.lg_filter_room = ds.room || "";
-      return panel._render(1);
+      return renderDlg();
     case "lg_member_settings": {
       const eid = String(ds.eid || "").trim().toLowerCase();
       const ref = resolveLightGroupMember(panel, eid);
@@ -3663,7 +3758,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       if (b) b.scrollTop = 0;
       const ts = panel._dlg?.querySelector?.(".dev-tabs");
       if (ts) ts.scrollLeft = 0;
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_return": {
       const ret = draft.lg_return;
@@ -3673,7 +3768,7 @@ export async function handleAction({ fn, el, ds, panel }) {
         if (!exists) {
           delete draft.lg_return;
           panel._toast?.(s.lg_return_missing);
-          return panel._render(1);
+          return renderDlg();
         }
       }
       stopAllHaWebRtc("dlg:");
@@ -3686,7 +3781,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       if (b) b.scrollTop = 0;
       const ts = panel._dlg?.querySelector?.(".dev-tabs");
       if (ts) ts.scrollLeft = 0;
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_toggle_ent": {
       const eid = String(ds.eid || "").trim().toLowerCase();
@@ -3696,7 +3791,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       if (idx >= 0) cur.splice(idx, 1);
       else cur.push(eid);
       draft.lg_selected = cur;
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_room_sel_all": {
       const rm = ds.room || "";
@@ -3704,11 +3799,11 @@ export async function handleAction({ fn, el, ds, panel }) {
       const next = new Set(Array.isArray(draft.lg_selected) ? draft.lg_selected : []);
       for (const c of cands) next.add(c.entity_id);
       draft.lg_selected = [...next];
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_clear_sel":
       draft.lg_selected = [];
-      return panel._render(1);
+      return renderDlg();
     case "lg_save": {
       const gid = String(ds.gid || draft.lg_id || "").trim();
       const name = String(draft.lg_name || "").trim();
@@ -3739,10 +3834,11 @@ export async function handleAction({ fn, el, ds, panel }) {
           curG.light_group_all_mode = !!res.group.all_mode;
           curG.light_group_sync_on_off = !!res.group.sync_on_off;
           curG.light_group_hide_members = !!res.group.hide_members;
+          panel._invalidateDevs?.();
         }
       }
       panel._toast(isZh ? "灯组已保存并生效" : "Light group saved");
-      return panel._render(1);
+      return renderDlg();
     }
     case "lg_delete": {
       const gid = String(ds.gid || draft.lg_id || "").trim().replace(/^group\.uh_/, "");
@@ -3761,7 +3857,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_editing = "";
       draft.lg_id = "";
       panel._toast(isZh ? "已解散灯组" : "Light group deleted");
-      return panel._render(1);
+      return renderDlg();
     }
   }
 }
@@ -3822,17 +3918,17 @@ export async function handleChange({ el, ds, panel }) {
     case "lg_all_mode": {
       const draft = lazyDraft(panel, "device");
       draft.lg_all_mode = !!el.checked;
-      return panel._render(1);
+      return panel._renderDlg ? panel._renderDlg() : panel._render(1);
     }
     case "lg_sync_on_off": {
       const draft = lazyDraft(panel, "device");
       draft.lg_sync_on_off = !!el.checked;
-      return panel._render(1);
+      return panel._renderDlg ? panel._renderDlg() : panel._render(1);
     }
     case "lg_hide_members": {
       const draft = lazyDraft(panel, "device");
       draft.lg_hide_members = !!el.checked;
-      return panel._render(1);
+      return panel._renderDlg ? panel._renderDlg() : panel._render(1);
     }
     case "dev_home_room": {
       const draft = lazyDraft(panel, "device");

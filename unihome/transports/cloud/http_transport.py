@@ -28,6 +28,7 @@ SLOW_S = 3.0   # one cloud call slower than this is logged (once per window) wit
 
 class CloudHttpTransport(Transport):
     kind = TransportKind.CLOUD_HTTP
+    multi_device_batch = True
 
     @property
     def read_batch(self) -> int:  # type: ignore[override]

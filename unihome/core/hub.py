@@ -11,13 +11,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
 import math
 import re
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
+import weakref
+from collections.abc import Callable, Iterable, Mapping, Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
@@ -152,15 +154,14 @@ def _decode_pv_with_spec(spec: DeviceSpec, key: PropKey, pv: PropValue, val: Any
     if decoded is not val and (type(decoded) is not type(val) or decoded != val):
         # Copy so the shared bus payload is never mutated across subscribers.
         if type(pv) is PropValue:
-            pv = PropValue(key=key, value=decoded, code=0, ts=pv.ts, source=pv.source)
+            pv = PropValue(key=key, value=decoded, code=0, ts=pv.ts, source=pv.source, origin=pv.origin)
         else:
             pv = dataclasses.replace(pv, value=decoded)
         val = decoded
     return pv, val
 
 
-def _rank(source: TransportKind | None) -> int:
-    return DEFAULT_PRIORITY.get(source, _UNRANKED) if source is not None else _UNRANKED
+_EMPTY_FROZENSET: frozenset[TransportKind] = frozenset()
 
 
 @dataclass(slots=True)
@@ -170,6 +171,11 @@ class DeviceRecord:
     field_rank: dict[str, int] = field(default_factory=dict)
     availability: dict[Any, bool] = field(default_factory=dict)
     last_seen: float = field(default_factory=time.monotonic)
+    _sources_frozen: frozenset[TransportKind] | None = field(default=None, init=False, repr=False, compare=False)
+
+
+def _rank(source: TransportKind | None) -> int:
+    return DEFAULT_PRIORITY.get(source, _UNRANKED) if source is not None else _UNRANKED
 
 
 class Hub:
@@ -205,7 +211,7 @@ class Hub:
         self._device_listeners: tuple[Callable[[DeviceInfo, bool], None], ...] = ()
         self._spec_listeners: tuple[Callable[[str, DeviceSpec], None], ...] = ()
         self._unsubs: list[Callable[[], None]] = []
-        self._avail_origins: dict[int, Any] = {}
+        self._avail_origins: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
 
     # ------------------------------------------------------------ lifecycle
 
@@ -279,6 +285,16 @@ class Hub:
         r = self._devices.get(did)
         return set(r.sources) if r else set()
 
+    def sources_view(self, did: str) -> AbstractSet[TransportKind]:
+        """Return a read-only view of ``did``'s sources without copying."""
+        r = self._devices.get(did)
+        if r is None or not r.sources:
+            return _EMPTY_FROZENSET
+        frozen = r._sources_frozen
+        if frozen is None or len(frozen) != len(r.sources):
+            frozen = r._sources_frozen = frozenset(r.sources)
+        return frozen
+
     def children(self, parent_did: str) -> list[DeviceInfo]:
         idx = self._children_idx
         if idx is None:
@@ -316,6 +332,7 @@ class Hub:
             self._children_idx = None
             if source is not None:
                 rec.sources.add(source)
+                rec._sources_frozen = None
             fr = rec.field_rank
             if new.ip:
                 info.ip = new.ip
@@ -350,8 +367,9 @@ class Hub:
         is_new, changed = False, False
         info = rec.info
         rec.last_seen = now
-        if source is not None:
+        if source is not None and source not in rec.sources:
             rec.sources.add(source)
+            rec._sources_frozen = None
 
         fr = rec.field_rank
         v_ip = new.ip
@@ -435,7 +453,8 @@ class Hub:
     ) -> bool:
         key: Any = (source, id(origin)) if origin is not None else source
         if origin is not None and callable(getattr(origin, "is_device_confirmed_online", None)):
-            self._avail_origins[id(origin)] = origin
+            with contextlib.suppress(TypeError):
+                self._avail_origins[id(origin)] = origin
         online = bool(online)
         avail = rec.availability
         cleared = avail.pop(None, None) is not None if source is not None else False
@@ -913,7 +932,7 @@ class Hub:
         keys = [PropKey(did, p.siid, p.piid) for p in spec.iter_props() if p.readable]
         if callable(self.refresh_filter):
             filtered = self.refresh_filter(did, keys)
-            if filtered:
+            if filtered is not None:
                 keys = filtered
         size = concurrency_keys
         batch_size = getattr(self.router, "read_batch_size", None)

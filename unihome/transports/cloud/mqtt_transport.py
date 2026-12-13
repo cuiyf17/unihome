@@ -91,6 +91,9 @@ class CloudMqttTransport(Transport):
         self.client_uuid = client_uuid or raw_dev_id or secrets.token_hex(16)
         self._force_refresh = False
         self._stopped = True
+        self._want_reconnect = bool(client_kw.get("reconnect", True))
+        self._auth_paused = False
+        self._auth_retried_once = False
         self._last_token: str | None = None
         self._watched: set[str] = set()
         self._pending_watch: set[str] = set()
@@ -100,8 +103,9 @@ class CloudMqttTransport(Transport):
         self._watch_tasks: set[asyncio.Task[Any]] = set()
         self._start_task: asyncio.Task[None] | None = None
         self._need_default_ssl = ssl_context is None and self.endpoints.mqtt_tls
-        chunk = client_kw.pop("subscribe_chunk", 16)
+        chunk = client_kw.pop("subscribe_chunk", 48)
         version = client_kw.pop("version", 5)
+        ready_after_restore = client_kw.pop("ready_after_restore", True)
         self.client = client_factory(
             self.endpoints.mqtt_host,
             self.endpoints.mqtt_port,
@@ -116,6 +120,7 @@ class CloudMqttTransport(Transport):
             on_ping=self._on_ping_rtt,
             subscribe_chunk=chunk,
             version=version,
+            ready_after_restore=ready_after_restore,
             **client_kw,
         )
 
@@ -126,6 +131,17 @@ class CloudMqttTransport(Transport):
     def supports_push(self) -> bool:
         return True
 
+    def has_push(self, did: str) -> bool:
+        return bool(self.health.connected and did in self._watched)
+
+    def push_dids(self) -> set[str]:
+        return set(self._watched)
+
+    def _pause_auth_reconnect(self) -> None:
+        self._auth_paused = True
+        if hasattr(self.client, "reconnect"):
+            self.client.reconnect = False
+
     # ---- auth ----
     async def update_oauth(self, oauth: OAuthClient | None) -> None:
         """Hot-swap or retire the OAuth session handle in place across reauth."""
@@ -133,15 +149,21 @@ class CloudMqttTransport(Transport):
             self.oauth = None
             self._last_token = None
             self._force_refresh = False
+            self._auth_paused = False
+            self._auth_retried_once = False
             if not self._stopped:
                 await self.stop()
             return
-        if oauth is self.oauth:
+        if oauth is self.oauth and not self._auth_paused:
             return
         was_running = not self._stopped
         self.oauth = oauth
         self._last_token = None
         self._force_refresh = False
+        self._auth_paused = False
+        self._auth_retried_once = False
+        if hasattr(self.client, "reconnect"):
+            self.client.reconnect = self._want_reconnect
         if was_running:
             await self.client.stop()
             await self.client.start()
@@ -160,11 +182,13 @@ class CloudMqttTransport(Transport):
                 token = await oauth.access_token(force_refresh=force)
         except AuthError as e:
             self._record_error(e, count=False)
-            if self.oauth is oauth and callable(self._on_auth_error):
-                try:
-                    self._on_auth_error(e)
-                except Exception:
-                    _LOG.debug("cloud mqtt auth error callback failed", exc_info=True)
+            if self.oauth is oauth:
+                self._pause_auth_reconnect()
+                if callable(self._on_auth_error):
+                    try:
+                        self._on_auth_error(e)
+                    except Exception:
+                        _LOG.debug("cloud mqtt auth error callback failed", exc_info=True)
             raise ConnectionError("cloud token unavailable") from e
         except TransportError as e:
             self._force_refresh = self._force_refresh or force
@@ -176,16 +200,24 @@ class CloudMqttTransport(Transport):
     def _on_auth_failed(self) -> None:
         self._record_error("broker rejected credentials")
         self._force_refresh = True
+        if not self._auth_retried_once:
+            self._auth_retried_once = True
+            backoff = getattr(self.client, "backoff", None)
+            reset = getattr(backoff, "reset", None)
+            if callable(reset):
+                reset()
 
     def _on_connect(self) -> None:
+        self._auth_paused = False
+        self._auth_retried_once = False
         record_connected(self.health, state="connected")
 
     def _on_disconnect(self, err: BaseException | None) -> None:
         was_connected = bool(self.health.connected)
         self.health.connected = False
         # The client reconnects on its own with a bounded backoff. Until stop() the path is
-        # trying, not idle.
-        self.health.state = "idle" if self._stopped else "connecting"
+        # trying, not idle (unless paused on dead refresh token awaiting reauth).
+        self.health.state = "idle" if self._stopped else ("error" if self._auth_paused else "connecting")
         if err is not None:
             if getattr(err, "code", None) == _RC_SESSION_TAKEN_OVER:
                 self.client_uuid = secrets.token_hex(16)
@@ -243,6 +275,10 @@ class CloudMqttTransport(Transport):
             await asyncio.shield(self._start_task)
             return
         self._stopped = False
+        self._auth_paused = False
+        self._auth_retried_once = False
+        if hasattr(self.client, "reconnect"):
+            self.client.reconnect = self._want_reconnect
         task = asyncio.create_task(self._start())
         self._start_task = task
         try:

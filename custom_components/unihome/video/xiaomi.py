@@ -73,10 +73,24 @@ def generate_x25519_keypair_hex() -> tuple[str, str]:
     return pub_bytes.hex(), priv_bytes.hex()
 
 
+_BATTERY_P2P_MODEL_TOKENS = (
+    ".cateye.",
+    "doorbell",
+    ".lock.",
+    "bw300",
+    "bw400",
+    "bw500",
+    "cs-cb",
+    "cs-bc",
+    "cs-db",
+    "cs-dp",
+)
+
+
 def is_battery_p2p_model(model: str) -> bool:
     """True when *model* is a sleeping/battery doorbell, cateye, or smart lock camera."""
     ml = (model or "").lower()
-    return ".cateye." in ml or "doorbell" in ml or ".lock." in ml
+    return any(tok in ml for tok in _BATTERY_P2P_MODEL_TOKENS)
 
 
 def _is_transient_p2p_wake_error(err: CloudError) -> bool:
@@ -218,8 +232,17 @@ class XiaomiVideoAuth:
         self._still_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
         self._still_cache_bytes = 0
         self._still_inflight: dict[str, asyncio.Task[bytes | None]] = {}
+        self._still_gen: dict[str, int] = {}
+        self._wake_tasks: set[asyncio.Task[Any]] = set()
         self._wake_retry_interval_s = 1.0
         self._post_wake_settle_s = 0.8
+
+    async def async_preload(self) -> None:
+        """Warm dedicated video token store from disk so readiness checks avoid disk I/O later."""
+        if self.is_ready() or self._no_dedicated_token:
+            return
+        with contextlib.suppress(Exception):
+            await self._ensure_dedicated_api()
 
     def _ensure_store(self) -> Any:
         if self._store is None and self.hass is not None and callable(getattr(getattr(self.hass, "config", None), "path", None)):
@@ -622,16 +645,25 @@ class XiaomiVideoAuth:
         self._no_dedicated_token = False
         return {"ok": True, "status": "confirmed", **(await self.async_status())}
 
+    async def _cancel_and_await_background_tasks(self) -> None:
+        pending: list[asyncio.Task[Any]] = []
+        for task in (*self._still_inflight.values(), *self._wake_tasks):
+            if not task.done():
+                task.cancel()
+            pending.append(task)
+        self._still_inflight.clear()
+        self._wake_tasks.clear()
+        self._still_cache.clear()
+        self._still_cache_bytes = 0
+        self._still_gen.clear()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def async_logout(self) -> dict[str, Any]:
         """Clear dedicated Xiaomi video P2P QR session without touching the main account."""
         await self._dispose_qr_sessions()
         await self._dispose_2fa_sessions()
-        for task in list(self._still_inflight.values()):
-            if not task.done():
-                task.cancel()
-        self._still_inflight.clear()
-        self._still_cache.clear()
-        self._still_cache_bytes = 0
+        await self._cancel_and_await_background_tasks()
         await _close_obj(self._api)
         await _close_obj(self._auth)
         self._api = None
@@ -646,12 +678,7 @@ class XiaomiVideoAuth:
     async def async_close(self) -> None:
         await self._dispose_qr_sessions()
         await self._dispose_2fa_sessions()
-        for task in list(self._still_inflight.values()):
-            if not task.done():
-                task.cancel()
-        self._still_inflight.clear()
-        self._still_cache.clear()
-        self._still_cache_bytes = 0
+        await self._cancel_and_await_background_tasks()
         await _close_obj(self._api)
         await _close_obj(self._auth)
         self._api = None
@@ -685,10 +712,30 @@ class XiaomiVideoAuth:
         self._still_cache[did] = (data, now)
         self._still_cache_bytes += data_len
 
+    def _cache_still_if_current(
+        self,
+        did: str,
+        data: bytes | None,
+        now: float,
+        gen: int | None,
+    ) -> None:
+        if gen is not None and self._still_gen.get(did, 0) != gen:
+            return
+        self._cache_still(did, data, now)
+
     def invalidate_still(self, did: str) -> None:
+        self._still_gen[did] = self._still_gen.get(did, 0) + 1
         popped = self._still_cache.pop(did, None)
         if popped is not None and popped[0] is not None:
             self._still_cache_bytes = max(0, self._still_cache_bytes - len(popped[0]))
+        self._still_inflight.pop(did, None)
+
+    def clear_still_cache(self) -> None:
+        for did in set(self._still_gen) | set(self._still_cache) | set(self._still_inflight):
+            self._still_gen[did] = self._still_gen.get(did, 0) + 1
+        self._still_cache.clear()
+        self._still_cache_bytes = 0
+        self._still_inflight.clear()
 
     async def _post_plain(
         self,
@@ -727,28 +774,43 @@ class XiaomiVideoAuth:
     ) -> None:
         """Push cloud wakeup + start-p2p-stream without blocking on sleeping LAN sockets."""
 
-        async def _send(path: str, payload: dict[str, Any], timeout_s: float) -> None:
-            with contextlib.suppress(Exception):
+        async def _send(path: str, payload: dict[str, Any], timeout_s: float) -> bool:
+            try:
                 async with asyncio.timeout(timeout_s):
                     await self._post_plain(path, payload)
+                return True
+            except Exception:
+                return False
 
-        coros: list[Awaitable[Any]] = [
-            _send(
-                f"/home/rpc/{did}",
-                {"id": 1, "method": "wakeup", "params": {"video": "1"}},
-                3.5,
+        tasks: list[asyncio.Task[bool]] = [
+            asyncio.create_task(
+                _send(
+                    f"/home/rpc/{did}",
+                    {"id": 1, "method": "wakeup", "params": {"video": "1"}},
+                    3.5,
+                )
             )
         ]
         if p2p_start_action is not None:
             siid, aiid = p2p_start_action
-            coros.append(
-                _send(
-                    "/miotspec/action",
-                    {"params": {"did": did, "siid": int(siid), "aiid": int(aiid), "in": []}},
-                    3.5,
+            tasks.append(
+                asyncio.create_task(
+                    _send(
+                        "/miotspec/action",
+                        {"params": {"did": did, "siid": int(siid), "aiid": int(aiid), "in": []}},
+                        3.5,
+                    )
                 )
             )
-        await asyncio.gather(*coros, return_exceptions=True)
+        for task in tasks:
+            self._wake_tasks.add(task)
+            task.add_done_callback(self._wake_tasks.discard)
+
+        pending: set[asyncio.Task[bool]] = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if any(t.result() for t in done if not t.cancelled() and t.exception() is None):
+                break
 
     async def async_build_live_p2p_url(
         self,
@@ -757,9 +819,10 @@ class XiaomiVideoAuth:
         model: str,
         host: str = "",
         p2p_start_action: tuple[int, int] | None = None,
+        is_battery: bool | None = None,
     ) -> str:
         """Wake battery cateye/lock on demand and mint an ephemeral X25519 ``xiaomi://`` URL."""
-        battery_model = is_battery_p2p_model(model)
+        battery_model = is_battery_p2p_model(model) or bool(is_battery)
         if battery_model:
             await self._async_wake_p2p_device(did, p2p_start_action)
 
@@ -771,12 +834,20 @@ class XiaomiVideoAuth:
 
         for attempt in range(max_attempts):
             try:
-                miss = await self._post_plain(
-                    "/v2/device/miss_get_vendor",
-                    {"app_pubkey": pub_hex, "did": did, "support_vendors": "TUTK_CS2_MTP"},
-                )
+                async with asyncio.timeout(5.0):
+                    miss = await self._post_plain(
+                        "/v2/device/miss_get_vendor",
+                        {"app_pubkey": pub_hex, "did": did, "support_vendors": "TUTK_CS2_MTP"},
+                    )
                 woke_attempts = attempt
                 break
+            except TimeoutError:
+                if attempt + 1 < max_attempts:
+                    if (attempt == 0 and not battery_model) or attempt == 4:
+                        await self._async_wake_p2p_device(did, p2p_start_action)
+                    await asyncio.sleep(self._wake_retry_interval_s)
+                    continue
+                raise
             except CloudError as err:
                 if "no available vendor support" in str(err).lower() or err.code == -8 or "-8" in str(err):
                     legacy_fallback = True
@@ -805,10 +876,11 @@ class XiaomiVideoAuth:
                 sign=str(miss.get("sign") or ""),
             )
 
-        leg = await self._post_plain(
-            "/device/devicepass",
-            {"did": did, "toSignAppData": pub_hex},
-        )
+        async with asyncio.timeout(5.0):
+            leg = await self._post_plain(
+                "/device/devicepass",
+                {"did": did, "toSignAppData": pub_hex},
+            )
         return build_xiaomi_p2p_url(
             host=host,
             did=did,
@@ -828,9 +900,20 @@ class XiaomiVideoAuth:
         stop_action: tuple[int, int] | None = None,
     ) -> None:
         """Ask battery cateye/lock to stop P2P streaming so it returns to deep sleep."""
-        if stop_action is None or self.runtime is None:
+        if stop_action is None:
             return
         siid, aiid = stop_action
+        api = await self.async_get_api()
+        if api is not None:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(3.0):
+                    await self._post_plain(
+                        "/miotspec/action",
+                        {"params": {"did": did, "siid": int(siid), "aiid": int(aiid), "in": []}},
+                    )
+            return
+        if self.runtime is None:
+            return
         with contextlib.suppress(Exception):
             async with asyncio.timeout(3.0):
                 await self.runtime.async_action(did, siid, aiid, ())
@@ -839,6 +922,8 @@ class XiaomiVideoAuth:
         """Fetch latest motion/doorbell thumbnail from smartcamera cloud without waking device."""
         did_s = str(did or "").strip()
         if not did_s:
+            return None
+        if not self.is_ready() and self._no_dedicated_token:
             return None
         if force:
             self.invalidate_still(did_s)
@@ -852,7 +937,8 @@ class XiaomiVideoAuth:
         inflight = self._still_inflight.get(did_s)
         if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
-        task = asyncio.create_task(self._async_fetch_cloud_event_still(did_s, model))
+        gen = self._still_gen.get(did_s, 0)
+        task = asyncio.create_task(self._async_fetch_cloud_event_still(did_s, model, gen=gen))
         self._still_inflight[did_s] = task
         try:
             return await asyncio.shield(task)
@@ -860,8 +946,16 @@ class XiaomiVideoAuth:
             if self._still_inflight.get(did_s) is task:
                 self._still_inflight.pop(did_s, None)
 
-    async def _async_fetch_cloud_event_still(self, did: str, model: str) -> bytes | None:
+    async def _async_fetch_cloud_event_still(
+        self,
+        did: str,
+        model: str,
+        *,
+        gen: int | None = None,
+    ) -> bytes | None:
         now = time.monotonic()
+        if gen is None:
+            gen = self._still_gen.get(did, 0)
         api = await self.async_get_api()
         if api is None:
             return None
@@ -870,32 +964,33 @@ class XiaomiVideoAuth:
         end_ms = int(time.time() * 1000) + 60_000
         begin_ms = max(0, end_ms - 30 * 86_400_000)
         try:
-            res = await self._post_plain(
-                "/common/app/get/eventlist",
-                {
-                    "did": did,
-                    "model": model,
-                    "doorBell": "doorbell" in (model or "").lower() or "cateye" in (model or "").lower(),
-                    "eventType": "Default",
-                    "needMerge": True,
-                    "sortType": "DESC",
-                    "region": ep.region.upper(),
-                    "language": "zh_CN",
-                    "beginTime": begin_ms,
-                    "endTime": end_ms,
-                    "limit": 2,
-                },
-                base_url=base,
-                method="GET",
-            )
+            async with asyncio.timeout(5.0):
+                res = await self._post_plain(
+                    "/common/app/get/eventlist",
+                    {
+                        "did": did,
+                        "model": model,
+                        "doorBell": is_battery_p2p_model(model),
+                        "eventType": "Default",
+                        "needMerge": True,
+                        "sortType": "DESC",
+                        "region": ep.region.upper(),
+                        "language": "zh_CN",
+                        "beginTime": begin_ms,
+                        "endTime": end_ms,
+                        "limit": 2,
+                    },
+                    base_url=base,
+                    method="GET",
+                )
         except Exception as err:
             _LOG.debug("smartcamera eventlist unavailable for %s (%s)", did, type(err).__name__)
-            self._cache_still(did, None, now)
+            self._cache_still_if_current(did, None, now, gen)
             return None
 
         events = res.get("thirdPartPlayUnits") or res.get("eventList") or res.get("list") or []
         if not isinstance(events, list) or not events or not isinstance(events[0], Mapping):
-            self._cache_still(did, None, now)
+            self._cache_still_if_current(did, None, now, gen)
             return None
         ev = events[0]
         file_id = str(ev.get("fileId") or "").strip()
@@ -907,29 +1002,30 @@ class XiaomiVideoAuth:
                 ssecurity = str((tok or {}).get("ssecurity") or "")
                 svc_tok = str((tok or {}).get("service_token") or "")
                 iv = os.urandom(16)
-                enc_raw = await self._post_plain(
-                    "/miot/camera/app/v1/img",
-                    {
-                        "did": str(did),
-                        "fileId": file_id,
-                        "stoId": sto_id,
-                        "segmentIv": base64.b64encode(iv).decode("ascii"),
-                    },
-                    base_url=ep.smartcamera_processor_base,
-                    method="GET",
-                    raw_bytes=True,
-                    extra_params={"yetAnotherServiceToken": svc_tok} if svc_tok else None,
-                )
+                async with asyncio.timeout(5.0):
+                    enc_raw = await self._post_plain(
+                        "/miot/camera/app/v1/img",
+                        {
+                            "did": str(did),
+                            "fileId": file_id,
+                            "stoId": sto_id,
+                            "segmentIv": base64.b64encode(iv).decode("ascii"),
+                        },
+                        base_url=ep.smartcamera_processor_base,
+                        method="GET",
+                        raw_bytes=True,
+                        extra_params={"yetAnotherServiceToken": svc_tok} if svc_tok else None,
+                    )
                 plain = decrypt_smartcamera_image(enc_raw, ssecurity, iv)
                 if plain is not None:
-                    self._cache_still(did, plain, now)
+                    self._cache_still_if_current(did, plain, now, gen)
                     return plain
             except Exception as err:
                 _LOG.debug("smartcamera encrypted image fetch failed (%s)", type(err).__name__)
 
         img_url = str(ev.get("imgStoreUrl") or ev.get("picUrl") or "").strip()
         if not img_url or not img_url.startswith("https://"):
-            self._cache_still(did, None, now)
+            self._cache_still_if_current(did, None, now, gen)
             return None
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -938,11 +1034,11 @@ class XiaomiVideoAuth:
             async with asyncio.timeout(5.0):
                 async with sess.get(img_url, allow_redirects=True) as resp:
                     if resp.status != 200 or not str(getattr(resp, "url", img_url)).startswith("https://"):
-                        self._cache_still(did, None, now)
+                        self._cache_still_if_current(did, None, now, gen)
                         return None
                     ctype = str(resp.headers.get("Content-Type") or "").lower()
                     if ctype and not ctype.startswith("image/"):
-                        self._cache_still(did, None, now)
+                        self._cache_still_if_current(did, None, now, gen)
                         return None
                     data = await read_bounded_response(resp, _EVENT_STILL_MAX_BYTES)
                     if (
@@ -951,9 +1047,9 @@ class XiaomiVideoAuth:
                         and data.startswith((b"\xff\xd8", b"\x89PNG"))
                     ):
                         raw = bytes(data)
-                        self._cache_still(did, raw, now)
+                        self._cache_still_if_current(did, raw, now, gen)
                         return raw
         except Exception as err:
             _LOG.debug("smartcamera event thumbnail download failed (%s)", type(err).__name__)
-        self._cache_still(did, None, now)
+        self._cache_still_if_current(did, None, now, gen)
         return None

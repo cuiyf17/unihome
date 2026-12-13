@@ -339,10 +339,11 @@ def scan_references_report(
 
     scanned_files, unscanned = _collect_scan_files(base)
 
+    hex32_devs = {d for d in matched_dev_targets if _HEX32_RE.fullmatch(d)}
+    other_dids = sorted((d for d in matched_dev_targets if d not in hex32_devs), key=len, reverse=True)
     dev_re: re.Pattern[str] | None = None
-    if matched_dev_targets:
-        ordered_dids = sorted(matched_dev_targets, key=len, reverse=True)
-        dev_re = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(d) for d in ordered_dids) + r")(?![A-Za-z0-9_])")
+    if other_dids:
+        dev_re = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(d) for d in other_dids) + r")(?![A-Za-z0-9_])")
 
     eid_locs: dict[str, list[dict[str, Any]]] = {}
     reg_locs: dict[str, list[dict[str, Any]]] = {}
@@ -353,8 +354,21 @@ def scan_references_report(
             continue
         if wanted_eids:
             _record_regex_counts(_ENTITY_ID_RE, text, rel, kind, eid_locs, allowed=wanted_eids)
-        if reg_id_to_entity:
-            _record_regex_counts(_HEX32_RE, text, rel, kind, reg_locs, normalize=str.lower, allowed=reg_id_to_entity)
+        if reg_id_to_entity or hex32_devs:
+            reg_counts: dict[str, int] = {}
+            hex_dev_counts: dict[str, int] = {}
+            for m in _HEX32_RE.finditer(text):
+                raw_hex = m.group(1)
+                if reg_id_to_entity:
+                    hid = raw_hex.lower()
+                    if hid in reg_id_to_entity:
+                        reg_counts[hid] = reg_counts.get(hid, 0) + 1
+                if hex32_devs and raw_hex in hex32_devs:
+                    hex_dev_counts[raw_hex] = hex_dev_counts.get(raw_hex, 0) + 1
+            for hid, cnt in sorted(reg_counts.items()):
+                reg_locs.setdefault(hid, []).append({"file": rel, "kind": kind, "count": cnt})
+            for did, cnt in sorted(hex_dev_counts.items()):
+                dev_locs.setdefault(did, []).append({"file": rel, "kind": kind, "count": cnt})
         if dev_re is not None:
             _record_regex_counts(dev_re, text, rel, kind, dev_locs)
 

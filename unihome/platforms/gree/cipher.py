@@ -80,11 +80,6 @@ class CipherV1:
             self._key = new_key
             self._cipher = Cipher(algorithms.AES(new_key), modes.ECB())
 
-    def reset_key(self) -> None:
-        if self._key != GENERIC_KEY_V1:
-            self._key = GENERIC_KEY_V1
-            self._cipher = Cipher(algorithms.AES(GENERIC_KEY_V1), modes.ECB())
-
     def encrypt(self, payload: Mapping[str, Any] | str | bytes) -> tuple[str, str | None]:
         padded = pkcs7_pad(_serialize_payload(payload), AES_BLOCK_SIZE)
         enc = self._cipher.encryptor()
@@ -133,11 +128,6 @@ class CipherV2:
         if new_key != self._key:
             self._key = new_key
             self._aes = algorithms.AES(new_key)
-
-    def reset_key(self) -> None:
-        if self._key != GENERIC_KEY_V2:
-            self._key = GENERIC_KEY_V2
-            self._aes = algorithms.AES(GENERIC_KEY_V2)
 
     def encrypt(self, payload: Mapping[str, Any] | str | bytes) -> tuple[str, str]:
         plaintext = _serialize_payload(payload)

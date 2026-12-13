@@ -8,7 +8,7 @@ from homeassistant.const import ATTR_TEMPERATURE, STATE_OFF
 
 from unihome.core.values import safe_bool, safe_float
 
-from ._platform_helpers import const_role_method, make_platform_setup
+from ._platform_helpers import alias_legacy_temperature_props, const_role_method, make_platform_setup
 from .entity import UniHomeEntity
 
 F = WaterHeaterEntityFeature
@@ -73,6 +73,9 @@ class UniHomeWaterHeater(UniHomeEntity, WaterHeaterEntity):
         if operation_mode != DEFAULT_MODE and self.vlist("mode"):
             values["mode"] = self.lookup("mode", operation_mode)
         await self.async_set_roles(values)
+
+
+alias_legacy_temperature_props(UniHomeWaterHeater, WaterHeaterEntity)
 
 
 async_setup_entry = make_platform_setup("water_heater", UniHomeWaterHeater, esphome=True)

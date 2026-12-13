@@ -32,7 +32,7 @@ EntityFactory = Callable[["UniHomeRuntime", Any, Any, bool], Entity]
 _V = TypeVar("_V")
 
 SPEC_MISSING_KEY = "spec_missing"
-_NUMERIC_SENSOR_COALESCE_S = 2.0
+_NUMERIC_SENSOR_COALESCE_S = 5.0
 _PUSH_KINDS = frozenset({"prop", "avail", "device", "event", "display"})
 _ENTITY_CAT_MAP: dict[str, EntityCategory] = {
     "config": EntityCategory.CONFIG,
@@ -792,10 +792,7 @@ class UniHomeEntity(Entity):
         from homeassistant.const import UnitOfTemperature
 
         unit = UnitOfTemperature.FAHRENHEIT if desc.unit == "°F" else UnitOfTemperature.CELSIUS
-        if entity_cls is not None and not (
-            hasattr(entity_cls, "_attr_native_temperature_unit")
-            or hasattr(entity_cls, "native_temperature_unit")
-        ):
+        if entity_cls is not None:
             from ._platform_helpers import set_temperature_unit
 
             set_temperature_unit(self, entity_cls, unit)
@@ -1599,6 +1596,23 @@ class EntityManager:
                                         "value_ratio": float(ratio),
                                     },
                                 ))
+                    if model_low.startswith(("lumi.sensor_motion", "lumi.motion.")):
+                        raw_mt = mopts.get("occupancy_timeout", mopts.get("motion_timeout"))
+                        if isinstance(raw_mt, (int, float)) and not isinstance(raw_mt, bool) and raw_mt > 0:
+                            mt_val = float(max(raw_mt, 90.0) if raw_mt == 60 else raw_mt)
+                        else:
+                            mt_val = 90.0
+                    else:
+                        mt_val = None
+                    for idx, d in enumerate(descs):
+                        if (
+                            d.platform == Platform.BINARY_SENSOR
+                            and getattr(d, "device_class", None) in ("motion", "occupancy")
+                            and "motion_timeout" not in (getattr(d, "options", None) or {})
+                        ):
+                            cloned = copy.copy(d)
+                            cloned.options = {**(getattr(d, "options", None) or {}), "motion_timeout": mt_val}
+                            descs[idx] = cloned
                 except Exception:
                     pass
         return descs
@@ -1934,6 +1948,8 @@ async def async_setup_platform_entities(hass: Any, entry: Any, async_add_entitie
     rt: UniHomeRuntime = entry.runtime_data
     rt.manager.register(platform, async_add_entities, factory)
     if esphome:
-        from .bridges.esphome import async_setup_esphome_entities
+        esp_enabled_fn = getattr(rt, "is_esphome_enabled", None)
+        if not callable(esp_enabled_fn) or esp_enabled_fn():
+            from .bridges.esphome import async_setup_esphome_entities
 
-        await async_setup_esphome_entities(hass, entry, async_add_entities, platform)
+            await async_setup_esphome_entities(hass, entry, async_add_entities, platform)

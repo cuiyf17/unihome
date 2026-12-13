@@ -15,8 +15,10 @@ from ._common import atomic_write_json, read_json_file
 
 BACKUP_SCHEMA_VERSION = 1
 BACKUP_SUBDIR = "unihome_migration"
+MAX_AUTO_BACKUPS = 10
 
 _BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}$")
+_LIST_SUMMARY_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 
 class MigrationError(Exception):
@@ -121,15 +123,79 @@ def build_backup_payload(
     return payload
 
 
+def _summary_row(p: Path, raw: Mapping[str, Any], *, valid: bool, err: str | None) -> dict[str, Any]:
+    summary = raw.get("summary") or {}
+    return {
+        "backup_id": raw.get("backup_id") or p.stem,
+        "created_at": raw.get("created_at") or "",
+        "tag": raw.get("tag"),
+        "sources": list(raw.get("sources") or ()),
+        "sha256": raw.get("sha256") or "",
+        "entity_count": summary.get("entity_count", 0),
+        "device_count": summary.get("device_count", 0),
+        "config_entry_count": summary.get("config_entry_count", 0),
+        "summary": summary.get("description") or "",
+        "valid": valid,
+        "error": err,
+        "path": str(p),
+    }
+
+
+def _copy_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    out["sources"] = list(row.get("sources") or ())
+    return out
+
+
+def _prune_old_auto_backups(config_dir: str | Path, keep: int = MAX_AUTO_BACKUPS) -> int:
+    bdir = backup_dir_for(config_dir)
+    if not bdir.is_dir() or keep <= 0:
+        return 0
+    rows = [r for r in list_backup_files(config_dir) if r.get("valid") and not r.get("tag")]
+    if len(rows) <= keep:
+        return 0
+    removed = 0
+    for r in rows[keep:]:
+        path_str = r.get("path")
+        if not path_str:
+            continue
+        p = Path(path_str)
+        try:
+            p.unlink(missing_ok=True)
+            _LIST_SUMMARY_CACHE.pop(str(p), None)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _write_verified_backup(config_dir: str | Path, verified: Mapping[str, Any]) -> Path:
-    path = backup_dir_for(config_dir) / f"{verified['backup_id']}.json"
+    bid = validate_backup_id(str(verified["backup_id"]))
+    path = backup_dir_for(config_dir) / f"{bid}.json"
     atomic_write_json(path, verified)
+    _LIST_SUMMARY_CACHE.pop(str(path), None)
+    try:
+        st = path.stat()
+        row = _summary_row(path, verified, valid=True, err=None)
+        if len(_LIST_SUMMARY_CACHE) >= 512:
+            _LIST_SUMMARY_CACHE.clear()
+        _LIST_SUMMARY_CACHE[str(path)] = (int(st.st_mtime_ns), int(st.st_size), row)
+    except OSError:
+        pass
     return path
 
 
-def save_backup_file(config_dir: str | Path, payload: Mapping[str, Any]) -> Path:
-    verified = verify_backup_payload(dict(payload))
-    return _write_verified_backup(config_dir, verified)
+def save_backup_file(
+    config_dir: str | Path,
+    payload: Mapping[str, Any],
+    *,
+    verify: bool = True,
+) -> Path:
+    verified = verify_backup_payload(dict(payload)) if verify else dict(payload)
+    path = _write_verified_backup(config_dir, verified)
+    if not verified.get("tag"):
+        _prune_old_auto_backups(config_dir, MAX_AUTO_BACKUPS)
+    return path
 
 
 def load_backup_file(
@@ -158,7 +224,19 @@ def list_backup_files(config_dir: str | Path) -> list[dict[str, Any]]:
     if not bdir.is_dir():
         return []
     out: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
     for p in sorted(bdir.glob("*.json"), reverse=True):
+        pkey = str(p)
+        seen_paths.add(pkey)
+        try:
+            st = p.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            continue
+        cached = _LIST_SUMMARY_CACHE.get(pkey)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            out.append(_copy_row(cached[2]))
+            continue
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
             verify_backup_payload(raw)
@@ -169,22 +247,15 @@ def list_backup_files(config_dir: str | Path) -> list[dict[str, Any]]:
             valid = False
             err = str(exc)
         if isinstance(raw, dict):
-            summary = raw.get("summary") or {}
-            out.append({
-                "backup_id": raw.get("backup_id") or p.stem,
-                "created_at": raw.get("created_at") or "",
-                "tag": raw.get("tag"),
-                "sources": raw.get("sources") or [],
-                "sha256": raw.get("sha256") or "",
-                "entity_count": summary.get("entity_count", 0),
-                "device_count": summary.get("device_count", 0),
-                "config_entry_count": summary.get("config_entry_count", 0),
-                "summary": summary.get("description") or "",
-                "valid": valid,
-                "error": err,
-                "path": str(p),
-            })
-    out.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+            row = _summary_row(p, raw, valid=valid, err=err)
+            if len(_LIST_SUMMARY_CACHE) >= 512:
+                _LIST_SUMMARY_CACHE.clear()
+            _LIST_SUMMARY_CACHE[pkey] = (sig[0], sig[1], row)
+            out.append(_copy_row(row))
+    prefix = str(bdir) + "/"
+    for stale in [k for k in _LIST_SUMMARY_CACHE if k.startswith(prefix) and k not in seen_paths]:
+        _LIST_SUMMARY_CACHE.pop(stale, None)
+    out.sort(key=lambda item: (item.get("created_at", ""), item.get("backup_id", "")), reverse=True)
     return out
 
 
@@ -194,6 +265,7 @@ def delete_backup_file(config_dir: str | Path, backup_id: str) -> bool:
     if not path.is_file():
         return False
     path.unlink()
+    _LIST_SUMMARY_CACHE.pop(str(path), None)
     return True
 
 

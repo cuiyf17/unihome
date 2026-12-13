@@ -153,7 +153,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     "hide_non_standard": True,                  # vendor-namespace entities start disabled
     "auto_enable_switch_flex_mode": False,      # auto-apply flex switch mode to relay/wall switches
     "auto_assign_ble_mesh_room": True,          # auto-assign room to new roomless BLE/Mesh devices
-    "log_level": "info",
+    "log_level": "warning",
     "pins": {},                                 # did -> router path name (panel "Switch path")
     "device_homes": {},                         # did -> home name override for non-Xiaomi / multi-home devices
     "light_groups": {},                         # gid -> local multi-light/switch group definition
@@ -226,6 +226,7 @@ LIVE_KEYS = frozenset({
     "pins", "device_homes", "light_groups", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
     "ai", "ai_rules", "panel", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
     "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video",
+    "auto_import_xh", "central_hosts",
 })
 SECRET_SETTING_KEYS = ("ble_bindkeys", "aqara_lan_password", "central_ssh_password", "sgcc_password", "haier_key",
                        "ai_api_key")

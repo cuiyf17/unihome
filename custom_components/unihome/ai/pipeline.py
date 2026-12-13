@@ -45,10 +45,10 @@ class HaPipelines:
             ) from None
 
     def _store(self) -> Any:
-        mod = self._mod()
+        self._mod()
         from homeassistant.components.assist_pipeline.pipeline import KEY_ASSIST_PIPELINE
 
-        data = self.hass.data.get(KEY_ASSIST_PIPELINE) or self.hass.data.get(mod.DOMAIN)
+        data = self.hass.data.get(KEY_ASSIST_PIPELINE)
         store = getattr(data, "pipeline_store", None)
         if store is None:
             raise PipelineError("ai_assist_unavailable", "Assist pipelines are not loaded")

@@ -45,6 +45,7 @@ from unihome.ai.voice import (
 )
 from unihome.core.types import is_write_ok
 
+from .._util import now_local
 from ..const import DOMAIN
 
 _LOG = logging.getLogger(__name__)
@@ -118,15 +119,6 @@ async def _prewarm_tts_audio(hass: Any, ms_id: str) -> None:
             raise
 
 
-def _now_hhmm() -> str:
-    try:
-        from homeassistant.util import dt as dt_util
-
-        return dt_util.now().strftime("%H:%M")
-    except Exception:
-        return time.strftime("%H:%M")
-
-
 class AiVoice:
     """HA voice output adapter for spoken AI answers and steward alerts."""
 
@@ -136,7 +128,7 @@ class AiVoice:
         self.hass = hass
         self.mgr = mgr
         self.speaker = Speaker({KIND_MEDIA_PLAYER: self._media_player, KIND_XIAOAI: self._xiaoai},
-                               local_hhmm=_now_hhmm)
+                               local_hhmm=lambda: now_local().strftime("%H:%M"))
         self._cfg_raw: Any = _MISSING
         self._cfg_cache: VoiceConfig | None = None
 

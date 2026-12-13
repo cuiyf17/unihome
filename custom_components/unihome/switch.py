@@ -87,7 +87,10 @@ class UniHomeG2hIrSwitch(SwitchEntity):
         )
 
     def update_source_config(self, cfg: Mapping[str, Any]) -> None:
-        self._cfg = dict(cfg)
+        new_cfg = dict(cfg)
+        if not self._disabled and new_cfg == self._cfg:
+            return
+        self._cfg = new_cfg
         self._disabled = False
         if getattr(self, "hass", None) is not None:
             self.async_write_ha_state()
@@ -104,6 +107,15 @@ class UniHomeG2hIrSwitch(SwitchEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        video = getattr(self.rt, "video", None)
+        host_ports = getattr(video, "_host_open_ports", None) if video is not None else None
+        if isinstance(host_ports, Mapping):
+            from ._util import norm_host
+
+            norm_h = norm_host(self._cfg.get("host"))
+            live_ports = host_ports.get(norm_h) if norm_h else None
+            if live_ports is not None and 23 not in live_ports:
+                return
         spawn = getattr(getattr(self, "hass", None), "async_create_task", None)
         if callable(spawn):
             spawn(self.async_sync_state())

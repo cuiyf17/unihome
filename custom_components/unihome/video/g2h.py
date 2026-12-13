@@ -4,11 +4,15 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 import contextlib
 import gzip
 import hashlib
+import json
 import logging
 import re
+import socket
+import time
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -18,6 +22,7 @@ from .._util import (
     norm_mac_colon as _norm_mac_colon,
     run_blocking,
 )
+from .xiaomi import is_battery_p2p_model
 from unihome.net.engine import safe_close_writer, tcp_probe
 
 _LOG = logging.getLogger(__name__)
@@ -264,6 +269,31 @@ class _G2HTelnetClient:
         return text.replace("\r\n", "\n").strip()
 
 
+async def _read_rtsp_reply(reader: asyncio.StreamReader) -> str:
+    buf = bytearray()
+    content_len: int | None = None
+    header_end = -1
+    while len(buf) < 16384:
+        chunk = await reader.read(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if header_end < 0:
+            header_end = buf.find(b"\r\n\r\n")
+            if header_end >= 0:
+                hdr_text = bytes(buf[:header_end]).decode("utf-8", errors="ignore")
+                for ln in hdr_text.splitlines()[1:]:
+                    if ln.lower().startswith("content-length:"):
+                        with contextlib.suppress(ValueError):
+                            content_len = max(0, int(ln.split(":", 1)[1].strip()))
+                        break
+                if content_len is None:
+                    break
+        if header_end >= 0 and content_len is not None and len(buf) >= header_end + 4 + content_len:
+            break
+    return bytes(buf).decode("utf-8", errors="ignore")
+
+
 async def _send_rtsp_once(host: str, port: int, raw_req: bytes, timeout: float) -> str:
     writer: asyncio.StreamWriter | None = None
     try:
@@ -271,10 +301,12 @@ async def _send_rtsp_once(host: str, port: int, raw_req: bytes, timeout: float) 
             reader, writer = await asyncio.open_connection(host, port)
             writer.write(raw_req)
             await writer.drain()
-            data = await reader.read(4096)
-            return data.decode("utf-8", errors="ignore")
+            return await _read_rtsp_reply(reader)
     finally:
         await safe_close_writer(writer)
+
+
+_ORIG_SEND_RTSP_ONCE = _send_rtsp_once
 
 
 def _build_digest_auth_header(
@@ -354,65 +386,86 @@ async def async_probe_rtsp(
         return ("\r\n".join(hdrs) + "\r\n\r\n").encode()
 
     t_start = asyncio.get_running_loop().time()
+    use_single_socket = _send_rtsp_once is _ORIG_SEND_RTSP_ONCE
+    reader: asyncio.StreamReader | None = None
+    writer: asyncio.StreamWriter | None = None
     try:
-        text = await _send_rtsp_once(host, port, _fmt_req(1), timeout)
-    except (OSError, TimeoutError) as err:
-        return {"ok": False, "reachable": False, "status": 0, "error": str(err) or type(err).__name__}
+        try:
+            if use_single_socket:
+                async with asyncio.timeout(timeout):
+                    reader, writer = await asyncio.open_connection(host, port)
+                    writer.write(_fmt_req(1))
+                    await writer.drain()
+                    text = await _read_rtsp_reply(reader)
+            else:
+                text = await _send_rtsp_once(host, port, _fmt_req(1), timeout)
+        except (OSError, TimeoutError) as err:
+            return {"ok": False, "reachable": False, "status": 0, "error": str(err) or type(err).__name__}
 
-    lines = text.splitlines()
-    first_line = lines[0] if lines else ""
-    m = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first_line)
-    if not m:
-        return {"ok": False, "reachable": bool(text), "status": 0, "error": first_line or "invalid_rtsp_reply"}
-    status = int(m.group(1))
-    reason = m.group(2).strip()
+        lines = text.splitlines()
+        first_line = lines[0] if lines else ""
+        m = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first_line)
+        if not m:
+            return {"ok": False, "reachable": bool(text), "status": 0, "error": first_line or "invalid_rtsp_reply"}
+        status = int(m.group(1))
+        reason = m.group(2).strip()
 
-    if status == 401 and has_creds and (user or pw):
-        www_headers = [ln.split(":", 1)[1].strip() for ln in lines[1:] if ln.lower().startswith("www-authenticate:")]
-        digest_ch = next((h for h in www_headers if h.lower().startswith("digest ")), "")
-        basic_ch = next((h for h in www_headers if h.lower().startswith("basic")), "")
-        auth_hdr = ""
-        if digest_ch:
-            auth_hdr = _build_digest_auth_header(
-                challenge=digest_ch,
-                method=method,
-                uri=req_url,
-                username=user,
-                password=pw,
-            )
-        elif basic_ch or not www_headers:
-            import base64
+        if status == 401 and has_creds and (user or pw):
+            www_headers = [ln.split(":", 1)[1].strip() for ln in lines[1:] if ln.lower().startswith("www-authenticate:")]
+            digest_ch = next((h for h in www_headers if h.lower().startswith("digest ")), "")
+            basic_ch = next((h for h in www_headers if h.lower().startswith("basic")), "")
+            auth_hdr = ""
+            if digest_ch:
+                auth_hdr = _build_digest_auth_header(
+                    challenge=digest_ch,
+                    method=method,
+                    uri=req_url,
+                    username=user,
+                    password=pw,
+                )
+            elif basic_ch or not www_headers:
+                tok = base64.b64encode(f"{user}:{pw}".encode()).decode()
+                auth_hdr = f"Basic {tok}"
+            if auth_hdr:
+                rem_timeout = max(0.8, timeout - (asyncio.get_running_loop().time() - t_start))
+                req2 = _fmt_req(2, auth_hdr)
+                text2 = ""
+                if use_single_socket and writer is not None and reader is not None:
+                    with contextlib.suppress(OSError, TimeoutError, ConnectionError, EOFError):
+                        async with asyncio.timeout(rem_timeout):
+                            writer.write(req2)
+                            await writer.drain()
+                            text2 = await _read_rtsp_reply(reader)
+                if not text2:
+                    rem_timeout = max(0.8, timeout - (asyncio.get_running_loop().time() - t_start))
+                    with contextlib.suppress(OSError, TimeoutError):
+                        text2 = await _send_rtsp_once(host, port, req2, rem_timeout)
+                if text2:
+                    lines2 = text2.splitlines()
+                    first2 = lines2[0] if lines2 else ""
+                    m2 = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first2)
+                    if m2:
+                        text = text2
+                        status = int(m2.group(1))
+                        reason = m2.group(2).strip()
 
-            tok = base64.b64encode(f"{user}:{pw}".encode()).decode()
-            auth_hdr = f"Basic {tok}"
-        if auth_hdr:
-            rem_timeout = max(0.8, timeout - (asyncio.get_running_loop().time() - t_start))
-            try:
-                text2 = await _send_rtsp_once(host, port, _fmt_req(2, auth_hdr), rem_timeout)
-                lines2 = text2.splitlines()
-                first2 = lines2[0] if lines2 else ""
-                m2 = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first2)
-                if m2:
-                    text = text2
-                    status = int(m2.group(1))
-                    reason = m2.group(2).strip()
-            except (OSError, TimeoutError):
-                pass
-
-    server_hdr = next(
-        (ln.split(":", 1)[1].strip() for ln in text.splitlines()[1:] if ln.lower().startswith("server:")),
-        "",
-    )
-    codecs = sorted(set(re.findall(r"a=rtpmap:\d+\s+([A-Za-z0-9_-]+)/", text)))
-    return {
-        "ok": status == 200,
-        "reachable": True,
-        "status": status,
-        "reason": reason,
-        "codecs": codecs,
-        "auth_required": status == 401,
-        "server": server_hdr,
-    }
+        server_hdr = next(
+            (ln.split(":", 1)[1].strip() for ln in text.splitlines()[1:] if ln.lower().startswith("server:")),
+            "",
+        )
+        codecs = sorted(set(re.findall(r"a=rtpmap:\d+\s+([A-Za-z0-9_-]+)/", text)))
+        return {
+            "ok": status == 200,
+            "reachable": True,
+            "status": status,
+            "reason": reason,
+            "codecs": codecs,
+            "auth_required": status == 401,
+            "server": server_hdr,
+        }
+    finally:
+        if writer is not None:
+            await safe_close_writer(writer)
 
 
 def _octal_printf_payload(raw: bytes) -> str:
@@ -715,7 +768,6 @@ async def async_fetch_aqara_pro_rtsp_urls(
         )
     if not raw:
         return []
-    import json
 
     urls: list[str] = []
     parsed: Any = None
@@ -846,10 +898,61 @@ async def async_probe_host_ports(
     return {p for p in res if isinstance(p, int)}
 
 
+_CAMERA_MDNS_TOKENS = (
+    "g2h",
+    "g3",
+    "camera",
+    "cam",
+    "aqara",
+    "ezviz",
+    "hikvision",
+    "rtsp",
+    "cs-c",
+    "ds-2cd",
+)
+
+
+def _is_likely_camera_mdns(stype: str, name: str, md_raw: str = "") -> bool:
+    if stype in ("_rtsp._tcp.local.", "_ezviz._tcp.local."):
+        return True
+    hay = f"{name} {md_raw}".lower()
+    compact = hay.replace("-", "").replace(" ", "")
+    return any(tok in hay or tok in compact for tok in _CAMERA_MDNS_TOKENS)
+
+
+def _decode_mdns_props(info: Any) -> dict[str, str]:
+    raw_props = getattr(info, "properties", None) or {}
+    return {
+        (k.decode("utf-8", "ignore") if isinstance(k, (bytes, bytearray)) else str(k)): (
+            v.decode("utf-8", "ignore") if isinstance(v, (bytes, bytearray)) else str(v)
+        )
+        for k, v in raw_props.items()
+        if v is not None
+    }
+
+
+def _info_to_mdns_row(stype: str, name: str, info: Any) -> dict[str, Any] | None:
+    if info is None:
+        return None
+    addrs = [socket.inet_ntoa(a) for a in (getattr(info, "addresses", ()) or ()) if len(a) == 4]
+    if not addrs:
+        return None
+    props = _decode_mdns_props(info)
+    return {
+        "service_type": stype,
+        "name": name.removesuffix(f".{stype}").rstrip("."),
+        "server": str(getattr(info, "server", "") or "").rstrip("."),
+        "port": int(getattr(info, "port", 0) or 0),
+        "host": addrs[0],
+        "props": props,
+    }
+
+
 def _collect_mdns_sync(zc: Any, service_types: tuple[str, ...], wait_s: float) -> list[dict[str, Any]]:
-    import socket
-    import time
-    from zeroconf import ServiceBrowser
+    import zeroconf as _zc_mod
+
+    ServiceBrowser = _zc_mod.ServiceBrowser
+    ServiceInfoCls = getattr(_zc_mod, "ServiceInfo", None)
 
     found: list[tuple[str, str]] = []
 
@@ -872,35 +975,54 @@ def _collect_mdns_sync(zc: Any, service_types: tuple[str, ...], wait_s: float) -
             with contextlib.suppress(Exception):
                 br.cancel()
 
-    rows: list[dict[str, Any]] = []
+    unique_found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for stype, name in found:
-        if (stype, name) in seen:
-            continue
-        seen.add((stype, name))
-        with contextlib.suppress(Exception):
-            info = zc.get_service_info(stype, name, timeout=800)
-            if info is None:
-                continue
-            addrs = [socket.inet_ntoa(a) for a in (getattr(info, "addresses", ()) or ()) if len(a) == 4]
-            if not addrs:
-                continue
-            raw_props = getattr(info, "properties", None) or {}
-            props = {
-                (k.decode("utf-8", "ignore") if isinstance(k, (bytes, bytearray)) else str(k)): (
-                    v.decode("utf-8", "ignore") if isinstance(v, (bytes, bytearray)) else str(v)
-                )
-                for k, v in raw_props.items()
-                if v is not None
+        if (stype, name) not in seen:
+            seen.add((stype, name))
+            unique_found.append((stype, name))
+
+    rows: list[dict[str, Any]] = []
+    uncached: list[tuple[str, str]] = []
+    has_cache = ServiceInfoCls is not None and getattr(zc, "cache", None) is not None
+    for stype, name in unique_found:
+        if has_cache:
+            cached_info = None
+            with contextlib.suppress(Exception):
+                cand_info = ServiceInfoCls(stype, name)
+                if cand_info.load_from_cache(zc):
+                    cached_info = cand_info
+            if cached_info is not None:
+                props = _decode_mdns_props(cached_info)
+                md_raw = str(props.get("md") or props.get("model") or "").strip()
+                if stype in ("_hap._tcp.local.", "_aqara-setup._tcp.local.") and md_raw and not _is_likely_camera_mdns(stype, name, md_raw):
+                    continue
+                row = _info_to_mdns_row(stype, name, cached_info)
+                if row is not None:
+                    rows.append(row)
+                    continue
+        uncached.append((stype, name))
+
+    if uncached:
+        uncached.sort(key=lambda item: 0 if _is_likely_camera_mdns(item[0], item[1]) else 1)
+        uncached = uncached[:24]
+        deadline = time.monotonic() + min(2.0, max(0.8, float(wait_s)))
+        executor = ThreadPoolExecutor(max_workers=min(6, len(uncached)))
+        try:
+            futs = {
+                executor.submit(zc.get_service_info, stype, name, timeout=250): (stype, name)
+                for stype, name in uncached
             }
-            rows.append({
-                "service_type": stype,
-                "name": name.removesuffix(f".{stype}").rstrip("."),
-                "server": str(getattr(info, "server", "") or "").rstrip("."),
-                "port": int(getattr(info, "port", 0) or 0),
-                "host": addrs[0],
-                "props": props,
-            })
+            rem = max(0.05, deadline - time.monotonic())
+            done, _ = wait_futures(futs.keys(), timeout=rem)
+            for fut in done:
+                stype, name = futs[fut]
+                with contextlib.suppress(Exception):
+                    row = _info_to_mdns_row(stype, name, fut.result())
+                    if row is not None:
+                        rows.append(row)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
     return rows
 
 
@@ -1013,17 +1135,33 @@ async def async_scan_lan_video_candidates(
     if not by_host:
         return []
 
+    probe_sem = asyncio.Semaphore(16)
+
+    async def _probe_host(h: str, row: Mapping[str, Any]) -> set[int]:
+        kind = str(row.get("kind") or "rtsp")
+        r_port = int(row.get("port") or (8554 if kind == "aqara_rtsp" else 554))
+        ports = (23, r_port) if kind in ("g2h_ram", "aqara_rtsp") else (r_port,)
+        async with probe_sem:
+            return await async_probe_host_ports(h, ports, timeout=0.45)
+
     port_tasks = {
-        h: asyncio.create_task(async_probe_host_ports(h, (23, 554, 8554), timeout=0.45))
-        for h in by_host
+        h: asyncio.create_task(_probe_host(h, row))
+        for h, row in by_host.items()
+        if not (
+            is_battery_p2p_model(str(row.get("model") or ""))
+            or is_battery_p2p_model(str(row.get("raw_name") or ""))
+        )
     }
-    port_results = await asyncio.gather(*port_tasks.values(), return_exceptions=True)
+    port_results = await asyncio.gather(*port_tasks.values(), return_exceptions=True) if port_tasks else []
+    ports_by_host: dict[str, set[int]] = {}
     for host, open_ports in zip(port_tasks.keys(), port_results, strict=True):
-        ports_set = open_ports if isinstance(open_ports, set) else set()
-        row = by_host[host]
+        ports_by_host[host] = open_ports if isinstance(open_ports, set) else set()
+    for host, row in by_host.items():
+        ports_set = ports_by_host.get(host, set())
         kind = row["kind"]
+        r_port = int(row.get("port") or (8554 if kind == "aqara_rtsp" else 554))
         row["telnet_open"] = 23 in ports_set
-        row["rtsp_open"] = (8554 if kind == "aqara_rtsp" else 554) in ports_set
+        row["rtsp_open"] = r_port in ports_set
 
     out: list[dict[str, Any]] = []
     for host, row in by_host.items():

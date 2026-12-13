@@ -1,6 +1,7 @@
 """Sensor platform."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import datetime as dt
 import math
 import time
@@ -15,7 +16,6 @@ from unihome.core.customizes.converters import apply_value_ratio
 from unihome.core.values import safe_bool
 
 from ._platform_helpers import make_platform_setup
-from .ecosystems.sgcc_sensor import async_setup_sgcc_sensors
 from .entity import _PUSH_KINDS, UniHomeEntity, binary_invert_flag, coerce_device_class
 
 try:
@@ -23,8 +23,13 @@ try:
 except Exception:
     _HA_DC_UNITS = {}
 
+_HA_DC_UNIT_STRS: dict[Any, frozenset[str | None]] = {
+    dc: frozenset(str(x) if x is not None else None for x in units)
+    for dc, units in (_HA_DC_UNITS or {}).items()
+}
+
 _MISSING = object()
-_LINK_STAT_COALESCE_S = 5.0
+_LINK_STAT_COALESCE_S = 60.0
 _HA_UNIT_REWRITES: dict[str, str] = {
     "ug/m3": "μg/m³",
     "ug/m³": "μg/m³",
@@ -136,9 +141,8 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
         else:
             dc, unit = _normalize_ha_sensor_unit(dc, desc.unit)
             ha_dc = coerce_device_class(SensorDeviceClass, dc)
-            if ha_dc is not None and _HA_DC_UNITS and ha_dc in _HA_DC_UNITS:
-                allowed = {str(x) if x is not None else None for x in _HA_DC_UNITS[ha_dc]}
-                if unit not in allowed:
+            if ha_dc is not None and _HA_DC_UNIT_STRS and ha_dc in _HA_DC_UNIT_STRS:
+                if unit not in _HA_DC_UNIT_STRS[ha_dc]:
                     ha_dc = None
             self._attr_device_class = ha_dc
             self._attr_native_unit_of_measurement = unit
@@ -326,9 +330,13 @@ class UniHomeLinkStat(UniHomeEntity, SensorEntity):
         self._coalesce_handle = None
         if getattr(self, "hass", None) is None:
             return
+        avail = self.available
+        val = self.native_value
+        if avail == getattr(self, "_last_avail", _MISSING) and val == getattr(self, "_last_val", _MISSING):
+            return
         self._last_write_ts = time.monotonic()
-        self._last_avail = self.available
-        self._last_val = self.native_value
+        self._last_avail = avail
+        self._last_val = val
         self.async_write_ha_state()
 
     @callback
@@ -337,15 +345,34 @@ class UniHomeLinkStat(UniHomeEntity, SensorEntity):
             return
         if kind == "event" and self.stat != "last_seen":
             return
+        if kind != "display" and getattr(self, "_coalesce_handle", None) is not None:
+            return
         avail = self.available
         val = self.native_value
         prev_avail = getattr(self, "_last_avail", _MISSING)
         prev_val = getattr(self, "_last_val", _MISSING)
         if avail == prev_avail and val == prev_val:
             return
-        self._last_avail = avail
-        self._last_val = val
+        if (
+            kind != "display"
+            and prev_avail is not _MISSING
+            and avail == prev_avail
+            and prev_val is not None
+            and val is not None
+        ):
+            if self.stat == "rssi" and isinstance(val, (int, float)) and isinstance(prev_val, (int, float)):
+                if abs(float(val) - float(prev_val)) < 3.0:
+                    return
+            elif self.stat == "latency" and isinstance(val, (int, float)) and isinstance(prev_val, (int, float)):
+                if abs(float(val) - float(prev_val)) < max(1.0, abs(float(prev_val)) * 0.1):
+                    return
         if kind == "display" or prev_avail is _MISSING or avail != prev_avail or prev_val is None or val is None:
+            ch = getattr(self, "_coalesce_handle", None)
+            if ch is not None:
+                ch.cancel()
+                self._coalesce_handle = None
+            self._last_avail = avail
+            self._last_val = val
             self._last_write_ts = time.monotonic()
             self.async_write_ha_state()
             return
@@ -468,9 +495,17 @@ def _factory(rt, info, desc, use_device_name=False):
     return UniHomeSensor(rt, info, desc, use_device_name)
 
 
+async def _post_setup_sgcc(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    sgcc_opt = (getattr(entry, "options", None) or {}).get("sgcc")
+    if isinstance(sgcc_opt, Mapping) and sgcc_opt.get("enabled"):
+        from .ecosystems.sgcc_sensor import async_setup_sgcc_sensors
+
+        await async_setup_sgcc_sensors(hass, entry, async_add_entities)
+
+
 async_setup_entry = make_platform_setup(
     "sensor",
     _factory,
     esphome=True,
-    post_setup=async_setup_sgcc_sensors,
+    post_setup=_post_setup_sgcc,
 )

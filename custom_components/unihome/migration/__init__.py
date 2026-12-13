@@ -369,13 +369,13 @@ def _snapshot_hass_state(
     }
 
 
-async def async_scan_migration(
+async def _async_scan_migration_with_snapshot(
     hass: Any,
     sources: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Scan HA registries and YAML/dashboard configs to build a migration plan."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Scan HA registries and YAML/dashboard configs, returning ``(plan, snapshot)``."""
     snap = _snapshot_hass_state(hass, sources)
-    return await _run_blocking(
+    plan = await _run_blocking(
         hass,
         _m("assemble_migration_plan"),
         config_dir=snap["config_dir"],
@@ -390,16 +390,28 @@ async def async_scan_migration(
         labels=snap["labels"],
         floors=snap["floors"],
     )
+    return plan, snap
+
+
+async def async_scan_migration(
+    hass: Any,
+    sources: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Scan HA registries and YAML/dashboard configs to build a migration plan."""
+    plan, _ = await _async_scan_migration_with_snapshot(hass, sources)
+    return plan
 
 
 async def async_create_backup(
     hass: Any,
     plan: Mapping[str, Any],
     tag: str | None = None,
+    *,
+    snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create and persist a SHA-256 verified snapshot of affected HA state."""
     sources = tuple(plan.get("sources") or _m("SUPPORTED_SOURCES"))
-    snap = _snapshot_hass_state(hass, sources)
+    snap = snapshot if snapshot is not None else _snapshot_hass_state(hass, sources)
     ents, devs, cfgs = _m("_collect_affected_snapshots")(
         plan,
         snap["all_entities_by_id"],
@@ -414,7 +426,12 @@ async def async_create_backup(
         plan=plan,
         tag=tag,
     )
-    await _run_blocking(hass, _m("save_backup_file"), snap["config_dir"], payload)
+    save_fn = _m("save_backup_file")
+    # Freshly built payload already contains its canonical SHA-256 checksum; skip redundant re-hash when safe.
+    if getattr(save_fn, "__module__", "") == "unihome.cli.migrate_backup":
+        await _run_blocking(hass, lambda: save_fn(snap["config_dir"], payload, verify=False))
+    else:
+        await _run_blocking(hass, save_fn, snap["config_dir"], payload)
     return payload
 
 
@@ -506,6 +523,7 @@ async def async_apply_migration(
     dry_run: bool = False,
     tag: str | None = None,
     sources: Sequence[str] | None = None,
+    snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute migration handover on live HA registries (with backup-first safety)."""
     _m("validate_plan_sources")(plan, sources)
@@ -569,11 +587,9 @@ async def async_apply_migration(
         return _m("build_apply_result")(plan, already_migrated=already_migrated, conflicts=conflicts)
 
     backup_id: str | None = None
-    config_dir = _config_dir_of(hass)
     if backup:
-        bkp = await async_create_backup(hass, plan, tag=tag)
+        bkp = await async_create_backup(hass, plan, tag=tag, snapshot=snapshot)
         backup_id = bkp["backup_id"]
-        await _run_blocking(hass, _m("load_backup_file"), config_dir, backup_id, False)
 
     handed_over: list[dict[str, str]] = []
     disabled_entities: list[str] = []

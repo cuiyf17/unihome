@@ -12,7 +12,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from .._util import device_config_entry_ids, iter_device_entries, iter_pairs
+from .._util import device_config_entry_ids, entries_for_config_entry, iter_device_entries, iter_pairs
 from ..const import DOMAIN
 
 _LOG = logging.getLogger(__name__)
@@ -94,7 +94,7 @@ async def async_prune_ghost_registry_entries(hass: Any, entry: Any) -> tuple[int
     ghost_dev_set = set(ghost_dev_ids)
     removed_entities = 0
     if entry_id is not None:
-        for reg_entry in list(er.async_entries_for_config_entry(ent_reg, entry_id)):
+        for reg_entry in entries_for_config_entry(ent_reg, entry_id):
             if getattr(reg_entry, "platform", DOMAIN) != DOMAIN:
                 continue
             uid = str(getattr(reg_entry, "unique_id", "") or "")

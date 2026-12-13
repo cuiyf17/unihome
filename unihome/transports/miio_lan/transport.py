@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import ipaddress
 import logging
 import random
@@ -10,6 +11,7 @@ import re
 import socket
 import struct
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -58,6 +60,7 @@ from .roborock import (
 )
 
 _LOG = logging.getLogger(__name__)
+_REQUEST_HIGH_PRIO: contextvars.ContextVar[bool] = contextvars.ContextVar("_miio_request_high_prio", default=False)
 _norm_ip = normalize_ip
 _ACTION_AMBIGUOUS_CODES = ACTION_AMBIGUOUS_CODES
 _ACTION_UNSUPPORTED_CODES = ACTION_UNSUPPORTED_CODES
@@ -72,6 +75,76 @@ CODE_MISSING = -4005             # device answer did not include this prop
 EWMA_ALPHA = 0.2
 UPLINK_PRUNE_THRESHOLD = 64
 UPLINK_DEDUP_MAX = 512
+_REDISCOVER_BACKOFF = (60.0, 120.0, 300.0, 900.0, 3600.0)
+
+
+class _PrioritySlot:
+    __slots__ = ("_high", "_sem")
+
+    def __init__(self, sem: _PrioritySemaphore, high: bool) -> None:
+        self._sem = sem
+        self._high = high
+
+    async def __aenter__(self) -> _PrioritySemaphore:
+        await self._sem.acquire(high=self._high)
+        return self._sem
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self._sem.release()
+
+
+class _PrioritySemaphore:
+    """Two-level semaphore keeping ``max_inflight`` while prioritizing interactive commands."""
+
+    __slots__ = ("_high", "_low", "_value")
+
+    def __init__(self, value: int = 1) -> None:
+        if value < 1:
+            raise ValueError("Semaphore value must be >= 1")
+        self._value = value
+        self._high: deque[asyncio.Future[None]] = deque()
+        self._low: deque[asyncio.Future[None]] = deque()
+
+    def locked(self) -> bool:
+        return self._value <= 0
+
+    def high(self) -> _PrioritySlot:
+        return _PrioritySlot(self, True)
+
+    async def acquire(self, *, high: bool = False) -> bool:
+        if self._value > 0 and (high or not self._high):
+            self._value -= 1
+            return True
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        queue = self._high if high else self._low
+        queue.append(fut)
+        try:
+            await fut
+            return True
+        except BaseException:
+            if not fut.done():
+                with contextlib.suppress(ValueError):
+                    queue.remove(fut)
+            elif not fut.cancelled():
+                self.release()
+            raise
+
+    def release(self) -> None:
+        for queue in (self._high, self._low):
+            while queue:
+                fut = queue.popleft()
+                if not fut.done():
+                    fut.set_result(None)
+                    return
+        self._value += 1
+
+    async def __aenter__(self) -> _PrioritySemaphore:
+        await self.acquire(high=False)
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        self.release()
 
 
 class MiioError(TransportError):
@@ -99,7 +172,7 @@ class _Dev:
     info: DeviceInfo
     codec: Codec
     addr: tuple[str, int]
-    sem: asyncio.Semaphore
+    sem: _PrioritySemaphore
     hello_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     hdr_did: int = 0
     dev_stamp: int = 0
@@ -121,6 +194,7 @@ class _Dev:
     wildcard: bool = False
     sub_busy: bool = False
     sub_unsupported: bool = False
+    plain_hellos: int = 0
     sub_retry_after: float = 0.0
     last_seen: float = 0.0
     dead_until: float = 0.0      # cooldown after repeated initial timeouts (non-miio host)
@@ -258,6 +332,7 @@ class MiioLanTransport(Transport):
         self._seen_uplink: dict[tuple[str, int], float] = {}
         self._last_uplink_prune: float = 0.0
         self._last_rediscover: float = 0.0
+        self._rediscover_step: int = 0
         self._tasks: set[asyncio.Task] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._unsub_devices: Callable[[], None] | None = None
@@ -326,7 +401,7 @@ class MiioLanTransport(Transport):
                 delay = 0.0 if dev.info.did in child_parents else min(0.5, idx * 0.02)
                 self._start_keepalive(dev, delay=delay)
         if self._ip_missing:
-            self._spawn(self.rediscover_stale())
+            self._spawn(self.rediscover_stale(min_interval=60.0))
 
     async def stop(self) -> None:
         await finish_cleanup(self._stop())
@@ -357,6 +432,8 @@ class MiioLanTransport(Transport):
         self._ip_missing.clear()
         self._seen_uplink.clear()
         self._last_uplink_prune = 0.0
+        self._last_rediscover = 0.0
+        self._rediscover_step = 0
         self._last_op_rtt_ms.clear()
         self._loop = None
         self.health.connected = False
@@ -428,6 +505,7 @@ class MiioLanTransport(Transport):
                 ):
                     self._start_keepalive(existing)
                 self._attach_pending_children(info.did)
+                self._rediscover_step = 0
                 return True
             saved_children = {
                 c_did: c for c_did, c in self._children.items() if c.parent_did == info.did
@@ -437,7 +515,7 @@ class MiioLanTransport(Transport):
         elif info.did.isdigit():
             self._ip_missing.pop(int(info.did), None)
         dev = _Dev(info=info, codec=codec, addr=addr,
-                   sem=asyncio.Semaphore(self.max_inflight),
+                   sem=_PrioritySemaphore(self.max_inflight),
                    legacy=True if info.extra.get("miio_legacy") else None,
                    legacy_map=_legacy_map(info) or None,
                    is_roborock=is_roborock_miio(info.model))
@@ -457,6 +535,7 @@ class MiioLanTransport(Transport):
         if saved_pending:
             self._pending_children.setdefault(info.did, []).extend(saved_pending)
         self._attach_pending_children(info.did)
+        self._rediscover_step = 0
         return True
 
     def _attach_pending_children(self, parent_did: str) -> None:
@@ -716,6 +795,7 @@ class MiioLanTransport(Transport):
         dev.subscribed = False
         dev.sub_ts = 0
         dev.sub_unsupported = False
+        dev.plain_hellos = 0
         dev.sub_retry_after = 0.0
         dev.dead_until = 0.0
         dev.fails = 0
@@ -762,8 +842,10 @@ class MiioLanTransport(Transport):
                 ):
                     self._start_keepalive(existing)
 
-    def _broadcast_targets(self, extra_addr: str = "255.255.255.255") -> list[str]:
-        """Subnet ``/24`` broadcast addresses for known private IPv4 devices, then ``extra_addr``."""
+    def _broadcast_targets(
+        self, extra_addr: str = "255.255.255.255", *, include_global: bool = True
+    ) -> list[str]:
+        """Subnet ``/24`` broadcast addresses for known private IPv4 devices, or ``extra_addr`` when none."""
         targets: list[str] = []
         seen: set[str] = set()
         for d in self._devs.values():
@@ -776,9 +858,21 @@ class MiioLanTransport(Transport):
                 if bcast not in seen:
                     seen.add(bcast)
                     targets.append(bcast)
-        if extra_addr and extra_addr not in seen:
+        if (
+            extra_addr
+            and (include_global or not targets or extra_addr != "255.255.255.255")
+            and extra_addr not in seen
+        ):
             targets.append(extra_addr)
         return targets
+
+    def _rediscover_cooldown(self, min_interval: float) -> float:
+        if min_interval <= 0.0:
+            return 0.0
+        if self._rediscover_step > 0:
+            idx = min(self._rediscover_step - 1, len(_REDISCOVER_BACKOFF) - 1)
+            return max(min_interval, _REDISCOVER_BACKOFF[idx])
+        return min_interval
 
     async def rediscover_stale(
         self,
@@ -790,18 +884,24 @@ class MiioLanTransport(Transport):
         if self._udp is None:
             return 0
         now = time.monotonic()
-        if min_interval > 0.0 and self._last_rediscover > 0.0 and (now - self._last_rediscover) < min_interval:
-            return 0
+        if min_interval <= 0.0:
+            self._rediscover_step = 0
+        else:
+            cooldown = self._rediscover_cooldown(min_interval)
+            if self._last_rediscover > 0.0 and (now - self._last_rediscover) < cooldown:
+                return 0
         stale = [d for d in self._devs.values() if d.online is False or d.last_seen == 0.0]
         count = len(stale) + len(self._ip_missing)
         if count == 0:
             return 0
         self._last_rediscover = now
+        if min_interval > 0.0:
+            self._rediscover_step = min(self._rediscover_step + 1, len(_REDISCOVER_BACKOFF))
         sock = self._udp.get_extra_info("socket")
         if sock is not None:
             with contextlib.suppress(OSError, AttributeError):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        targets = self._broadcast_targets(broadcast_addr) or ("255.255.255.255",)
+        targets = self._broadcast_targets(broadcast_addr, include_global=False) or ("255.255.255.255",)
         for target in targets:
             with contextlib.suppress(OSError):
                 self._udp.sendto(HELLO, (target, PORT))
@@ -1007,7 +1107,9 @@ class MiioLanTransport(Transport):
         dev.last_hello = now
         st = PU.parse_sub_status(data)
         if st is None:
+            dev.plain_hellos += 1
             return
+        dev.plain_hellos = 0
         dev.wildcard = st.wildcard
         if (
             dev.info.did not in self._excluded
@@ -1121,10 +1223,11 @@ class MiioLanTransport(Transport):
         """Probe the device; mark it offline (subscription lapsed) after 1 + 3 silent probes."""
         if initial_delay > 0.0:
             await asyncio.sleep(initial_delay)
-        interval = PU.KA_MIN / 2
+        interval = PU.KA_MIN
         while dev.info.did not in self._excluded:
             answered = False
-            for probe_try in range(1 + PU.FAST_PINGS):
+            attempts = 1 if dev.online is False else (1 + PU.FAST_PINGS)
+            for probe_try in range(attempts):
                 dtim_idle = probe_try == 0 and dev.last_seen > 0.0 and (time.monotonic() - dev.last_seen) >= 2.0
                 rtt_s = await self._wait_probe_wake(dev, PU.FAST_PING)
                 if rtt_s is not None:
@@ -1144,9 +1247,12 @@ class MiioLanTransport(Transport):
             now = time.monotonic()
             if answered:
                 self._mark(dev, True, now=now)
-                if self._ip_missing and (now - self._last_rediscover) >= 60.0:
+                if self._ip_missing and (now - self._last_rediscover) >= self._rediscover_cooldown(60.0):
                     self._spawn(self.rediscover_stale(min_interval=60.0))
-                interval = PU.next_keepalive(interval)
+                if dev.sub_unsupported or dev.plain_hellos >= 2:
+                    interval = max(300.0, interval)
+                else:
+                    interval = PU.next_keepalive(interval)
                 # uplink traffic also proves liveness: wait from the last packet seen
                 while True:
                     wait = dev.last_seen + interval - time.monotonic()
@@ -1164,13 +1270,18 @@ class MiioLanTransport(Transport):
                     if not was_offline:
                         dev.online = False
                         self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
-                    if (now - self._last_rediscover) >= 30.0:
+                    if (now - self._last_rediscover) >= self._rediscover_cooldown(30.0):
                         self._spawn(self.rediscover_stale(min_interval=30.0))
                 else:
                     dev.fails = max(dev.fails, self.offline_after - 1)
                     if not was_offline:
                         self._mark(dev, False, "keepalive: no answer", now=now)
-                interval = min(300.0, max(PU.KA_MIN, interval * 2)) if was_offline else PU.KA_MIN
+                if was_offline:
+                    interval = min(300.0, max(PU.KA_MIN, interval * 2))
+                elif dev.sub_unsupported or dev.plain_hellos >= 2:
+                    interval = 300.0
+                else:
+                    interval = PU.KA_MIN
                 await asyncio.sleep(interval)
 
     async def _probe_dev(
@@ -1207,9 +1318,6 @@ class MiioLanTransport(Transport):
             if dev.last_hello is not None and time.monotonic() - dev.last_hello < HELLO_MAX_AGE:
                 return
             elapsed = await self._probe_dev(dev, timeout, record_rtt=False)
-            if elapsed > _WAKE_PROBE_THRESHOLD_S:
-                with contextlib.suppress(TimeoutError, OSError):
-                    elapsed = await self._probe_dev(dev, min(timeout, 0.5), record_rtt=False)
             if not self.subscribe or dev.rtt_ms_ewma is None:
                 self._rtt(elapsed, dev)
 
@@ -1313,18 +1421,30 @@ class MiioLanTransport(Transport):
                 dev.online = False
                 self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
                 self._refresh_transport_rtt()
-                if self._udp is not None and (now - self._last_rediscover) >= 60.0:
+                if self._udp is not None and (now - self._last_rediscover) >= self._rediscover_cooldown(60.0):
                     self._spawn(self.rediscover_stale(min_interval=60.0))
+
+    def _detach_pending_keys(
+        self,
+        pending_keys: list[tuple[tuple[str, int], int]],
+        shared_fut: asyncio.Future | None,
+    ) -> None:
+        for pk in pending_keys:
+            if self._pending.get(pk) is shared_fut:
+                del self._pending[pk]
+        pending_keys.clear()
 
     async def request(self, did: str, method: str, params: Any = None) -> Any:
         """Send one miio RPC and return its ``result``. Retries on timeout."""
         dev = self._devs.get(did)
         if dev is None:
             raise NotSupported(f"miio: unknown device {did}")
-        return await self._request(dev, method, [] if params is None else params)
+        high_prio = method not in ("get_properties", "get_prop", "get_status", PU.M_SUB)
+        return await self._request(dev, method, [] if params is None else params, high_prio=high_prio)
 
     async def _request(self, dev: _Dev, method: str, params: Any, *, retry: bool = True, count_error: bool = True,
-                       get_keys: list[PropKey] | None = None, get_did_json: str | None = None) -> Any:
+                       get_keys: list[PropKey] | None = None, get_did_json: str | None = None,
+                       high_prio: bool = False) -> Any:
         """Send one RPC. With ``retry=False`` (non-idempotent calls such as
         actions) the RPC itself is sent at most once; only the handshake that
         precedes it may be retried, because nothing reached the device then."""
@@ -1364,8 +1484,9 @@ class MiioLanTransport(Transport):
         shared_fut = loop.create_future() if retry else None
         pending_keys: list[tuple[tuple[str, int], int]] = []
         sent_at: dict[int, float] = {}
+        use_high = high_prio or _REQUEST_HIGH_PRIO.get()
         try:
-            async with dev.sem:
+            async with (dev.sem.high() if (use_high and hasattr(dev.sem, "high")) else dev.sem):
                 for attempt in range(self.retries + 1):
                     sent = False
                     if attempt:
@@ -1447,10 +1568,7 @@ class MiioLanTransport(Transport):
                             ambiguous = True
                             break
                         if shared_fut is not None:
-                            for pk in pending_keys:
-                                if self._pending.get(pk) is shared_fut:
-                                    del self._pending[pk]
-                            pending_keys.clear()
+                            self._detach_pending_keys(pending_keys, shared_fut)
                             shared_fut = loop.create_future()
                         continue
                     except (TimeoutError, OSError) as exc:
@@ -1497,14 +1615,15 @@ class MiioLanTransport(Transport):
                             )
                             if err_code == -9999 and attempt < self.retries and (dev.legacy is False or is_child_req):
                                 dev.next_id = (dev.next_id + 100) % 2_000_000_000 or 1
+                                if shared_fut is not None:
+                                    self._detach_pending_keys(pending_keys, shared_fut)
+                                    shared_fut = loop.create_future()
                                 continue
                             raise MiioError(err_code, str(err.get("message", "")))
                         raise MiioError(-1, str(err))
                     return msg.get("result")
         finally:
-            for pk in pending_keys:
-                if self._pending.get(pk) is shared_fut:
-                    del self._pending[pk]
+            self._detach_pending_keys(pending_keys, shared_fut)
             if shared_fut is not None:
                 if shared_fut.done() and not shared_fut.cancelled():
                     with contextlib.suppress(BaseException):
@@ -1950,12 +2069,15 @@ class MiioLanTransport(Transport):
                 res.append(PropValue(key=v.key, value=v.value, code=CODE_UNMAPPED, source=self.kind))
                 continue
             method, params = plan
+            tok = _REQUEST_HIGH_PRIO.set(True)
             try:
                 result = await self._request(dev, method, params)
             except TransportError as exc:
                 res.append(PropValue(key=v.key, value=v.value, code=getattr(exc, "code", None) or -1,
                                      source=self.kind))
                 continue
+            finally:
+                _REQUEST_HIGH_PRIO.reset(tok)
             ok = (
                 result == "ok"
                 or (isinstance(result, list) and result[:1] in (["ok"], [0]))
@@ -1992,7 +2114,7 @@ class MiioLanTransport(Transport):
                     params = [{"did": child.info.did, "siid": v.key.siid, "piid": v.key.piid,
                                "value": v.value} for v in chunk]
                     try:
-                        result = await self._request(dev, "set_properties", params)
+                        result = await self._request(dev, "set_properties", params, high_prio=True)
                     except MiioError as exc:
                         if exc.code in _CHILD_UNSUPPORTED_CODES:
                             raise self._park_child_unsupported(child, dev, str(exc)) from exc
@@ -2018,7 +2140,7 @@ class MiioLanTransport(Transport):
                 params = [{"did": dev.info.did, "siid": v.key.siid, "piid": v.key.piid,
                            "value": v.value} for v in chunk]
                 try:
-                    result = await self._request(dev, "set_properties", params)
+                    result = await self._request(dev, "set_properties", params, high_prio=True)
                 except MiioError as exc:
                     if exc.code in METHOD_NOT_FOUND:
                         if dev.legacy is None and (dev.legacy_rules or dev.is_roborock):
@@ -2060,7 +2182,7 @@ class MiioLanTransport(Transport):
             raise NotSupported(f"miio {call.did}: unsupported {label} action {call.siid}.{call.aiid}")
         method, params = plan
         try:
-            result = await self._request(dev, method, params, retry=False)
+            result = await self._request(dev, method, params, retry=False, high_prio=True)
         except MiioError as exc:
             _raise_mapped_action_error(call.did, exc)
         return _normalize_action_result(call.did, result)
@@ -2098,7 +2220,7 @@ class MiioLanTransport(Transport):
             return await self._call_legacy_action(dev, call)
         params = {"did": call.did, "siid": call.siid, "aiid": call.aiid, "in": list(call.params)}
         try:
-            result = await self._request(dev, "action", params, retry=False)
+            result = await self._request(dev, "action", params, retry=False, high_prio=True)
         except MiioError as exc:
             if child is None and exc.code in METHOD_NOT_FOUND and dev.legacy is None:
                 fallback = await self._try_fallback_action(dev, call)

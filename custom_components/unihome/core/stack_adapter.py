@@ -418,17 +418,17 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         "unihome.core.customizes.hints",
         "unihome.core.customizes.spec_patch",
         "unihome.core.customizes.store",
-        "unihome.transports.gateway_root.converters.catalog",
-        "unihome.transports.xiaomihub",
-        "unihome.transports.xiaomihub.link",
-        "unihome.transports.central_mips",
-        "unihome.transports.miio_lan",
-        "unihome.transports.cloud",
     ]
     if options is None:
         core_mods.extend((
             "unihome.core.customizes.miio2miot",
+            "unihome.transports.gateway_root.converters.catalog",
             "unihome.transports.gateway_root",
+            "unihome.transports.xiaomihub",
+            "unihome.transports.xiaomihub.link",
+            "unihome.transports.central_mips",
+            "unihome.transports.miio_lan",
+            "unihome.transports.cloud",
             "unihome.platforms.aqara",
             "unihome.platforms.esphome",
             "unihome.platforms.haier",
@@ -444,12 +444,24 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         esp = options.get("esphome")
         esp_on = isinstance(esp, Mapping) and bool(esp.get("enabled", True))
         tr = options.get("transports") if isinstance(options.get("transports"), Mapping) else {}
-        gw_tr = tr.get("gateway_root") if isinstance(tr, Mapping) else None
-        gw_exp = gw_tr.get("enabled") if isinstance(gw_tr, Mapping) else None
+
+        def _tr_enabled(kind: str) -> Any:
+            row = tr.get(kind) if isinstance(tr, Mapping) else None
+            return row.get("enabled") if isinstance(row, Mapping) else None
+
+        if _tr_enabled("xiaomihub") is not False:
+            core_mods.extend(("unihome.transports.xiaomihub", "unihome.transports.xiaomihub.link"))
+        if _tr_enabled("central_mips") is not False:
+            core_mods.append("unihome.transports.central_mips")
+        miio_exp = _tr_enabled("miio_lan")
+        if miio_exp is not False:
+            core_mods.append("unihome.transports.miio_lan")
+        if not (_tr_enabled("cloud_http") is False and _tr_enabled("cloud_mqtt") is False):
+            core_mods.append("unihome.transports.cloud")
+
+        gw_exp = _tr_enabled("gateway_root")
         has_gw = any(isinstance(g, Mapping) and g.get("host") for g in (options.get("gateways") or ()))
         gw_on = (gw_exp is True) or (gw_exp is not False and has_gw)
-        miio_tr = tr.get("miio_lan") if isinstance(tr, Mapping) else None
-        miio_exp = miio_tr.get("enabled") if isinstance(miio_tr, Mapping) else None
         miio_on = (miio_exp is True) or (miio_exp is not False and bool(options.get("miio_devices")))
         aq = options.get("aqara")
         aq_on = bool(options.get("aqara_hubs")) or (
@@ -464,15 +476,15 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         eco = options.get("ecosystems")
         mb = eco.get("matter_bridge") if isinstance(eco, Mapping) else None
         mb_on = isinstance(mb, Mapping) and bool(mb.get("enabled"))
-        mesh_tr = tr.get("esphome_mesh") if isinstance(tr, Mapping) else None
+        mesh_exp = _tr_enabled("esphome_mesh")
         mesh_on = esp_on and (
             (isinstance(esp, Mapping) and bool(esp.get("proxies") or esp.get("nodes") or esp.get("yaml_dir")))
-            or (isinstance(mesh_tr, Mapping) and mesh_tr.get("enabled") is True)
+            or mesh_exp is True
         )
         if miio_on:
             core_mods.append("unihome.core.customizes.miio2miot")
         if gw_on:
-            core_mods.append("unihome.transports.gateway_root")
+            core_mods.extend(("unihome.transports.gateway_root.converters.catalog", "unihome.transports.gateway_root"))
         if aq_on:
             core_mods.append("unihome.platforms.aqara")
         if esp_on:
@@ -578,11 +590,12 @@ async def async_reload_spec_patches(loader: Any) -> int | None:
     """:func:`reload_spec_patches` with the file reads off the event loop."""
     import asyncio
 
-    if not hasattr(loader, "set_patches") or not hasattr(loader, "patch_paths"):
+    patch_paths = getattr(loader, "patch_paths", None)
+    if not hasattr(loader, "set_patches") or not patch_paths:
         return None
     from unihome.core.customizes.spec_patch import load_patches
 
-    patches = await asyncio.to_thread(load_patches, *loader.patch_paths)
+    patches = await asyncio.to_thread(load_patches, *patch_paths)
     loader.set_patches(patches)
     return len(patches)
 

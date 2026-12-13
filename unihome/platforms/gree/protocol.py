@@ -77,10 +77,6 @@ class GreeDeviceDiscovery:
     sub_cnt: int = 0
     cipher_ver: int = 1
 
-    @property
-    def is_sub_gateway(self) -> bool:
-        return self.sub_cnt > 0 or self.mid in SUB_GATEWAY_MIDS
-
 
 @dataclass(slots=True)
 class GreeSubDevice:

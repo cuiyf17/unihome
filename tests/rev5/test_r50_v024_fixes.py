@@ -350,6 +350,11 @@ async def test_wifi_multimode_150ms_latency_fixes() -> None:
 
     lan._probe_dev = fake_probe
     await lan._hello(dev, 1.0)
+    assert calls[0] == 1
+    lan._devs["w1"] = dev
+    lan._udp = object()
+    dev.rtt_ms_ewma = None
+    await lan.ping("w1")
     assert calls[0] == 2
     assert dev.rtt_ms_ewma is not None and dev.rtt_ms_ewma < 20.0
 

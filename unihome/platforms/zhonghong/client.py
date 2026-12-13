@@ -157,6 +157,57 @@ class _ZhongHongBaseClient:
         self.probes = 0
         self.probe_failures = 0
         self.last_probe_rtt_ms: float | None = None
+        self._unit_states: dict[tuple[int, int], P.UnitStatus] = {}
+        self._idle_unchanged: int = 0
+
+    def _wake_idle_loop(self) -> None:
+        return
+
+    def _reset_idle_backoff(self) -> None:
+        self._idle_unchanged = 0
+        self._wake_idle_loop()
+
+    def _effective_interval(self, base: float) -> float:
+        if not self._unit_states or any(u.on for u in self._unit_states.values()):
+            return base
+        if self._idle_unchanged < 3:
+            return base
+        step = min(self._idle_unchanged - 2, 4)
+        if base < 0.5:
+            idle_cap = max(base, base * 16.0)
+        else:
+            idle_cap = max(base, 30.0 if base >= 2.0 else 15.0)
+        return min(idle_cap, base * (2 ** step))
+
+    def _track_frames_activity(self, frames: list[P.Frame]) -> bool:
+        woke = False
+        for f in frames:
+            if f.function in P.CONTROL_FUNCTIONS:
+                if self._idle_unchanged:
+                    woke = True
+                self._idle_unchanged = 0
+            elif f.function == P.FN_STATUS and f.control in (P.ST_ALL, P.ST_SOME, P.ST_ONE):
+                statuses = f.statuses()
+                if not statuses:
+                    continue
+                changed = False
+                for st in statuses:
+                    addr = st.addr
+                    if self._unit_states.get(addr) != st:
+                        self._unit_states[addr] = st
+                        changed = True
+                if changed:
+                    if self._idle_unchanged:
+                        woke = True
+                    self._idle_unchanged = 0
+                elif f.control == P.ST_ALL:
+                    if self._unit_states and all(not u.on for u in self._unit_states.values()):
+                        self._idle_unchanged += 1
+                    else:
+                        if self._idle_unchanged:
+                            woke = True
+                        self._idle_unchanged = 0
+        return woke
 
     @property
     def running(self) -> bool:
@@ -175,8 +226,10 @@ class _ZhongHongBaseClient:
         await finish_cleanup(self._shutdown(task))
 
     async def _shutdown(self, task: asyncio.Task[None] | None) -> None:
-        await cancel_task(task)
-        await self._close_with("")
+        try:
+            await cancel_task(task)
+        finally:
+            await self._close_with("")
 
     async def _session(self) -> None:
         raise NotImplementedError
@@ -218,13 +271,16 @@ class _ZhongHongBaseClient:
     def _notify_closed(self, err: str, ack_msg: str) -> None:
         was = self.connected
         self.connected = False
-        if was:
-            self._on_state(False, err or "closed")
-        elif err:
-            self._on_state(False, err)
         _fail_all_acks(self._acks, err or ack_msg)
+        if was or err:
+            try:
+                self._on_state(False, err or "closed")
+            except Exception:
+                pass
 
     def _deliver_frames(self, frames: list[P.Frame]) -> None:
+        if self._track_frames_activity(frames):
+            self._wake_idle_loop()
         for f in frames:
             self.frames += 1
             if self._acks and f.function in P.CONTROL_FUNCTIONS:
@@ -256,6 +312,7 @@ class _ZhongHongBaseClient:
                 self._acks.setdefault(ack_key, deque()).append(fut)
                 t0 = await self._send_command_frame(frame)
                 self._last_cmd_ts = self._clock()
+                self._reset_idle_backoff()
             try:
                 await asyncio.wait_for(asyncio.shield(fut), self.cfg.ack_timeout)
             except TimeoutError:
@@ -307,6 +364,7 @@ class ZhongHongClient(_ZhongHongBaseClient):
         self._writer: asyncio.StreamWriter | None = None
         self._got_bus = asyncio.Event()
         self._got_all = asyncio.Event()
+        self._wake_probe = asyncio.Event()
         self._last_sync_at: float = 0.0
         self._last_tx_at: float | None = None
         self.decoder = P.FrameReader(None)
@@ -322,15 +380,19 @@ class ZhongHongClient(_ZhongHongBaseClient):
 
     async def _write(self, data: bytes, *, clear_rx: bool = False) -> float:
         async with self._write_lock:
-            if self._writer is None:
+            writer = self._writer
+            is_closing = getattr(writer, "is_closing", None)
+            if writer is None or (callable(is_closing) and is_closing()):
                 raise ConnectionError("zhonghong gateway not connected")
             tx_gap = min(0.08, max(0.0, self.cfg.min_command_gap))
             if self._last_tx_at is not None and tx_gap > 0:
                 wait = tx_gap - (self._clock() - self._last_tx_at)
                 if wait > 0:
                     await asyncio.sleep(wait)
-            if self._writer is None:
-                raise ConnectionError("zhonghong gateway not connected")
+                    writer = self._writer
+                    is_closing = getattr(writer, "is_closing", None)
+                    if writer is None or (callable(is_closing) and is_closing()):
+                        raise ConnectionError("zhonghong gateway not connected")
             if clear_rx:
                 self._rx.clear()
             t0 = self._clock()
@@ -351,7 +413,10 @@ class ZhongHongClient(_ZhongHongBaseClient):
         self.active_gateway = cfg.gateway_addr
         self._got_bus.clear()
         self._got_all.clear()
+        self._wake_probe.clear()
         self._rx.clear()
+        self._unit_states.clear()
+        self._idle_unchanged = 0
         self._last_cmd_ts = None
         self._last_tx_at = None
         now = self._clock()
@@ -407,25 +472,33 @@ class ZhongHongClient(_ZhongHongBaseClient):
             await cancel_task(probe_task)
 
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:
+        decoder = self.decoder
+        feed = decoder.feed
+        resync = decoder.resync
+        read = reader.read
+        rx = self._rx
+        clock = self._clock
+        deliver = self._deliver
+        stall_timeout = self.cfg.stall_timeout
         try:
             while True:
-                if self.decoder.pending:
+                if decoder.pending:
                     try:
-                        chunk = await asyncio.wait_for(reader.read(READ_CHUNK), self.cfg.stall_timeout)
+                        chunk = await asyncio.wait_for(read(READ_CHUNK), stall_timeout)
                     except TimeoutError:
-                        self._deliver(self.decoder.resync())
+                        deliver(resync())
                         continue
                 else:
-                    chunk = await reader.read(READ_CHUNK)
+                    chunk = await read(READ_CHUNK)
                 if not chunk:
                     raise ConnectionResetError("gateway closed the connection")
-                self.last_rx = self._clock()
-                self._rx.set()
-                self._deliver(self.decoder.feed(chunk))
+                self.last_rx = clock()
+                rx.set()
+                deliver(feed(chunk))
         finally:
             self._got_bus.set()
             self._got_all.set()
-            self._rx.set()
+            rx.set()
 
     def _deliver(self, frames: list[P.Frame]) -> None:
         if frames:
@@ -433,22 +506,40 @@ class ZhongHongClient(_ZhongHongBaseClient):
             self.active_gateway = gw
             if self.decoder.gateway is None:
                 self.decoder.gateway = gw
+            got_bus = self._got_bus
+            got_all = self._got_all
+            need_bus = not got_bus.is_set()
+            need_all = not got_all.is_set()
+            clock = self._clock
+            fn_status = P.FN_STATUS
+            st_bus = P.ST_BUS
+            st_all = P.ST_ALL
             for f in frames:
-                if f.function == P.FN_STATUS:
-                    if f.control == P.ST_BUS:
-                        self._got_bus.set()
-                    elif f.control == P.ST_ALL:
-                        self._got_all.set()
-                        self._last_sync_at = self._clock()
+                if f.function == fn_status:
+                    if f.control == st_bus:
+                        if need_bus:
+                            got_bus.set()
+                            need_bus = False
+                    elif f.control == st_all:
+                        if need_all:
+                            got_all.set()
+                            need_all = False
+                        self._last_sync_at = clock()
         self._deliver_frames(frames)
+
+    def _wake_idle_loop(self) -> None:
+        self._wake_probe.set()
 
     async def _probe_loop(self) -> None:
         cfg = self.cfg
         while True:
+            self._wake_probe.clear()
             now = self._clock()
+            interval = self._effective_interval(cfg.probe_interval)
             since_sync = now - self._last_sync_at
-            if since_sync < cfg.probe_interval:
-                await asyncio.sleep(cfg.probe_interval - since_sync)
+            if since_sync < interval:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake_probe.wait(), interval - since_sync)
                 continue
             if self._last_cmd_ts is not None:
                 cmd_quiet = 0.35 - (now - self._last_cmd_ts)
@@ -474,14 +565,22 @@ class ZhongHongClient(_ZhongHongBaseClient):
     # -------------------------------------------------------------- sending
 
     def _has_link(self) -> bool:
-        return self._writer is not None
+        writer = self._writer
+        is_closing = getattr(writer, "is_closing", None)
+        return writer is not None and not (callable(is_closing) and is_closing())
 
     async def _send_raw(self, data: bytes) -> None:
         writer = self._writer
-        if writer is None:
+        is_closing = getattr(writer, "is_closing", None)
+        if writer is None or (callable(is_closing) and is_closing()):
             raise ConnectionError("zhonghong gateway not connected")
         writer.write(data)
-        await asyncio.wait_for(writer.drain(), self.cfg.ack_timeout)
+        try:
+            await asyncio.wait_for(writer.drain(), self.cfg.ack_timeout)
+        except (TimeoutError, OSError):
+            with contextlib.suppress(OSError, RuntimeError):
+                writer.close()
+            raise
 
     def stats(self) -> dict[str, Any]:
         return {"sessions": self.sessions, "frames": self.frames, "probes": self.probes,
@@ -490,20 +589,30 @@ class ZhongHongClient(_ZhongHongBaseClient):
 
 
 class _UdpProto(asyncio.DatagramProtocol):
-    __slots__ = ("_owner",)
+    __slots__ = ("_owner", "_transport")
 
     def __init__(self, owner: ZhongHongUdpClient) -> None:
         self._owner = owner
+        self._transport: asyncio.BaseTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self._transport = transport
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
-        self._owner._on_datagram(data)
+        if self._transport is None or self._owner._transport is self._transport:
+            self._owner._on_datagram(data)
 
     def error_received(self, exc: Exception) -> None:
-        self._owner._on_udp_error(exc)
+        if self._transport is None or self._owner._transport is self._transport:
+            self._owner._on_udp_error(exc)
 
     def connection_lost(self, exc: Exception | None) -> None:
+        if self._transport is not None and self._owner._transport is not self._transport:
+            return
         if exc is not None:
             self._owner._on_udp_error(exc)
+        elif self._owner._transport is self._transport and self._transport is not None:
+            self._owner._on_udp_error(ConnectionResetError("UDP transport closed"))
 
 
 class ZhongHongUdpClient(_ZhongHongBaseClient):
@@ -615,6 +724,8 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         self._last_cmd_ts = None
         self._last_dgram = None
         self._last_bus_dgram = None
+        self._unit_states.clear()
+        self._idle_unchanged = 0
         self.active_gateway = cfg.gateway_addr
 
         primary = cfg.gateway_addr
@@ -639,13 +750,19 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         self._awaiting_uid = False
         await self._poll_loop()
 
+    def _wake_idle_loop(self) -> None:
+        waiter = self._sleep_waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
     async def _poll_loop(self) -> None:
         cfg = self.cfg
         poll_num = 0
         while not self._stopped:
+            interval = self._effective_interval(cfg.poll_interval)
             idle = self._clock() - (self.last_rx or 0.0)
-            if idle < cfg.poll_interval:
-                await self._sleep(cfg.poll_interval - idle)
+            if idle < interval:
+                await self._sleep(interval - idle)
                 continue
             poll_num += 1
             sent = self._clock()

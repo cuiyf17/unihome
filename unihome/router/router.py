@@ -217,6 +217,7 @@ class TransportRouter:
         self._read_count: dict[str, int] = {}           # did -> routed reads (exploration)
         self._cloud_miss: dict[str, float] = {}         # did -> cloud miss hold deadline
         self._push: dict[tuple[Any, str], tuple[float, int]] = {}  # (name | kind, did) -> (last, n)
+        self._last_push_did: dict[str, float] = {}      # did -> latest push timestamp (O(1) lookup)
         self._recent_events: dict[tuple[str, int, int], tuple[float, set]] = {}
         self._guards: dict[str, dict[str, _WriteGuard]] = {}         # did -> path -> guard
         # path -> token -> (t0, threshold, did, device was healthy on the path at t0)
@@ -413,6 +414,7 @@ class TransportRouter:
             del self._all_stats_c[k]
         for kind in _ALL_KINDS:
             self._push.pop((kind, did), None)
+        self._last_push_did.pop(did, None)
         for t in self._transports:
             self._push.pop((self._names[id(t)], did), None)
         for k in [k for k in self._recent_events if k[0] == did]:
@@ -526,6 +528,7 @@ class TransportRouter:
         for k in [k for k in self._all_stats_c if k[1] in evict]:
             del self._all_stats_c[k]
         for did in evict:
+            self._last_push_did.pop(did, None)
             for kind in _ALL_KINDS:
                 self._push.pop((kind, did), None)
             for t in self._transports:
@@ -615,19 +618,6 @@ class TransportRouter:
             return BreakerState.OPEN
         if bs is BreakerState.HALF_OPEN or ts is BreakerState.HALF_OPEN:
             return BreakerState.HALF_OPEN
-        return bs
-
-    @staticmethod
-    def _eff_state(br: CircuitBreaker | None, tbr: CircuitBreaker | None) -> BreakerState:
-        bs = br.state if br is not None else BreakerState.CLOSED
-        if bs is BreakerState.OPEN:
-            return BreakerState.OPEN
-        if tbr is not None:
-            ts = tbr.state
-            if ts is BreakerState.OPEN:
-                return BreakerState.OPEN
-            if bs is BreakerState.HALF_OPEN or ts is BreakerState.HALF_OPEN:
-                return BreakerState.HALF_OPEN
         return bs
 
     def _acquire_path(self, t: Transport, did: str, _sname: str | None = None) -> tuple[bool, bool, bool]:
@@ -1535,14 +1525,6 @@ class TransportRouter:
                 return False
         return self._is_push(t)
 
-    def _is_push_source(self, kind: TransportKind) -> bool:
-        """True for a bus source that pushes: a push-capable transport of that kind, or a
-        source that is not a router path at all (BLE adapter, cloud push)."""
-        ts = self._by_kind.get(kind)
-        if not ts:
-            return True
-        return any(self._is_push(t) for t in ts)
-
     def _is_push_source_for(self, kind: TransportKind, did: str) -> bool:
         """Per-device push capability check for bus publications from ``kind``."""
         ts = self._by_kind.get(kind)
@@ -1557,6 +1539,11 @@ class TransportRouter:
         if found_reach:
             return False
         return any(self._is_push(t) for t in ts)
+
+    def has_recent_push(self, did: str) -> bool:
+        """O(1) check whether any push-capable source pushed for ``did`` within ``push_fresh_s``."""
+        ts = self._last_push_did.get(did)
+        return ts is not None and (self._clock() - ts) <= self.config.push_fresh_s
 
     def push_sources(self, did: str) -> list[TransportKind]:
         """Kinds that pushed state or events for ``did`` within ``push_fresh_s``, newest first.
@@ -1664,6 +1651,9 @@ class TransportRouter:
         p50, p99 = ps.p50() or 0.0, ps.p99() or 0.0
         # a tail that never outlasts the hedge delay would never fire a hedge either
         return p99 > c.hedge_tail_ratio * p50 and p99 > self._hedge_delay(t, did, _sname=sname) * 1000.0
+
+    def _hedge_allowed_for(self, t: Transport, did: str) -> bool:
+        return not did.startswith("blt.") and t.kind not in self.config.hedge_disabled_kinds
 
     def _may_hedge(self, t: Transport, did: str | None = None) -> bool:
         if did is not None and self._is_standby(t, did):
@@ -1977,7 +1967,7 @@ class TransportRouter:
             cands = self._explore(did, cands)
         n_cands = len(cands)
         use_snames = cands is cands_t
-        if n_cands <= 1 or not timeout_failover:
+        if n_cands <= 1 or not timeout_failover or not self._hedge_allowed_for(cands[0], did):
             hedge = False
         if hedge:
             can_hedge = False
@@ -2120,7 +2110,13 @@ class TransportRouter:
         try:
             while running:
                 done: set[asyncio.Task]
-                if hedge and len(running) == 1 and cur_has_tail and peek_hedge() is not None:
+                if (
+                    hedge
+                    and len(running) == 1
+                    and cur_has_tail
+                    and self._hedge_allowed_for(next(iter(running.values()))[0], did)
+                    and peek_hedge() is not None
+                ):
                     (only_t, _, _, _, _, _, only_sname), = running.values()
                     done, _ = await asyncio.wait(
                         running,
@@ -2234,23 +2230,161 @@ class TransportRouter:
         for k in keys:
             by_did.setdefault(k.did, {})[k] = None
         dids = list(by_did)
-        res_all = await asyncio.gather(
-            *(self._get_did(d, list(by_did[d])) for d in dids), return_exceptions=True
-        )
+
         got: dict[PropKey, PropValue] = {}
         first_err: BaseException | None = None
         failed = 0
-        for d, r in zip(dids, res_all, strict=True):
-            if isinstance(r, BaseException):
-                if isinstance(r, asyncio.CancelledError):
-                    raise r
-                failed += 1
-                first_err = first_err or r
-                for k in by_did[d]:
-                    got[k] = PropValue(key=k, value=None, code=ROUTER_ERROR)
+        fallback_dids: list[str] = []
+
+        groups: dict[int, tuple[Transport, list[tuple[str, tuple[Transport, ...], str]]]] = {}
+        for d in dids:
+            if self.config.dedup_reads and any(rk[0] == d for rk in self._reads):
+                fallback_dids.append(d)
+                continue
+            cands_t, order_t, snames_t = self._get_order_cached(d, "read")
+            if not cands_t:
+                fallback_dids.append(d)
+                continue
+            primary = cands_t[0]
+            if not getattr(primary, "multi_device_batch", False) or order_t[0][1] is not BreakerState.CLOSED:
+                fallback_dids.append(d)
+                continue
+            if (
+                len(cands_t) > 1
+                and self.config.explore_every > 0
+                and self._pins.get(d) is None
+                and (self._read_count.get(d, 0) + 1) % self.config.explore_every == 0
+            ):
+                fallback_dids.append(d)
+                continue
+            groups.setdefault(id(primary), (primary, []))[1].append((d, cands_t, snames_t[0]))
+
+        batched_groups: list[tuple[Transport, list[tuple[str, tuple[Transport, ...], str]]]] = []
+        for primary, entries in groups.values():
+            if len(entries) >= 2:
+                batched_groups.append((primary, entries))
             else:
-                for pv in r:
-                    got[pv.key] = pv
+                fallback_dids.append(entries[0][0])
+
+        async def _run_multi_batch(
+            t: Transport, entries: list[tuple[str, tuple[Transport, ...], str]]
+        ) -> list[str]:
+            batch_dids = [d for d, _, _ in entries]
+            for d in batch_dids:
+                if d in self._open_batch or d in self._last_batch:
+                    await self._wait_writes(d)
+            sn0 = entries[0][2]
+            tbr, _ = self._peek_tbreaker(t, sn0)
+            t_probe = False
+            if tbr is not None:
+                t_ok, t_probe = tbr.acquire_slot()
+                if not t_ok:
+                    return batch_dids
+            group_keys = [k for d in batch_dids for k in by_did[d]]
+            to = self.config.timeout_for(t.kind)
+            t0 = self._clock()
+            try:
+                if to is not None:
+                    async with asyncio.timeout(to):
+                        res = await t.get_props(group_keys)
+                else:
+                    res = await t.get_props(group_keys)
+            except asyncio.CancelledError:
+                if tbr is not None:
+                    tbr.release(t_probe)
+                raise
+            except Exception as exc:
+                if tbr is not None:
+                    tbr.release(t_probe)
+                _LOG.debug("multi-DID batch get_props via %s failed (%s); falling back per-DID",
+                           self.name_of(t), type(exc).__name__)
+                return batch_dids
+
+            now = self._clock()
+            ms = (now - t0) * 1000.0
+            if tbr is not None:
+                tbr.record_success()
+            by_res: dict[str, list[PropValue]] = {}
+            for pv in res:
+                by_res.setdefault(pv.key.did, []).append(pv)
+
+            pop_rtt = self._pop_rtt_fns.get(id(t))
+            retry_dids: list[str] = []
+            for d, cands_t, sname_d in entries:
+                d_keys = list(by_did[d])
+                d_out = _align(d_keys, by_res.get(d, ()), t.kind)
+                if len(cands_t) > 1 and any(pv.code != 0 for pv in d_out):
+                    retry_dids.append(d)
+                    continue
+                self._touch_did(d)
+                rc = self._read_count.get(d, 0) + 1
+                self._read_count[d] = rc
+                if len(self._read_count) > 65536:
+                    self._read_count.clear()
+                br = self._breaker(t, d, sname_d)
+                recovered = br.state is not BreakerState.CLOSED
+                br.record_success()
+                if recovered:
+                    self._clear_demotion(t, d)
+                    self._bump_did(d)
+                end_sname = self._end_name(t, sname_d)
+                wire_ms = pop_rtt(d) if pop_rtt is not None else None
+                did_ms = wire_ms if wire_ms is not None else ms
+                is_ram_cache = pop_rtt is not None and wire_ms is None and self._is_push_for(t, d)
+                s_path, s_name, s_op, s_nop = self._all_stats(t, d, "read", end_sname)
+                s_path.ok += 1
+                s_name.ok += 1
+                s_op.ok += 1
+                s_op.add_outcome(True, now)
+                s_nop.ok += 1
+                if not is_ram_cache:
+                    s_path.add_latency(did_ms, now)
+                    s_name.add_latency(did_ms, now)
+                    s_op.add_latency(did_ms, now)
+                    s_nop.add_latency(did_ms, now)
+                if self._guards and d in self._guards:
+                    for pv in d_out:
+                        if pv.code == 0:
+                            self._guard_seen(pv, seen_at=t0)
+                    g = self._guards.get(d, {}).get(self.name_of(t))
+                    if g is not None and not is_ram_cache:
+                        self._end_guard(g)
+                if self.config.write_noop_window > 0:
+                    for pv in d_out:
+                        if pv.code == 0:
+                            cur = self._confirmed.get(pv.key)
+                            pushed = self._push.get((pv.source, d)) if pv.source is not None else None
+                            if cur is not None and cur[1] >= t0:
+                                continue
+                            if pushed is not None and pushed[0] >= t0:
+                                continue
+                            self._note_confirmed(pv.key, pv.value, pv.source)
+                for pv in d_out:
+                    got[pv.key] = _clone_pv(pv)
+            return retry_dids
+
+        if batched_groups:
+            batch_retries = await asyncio.gather(
+                *(_run_multi_batch(t, entries) for t, entries in batched_groups)
+            )
+            for rlist in batch_retries:
+                fallback_dids.extend(rlist)
+
+        if fallback_dids:
+            res_all = await asyncio.gather(
+                *(self._get_did(d, list(by_did[d])) for d in fallback_dids), return_exceptions=True
+            )
+            for d, r in zip(fallback_dids, res_all, strict=True):
+                if isinstance(r, BaseException):
+                    if isinstance(r, asyncio.CancelledError):
+                        raise r
+                    failed += 1
+                    first_err = first_err or r
+                    for k in by_did[d]:
+                        got[k] = PropValue(key=k, value=None, code=ROUTER_ERROR)
+                else:
+                    for pv in r:
+                        got[pv.key] = pv
         if first_err is not None and failed == len(dids):
             raise first_err
         if len(got) == len(keys):
@@ -3012,10 +3146,14 @@ class TransportRouter:
         if rks:
             for rk in rks:
                 self._reads.pop(rk, None)
+        self._last_push_did[did] = now
         self._touch_did(did)
         if len(push) > 65536:          # bound memory: drop the oldest half
             for key, _ in sorted(push.items(), key=lambda kv: kv[1][0])[:32768]:
                 del push[key]
+        if len(self._last_push_did) > 65536:
+            for d_old, _ in sorted(self._last_push_did.items(), key=lambda kv: kv[1])[:32768]:
+                del self._last_push_did[d_old]
         return now
 
     def _note_confirmed(self, key: PropKey, value: Any, source: TransportKind | None) -> None:
@@ -3293,6 +3431,7 @@ class TransportRouter:
                 to, to_src = self._timeout_src(t, did, op, has_next, sname)
                 hedge = (self._hedge_delay(t, did, op, _sname=sname)
                          if op == "read" and c.hedge_reads and has_next
+                         and self._hedge_allowed_for(t, did)
                          and self._may_hedge(order[rank + 1][0], did) and self._has_tail(t, did, _sname=sname)
                          else None)
                 fr = self._fail_rate(t, did, op, sname)

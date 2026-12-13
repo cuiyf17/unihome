@@ -19,6 +19,7 @@ import colorsys
 import hmac
 import math
 import struct
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
@@ -142,11 +143,23 @@ def _get_ccm(key: bytes, tag_length: int) -> Any:
 
 # ---- crypto primitives ------------------------------------------------------
 
-@lru_cache(maxsize=64)
-def _ecb_encryptor(key: bytes) -> Any:
-    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+_ECB_TLS = threading.local()
 
-    return Cipher(_get_aes_alg(key), modes.ECB()).encryptor()
+
+def _ecb_encryptor(key: bytes) -> Any:
+    cache: dict[bytes, Any] | None = getattr(_ECB_TLS, "cache", None)
+    if cache is None:
+        cache = {}
+        _ECB_TLS.cache = cache
+    enc = cache.get(key)
+    if enc is None:
+        from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
+        if len(cache) >= 64:
+            cache.pop(next(iter(cache)))
+        enc = Cipher(_get_aes_alg(key), modes.ECB()).encryptor()
+        cache[key] = enc
+    return enc
 
 
 def aes_ecb(key: bytes, block: bytes) -> bytes:
@@ -1137,6 +1150,7 @@ class MeshDecoder:
         "_ack_indications",
         "_app_ccm",
         "_beacon_key",
+        "_last_dedup_hit",
         "_net_ccm",
         "_net_dedup",
         "_net_k2",
@@ -1200,12 +1214,24 @@ class MeshDecoder:
         }
         self._replay: dict[int, tuple[int, int, int]] = {}
         self._net_dedup: dict[tuple[int, int, int, bytes], None] = {}
-        self._raw_pdu_dedup: dict[bytes, None] = {}
+        self._raw_pdu_dedup: dict[bytes, tuple[int, int]] = {}
+        self._last_dedup_hit: tuple[int, int] | None = None
         self._segs: dict[tuple[int, int], _Seg] = {}
         self._tx_segs: dict[tuple[int, int], _TxSegSession] = {}
         self._recent_ind_acks: dict[tuple[int, int, int], tuple[bytes, float]] = {}
         self._pending_seg_acks: deque[bytes] = deque(maxlen=64)
         self.stats = {"pdus": 0, "undecryptable": 0, "replayed": 0}
+
+    def has_pending_segment_acks(self) -> bool:
+        """Return True when queued Segment Acks/retransmits or due partial RX acks exist."""
+        if self._pending_seg_acks:
+            return True
+        if self._segs:
+            now = time.monotonic()
+            for seg in self._segs.values():
+                if (now - seg.created_at) >= _SEG_PARTIAL_ACK_AFTER_S:
+                    return True
+        return False
 
     def pop_pending_segment_acks(self) -> list[bytes]:
         """Drain queued inbound Segment Acks and selective TX segment retransmits."""
@@ -1240,6 +1266,7 @@ class MeshDecoder:
         if info is not None and info["iv_index"] >= self.iv_index:
             if info["iv_index"] > self.iv_index:
                 self._raw_pdu_dedup.clear()
+                self._net_dedup.clear()
             self.iv_index = info["iv_index"]
         return info
 
@@ -1400,19 +1427,19 @@ class MeshDecoder:
         return pdus, used
 
     def ingest_network_pdu(self, pdu: bytes) -> list[MeshMessage]:
+        self._last_dedup_hit = None
         self.stats["pdus"] += 1
         if len(pdu) < 14 or (pdu[0] & 0x7F) != (self._net_k2[0] & 0x7F):
             self.stats["undecryptable"] += 1
             return []
         raw_key = bytes(pdu)
-        if raw_key in self._raw_pdu_dedup:
+        hit = self._raw_pdu_dedup.get(raw_key)
+        if hit is not None:
             del self._raw_pdu_dedup[raw_key]
-            self._raw_pdu_dedup[raw_key] = None
+            self._raw_pdu_dedup[raw_key] = hit
+            self._last_dedup_hit = hit
             self.stats["replayed"] += 1
             return []
-        if len(self._raw_pdu_dedup) >= 512:
-            self._raw_pdu_dedup.pop(next(iter(self._raw_pdu_dedup)))
-        self._raw_pdu_dedup[raw_key] = None
         n = decrypt_network_pdu(
             raw_key,
             self.net_key,
@@ -1424,6 +1451,9 @@ class MeshDecoder:
         if n is None:
             self.stats["undecryptable"] += 1
             return []
+        if len(self._raw_pdu_dedup) >= 512:
+            self._raw_pdu_dedup.pop(next(iter(self._raw_pdu_dedup)))
+        self._raw_pdu_dedup[raw_key] = (n.src, n.ttl)
         if not n.transport_pdu or n.src == self.own_address:
             return []
         dedup_key = (n.iv_index, n.seq, n.src, n.transport_pdu)
