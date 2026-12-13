@@ -18,6 +18,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
@@ -451,9 +452,12 @@ class AiManager:
                 if info is None or spec is None:
                     continue
                 name, room = name_and_room(did, info, _dev_reg=dev_reg, _area_reg=area_reg)
-                devices.append(
-                    device_from_spec(did, name, spec, room=room or "", state=state_fn(did))
-                )
+                ai_dev = device_from_spec(did, name, spec, room=room or "", state=state_fn(did))
+                # 用户为这台设备打开了「允许语音直接控制」开关 → 目录里不再标风险，
+                # 计划里的 needs_confirm 随之变 False，语音可以一步执行（补丁 0008）
+                if ai_dev.risk is not None and _ai_direct_on(self.hass, did):
+                    ai_dev = replace(ai_dev, risk=None)
+                devices.append(ai_dev)
         self._cat = build_catalog(devices)
         self._cat_at = now
         self._cat_dirty = False
@@ -916,6 +920,10 @@ class AiManager:
                         display_name,
                     )
                     cache[did] = (spec, display_name, risk)
+            # 用户为某台设备打开了「允许语音直接控制」开关时，就不再把它当成高风险设备：
+            # 约定 input_boolean.ai_direct_<did>（did 里的点/冒号写成下划线）
+            if risk is not None and _ai_direct_on(self.hass, did):
+                risk = None
             out.append({
                 "did": did,
                 "name": display_name,
@@ -934,3 +942,15 @@ def attach(hass: HomeAssistant, rt: Any) -> AiManager:
 
 
 __all__ = ["PRIVACY", "AiError", "AiManager", "RuleError", "ai_options", "attach"]
+
+def _ai_direct_on(hass: Any, did: str) -> bool:
+    """是否允许这台设备绕过「风险确认」直接执行（由 input_boolean 开关控制）。"""
+    if hass is None:
+        return False
+    name = str(did).strip().lower()
+    slug = "".join(ch if ch.isalnum() else "_" for ch in name).strip("_")
+    for cand in (f"input_boolean.ai_direct_{name}", f"input_boolean.ai_direct_{slug}"):
+        state = hass.states.get(cand)
+        if state is not None:
+            return state.state == "on"
+    return False
