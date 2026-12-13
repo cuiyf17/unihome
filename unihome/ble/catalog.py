@@ -65,6 +65,8 @@ ATTR_KEYS: dict[str, str] = {
     "lock_action": "lock_action",
     "lock_method": "lock_method",
     "lock_key_id": "lock_key_id",
+    "no_one_duration": "no_one_minutes",
+    "has_someone_duration": "has_someone_minutes",
 }
 # upstream convention is "on = unlocked"; the virtual spec says "locked"
 INVERTED = {"lock"}
@@ -234,6 +236,14 @@ def decode_convs(convs: tuple[_cat.Conv, ...], data: bytes) -> list[Reading]:
                     and "motion" not in seen:
                 seen.add("motion")
                 out.append(Reading("motion", False, "prop"))
+            elif key == "no_one_minutes" and isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and value > 0 and "motion" not in seen:
+                seen.add("motion")
+                out.append(Reading("motion", False, "prop"))
+            elif key == "has_someone_minutes" and isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and value > 0 and "motion" not in seen:
+                seen.add("motion")
+                out.append(Reading("motion", True, "prop"))
     return out
 
 

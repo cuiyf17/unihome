@@ -1501,11 +1501,17 @@ class EntityManager:
                 if not descs and ble_descs:
                     descs = [copy.copy(d) for d in ble_descs]
                 elif ble_descs:
+                    spec = self.rt.hub.spec_for(did)
                     seen_keys = {d.key for d in descs}
                     existing_dc = {
                         (d.platform, getattr(d, "device_class", None))
                         for d in descs
                         if getattr(d, "device_class", None) in _BLE_DEDUP_DCS
+                    }
+                    existing_props = {
+                        (r.siid, r.piid)
+                        for d in descs
+                        for r in (getattr(d, "props", None) or {}).values()
                     }
                     for bd in ble_descs:
                         if bd.key in seen_keys:
@@ -1513,8 +1519,23 @@ class EntityManager:
                         dc = getattr(bd, "device_class", None)
                         if dc in _BLE_DEDUP_DCS and (bd.platform, dc) in existing_dc:
                             continue
+                        bd_refs = tuple((getattr(bd, "props", None) or {}).values())
+                        if spec is not None and bd_refs:
+                            spec_props = [spec.prop(r.siid, r.piid) for r in bd_refs]
+                            if all(sp is not None for sp in spec_props):
+                                if any((r.siid, r.piid) in existing_props for r in bd_refs):
+                                    continue
+                                if all(
+                                    not sp.readable and not sp.notifiable and not sp.writable
+                                    for sp in spec_props
+                                ):
+                                    continue
                         descs.append(copy.copy(bd))
                         seen_keys.add(bd.key)
+                        if dc in _BLE_DEDUP_DCS:
+                            existing_dc.add((bd.platform, dc))
+                        for r in bd_refs:
+                            existing_props.add((r.siid, r.piid))
 
             if is_ir_remote_model(model) and not any(d.platform == Platform.REMOTE for d in descs):
                 descs.insert(0, ir_remote_desc(info.name or "IR Remote"))

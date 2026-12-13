@@ -17,7 +17,9 @@ Properties (service id, property id)::
                     14 tamper, 15 door_stuck, 16 knock
     5 misc        : 1 no_motion_seconds, 2 consumable %, 3 light_raw, 4 rssi,
                     5 occupancy_zones_mask, 6 occupancy_distance_m,
-                    7 lock_action, 8 lock_method, 9 lock_key_id
+                    7 lock_action, 8 lock_method, 9 lock_key_id,
+                    10 no_one_minutes, 11 has_someone_minutes,
+                    12 occupancy_close_range_mask
 
 Events (service id, event id; args are ``{"piid": n, "value": v}``)::
 
@@ -76,6 +78,9 @@ PROPS: dict[str, tuple[int, int]] = {
     "lock_action": (5, 7),
     "lock_method": (5, 8),
     "lock_key_id": (5, 9),
+    "no_one_minutes": (5, 10),
+    "has_someone_minutes": (5, 11),
+    "occupancy_close_range_mask": (5, 12),
 }
 
 EVENTS: dict[str, tuple[int, int]] = {
@@ -148,7 +153,6 @@ _BOOL_KEYS: dict[int, str] = {
     0x1016: "gas",
     0x1018: "bright",
     0x483C: "motion",
-    0x5412: "occupancy_close_range",
     0x5413: "occupancy_close_range",
     0x4A01: "motion",
 }
@@ -330,6 +334,38 @@ def _dec_radar_484e(eid: int, d: bytes, n: int) -> list[Reading]:
         if math.isfinite(dist_m) and 0.0 < dist_m <= 10.0:
             out.append(Reading("occupancy_distance_m", dist_m, "prop"))
     return out
+
+
+def _dec_motion_off(eid: int, d: bytes, n: int) -> list[Reading]:
+    return [_R_MOTION_F]
+
+
+def _dec_no_one_min(eid: int, d: bytes, n: int) -> list[Reading]:
+    if n < 1:
+        return []
+    mins = d[0]
+    if mins > 0:
+        return [Reading("no_one_minutes", mins, "prop"), _R_MOTION_F]
+    return [Reading("no_one_minutes", 0, "prop")]
+
+
+def _dec_has_someone_min(eid: int, d: bytes, n: int) -> list[Reading]:
+    if n < 1:
+        return []
+    mins = d[0]
+    if mins > 0:
+        return [Reading("has_someone_minutes", mins, "prop"), _R_MOTION_T]
+    return [Reading("has_someone_minutes", 0, "prop")]
+
+
+def _dec_occ_close_5412(eid: int, d: bytes, n: int) -> list[Reading]:
+    if n < 1:
+        return []
+    mask = d[0]
+    return [
+        _BOOL_READINGS["occupancy_close_range"][1 if mask else 0],
+        Reading("occupancy_close_range_mask", mask, "prop"),
+    ]
 
 
 def _dec_co2(eid: int, d: bytes, n: int) -> list[Reading]:
@@ -526,6 +562,7 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x1013: _dec_consumable,
     0x1017: _dec_no_motion_u32,
     0x1019: _dec_door_1019,
+    0x101B: _dec_motion_off,
     0x3003: _dec_action,
     0x4802: _dec_humi_flex,
     0x4803: _dec_battery,
@@ -533,6 +570,10 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x480C: _dec_door_480c,
     0x4818: _dec_no_motion_4818,
     0x484E: _dec_radar_484e,
+    0x484F: _dec_no_one_min,
+    0x4850: _dec_has_someone_min,
+    0x4851: _dec_has_someone_min,
+    0x4852: _dec_no_one_min,
     0x4A08: _dec_motion_lux_4a08,
     0x4A0C: _dec_button_nibble,
     0x4A0D: _dec_button_nibble,
@@ -550,6 +591,7 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x4E16: _dec_motion_4e16,
     0x4E17: _dec_motion_4e17,
     0x5003: _dec_battery,
+    0x5412: _dec_occ_close_5412,
     0x560C: _dec_button_nibble,
     0x560D: _dec_button_nibble,
     0x560E: _dec_button_nibble,

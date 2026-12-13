@@ -5,6 +5,15 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.3] - 2026-12-14
+
+### Added
+- **Device Card Status & Activity Log (`custom_components/unihome/frontend/device-view.js`)**: Show live actual switch/operating states (on/off, brightness/color temp, climate/water-heater modes, cover position, lock state, light-group member states, and `<time>` last-changed timestamps) at the top of the `Status & Logs` (`状态与日志`) tab, add last-changed timestamps to `binary_sensor` tiles, and add a lazy-loaded HA Recorder activity log timeline (`logbook/get_events` with `history/history_during_period` fallback, `24h`/`7d` range switch, manual refresh, trigger source attribution, and expandable list).
+
+### Fixed
+- **Linptech ES2/ES3 & MiBeacon v5 Occupancy Real-Time Sync (`unihome/ble/objects.py`, `catalog.py`, `adapter.py`, `core/hub.py`, `transports/xiaomihub/link/transport.py`)**: Add MiBeacon v5 occupancy object decoders (`0x101B` motion-off, `0x484F`/`0x4852` no-one duration with occupancy self-heal, `0x4850`/`0x4851` has-someone duration with occupancy self-heal, `0x5412` close-range presence bool + bitmask) and `no_one_minutes`/`has_someone_minutes`/`occupancy_close_range_mask` virtual properties; tag passive BLE virtual updates with `origin="ble_virtual"` and normalize ESPHome proxy passive BLE source to `TransportKind.BLE` so `UniHomeHub` bridges virtual BLE updates without cross-origin dedup poisoning; auto-refresh stale/missing bindkeys and `ble_*` DIDs in `BleAdapter`; decode raw `siid == 0` MiBeacon EID hex payloads in `xiaomihub` link transport; convert seconds↔minutes on duration bridging, sort virtual replays so bitmask values win over collapsed booleans, and gate `customized-property-1` bridging to occupancy specs.
+- **Duplicate BLE Catalog Entity Cleanup (`custom_components/unihome/entity.py`)**: Deduplicate BLE catalog overlay entity descriptions in `_raw_descriptions` when their `(siid, piid)` already exists in the MIoT spec (either already claimed by a MIoT description or having empty `access`, such as GATT-only `3.1 led`).
+
 ## [0.4.2] - 2026-12-13
 
 ### Added

@@ -190,6 +190,14 @@ const L = {
     lg_return_editor: "返回灯组管理",
     lg_return_missing: "原灯组已不存在或无权限访问",
     lg_selected_other: "已选成员（当前筛选外或未在候选列表）",
+    cur_state_title: "当前开关与运行状态",
+    log_title: "状态变更日志",
+    log_empty_24h: "近 24 小时暂无状态变更记录",
+    log_empty_7d: "近 7 天暂无状态变更记录",
+    log_refresh: "刷新日志",
+    log_more: "展开更多",
+    log_less: "收起",
+    changed_at: "变更于",
   },
   en: {
     tab_control: "Control",
@@ -377,6 +385,14 @@ const L = {
     lg_return_editor: "Back to Group Manager",
     lg_return_missing: "Original light group no longer exists or is inaccessible",
     lg_selected_other: "Selected members (outside current filter or candidate list)",
+    cur_state_title: "Current Switch & Operating State",
+    log_title: "Activity Log",
+    log_empty_24h: "No state changes in the last 24h",
+    log_empty_7d: "No state changes in the last 7 days",
+    log_refresh: "Refresh logs",
+    log_more: "Show more",
+    log_less: "Show less",
+    changed_at: "Changed",
   },
 };
 
@@ -778,6 +794,26 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .dev-presets.ctr{justify-content:center}
 .mi-copy-btn{min-height:24px;padding:2px 8px;font-size:11.5px;text-transform:none;letter-spacing:0}
 .f1{flex:1}
+.ios-ic.on{background:color-mix(in oklab,var(--dlg-acc) 20%,transparent);color:var(--dlg-acc)}
+.bento-sub{font-size:11px;color:var(--uh-sec);margin-top:-2px}
+.dev-log-hd{flex-wrap:wrap;gap:6px}
+.dev-log-acts{margin-inline-start:auto;display:inline-flex;align-items:center;gap:6px}
+.dev-log-list{list-style:none;margin:0;padding:0}
+.dev-log-item{display:flex;align-items:flex-start;gap:10px;padding:10px 16px;border-top:1px solid color-mix(in oklab,var(--uh-div) 84%,transparent)}
+.dev-log-item:first-child{border-top:0}
+.dev-log-dot{width:8px;height:8px;border-radius:50%;margin-top:6px;flex:none;background:color-mix(in oklab,var(--uh-sec) 45%,transparent)}
+.dev-log-dot.ok{background:var(--uh-ok,#10b981)}
+.dev-log-dot.warn{background:var(--uh-warn,#f59e0b)}
+.dev-log-dot.err{background:var(--uh-err,#ef4444)}
+.dev-log-main{flex:1;min-inline-size:0;display:grid;gap:2px}
+.dev-log-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px}
+.dev-log-top b{font-weight:550;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-log-src{font-size:11.5px;color:var(--uh-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-log-time{flex:none;font-size:11.5px;color:var(--uh-sec);white-space:nowrap;margin-top:2px}
+.dev-log-foot{padding:8px 16px 12px;border-top:1px solid color-mix(in oklab,var(--uh-div) 84%,transparent);display:flex;justify-content:center}
+.dev-log-empty{padding:16px;text-align:center;font-size:12.5px;color:var(--uh-sec)}
+.dev-log-shimmer{padding:12px 16px;display:grid;gap:8px}
+.dev-log-shimmer i{display:block;height:14px;border-radius:6px;background:linear-gradient(90deg,color-mix(in oklab,var(--uh-sec) 8%,transparent) 25%,color-mix(in oklab,var(--uh-sec) 15%,transparent) 50%,color-mix(in oklab,var(--uh-sec) 8%,transparent) 75%);background-size:200% 100%;animation:htShimmer 1.3s infinite linear}
 @media (max-width:600px){
   dialog.dev-dlg{width:100%;max-width:100%;height:85vh;height:85dvh;max-height:92vh;max-height:92dvh;margin:auto 0 0;border-radius:24px 24px 0 0}
   dialog.dev-dlg[open]{animation:none}
@@ -796,9 +832,10 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
   .lg-pick-row .lg-set-btn{margin-inline-start:auto}
 }
 @media (pointer:coarse){.mi-seg-btn{min-height:38px;padding:7px 14px}}
-@media (prefers-reduced-motion:reduce){dialog.dev-dlg[open],.mi-lamp-orb,.mi-curt-l,.mi-curt-r{transition:none !important;animation:none !important}}
+@media (prefers-reduced-motion:reduce){dialog.dev-dlg[open],.mi-lamp-orb,.mi-curt-l,.mi-curt-r,.dev-log-shimmer i,.ht-shimmer{transition:none !important;animation:none !important}}
 @media (forced-colors:active){
   dialog.dev-dlg,.mi-stage,.ios-group,.bento-tile,.dev-fold{border:1.5px solid CanvasText}
+  .dev-log-dot{border:1px solid CanvasText}
   .dev-tabs [role="tab"][aria-selected="true"]{color:Highlight}
   .dev-tabs [role="tab"][aria-selected="true"]::after{border-block-end:3px solid Highlight}
 }
@@ -2388,6 +2425,448 @@ function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, is
   return { html: `${heroHtml}${chartHtml}`, usedEnts };
 }
 
+const _STATELESS_CTL_PLATFORMS = new Set(["button", "scene", "remote", "notify"]);
+const _LOG_SKIP_DCS = new Set([
+  "temperature", "humidity", "power", "energy", "voltage", "current",
+  "illuminance", "battery", "signal_strength", "pm25", "pm10",
+  "carbon_dioxide", "volatile_organic_compounds", "atmospheric_pressure",
+  "data_rate", "data_size", "duration",
+]);
+const _LOG_CACHE = new Map();
+const _LOG_INFLIGHT = new Map();
+const _LOG_MAX = 32;
+const _LOG_TTL_MS = 30_000;
+
+function _logCacheSet(key, val) {
+  if (_LOG_CACHE.has(key)) _LOG_CACHE.delete(key);
+  else if (_LOG_CACHE.size >= _LOG_MAX) _LOG_CACHE.delete(_LOG_CACHE.keys().next().value);
+  _LOG_CACHE.set(key, val);
+}
+
+function _clearDevLogCache(did) {
+  if (!did) return;
+  const pfx = `${did}:`;
+  for (const k of [..._LOG_CACHE.keys()]) if (k.startsWith(pfx)) _LOG_CACHE.delete(k);
+}
+
+function _fmtControlStatusMeta(dev, e, panel, s, isZh) {
+  const ss = entState(panel, e);
+  const sa = ss.attributes || {};
+  const raw = ss.state !== "unknown" && ss.state !== "unavailable"
+    ? ss.state
+    : (e.cur_val != null ? String(e.cur_val) : ss.state);
+  const rawLow = String(raw ?? "").trim().toLowerCase();
+  const isUnavail = rawLow === "unavailable" || rawLow === "unknown" || rawLow === "";
+  const pf = e.platform;
+  let stateText;
+  if (pf === "switch" || pf === "light" || pf === "fan" || pf === "humidifier") {
+    stateText = rawLow === "on" ? s.power_on : (rawLow === "off" ? s.power_off : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+  } else if (pf === "climate") {
+    stateText = rawLow === "off" ? s.power_off : fmtHvacMode(raw, isZh);
+  } else if (pf === "water_heater") {
+    stateText = rawLow === "off" ? s.power_off : fmtWhMode(raw, isZh);
+  } else if (pf === "cover") {
+    stateText = rawLow === "open" ? (isZh ? "已打开" : "Open") : (rawLow === "closed" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+  } else if (pf === "lock") {
+    stateText = rawLow === "locked" ? (isZh ? "已上锁" : "Locked") : (rawLow === "unlocked" ? (isZh ? "已解锁" : "Unlocked") : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+  } else {
+    stateText = fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id);
+    const rawUnit = sa.unit_of_measurement || e.unit || "";
+    const u = hasValState(raw) ? fmtUnit(rawUnit, isZh) : "";
+    if (u && !String(stateText).trim().endsWith(u)) stateText = `${stateText} ${u}`;
+  }
+
+  const isOn = !isUnavail && (
+    pf === "climate" || pf === "water_heater"
+      ? rawLow !== "off"
+      : (pf === "lock" ? rawLow === "unlocked" : ACTIVE_ST.has(rawLow))
+  );
+  let pillCls = "";
+  if (rawLow === "unavailable" || rawLow === "triggered") pillCls = "err";
+  else if (pf === "lock") pillCls = rawLow === "locked" ? "ok" : (rawLow === "unlocked" ? "warn" : "");
+  else if (isOn) pillCls = "ok";
+
+  const metaParts = [];
+  if (pf === "light" && rawLow === "on") {
+    if (sa.brightness != null && Number.isFinite(Number(sa.brightness))) {
+      metaParts.push(`${Math.max(1, Math.min(100, Math.round((Number(sa.brightness) / 255) * 100)))}%`);
+    }
+    if (sa.color_temp_kelvin != null && Number.isFinite(Number(sa.color_temp_kelvin))) {
+      metaParts.push(`${Math.round(Number(sa.color_temp_kelvin))}K`);
+    }
+    if (sa.effect && String(sa.effect).toLowerCase() !== "none") {
+      metaParts.push(fmtState(sa.effect, isZh, null, panel, e.entity_id));
+    }
+  } else if (pf === "climate") {
+    if (rawLow !== "off" && sa.temperature != null && Number.isFinite(Number(sa.temperature))) {
+      metaParts.push(`${isZh ? "目标" : "Target"} ${sa.temperature}°C`);
+    }
+    if (sa.current_temperature != null && Number.isFinite(Number(sa.current_temperature))) {
+      metaParts.push(`${isZh ? "室温" : "Indoor"} ${sa.current_temperature}°C`);
+    }
+    if (rawLow !== "off" && sa.fan_mode) metaParts.push(fmtFanMode(sa.fan_mode, isZh, panel, e.entity_id));
+  } else if (pf === "water_heater") {
+    if (rawLow !== "off" && sa.temperature != null && Number.isFinite(Number(sa.temperature))) {
+      metaParts.push(`${isZh ? "目标" : "Target"} ${sa.temperature}°C`);
+    }
+    if (sa.current_temperature != null && Number.isFinite(Number(sa.current_temperature))) {
+      metaParts.push(`${isZh ? "水温" : "Water"} ${sa.current_temperature}°C`);
+    }
+  } else if (pf === "cover" && sa.current_position != null && Number.isFinite(Number(sa.current_position))) {
+    metaParts.push(`${Math.round(Number(sa.current_position))}%`);
+  } else if (pf === "fan" && rawLow === "on") {
+    if (sa.percentage != null && Number.isFinite(Number(sa.percentage))) metaParts.push(`${Math.round(Number(sa.percentage))}%`);
+    if (sa.preset_mode) metaParts.push(fmtPresetMode(sa.preset_mode, isZh, panel, e.entity_id));
+  } else if (pf === "humidifier" && rawLow === "on") {
+    if (sa.humidity != null && Number.isFinite(Number(sa.humidity))) metaParts.push(`${isZh ? "目标" : "Target"} ${Math.round(Number(sa.humidity))}%`);
+    if (sa.current_humidity != null && Number.isFinite(Number(sa.current_humidity))) metaParts.push(`${isZh ? "当前" : "Now"} ${Math.round(Number(sa.current_humidity))}%`);
+  } else if (pf === "media_player" && !["off", "unavailable", "unknown", ""].includes(rawLow)) {
+    if (sa.volume_level != null && Number.isFinite(Number(sa.volume_level))) {
+      metaParts.push(`${s.volume} ${Math.round(Number(sa.volume_level) * 100)}%`);
+    }
+  }
+
+  if (dev && (dev.protocol === "light_group" || (Array.isArray(dev.light_group_entities) && dev.light_group_entities.length)) && Array.isArray(dev.light_group_entities)) {
+    const hs = panel?._hass?.states || {};
+    let onCnt = 0;
+    for (const mid of dev.light_group_entities) {
+      if (String(hs[mid]?.state || "").toLowerCase() === "on") onCnt++;
+    }
+    metaParts.push(`${onCnt}/${dev.light_group_entities.length} ${isZh ? "成员开启" : "members on"}`);
+  }
+
+  const tsRaw = ss.last_changed || ss.last_updated || "";
+  const changedStr = tsRaw ? fmtEventTime(tsRaw, isZh) : "";
+  const fullTs = tsRaw ? fmtLocalFullTime(tsRaw) : "";
+  return { raw, stateText, isOn, pillCls, metaParts, tsRaw, changedStr, fullTs };
+}
+
+function _renderControlStatusSection(dev, statusEnts, panel, s, esc, icon, isZh) {
+  if (!statusEnts.length) return "";
+  const rows = statusEnts.map((e) => {
+    const info = _fmtControlStatusMeta(dev, e, panel, s, isZh);
+    const subBits = info.metaParts.map((m) => `<span>${esc(m)}</span>`);
+    if (info.changedStr) {
+      subBits.push(`<time datetime="${esc(info.tsRaw)}"${info.fullTs ? ` title="${esc(info.fullTs)}"` : ""}>${esc(s.changed_at)} ${esc(info.changedStr)}</time>`);
+    }
+    return `<div class="ios-row"><div class="ios-row-top">
+      <div class="ios-ic ${info.isOn ? "on" : ""}">${icon(entIcon(e), 16)}</div>
+      <div class="ios-info"><b title="${esc(e.name || e.entity_id || "")}">${esc(cleanEntName(e, isZh, dev.name))}</b>${subBits.length ? `<small>${subBits.join("<span>·</span>")}</small>` : ""}</div>
+      <span class="pill ${info.pillCls}"><span class="dot" aria-hidden="true"></span>${esc(info.stateText)}</span>
+      ${haInfoBtn(e, esc, icon, s)}
+    </div></div>`;
+  });
+
+  if (Array.isArray(dev?.light_group_entities) && dev.light_group_entities.length) {
+    const hs = panel?._hass?.states || {};
+    for (const rawEid of dev.light_group_entities) {
+      const eid = String(rawEid || "").trim();
+      if (!eid) continue;
+      const st = hs[eid] || hs[eid.toLowerCase()] || { state: "unknown", attributes: {} };
+      const ref = resolveLightGroupMember(panel, eid);
+      const lbl = _formatMemberLabel(ref, st, eid, isZh);
+      const low = String(st.state || "unknown").toLowerCase();
+      const on = low === "on";
+      const unavail = low === "unavailable" || low === "unknown";
+      const stTxt = on ? s.power_on : (low === "off" ? s.power_off : fmtState(low, isZh, null, panel, eid));
+      const pCls = on ? "ok" : (low === "unavailable" ? "err" : "");
+      const tsRaw = st.last_changed || st.last_updated || "";
+      const changedStr = tsRaw ? fmtEventTime(tsRaw, isZh) : "";
+      const fullTs = tsRaw ? fmtLocalFullTime(tsRaw) : "";
+      const ic = eid.startsWith("light.") ? "lightbulb-outline" : "toggle-switch";
+      rows.push(`<div class="ios-row"><div class="ios-row-top">
+        <div class="ios-ic ${on ? "on" : ""}">${icon(ic, 15)}</div>
+        <div class="ios-info"><b title="${esc(eid)}">${esc(lbl)}</b><small><code>${esc(eid)}</code>${changedStr ? `<span>·</span><time datetime="${esc(tsRaw)}"${fullTs ? ` title="${esc(fullTs)}"` : ""}>${esc(s.changed_at)} ${esc(changedStr)}</time>` : ""}</small></div>
+        <span class="pill ${pCls}${unavail ? "" : ""}"><span class="dot" aria-hidden="true"></span>${esc(stTxt)}</span>
+      </div></div>`);
+    }
+  }
+  return iosGroup(icon("toggle-switch", 15), esc(s.cur_state_title), rows.join(""));
+}
+
+function _collectDeviceLogEntities(dev, ctlEnts, sensEnts) {
+  const eids = [];
+  const byEid = new Map();
+  const addEnt = (e) => {
+    const eid = String(e?.entity_id || "").trim();
+    if (!eid || e.disabled || byEid.has(eid) || eids.length >= 24) return;
+    byEid.set(eid, e);
+    eids.push(eid);
+  };
+  for (const e of ctlEnts || []) {
+    if (!["scene", "remote", "notify"].includes(e.platform)) addEnt(e);
+  }
+  for (const e of sensEnts || []) {
+    if (e.platform === "binary_sensor" || e.platform === "event") {
+      addEnt(e);
+    } else if (e.platform === "sensor") {
+      const dc = String(e.device_class || "").toLowerCase();
+      if (isFaultEnt(e) || dc === "enum" || (!e.unit && !_LOG_SKIP_DCS.has(dc))) addEnt(e);
+    }
+  }
+  if (Array.isArray(dev?.light_group_entities)) {
+    for (const rawEid of dev.light_group_entities) {
+      if (eids.length >= 12) break;
+      const eid = String(rawEid || "").trim();
+      if (eid && !byEid.has(eid)) {
+        byEid.set(eid, { entity_id: eid, platform: eid.split(".")[0] || "light" });
+        eids.push(eid);
+      }
+    }
+  }
+  return { eids, byEid };
+}
+
+function _parseLogTsMs(v) {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return v < 1e12 ? v * 1000 : v;
+  }
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function _normLogbookRows(rawRows) {
+  const list = [];
+  for (const r of rawRows || []) {
+    if (!r || typeof r !== "object") continue;
+    const ts = _parseLogTsMs(r.when);
+    if (ts == null) continue;
+    const eid = String(r.entity_id || "").trim();
+    if (!eid) continue;
+    const evType = r.attributes?.event_type ? String(r.attributes.event_type) : "";
+    const state = r.state != null ? String(r.state) : "";
+    const msg = r.message != null ? String(r.message) : "";
+    list.push({
+      ts,
+      entity_id: eid,
+      state,
+      event_type: evType,
+      name: r.name ? String(r.name) : "",
+      message: msg,
+      context_name: r.context_name ? String(r.context_name) : "",
+      context_entity_id: r.context_entity_id ? String(r.context_entity_id) : "",
+      context_domain: r.context_domain ? String(r.context_domain) : "",
+      context_service: r.context_service ? String(r.context_service) : "",
+      context_user_id: r.context_user_id ? String(r.context_user_id) : "",
+    });
+  }
+  list.sort((a, b) => b.ts - a.ts);
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const k = `${Math.floor(item.ts / 1000)}|${item.entity_id}|${item.state}|${item.message}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
+function _normHistoryLogRows(rawObj) {
+  const list = [];
+  if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) return list;
+  for (const [eid, rows] of Object.entries(rawObj)) {
+    let prev = null;
+    for (const r of rows || []) {
+      if (!r || typeof r !== "object") continue;
+      const st = String(r.s !== undefined ? r.s : (r.state !== undefined ? r.state : "")).trim();
+      if (!st) continue;
+      const ts = _parseLogTsMs(r.lu !== undefined ? r.lu : (r.lc !== undefined ? r.lc : (r.last_changed || r.last_updated)));
+      if (ts == null) continue;
+      if (prev === st) continue;
+      prev = st;
+      list.push({ ts, entity_id: eid, state: st, event_type: "", name: "", message: "" });
+    }
+  }
+  list.sort((a, b) => b.ts - a.ts);
+  return list.slice(0, 60);
+}
+
+function _ensureDevLog(panel, did, eids, range) {
+  if (!panel || typeof panel._ws !== "function" || !eids.length) return { status: "empty", items: [] };
+  const key = `${did}:${range}:${eids.join(",")}`;
+  const cached = _LOG_CACHE.get(key);
+  if (cached && (Date.now() - cached.at) < _LOG_TTL_MS) {
+    _LOG_CACHE.delete(key);
+    _LOG_CACHE.set(key, cached);
+    return { status: "ready", items: cached.items };
+  }
+  if (_LOG_INFLIGHT.has(key)) return { status: cached ? "ready" : "loading", items: cached ? cached.items : [] };
+
+  const now = new Date();
+  const msBack = range === "7d" ? 7 * 86400e3 : 24 * 3600e3;
+  const startIso = new Date(now.getTime() - msBack).toISOString();
+  const endIso = now.toISOString();
+
+  const p = (async () => {
+    let items = null;
+    try {
+      const lbRes = await panel._ws("logbook/get_events", {
+        start_time: startIso,
+        end_time: endIso,
+        entity_ids: eids,
+      });
+      if (Array.isArray(lbRes)) items = _normLogbookRows(lbRes);
+    } catch { /* Fall back to history WS if logbook is disabled or returns error. */ }
+    if (items === null) {
+      const histRes = await panel._ws("history/history_during_period", {
+        start_time: startIso,
+        end_time: endIso,
+        entity_ids: eids,
+        include_start_time_state: false,
+        significant_changes_only: true,
+        minimal_response: true,
+        no_attributes: true,
+      }).catch(() => ({}));
+      items = _normHistoryLogRows(histRes);
+    }
+    _logCacheSet(key, { at: Date.now(), items });
+  })().catch(() => {
+    _logCacheSet(key, { at: Date.now() - (_LOG_TTL_MS - 10_000), items: [] });
+  }).finally(() => {
+    _LOG_INFLIGHT.delete(key);
+    if (panel?._s?.devDid === did && (!panel?._s?.devTab || panel._s.devTab === "sensors")) {
+      if (typeof panel._renderDlg === "function") panel._renderDlg();
+      else if (typeof panel._render === "function") panel._render(1);
+    }
+  });
+  _LOG_INFLIGHT.set(key, p);
+  return { status: cached ? "ready" : "loading", items: cached ? cached.items : [] };
+}
+
+function _fmtLogEntry(item, byEid, dev, panel, s, isZh) {
+  const eid = item.entity_id;
+  const ent = byEid.get(eid) || null;
+  const hs = panel?._hass?.states?.[eid];
+  const label = ent
+    ? cleanEntName(ent, isZh, dev?.name)
+    : (hs?.attributes?.friendly_name || item.name || eid);
+  const pf = ent?.platform || eid.split(".")[0] || "";
+  const dc = String(ent?.device_class || hs?.attributes?.device_class || "").toLowerCase();
+  const raw = String(item.state || "").trim();
+  const low = raw.toLowerCase();
+
+  let stateText = "";
+  let tone = "";
+  if (pf === "event") {
+    stateText = item.event_type ? fmtEventType(item.event_type, isZh) : (item.message || (isIsoTimestamp(raw) ? (isZh ? "已触发" : "Triggered") : fmtState(raw, isZh)));
+    tone = "ok";
+  } else if (pf === "binary_sensor") {
+    const isOn = low === "on";
+    if (dc === "occupancy" || dc === "presence" || dc === "motion") {
+      stateText = isOn ? (isZh ? "有人" : "Detected") : (low === "off" ? (isZh ? "无人" : "Clear") : fmtState(raw, isZh));
+      tone = isOn ? "ok" : "";
+    } else if (dc === "door" || dc === "window" || dc === "opening" || dc === "garage_door") {
+      stateText = isOn ? (isZh ? "已打开" : "Open") : (low === "off" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh));
+      tone = isOn ? "warn" : "";
+    } else if (dc === "moisture") {
+      stateText = isOn ? (isZh ? "漏水告警" : "Wet") : (low === "off" ? (isZh ? "正常" : "Dry") : fmtState(raw, isZh));
+      tone = isOn ? "err" : "ok";
+    } else if (dc === "smoke" || dc === "gas" || dc === "tamper" || dc === "problem") {
+      stateText = isOn ? (isZh ? "告警" : "Alert") : (low === "off" ? (isZh ? "正常" : "Normal") : fmtState(raw, isZh));
+      tone = isOn ? "err" : "ok";
+    } else if (dc === "light") {
+      stateText = isOn ? (isZh ? "有光" : "Light") : (low === "off" ? (isZh ? "无光" : "Dark") : fmtState(raw, isZh));
+      tone = isOn ? "ok" : "";
+    } else {
+      stateText = isOn ? (isZh ? "触发" : "On") : (low === "off" ? (isZh ? "恢复" : "Off") : fmtState(raw, isZh));
+      tone = isOn ? "ok" : "";
+    }
+  } else if (pf === "switch" || pf === "light" || pf === "fan" || pf === "humidifier") {
+    stateText = low === "on" ? s.power_on : (low === "off" ? s.power_off : fmtState(raw, isZh, ent?.option_labels || null, panel, eid));
+    tone = low === "on" ? "ok" : "";
+  } else if (pf === "climate") {
+    stateText = low === "off" ? s.power_off : fmtHvacMode(raw, isZh);
+    tone = low !== "off" && low !== "unavailable" && low !== "unknown" ? "ok" : "";
+  } else if (pf === "water_heater") {
+    stateText = low === "off" ? s.power_off : fmtWhMode(raw, isZh);
+    tone = low !== "off" && low !== "unavailable" && low !== "unknown" ? "ok" : "";
+  } else if (pf === "cover") {
+    stateText = low === "open" ? (isZh ? "已打开" : "Open") : (low === "closed" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh));
+    tone = low === "open" || low === "opening" ? "ok" : "";
+  } else if (pf === "lock") {
+    stateText = low === "locked" ? (isZh ? "已上锁" : "Locked") : (low === "unlocked" ? (isZh ? "已解锁" : "Unlocked") : fmtState(raw, isZh));
+    tone = low === "locked" ? "ok" : (low === "unlocked" ? "warn" : "");
+  } else if (raw) {
+    stateText = isIsoTimestamp(raw) ? fmtEventTime(raw, isZh) : fmtState(raw, isZh, ent?.option_labels || null, panel, eid);
+  } else if (item.message) {
+    stateText = item.message;
+  }
+  if (low === "unavailable") tone = "err";
+
+  let source = "";
+  if (item.context_name) {
+    source = item.context_name;
+  } else if (item.context_entity_id) {
+    const ctxSt = panel?._hass?.states?.[item.context_entity_id];
+    source = ctxSt?.attributes?.friendly_name || item.context_entity_id;
+  } else if (item.context_domain && item.context_service) {
+    source = `${item.context_domain}.${item.context_service}`;
+  } else if (item.context_user_id) {
+    source = isZh ? "HA 操作" : "HA action";
+  }
+
+  const dt = new Date(item.ts);
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const sameDay = dt.getFullYear() === now.getFullYear() && dt.getMonth() === now.getMonth() && dt.getDate() === now.getDate();
+  const timeTxt = sameDay
+    ? `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`
+    : `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  const iso = dt.toISOString();
+  const fullTs = fmtLocalFullTime(iso);
+  return { label, stateText: stateText || "–", tone, source, timeTxt, iso, fullTs };
+}
+
+function _renderDeviceLogCard(dev, ctlEnts, sensEnts, panel, draft, s, esc, icon, isZh) {
+  const { eids, byEid } = _collectDeviceLogEntities(dev, ctlEnts, sensEnts);
+  if (!eids.length) return "";
+  const range = draft.log_range === "7d" ? "7d" : "24h";
+  const res = _ensureDevLog(panel, dev.did, eids, range);
+  const items = res.items || [];
+  const limit = draft.log_all ? 40 : 10;
+  const shown = items.slice(0, limit);
+
+  const rangeTabs = `<div class="ht-seg" role="group" aria-label="${esc(isZh ? "日志范围" : "Log range")}">
+    ${[["24h", isZh ? "24小时" : "24h"], ["7d", isZh ? "7天" : "7d"]].map(([id, lbl]) => `<button type="button" aria-pressed="${range === id}" data-a="lazy" data-mod="device" data-fn="dev_log_range" data-val="${id}">${esc(lbl)}</button>`).join("")}
+  </div>`;
+  const refreshBtn = `<button type="button" class="icb" data-a="lazy" data-mod="device" data-fn="dev_log_refresh" data-did="${esc(dev.did)}" title="${esc(s.log_refresh)}" aria-label="${esc(s.log_refresh)}">${icon("refresh", 14, res.status === "loading" ? "spin" : "")}</button>`;
+
+  let body;
+  if (res.status === "loading" && !items.length) {
+    body = '<div class="dev-log-shimmer" aria-hidden="true"><i></i><i></i><i></i></div>';
+  } else if (!items.length) {
+    body = `<div class="dev-log-empty">${esc(range === "7d" ? s.log_empty_7d : s.log_empty_24h)}</div>`;
+  } else {
+    body = `<ol class="dev-log-list" role="list">${shown.map((it) => {
+      const f = _fmtLogEntry(it, byEid, dev, panel, s, isZh);
+      return `<li class="dev-log-item">
+        <span class="dev-log-dot ${f.tone}" aria-hidden="true"></span>
+        <div class="dev-log-main">
+          <div class="dev-log-top"><b>${esc(f.label)}</b><span>${esc(f.stateText)}</span></div>
+          ${f.source ? `<div class="dev-log-src">${esc(f.source)}</div>` : ""}
+        </div>
+        <time class="dev-log-time num" datetime="${esc(f.iso)}" title="${esc(f.fullTs)}">${esc(f.timeTxt)}</time>
+      </li>`;
+    }).join("")}</ol>`;
+    if (items.length > 10) {
+      body += `<div class="dev-log-foot"><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="dev_log_more">${esc(draft.log_all ? s.log_less : `${s.log_more} (${items.length - 10})`)}</button></div>`;
+    }
+  }
+
+  return `<section class="ios-group">
+    <div class="ios-hd dev-log-hd">${icon("text-box-outline", 15)}<span>${esc(s.log_title)}</span><div class="dev-log-acts">${rangeTabs}${refreshBtn}</div></div>
+    ${body}
+  </section>`;
+}
+
 function renderDispBlock(dev, s, esc, icon, isZh, panel) {
   const ents = (dev.entities || []).filter((e) => e.display);
   if (!ents.length) return "";
@@ -2600,8 +3079,10 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   };
 
   const activeCtlCount = ctlEnts.filter((e) => !e.disabled).length;
+  const statusEnts = ctlEnts.filter((e) => !e.disabled && !_STATELESS_CTL_PLATFORMS.has(e.platform));
   const hasControls = Boolean(activeCtlCount || isSpeaker || children.length);
   const sensCount = sensEnts.length + diagEnts.length;
+  const sensTabCount = statusEnts.length + sensCount;
   const featTabCount = featEnts.length + dispCount;
   const devSetTabCount = devSetEnts.length + noiseEnts.length;
   let activeTab = tab || ((isAqDev && sensCount) ? "sensors" : (hasControls ? "control" : (sensCount ? "sensors" : (featTabCount ? "settings" : "link"))));
@@ -2611,11 +3092,11 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     ? [
         ["control", "tune", s.tab_control, activeCtlCount + children.length],
         ["settings", "tune", s.tab_settings, featTabCount],
-        ["sensors", "thermometer", s.tab_sensors, sensCount],
+        ["sensors", "thermometer", s.tab_sensors, sensTabCount],
         ["link", "cog-outline", s.tab_link, devSetTabCount],
       ]
     : [
-        ["sensors", "thermometer", s.tab_sensors, sensCount],
+        ["sensors", "thermometer", s.tab_sensors, sensTabCount],
         ["settings", "tune", s.tab_settings, featTabCount],
         ["link", "cog-outline", s.tab_link, devSetTabCount],
       ];
@@ -2725,7 +3206,10 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
         const unitSuffix = unit && !String(val).trim().endsWith(unit) ? ` <small class="muted" style="font-size:13px;font-weight:500">${esc(unit)}</small>` : "";
         body = `${esc(val)}${unitSuffix}`;
       }
-      return `<div class="bento-tile"><div class="bento-top"><div class="ios-ic">${icon(entIcon(e), 15)}</div><span class="bento-lbl" title="${esc(e.name)}">${esc(lbl)}</span>${haInfoBtn(e, esc, icon, s)}</div><div class="bento-val">${body}</div></div>`;
+      const chRaw = e.platform === "binary_sensor" ? (ss.last_changed || "") : "";
+      const chStr = chRaw ? fmtEventTime(chRaw, isZh) : "";
+      const subTime = chStr ? `<div class="bento-sub"><time datetime="${esc(chRaw)}" title="${esc(fmtLocalFullTime(chRaw))}">${esc(s.changed_at)} ${esc(chStr)}</time></div>` : "";
+      return `<div class="bento-tile"><div class="bento-top"><div class="ios-ic">${icon(entIcon(e), 15)}</div><span class="bento-lbl" title="${esc(e.name)}">${esc(lbl)}</span>${haInfoBtn(e, esc, icon, s)}</div><div class="bento-val">${body}</div>${subTime}</div>`;
     };
     const diagRow = (e) => {
       const ss = entState(panel, e), sa = ss.attributes || {};
@@ -2760,12 +3244,14 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     const htHero = htRes ? htRes.html : "";
     const usedSet = aqRes ? aqRes.usedEnts : (htRes ? htRes.usedEnts : null);
     const remSensActive = usedSet ? sensActive.filter((e) => !usedSet.has(e)) : sensActive;
+    const statusGroup = _renderControlStatusSection(dev, statusEnts, panel, s, esc, icon, isZh);
     const sensGrid = remSensActive.length ? `<div class="bento-grid">${remSensActive.map(tileHtml).join("")}</div>` : "";
+    const logCard = _renderDeviceLogCard(dev, ctlEnts, sensEnts, panel, d, s, esc, icon, isZh);
     const diagGroup = diagActive.length ? iosGroup(icon("information-outline", 15), esc(s.diag_title), diagActive.map(diagRow).join("")) : "";
     const sensFold = disabledFold([...sensDisabled, ...diagDisabled], "information-outline", diagRow, "sens_dis_open", s.hidden_sens_disabled);
     const quickActs = !hasControls && !aqRes && !htRes ? `<div class="acts" style="margin-top:12px">${featTabCount > 0 ? db("tab", `${icon("tune", 14)}${esc(s.tab_settings)} (${featTabCount})`, { attrs: 'data-tab="settings"' }) : ""}${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}`, { attrs: 'data-tab="link"' })}</div>` : "";
-    activeBody = aqHero || htHero || cateyeHero || lockDoorHero || sensGrid || diagGroup || sensFold
-      ? `${aqHero}${htHero}${cateyeHero}${lockDoorHero}${sensGrid}${diagGroup}${sensFold}${quickActs}`
+    activeBody = aqHero || htHero || cateyeHero || lockDoorHero || statusGroup || sensGrid || logCard || diagGroup || sensFold
+      ? `${aqHero}${htHero}${cateyeHero}${lockDoorHero}${statusGroup}${sensGrid}${logCard}${diagGroup}${sensFold}${quickActs}`
       : `<div class="empty" style="padding:32px 16px">${icon("thermometer", 36)}<p>${esc(s.sens_empty)}</p></div>${quickActs}`;
   } else {
     const specBusy = busy && busy.has("spec:" + dev.did);
@@ -3439,6 +3925,16 @@ export async function handleAction({ fn, el, ds, panel }) {
       return renderDlg();
     case "ht_range":
       draft.ht_range = ["24h", "7d", "30d"].includes(ds.val) ? ds.val : "24h";
+      return renderDlg();
+    case "dev_log_range":
+      draft.log_range = ds.val === "7d" ? "7d" : "24h";
+      draft.log_all = false;
+      return renderDlg();
+    case "dev_log_refresh":
+      _clearDevLogCache(ds.did || panel._s?.devDid || "");
+      return renderDlg();
+    case "dev_log_more":
+      draft.log_all = !draft.log_all;
       return renderDlg();
     case "rtc_start": {
       const camEid = ds.eid || "";

@@ -71,6 +71,7 @@ from .sources import hub_node_id, parse_xiaomihub_datagram, parse_xiaomihub_stat
 
 _LOG = logging.getLogger(__name__)
 _MAX_DEVS = 4096
+BLE_VIRTUAL_ORIGIN = "ble_virtual"
 _MAX_PROXIES_PER_DEV = 32
 _MAX_UNKNOWN_SEEN = 64
 _REBOOT_SILENCE_S = 600.0
@@ -306,6 +307,41 @@ class BleAdapter:
         self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = mac
         if info.bindkey:
             self._unknown_seen.pop(mac, None)
+        return dev
+
+    def _refresh_dev_from_keys(
+        self,
+        dev: _Dev,
+        *,
+        force_key: bool = False,
+        fresh: BleKeyInfo | None = None,
+    ) -> _Dev:
+        """Refresh a cached ``_Dev`` when ``keys`` gains a bindkey, rotated key, or real cloud DID."""
+        info = fresh if fresh is not None else self.keys.lookup(dev.mac)
+        if info is None:
+            return dev
+        new_key = info.bindkey
+        if new_key and (force_key or not dev.key) and new_key != dev.key:
+            return self._add(info)
+        if dev.did.startswith("ble_") and info.did and info.did != dev.did:
+            old_did = dev.did
+            old_hub = hub_node_id(dev.hub_did or old_did)
+            dev.did = info.did
+            if info.model:
+                dev.model = info.model
+            if info.name:
+                dev.name = info.name
+            if info.hub_did:
+                dev.hub_did = info.hub_did
+            dev._eid_convs = None
+            if not any(d.did == old_did for d in self._devs.values()):
+                self._by_did.discard(old_did)
+            self._by_did.add(dev.did)
+            if self._by_hub_node.get(old_hub) == dev.mac:
+                self._by_hub_node.pop(old_hub, None)
+            self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = dev.mac
+            if info.bindkey:
+                self._unknown_seen.pop(dev.mac, None)
         return dev
 
     def forget_cache(self) -> None:
@@ -688,6 +724,8 @@ class BleAdapter:
         if dev is None:
             self._record_unknown_frame(frame, rssi, source_node, time.monotonic(), reason="unknown_device")
             return 0
+        if (frame.encrypted and not dev.key) or dev.did.startswith("ble_"):
+            dev = self._refresh_dev_from_keys(dev)
         if frame.encrypted and not dev.key:
             self.stats["no_key"] += 1
             self._record_unknown_frame(frame, rssi, source_node, time.monotonic(), reason="no_key")
@@ -709,8 +747,17 @@ class BleAdapter:
         try:
             plain, cnt = decrypt_payload(frame, dev.key or b"")
         except MiBeaconError:
-            self.stats["decrypt_failed"] += 1
-            return 0
+            refreshed = self._refresh_dev_from_keys(dev, force_key=True) if frame.encrypted else dev
+            if refreshed is not dev and refreshed.key:
+                try:
+                    plain, cnt = decrypt_payload(frame, refreshed.key)
+                except MiBeaconError:
+                    self.stats["decrypt_failed"] += 1
+                    return 0
+                dev = refreshed
+            else:
+                self.stats["decrypt_failed"] += 1
+                return 0
         if frame.encrypted and frame.version >= 4:
             if not self._accept_v4_counter(dev, cnt, now):
                 return self._record_duplicate(dev, source_node, rssi, now)
@@ -760,7 +807,7 @@ class BleAdapter:
                 if r.kind == "prop":
                     siid, piid = r.spec_id
                     self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), r.value,
-                                                            source=source))
+                                                            source=source, origin=BLE_VIRTUAL_ORIGIN))
                 else:
                     siid, eiid = r.spec_id
                     self.bus.publish(busmod.EVENT, Event(dev.did, siid, eiid,
@@ -776,13 +823,15 @@ class BleAdapter:
                                 ps, pp = PROPS[pkey]
                                 self.bus.publish(
                                     busmod.PROP,
-                                    PropValue(PropKey(dev.did, ps, pp), val, source=source),
+                                    PropValue(PropKey(dev.did, ps, pp), val, source=source,
+                                              origin=BLE_VIRTUAL_ORIGIN),
                                 )
                                 n += 1
                 n += 1
         if n and self.settings.publish_rssi and rssi is not None:
             siid, piid = PROPS["rssi"]
-            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=source))
+            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=source,
+                                                    origin=BLE_VIRTUAL_ORIGIN))
             n += 1
         self.stats["published"] += n
         return n
@@ -845,6 +894,14 @@ class BleAdapter:
         )
         if dev is None:
             return 0
+        if info is not None and (
+            dev.did.startswith("ble_") or (info.bindkey and info.bindkey != dev.key)
+        ):
+            dev = self._refresh_dev_from_keys(
+                dev,
+                force_key=bool(info.bindkey and info.bindkey != dev.key),
+                fresh=info,
+            )
         cnt = frame.counter if frame.counter is not None else frame.packet_id
         now = time.monotonic()
         if cnt is not None:
@@ -858,13 +915,16 @@ class BleAdapter:
         src = source if source is not None else TransportKind.BLE
         props, events = bthome_to_updates(dev.did, frame, src)
         for pv in props:
+            if pv.origin is None:
+                pv.origin = BLE_VIRTUAL_ORIGIN
             self.bus.publish(busmod.PROP, pv)
         for ev in events:
             self.bus.publish(busmod.EVENT, ev)
         n = len(props) + len(events)
         if n and self.settings.publish_rssi and rssi is not None:
             siid, piid = PROPS["rssi"]
-            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=src))
+            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=src,
+                                                    origin=BLE_VIRTUAL_ORIGIN))
             n += 1
         self.stats["published"] += n
         return n
@@ -906,11 +966,13 @@ class BleAdapter:
         n = 0
         for r in frame.readings:
             siid, piid = r.spec_id
-            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), r.value, source=src))
+            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), r.value, source=src,
+                                                    origin=BLE_VIRTUAL_ORIGIN))
             n += 1
         if n and self.settings.publish_rssi and rssi is not None:
             siid, piid = PROPS["rssi"]
-            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=src))
+            self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=src,
+                                                    origin=BLE_VIRTUAL_ORIGIN))
             n += 1
         self.stats["published"] += n
         return n
@@ -924,6 +986,7 @@ class BleAdapter:
     ) -> int:
         n = 0
         snode = source_node or adv.source_node
+        ble_source = TransportKind.BLE if source is TransportKind.ESPHOME_MESH else source
         raw = adv.mibeacon
         sdata = adv.service_data
         now = time.monotonic()
@@ -943,7 +1006,7 @@ class BleAdapter:
                     if prev_rec is not None:
                         before_ts = prev_rec.last_seen
             n += self.ingest_mibeacon(
-                raw, adv.rssi, fallback_mac=adv.mac, source=source, source_node=snode
+                raw, adv.rssi, fallback_mac=adv.mac, source=ble_source, source_node=snode
             )
             if check_unprov and nmac:
                 rec = self._unknown_seen.get(nmac)
@@ -971,7 +1034,7 @@ class BleAdapter:
                         adv.rssi,
                         mac=adv.mac,
                         name=adv.name,
-                        source=source,
+                        source=ble_source,
                         source_node=snode,
                     )
         mdata = adv.manufacturer_data
@@ -985,7 +1048,7 @@ class BleAdapter:
                     pframe,
                     adv.rssi,
                     name=adv.name,
-                    source=source,
+                    source=ble_source,
                     source_node=snode,
                 )
         if self._mesh is not None:

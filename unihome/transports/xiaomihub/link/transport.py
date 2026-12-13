@@ -297,7 +297,7 @@ class LinkedXiaomiHubTransport(Transport):
                 self._publish_avail(did, self._link_online(info))
         for (did, siid, piid), (val, ts) in list(self._cache.items()):
             if not self._is_excluded(did):
-                self.bus.publish(busmod.PROP, PropValue(PropKey(did, siid, piid), val, 0, ts, self.kind))
+                self._publish_link_prop(did, siid, piid, val, ts)
         self._retire_missing()
         self._buffering_pushes = False
         if self._early_pushes:
@@ -506,7 +506,7 @@ class LinkedXiaomiHubTransport(Transport):
                 if did is None or self._is_excluded(did):
                     continue
                 self._cache_set(did, rec[1], rec[2], rec[3], now)
-                self.bus.publish(busmod.PROP, PropValue(PropKey(did, rec[1], rec[2]), rec[3], 0, now, self.kind))
+                self._publish_link_prop(did, rec[1], rec[2], rec[3], now)
             self.health.last_ok = now
         elif ftype == C.EVENT and isinstance(body, list) and len(body) >= 3:
             did = self._did(body[0])
@@ -540,6 +540,63 @@ class LinkedXiaomiHubTransport(Transport):
                 if not self._is_excluded(did):
                     self._publish_avail(did, self._link_online(info))
             self._retire_missing()
+
+    def _publish_link_prop(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
+        if siid == 0 and 0 < piid <= 0xFFFF:
+            raw: bytes | None = None
+            if isinstance(val, (bytes, bytearray)):
+                raw = bytes(val)
+            elif isinstance(val, str):
+                s = val.strip()
+                if len(s) >= 2 and len(s) % 2 == 0:
+                    try:
+                        raw = bytes.fromhex(s)
+                    except ValueError:
+                        raw = None
+            if raw:
+                try:
+                    from unihome.ble.adapter import BLE_VIRTUAL_ORIGIN
+                    from unihome.ble.catalog import decode_convs, resolve_ble_convs
+                    from unihome.ble.objects import decode_object, event_args
+
+                    dev = self._devs.get(did)
+                    model = dev.model if dev is not None else ""
+                    extra = dev.extra if (dev is not None and isinstance(dev.extra, dict)) else None
+                    raw_pdid = extra.get("pdid") if extra is not None else None
+                    pdid = (
+                        int(raw_pdid)
+                        if isinstance(raw_pdid, int) and not isinstance(raw_pdid, bool) and raw_pdid > 0
+                        else None
+                    )
+                    convs = resolve_ble_convs(model, pdid, piid) if (model or pdid) else ()
+                    readings = decode_convs(convs, raw) if convs else []
+                    if not readings:
+                        readings = decode_object(piid, raw)
+                    if readings:
+                        for r in readings:
+                            if r.kind == "prop":
+                                ps, pp = r.spec_id
+                                self.bus.publish(
+                                    busmod.PROP,
+                                    PropValue(
+                                        PropKey(did, ps, pp),
+                                        r.value,
+                                        0,
+                                        now,
+                                        self.kind,
+                                        origin=BLE_VIRTUAL_ORIGIN,
+                                    ),
+                                )
+                            else:
+                                es, ee = r.spec_id
+                                self.bus.publish(
+                                    busmod.EVENT,
+                                    Event(did, es, ee, event_args(r.value, r.key), now, self.kind),
+                                )
+                        return
+                except Exception:
+                    _LOG.debug("link siid=0 EID decode failed for %s eid=0x%04x", did, piid, exc_info=True)
+        self.bus.publish(busmod.PROP, PropValue(PropKey(did, siid, piid), val, 0, now, self.kind))
 
     def _did(self, ref: Any) -> str | None:
         if is_strict_int(ref):

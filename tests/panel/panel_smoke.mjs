@@ -1072,6 +1072,7 @@ try {
   assert.match(lightSensTab, /灯已工作时间[\s\S]*开灯次数[\s\S]*遥控器列表/);
 
   // Offloaded root-view handleRootAction: key_save, set_default/set_discard, flt_discard, cloud_cancel
+  await new Promise((r) => setTimeout(r, 0));
   sent.length = 0; sentMsgs.length = 0;
   el._s.keyDraft["11:22:33:44:55:66"] = "00112233445566778899aabbccddeeff";
   el._s.devices.push({ did: "ble_key_1", name: "钥匙测试", model: "a.sensor_ht.b", mac: "11:22:33:44:55:66", bindkey: "missing", entities: [] });
@@ -2133,6 +2134,115 @@ try {
   } finally {
     globalThis.requestAnimationFrame = origRaf;
     dlgPanel.disconnectedCallback();
+  }
+}
+
+// Device card Status & Logs tab: live control/switch state section + binary_sensor last_changed + Recorder activity log
+{
+  const origSend = hass.connection.sendMessagePromise;
+  const nowMs = Date.now();
+  const isoNow = new Date(nowMs - 120_000).toISOString();
+  const isoEarlier = new Date(nowMs - 3600_000).toISOString();
+  const swCtlDev = {
+    did: "status_log_sw_1", name: "客厅主灯与插座", model: "yeelink.light.ceiling4", room: "客厅",
+    protocol: "wifi", online: true, path: "miio_lan", kind: "miio_lan",
+    entities: [
+      { key: "light", platform: "light", name: "客厅主灯", primary: true, entity_id: "light.lr_main_st" },
+      { key: "switch_aux", platform: "switch", name: "伴侣插座", entity_id: "switch.lr_aux_st" },
+    ],
+  };
+  hass.states["light.lr_main_st"] = {
+    state: "on",
+    attributes: { brightness: 204, color_temp_kelvin: 4000 },
+    last_changed: isoNow,
+  };
+  hass.states["switch.lr_aux_st"] = {
+    state: "off",
+    attributes: {},
+    last_changed: isoEarlier,
+  };
+  hass.states["automation.lr_motion"] = {
+    state: "on",
+    attributes: { friendly_name: "客厅人体感应开灯" },
+  };
+  const logEvents = Array.from({ length: 12 }, (_, idx) => ({
+    when: (nowMs - (idx + 1) * 60_000) / 1000,
+    entity_id: idx % 2 === 0 ? "light.lr_main_st" : "switch.lr_aux_st",
+    state: idx % 2 === 0 ? "on" : "off",
+    context_entity_id: idx === 0 ? "automation.lr_motion" : undefined,
+    context_name: idx === 1 ? "小爱语音助手" : undefined,
+  }));
+  hass.connection.sendMessagePromise = async (m) => {
+    if (m.type === "logbook/get_events") return logEvents;
+    return origSend(m);
+  };
+  try {
+    const draftCtl = (el._s.lazyDraft.device = {});
+    Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftCtl, busy: new Set() });
+    await new Promise((r) => setTimeout(r, 25));
+    const swSensZh = Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftCtl, busy: new Set() });
+    assert.match(swSensZh, /当前开关与运行状态/);
+    assert.match(swSensZh, /已开启/);
+    assert.match(swSensZh, /80%/);
+    assert.match(swSensZh, /4000K/);
+    assert.match(swSensZh, /已关闭/);
+    assert.match(swSensZh, /<time datetime=/);
+    assert.match(swSensZh, /状态变更日志/);
+    assert.match(swSensZh, /客厅人体感应开灯/);
+    assert.match(swSensZh, /小爱语音助手/);
+    assert.match(swSensZh, /展开更多 \(2\)/);
+    assert.doesNotMatch(swSensZh, /undefined|NaN|\[object /);
+
+    await Dev.handleAction({ fn: "dev_log_more", ds: {}, panel: el });
+    const swExpanded = Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftCtl, busy: new Set() });
+    assert.match(swExpanded, /收起/);
+    assert.equal((swExpanded.match(/class="dev-log-item"/g) || []).length, 12);
+
+    await Dev.handleAction({ fn: "dev_log_range", ds: { val: "7d" }, panel: el });
+    await new Promise((r) => setTimeout(r, 25));
+    await Dev.handleAction({ fn: "dev_log_refresh", ds: { did: swCtlDev.did }, panel: el });
+    await new Promise((r) => setTimeout(r, 25));
+    const swSensEn = Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "en", tab: "sensors", draft: draftCtl, busy: new Set() });
+    assert.match(swSensEn, /Current Switch &amp; Operating State/);
+    assert.match(swSensEn, /Activity Log/);
+    assert.doesNotMatch(swSensEn, /undefined|NaN|\[object /);
+
+    // Presence sensor binary_sensor last_changed sub-line + history fallback when logbook throws
+    const occDev = {
+      did: "occ_linp_es2", name: "客厅存在传感器", model: "linp.sensor_occupy.es2", room: "客厅",
+      protocol: "mesh", online: true, path: "esphome_mesh",
+      entities: [
+        { key: "occupancy_status", platform: "binary_sensor", name: "存在状态", device_class: "occupancy", entity_id: "binary_sensor.lr_occ_st" },
+      ],
+    };
+    hass.states["binary_sensor.lr_occ_st"] = { state: "on", attributes: { device_class: "occupancy" }, last_changed: isoNow };
+    hass.connection.sendMessagePromise = async (m) => {
+      if (m.type === "logbook/get_events") throw new Error("logbook disabled");
+      if (m.type === "history/history_during_period") {
+        return {
+          "binary_sensor.lr_occ_st": [
+            { s: "off", lu: (nowMs - 600_000) / 1000 },
+            { s: "on", lu: (nowMs - 120_000) / 1000 },
+          ],
+        };
+      }
+      return origSend(m);
+    };
+    const draftOcc = {};
+    Dev.renderDeviceDialog({ dev: occDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftOcc, busy: new Set() });
+    await new Promise((r) => setTimeout(r, 25));
+    const occZh = Dev.renderDeviceDialog({ dev: occDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftOcc, busy: new Set() });
+    assert.match(occZh, /class="bento-sub"><time datetime=/);
+    assert.match(occZh, /dev-log-list/);
+    assert.match(occZh, /有人/);
+    assert.match(occZh, /无人/);
+    assert.doesNotMatch(occZh, /undefined|NaN|\[object /);
+  } finally {
+    hass.connection.sendMessagePromise = origSend;
+    delete hass.states["light.lr_main_st"];
+    delete hass.states["switch.lr_aux_st"];
+    delete hass.states["automation.lr_motion"];
+    delete hass.states["binary_sensor.lr_occ_st"];
   }
 }
 
