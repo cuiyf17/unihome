@@ -1363,7 +1363,9 @@ class _Builder:
             return None
         if p.format == "string":
             return "hhmm"
-        if p.is_numeric and p.unit == "minutes" and p.value_range and p.value_range.max <= 1440:
+        # 一天只有 1440 分钟（0..1439）；max 到 1440 的 minutes 属性是「时长」而不是
+        # 「当天时刻」（例如电水壶的 keep-warm-time 60..1440），当成时刻会 % 1440 归零。
+        if p.is_numeric and p.unit == "minutes" and p.value_range and p.value_range.max < 1440:
             return "minutes"
         return None
 
