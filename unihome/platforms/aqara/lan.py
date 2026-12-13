@@ -188,6 +188,7 @@ class AqaraLanTransport(Transport):
         self.hub_sid: str | None = None
         self.token: str | None = None
         self._waiters: dict[tuple[str, str], list[asyncio.Future]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._started = False
         self._ready = False
 
@@ -201,12 +202,25 @@ class AqaraLanTransport(Transport):
         self._started = True
         try:
             sids = await self._list_sids()
-            if self.config.read_on_start:
-                for sid in sids:
-                    try:
-                        await self._read(sid)
-                    except TransportError:
-                        _LOG.debug("aqara lan: no read reply for %s", sid)
+            if self.config.read_on_start and sids:
+                sem = asyncio.Semaphore(8)
+
+                async def _read_initial(sid: str) -> None:
+                    async with sem:
+                        if not self._started:
+                            return
+                        try:
+                            await self._read(sid)
+                        except TransportError:
+                            _LOG.debug("aqara lan: no read reply for %s", sid)
+
+                loop = asyncio.get_running_loop()
+                tasks = [loop.create_task(_read_initial(sid)) for sid in sids]
+                budget = min(0.8, max(0.05, float(self.config.timeout)))
+                _done, pending = await asyncio.wait(tasks, timeout=budget)
+                for task in pending:
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
         except BaseException as exc:
             self._started = False
             try:
@@ -223,6 +237,12 @@ class AqaraLanTransport(Transport):
     async def stop(self) -> None:
         self._started = False
         self._ready = False
+        bg = list(self._bg_tasks)
+        self._bg_tasks.clear()
+        for t in bg:
+            t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
         for futs in self._waiters.values():
             for f in futs:
                 if not f.done():
@@ -262,17 +282,18 @@ class AqaraLanTransport(Transport):
             raise NotSupported("aqara lan: no LAN password configured; read-only")
         if not self.token:
             raise TransportError("aqara lan: no heartbeat token yet")
+        try:
+            key = lan_key(self.config.password, self.token)
+        except ValueError as exc:
+            raise NotSupported(f"aqara lan: {exc}") from exc
         by_did: dict[str, list[PropValue]] = {}
         for v in values:
             by_did.setdefault(v.key.did, []).append(v)
         out: dict[tuple[str, int, int], PropValue] = {}
-        for did, vs in by_did.items():
+
+        async def _write_did(did: str, vs: list[PropValue]) -> None:
             dev = self.devices.get(did)
             msg = self.converter.encode_set(did, vs, device=dev)
-            try:
-                key = lan_key(self.config.password, self.token)
-            except ValueError as exc:
-                raise NotSupported(f"aqara lan: {exc}") from exc
             if self.config.proto == "2":
                 frame = {"cmd": "write", "sid": msg["sid"], "key": key, "params": msg["params"]}
             else:
@@ -299,6 +320,18 @@ class AqaraLanTransport(Transport):
                         pv = PropValue(key=v.key, value=v.value, code=0, source=self.kind)
                         self.cache[tup] = pv
                     out[tup] = pv
+
+        if len(by_did) == 1:
+            did, vs = next(iter(by_did.items()))
+            await _write_did(did, vs)
+        else:
+            outcomes = await asyncio.gather(
+                *(_write_did(did, vs) for did, vs in by_did.items()),
+                return_exceptions=True,
+            )
+            for err in outcomes:
+                if isinstance(err, BaseException):
+                    raise err
         return [out[(v.key.did, v.key.siid, v.key.piid)] for v in values]
 
     async def call_action(self, call: ActionCall) -> dict:

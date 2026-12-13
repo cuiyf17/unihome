@@ -18,8 +18,9 @@ from .core import stack_adapter as sa
 from .core.redact import MAC_RE as _MAC_RE, REDACTED, mask_ip as _mask_ip, scrub
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from homeassistant.config_entries import ConfigEntry
     from homeassistant.helpers.device_registry import DeviceEntry
+
+    from . import UniHomeConfigEntry
 
 try:  # pragma: no cover - real HA
     from homeassistant.components.diagnostics import (
@@ -256,15 +257,18 @@ def _device_row(
 
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: UniHomeConfigEntry,
 ) -> dict[str, Any]:
     """Return redacted diagnostics for a UniHome config entry."""
+    from . import runtime as rt_mod
     from .const import DOMAIN
-    from .runtime import integration_version
 
+    ver = rt_mod._INTEGRATION_VERSION
+    if ver is None:
+        ver = await _util.run_blocking(hass, rt_mod.integration_version)
     rt = getattr(entry, "runtime_data", None)
     out: dict[str, Any] = {
-        "integration": {"domain": DOMAIN, "version": integration_version()},
+        "integration": {"domain": DOMAIN, "version": ver},
         "entry": {
             "entry_id": getattr(entry, "entry_id", None),
             "title": getattr(entry, "title", None),
@@ -342,7 +346,7 @@ async def async_get_config_entry_diagnostics(
 
 async def async_get_device_diagnostics(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: UniHomeConfigEntry,
     device: DeviceEntry,
 ) -> dict[str, Any]:
     """Return redacted diagnostics for one UniHome device."""

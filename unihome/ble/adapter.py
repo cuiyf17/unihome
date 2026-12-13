@@ -990,6 +990,8 @@ class BleAdapter:
                 )
         if self._mesh is not None:
             for b in adv.mesh_beacons:
+                if not b or b[0] == 0x00:
+                    continue
                 if self._mesh.ingest_beacon(b) is None and len(b) >= 14:
                     n += self.ingest_mesh_pdu(
                         b, source=source, source_node=snode, rssi=adv.rssi, adv_mac=adv.mac
@@ -1083,6 +1085,33 @@ class BleAdapter:
         self._mesh_nodes = elem_nodes
         self._mesh_elem_idx = elem_idx_map
 
+    def _record_mesh_proxy_obs(
+        self,
+        node: MeshNode,
+        source_node: str,
+        rssi: int | None,
+        ttl: int,
+        adv_mac: str,
+        *,
+        won_dedup: bool,
+    ) -> None:
+        node_mac = try_normalize_mac(getattr(node, "mac", "")) if getattr(node, "mac", "") else ""
+        rx_mac = try_normalize_mac(adv_mac) if adv_mac else ""
+        if rx_mac:
+            self._unknown_seen.pop(rx_mac, None)
+        if node_mac:
+            self._unknown_seen.pop(node_mac, None)
+        if node_mac:
+            obs_key = node_mac if rx_mac == node_mac else node.did
+        elif rx_mac and ttl >= 5:
+            obs_key = rx_mac
+        else:
+            obs_key = node.did
+        if not rx_mac or (node_mac and rx_mac == node_mac) or ttl >= 5:
+            self._record_proxy_obs(obs_key, source_node, rssi, ttl=ttl, won_dedup=won_dedup)
+            if node_mac and obs_key != node.did:
+                self._record_proxy_obs(node.did, source_node, rssi, ttl=ttl, won_dedup=won_dedup)
+
     def ingest_mesh_pdu(
         self,
         pdu: bytes,
@@ -1097,6 +1126,14 @@ class BleAdapter:
         n = 0
         msgs = self._mesh.ingest_network_pdu(pdu)
         if not msgs:
+            hit = getattr(self._mesh, "_last_dedup_hit", None)
+            if hit is not None and source_node:
+                hit_src, hit_ttl = hit
+                node = self._mesh_nodes.get(hit_src)
+                if node is not None:
+                    self._record_mesh_proxy_obs(
+                        node, source_node, rssi, hit_ttl, adv_mac, won_dedup=False
+                    )
             return 0
         for m in msgs:
             self.stats["mesh_messages"] += 1
@@ -1113,22 +1150,7 @@ class BleAdapter:
                 self.stats["unknown_device"] += 1
                 continue
             elem_idx = self._mesh_elem_idx.get(m.src, 0)
-            node_mac = try_normalize_mac(getattr(node, "mac", "")) if getattr(node, "mac", "") else ""
-            rx_mac = try_normalize_mac(adv_mac) if adv_mac else ""
-            if rx_mac:
-                self._unknown_seen.pop(rx_mac, None)
-            if node_mac:
-                self._unknown_seen.pop(node_mac, None)
-            if node_mac:
-                obs_key = node_mac if rx_mac == node_mac else node.did
-            elif rx_mac and m.ttl >= 5:
-                obs_key = rx_mac
-            else:
-                obs_key = node.did
-            if not rx_mac or (node_mac and rx_mac == node_mac) or m.ttl >= 5:
-                self._record_proxy_obs(obs_key, source_node, rssi, ttl=m.ttl, won_dedup=True)
-                if node_mac and obs_key != node.did:
-                    self._record_proxy_obs(node.did, source_node, rssi, ttl=m.ttl, won_dedup=True)
+            self._record_mesh_proxy_obs(node, source_node, rssi, m.ttl, adv_mac, won_dedup=True)
             n += self._publish_mesh(node, m, source, elem_idx=elem_idx)
         return n
 

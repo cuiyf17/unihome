@@ -74,14 +74,6 @@ class Advertisement:
     def bthome_v2(self) -> bytes | None:
         return self.service_data.get(0xFCD2)
 
-    @property
-    def bthome_v1(self) -> bytes | None:
-        return self.service_data.get(0x181C)
-
-    @property
-    def bthome_v1_enc(self) -> bytes | None:
-        return self.service_data.get(0x181E)
-
 
 @lru_cache(maxsize=512)
 def mac_from_int(address: int) -> str:
@@ -164,6 +156,82 @@ def parse_ad_structures(
         elif t in (AD_COMPLETE_NAME, AD_SHORT_NAME) and not adv.name and vlen > 0:
             adv.name = bytes(raw[vpos:end]).decode("utf-8", "replace").strip("\x00 ")
     return adv
+
+
+def parse_relevant_ad_structures(
+    mac: str | int,
+    rssi: int,
+    raw: bytes,
+    address_type: int = 0,
+    *,
+    source_node: str = "",
+    rx_mono: float = 0.0,
+) -> Advertisement | None:
+    """Single-pass LTV parser returning ``None`` unless MiBeacon, BTHome, SwitchBot, or SIG Mesh AD data is present."""
+    service_data: dict[int, bytes] = {}
+    manufacturer_data: dict[int, bytes] = {}
+    mesh_messages: list[bytes] = []
+    mesh_beacons: list[bytes] = []
+    relevant = False
+    name_slice: tuple[int, int] | None = None
+    pos, n = 0, len(raw)
+    if n >= 3 and raw[0] == 2 and raw[1] == 0x01:
+        pos = 3
+    while pos < n:
+        ln = raw[pos]
+        pos += 1
+        end = pos + ln
+        if ln == 0 or end > n:
+            break
+        t = raw[pos]
+        vpos = pos + 1
+        vlen = ln - 1
+        pos = end
+        if t == 0x01:
+            continue
+        if t == AD_SERVICE_DATA_16:
+            if vlen >= 2:
+                u16 = raw[vpos] | (raw[vpos + 1] << 8)
+                if u16 in _RELEVANT_SVC_UUID16:
+                    relevant = True
+                service_data[u16] = bytes(raw[vpos + 2:end])
+        elif t == AD_MANUFACTURER_DATA:
+            if vlen >= 2:
+                cid = raw[vpos] | (raw[vpos + 1] << 8)
+                if cid == MFR_SWITCHBOT:
+                    relevant = True
+                manufacturer_data[cid] = bytes(raw[vpos + 2:end])
+        elif t == AD_MESH_MESSAGE:
+            relevant = True
+            if vlen >= 14:
+                mesh_messages.append(bytes(raw[vpos:end]))
+        elif t == AD_MESH_BEACON:
+            relevant = True
+            if vlen >= 2:
+                mesh_beacons.append(bytes(raw[vpos:end]))
+        elif t in (AD_UUID16_INCOMPLETE, AD_UUID16_COMPLETE):
+            for idx in range(vpos, end - 1, 2):
+                if (raw[idx] | (raw[idx + 1] << 8)) in _RELEVANT_LIST_UUID16:
+                    relevant = True
+                    break
+        elif t in (AD_COMPLETE_NAME, AD_SHORT_NAME) and name_slice is None and vlen > 0:
+            name_slice = (vpos, end)
+    if not relevant:
+        return None
+    mac_str = mac_from_int(mac) if isinstance(mac, int) else (mac if mac.isupper() else mac.upper())
+    name = bytes(raw[name_slice[0]:name_slice[1]]).decode("utf-8", "replace").strip("\x00 ") if name_slice else ""
+    return Advertisement(
+        mac=mac_str,
+        rssi=int(rssi),
+        address_type=address_type,
+        name=name,
+        service_data=service_data,
+        manufacturer_data=manufacturer_data,
+        mesh_messages=mesh_messages,
+        mesh_beacons=mesh_beacons,
+        source_node=source_node,
+        rx_mono=rx_mono,
+    )
 
 
 def build_ad_structure(ad_type: int, value: bytes) -> bytes:

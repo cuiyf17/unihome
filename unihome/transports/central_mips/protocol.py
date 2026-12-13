@@ -140,6 +140,8 @@ def unpack_frame(raw: bytes | bytearray | memoryview) -> Frame | None:
                     else int.from_bytes(mv[off:off + ln], "little")
                 )
             elif rtype in (F_RET_TOPIC, F_PAYLOAD, F_FROM):
+                if rtype == F_RET_TOPIC and ln > _MAX_RET_TOPIC_LEN and mv[off + _MAX_RET_TOPIC_LEN] != 0:
+                    return None
                 end = off + ln
                 if end > off and mv[end - 1] == 0:
                     end -= 1
@@ -164,13 +166,13 @@ def unpack_frame(raw: bytes | bytearray | memoryview) -> Frame | None:
         mv.release()
 
 
-def _unpack_payload(raw: bytes | bytearray | memoryview) -> tuple[int, str | None] | None:
-    """Fast-path MIPS decoder returning ``(mid, payload)`` without allocating a Frame or decoding unused TLVs."""
+def _unpack_payload_bytes(raw: bytes | bytearray | memoryview) -> tuple[int, bytes | None] | None:
+    """Fast-path MIPS decoder returning ``(mid, payload_bytes)`` without UTF-8 decode copy."""
     rlen = len(raw)
     if not rlen or rlen > _MAX_FRAME_BYTES:
         return None
     mid = 0
-    payload: str | None = None
+    payload: bytes | None = None
     off, seen = 0, False
     mv = memoryview(raw)
     unpack_hdr = _HDR_STR.unpack_from
@@ -194,15 +196,26 @@ def _unpack_payload(raw: bytes | bytearray | memoryview) -> tuple[int, str | Non
                     end -= 1
                     while end > off and mv[end - 1] == 0:
                         end -= 1
-                try:
-                    payload = _utf8_decode(mv[off:end], "strict", True)[0]
-                except UnicodeDecodeError:
-                    return None
+                payload = raw[off:end] if type(raw) is bytes else bytes(mv[off:end])
             off += ln
             seen = True
         return (mid, payload) if seen else None
     finally:
         mv.release()
+
+
+def _unpack_payload(raw: bytes | bytearray | memoryview) -> tuple[int, str | None] | None:
+    """Fast-path MIPS decoder returning ``(mid, payload)`` without allocating a Frame or decoding unused TLVs."""
+    unpacked = _unpack_payload_bytes(raw)
+    if unpacked is None:
+        return None
+    mid, payload_b = unpacked
+    if payload_b is None:
+        return (mid, None)
+    try:
+        return (mid, _utf8_decode(payload_b, "strict", True)[0])
+    except UnicodeDecodeError:
+        return None
 
 
 @lru_cache(maxsize=64)
@@ -262,12 +275,16 @@ def encode_request(req_id: int, client_id: str, payload: dict[str, Any] | str) -
 
 
 def decode_reply(raw: bytes) -> tuple[int, Any] | None:
-    unpacked = _unpack_payload(raw)
+    unpacked = _unpack_payload_bytes(raw)
     if unpacked is None:
         return None
-    mid, text = unpacked
+    mid, payload_b = unpacked
+    if not payload_b:
+        return mid, {}
     try:
-        return mid, loads(text or "{}")
+        return mid, loads(payload_b)
+    except UnicodeDecodeError:
+        return None
     except ValueError:
         return mid, {"error": {"code": -1, "message": "reply is not JSON"}}
 
@@ -310,7 +327,7 @@ def scene_run_payload(scene_id: str) -> dict[str, Any]:
 
 def parse_devlist_change(raw: bytes) -> list[str] | None:
     """Changed dids from a devListChange push; None when malformed."""
-    unpacked = _unpack_payload(raw)
+    unpacked = _unpack_payload_bytes(raw)
     if unpacked is None or not unpacked[1]:
         return None
     try:
@@ -404,10 +421,10 @@ def _decode_notify_frame(
             topic_siid, topic_iid = int(a), int(b)
         except ValueError:
             return None
-    unpacked = _unpack_payload(raw)
+    unpacked = _unpack_payload_bytes(raw)
     if unpacked is None or not unpacked[1]:
         return None
-    obj = loads_object(unpacked[1])
+    obj = loads_object(unpacked[1], lossy=False)
     if obj is None:
         return None
     return did, kind, topic_siid, topic_iid, obj

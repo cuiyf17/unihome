@@ -155,14 +155,45 @@ def record_error(
 
 
 def configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
-    """Enable TCP_NODELAY and SO_KEEPALIVE on *writer*'s underlying socket (best effort)."""
-    sock = writer.get_extra_info("socket")
+    """Enable TCP_NODELAY and SO_KEEPALIVE (with keepalive probes) on *writer*'s underlying socket (best effort)."""
+    get_info = getattr(writer, "get_extra_info", None)
+    sock = get_info("socket") if callable(get_info) else None
     if sock is None:
         return
     with contextlib.suppress(OSError, AttributeError):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     with contextlib.suppress(OSError, AttributeError):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    idle_opt = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+    if idle_opt is not None:
+        with contextlib.suppress(OSError, AttributeError):
+            sock.setsockopt(socket.IPPROTO_TCP, idle_opt, 30)
+    for opt_name, val in (("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            with contextlib.suppress(OSError, AttributeError):
+                sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+
+
+def writer_needs_drain(writer: asyncio.StreamWriter) -> bool:
+    """Return True when *writer* requires ``await writer.drain()`` (pressured, closing, or mock)."""
+    reader = getattr(writer, "_reader", None)
+    if reader is not None and reader.exception() is not None:
+        return True
+    proto = getattr(writer, "_protocol", None)
+    if proto is not None and (
+        getattr(proto, "_connection_lost", False) or getattr(proto, "_paused", False)
+    ):
+        return True
+    transport = getattr(writer, "transport", None)
+    if transport is None or transport.is_closing():
+        return True
+    get_buf = getattr(transport, "get_write_buffer_size", None)
+    get_limits = getattr(transport, "get_write_buffer_limits", None)
+    if not callable(get_buf) or not callable(get_limits):
+        return True
+    _low, high = get_limits()
+    return high <= 0 or get_buf() >= high
 
 
 async def safe_close_writer(writer: asyncio.StreamWriter | None, *, timeout: float = 1.0) -> None:

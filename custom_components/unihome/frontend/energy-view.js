@@ -1,5 +1,5 @@
 // Lazy-loaded State Grid (95598), CSG, and Energy integration view.
-import { busyCall, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, swRow } from "./view-utils.js";
+import { busyCall, ensureStyle, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, swRow } from "./view-utils.js";
 
 const L = {
   zh: {
@@ -254,13 +254,12 @@ const SGCC_TARIFFS = [
   ["fj_resident_tou", "t_res"], ["fj_ev_tou", "t_ev"], ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
 ];
 
-let _candCache = null;
+const _candCache = new WeakMap();
 
 function getSensorCandidates(haStates, isZh) {
   if (!haStates || typeof haStates !== "object") return [];
-  if (_candCache && _candCache.states === haStates && _candCache.isZh === isZh) {
-    return _candCache.list;
-  }
+  const hit = _candCache.get(haStates);
+  if (hit && hit.isZh === isZh) return hit.list;
   const list = Object.keys(haStates)
     .filter((k) => k.startsWith("sensor."))
     .sort()
@@ -269,7 +268,7 @@ function getSensorCandidates(haStates, isZh) {
       const fn = String(st?.attributes?.friendly_name || "");
       return { eid, body: eid.slice(7).toLowerCase(), hay: `${eid} ${fn}`.toLowerCase(), fnLow: fn.toLowerCase(), st };
     });
-  _candCache = { states: haStates, isZh, list };
+  _candCache.set(haStates, { isZh, list });
   return list;
 }
 
@@ -380,8 +379,10 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
     : rawErr;
   const errCls = budMatch && acctsList.length ? "warn" : "err";
   const hasFormDraft = Object.keys(d).some((k) => k !== "cfg_open" && !k.startsWith("acct_open_"));
+  const sr = panel?.shadowRoot;
+  ensureStyle(sr, "data-uh-energy-css", ENG_CSS);
   const cfgOpen = d.cfg_open !== undefined ? !!d.cfg_open : (!acctsList.length || !!(csgQr && csgQr.qr_url) || hasFormDraft || isAuthErr);
-  return `<style>${ENG_CSS}</style><div class="eng-page">
+  return `${sr ? "" : `<style>${ENG_CSS}</style>`}<div class="eng-page">
 <article class="card" style="margin-bottom:16px">
   <h2>${icon("flash", 20)}<span>${esc(s.title)}</span><span class="sp"></span>
     <span class="acts">

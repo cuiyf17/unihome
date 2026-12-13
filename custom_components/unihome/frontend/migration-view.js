@@ -1,5 +1,5 @@
 // Lazy-loaded migration and rollback assistant view.
-import { busyCall, esc as _esc, isZhLang, lazyDraft, pickLocale, swRow } from "./view-utils.js";
+import { busyCall, ensureStyle, esc as _esc, isZhLang, lazyDraft, pickLocale, swRow } from "./view-utils.js";
 
 const SOURCES = [
   "xiaomi_home",
@@ -361,9 +361,11 @@ function renderBackups(backups, d, busy, s, icon, esc) {
   </article>`;
 }
 
-export function render({ data, busy, esc = _esc, icon, lang, draft }) {
+export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const s = loc(lang);
   const isZh = isZhLang(lang);
+  const sr = panel?.shadowRoot;
+  ensureStyle(sr, "data-uh-migration-css", MIG_CSS);
   const st = data || {};
   const d = draft || {};
   const plan = st.plan || null;
@@ -383,7 +385,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft }) {
   const refWarn = refState.items.length ? refState.needsManualCount : (counts.references_warn ?? 0);
 
   const pendingMatches = Number(counts.matched_entities || 0);
-  return `<style>${MIG_CSS}</style><div class="mig-page">
+  return `${sr ? "" : `<style>${MIG_CSS}</style>`}<div class="mig-page">
 <article class="card">
   <h2>${icon("swap-horizontal", 20)}<span>${esc(s.title)}</span><span class="sp"></span>
     <span class="acts">

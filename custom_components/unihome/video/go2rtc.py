@@ -225,6 +225,32 @@ def _pick_webrtc_port() -> int:
     return 0
 
 
+_ORIG_PICK_WEBRTC_PORT = _pick_webrtc_port
+
+
+def _try_bind_loopback_port(port: int) -> int:
+    if port <= 0:
+        return 0
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", port))
+        return port
+    return 0
+
+
+def _try_bind_webrtc_port(port: int) -> int:
+    if port <= 0:
+        return 0
+    with contextlib.suppress(OSError):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tsock:
+            tsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tsock.bind(("0.0.0.0", port))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as usock:
+            usock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            usock.bind(("0.0.0.0", port))
+        return port
+    return 0
+
+
 def scrub_media_url(text: str) -> str:
     """Redact userinfo and query-string secrets inside media URLs before logging or UI display."""
     cleaned = _CRED_RE.sub("://***@", str(text or ""))
@@ -235,6 +261,9 @@ def _pick_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+_ORIG_PICK_LOOPBACK_PORT = _pick_loopback_port
 
 
 def _find_binary(name: str, extra_paths: tuple[str, ...]) -> str | None:
@@ -258,7 +287,7 @@ def _prepare_sock_dir(existing: str | None) -> str:
     if existing and os.path.isdir(existing):
         with contextlib.suppress(OSError):
             os.chmod(existing, 0o700)
-        _unlink_quiet(str(Path(existing) / "go2rtc.sock"), str(Path(existing) / "go2rtc.yaml"))
+        _unlink_quiet(str(Path(existing) / "go2rtc.sock"))
         return existing
     base_dir = (
         "/dev/shm"
@@ -310,6 +339,14 @@ def _write_go2rtc_config(
     if ffmpeg:
         lines.extend(["ffmpeg:", f"  bin: {json.dumps(ffmpeg)}"])
     body = ("\n".join(lines) + "\n").encode("utf-8")
+    existing: bytes | None = None
+    with contextlib.suppress(OSError):
+        if os.path.isfile(cfg_path):
+            existing = Path(cfg_path).read_bytes()
+    if existing == body:
+        with contextlib.suppress(OSError):
+            os.chmod(cfg_path, 0o600)
+        return
     fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, body)
@@ -317,6 +354,46 @@ def _write_go2rtc_config(
         os.close(fd)
     with contextlib.suppress(OSError):
         os.chmod(cfg_path, 0o600)
+
+
+def _prepare_go2rtc_spawn(
+    existing_dir: str | None,
+    ffmpeg: str | None,
+    cached_profile: tuple[list[str], frozenset[str]] | None,
+    last_rtsp_port: int,
+    last_webrtc_port: int,
+) -> tuple[str, str, str, int, int, list[str], frozenset[str]]:
+    temp_dir = _prepare_sock_dir(existing_dir)
+    sock_path = str(Path(temp_dir) / "go2rtc.sock")
+    cfg_path = str(Path(temp_dir) / "go2rtc.yaml")
+    rtsp_port = (
+        (_try_bind_loopback_port(last_rtsp_port) or _pick_loopback_port())
+        if _pick_loopback_port is _ORIG_PICK_LOOPBACK_PORT
+        else _pick_loopback_port()
+    )
+    if cached_profile is not None:
+        lan_ips, blocked_ips = cached_profile
+    else:
+        lan_ips, blocked_ips = _discover_webrtc_network_profile()
+    webrtc_port = (
+        (_try_bind_webrtc_port(last_webrtc_port) or _pick_webrtc_port())
+        if _pick_webrtc_port is _ORIG_PICK_WEBRTC_PORT
+        else _pick_webrtc_port()
+    )
+    cands = (
+        [f"127.0.0.1:{webrtc_port}", *[f"{ip}:{webrtc_port}" for ip in lan_ips]]
+        if webrtc_port > 0
+        else []
+    )
+    _write_go2rtc_config(
+        cfg_path,
+        sock_path,
+        rtsp_port,
+        ffmpeg,
+        webrtc_port=webrtc_port,
+        candidates=cands,
+    )
+    return temp_dir, sock_path, cfg_path, rtsp_port, webrtc_port, list(lan_ips), blocked_ips
 
 
 @dataclass(slots=True)
@@ -361,17 +438,21 @@ class _FallbackGo2RtcWsClient:
         self._cb: Callable[[Any], None] | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._rx_task: asyncio.Task[None] | None = None
+        self._connect_lock = asyncio.Lock()
         self._closed = False
 
     def subscribe(self, cb: Callable[[Any], None]) -> None:
         self._cb = cb
 
     async def _ensure_connected(self) -> aiohttp.ClientWebSocketResponse:
-        if self._ws is None or self._ws.closed:
-            self._ws = await self._session.ws_connect(self._ws_url, params={"src": self._source})
-            if self._rx_task is None or self._rx_task.done():
-                self._rx_task = asyncio.create_task(self._recv_loop())
-        return self._ws
+        if self._ws is not None and not self._ws.closed:
+            return self._ws
+        async with self._connect_lock:
+            if self._ws is None or self._ws.closed:
+                self._ws = await self._session.ws_connect(self._ws_url, params={"src": self._source})
+                if self._rx_task is None or self._rx_task.done():
+                    self._rx_task = asyncio.create_task(self._recv_loop())
+            return self._ws
 
     async def _recv_loop(self) -> None:
         aiohttp_mod = _aiohttp()
@@ -419,8 +500,12 @@ class _FallbackGo2RtcWsClient:
 
     async def close(self) -> None:
         self._closed = True
-        if self._rx_task is not None and not self._rx_task.done():
-            self._rx_task.cancel()
+        rx_task, self._rx_task = self._rx_task, None
+        if rx_task is not None:
+            if not rx_task.done():
+                rx_task.cancel()
+            with contextlib.suppress(BaseException):
+                await rx_task
         if self._ws is not None and not self._ws.closed:
             with contextlib.suppress(Exception):
                 await self._ws.close()
@@ -480,6 +565,9 @@ class Go2RtcSupervisor:
         self._registered_streams: dict[str, tuple[str, ...]] = {}
         self._blocked_webrtc_ips: frozenset[str] = frozenset()
         self._preferred_webrtc_ips: tuple[str, ...] = ()
+        self._net_profile_cache: tuple[float, list[str], frozenset[str]] | None = None
+        self._last_rtsp_port: int = 0
+        self._last_webrtc_port: int = 0
 
     def attach_stop_listener(self) -> None:
         if self._stop_unsub is not None or self.hass is None:
@@ -515,10 +603,6 @@ class Go2RtcSupervisor:
     @property
     def socket_path(self) -> str | None:
         return self._sock_path if self.running else None
-
-    @property
-    def client_session(self) -> aiohttp.ClientSession | None:
-        return self._session
 
     async def _resolve_binaries(self) -> tuple[str | None, str | None]:
         def _locate_go2rtc() -> str | None:
@@ -573,7 +657,7 @@ class Go2RtcSupervisor:
         async with self._start_lock:
             if self._active_streams > 0 or not self.running:
                 return
-            await self._cleanup_process(remove_dir=False)
+            await self._cleanup_process(remove_dir=False, unlink_cfg=False)
 
     def acquire_stream_ref(self) -> None:
         self._active_streams += 1
@@ -619,36 +703,40 @@ class Go2RtcSupervisor:
             if not binary:
                 raise HomeAssistantError("未检测到 go2rtc 可执行文件，请先安装 go2rtc（例如 brew install go2rtc）")
 
-            await self._cleanup_process(remove_dir=False)
+            await self._cleanup_process(remove_dir=False, unlink_cfg=False)
             self._registered_streams.clear()
             self._stderr_tail.clear()
 
             try:
                 aiohttp_mod = _aiohttp()
 
-                self._temp_dir = await run_blocking(self.hass, _prepare_sock_dir, self._temp_dir)
-                self._sock_path = str(Path(self._temp_dir) / "go2rtc.sock")
-                self._cfg_path = str(Path(self._temp_dir) / "go2rtc.yaml")
-                rtsp_port = await run_blocking(self.hass, _pick_loopback_port)
-                lan_ips, blocked_ips = await run_blocking(self.hass, _discover_webrtc_network_profile)
-                webrtc_port = await run_blocking(self.hass, _pick_webrtc_port)
+                now_mono = time.monotonic()
+                cached_profile: tuple[list[str], frozenset[str]] | None = None
+                if self._net_profile_cache is not None and (now_mono - self._net_profile_cache[0]) < 60.0:
+                    cached_profile = (list(self._net_profile_cache[1]), self._net_profile_cache[2])
+                (
+                    self._temp_dir,
+                    self._sock_path,
+                    self._cfg_path,
+                    rtsp_port,
+                    webrtc_port,
+                    lan_ips,
+                    blocked_ips,
+                ) = await run_blocking(
+                    self.hass,
+                    _prepare_go2rtc_spawn,
+                    self._temp_dir,
+                    ffmpeg,
+                    cached_profile,
+                    self._last_rtsp_port,
+                    self._last_webrtc_port,
+                )
+                self._last_rtsp_port = rtsp_port
+                self._last_webrtc_port = webrtc_port
+                if cached_profile is None:
+                    self._net_profile_cache = (time.monotonic(), list(lan_ips), blocked_ips)
                 self._preferred_webrtc_ips = tuple(lan_ips)
                 self._blocked_webrtc_ips = blocked_ips
-                cands = (
-                    [f"127.0.0.1:{webrtc_port}", *[f"{ip}:{webrtc_port}" for ip in lan_ips]]
-                    if webrtc_port > 0
-                    else []
-                )
-                await run_blocking(
-                    self.hass,
-                    _write_go2rtc_config,
-                    self._cfg_path,
-                    self._sock_path,
-                    rtsp_port,
-                    ffmpeg,
-                    webrtc_port=webrtc_port,
-                    candidates=cands,
-                )
 
                 clean_env = {
                     k: v
@@ -676,6 +764,11 @@ class Go2RtcSupervisor:
                 # Wait briefly for the Unix socket API to respond.
                 deadline = time.monotonic() + 3.5
                 last_err = ""
+                unix_conn_cls = getattr(aiohttp_mod, "UnixConnector", None)
+                check_sock_exists = (
+                    isinstance(unix_conn_cls, type)
+                    and isinstance(getattr(self._session, "connector", None), unix_conn_cls)
+                )
                 while time.monotonic() < deadline:
                     if self._proc.returncode is not None:
                         if self._stderr_task is not None:
@@ -683,6 +776,9 @@ class Go2RtcSupervisor:
                                 await asyncio.wait_for(self._stderr_task, timeout=0.2)
                         last_err = "\n".join(self._stderr_tail).strip()
                         break
+                    if check_sock_exists and self._sock_path and not os.path.exists(self._sock_path):
+                        await asyncio.sleep(0.005)
+                        continue
                     try:
                         async with self._session.get("http://localhost/api", timeout=aiohttp_mod.ClientTimeout(total=0.4)) as r:
                             if r.status == 200:
@@ -761,7 +857,13 @@ class Go2RtcSupervisor:
             await self.async_delete_stream(stream_id)
             self.release_stream_ref()
 
-    async def _cleanup_process(self, *, remove_dir: bool = False) -> None:
+    async def _cleanup_process(
+        self,
+        *,
+        remove_dir: bool = False,
+        reset_refs: bool = False,
+        unlink_cfg: bool = True,
+    ) -> None:
         self._cancel_idle_timer()
         sess, self._session = self._session, None
         if sess is not None and not sess.closed:
@@ -778,14 +880,18 @@ class Go2RtcSupervisor:
         sock, self._sock_path = self._sock_path, None
         cfg, self._cfg_path = self._cfg_path, None
         self._started_at = None
-        self._active_streams = 0
+        if reset_refs:
+            self._active_streams = 0
         self._registered_streams.clear()
         if remove_dir:
             tmp, self._temp_dir = self._temp_dir, None
             if tmp:
                 await run_blocking(self.hass, shutil.rmtree, tmp, True)
-        elif sock or cfg:
-            await run_blocking(self.hass, _unlink_quiet, sock, cfg)
+            elif sock or cfg:
+                await run_blocking(self.hass, _unlink_quiet, sock, cfg)
+        elif sock or (unlink_cfg and cfg):
+            to_unlink = (sock, cfg) if unlink_cfg else (sock,)
+            await run_blocking(self.hass, _unlink_quiet, *to_unlink)
 
     async def async_stop(self) -> None:
         """Stop the supervised go2rtc process cleanly and reclaim all memory/temp files."""
@@ -794,7 +900,7 @@ class Go2RtcSupervisor:
             with contextlib.suppress(Exception):
                 unsub()
         async with self._start_lock:
-            await self._cleanup_process(remove_dir=True)
+            await self._cleanup_process(remove_dir=True, reset_refs=True)
 
     def status_dict(self) -> dict[str, Any]:
         return {
@@ -829,6 +935,7 @@ class UniHomeWebRTCProvider:
         self._get_stream_codecs = get_stream_codecs
         self._sessions: dict[str, _ActiveSession] = {}
         self._inflight_sessions: set[str] = set()
+        self._inflight_candidates: dict[str, list[Any]] = {}
         self._inflight_streams: dict[str, str] = {}
         self._aborted_sessions: set[str] = set()
         self._opened_streams: set[str] = set()
@@ -1023,21 +1130,27 @@ class UniHomeWebRTCProvider:
                 and len(sources) == 1
                 and "H264" not in codecs
             )
-            native_g711_audio = ("PCMA" in codecs and "pcma/8000" in offer_low) or (
-                "PCMU" in codecs and "pcmu/8000" in offer_low
+            native_audio_ok = (
+                ("PCMA" in codecs and "pcma/8000" in offer_low)
+                or ("PCMU" in codecs and "pcmu/8000" in offer_low)
+                or ("OPUS" in codecs and "opus/48000" in offer_low)
             )
-            need_opus_fallback = wants_audio and not native_g711_audio
-            has_ff_fn = getattr(self._supervisor, "async_has_ffmpeg", None)
-            has_ff = await has_ff_fn() if callable(has_ff_fn) else bool(getattr(self._supervisor, "_ffmpeg", None))
+            need_opus_fallback = wants_audio and not native_audio_ok
             if session_id in self._aborted_sessions:
                 await _cleanup_if_needed()
                 return
-            if (need_opus_fallback or need_h264_fallback) and has_ff:
-                q_id = quote(stream_id, safe="")
-                if need_h264_fallback:
-                    reg_sources.append(f"ffmpeg:{q_id}#video=h264#query=log_level=error")
-                if need_opus_fallback:
-                    reg_sources.append(f"ffmpeg:{q_id}#audio=opus#query=log_level=error")
+            if need_opus_fallback or need_h264_fallback:
+                has_ff_fn = getattr(self._supervisor, "async_has_ffmpeg", None)
+                has_ff = await has_ff_fn() if callable(has_ff_fn) else bool(getattr(self._supervisor, "_ffmpeg", None))
+                if session_id in self._aborted_sessions:
+                    await _cleanup_if_needed()
+                    return
+                if has_ff:
+                    q_id = quote(stream_id, safe="")
+                    if need_h264_fallback:
+                        reg_sources.append(f"ffmpeg:{q_id}#video=h264#query=log_level=error")
+                    if need_opus_fallback:
+                        reg_sources.append(f"ffmpeg:{q_id}#audio=opus#query=log_level=error")
 
             reg_map = getattr(self._supervisor, "_registered_streams", None)
             cur_reg = reg_map.get(stream_id) if isinstance(reg_map, dict) else None
@@ -1112,11 +1225,26 @@ class UniHomeWebRTCProvider:
             ws_client.subscribe(on_messages)
             config = camera.async_get_webrtc_client_configuration()
             await ws_client.send(WebRTCOffer(offer_sdp, config.configuration.ice_servers))
+            while True:
+                if session_id in self._aborted_sessions or self._sessions.get(session_id) is not active_sess:
+                    break
+                early = self._inflight_candidates.pop(session_id, None)
+                if not early:
+                    break
+                for cand in early:
+                    if session_id in self._aborted_sessions or self._sessions.get(session_id) is not active_sess:
+                        break
+                    await ws_client.send(Go2RtcCandidate(getattr(cand, "candidate", cand)))
+            self._inflight_sessions.discard(session_id)
+            self._inflight_candidates.pop(session_id, None)
         except asyncio.CancelledError:
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
-                if popped.flush_task is not None and not popped.flush_task.done():
-                    popped.flush_task.cancel()
+                if popped.flush_task is not None:
+                    if not popped.flush_task.done():
+                        popped.flush_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await popped.flush_task
                 await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client, session_id=session_id)
                 acquired_cleanup = True
             elif not session_registered:
@@ -1128,8 +1256,11 @@ class UniHomeWebRTCProvider:
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
-                if popped.flush_task is not None and not popped.flush_task.done():
-                    popped.flush_task.cancel()
+                if popped.flush_task is not None:
+                    if not popped.flush_task.done():
+                        popped.flush_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await popped.flush_task
                 await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client, session_id=session_id)
                 acquired_cleanup = True
             elif not session_registered:
@@ -1143,8 +1274,11 @@ class UniHomeWebRTCProvider:
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
-                if popped.flush_task is not None and not popped.flush_task.done():
-                    popped.flush_task.cancel()
+                if popped.flush_task is not None:
+                    if not popped.flush_task.done():
+                        popped.flush_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await popped.flush_task
                 await self.handle_async_webrtc_cleanup(stream_id, camera, popped.ws_client, session_id=session_id)
                 acquired_cleanup = True
             elif not session_registered:
@@ -1160,6 +1294,7 @@ class UniHomeWebRTCProvider:
                 with contextlib.suppress(BaseException):
                     await prewarm_task
             self._inflight_sessions.discard(session_id)
+            self._inflight_candidates.pop(session_id, None)
             self._inflight_streams.pop(session_id, None)
             self._aborted_sessions.discard(session_id)
             if (
@@ -1180,6 +1315,12 @@ class UniHomeWebRTCProvider:
         cand_str = str(getattr(candidate, "candidate", "") or "")
         cip = _extract_candidate_ip(cand_str)
         if cip and _is_blocked_webrtc_ip(cip, getattr(self._supervisor, "_blocked_webrtc_ips", frozenset())):
+            return
+        if session_id in self._inflight_sessions:
+            if session_id not in self._aborted_sessions:
+                buf = self._inflight_candidates.setdefault(session_id, [])
+                if len(buf) < 32:
+                    buf.append(candidate)
             return
         sess = self._sessions.get(session_id)
         if sess is not None:
@@ -1205,8 +1346,11 @@ class UniHomeWebRTCProvider:
         owns_pending = stream_gen is not None
         eff_gen = stream_gen if stream_gen is not None else self._begin_stream_teardown(sess.stream_id)
         try:
-            if sess.flush_task is not None and not sess.flush_task.done():
-                sess.flush_task.cancel()
+            if sess.flush_task is not None:
+                if not sess.flush_task.done():
+                    sess.flush_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await sess.flush_task
             await self.handle_async_webrtc_cleanup(
                 sess.stream_id,
                 sess.camera,
@@ -1222,6 +1366,7 @@ class UniHomeWebRTCProvider:
     async def async_close_all_sessions(self) -> None:
         """Abort inflight offers and tear down all active WebRTC sessions cleanly."""
         self._aborted_sessions.update(self._inflight_sessions)
+        self._inflight_candidates.clear()
         sessions = list(self._sessions.values())
         self._sessions.clear()
         self._opened_streams.clear()
@@ -1231,15 +1376,6 @@ class UniHomeWebRTCProvider:
                 *(self._async_teardown_session(sess, stream_gen=gen) for sess, gen in pairs),
                 return_exceptions=True,
             )
-
-    async def async_register_camera(self, camera: Camera) -> None:
-        return
-
-    async def async_unregister_camera(self, camera: Camera) -> None:
-        return
-
-    async def async_on_camera_prefs_update(self, camera: Camera) -> None:
-        return
 
     async def async_get_image(
         self,

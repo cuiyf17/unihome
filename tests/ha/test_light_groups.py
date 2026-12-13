@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
+
+from homeassistant.core import Context
 
 from custom_components.unihome.const import DEFAULT_OPTIONS, LIVE_KEYS
 from custom_components.unihome.core.light_groups import UniHomeLightGroupEntity, normalize_light_groups
+from custom_components.unihome.light import UniHomeLight
 from unihome.core.types import DeviceInfo, TransportKind
 
 
@@ -191,7 +195,8 @@ async def test_light_group_sync_on_off_flex_switch_bounce_and_guards(hass, monke
     import asyncio
     import custom_components.unihome.core.light_groups as lg_mod
 
-    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_S", 0.05)
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_LOCAL_S", 0.05)
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_MESH_CLOUD_S", 0.05)
     monkeypatch.setattr(lg_mod, "_SYNC_CMD_VERIFY_S", 0.05)
     monkeypatch.setattr(lg_mod, "_SYNC_COOLDOWN_S", 0.25)
 
@@ -375,3 +380,588 @@ async def test_light_group_hide_members_registry_and_exposure(hass, harness, ws,
     assert ereg.async_get(e_l1_aux.entity_id).hidden_by is None
     assert ereg.async_get(e_sw1.entity_id).hidden_by is None
     assert ereg.async_get(e_user.entity_id).hidden_by == er.RegistryEntryHider.USER
+
+
+def _mk_sync_group(hass, eids: list[str], *, rt: Any = None, gid: str = "sync_g") -> tuple[UniHomeLightGroupEntity, list[tuple[str, str, dict, Any]]]:
+    calls: list[tuple[str, str, dict, Any]] = []
+
+    async def _fake_call(domain: str, service: str, data: dict, **kw):
+        calls.append((domain, service, dict(data), kw.get("context")))
+
+    hass.services = SimpleNamespace(async_call=_fake_call)
+    cfg = normalize_light_groups({
+        gid: {
+            "id": gid,
+            "name": "测试联动组",
+            "entities": eids,
+            "sync_on_off": True,
+        }
+    })[gid]
+    ent = UniHomeLightGroupEntity(rt if rt is not None else SimpleNamespace(), gid, cfg)
+    ent.hass = hass
+    ent.async_write_ha_state = lambda *_, **__: None  # type: ignore[method-assign]
+    return ent, calls
+
+
+async def test_light_group_sync_3_lights_single_member_toggle_follows_consensus_not_majority(hass, monkeypatch):
+    """In a 3-light group, toggling 1 light follows prior consensus (turns on 2 stragglers, not reversing the 1)."""
+    import asyncio
+    import custom_components.unihome.core.light_groups as lg_mod
+
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_LOCAL_S", 0.03)
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_MESH_CLOUD_S", 0.03)
+    monkeypatch.setattr(lg_mod, "_SYNC_CMD_VERIFY_S", 0.05)
+
+    hass.states = _FakeStates()
+    eids = ["light.l1", "light.l2", "light.l3"]
+    for eid in eids:
+        hass.states.async_set(eid, "off", {})
+    ent, calls = _mk_sync_group(hass, eids)
+    ent._refresh_consensus()
+    assert ent._consensus_on is False
+
+    # 1 of 3 turns ON -> minority is ON, majority is OFF; consensus was False -> must turn ON l2 and l3!
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    await asyncio.sleep(0.06)
+    assert len(calls) == 1
+    assert calls[0][:3] == ("light", "turn_on", {"entity_id": ["light.l2", "light.l3"]})
+
+    # Stragglers catch up -> consensus becomes True.
+    calls.clear()
+    hass.states.async_set("light.l2", "on", {})
+    hass.states.async_set("light.l3", "on", {})
+    ent._on_member_event()
+    assert ent._consensus_on is True
+
+    # 1 of 3 turns OFF -> minority is OFF, majority is ON; consensus was True -> must turn OFF l1 and l3!
+    hass.states.async_set("light.l2", "off", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l2",
+                "old_state": SimpleNamespace(entity_id="light.l2", state="on"),
+                "new_state": SimpleNamespace(entity_id="light.l2", state="off"),
+            }
+        )
+    )
+    await asyncio.sleep(0.06)
+    assert len(calls) == 1
+    assert calls[0][:3] == ("light", "turn_off", {"entity_id": ["light.l1", "light.l3"]})
+    ent._cancel_sync_work()
+
+
+async def test_light_group_sync_attribute_updates_do_not_reset_debounce(hass, monkeypatch):
+    """Attribute-only updates (old_s == new_s) leave an armed sync timer untouched and never arm a new one."""
+    import asyncio
+    import custom_components.unihome.core.light_groups as lg_mod
+
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_MESH_CLOUD_S", 0.06)
+    hass.states = _FakeStates()
+    hass.states.async_set("light.l1", "off", {})
+    hass.states.async_set("light.l2", "off", {})
+    ent, calls = _mk_sync_group(hass, ["light.l1", "light.l2"])
+    ent._refresh_consensus()
+
+    # Attribute-only event when not split / no timer armed does not arm sync timer.
+    hass.states.async_set("light.l1", "off", {"brightness": 100})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="off"),
+            }
+        )
+    )
+    assert ent._sync_handle is None
+
+    # Real off->on transition arms sync timer.
+    hass.states.async_set("light.l1", "on", {"brightness": 50})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    armed_handle = ent._sync_handle
+    assert armed_handle is not None
+
+    # Follow-up brightness/color_temp pushes while already "on" must NOT cancel/re-arm the timer!
+    for bri in (100, 150, 220):
+        await asyncio.sleep(0.01)
+        hass.states.async_set("light.l1", "on", {"brightness": bri, "color_temp_kelvin": 4000})
+        ent._on_member_event(
+            SimpleNamespace(
+                data={
+                    "entity_id": "light.l1",
+                    "old_state": SimpleNamespace(entity_id="light.l1", state="on"),
+                    "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+                }
+            )
+        )
+        assert ent._sync_handle is armed_handle
+
+    await asyncio.sleep(0.06)
+    assert len(calls) == 1
+    assert calls[0][:3] == ("light", "turn_on", {"entity_id": ["light.l2"]})
+    ent._cancel_sync_work()
+
+
+async def test_light_group_sync_optimistic_write_failure_does_not_reverse_consensus(hass, monkeypatch):
+    """Optimistic member write + failure must not corrupt _consensus_on or reverse sync direction on rollback."""
+    import asyncio
+    import custom_components.unihome.core.light_groups as lg_mod
+
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_MESH_CLOUD_S", 0.03)
+    monkeypatch.setattr(lg_mod, "_SYNC_CMD_VERIFY_S", 0.04)
+
+    hass.states = _FakeStates()
+    hass.states.async_set("light.l1", "off", {})
+    hass.states.async_set("light.l2", "off", {})
+    ent, _ = _mk_sync_group(hass, ["light.l1", "light.l2"])
+    ent._refresh_consensus()
+    assert ent._consensus_on is False
+
+    attempts: list[tuple[str, list[str]]] = []
+    fail_first = True
+
+    async def _optimistic_failing_call(domain: str, service: str, data: dict, **kw):
+        nonlocal fail_first
+        attempts.append((service, list(data["entity_id"])))
+        ctx = kw.get("context")
+        if fail_first and service == "turn_on":
+            fail_first = False
+            # Simulate optimistic state write firing _on_member_event while _sync_sending is True!
+            hass.states.async_set("light.l2", "on", {})
+            ent._on_member_event(
+                SimpleNamespace(
+                    context=ctx,
+                    data={
+                        "entity_id": "light.l2",
+                        "old_state": SimpleNamespace(entity_id="light.l2", state="off"),
+                        "new_state": SimpleNamespace(entity_id="light.l2", state="on"),
+                    },
+                )
+            )
+            raise RuntimeError("mesh ACK timeout")
+        # Second attempt succeeds cleanly.
+        hass.states.async_set("light.l2", "on" if service == "turn_on" else "off", {})
+        ent._on_member_event(
+            SimpleNamespace(
+                context=ctx,
+                data={
+                    "entity_id": "light.l2",
+                    "old_state": SimpleNamespace(entity_id="light.l2", state="off"),
+                    "new_state": SimpleNamespace(entity_id="light.l2", state="on"),
+                },
+            )
+        )
+
+    hass.services = SimpleNamespace(async_call=_optimistic_failing_call)
+
+    # User flips l1 ON -> triggers sync turn_on(l2) which optimistically writes ON then fails.
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert attempts == [("turn_on", ["light.l2"])]
+    assert ent._consensus_on is False  # optimistic write must NOT flip consensus to True!
+
+    # Device l2 rolls back ON -> OFF (even without context) -> must NOT reverse direction to turn_off(l1)!
+    hass.states.async_set("light.l2", "off", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l2",
+                "old_state": SimpleNamespace(entity_id="light.l2", state="on"),
+                "new_state": SimpleNamespace(entity_id="light.l2", state="off"),
+            }
+        )
+    )
+    assert ent._consensus_on is False
+    assert ent._sync_target_on is True
+
+    # Verify retry heals l2 ON cleanly.
+    await asyncio.sleep(0.06)
+    assert attempts == [("turn_on", ["light.l2"]), ("turn_on", ["light.l2"])]
+    assert ent._consensus_on is True
+    ent._cancel_sync_work()
+
+
+async def test_light_group_sync_adaptive_debounce_ha_fast_vs_local_vs_flex_skew(hass, monkeypatch):
+    """Verify HA-fast (0.03s), local non-Mesh (0.12s), mesh/cloud (0.20s), flex-skew EWMA & clean-sync decay."""
+    import custom_components.unihome.core.light_groups as lg_mod
+
+    hass.states = _FakeStates()
+    for eid in ("light.l1", "light.l2", "light.l3"):
+        hass.states.async_set(eid, "off", {})
+
+    transports = {"d1": "miio_lan", "d2": "xiaomihub", "d3": "esphome_mesh"}
+    rt = SimpleNamespace(
+        manager=SimpleNamespace(
+            objects={
+                "u1": SimpleNamespace(entity_id="light.l1", did="d1"),
+                "u2": SimpleNamespace(entity_id="light.l2", did="d2"),
+                "u3": SimpleNamespace(entity_id="light.l3", did="d3"),
+            }
+        ),
+        route=lambda did: {"kind": transports[did]},
+    )
+    ent, _ = _mk_sync_group(hass, ["light.l1", "light.l2", "light.l3"], rt=rt)
+    ent._refresh_consensus()
+
+    scheduled: list[float] = []
+    orig_sched = ent._schedule_sync_check
+
+    def _spy_sched(delay_s: float) -> None:
+        scheduled.append(round(float(delay_s), 4))
+        orig_sched(delay_s)
+
+    monkeypatch.setattr(ent, "_schedule_sync_check", _spy_sched)
+
+    # 1. All 3 available (d3 is esphome_mesh) + external push -> _SYNC_DEBOUNCE_MESH_CLOUD_S (0.20s).
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    assert scheduled[-1] == lg_mod._SYNC_DEBOUNCE_MESH_CLOUD_S
+
+    # 2. Reset unanimous, mark l3 unavailable -> all available members are local non-Mesh -> 0.12s.
+    ent._cancel_sync_work()
+    hass.states.async_set("light.l1", "off", {})
+    hass.states.async_set("light.l2", "off", {})
+    hass.states.async_set("light.l3", "unavailable", {})
+    ent._on_member_event()
+    scheduled.clear()
+
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    assert scheduled[-1] == lg_mod._SYNC_DEBOUNCE_LOCAL_S
+
+    # 3. HA-originated single-member control (Context with user_id) -> 0.03s!
+    ent._cancel_sync_work()
+    hass.states.async_set("light.l1", "off", {})
+    ent._on_member_event()
+    scheduled.clear()
+
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            context=Context(user_id="user_abc"),
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            },
+        )
+    )
+    assert scheduled[-1] == lg_mod._SYNC_DEBOUNCE_HA_S
+
+    # 4. Flex-switch skew: l3 back online as local too, l1 flips ON then l2 flips ON within <= 1.0s.
+    ent._cancel_sync_work()
+    transports["d3"] = "central_mips"
+    for eid in ("light.l1", "light.l2", "light.l3"):
+        hass.states.async_set(eid, "off", {})
+    ent._on_member_event()
+    scheduled.clear()
+
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    assert scheduled[-1] == lg_mod._SYNC_DEBOUNCE_LOCAL_S
+    # 2nd member l2 flips ON within <= 1.0s -> bumps _flex_skew_s, resets _flex_clean_syncs, caps sliding window!
+    hass.states.async_set("light.l2", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l2",
+                "old_state": SimpleNamespace(entity_id="light.l2", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l2", state="on"),
+            }
+        )
+    )
+    expected_skew = round(min(0.55, lg_mod._SYNC_DEBOUNCE_LOCAL_S * 1.4 + 0.04), 4)
+    assert round(ent._flex_skew_s, 4) == expected_skew
+    assert ent._flex_clean_syncs == 0
+    assert scheduled[-1] <= expected_skew
+
+    # 5. Consecutive single-member-only syncs decay _flex_skew_s slowly back toward base.
+    ent._cancel_sync_work()
+    skew_before_decay = ent._flex_skew_s
+    for step_idx in range(4):
+        for eid in ("light.l1", "light.l2", "light.l3"):
+            hass.states.async_set(eid, "off", {})
+        ent._on_member_event()
+        hass.states.async_set("light.l1", "on", {})
+        ent._on_member_event(
+            SimpleNamespace(
+                data={
+                    "entity_id": "light.l1",
+                    "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                    "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+                }
+            )
+        )
+        # Simulate sync completing cleanly with l2/l3 turning on.
+        async def _complete_sync(_eids, turn_on):
+            for eid in ("light.l2", "light.l3"):
+                hass.states.async_set(eid, "on" if turn_on else "off", {})
+
+        monkeypatch.setattr(ent, "_async_call_eids_on_off", _complete_sync)
+        await ent._async_enforce_sync_on_off()
+        assert ent._flex_clean_syncs == step_idx + 1
+    assert ent._flex_skew_s < skew_before_decay
+    ent._cancel_sync_work()
+
+
+async def test_light_group_sync_rapid_double_toggle_during_inflight_sync(hass, monkeypatch):
+    """A rapid opposite toggle of l1 during in-flight turn_on(l2) immediately reverses and re-syncs l2 OFF."""
+    import asyncio
+    import custom_components.unihome.core.light_groups as lg_mod
+
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_MESH_CLOUD_S", 0.02)
+    monkeypatch.setattr(lg_mod, "_SYNC_CMD_VERIFY_S", 0.04)
+
+    hass.states = _FakeStates()
+    hass.states.async_set("light.l1", "off", {})
+    hass.states.async_set("light.l2", "off", {})
+    ent, _ = _mk_sync_group(hass, ["light.l1", "light.l2"])
+    ent._refresh_consensus()
+
+    in_flight_started = asyncio.Event()
+    release_in_flight = asyncio.Event()
+    calls: list[tuple[str, list[str]]] = []
+
+    async def _slow_call(domain: str, service: str, data: dict, **kw):
+        calls.append((service, list(data["entity_id"])))
+        ctx = kw.get("context")
+        if service == "turn_on" and not in_flight_started.is_set():
+            in_flight_started.set()
+            await release_in_flight.wait()
+        for eid in data["entity_id"]:
+            hass.states.async_set(eid, "on" if service == "turn_on" else "off", {})
+            ent._on_member_event(
+                SimpleNamespace(
+                    context=ctx,
+                    data={
+                        "entity_id": eid,
+                        "old_state": SimpleNamespace(entity_id=eid, state="off" if service == "turn_on" else "on"),
+                        "new_state": SimpleNamespace(entity_id=eid, state="on" if service == "turn_on" else "off"),
+                    },
+                )
+            )
+
+    hass.services = SimpleNamespace(async_call=_slow_call)
+
+    # Toggle l1 ON -> debounce launches in-flight turn_on(l2).
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    await asyncio.wait_for(in_flight_started.wait(), timeout=1.0)
+    assert ent._sync_sending is True
+    assert ent._sync_target_on is True
+
+    # Rapid double-toggle: user flips l1 back OFF while turn_on(l2) is still awaiting!
+    hass.states.async_set("light.l1", "off", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="on"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="off"),
+            }
+        )
+    )
+    assert ent._sync_target_on is False
+    assert ent._sync_reschedule is True
+    assert ent._sync_retries == 0
+
+    # Release turn_on(l2); prompt 0.05s re-sync must turn l2 back OFF!
+    release_in_flight.set()
+    await asyncio.sleep(0.10)
+    assert calls == [("turn_on", ["light.l2"]), ("turn_off", ["light.l2"])]
+    assert hass.states.get("light.l2").state == "off"
+    assert ent._consensus_on is False
+    ent._cancel_sync_work()
+
+
+async def test_light_group_cmd_inflight_suppresses_duplicate_member_sync(hass, monkeypatch):
+    """While async_turn_on is mid-flight (_group_cmd_inflight=True), partial member events must not schedule sync."""
+    import asyncio
+    import custom_components.unihome.core.light_groups as lg_mod
+
+    monkeypatch.setattr(lg_mod, "_SYNC_DEBOUNCE_MESH_CLOUD_S", 0.02)
+    monkeypatch.setattr(lg_mod, "_SYNC_CMD_VERIFY_S", 0.05)
+
+    hass.states = _FakeStates()
+    for eid in ("light.l1", "light.l2", "light.l3"):
+        hass.states.async_set(eid, "off", {})
+    ent, _ = _mk_sync_group(hass, ["light.l1", "light.l2", "light.l3"])
+    ent._refresh_consensus()
+
+    cmd_started = asyncio.Event()
+    cmd_release = asyncio.Event()
+    calls: list[tuple[str, list[str]]] = []
+
+    async def _group_call(domain: str, service: str, data: dict, **_kw):
+        eids = data["entity_id"] if isinstance(data["entity_id"], list) else [data["entity_id"]]
+        calls.append((service, list(eids)))
+        cmd_started.set()
+        await cmd_release.wait()
+        for eid in eids:
+            hass.states.async_set(eid, "on", {})
+
+    hass.services = SimpleNamespace(async_call=_group_call)
+
+    task = asyncio.create_task(ent.async_turn_on())
+    await asyncio.wait_for(cmd_started.wait(), timeout=1.0)
+    assert ent._group_cmd_inflight is True
+
+    # l1 reports ON mid-flight while l2, l3 are still OFF -> sync timer must NOT be armed!
+    hass.states.async_set("light.l1", "on", {})
+    ent._on_member_event(
+        SimpleNamespace(
+            data={
+                "entity_id": "light.l1",
+                "old_state": SimpleNamespace(entity_id="light.l1", state="off"),
+                "new_state": SimpleNamespace(entity_id="light.l1", state="on"),
+            }
+        )
+    )
+    assert ent._sync_handle is None
+    await asyncio.sleep(0.04)
+    assert len(calls) == 1  # No duplicate sync calls fired mid-flight!
+
+    # Release group turn_on; verify timer sees all 3 ON and fires 0 extra calls.
+    cmd_release.set()
+    await task
+    assert ent._group_cmd_inflight is False
+    for eid in ("light.l1", "light.l2", "light.l3"):
+        ent._on_member_event(
+            SimpleNamespace(
+                data={
+                    "entity_id": eid,
+                    "old_state": SimpleNamespace(entity_id=eid, state="off"),
+                    "new_state": SimpleNamespace(entity_id=eid, state="on"),
+                }
+            )
+        )
+    await asyncio.sleep(0.07)
+    assert len(calls) == 1
+    assert ent._consensus_on is True
+    ent._cancel_sync_work()
+
+
+async def test_light_turn_on_orders_on_before_brightness_and_ct():
+    """UniHomeLight.async_turn_on places 'on': True first in values before brightness and color_temp."""
+    from unihome.core.entities import EntityDesc, Platform
+
+    desc = EntityDesc(
+        platform=Platform.LIGHT,
+        key="light_2",
+        name="Mesh Lamp",
+        siid=2,
+        props={
+            "on": SimpleNamespace(siid=2, piid=1, unit="", value_list=()),
+            "brightness": SimpleNamespace(siid=2, piid=2, unit="", value_list=()),
+            "color_temp": SimpleNamespace(siid=2, piid=3, unit="kelvin", value_list=()),
+        },
+        options={"brightness_range": (1, 100), "color_temp_kelvin": (2700, 6500)},
+    )
+    written: list[dict[tuple[int, int], Any]] = []
+    values_store: dict[tuple[int, int], Any] = {(2, 1): False}
+
+    class _FakeRt:
+        def __init__(self) -> None:
+            self.hub = SimpleNamespace(
+                prop=lambda _did, siid, piid: values_store.get((siid, piid)),
+                spec_for=lambda _did: None,
+            )
+
+        @staticmethod
+        def device_info(_info: Any) -> None:
+            return None
+
+        @staticmethod
+        def value(_did: str, siid: int, piid: int) -> Any:
+            return values_store.get((siid, piid))
+
+        async def async_set(self, _did: str, out: dict[tuple[int, int], Any]) -> None:
+            written.append(dict(out))
+            values_store.update(out)
+
+    ent = UniHomeLight(_FakeRt(), SimpleNamespace(did="mesh_1", model="yeelink.light.mesh1", name="Lamp"), desc)
+    ent.async_write_ha_state = lambda *_, **__: None  # type: ignore[method-assign]
+
+    role_calls: list[dict[str, Any]] = []
+    orig_set_roles = ent.async_set_roles
+
+    async def _spy_set_roles(vals):
+        role_calls.append(dict(vals))
+        await orig_set_roles(vals)
+
+    ent.async_set_roles = _spy_set_roles  # type: ignore[method-assign]
+
+    # Turning on from OFF with brightness + color_temp must put "on": True FIRST!
+    await ent.async_turn_on(brightness=255, color_temp_kelvin=4000)
+    assert len(role_calls) == 1
+    assert list(role_calls[0].keys()) == ["on", "brightness", "color_temp"]
+    assert role_calls[0] == {"on": True, "brightness": 100, "color_temp": 4000}
+    assert list(written[0].keys()) == [(2, 1), (2, 2), (2, 3)]
+
+    # Already ON with brightness only still preserves non-redundant behavior.
+    role_calls.clear()
+    await ent.async_turn_on(brightness=128)
+    assert list(role_calls[0].keys()) == ["brightness"]
+
+    # Bare turn_on() while already ON still sends {"on": True}.
+    role_calls.clear()
+    await ent.async_turn_on()
+    assert role_calls[0] == {"on": True}

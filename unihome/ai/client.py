@@ -637,7 +637,13 @@ class ChatClient:
             "size": size,
             "response_format": "b64_json",
         }
-        data = await self._once("POST", url, body, timeout or self.timeout)
+        raw_resp, _ctype = await self._once_bytes(
+            "POST", url, body, timeout or self.timeout, (MAX_IMAGE_BYTES * 4) // 3 + 65_536
+        )
+        try:
+            data = json.loads(raw_resp.decode("utf-8", errors="replace"))
+        except ValueError:
+            raise AiReplyError("AI service did not answer JSON") from None
         items = data.get("data") if isinstance(data, dict) else None
         if not isinstance(items, list) or not items or not isinstance(items[0], dict):
             raise AiReplyError("image reply has no data")
@@ -677,20 +683,30 @@ async def detect_endpoint(
 
     Only loopback addresses are browsed; anything else in ``candidates`` is skipped.
     """
-    for base in candidates:
-        if not is_loopback_url(base):
-            continue
-        client = ChatClient(session, base, timeout=timeout, retry_delay=0)
+    loopback_bases = [base for base in candidates if is_loopback_url(base)]
+    if not loopback_bases:
+        return None
+
+    async def _probe(base: str) -> dict[str, Any] | None:
         try:
+            client = ChatClient(session, base, timeout=timeout, retry_delay=0)
             models = await client._once("GET", f"{client.base_url}/models", None, timeout)
         except AiError:
-            continue
+            return None
         items = models.get("data") if isinstance(models, dict) else None
         if not isinstance(items, list):
-            continue
-        names = [it["id"] for it in items[:MAX_MODELS]
-                 if isinstance(it, dict) and isinstance(it.get("id"), str) and 0 < len(it["id"]) <= 128]
+            return None
+        names = [
+            it["id"]
+            for it in items[:MAX_MODELS]
+            if isinstance(it, dict) and isinstance(it.get("id"), str) and 0 < len(it["id"]) <= 128
+        ]
         return {"base_url": client.base_url, "models": names}
+
+    results = await asyncio.gather(*(_probe(base) for base in loopback_bases), return_exceptions=True)
+    for res in results:
+        if isinstance(res, dict):
+            return res
     return None
 
 

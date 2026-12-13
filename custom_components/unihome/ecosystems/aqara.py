@@ -166,7 +166,8 @@ def platform_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "wiz",
         "hue",
     ):
-        if brand in out or not isinstance(options.get(brand), Mapping):
+        brand_opt = options.get(brand)
+        if brand in out or not isinstance(brand_opt, Mapping) or brand_opt.get("enabled") is False:
             continue
         if brand == "gree":
             from unihome.platforms.gree import entry_platform_options as _entry_opts

@@ -5,6 +5,17 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.0] - 2026-12-13
+
+### Performance
+- **Fast Light-Group Sibling Sync (`core/light_groups.py`, `light.py`)**: Replace fixed `0.85s` joint-sync debounce with source-aware adaptive debounce (`0.03s` for HA origin, `0.12s` for local non-mesh, `0.20s` + capped flex-switch EWMA window for mesh/cloud), prevent attribute-only events from resetting an armed debounce timer, add rapid double-toggle `_sync_reschedule`, reorder `"on": True` first in multi-attribute `turn_on`, cache union capabilities monotonically to eliminate startup entity registry writes, and skip redundant member state scans during armed non-edge coalesce windows.
+- **BLE Mesh, Router SSH Proxy & MiioLAN Hot Paths (`ble/`, `esphome_mesh/`, `miio_lan/`, `net/mqtt.py`, `router/`)**: Fix 24-bit `next_seq` unsigned underflow, pipeline `set_props`, bound concurrent `get_props` (`_GET_CONCURRENCY=3`) while protecting sleepy Mesh sensors from unsolicited RF GETs, apply `0ms` co-TX grace, per-proxy TX locks, passive `BleakSource` scanning, single-SSH Lua ring-capped router BT proxy streaming, `MqttSession` deliver-before-ACK with zero-delay fast writes, and 2-level priority semaphores without `high_prio` call-signature breakage.
+- **Zero Extra Wakeups, Disk Wear & HA Recorder Churn (`core/supervisor.py`, `core/mesh_self_heal.py`, `core/cloud.py`, `core/spec.py`, `sensor.py`, `platforms/`, `video/`)**: Mark `CloudMqttTransport` push-capable, block wake-polling of sleepy BLE/`blt.` devices and Z-locks (while preserving powered-gateway shadow RAM checks), debounce self-heal Store writes via blake2b signature dedup and backoff schedules, cap translation cache (`64`) and direct still cache (`12 MiB`), coalesce fast-changing numeric/link sensors (`5s` / `60s`), remove deprecated HA fan flags, and adopt HA 2026.9+ native APIs.
+- **Frontend UI & Packaging (`frontend/*`, `scripts/build_release_zip.py`)**: Add fast dialog-only renders (`_renderDlg`) preserving scroll and IME/focus state, gate chip scroll reads, `content-visibility: auto` on room sections, inject view CSS once via `ensureStyle`, remove dead i18n keys/styles, and trim redundant release assets while retaining `brand/icon.svg`.
+
+### Fixed
+- **Cross-Repo Hardening (`zhonghong v0.1.11` & `xiaomihub v0.5.1` Absorption)**: Consume 5-byte `count=0` empty ZhongHong status replies without byte drops, harden UDP/TCP teardown (`_UdpProto` transport token guard, `writer.is_closing()`, atomic zip writes via `.tmp` + `os.replace`), reject oversized MIPS `ret_topic` frames before slicing, clear `_net_dedup` on Mesh IV-index bumps, and decode raw ESPHome BLE advertisements in a single LTV pass.
+
 ## [0.3.9] - 2026-12-13
 
 ### Added

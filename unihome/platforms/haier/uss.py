@@ -1265,14 +1265,6 @@ class HaierUssSession:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
 
-    async def _send_raw(self, frame: bytes) -> None:
-        async with self._send_lock:
-            writer = self._writer
-            if writer is None:
-                raise HaierProtocolError("haier uSS session not connected")
-            writer.write(frame)
-            await asyncio.wait_for(writer.drain(), timeout=self.timeout)
-
     async def _send_biz_epp(self, epp_frame: bytes) -> None:
         async with self._send_lock:
             writer = self._writer

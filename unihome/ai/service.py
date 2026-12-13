@@ -150,6 +150,9 @@ class AiDisabled(AiError):
     code = "ai_disabled"
 
 
+_UNSET = object()
+
+
 @dataclass(slots=True)
 class _Pending:
     expires: float
@@ -299,6 +302,7 @@ class AiService:
         max_steps: int | None = None,
         conversation_id: str | None = None,
         context_note: str = "",
+        fast: Any = _UNSET,
     ) -> dict[str, Any]:
         """Plan ``text``; unless ``dry_run``, run the safe steps and park the risky ones."""
         out: dict[str, Any] = {"plan_id": None, "plan": None, "done": [], "skipped": [],
@@ -311,7 +315,8 @@ class AiService:
             and self.memory.max_turns > 0
         )
         history = self.memory.get(conversation_id) if use_mem else ()
-        fast = self.try_fast(text, system=system, source=source)
+        if fast is _UNSET:
+            fast = self.try_fast(text, system=system, source=source)
         try:
             if fast is not None:
                 plan = fast.plan

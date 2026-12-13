@@ -28,10 +28,6 @@ _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
 _PID_PROTOCOLS = {"6": "ble", "16": "mesh", "3": "zigbee", "0": "wifi"}
-_KNOWN_DEVICE_KEYS = frozenset({
-    "did", "model", "name", "spec_type", "urn", "token", "localip", "local_ip",
-    "mac", "parent_id", "isOnline", "is_online", "protocol",
-})
 _KEEP_CLOUD_EXTRA_KEYS = frozenset({
     "pid", "pdid", "uid", "owner", "fw_version", "split_names", "extra",
     "subclass_id", "members", "group_members", "child_dids", "member_dids",
@@ -175,8 +171,6 @@ def infer_device_protocol(
         if pid_s == "8":
             return "wifi" if ip else "mesh"
         if pid_s == "17":
-            if did_s.startswith("blt.") or (urn_s and _MESH_URN_RE.search(urn_s)):
-                return "mesh"
             return "wifi" if ip else "subdevice"
         mapped = _PID_PROTOCOLS.get(pid_s)
         if mapped:
@@ -190,11 +184,6 @@ def infer_device_protocol(
             return kind
         if model_low.startswith(("linp.sensor_occupy.", "lemesh.", "yeelink.light.mbulb")):
             return "mesh"
-        if (
-            model_low.startswith(("linp.sensor_ht.", "linp.magnet.", "hhcc.", "miaomiaoce.", "cleargrass."))
-            and did_s.startswith("blt.")
-        ):
-            return "ble"
     if ip:
         return "wifi"
     return ""
@@ -388,7 +377,12 @@ class CloudApi(abc.ABC):
                 continue
         return by_key
 
-    async def prop_get(self, keys: Iterable[PropKey], source: TransportKind) -> list[PropValue]:
+    async def prop_get(
+        self,
+        keys: Iterable[PropKey],
+        source: TransportKind,
+        datasource: int = 1,
+    ) -> list[PropValue]:
         if not isinstance(keys, (list, tuple)):
             keys = list(keys)
         non_readable: dict[tuple[str, int, int], int] | None = getattr(self, "_non_readable_props", None)
@@ -410,8 +404,10 @@ class CloudApi(abc.ABC):
             chunk = query_keys[i:i + self.max_batch]
             params = [{"did": k.did, "siid": k.siid, "piid": k.piid} for k in chunk]
             try:
-                res = _result(await self._call(self.path_prop_get, {"datasource": 1, "params": params}),
-                              "prop/get")
+                res = _result(
+                    await self._call(self.path_prop_get, {"datasource": datasource, "params": params}),
+                    "prop/get",
+                )
             except asyncio.CancelledError:
                 raise
             except DeviceOffline as e:
@@ -421,18 +417,22 @@ class CloudApi(abc.ABC):
                 continue
             chunk_by_key = self._parse_prop_rows(res)
             retry_keys = (
-                [
-                    k
-                    for k in chunk
-                    if (got := chunk_by_key.get((k.did, k.siid, k.piid))) is None
-                    or (
-                        got[1] != 0
-                        and got[1] not in DEVICE_OFFLINE_CODES
-                        and got[1] not in _PERMANENT_PROP_ERRORS
-                    )
-                ]
-                if chunk_by_key
-                else []
+                []
+                if datasource == 2
+                else (
+                    list(chunk)
+                    if not chunk_by_key
+                    else [
+                        k
+                        for k in chunk
+                        if (got := chunk_by_key.get((k.did, k.siid, k.piid))) is None
+                        or (
+                            got[1] != 0
+                            and got[1] not in DEVICE_OFFLINE_CODES
+                            and got[1] not in _PERMANENT_PROP_ERRORS
+                        )
+                    ]
+                )
             )
             if retry_keys:
                 retry_params = [{"did": k.did, "siid": k.siid, "piid": k.piid} for k in retry_keys]

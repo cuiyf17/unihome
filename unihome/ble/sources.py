@@ -26,10 +26,15 @@ from unihome.net.jsonwire import loads, loads_object
 
 from .ad import (
     AD_COMPLETE_NAME,
+    AD_MANUFACTURER_DATA,
     AD_MESH_BEACON,
     AD_MESH_MESSAGE,
     AD_SERVICE_DATA_16,
     AD_SHORT_NAME,
+    ATC_PVVX_UUID16,
+    MFR_SWITCHBOT,
+    QINGPING_UUID16,
+    SWITCHBOT_UUID16,
     Advertisement,
 )
 from .bthome import BTHOME_UUID128_TO_16
@@ -41,23 +46,34 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 _EID_KEY = re.compile(r"^eid_([0-9a-fA-F]{4})$")
 _XHUB_BIN_HDR = struct.Struct("<BBbH")
-_SEEN_DEVICES_MAX = 256
 _UUID_META_TTL_S = 60.0
-_CB_FILTER_UUID_STRS = ("FE95", "FCD2", "181C", "181E", "1828", "1827")
+_CB_FILTER_UUID_STRS = ("FE95", "FCD2", "181C", "181E", "1828", "1827", "FDCD", "181A", "FD3D")
 MESH_PROXY_UUID128 = "00001828-0000-1000-8000-00805f9b34fb"
 MESH_PROV_UUID128 = "00001827-0000-1000-8000-00805f9b34fb"
-_RELEVANT_UUID16 = frozenset({0xFE95, 0xFCD2, 0x181C, 0x181E, 0x1828, 0x1827})
+QINGPING_UUID128 = "0000fdcd-0000-1000-8000-00805f9b34fb"
+ATC_PVVX_UUID128 = "0000181a-0000-1000-8000-00805f9b34fb"
+SWITCHBOT_UUID128 = "0000fd3d-0000-1000-8000-00805f9b34fb"
+_RELEVANT_UUID16 = frozenset({
+    0xFE95, 0xFCD2, 0x181C, 0x181E, 0x1828, 0x1827,
+    QINGPING_UUID16, ATC_PVVX_UUID16, SWITCHBOT_UUID16,
+})
 _UUID_STR_TO_16: dict[str, int] = {
     **BTHOME_UUID128_TO_16,
     FE95_UUID128: 0xFE95,
     MESH_PROXY_UUID128: 0x1828,
     MESH_PROV_UUID128: 0x1827,
+    QINGPING_UUID128: QINGPING_UUID16,
+    ATC_PVVX_UUID128: ATC_PVVX_UUID16,
+    SWITCHBOT_UUID128: SWITCHBOT_UUID16,
     "fe95": 0xFE95,
     "fcd2": 0xFCD2,
     "181c": 0x181C,
     "181e": 0x181E,
     "1828": 0x1828,
     "1827": 0x1827,
+    "fdcd": QINGPING_UUID16,
+    "181a": ATC_PVVX_UUID16,
+    "fd3d": SWITCHBOT_UUID16,
 }
 
 
@@ -227,16 +243,6 @@ def _clear_seen_devices(scanner: Any) -> None:
         seen.clear()
 
 
-def _trim_seen_devices(scanner: Any) -> int:
-    """Clear Bleak's ``_backend.seen_devices`` when it grows past 256 entries."""
-    seen = getattr(getattr(scanner, "_backend", None), "seen_devices", None)
-    if not isinstance(seen, dict) or len(seen) <= _SEEN_DEVICES_MAX:
-        return 0
-    dropped = len(seen)
-    seen.clear()
-    return dropped
-
-
 def _service_uuid16(key: Any) -> int | None:
     if isinstance(key, int) and not isinstance(key, bool):
         return key if key in _RELEVANT_UUID16 else None
@@ -264,7 +270,7 @@ def has_bleak() -> bool:
 class BleakSource:
     """Passive scanner. ``scanner_factory`` lets tests inject a fake instead of ``bleak``."""
 
-    __slots__ = ("_factory", "_last_err_ts", "_scanner", "_uuid_mac", "_uuid_meta", "adapter", "running")
+    __slots__ = ("_detect_count", "_factory", "_last_err_ts", "_scanner", "_uuid_mac", "_uuid_meta", "adapter", "running")
 
     def __init__(self, adapter: BleAdapter, *, scanner_factory: Callable[..., Any] | None = None) -> None:
         self.adapter = adapter
@@ -274,11 +280,13 @@ class BleakSource:
         self._uuid_meta: dict[str, tuple[str, int, float]] = {}
         self.running = False
         self._last_err_ts = -60.0
+        self._detect_count = 0
 
     def _process_detect(self, device: Any, adv: Any) -> None:
         svc = adv.service_data or {}
         suuids = getattr(adv, "service_uuids", None) or ()
-        if not svc and not suuids:
+        mfr = getattr(adv, "manufacturer_data", None) or {}
+        if not svc and not suuids and MFR_SWITCHBOT not in mfr:
             return
         addr = str(getattr(device, "address", "") or "")
         mac = try_normalize_mac(addr) if addr else ""
@@ -288,6 +296,8 @@ class BleakSource:
         raw_fe95 = svc.get(FE95_UUID128)
         bthome_items: list[tuple[int, bytes]] = []
         mesh_sdata: dict[int, bytes] = {}
+        passive_sdata: dict[int, bytes] = {}
+        passive_mdata: dict[int, bytes] = {MFR_SWITCHBOT: bytes(mfr[MFR_SWITCHBOT])} if MFR_SWITCHBOT in mfr else {}
         for k, v in svc.items():
             u16 = _service_uuid16(k)
             if u16 is None:
@@ -297,13 +307,15 @@ class BleakSource:
                     raw_fe95 = v
             elif u16 in (0x1828, 0x1827):
                 mesh_sdata[u16] = bytes(v)
+            elif u16 in (QINGPING_UUID16, ATC_PVVX_UUID16, SWITCHBOT_UUID16):
+                passive_sdata[u16] = bytes(v)
             else:
                 bthome_items.append((u16, bytes(v)))
         for su in suuids:
             u16 = _service_uuid16(su)
             if u16 in (0x1828, 0x1827) and u16 not in mesh_sdata:
                 mesh_sdata[u16] = b""
-        if raw_fe95 is None and not bthome_items and not mesh_sdata:
+        if raw_fe95 is None and not bthome_items and not mesh_sdata and not passive_sdata and not passive_mdata:
             return
         now = time.monotonic()
         fe95_pdid = int.from_bytes(raw_fe95[2:4], "little") if raw_fe95 is not None and len(raw_fe95) >= 4 else 0
@@ -338,16 +350,18 @@ class BleakSource:
             self.adapter.ingest_mibeacon(bytes(raw_fe95), rssi_val, fallback_mac=mac, source_node="local")
         for u16, bth_raw in bthome_items:
             self.adapter.ingest_bthome(u16, bth_raw, rssi_val, mac=mac, name=name, source_node="local")
-        if mesh_sdata:
+        if mesh_sdata or passive_sdata or passive_mdata:
             beacons: tuple[bytes, ...] = ()
             if 0x1827 in mesh_sdata and not mesh_sdata[0x1827] and cached_pdid > 0:
                 beacons = (b"\x00\x03\x8f" + cached_pdid.to_bytes(2, "big") + b"\x00" * 12,)
+            combined_sdata = {**mesh_sdata, **passive_sdata}
             self.adapter.ingest_advertisement(
                 Advertisement(
                     mac=mac,
                     rssi=rssi_val,
                     name=name,
-                    service_data=mesh_sdata,
+                    service_data=combined_sdata,
+                    manufacturer_data=passive_mdata,
                     mesh_beacons=beacons,
                     source_node="local",
                     rx_mono=now,
@@ -370,7 +384,11 @@ class BleakSource:
                 _LOG.exception("bleak callback failed")
         finally:
             if self._scanner is not None:
-                _clear_seen_devices(self._scanner)
+                self._detect_count += 1
+                seen = getattr(getattr(self._scanner, "_backend", None), "seen_devices", None)
+                if self._detect_count >= 100 or (isinstance(seen, dict) and len(seen) > 64):
+                    self._detect_count = 0
+                    _clear_seen_devices(self._scanner)
 
     async def start(self) -> None:
         if self._factory is None:
@@ -379,11 +397,30 @@ class BleakSource:
             except Exception as exc:
                 raise SourceUnavailable("bleak is not installed") from exc
             self._factory = BleakScanner
-        scanner = self._factory(detection_callback=self._on_detect)
+        used_passive = False
+        try:
+            scanner = self._factory(detection_callback=self._on_detect, scanning_mode="passive")
+            used_passive = True
+        except Exception as exc:
+            if isinstance(exc, TypeError) or (sys.platform == "darwin" and "passive" in str(exc).lower()):
+                scanner = self._factory(detection_callback=self._on_detect)
+            else:
+                raise
         self._scanner = scanner
         try:
             _install_macos_autorelease_loop(asyncio.get_running_loop())
-            await scanner.start()
+            try:
+                await scanner.start()
+            except Exception as exc:
+                if used_passive and sys.platform == "darwin" and "passive" in str(exc).lower():
+                    with contextlib.suppress(BaseException):
+                        await finish_cleanup(scanner.stop())
+                    _clear_seen_devices(scanner)
+                    scanner = self._factory(detection_callback=self._on_detect)
+                    self._scanner = scanner
+                    await scanner.start()
+                else:
+                    raise
             _install_cb_service_data_filter(scanner)
         except BaseException:
             self._scanner = None
@@ -410,6 +447,7 @@ def _extract_relevant_ad(
     mesh_msgs: list[bytes],
     mesh_bcns: list[bytes],
     name: str,
+    mdata: dict[int, bytes] | None = None,
 ) -> str:
     """Single-pass LTV scan extracting relevant service data, mesh PDUs, and name."""
     n = len(raw)
@@ -433,6 +471,11 @@ def _extract_relevant_ad(
                 u16 = raw[vpos] | (raw[vpos + 1] << 8)
                 if u16 in _RELEVANT_UUID16 and u16 not in sdata:
                     sdata[u16] = bytes(raw[vpos + 2:end])
+        elif t == AD_MANUFACTURER_DATA:
+            if mdata is not None and vlen >= 2:
+                cid = raw[vpos] | (raw[vpos + 1] << 8)
+                if cid == MFR_SWITCHBOT and cid not in mdata:
+                    mdata[cid] = bytes(raw[vpos + 2:end])
         elif t == AD_MESH_MESSAGE:
             if collect_msgs and vlen >= 14:
                 mesh_msgs.append(bytes(raw[vpos:end]))
@@ -483,6 +526,8 @@ class HaBluetoothSource:
                 u16 = _service_uuid16(k)
                 if u16 is not None:
                     sdata[u16] = bytes(v)
+            mfr = getattr(service_info, "manufacturer_data", None) or {}
+            mdata: dict[int, bytes] = {MFR_SWITCHBOT: bytes(mfr[MFR_SWITCHBOT])} if MFR_SWITCHBOT in mfr else {}
             raw_msgs = getattr(service_info, "mesh_messages", None)
             raw_bcns = getattr(service_info, "mesh_beacons", None)
             mesh_msgs: list[bytes] = list(raw_msgs) if raw_msgs else []
@@ -492,12 +537,12 @@ class HaBluetoothSource:
             if raw is None:
                 raw = getattr(getattr(service_info, "advertisement", None), "raw", None)
             if isinstance(raw, (bytes, bytearray, memoryview)) and raw:
-                name = _extract_relevant_ad(raw, sdata, mesh_msgs, mesh_bcns, name)
+                name = _extract_relevant_ad(raw, sdata, mesh_msgs, mesh_bcns, name, mdata)
 
             mac = str(getattr(service_info, "address", "") or "")
             norm_mac = try_normalize_mac(mac) if mac else ""
 
-            if not sdata and not mesh_msgs and not mesh_bcns:
+            if not sdata and not mdata and not mesh_msgs and not mesh_bcns:
                 has_relevant_uuid = False
                 svc_uuids = getattr(service_info, "service_uuids", None)
                 if svc_uuids:
@@ -519,16 +564,19 @@ class HaBluetoothSource:
                 s_fp = next(iter(sdata.items()))
             else:
                 s_fp = frozenset(sdata.items())
-            if not mesh_msgs and not mesh_bcns:
+            m_fp: Any = mdata.get(MFR_SWITCHBOT, b"") if mdata else b""
+            if not mesh_msgs and not mesh_bcns and not m_fp:
                 fp: Any = s_fp if isinstance(s_fp, tuple) and len(s_fp) == 2 else (s_fp, (), ())
             else:
-                fp = (s_fp, tuple(mesh_msgs) if mesh_msgs else (), tuple(mesh_bcns) if mesh_bcns else ())
+                fp = (s_fp, tuple(mesh_msgs) if mesh_msgs else (), tuple(mesh_bcns) if mesh_bcns else (), m_fp)
 
             fp_key = (norm_mac, source_node)
             prev_hit = self._recent_fps.get(fp_key)
             if prev_hit is not None and prev_hit[0] == fp and (rx_mono - prev_hit[1]) < 0.1:
                 return
-            if len(self._recent_fps) >= 32:
+            if fp_key in self._recent_fps:
+                del self._recent_fps[fp_key]
+            elif len(self._recent_fps) >= 512:
                 self._recent_fps.pop(next(iter(self._recent_fps)))
             self._recent_fps[fp_key] = (fp, rx_mono)
 
@@ -537,6 +585,7 @@ class HaBluetoothSource:
                 rssi=rssi_val,
                 name=name,
                 service_data=sdata,
+                manufacturer_data=mdata,
                 mesh_messages=mesh_msgs,
                 mesh_beacons=mesh_bcns,
                 source_node=source_node,
@@ -562,6 +611,10 @@ class HaBluetoothSource:
         matchers = [
             {"service_data_uuid": FE95_UUID128, "connectable": False},
             *({"service_data_uuid": u, "connectable": False} for u in BTHOME_UUID128_TO_16),
+            {"service_data_uuid": QINGPING_UUID128, "connectable": False},
+            {"service_data_uuid": ATC_PVVX_UUID128, "connectable": False},
+            {"service_data_uuid": SWITCHBOT_UUID128, "connectable": False},
+            {"manufacturer_id": MFR_SWITCHBOT, "connectable": False},
             {"service_data_uuid": MESH_PROXY_UUID128, "connectable": False},
             {"service_data_uuid": MESH_PROV_UUID128, "connectable": False},
             {"service_uuid": MESH_PROXY_UUID128, "connectable": False},
@@ -594,10 +647,9 @@ class HaBluetoothSource:
             try:
                 for info in discovered_fn(self.hass, connectable=False) or ():
                     svc = getattr(info, "service_data", None) or {}
-                    for k in svc:
-                        if _service_uuid16(k) is not None:
-                            self._on_service_info(info, None)
-                            break
+                    mfr = getattr(info, "manufacturer_data", None) or {}
+                    if MFR_SWITCHBOT in mfr or any(_service_uuid16(k) is not None for k in svc):
+                        self._on_service_info(info, None)
             except Exception as err:
                 _LOG.debug("HA bluetooth initial replay skipped: %s", err)
         return True

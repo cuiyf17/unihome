@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import fnmatch
 import gzip
-import json
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from unihome.core.customizes.names import has_glob, pattern_specificity
+from unihome.net.jsonwire import loads as _json_loads
 
 
 def _norm_opts(opts: dict[str, Any]) -> dict[str, Any]:
@@ -321,12 +321,12 @@ def _shipped_cached() -> Customizes:
     try:
         try:
             with open(DATA_FILE, "rb") as fh:
-                doc = json.load(fh)
+                doc = _json_loads(fh.read())
         except FileNotFoundError:
             gz_file = DATA_FILE.with_suffix(".json.gz")
             try:
                 with gzip.open(gz_file, "rb") as fh:
-                    doc = json.load(fh)
+                    doc = _json_loads(fh.read())
             except FileNotFoundError:
                 doc = {}
     except (OSError, ValueError, RecursionError):

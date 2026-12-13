@@ -138,10 +138,6 @@ def _key_id_from_int(v: int) -> str:
     return str(v)
 
 
-def _key_id(raw: bytes) -> str:
-    return _key_id_from_int(int.from_bytes(raw, "little"))
-
-
 _BOOL_KEYS: dict[int, str] = {
     0x1012: "switch",
     0x1014: "moisture_leak",

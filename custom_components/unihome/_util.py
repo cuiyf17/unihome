@@ -219,6 +219,86 @@ def device_config_entry_ids(dev: Any) -> list[str]:
     return [str(x) for x in (getattr(dev, "config_entries", None) or ()) if x]
 
 
+def entries_for_config_entry(reg: Any, entry_id: str) -> list[Any]:
+    """Return DeviceRegistry or EntityRegistry entries belonging to ``entry_id``."""
+    if reg is None or not entry_id:
+        return []
+    entities_obj = getattr(reg, "entities", None)
+    if entities_obj is not None:
+        get_for_ce = getattr(entities_obj, "get_entries_for_config_entry_id", None)
+        if callable(get_for_ce):
+            return list(get_for_ce(entry_id) or ())
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            fn = getattr(er, "async_entries_for_config_entry", None)
+            if callable(fn):
+                return list(fn(reg, entry_id) or ())
+        except Exception:
+            pass
+        return [e for e in iter_entity_entries(reg) if getattr(e, "config_entry_id", None) == entry_id]
+    devices_obj = getattr(reg, "devices", None)
+    if devices_obj is not None:
+        get_for_ce = getattr(devices_obj, "get_entries_for_config_entry_id", None)
+        if callable(get_for_ce):
+            return list(get_for_ce(entry_id) or ())
+        try:
+            from homeassistant.helpers import device_registry as dr
+
+            fn = getattr(dr, "async_entries_for_config_entry", None)
+            if callable(fn):
+                return list(fn(reg, entry_id) or ())
+        except Exception:
+            pass
+        return [d for d in iter_device_entries(reg) if entry_id in device_config_entry_ids(d)]
+    return []
+
+
+def entries_for_device(ent_reg: Any, dev_id: str, *, include_disabled: bool = True) -> list[Any]:
+    """Return EntityRegistry entries belonging to ``dev_id``."""
+    if ent_reg is None or not dev_id:
+        return []
+    entities_obj = getattr(ent_reg, "entities", None)
+    get_for_dev = getattr(entities_obj, "get_entries_for_device_id", None) if entities_obj is not None else None
+    if callable(get_for_dev):
+        try:
+            return list(get_for_dev(dev_id, include_disabled) or ())
+        except TypeError:
+            return list(get_for_dev(dev_id) or ())
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        fn = getattr(er, "async_entries_for_device", None)
+        if callable(fn):
+            try:
+                return list(fn(ent_reg, dev_id, include_disabled_entities=include_disabled) or ())
+            except TypeError:
+                return list(fn(ent_reg, dev_id) or ())
+    except Exception:
+        pass
+    out = []
+    for e in iter_entity_entries(ent_reg):
+        if getattr(e, "device_id", None) != dev_id:
+            continue
+        if not include_disabled and getattr(e, "disabled_by", None) is not None:
+            continue
+        out.append(e)
+    return out
+
+
+def area_name_map(areg: Any) -> dict[str, str]:
+    """Return ``{area_id: area_name}`` from an AreaRegistry."""
+    if areg is None:
+        return {}
+    out: dict[str, str] = {}
+    for area in iter_area_entries(areg):
+        aid = getattr(area, "id", None)
+        name = getattr(area, "name", None)
+        if aid and name:
+            out[str(aid)] = str(name)
+    return out
+
+
 def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None) -> Any:
     """Resolve a HA DeviceEntry for ``(DOMAIN, did)`` by identifier."""
     if dev_reg is None or not did:

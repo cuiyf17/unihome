@@ -163,26 +163,48 @@ class GreeTransport(BaseLanPlatformTransport):
         client.initial_statuses.clear()
 
     async def _connect_client(self, client: GreeLanClient) -> list[ManagedLanDevice]:
-        await client.connect()
-        return self._register_client_devices(client)
+        async with client._connect_lock:
+            if not client.bound:
+                await client.connect()
+            return self._register_client_devices(client)
+
+    async def _connect_and_apply(self, client: GreeLanClient) -> tuple[GreeLanClient, list[ManagedLanDevice]]:
+        devs = await self._connect_client(client)
+        return client, devs
 
     async def start(self) -> None:
         if self._started:
             return
         self._register_spec(C.URN, C._build_spec_doc, C.MODEL)
         connected_pairs: list[tuple[GreeLanClient, list[ManagedLanDevice]]] = []
-        results = await asyncio.gather(
-            *(self._connect_client(client) for client in self._clients),
-            return_exceptions=True,
-        )
-        for client, res in zip(self._clients, results, strict=False):
-            if isinstance(res, Exception):
-                self._record_error(res, disconnect=False)
-            else:
-                connected_pairs.append((client, res))
+        pending_tasks: set[asyncio.Task[tuple[GreeLanClient, list[ManagedLanDevice]]]] = set()
+        if self._clients:
+            loop = asyncio.get_running_loop()
+            tasks = [loop.create_task(self._connect_and_apply(client)) for client in self._clients]
+            done, pending_tasks = await asyncio.wait(tasks, timeout=0.8)
+            for task in done:
+                try:
+                    connected_pairs.append(task.result())
+                except Exception as exc:
+                    self._record_error(exc, disconnect=False)
         await super().start()
         for client, devs in connected_pairs:
             self._apply_initial_statuses(client, devs)
+        for task in pending_tasks:
+            self._bg_tasks.add(task)
+
+            def _on_bg_done(done_task: asyncio.Task[tuple[GreeLanClient, list[ManagedLanDevice]]]) -> None:
+                self._bg_tasks.discard(done_task)
+                if done_task.cancelled() or not self._started:
+                    return
+                try:
+                    client, devs = done_task.result()
+                except Exception as exc:
+                    self._record_error(exc, disconnect=False)
+                    return
+                self._apply_initial_statuses(client, devs)
+
+            task.add_done_callback(_on_bg_done)
 
     async def stop(self) -> None:
         await super().stop()
@@ -194,7 +216,7 @@ class GreeTransport(BaseLanPlatformTransport):
             return
         if any(
             other is not dev and other.meta.get("client") is client and other.online is True
-            for other in self._devs.values()
+            for other in self._devices.values()
         ):
             return
         await client.close()

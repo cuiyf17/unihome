@@ -24,6 +24,7 @@ How a device is judged:
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from ..const import fast_copy
@@ -132,10 +133,104 @@ def facts(info: Any) -> dict[str, str]:
     }
 
 
-def _join(sets: list[set[str]], logic: str) -> set[str]:
-    if not sets:
-        return set()
-    return set.union(*sets) if logic == "or" else set.intersection(*sets)
+@dataclass(frozen=True, slots=True)
+class CompiledFilter:
+    """Pre-compiled filter using frozensets for O(1) per-device matching."""
+
+    default: bool
+    homes: frozenset[str]
+    is_and: bool
+    rules: tuple[tuple[str, bool, frozenset[str]], ...]
+    has_include: bool
+    has_exclude: bool
+
+    def matches(self, info: Any) -> bool:
+        if self.default:
+            return True
+        extra = getattr(info, "extra", None) or {}
+        if self.homes:
+            home = str(extra.get("home") or extra.get("home_name") or "")
+            if home and home not in self.homes:
+                return False
+        is_and = self.is_and
+        inc_hit = False
+        exc_hit = is_and
+        did_val: str | None = None
+        room_val: str | None = None
+        conn_val: str | None = None
+        model_val: str | None = None
+
+        for c, is_inc, items in self.rules:
+            if c == "devices":
+                if did_val is None:
+                    did_val = str(info.did)
+                val = did_val
+            elif c == "rooms":
+                if room_val is None:
+                    room_val = str(extra.get("room") or extra.get("room_name") or "")
+                val = room_val
+            elif c == "connection":
+                if conn_val is None:
+                    conn_val = connection_of(info)
+                val = conn_val
+            else:
+                if model_val is None:
+                    model_val = str(getattr(info, "model", "") or "")
+                val = model_val
+            hit = val in items
+            if is_inc:
+                if is_and:
+                    if not hit:
+                        return False
+                    inc_hit = True
+                elif hit:
+                    inc_hit = True
+            else:
+                if is_and:
+                    if not hit:
+                        exc_hit = False
+                elif hit:
+                    return False
+        if self.has_include and not inc_hit:
+            return False
+        return not (self.has_exclude and exc_hit)
+
+
+def compile_filters(f: Mapping[str, Any]) -> CompiledFilter:
+    """Compile a normalized filter mapping into a reusable O(1)-lookup matcher."""
+    if is_default(f):
+        return CompiledFilter(
+            default=True,
+            homes=frozenset(),
+            is_and=False,
+            rules=(),
+            has_include=False,
+            has_exclude=False,
+        )
+    homes = frozenset(f.get("homes") or ())
+    is_and = f.get("logic", "or") == "and"
+    rules: list[tuple[str, bool, frozenset[str]]] = []
+    has_inc = False
+    has_exc = False
+    for c in CATEGORIES:
+        body = f.get(c) or {}
+        items = body.get("items") or ()
+        if not items:
+            continue
+        is_inc = body.get("mode") == "include"
+        if is_inc:
+            has_inc = True
+        else:
+            has_exc = True
+        rules.append((c, is_inc, frozenset(items)))
+    return CompiledFilter(
+        default=False,
+        homes=homes,
+        is_and=is_and,
+        rules=tuple(rules),
+        has_include=has_inc,
+        has_exclude=has_exc,
+    )
 
 
 def matches(info: Any, f: Mapping[str, Any]) -> bool:
@@ -203,40 +298,27 @@ def matches(info: Any, f: Mapping[str, Any]) -> bool:
 
 def included(devices: Iterable[Any], f: Mapping[str, Any]) -> set[str]:
     """dids that pass the filter (``f`` must already be normalized)."""
-    if is_default(f):
+    cf = compile_filters(f)
+    if cf.default:
         return {str(d.did) for d in devices}
-    homes = set(f.get("homes") or ())
-    by_did: dict[str, dict[str, str]] = {}
-    for d in devices:
-        r = facts(d)
-        if not homes or not r["home"] or r["home"] in homes:
-            by_did[r["did"]] = r
-    if not by_did:
-        return set()
-    logic = f.get("logic", "or")
-    inc: list[set[str]] = []
-    exc: list[set[str]] = []
-    for c in CATEGORIES:
-        body = f.get(c) or {}
-        items = set(body.get("items") or ())
-        if not items:
-            continue
-        if c == "devices":
-            hit = items & by_did.keys()
-        else:
-            hit = {did for did, r in by_did.items() if r[c] in items}
-        (inc if body.get("mode") == "include" else exc).append(hit)
-    keep = _join(inc, logic) if inc else set(by_did)
-    if exc:
-        keep -= _join(exc, logic)
-    return keep
+    return {str(d.did) for d in devices if cf.matches(d)}
 
 
-def preview(devices: Iterable[Any], f: Mapping[str, Any]) -> dict[str, Any]:
+def preview(
+    devices: Iterable[Any],
+    f: Mapping[str, Any],
+    include_dids: bool = True,
+) -> dict[str, Any]:
     devs = devices if isinstance(devices, Collection) else list(devices)
     keep = included(devs, f)
-    return {"total": len(devs), "included": len(keep), "excluded": len(devs) - len(keep),
-            "included_dids": sorted(keep)}
+    out: dict[str, Any] = {
+        "total": len(devs),
+        "included": len(keep),
+        "excluded": len(devs) - len(keep),
+    }
+    if include_dids:
+        out["included_dids"] = sorted(keep)
+    return out
 
 
 def choices(
@@ -272,5 +354,6 @@ def choices(
             "devices": sorted(rows, key=lambda x: (x["home"], x["room"], x["name"]))}
 
 
-__all__ = ["CATEGORIES", "DEFAULT_FILTERS", "FilterError", "choices", "default_filters", "facts",
-           "included", "is_default", "matches", "normalize", "preview", "stored"]
+__all__ = ["CATEGORIES", "CompiledFilter", "DEFAULT_FILTERS", "FilterError", "choices",
+           "compile_filters", "default_filters", "facts", "included", "is_default",
+           "matches", "normalize", "preview", "stored"]

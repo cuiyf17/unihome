@@ -16,6 +16,7 @@ from unihome.core.values import safe_bool
 from unihome.net.engine import read_bounded_response
 
 from ._platform_helpers import const_role_method, make_platform_setup, video_device_info
+from ._util import valid_port
 from .entity import UniHomeEntity, role_ref
 
 _LOG = logging.getLogger(__name__)
@@ -109,6 +110,7 @@ class UniHomeCamera(UniHomeEntity, Camera):
         }
     )
 
+    _attr_frame_interval = 10.0
     use_stream_for_stills = False
     async_turn_on = const_role_method("on", True)
     async_turn_off = const_role_method("on", False)
@@ -136,6 +138,8 @@ class UniHomeCamera(UniHomeEntity, Camera):
         self._p2p_capable = not self.has("stream_url") and self._raw_stream_url() is None and _is_xiaomi_p2p_capable(self)
         # P2P cameras stream exclusively via UniHome WebRTC; skip PyAV HLS stream_worker.
         self._supports_native_async_webrtc = bool(self._p2p_capable)
+        if self._p2p_capable:
+            self._attr_frame_interval = 30.0
         f = CameraEntityFeature(0)
         if self.has("on"):
             f |= CameraEntityFeature.ON_OFF
@@ -333,6 +337,7 @@ class UniHomeDirectCamera(Camera):
     _attr_has_entity_name = True
     _attr_name = None
     _attr_should_poll = False
+    _attr_frame_interval = 10.0
     _unrecorded_attributes = getattr(Camera, "_unrecorded_attributes", frozenset()) | frozenset(
         {"source_id", "video_kind", "video_mode", "host", "port"}
     )
@@ -352,16 +357,21 @@ class UniHomeDirectCamera(Camera):
         self._attr_extra_state_attributes = self._build_attrs()
 
     def _build_attrs(self) -> dict[str, Any]:
+        kind = str(self._cfg.get("kind") or "rtsp")
+        default_port = 8554 if kind == "aqara_rtsp" else 554
         return {
             "source_id": self.source_id,
-            "video_kind": str(self._cfg.get("kind") or "rtsp"),
+            "video_kind": kind,
             "video_mode": "webrtc_passthrough",
             "host": str(self._cfg.get("host") or ""),
-            "port": int(self._cfg.get("port") or 554),
+            "port": valid_port(self._cfg.get("port"), default_port),
         }
 
     def update_source_config(self, cfg: Mapping[str, Any]) -> None:
-        self._cfg = dict(cfg)
+        new_cfg = dict(cfg)
+        if not self._disabled and new_cfg == self._cfg:
+            return
+        self._cfg = new_cfg
         self._disabled = False
         self._attr_extra_state_attributes = self._build_attrs()
         if getattr(self, "hass", None) is not None:
@@ -398,7 +408,7 @@ class UniHomeDirectCamera(Camera):
             chan = str(self._cfg.get("path") or "/14").lstrip("/") or "14"
             return f"unihome-g2h://{host}:554/{chan}"
         if kind == "aqara_rtsp":
-            port = int(self._cfg.get("port") or 8554)
+            port = valid_port(self._cfg.get("port"), 8554)
             chan = str(self._cfg.get("path") or "/1080p").lstrip("/") or "1080p"
             return f"unihome-aqara-rtsp://{host}:{port}/{chan}"
         video = getattr(self.rt, "video", None)

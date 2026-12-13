@@ -1,12 +1,11 @@
 // Lazy-loaded device catalog and customizes editor (hass-xiaomi-miot compatible).
-import { busyCall, esc as _esc, isZhLang, lazyDraft, loadingMarkup, pickLocale } from "./view-utils.js";
+import { busyCall, ensureStyle, esc as _esc, isZhLang, lazyDraft, loadingMarkup, NO_AUTO, pickLocale } from "./view-utils.js";
 
 const L = {
   zh: {
     title: "型号目录与定制规则 (MIoT Spec / Customizes)",
     hint: "兼容 hass-xiaomi-miot 的 device_customizes 规则：按型号屏蔽属性、指定传感器/开关/数值分类或比例偏移，保存后实时重建实体。",
     shipped: "内置规则库",
-    market: "全市场型号",
     user_rules: "自定义规则",
     tab_home: "本机设备",
     tab_market: "全市场型号库",
@@ -34,7 +33,6 @@ const L = {
     title: "Device Catalog & Customizes",
     hint: "Edit hass-xiaomi-miot compatible per-model rules (exclude properties, override platforms, scale/offset). Saved changes rebuild matching devices live.",
     shipped: "Shipped catalog",
-    market: "Market catalog",
     user_rules: "User rules",
     tab_home: "My devices",
     tab_market: "All market models",
@@ -147,10 +145,12 @@ function renderRow(m, s, esc, selModel, isZh) {
   </div>`;
 }
 
-export function render({ data, busy, esc = _esc, icon, lang, draft }) {
+export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const s = loc(lang);
   const isZh = isZhLang(lang);
   if (!data) return loadingMarkup(icon, s.loading, esc);
+  const sr = panel?.shadowRoot;
+  ensureStyle(sr, "data-uh-customizes-css", CUS_CSS);
   const d = draft || {};
   const scope = d.scope === "market" ? "market" : "home";
   const q = (d.q || "").trim().toLowerCase();
@@ -183,7 +183,6 @@ export function render({ data, busy, esc = _esc, icon, lang, draft }) {
     listHtml = loaded.length ? loaded.map((m) => renderRow(m, s, esc, selModel, isZh)).join("") : `<div class="empty"><p>${esc(s.no_models)}</p></div>`;
   }
 
-  const noAuto = 'autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"';
   const fields = [
     ["model", s.model_key, selModel, "yeelink.light.ceiling1", ""],
     ["exclude", s.exclude, excludeVal, s.exclude_ph, ""],
@@ -191,7 +190,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft }) {
     ["switches", s.switches, switchVal, "", ""],
     ["extra", s.extra_json, extraVal, '{"chunk_properties": 1}', " span2"],
   ];
-  return `<style>${CUS_CSS}</style><div class="cus-page cus-grid">
+  return `${sr ? "" : `<style>${CUS_CSS}</style>`}<div class="cus-page cus-grid">
 <article class="card">
   <div class="toolbar">
     <div class="seg" role="tablist">
@@ -210,7 +209,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft }) {
   </h2>
   <p class="muted">${esc(s.hint)}</p>
   <div class="form-grid">
-    ${fields.map(([key, label, val, ph, cls]) => `<label class="field${cls}"><span>${esc(label)}</span><input data-bind="lazy.customizes.${key}" value="${esc(val)}"${ph ? ` placeholder="${esc(ph)}"` : ""} ${noAuto}></label>`).join("")}
+    ${fields.map(([key, label, val, ph, cls]) => `<label class="field${cls}"><span>${esc(label)}</span><input data-bind="lazy.customizes.${key}" value="${esc(val)}"${ph ? ` placeholder="${esc(ph)}"` : ""} ${NO_AUTO}></label>`).join("")}
   </div>
   <div class="card-foot">
     <button type="button" class="btn sm pri" data-a="lazy" data-mod="customizes" data-fn="save" ${isBusy || !selModel ? "disabled" : ""}>${isBusy ? icon("refresh", 14, "spin") : icon("check", 15)}${esc(s.save)}</button>

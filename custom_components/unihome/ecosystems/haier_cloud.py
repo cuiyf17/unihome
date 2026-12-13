@@ -10,18 +10,17 @@ import contextlib
 import logging
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from unihome.platforms.haier.cloud import HaierCloudClient, HaierCloudError, HaierCredentials, _mask_account
-from unihome.platforms.haier.profiles import HAIER_PROFILES, profile_from_digital_model, register_profile
-from unihome.platforms.haier.uss import USS_PORT, async_udiscovery_sweep
-
 from .._util import update_entry_options
 from ..const import DOMAIN
 from .payload import redact_haier_devices
+
+if TYPE_CHECKING:
+    from unihome.platforms.haier.cloud import HaierCloudClient, HaierCredentials
 
 _LOG = logging.getLogger(__name__)
 STORE_VERSION = 1
@@ -56,6 +55,8 @@ def _extract_external_haier_creds(hass: HomeAssistant) -> HaierCredentials | Non
         pw = str(acct.get("password") or "")
         if not (tok or rtok or (user and pw)):
             continue
+        from unihome.platforms.haier.cloud import HaierCredentials, _mask_account
+
         title = str(getattr(entry, "title", "") or "").strip()
         raw_hint = title.split(":", 1)[1].strip() if title.lower().startswith("haier:") else title
         return HaierCredentials(
@@ -143,6 +144,8 @@ class HaierAccountManager:
         return self.hass.data.setdefault(DOMAIN, {}).setdefault("_haier_account", {})
 
     def _client(self, session: Any = None) -> HaierCloudClient:
+        from unihome.platforms.haier.cloud import HaierCloudClient
+
         injected = (self.hass.data.get(DOMAIN) or {}).get(INJECT_HAIER_CLOUD)
         if injected is not None:
             return injected
@@ -155,7 +158,9 @@ class HaierAccountManager:
             self._cloud_client = HaierCloudClient(session)
         return self._cloud_client
 
-    async def async_load(self) -> HaierCredentials:
+    async def async_load(self, *, persist_external: bool = True) -> HaierCredentials:
+        from unihome.platforms.haier.cloud import HaierCredentials
+
         eid = str(getattr(self.entry, "entry_id", DOMAIN))
         bucket = self._cache_bucket()
         if eid in bucket:
@@ -170,9 +175,10 @@ class HaierAccountManager:
             if ext is not None:
                 if not creds.has_auth:
                     creds = ext
-                    await self._save_creds(creds)
-                    return creds
-                if (
+                    if persist_external:
+                        await self._save_creds(creds, existing_raw=raw)
+                        return creds
+                elif (
                     ext.expires_at > creds.expires_at
                     and (ext.access_token != creds.access_token or ext.refresh_token != creds.refresh_token)
                 ):
@@ -187,20 +193,26 @@ class HaierAccountManager:
                         password=creds.password or ext.password,
                         detached_external=False,
                     )
-                    await self._save_creds(creds)
-                    return creds
+                    if persist_external:
+                        await self._save_creds(creds, existing_raw=raw)
+                        return creds
         bucket[eid] = creds
         self._creds = creds
         self._loaded = True
         return creds
 
-    async def _save_creds(self, creds: HaierCredentials) -> None:
+    async def _save_creds(
+        self,
+        creds: HaierCredentials,
+        *,
+        existing_raw: Any = None,
+    ) -> None:
         eid = str(getattr(self.entry, "entry_id", DOMAIN))
         self._cache_bucket()[eid] = creds
         self._creds = creds
         self._loaded = True
         new_store = creds.to_store()
-        raw = await self._store.async_load()
+        raw = existing_raw if existing_raw is not None else await self._store.async_load()
         data = dict(raw) if isinstance(raw, Mapping) and "access_token" not in raw else {}
         if data.get(eid) == new_store:
             return
@@ -231,6 +243,8 @@ class HaierAccountManager:
 
     async def async_preload_profiles(self) -> int:
         """Load persisted Haier ``digitalModel`` schemas (and optional standalone caches) into :data:`HAIER_PROFILES`."""
+        from unihome.platforms.haier.profiles import HAIER_PROFILES, profile_from_digital_model, register_profile
+
         raw = await self._store.async_load()
         dms = raw.get("_digital_models") if isinstance(raw, Mapping) else None
         loaded = 0
@@ -297,6 +311,8 @@ class HaierAccountManager:
         app_source: str = "",
     ) -> dict[str, Any]:
         """Authenticate via username/password, refresh_token, or access_token and persist tokens."""
+        from unihome.platforms.haier.cloud import HaierCloudError, HaierCredentials, _mask_account
+
         client = self._client()
         u = str(username or "").strip()
         pw = str(password or "")
@@ -333,6 +349,8 @@ class HaierAccountManager:
         return creds.to_public_dict()
 
     async def async_logout(self) -> dict[str, Any]:
+        from unihome.platforms.haier.cloud import HaierCredentials
+
         creds = HaierCredentials(detached_external=True)
         await self._save_creds(creds)
         return creds.to_public_dict()
@@ -411,12 +429,19 @@ class HaierAccountManager:
 
     async def async_discover_lan(self, *, timeout: float = 2.0) -> list[dict[str, Any]]:
         """Run a read-only UDP 7083 LAN broadcast sweep for Haier appliances."""
-        found = await async_udiscovery_sweep(timeout=timeout)
+        sweep_fn = globals().get("async_udiscovery_sweep")
+        if sweep_fn is None:
+            from unihome.platforms.haier.uss import async_udiscovery_sweep as sweep_fn
+        uss_port = globals().get("USS_PORT")
+        if uss_port is None:
+            from unihome.platforms.haier.uss import USS_PORT as uss_port
+
+        found = await sweep_fn(timeout=timeout)
         return [
             {
                 "device_id": info.device_id,
                 "host": info.host,
-                "port": info.port or USS_PORT,
+                "port": info.port or uss_port,
                 "firmware": list(info.firmware),
                 "protocol_tag": info.protocol_tag,
                 "sdk_version": info.sdk_version,
@@ -432,6 +457,15 @@ class HaierAccountManager:
         refresh_keys: bool = True,
     ) -> dict[str, Any]:
         """Discover Haier LAN appliances, fetch cloud inventory + localKeys, and update config."""
+        from unihome.platforms.haier.profiles import HAIER_PROFILES, profile_from_digital_model, register_profile
+
+        sweep_fn = globals().get("async_udiscovery_sweep")
+        if sweep_fn is None:
+            from unihome.platforms.haier.uss import async_udiscovery_sweep as sweep_fn
+        USS_PORT = globals().get("USS_PORT")
+        if USS_PORT is None:
+            from unihome.platforms.haier.uss import USS_PORT
+
         creds = await self.async_load()
         client = self._client()
 
@@ -446,7 +480,7 @@ class HaierAccountManager:
             return await client.list_devices(creds)
 
         lan_found, cloud_devs = await asyncio.gather(
-            async_udiscovery_sweep(timeout=timeout),
+            sweep_fn(timeout=timeout),
             _fetch_cloud(),
         )
 
@@ -581,6 +615,28 @@ def haier_manager(hass: HomeAssistant, entry: Any) -> HaierAccountManager:
         mgr = HaierAccountManager(hass, entry)
         managers[eid] = mgr
     return mgr
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("HaierCloudClient", "HaierCloudError", "HaierCredentials", "_mask_account"):
+        from unihome.platforms.haier import cloud as _mod
+
+        val = getattr(_mod, name)
+        globals()[name] = val
+        return val
+    if name in ("HAIER_PROFILES", "profile_from_digital_model", "register_profile"):
+        from unihome.platforms.haier import profiles as _mod
+
+        val = getattr(_mod, name)
+        globals()[name] = val
+        return val
+    if name in ("USS_PORT", "async_udiscovery_sweep"):
+        from unihome.platforms.haier import uss as _mod
+
+        val = getattr(_mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = ["INJECT_HAIER_CLOUD", "STORE_KEY", "HaierAccountManager", "haier_manager"]

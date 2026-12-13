@@ -21,11 +21,19 @@ import inspect
 import logging
 import ssl as _ssl
 import struct
+from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable
 from typing import Any, NamedTuple
 
 from .backoff import Backoff
-from .engine import cancel_tasks, chunked, configure_tcp_socket, finish_cleanup, safe_close_writer
+from .engine import (
+    cancel_tasks,
+    chunked,
+    configure_tcp_socket,
+    finish_cleanup,
+    safe_close_writer,
+    writer_needs_drain,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -43,6 +51,7 @@ _U16 = struct.Struct(">H")
 _ACK_STRUCT = struct.Struct(">BBH")
 _PINGREQ_PKT = bytes((PINGREQ, 0))
 _DISCONNECT_PKT = bytes((DISCONNECT, 0))
+_MAX_ACK_QUEUE = 4096
 
 CONNACK_REASONS = {
     1: "unacceptable protocol version",
@@ -528,6 +537,9 @@ class MqttSession:
         self.writer: asyncio.StreamWriter | None = None
         self._rx_task: asyncio.Task | None = None
         self._ping_task: asyncio.Task | None = None
+        self._ack_task: asyncio.Task | None = None
+        self._ack_queue: deque[bytes] = deque()
+        self._ack_space: asyncio.Event | None = None
         self._pending: dict[tuple[int, int], asyncio.Future] = {}
         self._busy_pids: set[int] = set()
         self._ping_wait: asyncio.Future[float] | None = None
@@ -645,8 +657,11 @@ class MqttSession:
 
     async def _teardown(self) -> None:
         self._closed = True
-        await cancel_tasks((self._ping_task, self._rx_task))
-        self._ping_task = self._rx_task = None
+        if self._ack_space is not None:
+            self._ack_space.set()
+        await cancel_tasks((self._ping_task, self._rx_task, self._ack_task))
+        self._ping_task = self._rx_task = self._ack_task = None
+        self._ack_queue.clear()
         self._fail_pending(None)
         self._rx_qos2.clear()
         w, self.writer, self.reader = self.writer, None, None
@@ -664,10 +679,13 @@ class MqttSession:
         if self._closed:
             return
         self._closed = True
+        if self._ack_space is not None:
+            self._ack_space.set()
+        self._ack_queue.clear()
         self.close_reason = exc
         self._fail_pending(exc)
         me = asyncio.current_task()
-        for t in (self._ping_task, self._rx_task):
+        for t in (self._ping_task, self._rx_task, self._ack_task):
             if t is not None and not t.done() and t is not me:
                 t.cancel()
         w = self.writer
@@ -700,16 +718,83 @@ class MqttSession:
         if self._closed or self.writer is None:
             raise MqttError("not connected")
         async with self._wlock:
+            w = self.writer
+            if self._closed or w is None:
+                raise MqttError("not connected")
             try:
                 if on_write is not None:
                     on_write()
-                self.writer.write(data)
-                async with asyncio.timeout(self.write_timeout):
-                    await self.writer.drain()
+                w.write(data)
+                if writer_needs_drain(w):
+                    async with asyncio.timeout(self.write_timeout):
+                        await w.drain()
             except (OSError, RuntimeError, TimeoutError) as exc:
                 self._lost(exc)
                 raise MqttError(f"send failed: {type(exc).__name__}") from exc
         self.last_tx = asyncio.get_running_loop().time()
+
+    def _enqueue_ack(self, data: bytes) -> None:
+        self._ack_queue.append(data)
+        if self._ack_task is None or self._ack_task.done():
+            self._ack_task = asyncio.create_task(self._ack_loop(), name=f"{self.name}-ack")
+
+    async def _ack_loop(self) -> None:
+        try:
+            while self._ack_queue and not self._closed:
+                batch = bytearray()
+                while self._ack_queue and len(batch) < 4096:
+                    item = self._ack_queue.popleft()
+                    if item:
+                        batch.extend(item)
+                if self._ack_space is not None and len(self._ack_queue) < _MAX_ACK_QUEUE:
+                    self._ack_space.set()
+                if batch:
+                    await self.send(bytes(batch))
+                else:
+                    w = self.writer
+                    if w is not None and not self._closed and writer_needs_drain(w):
+                        async with self._wlock:
+                            w = self.writer
+                            if w is not None and not self._closed and writer_needs_drain(w):
+                                try:
+                                    async with asyncio.timeout(self.write_timeout):
+                                        await w.drain()
+                                except (OSError, RuntimeError, TimeoutError) as exc:
+                                    self._lost(exc)
+                                    raise MqttError(f"send failed: {type(exc).__name__}") from exc
+        except asyncio.CancelledError:
+            raise
+        except (MqttError, OSError) as exc:
+            self._lost(exc)
+        finally:
+            if self._ack_space is not None:
+                self._ack_space.set()
+
+    async def _send_ack(self, data: bytes) -> None:
+        """Write an inbound ACK without blocking ``_rx_loop`` behind a contended ``_wlock``."""
+        w = self.writer
+        if self._closed or w is None:
+            raise MqttError("not connected")
+        if not self._wlock.locked() and not self._ack_queue and not writer_needs_drain(w):
+            try:
+                w.write(data)
+            except (OSError, RuntimeError) as exc:
+                self._lost(exc)
+                raise MqttError(f"send failed: {type(exc).__name__}") from exc
+            self.last_tx = asyncio.get_running_loop().time()
+            if writer_needs_drain(w):
+                self._enqueue_ack(b"")
+            return
+        if len(self._ack_queue) >= _MAX_ACK_QUEUE:
+            ev = self._ack_space
+            if ev is None:
+                ev = self._ack_space = asyncio.Event()
+            while len(self._ack_queue) >= _MAX_ACK_QUEUE and not self._closed:
+                ev.clear()
+                await ev.wait()
+            if self._closed:
+                raise MqttError("not connected")
+        self._enqueue_ack(data)
 
     async def request(self, kind: int, pid: int, data: bytes,
                       timeout: float | None = None) -> bytes:
@@ -817,16 +902,24 @@ class MqttSession:
                     except MqttError as e:
                         _LOG.debug("dropping malformed PUBLISH: %s", e)
                         continue
-                    if msg.qos and not await self._ack_inbound(msg):
-                        continue
-                    if self.on_message is not None:
+                    if msg.qos == 2:
+                        fresh = msg.packet_id not in self._rx_qos2
+                        if fresh:
+                            self._rx_qos2.add(msg.packet_id)
+                            if self.on_message is not None:
+                                await call_maybe_async(
+                                    self.on_message, msg, err_msg="mqtt message handler failed"
+                                )
+                    elif self.on_message is not None:
                         await call_maybe_async(
                             self.on_message, msg, err_msg="mqtt message handler failed"
                         )
+                    if msg.qos and not self._closed:
+                        await self._ack_inbound(msg)
                 elif kind == PUBREL and len(body) >= 2:
                     pid = _U16.unpack_from(body, 0)[0]
                     self._rx_qos2.discard(pid)
-                    await self.send(build_ack(PUBCOMP, pid))
+                    await self._send_ack(build_ack(PUBCOMP, pid))
                 elif kind in (PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK) and len(body) >= 2:
                     pid = _U16.unpack_from(body, 0)[0]
                     if self._on_ack is not None and self._on_ack(kind, pid, body):
@@ -864,31 +957,48 @@ class MqttSession:
     async def _ack_inbound(self, msg: Publish) -> bool:
         """Acknowledge an inbound QoS 1/2 PUBLISH; False for a QoS 2 resend already delivered."""
         if msg.qos == 1:
-            await self.send(build_ack(PUBACK, msg.packet_id))
+            await self._send_ack(build_ack(PUBACK, msg.packet_id))
             return True
         fresh = msg.packet_id not in self._rx_qos2   # a resend before PUBREL is a duplicate
         self._rx_qos2.add(msg.packet_id)
-        await self.send(build_ack(PUBREC, msg.packet_id))
+        await self._send_ack(build_ack(PUBREC, msg.packet_id))
         return fresh
 
     def _stamp_ping(self) -> None:
         """Start the RTT clock for a PINGREQ as it is written (not while it waits for the
         write lock behind a large publish)."""
-        self._ping_sent = asyncio.get_running_loop().time()
-        self._ping_busy = 0.0
+        if self._ping_sent is None:
+            self._ping_sent = asyncio.get_running_loop().time()
+            self._ping_busy = 0.0
 
     async def _ping_loop(self) -> None:
         if self.keepalive <= 0 or self.ping_tick <= 0:
             return
         loop = asyncio.get_running_loop()
+        ping_limit = max(self.ack_timeout, 5.0)
         try:
             while not self._closed:
-                await asyncio.sleep(self.ping_tick)
+                now = loop.time()
+                if self._ping_sent is not None and self.last_rx < self._ping_sent:
+                    sleep_s = min(self.ping_tick, max(0.01, ping_limit - (now - self._ping_sent)))
+                else:
+                    sleep_s = self.ping_tick
+                await asyncio.sleep(sleep_s)
+                if self._closed:
+                    return
                 now = loop.time()
                 if self.dead_after is not None and self.dead_after > 0 and now - self.last_rx > self.dead_after:
                     raise MqttError("keepalive timeout")
+                if self._ping_sent is not None:
+                    if self.last_rx < self._ping_sent:
+                        if now - self._ping_sent >= ping_limit:
+                            raise MqttError("ping timeout")
+                    else:
+                        self._ping_sent = None
                 idle = self.ping_idle
-                if idle is None or now - self.last_tx >= idle or now - self.last_rx >= idle:
+                if self._ping_sent is None and (
+                    idle is None or now - self.last_tx >= idle or now - self.last_rx >= idle
+                ):
                     await self.send(_PINGREQ_PKT, on_write=self._stamp_ping)
         except asyncio.CancelledError:
             raise
@@ -1102,7 +1212,11 @@ class MqttClient:
         self._inflight.pop(pid, None)
         fut = self._acks.get(pid)
         if fut is not None and not fut.done():
-            fut.set_result(None)
+            rc = ack_reason(body)
+            if rc >= 0x80:
+                fut.set_exception(MqttError(f"publish refused rc=0x{rc:02x}", code=rc))
+            else:
+                fut.set_result(None)
         return True
 
     def _deliver(self, msg: Publish) -> Any:

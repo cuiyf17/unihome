@@ -411,20 +411,26 @@ def _appliance_sources(
     }
 
 
-def _safe_bridges_summary(hass: Any) -> dict[str, Any]:
+def _safe_bridges_summary(
+    hass: Any,
+    *,
+    matter_bridge: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     if hass is None:
         return {
             "homekit": {"count": 0, "paired": 0, "total_accessories": 0, "over_budget": False, "bridges": []},
+            "matter_bridge": dict(matter_bridge) if isinstance(matter_bridge, Mapping) else {"config": {"enabled": False}},
             "exposure": {},
             "overlap_count": 0,
         }
     try:
         from .bridges import bridges_summary
 
-        return bridges_summary(hass)
+        return bridges_summary(hass, matter_bridge=matter_bridge)
     except Exception:
         return {
             "homekit": {"count": 0, "paired": 0, "total_accessories": 0, "over_budget": False, "bridges": []},
+            "matter_bridge": dict(matter_bridge) if isinstance(matter_bridge, Mapping) else {"config": {"enabled": False}},
             "exposure": {},
             "overlap_count": 0,
         }
@@ -622,7 +628,7 @@ def build_ecosystems_payload(
         "lan_brands": lan_brands,
         "haier_account": dict(haier_account or {"logged_in": False}),
         "matter_bridge": dict(matter_bridge or {"enabled": False}),
-        "bridges_summary": _safe_bridges_summary(hass),
+        "bridges_summary": _safe_bridges_summary(hass, matter_bridge=matter_bridge),
         "mesh_pool": _mesh_pool_status(hass, runtime=runtime),
         "cameras": ha_groups["cameras"],
         "counts": {

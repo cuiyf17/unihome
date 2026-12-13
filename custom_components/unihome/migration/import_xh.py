@@ -191,11 +191,6 @@ def _extract_cn(cert_pem: bytes, *, cert: x509.Certificate | None = None) -> str
         return ""
 
 
-def _cert_key_pair(cert_pem: bytes, key_pem: bytes) -> bool:
-    """True when the PEM private key belongs to the PEM certificate."""
-    return _verify_cert_and_extract_cn(cert_pem, key_pem) is not None
-
-
 def _verify_cert_and_extract_cn(cert_pem: bytes, key_pem: bytes) -> str | None:
     """Verify PEM cert/key pairing in a single X.509 parse and return CN (or ``None`` on mismatch)."""
     try:

@@ -147,7 +147,13 @@ async def test_a_slow_cloud_call_is_logged_once_with_what_it_was(clock, caplog):
             now["t"] += 6.3
             return await super()._call(path, payload)
 
-    t = CloudHttpTransport(EventBus(), SlowApi(), list_on_start=False, clock=lambda: now["t"])
+    api = SlowApi({
+        ScriptedApi.path_prop_get: {
+            "code": 0,
+            "result": [{"did": KEY.did, "siid": KEY.siid, "piid": KEY.piid, "code": 0, "value": 1}],
+        }
+    })
+    t = CloudHttpTransport(EventBus(), api, list_on_start=False, clock=lambda: now["t"])
     await t.get_props([KEY])
     await t.get_props([KEY])
     logs = path_logs(caplog)

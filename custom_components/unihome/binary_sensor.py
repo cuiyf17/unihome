@@ -15,7 +15,16 @@ from .entity import UniHomeEntity, binary_invert_flag, coerce_device_class, role
 DEFAULT_LUMI_MOTION_TIMEOUT_S = 90.0
 
 
-def _motion_timeout_for(info: Any, dc: str | None) -> float | None:
+def _motion_timeout_for(
+    info: Any,
+    dc: str | None,
+    desc_opts: dict[str, Any] | Any = None,
+) -> float | None:
+    if desc_opts is not None and "motion_timeout" in desc_opts:
+        raw = desc_opts["motion_timeout"]
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            return float(raw)
+        return None
     if dc not in ("motion", "occupancy"):
         return None
     model = str(getattr(info, "model", "") or "").lower()
@@ -51,7 +60,7 @@ class UniHomeBinarySensor(UniHomeEntity, RestoreEntity, BinarySensorEntity):
         self._attr_device_class = coerce_device_class(BinarySensorDeviceClass, dc)
         # MIoT contact-state is true while the contact is closed; HA "door" is on = open.
         self._invert = binary_invert_flag(desc)
-        self._motion_timeout = _motion_timeout_for(info, dc)
+        self._motion_timeout = _motion_timeout_for(info, dc, self.desc_opts)
 
     def _cancel_motion_timer(self) -> None:
         ch = getattr(self, "_clear_handle", None)
@@ -154,7 +163,7 @@ class UniHomeGatewayConnectivity(UniHomeEntity, BinarySensorEntity):
     """Diagnostic binary sensor exposing the live ``gateway_root`` local MQTT connection state."""
 
     __slots__ = ()
-    _unrecorded_attributes = frozenset({"host", "port", "model"})
+    _unrecorded_attributes = frozenset({"host", "port", "state", "devices", "reconnects"})
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, False)

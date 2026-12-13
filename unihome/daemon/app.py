@@ -6,44 +6,24 @@ import contextlib
 import logging
 import signal
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+from .bridge import MqttBridge
 from .config import Config
+from .http_api import HttpApi
 from .interfaces import HubLike, StackFactory, health_rows
 from .metrics import Metrics
-
-if TYPE_CHECKING:
-    from .bridge import MqttBridge
-    from .http_api import HttpApi
-    from .mqtt import MqttClient
+from .mqtt import MqttClient
 
 _LOG = logging.getLogger(__name__)
 
-def __getattr__(name: str) -> Any:
-    if name == "MqttBridge":
-        from .bridge import MqttBridge as val
-    elif name == "HttpApi":
-        from .http_api import HttpApi as val
-    elif name == "MqttClient":
-        from .mqtt import MqttClient as val
-    else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    globals()[name] = val
-    return val
 
-
-def _resolve_lazy(name: str) -> Any:
-    val = globals().get(name)
-    return val if val is not None else __getattr__(name)
-
-
-MqttFactory = Callable[[Config, "MqttBridge"], "MqttClient"]
+MqttFactory = Callable[[Config, MqttBridge], MqttClient]
 
 
 def default_mqtt_factory(cfg: Config, bridge: MqttBridge) -> MqttClient:
     m = cfg.mqtt
-    mqtt_cls = _resolve_lazy("MqttClient")
-    return mqtt_cls(
+    return MqttClient(
         m.host, m.port,
         client_id=m.client_id or f"unihome-{cfg.node_id}",
         username=m.username, password=m.password, keepalive=m.keepalive,
@@ -96,12 +76,10 @@ class Daemon:
         try:
             self._register_gauges()
             if cfg.http.enabled:
-                http_cls = _resolve_lazy("HttpApi")
-                self.http = http_cls(cfg.http, hub, self.metrics, self._health)
+                self.http = HttpApi(cfg.http, hub, self.metrics, self._health)
                 await self.http.start()
             if cfg.mqtt.enabled or (cfg.mqtt.enabled is None and cfg.mqtt.host):
-                bridge_cls = _resolve_lazy("MqttBridge")
-                self.bridge = bridge_cls(cfg, bus, hub, metrics=self.metrics)
+                self.bridge = MqttBridge(cfg, bus, hub, metrics=self.metrics)
                 self.mqtt = self._mqtt_factory(cfg, self.bridge)
                 self.bridge.bind(self.mqtt)
                 self.bridge.attach()

@@ -87,7 +87,6 @@ def _series(rows: list[dict[str, Any]], states: list[float], *, statistic_id: st
     """One HA long-term statistics series: a daily ``state`` and its running ``sum`` per row."""
     sums = running_sum(states)
     return {
-        "has_mean": False,
         "has_sum": True,
         "mean_type": MEAN_TYPE_NONE,
         "unit_class": unit_class,
@@ -134,29 +133,6 @@ def build_usage_statistics(user_id: str, daily: list[dict[str, Any]], tz_suffix:
 def build_daily_cost_statistics(user_id: str, costs: list[dict[str, Any]], tz_suffix: str = "+08:00") -> dict[str, Any]:
     rows = _with_month_first_points(c for c in costs if c.get("date"))
     return _daily_cost_stats(user_id, rows, tz_suffix)
-
-
-def build_period_usage_statistics(
-    user_id: str,
-    daily: list[dict[str, Any]],
-    period: str,
-    tz_suffix: str = "+08:00",
-) -> dict[str, Any]:
-    rows = sorted((r for r in daily if r.get("date")), key=lambda r: str(r["date"]))
-    return _period_usage_stats(user_id, rows, period, tz_suffix)
-
-
-def build_period_cost_statistics(
-    user_id: str,
-    costs: list[dict[str, Any]],
-    period: str,
-    tz_suffix: str = "+08:00",
-) -> dict[str, Any]:
-    rows = sorted(
-        (c for c in costs if c.get("date") and isinstance(c.get("periods"), dict) and period in c["periods"]),
-        key=lambda c: str(c["date"]),
-    )
-    return _period_cost_stats(user_id, rows, period, tz_suffix)
 
 
 def build_all_account_statistics(

@@ -10,12 +10,13 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
-from .._util import run_blocking as _run_blocking
+from .._util import accepts_kw as _accepts_kw, run_blocking as _run_blocking
 from .._util import update_entry_options
-from ..const import LOG_BUFFER
+from ..const import LOG_BUFFER, fast_copy
 from ..core.settings import (
     SettingsError,
     apply_flat,
+    compact_stored_options,
     flat_options,
     hidden_tabs_from_options,
     schema,
@@ -67,11 +68,15 @@ def ws_subscribe(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> No
 
 @make_ws_cmd("unihome/settings_get", pass_rt=True)
 def ws_settings_get(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    try:
+        schema_rows = schema(copy=False)
+    except TypeError:
+        schema_rows = schema()
     connection.send_result(
         msg["id"],
         {
             "options": flat_options(dict(rt.entry.options)),
-            "schema": schema(),
+            "schema": schema_rows,
             "mode": rt.entry.data.get("mode"),
         },
     )
@@ -97,8 +102,10 @@ def ws_settings_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) ->
         != (cur_ai.get("api_key", "") if isinstance(cur_ai, dict) else "")
     )
     if new_flat != cur_flat or secrets_changed:
-        # The entry update listener rebuilds the stack when a stack setting changes.
-        hass.config_entries.async_update_entry(rt.entry, options=new)
+        compact = compact_stored_options(new, cur_opts)
+        if compact != cur_opts:
+            # The entry update listener rebuilds the stack when a stack setting changes.
+            hass.config_entries.async_update_entry(rt.entry, options=compact)
     connection.send_result(
         msg["id"],
         {"options": new_flat, "hidden_tabs": hidden_tabs_from_options(new)},
@@ -143,12 +150,20 @@ def ws_path_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> Non
         pins[did] = path
     if pins != dict(cur_pins):
         # "pins" is a live key: the update listener applies it without rebuilding the stack
+        if isinstance(getattr(rt, "applied_options", None), dict):
+            rt.applied_options["pins"] = dict(pins)
         update_entry_options(hass, rt.entry, pins=pins)
         rt.apply_pins()
     connection.send_result(msg["id"], {"did": did, "path": path or None})
 
 
 # ------------------------------------------------------------------ import filters
+
+def _preview_filters(flt: Any, devs: Any, f: dict[str, Any], *, include_dids: bool) -> dict[str, Any]:
+    if _accepts_kw(flt.preview, "include_dids"):
+        return flt.preview(devs, f, include_dids=include_dids)
+    return flt.preview(devs, f)
+
 
 def _filters_body(rt: Any, f: dict[str, Any]) -> dict[str, Any]:
     from ..core import filters as flt
@@ -165,7 +180,7 @@ def _filters_body(rt: Any, f: dict[str, Any]) -> dict[str, Any]:
     return {
         "filters": f,
         "choices": flt.choices(devs, model_names=mnames, lang=lang),
-        "preview": flt.preview(devs, f),
+        "preview": _preview_filters(flt, devs, f, include_dids=False),
     }
 
 
@@ -200,7 +215,7 @@ def ws_filters_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> 
         return
     update_entry_options(hass, rt.entry, filters=f)
     connection.send_result(
-        msg["id"], {"filters": f, "preview": flt.preview(rt.hub.devices.values(), f)}
+        msg["id"], {"filters": f, "preview": _preview_filters(flt, rt.hub.devices.values(), f, include_dids=False)}
     )
 
 
@@ -387,6 +402,8 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
     if gid not in norm_next:
         connection.send_error(msg["id"], "invalid_format", "too many light groups or invalid configuration")
         return
+    if isinstance(getattr(rt, "applied_options", None), dict):
+        rt.applied_options["light_groups"] = fast_copy(norm_next)
     update_entry_options(hass, rt.entry, light_groups=norm_next)
     if lg_mgr is not None:
         apply_fn = getattr(lg_mgr, "apply_options_if_needed", None) or getattr(lg_mgr, "apply_options", None)
@@ -433,6 +450,8 @@ def ws_light_group_delete(hass: HomeAssistant, connection: Any, msg: dict, rt: A
         connection.send_error(msg["id"], "not_found", "unknown light group")
         return
     nxt = {k: v for k, v in cur.items() if k != gid}
+    if isinstance(getattr(rt, "applied_options", None), dict):
+        rt.applied_options["light_groups"] = fast_copy(nxt)
     update_entry_options(hass, rt.entry, light_groups=nxt)
     lg_mgr = getattr(rt, "light_groups", None)
     if lg_mgr is not None:

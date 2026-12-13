@@ -12,7 +12,7 @@ from homeassistant.core import callback
 
 from unihome.core.values import safe_bool, safe_float
 
-from ._platform_helpers import make_platform_setup
+from ._platform_helpers import alias_legacy_temperature_props, make_platform_setup
 from .entity import UniHomeEntity, _value_matches, first_keyword
 
 _CELSIUS_UNITS = frozenset({str(UnitOfTemperature.CELSIUS), "°C", "℃", "C"})
@@ -135,6 +135,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
         if has_off:
             f |= ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
         self._attr_supported_features = f
+        self._temp_sensor_id = self._bound_temp_sensor()
 
     def _bound_temp_sensor(self) -> str:
         rt = getattr(self, "rt", None)
@@ -198,7 +199,10 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
 
     @property
     def native_current_temperature(self) -> float | None:
-        bound = self._bound_temp_sensor()
+        if getattr(getattr(self, "rt", None), "entry", None) is not None:
+            bound = getattr(self, "_temp_sensor_id", "")
+        else:
+            bound = self._bound_temp_sensor()
         hass = getattr(self, "hass", None)
         states = getattr(hass, "states", None) if hass is not None else None
         if bound and states is not None:
@@ -246,6 +250,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
         self._unsub_temp_sensor_listener()
         hass = getattr(self, "hass", None)
         if not bound or hass is None:
+            self._temp_sensor_id = bound
             return
         try:
             from homeassistant.helpers.event import async_track_state_change_event
@@ -401,6 +406,9 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
 
     async def async_set_humidity(self, humidity: int) -> None:
         await self.async_set_roles({"target_humidity": humidity})
+
+
+alias_legacy_temperature_props(UniHomeClimate, ClimateEntity)
 
 
 async_setup_entry = make_platform_setup("climate", UniHomeClimate, esphome=True)

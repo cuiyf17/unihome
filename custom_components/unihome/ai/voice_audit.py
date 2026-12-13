@@ -189,18 +189,9 @@ def _resolve_name_and_room(
 
     if dev_reg is not None and did:
         try:
-            get_dev = getattr(dev_reg, "async_get_device", None)
-            if callable(get_dev):
-                try:
-                    ha_dev = get_dev(identifiers={(DOMAIN, did)})
-                except TypeError:
-                    ha_dev = None
-            else:
-                ha_dev = None
-            if ha_dev is None and not callable(get_dev):
-                from ..runtime import get_device_by_did
+            from .. import _util
 
-                ha_dev = get_device_by_did(dev_reg, did, entry_id)
+            ha_dev = _util.get_device_by_did(dev_reg, did, entry_id)
             if ha_dev is not None:
                 custom = str(getattr(ha_dev, "name_by_user", None) or "").strip()
                 if custom:
@@ -233,6 +224,7 @@ def _entity_info(
     desc: Any,
     *,
     ent_reg: Any = None,
+    include_aliases: bool = True,
 ) -> tuple[bool, str, str, str | None, list[str]]:
     """Return ``(disabled, platform, effective_label, entity_id, aliases)`` without network I/O."""
     opts = _field(desc, "options", None) or {}
@@ -261,10 +253,11 @@ def _entity_info(
                     custom_ent_name = str(getattr(reg_entry, "name", None) or "").strip()
                     if custom_ent_name:
                         label = custom_ent_name
-                    raw_aliases = getattr(reg_entry, "aliases", None) or ()
-                    aliases = sorted(
-                        {a for a in raw_aliases if isinstance(a, str) and a.strip()}
-                    )
+                    if include_aliases:
+                        raw_aliases = getattr(reg_entry, "aliases", None) or ()
+                        aliases = sorted(
+                            {a for a in raw_aliases if isinstance(a, str) and a.strip()}
+                        )
         except Exception:
             pass
     return disabled, platform, label, reg_eid, aliases
@@ -331,7 +324,7 @@ def audit_voice_readiness(rt: Any, *, include_entities: bool = False) -> dict[st
             if not is_primary and cat in ("config", "diagnostic"):
                 continue
             disabled, platform, label, reg_eid, aliases = _entity_info(
-                objects, did, desc, ent_reg=ent_reg
+                objects, did, desc, ent_reg=ent_reg, include_aliases=include_entities
             )
             if disabled:
                 continue

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -27,15 +28,77 @@ def _apply_lock(hass: Any) -> asyncio.Lock:
     return asyncio.Lock()
 
 
+_SCAN_SNAP_TTL_S = 15.0
+
+
+def _registry_counts(hass: Any) -> tuple[int, int] | None:
+    try:
+        from homeassistant.helpers import device_registry as dr
+        from homeassistant.helpers import entity_registry as er
+
+        ent_reg = er.async_get(hass)
+        dev_reg = dr.async_get(hass)
+        ents = getattr(ent_reg, "entities", None)
+        devs = getattr(dev_reg, "devices", None)
+        if ents is not None and devs is not None:
+            return len(ents), len(devs)
+    except Exception:
+        pass
+    return None
+
+
+def _store_scan_snapshot(hass: Any, sources: Any, snap: dict[str, Any]) -> None:
+    data = getattr(hass, "data", None)
+    if not isinstance(data, dict):
+        return
+    counts = _registry_counts(hass)
+    if counts is None:
+        return
+    src_key = tuple(sources) if sources else ()
+    data.setdefault(DOMAIN, {})["_mig_scan_snap"] = (time.monotonic(), src_key, counts, snap)
+
+
+def _take_cached_scan_snapshot(hass: Any, sources: Any) -> dict[str, Any] | None:
+    data = getattr(hass, "data", None)
+    if not isinstance(data, dict):
+        return None
+    bucket = data.get(DOMAIN)
+    cached = bucket.get("_mig_scan_snap") if isinstance(bucket, dict) else None
+    if not cached:
+        return None
+    ts, src_key, counts, snap = cached
+    if time.monotonic() - ts > _SCAN_SNAP_TTL_S:
+        bucket.pop("_mig_scan_snap", None)
+        return None
+    req_key = tuple(sources) if sources else ()
+    if req_key and src_key != req_key:
+        return None
+    if _registry_counts(hass) != counts:
+        bucket.pop("_mig_scan_snap", None)
+        return None
+    return snap
+
+
+def _clear_scan_snapshot(hass: Any) -> None:
+    data = getattr(hass, "data", None)
+    if isinstance(data, dict) and isinstance(data.get(DOMAIN), dict):
+        data[DOMAIN].pop("_mig_scan_snap", None)
+
+
 @make_ws_cmd("unihome/migration_scan", {
     vol.Optional("sources"): vol.Any(None, [str]),
 }, pass_rt=True)
 async def ws_migration_scan(hass: HomeAssistant, connection: Any, msg: dict, _rt: Any) -> None:
     """Scan existing Xiaomi/Aqara integrations and build a UniHome migration plan."""
-    from ..migration import MigrationError, async_scan_migration
+    from ..migration import MigrationError, _async_scan_migration_with_snapshot
+
+    async def _work() -> dict[str, Any]:
+        plan, snap = await _async_scan_migration_with_snapshot(hass, sources=msg.get("sources"))
+        _store_scan_snapshot(hass, snap.get("sources"), snap)
+        return plan
 
     await _answer(
-        connection, msg, lambda: async_scan_migration(hass, sources=msg.get("sources")),
+        connection, msg, _work,
         ((MigrationError, "invalid_args"),),
     )
 
@@ -56,13 +119,17 @@ async def ws_migration_backups(hass: HomeAssistant, connection: Any, msg: dict, 
 }, pass_rt=True)
 async def ws_migration_backup(hass: HomeAssistant, connection: Any, msg: dict, _rt: Any) -> None:
     """Create and persist a SHA-256 verified migration snapshot."""
-    from ..migration import MigrationError, async_create_backup, async_scan_migration
+    from ..migration import MigrationError, _async_scan_migration_with_snapshot, async_create_backup
 
     async def _work() -> Any:
         plan = msg.get("plan")
+        snap: dict[str, Any] | None = None
         if not isinstance(plan, dict) or not plan:
-            plan = await async_scan_migration(hass, sources=msg.get("sources"))
-        return await async_create_backup(hass, plan, tag=msg.get("tag"))
+            plan, snap = await _async_scan_migration_with_snapshot(hass, sources=msg.get("sources"))
+            _store_scan_snapshot(hass, snap.get("sources"), snap)
+        else:
+            snap = _take_cached_scan_snapshot(hass, plan.get("sources") or msg.get("sources"))
+        return await async_create_backup(hass, plan, tag=msg.get("tag"), snapshot=snap)
 
     await _answer(connection, msg, _work, ((MigrationError, "invalid_args"),))
 
@@ -83,8 +150,8 @@ async def ws_migration_apply(hass: HomeAssistant, connection: Any, msg: dict, rt
     from ..migration import (
         MigrationError,
         MigrationStalePlanError,
+        _async_scan_migration_with_snapshot,
         async_apply_migration,
-        async_scan_migration,
     )
 
     async def _work() -> Any:
@@ -93,8 +160,11 @@ async def ws_migration_apply(hass: HomeAssistant, connection: Any, msg: dict, rt
 
         async def _execute() -> Any:
             plan = msg.get("plan")
+            snap: dict[str, Any] | None = None
             if not isinstance(plan, dict) or not plan:
-                plan = await async_scan_migration(hass, sources=msg.get("sources"))
+                plan, snap = await _async_scan_migration_with_snapshot(hass, sources=msg.get("sources"))
+            else:
+                snap = _take_cached_scan_snapshot(hass, plan.get("sources") or msg.get("sources"))
             res = await async_apply_migration(
                 hass,
                 plan,
@@ -106,7 +176,10 @@ async def ws_migration_apply(hass: HomeAssistant, connection: Any, msg: dict, rt
                 dry_run=dry_run,
                 tag=msg.get("tag"),
                 sources=msg.get("sources"),
+                snapshot=snap,
             )
+            if not dry_run:
+                _clear_scan_snapshot(hass)
             if not dry_run and isinstance(res, Mapping) and res.get("applied") is True:
                 entry = getattr(rt, "entry", None)
                 if entry is not None:
@@ -141,8 +214,12 @@ async def ws_migration_restore(hass: HomeAssistant, connection: Any, msg: dict, 
     """Losslessly restore registries and config entries from a verified backup."""
     from ..migration import MigrationError, async_restore_backup
 
+    async def _work() -> Any:
+        _clear_scan_snapshot(hass)
+        return await async_restore_backup(hass, str(msg["backup_id"]))
+
     await _answer(
-        connection, msg, lambda: async_restore_backup(hass, str(msg["backup_id"])),
+        connection, msg, _work,
         ((FileNotFoundError, "not_found"), (MigrationError, "restore_failed")),
     )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import secrets
 import stat
@@ -13,12 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from unihome.ble.mibeacon import normalize_mac
-from unihome.core._io import atomic_write_json
+from unihome.core._io import _close_quietly, _matches_existing_nofollow
 
+_LOG = logging.getLogger(__name__)
 CONTROLLER_RPL_DEFAULT = 0x7E88
 STARTUP_SEQ_STRIDE = 64
 SEQ_PERSIST_STEP = 32
-SEQ_BLOCK_RESERVE = 256
+SEQ_BLOCK_RESERVE = 4096
 _MAX_STATE_BYTES = 256 * 1024
 
 
@@ -99,6 +101,63 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 def _serialize_payload(payload: dict[str, Any]) -> bytes:
     return (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _atomic_write_bytes(path: Path, raw: bytes, *, mode: int = 0o600, fsync: bool = True) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise OSError(f"refusing to overwrite symlink: {path}")
+    if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(raw):
+        if _matches_existing_nofollow(path, raw, mode=mode, fsync=fsync):
+            return
+    if st is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd: int | None = None
+    tmp = ""
+    for _ in range(16):
+        cand = str(path.parent / f".{path.name}-{secrets.token_hex(6)}.tmp")
+        try:
+            fd = os.open(cand, flags, mode)
+            tmp = cand
+            break
+        except FileExistsError:
+            continue
+    if fd is None:
+        raise FileExistsError(f"could not allocate unique temp file for {path}")
+    try:
+        with contextlib.suppress(OSError, AttributeError):
+            os.fchmod(fd, mode)
+        mv = memoryview(raw)
+        try:
+            written = 0
+            total = len(raw)
+            while written < total:
+                n = os.write(fd, mv[written:])
+                if n <= 0:
+                    raise OSError(f"short write on {tmp}")
+                written += n
+        finally:
+            mv.release()
+        if fsync:
+            os.fsync(fd)
+        _close_quietly(fd)
+        fd = None
+        os.replace(tmp, path)
+    except BaseException:
+        _close_quietly(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _read_json_capped(path: Path) -> dict[str, Any] | None:
@@ -280,7 +339,7 @@ class MeshStateStore:
             if self.seq > self._reserved_seq or iv_changed:
                 self._reserved_seq = min(0xFFFFFF, self.seq + SEQ_BLOCK_RESERVE)
                 self._schedule_urgent_save()
-            elif ((self.seq - self._persisted_seq) & 0xFFFFFF) >= SEQ_PERSIST_STEP:
+            elif self.seq > self._persisted_seq and (self.seq - self._persisted_seq) >= SEQ_PERSIST_STEP:
                 self._schedule_debounced_save()
             return val
 
@@ -400,22 +459,20 @@ class MeshStateStore:
         if self.path is None:
             return
         with self._lock:
+            if not self._loaded and os.path.lexists(self.path):
+                _LOG.warning("Refusing to overwrite unloaded mesh state file: %s", self.path)
+                return
             payload = self._build_payload_locked()
         raw = _serialize_payload(payload)
         with self._io_lock:
+            if not self._loaded and os.path.lexists(self.path):
+                return
             if raw == self._last_raw and not (fsync and self._unfsynced):
                 return
-            atomic_write_json(
-                self.path,
-                payload,
-                mode=0o600,
-                indent=2,
-                ensure_ascii=False,
-                sort_keys=True,
-                fsync=fsync,
-            )
+            _atomic_write_bytes(self.path, raw, mode=0o600, fsync=fsync)
             self._last_raw = raw
             self._unfsynced = not fsync
+            self._loaded = True
 
     def _schedule_debounced_save(self) -> None:
         if self.path is None:

@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from unihome.net.engine import kill_process, safe_close_writer, validate_host
+from unihome.net.engine import configure_tcp_socket, kill_process, safe_close_writer, validate_host
 from unihome.transports._common import coerce_int, is_valid_port
 
 _LOG = logging.getLogger(__name__)
@@ -170,6 +170,7 @@ class TelnetShell:
             asyncio.open_connection(self.host, self.port),
             timeout=self._connect_timeout,
         )
+        configure_tcp_socket(self._writer)
         login_needles = (
             (self._login_prompt, b"Login:", b"Username:", b"username:")
             if self._login_prompt == b"login:"

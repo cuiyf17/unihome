@@ -177,35 +177,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         if acc_cid and acc_cid != str(entry.options.get(CONF_CENTRAL_CLIENT_ID) or ""):
             update_entry_options(hass, entry, **{CONF_CENTRAL_CLIENT_ID: acc_cid})
             options[CONF_CENTRAL_CLIENT_ID] = acc_cid
-        from . import _util, runtime as rt_mod
-        from unihome.core.customizes.product_names import load_product_names
-        from unihome.transports.gateway_root.converters import catalog as xg3_catalog
-
-        exec_job = getattr(hass, "async_add_executor_job", None)
+        from . import runtime as rt_mod
 
         async def _load_spec_loader() -> Any:
             return data.get(INJECT_SPEC_LOADER) or await _spec_loader(hass, options)
 
-        async def _preload_version() -> None:
-            if rt_mod._INTEGRATION_VERSION is None and callable(exec_job):
-                await exec_job(rt_mod.integration_version)
-
         async def _preload_haier() -> None:
-            if isinstance(options.get("haier"), Mapping) and options["haier"].get("devices"):
+            haier_opt = options.get("haier")
+            if isinstance(haier_opt, Mapping) and haier_opt.get("enabled") is not False and haier_opt.get("devices"):
                 from .ecosystems.haier_cloud import haier_manager
 
                 with contextlib.suppress(Exception):
                     await haier_manager(hass, entry).async_preload_profiles()
 
-        async def _preload_xg3_catalog() -> None:
-            if not xg3_catalog.is_loaded():
-                await _util.run_blocking(hass, xg3_catalog.load)
-
-        spec_loader, _, _, _, _ = await asyncio.gather(
+        spec_loader, _ = await asyncio.gather(
             _load_spec_loader(),
-            _preload_version(),
-            _util.run_blocking(hass, load_product_names),
-            _preload_xg3_catalog(),
             _preload_haier(),
         )
         try:
@@ -249,10 +235,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             await async_migrate_unique_ids(hass, entry)
         except Exception:
             _LOG.exception("unique id migration failed; entities keep their existing ids")
-        try:
-            await async_prune_ghost_registry_entries(hass, entry)
-        except Exception:
-            _LOG.debug("ghost registry cleanup skipped", exc_info=True)
+        if not (isinstance(getattr(entry, "data", None), Mapping) and entry.data.get("_ghost_cleanup_done")):
+            try:
+                await async_prune_ghost_registry_entries(hass, entry)
+                if isinstance(getattr(entry, "data", None), Mapping) and callable(
+                    getattr(getattr(hass, "config_entries", None), "async_update_entry", None)
+                ):
+                    hass.config_entries.async_update_entry(
+                        entry,
+                        data={**entry.data, "_ghost_cleanup_done": True},
+                    )
+            except Exception:
+                _LOG.debug("ghost registry cleanup skipped", exc_info=True)
         rt.load_filters()
         if callable(getattr(account, "start_cert_renewal", None)):
             account.cert_listeners.append(lambda: _poke_central(stack))
@@ -399,44 +393,67 @@ def _can_apply_options_live(entry: UniHomeConfigEntry) -> bool:
 
 async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
     rt: UniHomeRuntime = entry.runtime_data  # type: ignore[assignment]
-    prev_opts, rt.applied_options = rt.applied_options, dict(entry.options)
+    cur_opts = dict(entry.options)
+    prev_opts, rt.applied_options = rt.applied_options, cur_opts
     if (prev_opts.get("ble_bindkeys") or prev_opts.get("bindkeys")) != (
-        entry.options.get("ble_bindkeys") or entry.options.get("bindkeys")
+        cur_opts.get("ble_bindkeys") or cur_opts.get("bindkeys")
     ):
         rt.invalidate_ble_cache()
-    rt.apply_pins()          # live changes (pins, import filters, display): no stack rebuild
-    await rt.async_apply_filters()
-    await rt.async_apply_display(prev_opts)
-    if entry.options.get("auto_enable_switch_flex_mode") and not prev_opts.get("auto_enable_switch_flex_mode"):
+    if cur_opts.get("pins") != prev_opts.get("pins"):
+        rt.apply_pins()          # live changes (pins, import filters, display): no stack rebuild
+    if cur_opts.get("filters") != prev_opts.get("filters"):
+        await rt.async_apply_filters()
+    if cur_opts.get("display") != prev_opts.get("display"):
+        await rt.async_apply_display(prev_opts)
+    if cur_opts.get("auto_enable_switch_flex_mode") and not prev_opts.get("auto_enable_switch_flex_mode"):
         rt.schedule_switch_flex_mode(force=True)
-    rt.apply_ble_discovery_options()
-    if entry.options.get("ble_auto_discover_join", True) and not prev_opts.get("ble_auto_discover_join", True):
+    if (
+        cur_opts.get("ble_auto_discover_join", True) != prev_opts.get("ble_auto_discover_join", True)
+        or cur_opts.get("ble_mesh_reset_self_heal", True) != prev_opts.get("ble_mesh_reset_self_heal", True)
+        or cur_opts.get("ble_accept_unknown_plain") != prev_opts.get("ble_accept_unknown_plain")
+        or cur_opts.get("ble") != prev_opts.get("ble")
+    ):
+        rt.apply_ble_discovery_options()
+    if cur_opts.get("ble_auto_discover_join", True) and not prev_opts.get("ble_auto_discover_join", True):
         rt.schedule_ble_mesh_discover_join()
-    if entry.options.get("auto_assign_ble_mesh_room", True) and not prev_opts.get("auto_assign_ble_mesh_room", True):
+    if cur_opts.get("auto_assign_ble_mesh_room", True) and not prev_opts.get("auto_assign_ble_mesh_room", True):
         rt.schedule_ble_mesh_room_assign()
-    if entry.options.get("ble_mesh_reset_self_heal", True):
-        rt.start_ble_mesh_self_heal_watchdog()
-    else:
-        rt.stop_ble_mesh_self_heal_watchdog()
-    if entry.options.get("ble_ssh_proxies") != prev_opts.get("ble_ssh_proxies"):
-        rt._spawn(rt.async_reload_router_ble_proxies(entry.options.get("ble_ssh_proxies")))
-    lg_mgr = getattr(rt, "light_groups", None)
-    if lg_mgr is not None:
-        apply_lg = getattr(lg_mgr, "apply_options_if_needed", None)
-        if callable(apply_lg):
-            apply_lg()
+    cur_heal = cur_opts.get("ble_mesh_reset_self_heal", True)
+    if cur_heal != prev_opts.get("ble_mesh_reset_self_heal", True):
+        if cur_heal:
+            rt.start_ble_mesh_self_heal_watchdog()
         else:
-            lg_mgr.apply_options()
-    video = getattr(rt, "video", None)
-    if video is not None:
-        video.apply_options()
-    ai = _attached_ai(rt)
-    if ai is not None:
-        ai.apply_options()
-        await _ensure_ai_agent(hass, entry, rt)
-    elif isinstance(entry.options.get("ai"), Mapping) and entry.options["ai"].get("enabled"):
-        if getattr(rt, "ai", None) is not None:
+            rt.stop_ble_mesh_self_heal_watchdog()
+    if cur_opts.get("ble_ssh_proxies") != prev_opts.get("ble_ssh_proxies"):
+        rt._spawn(rt.async_reload_router_ble_proxies(cur_opts.get("ble_ssh_proxies")))
+    if cur_opts.get("light_groups") != prev_opts.get("light_groups"):
+        lg_mgr = getattr(rt, "light_groups", None)
+        if lg_mgr is not None:
+            apply_lg = getattr(lg_mgr, "apply_options_if_needed", None)
+            if callable(apply_lg):
+                apply_lg()
+            else:
+                lg_mgr.apply_options()
+    if cur_opts.get("video") != prev_opts.get("video"):
+        video = getattr(rt, "video", None)
+        if video is not None:
+            apply_vid = getattr(video, "apply_options_if_needed", None)
+            if callable(apply_vid):
+                apply_vid()
+            else:
+                video.apply_options()
+    if cur_opts.get("sgcc") != prev_opts.get("sgcc"):
+        sgcc = getattr(rt, "sgcc", None)
+        if sgcc is not None and callable(getattr(sgcc, "start", None)):
+            sgcc.start()
+    if cur_opts.get("ai") != prev_opts.get("ai") or cur_opts.get("ai_rules") != prev_opts.get("ai_rules"):
+        ai = _attached_ai(rt)
+        if ai is not None:
+            ai.apply_options()
             await _ensure_ai_agent(hass, entry, rt)
+        elif isinstance(cur_opts.get("ai"), Mapping) and cur_opts["ai"].get("enabled"):
+            if getattr(rt, "ai", None) is not None:
+                await _ensure_ai_agent(hass, entry, rt)
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
@@ -506,12 +523,16 @@ async def async_remove_config_entry_device(
         state_val = getattr(state, "value", state)
         return str(state_val or "").lower() not in ("setup_in_progress", "setup_retry")
     active_esphome: set[str] = set()
-    for nid in rt.esphome.node_ids():
-        active_esphome.add(str(nid).strip().upper())
-        snap = rt.esphome.snapshot_node(nid) or {}
-        mac = str(snap.get("mac") or "").strip().upper()
-        if mac:
-            active_esphome.add(mac)
+    esp = getattr(rt, "_esphome", None)
+    if esp is None and "_esphome" not in getattr(rt, "__dict__", {}):
+        esp = getattr(rt, "esphome", None)
+    if esp is not None:
+        for nid in esp.node_ids():
+            active_esphome.add(str(nid).strip().upper())
+            snap = esp.snapshot_node(nid) or {}
+            mac = str(snap.get("mac") or "").strip().upper()
+            if mac:
+                active_esphome.add(mac)
     active_dids: set[str] = set(getattr(rt.stack, "devices", None) or ())
     hub = getattr(rt, "hub", None) or getattr(rt.stack, "hub", None)
     if hub is not None:

@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import logging
 import random
+import ssl as _ssl
 import statistics
 import time
 from collections.abc import Callable, Iterable
@@ -35,9 +36,12 @@ from .certs import (
     CertProvider,
     CertSlot,
     CertsUnavailable,
+    _classify_cert_blocks,
     build_ssl_context_with_pin,
     cert_common_name,
+    cert_der_sha256_all,
     cert_pins_for_bundle,
+    load_cert_chain_pem,
     peer_common_name,
     peer_common_name_der,
     uid_from_cn,
@@ -64,6 +68,28 @@ _NON_MIOT_PREFIXES = (
     "haier:", "gree:", "midea:", "daikin:", "tuya:", "aqara:", "aux:", "zhonghong:", "esphome:", "sgcc:"
 )
 _NON_MIOT_PROTOCOLS = frozenset(p.rstrip(":") for p in _NON_MIOT_PREFIXES)
+_ORIG_BUILD_SSL = build_ssl_context_with_pin
+
+
+def _build_ssl_context_and_pins(bundle: Any) -> tuple[_ssl.SSLContext, frozenset[str] | None]:
+    """Single-pass mTLS context + acceptable peer leaf pin set for *bundle*."""
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = False
+    pins: frozenset[str] | None = None
+    ca_blocks, leaf_blocks, leaf_ders = _classify_cert_blocks(bundle.ca_pem)
+    if ca_blocks and not leaf_blocks:
+        ctx.verify_mode = _ssl.CERT_REQUIRED
+        ctx.verify_flags |= getattr(_ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+        ctx.load_verify_locations(cadata=b"".join(ca_blocks).decode("ascii"))
+    else:
+        ctx.verify_mode = _ssl.CERT_NONE
+        if leaf_ders:
+            pins = frozenset(hashlib.sha256(der).hexdigest() for der in leaf_ders)
+        else:
+            pins = frozenset(cert_der_sha256_all(bundle.ca_pem)) or None
+    load_cert_chain_pem(ctx, bundle.cert_pem, bundle.key_pem, prefix="unihome-mips-")
+    return ctx, pins
 
 
 def _select_cert_client_id(
@@ -166,6 +192,11 @@ class CentralMipsTransport(Transport):
         self._rmin, self._rmax = cfg.reconnect_min, cfg.reconnect_max
         self._discover_timeout = cfg.discover_timeout
         self._rediscover = cfg.rediscover_interval
+        self._no_hub_backoff = Backoff(self._rediscover, max(self._rediscover, 600.0), jitter="spread")
+        self._topic_cid: str | None = None
+        self._reply_topic: str = ""
+        self._devlist_topics: tuple[str, str] = ("", "")
+        self._update_topic_cache()
         self._cert_gen: int | None = None
         self._ssl_cache: tuple[Any, Any, Any, Any, str, str, float | None] | None = None
         self._upgraded_ssh_probe: CentralSshProbe | None = None
@@ -249,10 +280,20 @@ class CentralMipsTransport(Transport):
         """Return and clear the latest per-RPC wire RTT (ms) measured for ``did``."""
         return self._last_op_rtt_ms.pop(did, None)
 
+    def _update_topic_cache(self) -> None:
+        cid = self.client_id
+        self._topic_cid = cid
+        self._reply_topic = P.reply_topic(cid)
+        self._devlist_topics = (
+            P.devlist_change_topic(cid),
+            P.devlist_change_topic(cid, local_bus=True),
+        )
+
     def _on_connect_success(self) -> None:
         if self._consec_fails >= 3:
             _LOG.info("central_mips recovered after %d consecutive failures", self._consec_fails)
         self._consec_fails = 0
+        self._no_hub_backoff.reset()
 
     def _on_connect_failure(self, context: str, exc: Exception) -> None:
         self._consec_fails += 1
@@ -317,8 +358,10 @@ class CentralMipsTransport(Transport):
                     backoff.failed()
                 continue
             wait_cert = True
-            if self.state in ("waiting_certs", "no_hub", "cert_rejected"):
-                wait = {"no_hub": self._rediscover, "cert_rejected": self._rmax}.get(self.state)
+            if self.state == "no_hub":
+                wait = self._no_hub_backoff.next()
+            elif self.state in ("waiting_certs", "cert_rejected"):
+                wait = {"cert_rejected": self._rmax}.get(self.state)
             elif self.idle_hub:
                 wait = 300.0
             elif self._devlist_timeouts >= 2:
@@ -328,7 +371,8 @@ class CentralMipsTransport(Transport):
                 wait_cert = False
             waiter = getattr(self.cert_provider, "wait_changed", None) if wait_cert else None
             if waiter is not None:
-                await waiter(wait, since=self._cert_gen)
+                if await waiter(wait, since=self._cert_gen):
+                    self._no_hub_backoff.reset()
             else:
                 await asyncio.sleep(wait if wait is not None else self._rmax)
             if not await self._do_connect("reconnect failed"):
@@ -423,6 +467,7 @@ class CentralMipsTransport(Transport):
 
     def notify_cert_changed(self) -> None:
         """Called after a renewal so the link moves to the new cert now."""
+        self._no_hub_backoff.reset()
         self._cert_poke.set()
 
     def _report_auth_failure(self) -> None:
@@ -602,8 +647,11 @@ class CentralMipsTransport(Transport):
                     _b, _fn, ctx, expected_pin, cn, own_uid, cached_expires_at = cache
                 else:
                     def _build_tls() -> tuple[Any, Any, str, str, float | None]:
-                        built_ctx, pin_first = build_ssl_context_with_pin(bundle)
-                        exp_pin = (cert_pins_for_bundle(bundle) or pin_first) if pin_first is not None else None
+                        if build_ssl_context_with_pin is _ORIG_BUILD_SSL:
+                            built_ctx, exp_pin = _build_ssl_context_and_pins(bundle)
+                        else:
+                            built_ctx, pin_first = build_ssl_context_with_pin(bundle)
+                            exp_pin = (cert_pins_for_bundle(bundle) or pin_first) if pin_first is not None else None
                         leaf_cn = cert_common_name(bundle.cert_pem)
                         return built_ctx, exp_pin, leaf_cn, uid_from_cn(leaf_cn), cert_not_after(bundle.cert_pem)
 
@@ -623,6 +671,7 @@ class CentralMipsTransport(Transport):
                 or _fallback_client_id()
             )
         self.client_id = client_id
+        self._update_topic_cache()
 
         ports = [port]
         if bridge is None and use_tls and port in (8883, 18883):
@@ -1281,7 +1330,9 @@ class CentralMipsTransport(Transport):
 
     # ------------------------------------------------------------------ push
     def _on_message(self, topic: str, payload: bytes) -> None:
-        if topic == P.reply_topic(self.client_id):
+        if self._topic_cid != self.client_id:
+            self._update_topic_cache()
+        if topic == self._reply_topic:
             rep = P.decode_reply(payload)
             if rep is None:
                 return
@@ -1289,10 +1340,7 @@ class CentralMipsTransport(Transport):
             if fut is not None and not fut.done():
                 fut.set_result(rep[1])
             return
-        if topic in (
-            P.devlist_change_topic(self.client_id),
-            P.devlist_change_topic(self.client_id, local_bus=True),
-        ):
+        if topic in self._devlist_topics:
             dids = P.parse_devlist_change(payload)
             if dids:
                 self._schedule_refresh(dids)

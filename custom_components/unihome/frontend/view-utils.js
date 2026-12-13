@@ -323,7 +323,7 @@ export function loadingMarkup(icon, label, escFn = esc) {
 }
 
 export function ensureStyle(root, attr, css) {
-  if (typeof document === "undefined" || !root || !root.querySelector) return;
+  if (typeof document === "undefined" || !root || !root.querySelector || typeof root.appendChild !== "function") return;
   if (root.querySelector(`style[${attr}]`)) return;
   const st = document.createElement("style");
   st.setAttribute(attr, "1");
@@ -333,6 +333,8 @@ export function ensureStyle(root, attr, css) {
 
 const _ACTIVE_RTC = new Map();
 const _RTC_CFG_CACHE = new Map();
+const _RTC_CFG_TTL_MS = 300_000;
+const _RTC_CFG_MAX = 32;
 
 function _stopStreamTracks(stream) {
   if (!stream || typeof stream.getTracks !== "function") return;
@@ -428,7 +430,7 @@ export function stopHaWebRtc(keyOrEl, opts = {}) {
     rec.connectTimer = 0;
   }
   if (typeof rec.unsub === "function") {
-    try { rec.unsub(); } catch { /* ignore teardown error */ }
+    try { Promise.resolve(rec.unsub()).catch(() => {}); } catch { /* ignore teardown error */ }
   }
   if (rec.pc) {
     try { rec.pc.close(); } catch { /* ignore close error */ }
@@ -482,13 +484,26 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     : { _tracks: [], getTracks() { return this._tracks; }, addTrack(t) { this._tracks.push(t); } };
   const haSt = panel._hass?.states?.[entityId];
   const isLocalDirect = haSt?.attributes?.video_mode === "webrtc_passthrough";
-  let rtcCfg = isLocalDirect ? { iceServers: [] } : _RTC_CFG_CACHE.get(entityId);
+  let rtcCfg = isLocalDirect ? { iceServers: [] } : null;
+  if (!rtcCfg) {
+    const hit = _RTC_CFG_CACHE.get(entityId);
+    if (hit && (Date.now() - hit.at) < _RTC_CFG_TTL_MS) {
+      _RTC_CFG_CACHE.delete(entityId);
+      _RTC_CFG_CACHE.set(entityId, hit);
+      rtcCfg = hit.cfg;
+    } else if (hit) {
+      _RTC_CFG_CACHE.delete(entityId);
+    }
+  }
   if (!rtcCfg) {
     rtcCfg = {};
     try {
       const res = await panel._ws("camera/webrtc/get_client_config", { entity_id: entityId });
       if (res && res.configuration) rtcCfg = res.configuration;
-      _RTC_CFG_CACHE.set(entityId, rtcCfg);
+      if (!_RTC_CFG_CACHE.has(entityId) && _RTC_CFG_CACHE.size >= _RTC_CFG_MAX) {
+        _RTC_CFG_CACHE.delete(_RTC_CFG_CACHE.keys().next().value);
+      }
+      _RTC_CFG_CACHE.set(entityId, { at: Date.now(), cfg: rtcCfg });
     } catch { /* proceed with default ICE configuration */ }
   }
   if (pre.closed || _ACTIVE_RTC.get(key) !== pre) return;
@@ -631,7 +646,9 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
   try {
     emit("connecting");
     const offer = await pc.createOffer();
+    if (rec.closed) return;
     await pc.setLocalDescription(offer);
+    if (rec.closed) return;
     const unsub = await panel._hass.connection.subscribeMessage(
       (msg) => {
         if (rec.closed || !msg) return;
@@ -666,7 +683,7 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
       },
       { type: "camera/webrtc/offer", entity_id: entityId, offer: offer.sdp },
     );
-    if (rec.closed) { unsub?.(); return; }
+    if (rec.closed) { Promise.resolve(unsub?.()).catch(() => {}); return; }
     rec.unsub = unsub;
   } catch (err) {
     emit("error", (err && err.message) || "WebRTC offer failed");

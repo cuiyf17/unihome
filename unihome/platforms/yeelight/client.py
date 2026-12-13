@@ -111,13 +111,14 @@ class YeelightLanClient:
     async def close(self) -> None:
         """Close the persistent TCP connection and cancel pending RPC futures."""
         self._closing = True
-        task = self._reader_task
-        self._reader_task = None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        await self._cleanup_connection(notify_disconnect=False)
+        async with self._connect_lock:
+            task = self._reader_task
+            self._reader_task = None
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            await self._cleanup_connection(notify_disconnect=False)
 
     async def _cleanup_connection(self, *, notify_disconnect: bool) -> None:
         writer = self._writer
@@ -180,8 +181,12 @@ class YeelightLanClient:
             _LOG.debug("yeelight reader stopped: %s", exc)
             notify = not self._closing
         finally:
-            self._reader_task = None
-            await self._cleanup_connection(notify_disconnect=notify)
+            cur = asyncio.current_task()
+            if self._reader_task is cur:
+                async with self._connect_lock:
+                    if self._reader_task is cur:
+                        self._reader_task = None
+                        await self._cleanup_connection(notify_disconnect=notify)
 
     async def call(self, method: str, params: Sequence[Any] = ()) -> Any:
         """Send one JSON-RPC request over the persistent socket and await its response."""
@@ -203,13 +208,14 @@ class YeelightLanClient:
             return await asyncio.wait_for(fut, timeout=self.cfg.timeout)
         except (TimeoutError, OSError):
             self._pending.pop(cmd_id, None)
-            task = self._reader_task
-            self._reader_task = None
-            if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-            await self._cleanup_connection(notify_disconnect=not self._closing)
+            async with self._connect_lock:
+                task = self._reader_task
+                self._reader_task = None
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                await self._cleanup_connection(notify_disconnect=not self._closing)
             raise
         except Exception:
             self._pending.pop(cmd_id, None)

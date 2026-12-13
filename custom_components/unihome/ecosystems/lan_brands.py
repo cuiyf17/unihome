@@ -803,38 +803,68 @@ async def async_scan_lan_brands(
             )
         )
     )
+    ipv4_broadcast_addrs()
 
-    from unihome.platforms.broadlink import async_discover_broadlink
-    from unihome.platforms.daikin import async_discover_daikin
-    from unihome.platforms.gree import async_discover_gree
-    from unihome.platforms.homeconnect import async_discover_homeconnect
-    from unihome.platforms.hue import async_discover_hue
-    from unihome.platforms.midea import async_discover_midea
-    from unihome.platforms.shelly import async_discover_shelly
-    from unihome.platforms.tplink import async_discover_tplink
-    from unihome.platforms.tuya import async_discover_tuya
-    from unihome.platforms.wiz import async_discover_wiz
-    from unihome.platforms.yeelight import async_discover_yeelight
+    def _default_call(brand: str) -> Callable[[], Any] | None:
+        if brand == "gree":
+            from unihome.platforms.gree import async_discover_gree
 
-    default_calls: dict[str, Callable[[], Any]] = {
-        "gree": lambda: async_discover_gree(timeout=timeout),
-        "midea": lambda: async_discover_midea(timeout=timeout),
-        "daikin": lambda: async_discover_daikin(timeout=min(timeout, 1.5)),
-        "broadlink": lambda: async_discover_broadlink(timeout=timeout),
-        "tuya": lambda: async_discover_tuya(timeout=timeout),
-        "homeconnect": lambda: async_discover_homeconnect(timeout=min(timeout, 1.5)),
-        "tplink": lambda: async_discover_tplink(timeout=min(timeout, 1.5)),
-        "shelly": lambda: async_discover_shelly(timeout=min(timeout, 1.5)),
-        "yeelight": lambda: async_discover_yeelight(timeout=min(timeout, 1.5)),
-        "wiz": lambda: async_discover_wiz(timeout=min(timeout, 1.4)),
-        "hue": lambda: async_discover_hue(timeout=min(timeout, 1.5)),
-        "aqara": lambda: async_discover_aqara_whois(timeout=min(timeout, 1.4)),
-    }
-    if discoverers:
-        default_calls.update(discoverers)
+            return lambda: async_discover_gree(timeout=timeout)
+        if brand == "midea":
+            from unihome.platforms.midea import async_discover_midea
 
-    ordered = [b for b in target_brands if b in default_calls]
-    results = await asyncio.gather(*(default_calls[b]() for b in ordered), return_exceptions=True)
+            return lambda: async_discover_midea(timeout=timeout)
+        if brand == "daikin":
+            from unihome.platforms.daikin import async_discover_daikin
+
+            return lambda: async_discover_daikin(timeout=min(timeout, 1.5))
+        if brand == "broadlink":
+            from unihome.platforms.broadlink import async_discover_broadlink
+
+            return lambda: async_discover_broadlink(timeout=timeout)
+        if brand == "tuya":
+            from unihome.platforms.tuya import async_discover_tuya
+
+            return lambda: async_discover_tuya(timeout=timeout)
+        if brand == "homeconnect":
+            from unihome.platforms.homeconnect import async_discover_homeconnect
+
+            return lambda: async_discover_homeconnect(timeout=min(timeout, 1.5))
+        if brand == "tplink":
+            from unihome.platforms.tplink import async_discover_tplink
+
+            return lambda: async_discover_tplink(timeout=min(timeout, 1.5))
+        if brand == "shelly":
+            from unihome.platforms.shelly import async_discover_shelly
+
+            return lambda: async_discover_shelly(timeout=min(timeout, 1.5))
+        if brand == "yeelight":
+            from unihome.platforms.yeelight import async_discover_yeelight
+
+            return lambda: async_discover_yeelight(timeout=min(timeout, 1.5))
+        if brand == "wiz":
+            from unihome.platforms.wiz import async_discover_wiz
+
+            return lambda: async_discover_wiz(timeout=min(timeout, 1.4))
+        if brand == "hue":
+            from unihome.platforms.hue import async_discover_hue
+
+            return lambda: async_discover_hue(timeout=min(timeout, 1.5))
+        if brand == "aqara":
+            return lambda: async_discover_aqara_whois(timeout=min(timeout, 1.4))
+        return None
+
+    calls: dict[str, Callable[[], Any]] = {}
+    for b in target_brands:
+        if discoverers and b in discoverers:
+            calls[b] = discoverers[b]
+        else:
+            fn = _default_call(b)
+            if fn is not None:
+                calls[b] = fn
+
+    ordered = [b for b in target_brands if b in calls]
+    results = await asyncio.gather(*(calls[b]() for b in ordered), return_exceptions=True)
 
     opts = options if isinstance(options, Mapping) else {}
     configured_keys, configured_hosts, configured_macs, any_hosts = _configured_brand_index(opts)
@@ -1227,8 +1257,8 @@ async def _finish_hc_import(
 ) -> dict[str, Any]:
     await _attach_hc_lan_hosts(profiles, fallback_host=_opt_str(raw_cfg.get("host")))
     saved_items = [_strip_device_secrets(_upsert_brand_device(opts, "homeconnect", prof)[1]) for prof in profiles]
-    if entry is not None:
-        update_entry_options(hass, entry, homeconnect=opts["homeconnect"])
+    if entry is not None and "homeconnect" in opts:
+        update_entry_options(hass, entry, homeconnect=opts.get("homeconnect") or {})
     return {
         "ok": True,
         "imported": len(saved_items),

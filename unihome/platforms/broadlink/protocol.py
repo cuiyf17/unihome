@@ -131,11 +131,6 @@ def is_hvac_devtype(devtype: int) -> bool:
     return (int(devtype) & 0xFFFF) in HVAC_DEVTYPES
 
 
-def is_plug_devtype(devtype: int) -> bool:
-    """Return True when *devtype* is a supported Broadlink smart plug or power strip."""
-    return (int(devtype) & 0xFFFF) in PLUG_DEVTYPES
-
-
 def plug_has_energy(devtype: int) -> bool:
     """Return True when *devtype* supports power/wattage metering."""
     return devtype_kind(devtype) in ("sp2s", "sp3s", "sp4b", "mp1s")

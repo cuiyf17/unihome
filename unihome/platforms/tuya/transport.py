@@ -68,9 +68,11 @@ class TuyaTransport(BaseLanPlatformTransport):
                 open_connection=open_connection,
             )
 
-    def client_for(self, did: str) -> TuyaLanClient | None:
-        """Return the underlying :class:`TuyaLanClient` for *did*, if present."""
-        return self._clients.get(did)
+    def _should_schedule_readback(self, dev: ManagedLanDevice) -> bool:
+        if not dev.pending:
+            return False
+        client = self._clients.get(dev.info.did)
+        return not (client is not None and client.connected)
 
     async def start(self) -> None:
         if self._started:
@@ -114,6 +116,8 @@ class TuyaTransport(BaseLanPlatformTransport):
             dev.next_poll_at = self._clock() + min(base * (2 ** min(dev.fail_streak - 1, 5)), cap)
             return
         await super()._poll_one(dev, sem, force=force)
+        if client is not None and client.connected and dev.online is True and not dev.pending:
+            dev.next_poll_at = max(dev.next_poll_at, self._clock() + max(self._poll_interval, 300.0))
 
     async def _poll_device(self, dev: ManagedLanDevice) -> None:
         client = self._clients.get(dev.info.did)

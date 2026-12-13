@@ -185,6 +185,14 @@ def clean_event_args(args: Any, *, limit: int = 32) -> list[dict[str, Any]]:
     return clean
 
 
+@lru_cache(maxsize=512)
+def _parse_prop_key(key: str) -> tuple[int, int] | None:
+    m = _PROP_KEY_RE.fullmatch(key)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return None
+
+
 def parse_state(payload: bytes) -> StateUpdate | None:
     doc = loads_object(payload, lossy=False)
     if doc is None:
@@ -204,9 +212,9 @@ def parse_state(payload: bytes) -> StateUpdate | None:
                     upd.event_args[(siid, eiid)] = clean
     for key, val in doc.items():
         if key.startswith("s") and "_p" in key:
-            m = _PROP_KEY_RE.fullmatch(key)
-            if m:
-                upd.props.append((int(m.group(1)), int(m.group(2)), val))
+            parsed_key = _parse_prop_key(key)
+            if parsed_key is not None:
+                upd.props.append((parsed_key[0], parsed_key[1], val))
                 upd.mesh = True
                 continue
         if key == "event" and isinstance(val, str):

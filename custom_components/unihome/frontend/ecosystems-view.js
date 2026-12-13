@@ -8,6 +8,7 @@ import {
   detailsCss,
   dotPill,
   draftOr,
+  ensureStyle,
   esc as _esc,
   fieldHtml,
   fmtFloat,
@@ -93,7 +94,6 @@ const L = {
     esp_add_title: "手动添加 ESPHome 节点（兼容无本地 YAML 的独立设备）",
     esp_yaml_title: "YAML 配置管理（轻量读写 / 模板新建 / 语法校验）",
     esp_yaml_refresh: "刷新列表",
-    esp_yaml_new: "新建配置",
     esp_yaml_file: "文件名 (如 living-sensor.yaml)",
     esp_yaml_tpl: "配置模板",
     esp_yaml_create: "创建并编辑",
@@ -194,8 +194,6 @@ const L = {
     vid_engine_idle: "按需引擎：空闲休眠中 (0 MB 内存 · 0 后台拉流)",
     vid_engine_live: "按需引擎：Unix Socket 直通中 · 无端口暴露 · 零视频转码",
     vid_hibernate: "立即休眠引擎",
-    vid_sources_title: "无损直通源管理（Aqara G2H 纯内存 · G2H Pro · TP-Link / ONVIF · RTSP）",
-    vid_g2h_badge: "Apple HomeKit 安全共存 · 纯内存 /tmp/out 免刷机",
     vid_g2h_enable: "激活内存 RTSP (:554)",
     vid_g2h_restore: "恢复原厂内存进程",
     vid_probe: "测试连通",
@@ -458,7 +456,6 @@ const L = {
     esp_add_title: "Manually Add ESPHome Node (No Local YAML Required)",
     esp_yaml_title: "YAML Config Manager (Edit / Templates / Validate)",
     esp_yaml_refresh: "Reload List",
-    esp_yaml_new: "New Config",
     esp_yaml_file: "Filename (e.g. living-sensor.yaml)",
     esp_yaml_tpl: "Template",
     esp_yaml_create: "Create & Edit",
@@ -559,8 +556,6 @@ const L = {
     vid_engine_idle: "On-demand engine: Hibernated (0 MB RAM · zero background polling)",
     vid_engine_live: "On-demand engine: Active over Unix socket · zero video transcode",
     vid_hibernate: "Hibernate Engine",
-    vid_sources_title: "Lossless Direct Sources (G2H In-RAM · G2H Pro · TP-Link / ONVIF · RTSP)",
-    vid_g2h_badge: "Apple HomeKit Safe · In-RAM /tmp/out (zero flash writes)",
     vid_g2h_enable: "Enable In-RAM RTSP (:554)",
     vid_g2h_restore: "Restore Stock RAM Binary",
     vid_probe: "Test Stream",
@@ -836,7 +831,7 @@ const ECO_CSS = `
 .eco-proto-body{flex:1 1 auto;display:flex;flex-direction:column;gap:8px;min-inline-size:0}
 .eco-proto-summary{padding:8px 10px;border-radius:10px;background:color-mix(in oklab,var(--uh-s2) 55%,transparent);border:1px solid var(--uh-div);display:flex;flex-direction:column;gap:6px}
 .eco-card-bottom{margin-top:auto;display:flex;flex-direction:column;gap:8px;padding-top:4px}
-.eco-card-bottom .card-foot,.eco-cam-card .card-foot,.eco-node-card .card-foot{margin-top:auto}
+.eco-cam-card .card-foot,.eco-node-card .card-foot{margin-top:auto}
 .eco-card-bottom .card-foot{margin-top:0}
 .eco-node-card .card-foot{gap:6px;flex-wrap:wrap}
 .eco-node-card .card-foot .btn.sm{padding:5px 9px;font-size:12.5px;gap:4px;min-height:30px;white-space:nowrap}
@@ -862,7 +857,7 @@ const ECO_CSS = `
 .eco-meter>i{display:block;height:100%;background:var(--uh-pri);border-radius:999px}
 .eco-meter.warn>i{background:var(--uh-warn)}
 .eco-meter.err>i{background:var(--uh-err)}
-.mb6{margin-bottom:6px}.mb8{margin-bottom:8px}.mb10{margin-bottom:10px}.mb12{margin-bottom:12px}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}.my6{margin:6px 0}.my8{margin:8px 0}.my10{margin:10px 0}.eco-note{margin:0 0 10px;font-size:13px}.eco-sub-hdr{font-weight:600;font-size:13px;margin-bottom:6px}.eco-sm{font-size:12px;margin:0 0 8px}
+.mb6{margin-bottom:6px}.mb8{margin-bottom:8px}.mb10{margin-bottom:10px}.mb12{margin-bottom:12px}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}.my6{margin:6px 0}.my8{margin:8px 0}.my10{margin:10px 0}.eco-note{margin:0 0 10px;font-size:13px}.eco-sub-hdr{font-weight:600;font-size:13px;margin-bottom:6px}
 ${detailsCss("eco-details")}
 @media (max-width:640px){.eco-page .gd,.eco-cam-grid,.eco-node-grid,.eco-page .proto-grid,.eco-page .form-grid{grid-template-columns:minmax(0,1fr)}.eco-page .card>h2{flex-wrap:wrap;row-gap:6px}.eco-page .card:is(.eco-proto-card,.eco-cam-card,.eco-node-card)>h2{flex-wrap:nowrap}.eco-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .row{flex-wrap:wrap;gap:8px}.eco-page .row .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .btn,.eco-page .pill{white-space:nowrap}.eco-page code{overflow-wrap:anywhere}}
 `;
@@ -1089,7 +1084,7 @@ function buildUnifiedCameras(data) {
   return unified;
 }
 
-function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "", rtcSt = "", rtcErr = "" }) {
+function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "", rtcSt = "", rtcErr = "", unified = null }) {
   const vid = data.video || {};
   const eng = vid.engine || {};
   const xm = vid.xiaomi_auth || {};
@@ -1097,7 +1092,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
   const scanBusy = !!(busy && busy.has("vid:vid_scan"));
   const xmOpen = !!hd.vid_xm_open || !!hd.xm_qr_img;
   const addOpen = !!hd.vid_add_open;
-  const items = buildUnifiedCameras(data);
+  const items = unified || buildUnifiedCameras(data);
 
   const toolbar = `<div class="mb12" style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:12px;background:color-mix(in oklab,var(--uh-s0) 76%,var(--uh-s1));border:1px solid var(--uh-div);gap:10px;flex-wrap:wrap">
     <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -1305,7 +1300,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
         ? `<label class="field"><span>${isZh ? "码流分辨率" : "Channel"}</span><select data-bind="lazy.ecosystems.vid_path_${esc(sid)}">${[["/14", "1080p/720p HD (/14)"], ["/15", "SD (/15)"]].map(([v, l]) => opt(v, l, kPath === v, false, esc)).join("")}</select></label>`
         : (isPro
           ? `<label class="field"><span>${isZh ? "码流分辨率" : "Stream"}</span><select data-bind="lazy.ecosystems.vid_path_${esc(sid)}">${[["/1080p", "1080p HD (/1080p)"], ["/720p", "720p (/720p)"], ["/360p", "360p (/360p)"]].map(([v, l]) => opt(v, l, kPath === v, false, esc)).join("")}</select></label>`
-          : `<label class="field"><span>${isZh ? "RTSP 路径" : "RTSP Path"}</span><input ${isEz ? `list="uh-ez-paths-${esc(sid)}" ` : ""}data-bind="lazy.ecosystems.vid_path_${esc(sid)}" value="${esc(kPath)}" placeholder="${isEz ? "/Streaming/Channels/101" : "/stream1"}" spellcheck="false" autocorrect="off" autocapitalize="none">${isEz ? `<datalist id="uh-ez-paths-${esc(sid)}"><option value="/Streaming/Channels/101"></option><option value="/Streaming/Channels/102"></option><option value="/Streaming/Channels/201"></option><option value="/h264/ch1/main/av_stream"></option></datalist>` : ""}</label>`);
+          : `<label class="field"><span>${isZh ? "RTSP 路径" : "RTSP Path"}</span><input ${isEz ? `list="uh-ez-paths-${esc(sid)}" ` : ""}data-bind="lazy.ecosystems.vid_path_${esc(sid)}" value="${esc(kPath)}" placeholder="${isEz ? "/Streaming/Channels/101" : "/stream1"}" ${NO_AUTO}>${isEz ? `<datalist id="uh-ez-paths-${esc(sid)}"><option value="/Streaming/Channels/101"></option><option value="/Streaming/Channels/102"></option><option value="/Streaming/Channels/201"></option><option value="/h264/ch1/main/av_stream"></option></datalist>` : ""}</label>`);
       const guideNote = isPro
         ? `<p class="muted" style="font-size:12px;margin:0 0 8px">${esc(s.vid_pro_guide)}</p>`
         : (isG2h && !src.telnet_open && !src.rtsp_open
@@ -2109,12 +2104,14 @@ function renderBridgeCard(data, d, busy, s, esc, icon, tab) {
   return `${quickConnectCard}${renderHomeKitCard(ov, d, busy, s, esc, icon)}${renderMeshPoolCard(data, d, busy, s, esc, icon)}`;
 }
 
-export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft, draft, haierProbe, protoProbe, ecoTab }) {
+export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft, draft, haierProbe, protoProbe, ecoTab, panel }) {
   const s = loc(lang);
   const isZh = isZhLang(lang);
   if (!data) {
     return loadingMarkup(icon, s.loading, esc);
   }
+  const sr = panel?.shadowRoot;
+  ensureStyle(sr, "data-uh-ecosystems-css", ECO_CSS);
   const hd = draft || {};
   const counts = data.counts || {};
   const protos = data.protocols || {};
@@ -2356,13 +2353,13 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
 </article>`;
   })() : "";
 
+  const unifiedCams = buildUnifiedCameras(data);
   const camCard = show("cameras") ? (() => {
     const hkGuide = subBox(icon, false, `${icon("information-outline", 16)}<span>${esc(s.hk_guide_title)}</span>`, `<ul style="margin:0;padding-inline-start:18px;font-size:12.5px;display:grid;gap:6px">${(s.hk_guide_steps || []).map((step) => `<li>${esc(step)}</li>`).join("")}</ul>`, "", "margin-top:12px");
-    const unified = buildUnifiedCameras(data);
-    const camGrid = renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid: hd.eco_rtc_eid || "", rtcSt: hd.eco_rtc_st || "", rtcErr: hd.eco_rtc_err || "" });
+    const camGrid = renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid: hd.eco_rtc_eid || "", rtcSt: hd.eco_rtc_st || "", rtcErr: hd.eco_rtc_err || "", unified: unifiedCams });
     return `
 <article class="card mt">
-  <h2>${icon("camera-outline", 20)}<span>${esc(s.cameras_title)}</span><span class="sp"></span><span class="pill pri num">${unified.length}</span></h2>
+  <h2>${icon("camera-outline", 20)}<span>${esc(s.cameras_title)}</span><span class="sp"></span><span class="pill pri num">${unifiedCams.length}</span></h2>
   ${camGrid}
   ${hkGuide}
 </article>${!hasProtos && (data.ble || []).length ? `
@@ -2374,8 +2371,8 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
 
   const bridgeCard = show("bridge") ? renderBridgeCard(data, hd, busy, s, esc, icon, tab) : "";
 
-  return `<style>${ECO_CSS}</style><div class="eco-page">${bannerHtml(icon, "", esc(s.zero_banner), { size: undefined })}
-<div class="chips rooms">${tabBtn("", s.tab_all, null)}${tabBtn("lan_brands", s.tab_lan_brands, counts.lan_brands || 0)}${hasProtos ? tabBtn("protocols", s.tab_protocols, protoTotal) : ""}${tabBtn("esphome", s.tab_esphome, counts.esphome || 0)}${tabBtn("appliances", s.tab_appliances, counts.appliances || 0)}${tabBtn("cameras", s.tab_cameras, Math.max(counts.cameras || 0, buildUnifiedCameras(data).length))}${tabBtn("bridge", s.tab_bridge, null)}</div>
+  return `${sr ? "" : `<style>${ECO_CSS}</style>`}<div class="eco-page">${bannerHtml(icon, "", esc(s.zero_banner), { size: undefined })}
+<div class="chips rooms">${tabBtn("", s.tab_all, null)}${tabBtn("lan_brands", s.tab_lan_brands, counts.lan_brands || 0)}${hasProtos ? tabBtn("protocols", s.tab_protocols, protoTotal) : ""}${tabBtn("esphome", s.tab_esphome, counts.esphome || 0)}${tabBtn("appliances", s.tab_appliances, counts.appliances || 0)}${tabBtn("cameras", s.tab_cameras, Math.max(counts.cameras || 0, unifiedCams.length))}${tabBtn("bridge", s.tab_bridge, null)}</div>
 ${lanBrandsCard}
 ${protoCards}
 ${espCard}
@@ -2850,7 +2847,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     delete d.esp_yaml_file;
     delete d.esp_yaml_content;
     delete d.esp_yaml_val;
-    return;
+    return panel._render();
   }
   if (fn === "esp_scan_nodes" || fn === "esp_add_node" || fn === "esp_add_cand" || fn === "esp_remove_node") {
     return busyCall(panel, "esp_core", async () => {

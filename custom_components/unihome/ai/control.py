@@ -243,7 +243,6 @@ class AiManager:
         need_prop = need_spec and (
             (self._steward is not None and self._steward.enabled)
             or (self._engine is not None and bool(self._engine._watch))
-            or self._cat is not None
         )
         if need_prop:
             if self._unsub is None:
@@ -283,7 +282,12 @@ class AiManager:
         if self._stopped:
             coro.close()
             return
-        task = self.hass.loop.create_task(coro)
+        create_bg = getattr(self.hass, "async_create_background_task", None)
+        if callable(create_bg):
+            task = create_bg(coro, name="unihome_ai")
+        else:
+            create_task = getattr(self.hass, "async_create_task", None)
+            task = create_task(coro) if callable(create_task) else self.hass.loop.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -748,7 +752,8 @@ class AiManager:
             }
         from .voice import SPEAK_SOURCES
 
-        if self.service.try_fast(text, source=source) is None:
+        fast = self.service.try_fast(text, source=source)
+        if fast is None:
             await self.ensure_ready()          # a simple command needs no endpoint lookup
         out = await self.service.command(
             text,
@@ -757,6 +762,7 @@ class AiManager:
             dry_run=dry_run,
             conversation_id=conversation_id,
             context_note=context_note,
+            fast=fast,
         )
         if out.get("done"):
             self._cat_dirty = True
@@ -788,7 +794,10 @@ class AiManager:
         self._save_rules()
 
     def _save_rules(self) -> None:
-        update_entry_options(self.hass, self.rt.entry, ai_rules=self.book.to_store())
+        rules_store = self.book.to_store()
+        if isinstance(getattr(self.rt, "applied_options", None), dict):
+            self.rt.applied_options["ai_rules"] = fast_copy(rules_store)
+        update_entry_options(self.hass, self.rt.entry, ai_rules=rules_store)
         self._sync_subscriptions()
         self._schedule_tick()
 

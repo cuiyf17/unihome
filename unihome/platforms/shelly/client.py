@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Mapping, Sequence
 import contextlib
@@ -45,6 +46,7 @@ class ShellyLanClient(LanHttpSessionMixin):
     """Async local LAN client supporting Shelly Gen2/Gen3 RPC and Gen1 REST APIs."""
 
     __slots__ = (
+        "_auth_lock",
         "_base",
         "_basic_auth",
         "_digest_challenge",
@@ -52,6 +54,7 @@ class ShellyLanClient(LanHttpSessionMixin):
         "_gen",
         "_nc",
         "_owns_session",
+        "_req_timeout",
         "_session",
         "cfg",
         "device_info",
@@ -73,6 +76,8 @@ class ShellyLanClient(LanHttpSessionMixin):
         self._digest_ha1: tuple[tuple[str, str, str], str] | None = None
         self._basic_auth: str | None = None
         self._nc = 0
+        self._auth_lock = asyncio.Lock()
+        self._req_timeout = aiohttp.ClientTimeout(total=max(0.5, float(cfg.timeout)))
         self.device_info: dict[str, Any] = {}
         self.last_status: dict[str, Any] = {}
 
@@ -115,20 +120,23 @@ class ShellyLanClient(LanHttpSessionMixin):
         user = self.cfg.username or "admin"
 
         headers: dict[str, str] = {}
+        used_challenge: dict[str, str] | None = None
         if self.cfg.password:
-            if self._digest_challenge is not None and (self._gen >= 2 or path.startswith("/rpc/")):
-                self._nc += 1
-                headers["Authorization"] = P.build_digest_auth_header(
-                    username=user,
-                    password=self.cfg.password,
-                    method=method,
-                    uri=uri,
-                    challenge=self._digest_challenge,
-                    nc=self._nc,
-                    ha1=self._cached_digest_ha1(user, self._digest_challenge),
-                )
-            elif self._gen == 1:
-                headers["Authorization"] = self._cached_basic_auth(user)
+            async with self._auth_lock:
+                if self._digest_challenge is not None and (self._gen >= 2 or path.startswith("/rpc/")):
+                    self._nc += 1
+                    used_challenge = self._digest_challenge
+                    headers["Authorization"] = P.build_digest_auth_header(
+                        username=user,
+                        password=self.cfg.password,
+                        method=method,
+                        uri=uri,
+                        challenge=used_challenge,
+                        nc=self._nc,
+                        ha1=self._cached_digest_ha1(user, used_challenge),
+                    )
+                elif self._gen == 1:
+                    headers["Authorization"] = self._cached_basic_auth(user)
 
         try:
             async with session.request(
@@ -136,6 +144,7 @@ class ShellyLanClient(LanHttpSessionMixin):
                 url,
                 json=json_body,
                 headers=headers or None,
+                timeout=self._req_timeout,
             ) as resp:
                 status = resp.status
                 www_auth = resp.headers.get("WWW-Authenticate", "")
@@ -148,7 +157,7 @@ class ShellyLanClient(LanHttpSessionMixin):
                             f"HTTP {status} for {uri}: {text[:200]}"
                         )
                     return status, await resp.json(content_type=None)
-        except (aiohttp.ClientError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise P.ShellyProtocolError(f"HTTP request failed for {uri}: {exc}") from exc
 
         # HTTP 401 challenge handling
@@ -158,17 +167,23 @@ class ShellyLanClient(LanHttpSessionMixin):
         retry_headers: dict[str, str] = {}
         challenge = P.parse_digest_challenge(www_auth)
         if challenge:
-            self._digest_challenge = challenge
-            self._nc = 1
-            retry_headers["Authorization"] = P.build_digest_auth_header(
-                username=user,
-                password=self.cfg.password,
-                method=method,
-                uri=uri,
-                challenge=challenge,
-                nc=self._nc,
-                ha1=self._cached_digest_ha1(user, challenge),
-            )
+            async with self._auth_lock:
+                if self._digest_challenge is not None and self._digest_challenge is not used_challenge:
+                    active_challenge = self._digest_challenge
+                    self._nc += 1
+                else:
+                    self._digest_challenge = challenge
+                    self._nc = 1
+                    active_challenge = challenge
+                retry_headers["Authorization"] = P.build_digest_auth_header(
+                    username=user,
+                    password=self.cfg.password,
+                    method=method,
+                    uri=uri,
+                    challenge=active_challenge,
+                    nc=self._nc,
+                    ha1=self._cached_digest_ha1(user, active_challenge),
+                )
         else:
             retry_headers["Authorization"] = self._cached_basic_auth(user)
 
@@ -178,6 +193,7 @@ class ShellyLanClient(LanHttpSessionMixin):
                 url,
                 json=json_body,
                 headers=retry_headers,
+                timeout=self._req_timeout,
             ) as resp:
                 if resp.status == 401:
                     raise P.ShellyAuthError(
@@ -191,7 +207,7 @@ class ShellyLanClient(LanHttpSessionMixin):
                         f"HTTP {resp.status} for {uri}: {text[:200]}"
                     )
                 return resp.status, await resp.json(content_type=None)
-        except (aiohttp.ClientError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise P.ShellyProtocolError(f"HTTP retry failed for {uri}: {exc}") from exc
 
     async def get_device_info(self) -> dict[str, Any]:

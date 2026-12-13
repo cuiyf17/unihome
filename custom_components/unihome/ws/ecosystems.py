@@ -465,9 +465,19 @@ async def _scan_esphome_nodes(hass: Any, rt: Any) -> list[dict[str, Any]]:
             finally:
                 with contextlib.suppress(Exception):
                     await maybe_await(browser.async_cancel())
-            for svc_name in found_names[:20]:
+            async def _resolve_mdns_one(svc_name: str) -> tuple[str, Any, bool]:
                 info = AsyncServiceInfo("_esphomelib._tcp.local.", svc_name)
                 loaded = await maybe_await(info.async_request(zc, 350))
+                return svc_name, info, bool(loaded)
+
+            resolved_mdns = await asyncio.gather(
+                *(_resolve_mdns_one(svc_name) for svc_name in found_names[:20]),
+                return_exceptions=True,
+            )
+            for item in resolved_mdns:
+                if isinstance(item, BaseException):
+                    continue
+                svc_name, info, loaded = item
                 if not loaded:
                     continue
                 addrs = info.parsed_addresses() if hasattr(info, "parsed_addresses") else []
@@ -928,6 +938,8 @@ async def _handle_router_ble_action(
             rows[idx] = row
         else:
             rows.append(row)
+        if isinstance(getattr(rt, "applied_options", None), dict):
+            rt.applied_options["ble_ssh_proxies"] = [dict(r) for r in rows]
         update_entry_options(hass, rt.entry, ble_ssh_proxies=rows)
         reload_fn = getattr(rt, "async_reload_router_ble_proxies", None)
         if callable(reload_fn):
@@ -950,6 +962,8 @@ async def _handle_router_ble_action(
             )
         ]
         if len(next_rows) != len(rows):
+            if isinstance(getattr(rt, "applied_options", None), dict):
+                rt.applied_options["ble_ssh_proxies"] = [dict(r) for r in next_rows]
             update_entry_options(hass, rt.entry, ble_ssh_proxies=next_rows)
             rows = next_rows
         reload_fn = getattr(rt, "async_reload_router_ble_proxies", None)
@@ -965,6 +979,8 @@ async def _handle_router_ble_action(
     cfg = _merged_cfg()
     if existing is not None:
         existing["enabled"] = False
+        if isinstance(getattr(rt, "applied_options", None), dict):
+            rt.applied_options["ble_ssh_proxies"] = [dict(r) for r in rows]
         update_entry_options(hass, rt.entry, ble_ssh_proxies=rows)
         reload_fn = getattr(rt, "async_reload_router_ble_proxies", None)
         if callable(reload_fn):
@@ -1125,9 +1141,10 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
     if action == "refresh":
         try:
             esp_opt = rt.option("esphome") or {}
-            await get_esphome_versions(force=True)
             if hasattr(rt, "esphome_bridge") and rt.esphome_bridge is not None:
                 await rt.esphome_bridge.async_refresh_versions(force=True)
+            else:
+                await get_esphome_versions(force=True)
             await _sync_esphome_and_attach(hass, rt, str(esp_opt.get("yaml_dir") or ""), rt.options)
             if rt.esphome.persistent:
                 with contextlib.suppress(Exception):
@@ -1294,7 +1311,8 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
 
     try:
         esp_opt = rt.option("esphome") or {}
-        await _sync_esphome_and_attach(hass, rt, str(esp_opt.get("yaml_dir") or ""), rt.options)
+        if action == "ota_update" or rt.esphome.get_spec(node_id) is None:
+            await _sync_esphome_and_attach(hass, rt, str(esp_opt.get("yaml_dir") or ""), rt.options)
         if action == "connect":
             node = await rt.esphome.connect(node_id)
         elif action == "disconnect":

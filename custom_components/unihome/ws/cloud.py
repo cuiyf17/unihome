@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
 
 from .._util import update_entry_options
-from ..const import CLOUD_REGIONS, CONF_CENTRAL_CLIENT_ID
+from ..const import CLOUD_REGIONS, CONF_CENTRAL_CLIENT_ID, CONF_MODE, MODE_CLOUD
 from .common import (
     _LOG,
     _activate_cloud_after_login,
@@ -130,6 +131,8 @@ async def ws_cloud_logout(hass: HomeAssistant, connection: Any, msg: dict) -> No
         return
     await rt.account.async_logout()
     rt.reload_scheduled = True
+    if isinstance(getattr(rt, "applied_options", None), dict):
+        rt.applied_options["auto_import_xh"] = False
     update_entry_options(hass, rt.entry, auto_import_xh=False)
     from .. import async_locked_reload
 
@@ -156,10 +159,50 @@ async def ws_cloud_import_xh(hass: HomeAssistant, connection: Any, msg: dict) ->
     if not ok:
         connection.send_error(msg["id"], "failed", "xiaomi_home account import failed")
         return
-    upd_opts: dict[str, Any] = {"cloud_region": region, "auto_import_xh": True}
+    rt.panel_push("cloud", rt.cloud_payload())
+    rt.reload_scheduled = True
+    entry = rt.entry
+    cur_data = dict(getattr(entry, "data", None) or {})
+    new_data = {**cur_data, CONF_MODE: MODE_CLOUD}
+    cur_opts = dict(getattr(entry, "options", None) or {})
+    new_opts = dict(cur_opts)
+    new_opts["cloud_region"] = region
+    new_opts["auto_import_xh"] = True
     cid = str(getattr(rt.account, "client_id", "") or "")
     if cid:
-        upd_opts[CONF_CENTRAL_CLIENT_ID] = cid
-    update_entry_options(hass, rt.entry, **upd_opts)
-    _activate_cloud_after_login(hass, rt)
+        new_opts[CONF_CENTRAL_CLIENT_ID] = cid
+    transports = cur_opts.get("transports")
+    if isinstance(transports, Mapping):
+        new_transports = dict(transports)
+        changed_t = False
+        for k in ("cloud_http", "cloud_mqtt"):
+            t_cfg = new_transports.get(k)
+            if isinstance(t_cfg, Mapping) and t_cfg.get("enabled") is False:
+                new_transports[k] = {**t_cfg, "enabled": None}
+                changed_t = True
+        if changed_t:
+            new_opts["transports"] = new_transports
+
+    from .. import _canonical_stack_options, async_locked_reload
+
+    applied_opts = getattr(rt, "applied_options", None) or {}
+    applied_mode = getattr(rt, "applied_mode", cur_data.get(CONF_MODE))
+    data_changed = new_data != cur_data
+    opts_changed = new_opts != cur_opts
+    will_reload = (
+        (data_changed or opts_changed)
+        and (
+            new_data.get(CONF_MODE) != applied_mode
+            or _canonical_stack_options(new_opts) != _canonical_stack_options(applied_opts)
+        )
+    )
+    if data_changed or opts_changed:
+        upd_kw: dict[str, Any] = {}
+        if data_changed:
+            upd_kw["data"] = new_data
+        if opts_changed:
+            upd_kw["options"] = new_opts
+        hass.config_entries.async_update_entry(entry, **upd_kw)
+    if not will_reload:
+        hass.async_create_task(async_locked_reload(hass, entry.entry_id))
     connection.send_result(msg["id"], {"ok": True, "summary": rt.account.summary()})

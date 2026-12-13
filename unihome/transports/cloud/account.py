@@ -189,14 +189,6 @@ def make_csr(cn: str) -> tuple[bytes, bytes]:
     return key_pem, csr.public_bytes(serialization.Encoding.PEM)
 
 
-def cert_seconds_left(cert_pem: str | bytes, now: float | None = None) -> float:
-    """Seconds until ``not_valid_after``; negative when expired."""
-    end = cert_not_after(cert_pem)
-    if end is None:
-        raise ValueError("invalid certificate")
-    return end - (time.time() if now is None else now)
-
-
 def cert_needs_renewal(cert_pem: str | bytes | None, now: float | None = None) -> bool:
     if not cert_pem:
         return True

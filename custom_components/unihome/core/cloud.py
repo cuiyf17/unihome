@@ -33,7 +33,6 @@ from ..const import DOMAIN
 from .redact import MASK, mask_middle
 
 _LOG = logging.getLogger(__name__)
-_MISSING = object()
 
 
 class _LazyKeyProvider:
@@ -152,15 +151,20 @@ class LiveCloudApi:
 
     Coroutine methods report an auth failure to the account before re-raising it."""
 
-    __slots__ = ("_account",)
+    __slots__ = ("_account", "_wrap_cache")
 
     def __init__(self, account: CloudAccountManager) -> None:
         object.__setattr__(self, "_account", account)
+        object.__setattr__(self, "_wrap_cache", {})
 
     def __getattr__(self, name: str) -> Any:
         api = self._account.api
         if api is None:
             raise AttributeError(name)
+        cache = object.__getattribute__(self, "_wrap_cache")
+        cached = cache.get(name)
+        if cached is not None and cached[0] is api:
+            return cached[1]
         attr = getattr(api, name)
         if not inspect.iscoroutinefunction(attr):
             return attr
@@ -174,6 +178,7 @@ class LiveCloudApi:
                     account.report_auth_error(exc)
                 raise
 
+        cache[name] = (api, call)
         return call
 
     def __repr__(self) -> str:
@@ -217,8 +222,45 @@ class StoreTokenStore:
         return "StoreTokenStore(<private>)"
 
 
+_VOLATILE_SNAPSHOT_KEYS = frozenset({"fetched_at", "warnings"})
+
+
+def _sorted_rows_by_key(rows: Any, key_field: str) -> Any:
+    if not isinstance(rows, list):
+        return rows
+    return sorted(
+        rows,
+        key=lambda r: str(r.get(key_field) or "") if isinstance(r, Mapping) else str(r),
+    )
+
+
+def _canon_homes_for_sig(homes: Any) -> Any:
+    if not isinstance(homes, list):
+        return homes
+    out = []
+    for h in _sorted_rows_by_key(homes, "id"):
+        if isinstance(h, Mapping) and isinstance(h.get("rooms"), list):
+            h_copy = dict(h)
+            h_copy["rooms"] = _sorted_rows_by_key(h["rooms"], "id")
+            out.append(h_copy)
+        else:
+            out.append(h)
+    return out
+
+
 def _snapshot_sig(data: Mapping[str, Any]) -> str:
-    payload = {k: v for k, v in data.items() if k != "fetched_at"}
+    payload: dict[str, Any] = {}
+    for k, v in data.items():
+        if k in _VOLATILE_SNAPSHOT_KEYS:
+            continue
+        if k == "devices":
+            payload[k] = _sorted_rows_by_key(v, "did")
+        elif k == "scenes":
+            payload[k] = _sorted_rows_by_key(v, "id")
+        elif k == "homes":
+            payload[k] = _canon_homes_for_sig(v)
+        else:
+            payload[k] = v
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
 
@@ -544,6 +586,8 @@ class CloudAccountManager:
         self._manual_bindkeys = manual_bindkeys or dict
         self.data: dict[str, Any] = {}
         self._saved_sig: str | None = None
+        self._confirmed_sig: str | None = None
+        self._dirty_gen: int = 0
         self._devices_cache: tuple[Any, Any, int, tuple[Any, ...]] | None = None
         self._dev_index_cache: tuple[Any, int, dict[str, dict[str, Any]]] | None = None
         self._cert_exp_cache: tuple[Any, float | None] | None = None
@@ -600,11 +644,15 @@ class CloudAccountManager:
             if store is None:
                 return
             sig = _snapshot_sig(self.data)
-            if not self._dirty_snapshot and sig == self._saved_sig:
-                return
-            await store.async_save(self.data)
-            if not self._logged_out_marker:
+            if self._confirmed_sig is not None and sig == self._confirmed_sig:
                 self._saved_sig = sig
+                self._dirty_snapshot = False
+                return
+            save_gen = self._dirty_gen
+            await store.async_save(self.data)
+            if not self._logged_out_marker and self._dirty_gen == save_gen:
+                self._saved_sig = sig
+                self._confirmed_sig = sig
                 self._dirty_snapshot = False
         except asyncio.CancelledError:
             raise
@@ -621,13 +669,22 @@ class CloudAccountManager:
             return
         was_delay_armed = self._delay_save_armed
         was_dirty = self._dirty_snapshot
-        if (
+        if not (
             self._coalesced_save_task is not None
             or was_delay_armed
             or was_dirty
             or (self._saved_sig is None and bool(self.data))
         ):
-            await self._async_save_snapshot(force=was_delay_armed or was_dirty)
+            return
+        if (
+            self._confirmed_sig is not None
+            and _snapshot_sig(self.data) == self._confirmed_sig
+        ):
+            self._cancel_pending_save()
+            self._saved_sig = self._confirmed_sig
+            self._dirty_snapshot = False
+            return
+        await self._async_save_snapshot(force=was_delay_armed and self._confirmed_sig is None)
 
     async def _async_save_snapshot(self, *, force: bool = False, delay_s: float = 0.0) -> None:
         store = getattr(self, "_snap_store", None)
@@ -636,11 +693,14 @@ class CloudAccountManager:
         if delay_s > 0.0:
             if self._delay_save_armed and not force:
                 return
-            if not force and not self._dirty_snapshot and self._saved_sig is not None:
-                if _snapshot_sig(self.data) == self._saved_sig:
+            if not force and self._confirmed_sig is not None:
+                if _snapshot_sig(self.data) == self._confirmed_sig:
+                    self._saved_sig = self._confirmed_sig
+                    self._dirty_snapshot = False
                     return
             self._saved_sig = None
             self._dirty_snapshot = True
+            self._dirty_gen += 1
             delay_fn = getattr(store, "async_delay_save", None)
             if callable(delay_fn):
                 try:
@@ -659,15 +719,21 @@ class CloudAccountManager:
                 return
         self._cancel_pending_save()
         sig = _snapshot_sig(self.data)
-        if not force and not self._dirty_snapshot and sig == self._saved_sig:
+        if not force and self._confirmed_sig is not None and sig == self._confirmed_sig:
+            self._saved_sig = sig
+            self._dirty_snapshot = False
             return
+        self._dirty_gen += 1
+        save_gen = self._dirty_gen
         try:
             await store.async_save(self.data)
         except Exception:
             self._dirty_snapshot = True
             raise
-        self._saved_sig = sig
-        self._dirty_snapshot = False
+        if self._dirty_gen == save_gen:
+            self._saved_sig = sig
+            self._confirmed_sig = sig
+            self._dirty_snapshot = False
 
     async def async_load(self, *, auto_import: bool = True, allow_session: bool = True) -> None:
         self._closed = False
@@ -682,19 +748,20 @@ class CloudAccountManager:
         if logged_out and not raw.get("devices") and not raw.get("user_id") and not raw.get("auth_style"):
             self.data = {}
             self._saved_sig = None
+            self._confirmed_sig = None
             self._dirty_snapshot = False
             self._logged_out_marker = True
         else:
             self.data = raw
-            self._saved_sig = _snapshot_sig(self.data) if raw else None
+            sig = _snapshot_sig(self.data) if raw else None
+            self._saved_sig = sig
+            self._confirmed_sig = sig
             self._dirty_snapshot = False
             self._logged_out_marker = False
         if not allow_session:
             old, self.api = self.api, None
             if old is not None:
                 await _close_obj(old)
-            if self.data and self.hass is not None:
-                await self._dedupe_active_xiaomi_home_identity()
             self._refresh_keys()
             self._cert_renewed()
             return
@@ -898,6 +965,7 @@ class CloudAccountManager:
         self._dirty_snapshot = False
         self._logged_out_marker = True
         self._saved_sig = None
+        self._confirmed_sig = None
         await self._snap_store.async_save({"logged_out": True})
 
     async def async_logout(self) -> None:
@@ -1194,12 +1262,13 @@ class CloudAccountManager:
 
         if renamed or subclass_restored:
             changed = False
-            for row in self.data.get("devices") or ():
-                if isinstance(row, dict) and str(row.get("did") or "") == did_s:
-                    if renamed:
-                        row["name"] = want_name
-                    if subclass_restored and want_sub is not None:
-                        row["subclass_id"] = want_sub
+            row = self._device_row_by_did().get(did_s)
+            if isinstance(row, dict):
+                if renamed and row.get("name") != want_name:
+                    row["name"] = want_name
+                    changed = True
+                if subclass_restored and want_sub is not None and row.get("subclass_id") != want_sub:
+                    row["subclass_id"] = want_sub
                     changed = True
             if changed:
                 self._devices_cache = None
@@ -1359,20 +1428,20 @@ class CloudAccountManager:
                 await _close_obj(api_obj)
 
         changed = False
-        for row in self.data.get("devices") or ():
-            if isinstance(row, dict) and str(row.get("did") or "") == did_s:
-                if target_rname and row.get("room") != target_rname:
-                    row["room"] = target_rname
-                    changed = True
-                if row.get("room_id") != target_rid:
-                    row["room_id"] = target_rid
-                    changed = True
-                if cur_hname and row.get("home") != cur_hname:
-                    row["home"] = cur_hname
-                    changed = True
-                if row.get("home_id") != cur_hid:
-                    row["home_id"] = cur_hid
-                    changed = True
+        row = self._device_row_by_did().get(did_s)
+        if isinstance(row, dict):
+            if target_rname and row.get("room") != target_rname:
+                row["room"] = target_rname
+                changed = True
+            if row.get("room_id") != target_rid:
+                row["room_id"] = target_rid
+                changed = True
+            if cur_hname and row.get("home") != cur_hname:
+                row["home"] = cur_hname
+                changed = True
+            if row.get("home_id") != cur_hid:
+                row["home_id"] = cur_hid
+                changed = True
         if changed:
             self._devices_cache = None
             if getattr(self, "_snap_store", None) is not None:

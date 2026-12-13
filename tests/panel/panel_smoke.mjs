@@ -545,8 +545,11 @@ try {
   assert.match(el._p_paths(), />Hub SSH<\/button>/);
 
   // scenes chip bar + favorites section + modal topbar fav toggle
-  hass.states["scene.demo_home"] = { entity_id: "scene.demo_home", state: "scening", attributes: { friendly_name: "回家模式" } };
-  hass.states["scene.demo_sleep"] = { entity_id: "scene.demo_sleep", state: "scening", attributes: { friendly_name: "睡眠关灯" } };
+  hass.states = {
+    ...hass.states,
+    "scene.demo_home": { entity_id: "scene.demo_home", state: "scening", attributes: { friendly_name: "回家模式" } },
+    "scene.demo_sleep": { entity_id: "scene.demo_sleep", state: "scening", attributes: { friendly_name: "睡眠关灯" } },
+  };
   el._s.langPref = "zh";
   el._s.room = "";
   el._s.q = "";
@@ -593,25 +596,54 @@ try {
       rooms: ["客厅"],
     }));
     let releaseInit;
+    const freshResp = {
+      devices: [
+        {
+          did: "c2", name: "FreshLamp", model: "yeelink.light.a", room: "卧室", online: true, path: "xiaomihub", kind: "xiaomihub",
+          paths: [{ name: "xiaomihub" }], camera_choices: ["x"], urn: "urn:demo", spec_url: "https://example.invalid", display: { x: 1 },
+          entities: [
+            { key: "on", platform: "light", entity_id: "light.fresh", name: "灯", primary: true, device_class: "light", unit: "", siid: 2, choices: [{ v: 1 }], vrange: [0, 100] },
+            { key: "cfg", platform: "switch", entity_id: "switch.cfg", entity_category: "config" },
+            { key: "diag", platform: "sensor", entity_id: "sensor.diag", entity_category: "diagnostic" },
+            { key: "dis", platform: "sensor", entity_id: "sensor.dis", disabled: true },
+          ],
+        },
+        { did: "c_excl", name: "ExcludedCached", excluded: true, entities: [] },
+      ],
+      rooms: ["卧室"],
+    };
     const cachedPanel = new P.UniHomePanel();
     const origRaf = globalThis.requestAnimationFrame;
     globalThis.requestAnimationFrame = (f) => { f(); return 1; };
     try {
+      let pendingFirst = true;
       cachedPanel.hass = {
         language: "zh-Hans", states: {},
         connection: {
-          sendMessagePromise: (m) => new Promise((r) => {
-            if (m.type === "unihome/devices") releaseInit = r;
-            else r({ counts: {}, transports: [], cloud: { logged_in: true }, hubs: {} });
-          }),
+          sendMessagePromise: (m) => (m.type === "unihome/devices" && pendingFirst
+            ? new Promise((r) => { pendingFirst = false; releaseInit = r; })
+            : Promise.resolve(m.type === "unihome/devices" ? freshResp : { counts: {}, transports: [], cloud: { logged_in: true }, hubs: {} })),
           subscribeMessage: async () => () => {},
         },
       };
       assert.equal(cachedPanel._s.status, null, "status has not arrived yet");
       assert.match(cachedPanel.shadowRoot.innerHTML, /CachedLamp/, "cached devices paint immediately before WS resolves");
-      releaseInit({ devices: [{ did: "c2", name: "FreshLamp", model: "yeelink.light.a", room: "卧室", online: true, path: "xiaomihub", kind: "xiaomihub", entities: [] }], rooms: ["卧室"] });
+      releaseInit(freshResp);
       await new Promise((r) => setTimeout(r, 20));
-      assert.match(lsStore.get("uh_devs_v1"), /FreshLamp/, "fresh devices overwrite uh_devs_v1");
+      const cachedJson = lsStore.get("uh_devs_v1");
+      assert.match(cachedJson, /FreshLamp/, "fresh devices overwrite uh_devs_v1");
+      const parsedCache = JSON.parse(cachedJson);
+      assert.equal(parsedCache.devices.length, 1, "excluded devices omitted from uh_devs_v1");
+      const cDev = parsedCache.devices[0];
+      assert.equal("paths" in cDev || "camera_choices" in cDev || "urn" in cDev || "spec_url" in cDev || "display" in cDev, false, "heavy non-card fields omitted");
+      assert.equal(cDev.entities.length, 1, "config/diagnostic/disabled entities omitted from uh_devs_v1");
+      assert.deepEqual(Object.keys(cDev.entities[0]).sort(), ["device_class", "entity_id", "key", "name", "platform", "primary", "siid", "unit"]);
+      let writes = 0;
+      const origSet = lsStore.set.bind(lsStore);
+      lsStore.set = (k, v) => { if (k === "uh_devs_v1") writes++; return origSet(k, v); };
+      await cachedPanel._init();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(writes, 0, "identical device snapshot deduplicated via _lastDevCache");
     } finally {
       globalThis.requestAnimationFrame = origRaf;
       cachedPanel.disconnectedCallback();
@@ -1352,7 +1384,7 @@ try {
 
   // Horizontal filter strip affordance & desktop mouse-scroll regression checks
   assert.match(src, /animation-timeline:scroll\(self inline\)/);
-  assert.match(src, /const sl=el\.scrollLeft\|\|0/);
+  assert.match(src, /classList\?\.contains\("chips"\).*scrollLeft\|\|0/);
   assert.match(src, /"wheel",e=>.*scrollLeft\+=e\.deltaY/);
   assert.match(src, /\.chips\.cats\{flex-wrap:wrap;gap:6px;margin-bottom:12px/);
   assert.match(src, /\[\.\.\.cs\]\.sort\(\(a,b\)=>\(a==="other"\)-/);
@@ -2042,6 +2074,65 @@ try {
     el._setDevPrefs(origDevState.dp);
     Object.assign(el._s, { page: origDevState.page, sub: origDevState.sub, q: origDevState.q, loc: origDevState.loc, cat: origDevState.cat, online: origDevState.online, devCfg: origDevState.devCfg, devDid: origDevState.devDid });
     if (el._s.lazyDraft) el._s.lazyDraft.device = origDevState.lazy;
+  }
+}
+
+// v0.2.15 dialog-only fast render (_renderDlg) + routing
+{
+  const dlgPanel = new P.UniHomePanel();
+  dlgPanel._hass = { language: "zh-Hans", states: {}, connection: { sendMessagePromise: async () => ({}), subscribeMessage: async () => () => {} } };
+  dlgPanel._setDevices({ devices: [{ did: "d1", name: "Lamp", room: "客厅", online: true, path: "xiaomihub", kind: "xiaomihub", entities: [{ key: "on", platform: "light", entity_id: "light.d1", primary: true }] }], rooms: ["客厅"] });
+  dlgPanel._mods = { device: Dev };
+  let paintCalls = 0, paintDlgCalls = 0, renderCalls = 0;
+  const origPaint = dlgPanel._paint.bind(dlgPanel);
+  const origPaintDlg = dlgPanel._paintDlg.bind(dlgPanel);
+  const origRender = dlgPanel._render.bind(dlgPanel);
+  dlgPanel._paint = () => { paintCalls++; return origPaint(); };
+  dlgPanel._paintDlg = () => { paintDlgCalls++; return origPaintDlg(); };
+  dlgPanel._render = (f) => { renderCalls++; return origRender(f); };
+  const origRaf = globalThis.requestAnimationFrame;
+  const q = [];
+  globalThis.requestAnimationFrame = (fn) => { q.push(fn); return q.length; };
+  try {
+    // Fallback to _render(1) when not mounted / dialog closed
+    dlgPanel._renderDlg();
+    assert.equal(renderCalls, 1, "_renderDlg falls back to _render(1) when unmounted");
+    q.length = 0;
+    dlgPanel._mount = {};
+    dlgPanel._dlg = {
+      open: true,
+      hasAttribute: () => true,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      contains: () => false,
+      showModal() {},
+    };
+    dlgPanel._s.devDid = "d1";
+    dlgPanel._s.devTab = "control";
+    renderCalls = paintCalls = paintDlgCalls = 0;
+
+    dlgPanel._renderDlg();
+    assert.equal(renderCalls, 0, "_renderDlg skips _render when mounted & open");
+    assert.equal(q.length, 1);
+    q.shift()();
+    assert.equal(paintCalls, 0, "_renderDlg does not invoke outer _paint");
+    assert.equal(paintDlgCalls, 1, "_renderDlg invokes _paintDlg directly");
+
+    // Dialog-local actions and dialog-only push events route via _renderDlg
+    paintCalls = paintDlgCalls = renderCalls = 0;
+    await Dev.handleAction({ fn: "tab", ds: { tab: "link" }, panel: dlgPanel });
+    await Dev.handleAction({ fn: "ht_metric", ds: { val: "hum" }, panel: dlgPanel });
+    await Dev.handleAction({ fn: "lg_new", ds: {}, panel: dlgPanel });
+    dlgPanel._onPush({ event: "latency", data: { path: "xiaomihub", p50_ms: 12 } });
+    dlgPanel._onPush({ event: "status", data: { counts: { online: 1 } } });
+    assert.equal(renderCalls, 0, "dialog-local actions and push events must not trigger outer _render");
+    assert.ok(q.length >= 1);
+    while (q.length) q.shift()();
+    assert.equal(paintCalls, 0);
+    assert.equal(paintDlgCalls, 1, "rAF coalesces repeated _renderDlg calls");
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    dlgPanel.disconnectedCallback();
   }
 }
 

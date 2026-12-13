@@ -109,6 +109,7 @@ class DaikinLanClient:
         "_base_url",
         "_external_session",
         "_open_connection",
+        "_reg_lock",
         "_registered",
         "_sensor_supported",
         "_session",
@@ -135,6 +136,7 @@ class DaikinLanClient:
         self._external_session = session
         self._session = session
         self._variant: str | None = cfg.variant
+        self._reg_lock = asyncio.Lock()
         self._registered = False
         self._sensor_supported: bool | None = None
         self._base_url = format_http_base_url(cfg.host, cfg.port, tls=self.use_ssl)
@@ -219,8 +221,10 @@ class DaikinLanClient:
     async def _request(self, path: str, *, strict: bool = True) -> tuple[int, dict[str, str]]:
         status, _headers, body = await self._http_get(path)
         if status == 403 and self.cfg.uuid and self.cfg.key and not self._registered:
-            self._registered = True
-            await self.register_terminal()
+            async with self._reg_lock:
+                if not self._registered:
+                    await self.register_terminal()
+                    self._registered = True
             status, _headers, body = await self._http_get(path)
         if status == 404 and not strict:
             return 404, {}
@@ -242,8 +246,15 @@ class DaikinLanClient:
         reg_key = key if key is not None else self.cfg.key
         reg_uuid = uuid if uuid is not None else self.cfg.uuid
         query = urlencode({"key": reg_key, "uuid": reg_uuid})
-        _, data = await self._request(f"{P.PATH_REGISTER_TERMINAL}?{query}", strict=True)
-        return data
+        path = f"{P.PATH_REGISTER_TERMINAL}?{query}"
+        status, _headers, body = await self._http_get(path)
+        if status == 403:
+            raise P.DaikinProtocolError(
+                f"HTTP 403 Forbidden for {path} (verify X-Daikin-uuid / BRP072C key)"
+            )
+        if status != 200:
+            raise P.DaikinProtocolError(f"unexpected HTTP {status} for {path}")
+        return P.parse_daikin_response(body, strict=True)
 
     async def get_basic_info(self) -> dict[str, str]:
         """Fetch adapter identity and auto-detect BRP069 vs Airbase ``/skyfi/`` vs BRP072C."""
@@ -299,8 +310,11 @@ class DaikinLanClient:
         """Fetch basic (once), control, and sensor info and return a merged state mapping."""
         if not self.basic_info or self._variant is None:
             await self.get_basic_info()
-        ctrl = await self.get_control_info()
-        sensor = await self.get_sensor_info()
+        if self._sensor_supported is False:
+            ctrl = await self.get_control_info()
+            sensor: dict[str, str] = {}
+        else:
+            ctrl, sensor = await asyncio.gather(self.get_control_info(), self.get_sensor_info())
         return {**self.basic_info, **sensor, **ctrl, "_variant": self.variant}
 
     async def set_control_info(self, updates: Mapping[str, Any]) -> dict[str, str]:

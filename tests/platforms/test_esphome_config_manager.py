@@ -156,4 +156,4 @@ async def test_ws_esphome_refresh_forces_version_and_spec_reload() -> None:
         await _asyncio.gather(*conn.tasks)
     assert conn.errors == []
     assert conn.results and conn.results[0][1]["ok"] is True
-    assert seen == ["vers:True", "bridge:True", "sync", "pool", "start_persistent", "payload"]
+    assert seen == ["bridge:True", "sync", "pool", "start_persistent", "payload"]

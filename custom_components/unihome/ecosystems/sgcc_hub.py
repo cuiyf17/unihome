@@ -93,6 +93,9 @@ class SgccHub:
         self._published_stat_points: dict[str, dict[str, tuple[float, float]]] = {}
         self._published_stat_segments: dict[str, dict[str, str]] = {}
         self._stats_seeded = False
+        self._csg_session_present: bool | None = None
+        self._account_data_changed: bool = False
+        self._tariff_cache: dict[tuple[Any, ...], Any] = {}
 
     @property
     def _store(self) -> Any:
@@ -122,6 +125,12 @@ class SgccHub:
     async def _run_blocking(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return await _util.run_blocking(self.hass, fn, *args, **kwargs)
 
+    @staticmethod
+    def _trim_stat_points(seen: dict[str, tuple[float, float]], limit: int = 450) -> None:
+        if len(seen) > limit:
+            for old_k in sorted(seen)[: len(seen) - limit]:
+                del seen[old_k]
+
     def _load_published_stats_sync(self) -> None:
         if self._stats_importer is not None or self._stats_seeded:
             return
@@ -139,9 +148,7 @@ class SgccHub:
                             seen.setdefault(str(start_key), (float(pair[0]), float(pair[1])))
                         except (TypeError, ValueError):
                             continue
-                if len(seen) > 450:
-                    for old_k in list(seen)[: len(seen) - 450]:
-                        del seen[old_k]
+                self._trim_stat_points(seen)
         raw_segs = get_meta("published_stat_segments") if callable(get_meta) else None
         if isinstance(raw_segs, dict):
             for sid, segs in raw_segs.items():
@@ -168,13 +175,27 @@ class SgccHub:
 
     def _has_credentials(self, cfg: dict[str, Any], *, require_password: bool = False) -> bool:
         if self._provider(cfg) == "csg":
-            return bool(cfg.get("auth_token") or self._csg_session_path.is_file())
+            return bool(cfg.get("auth_token") or self._csg_session_present)
+        return bool(cfg.get("account") and (not require_password or cfg.get("password")))
+
+    async def _async_has_credentials(self, cfg: dict[str, Any], *, require_password: bool = False) -> bool:
+        if self._provider(cfg) == "csg":
+            if cfg.get("auth_token"):
+                return True
+            if self._csg_session_present is None:
+                self._csg_session_present = bool(await self._run_blocking(self._csg_session_path.is_file))
+            return bool(self._csg_session_present)
         return bool(cfg.get("account") and (not require_password or cfg.get("password")))
 
     def start(self) -> None:
         """Start periodic background refresh if SGCC is enabled, or stop if disabled."""
         cfg = self._cfg()
-        if not cfg.get("enabled") or not self._has_credentials(cfg):
+        has_creds = (
+            bool(cfg.get("auth_token") or self._csg_session_present is not False)
+            if self._provider(cfg) == "csg"
+            else self._has_credentials(cfg)
+        )
+        if not cfg.get("enabled") or not has_creds:
             if self._task is not None:
                 task, self._task = self._task, None
                 if not task.done():
@@ -212,7 +233,7 @@ class SgccHub:
         first = True
         while True:
             cfg = self._cfg()
-            if not cfg.get("enabled") or not self._has_credentials(cfg):
+            if not cfg.get("enabled") or not await self._async_has_credentials(cfg):
                 break
             hours = max(1, int(cfg.get("fresh_hours") or FRESH_HOURS_DEFAULT))
             delay: float = hours * 3600
@@ -221,7 +242,7 @@ class SgccHub:
                 delay = await self._first_delay(delay)
             await asyncio.sleep(delay)
             cfg = self._cfg()
-            if not cfg.get("enabled") or not self._has_credentials(cfg):
+            if not cfg.get("enabled") or not await self._async_has_credentials(cfg):
                 break
             try:
                 await self.async_sync(force=False)
@@ -313,6 +334,7 @@ class SgccHub:
         )
 
         api = self._make_api(cfg)
+        ver_before = getattr(self._store, "version", None)
         try:
             api.connect()
             today = dt.date.today()
@@ -335,8 +357,15 @@ class SgccHub:
                     since = yesterday - dt.timedelta(days=FIRST_SYNC_DAYS)
 
                 bal = parse_balance(api.balance(acct), uid)
+                cached_by_year: dict[int, set[str]] = {}
+                for mrow in snap["months"]:
+                    ym = str(mrow.get("month") or "")
+                    if len(ym) >= 7 and ym[:4].isdigit():
+                        cached_by_year.setdefault(int(ym[:4]), set()).add(ym)
                 months: list[dict[str, Any]] = []
                 for year in (today.year - 2, today.year - 1, today.year):
+                    if year < today.year and len(cached_by_year.get(year, ())) >= 12:
+                        continue
                     try:
                         mb = api.month_bills(acct, year)
                         months.extend(parse_month_rows(mb.get("mothEleList")))
@@ -359,7 +388,12 @@ class SgccHub:
                     upsert_kw["save"] = False
                 upsert_fn(uid, **upsert_kw)
                 updated_ids.append(uid)
-            if save and supports_save and updated_ids:
+            ver_after = getattr(self._store, "version", None)
+            self._account_data_changed = (
+                (ver_before is None and bool(updated_ids))
+                or (ver_before != ver_after)
+            )
+            if save and supports_save and self._account_data_changed:
                 self._flush_store_sync()
             return updated_ids
         finally:
@@ -370,17 +404,35 @@ class SgccHub:
                 with contextlib.suppress(Exception):
                     close()
 
+    def _get_calibrated_tariff(self, uid: str, snap: dict[str, Any], override: str) -> Any:
+        from unihome.platforms.sgcc.tariff import calibrate, select_tariff
+
+        ver = getattr(self._store, "version", None)
+        key = (
+            (uid, override, int(ver))
+            if ver is not None
+            else (uid, override, len(snap["daily"]), len(snap["months"]), snap.get("synced_at"))
+        )
+        cached = self._tariff_cache.get(key)
+        if cached is not None:
+            return cached
+        base_tariff = select_tariff(snap["meta"], snap["months"], override=override, daily=snap["daily"])
+        tariff, _rep = calibrate(base_tariff, snap["daily"], snap["months"])
+        if len(self._tariff_cache) > 64:
+            self._tariff_cache.clear()
+        self._tariff_cache[key] = tariff
+        return tariff
+
     def _prepare_statistics_sync(self, cfg: dict[str, Any], account_ids: list[str]) -> list[dict[str, Any]]:
         from unihome.platforms.sgcc.statistics import build_all_account_statistics
-        from unihome.platforms.sgcc.tariff import calibrate, daily_costs, select_tariff
+        from unihome.platforms.sgcc.tariff import daily_costs
 
         override = str(cfg.get("tariff_override") or "")
         tz_suffix = _local_tz_suffix()
         series_list: list[dict[str, Any]] = []
         for uid in account_ids:
             snap = self._store.account_snapshot(uid)
-            base_tariff = select_tariff(snap["meta"], snap["months"], override=override, daily=snap["daily"])
-            tariff, _rep = calibrate(base_tariff, snap["daily"], snap["months"])
+            tariff = self._get_calibrated_tariff(uid, snap, override)
             costs = daily_costs(tariff, snap["daily"], snap["months"])
             series_list.extend(build_all_account_statistics(uid, snap["daily"], costs, tz_suffix=tz_suffix))
         return series_list
@@ -457,9 +509,7 @@ class SgccHub:
                     published[stat_id] = seen
                 for st in delta_items:
                     seen[str(st["start"])] = (float(st["state"]), float(st["sum"]))
-                if len(seen) > 450:
-                    for old_k in list(seen)[: len(seen) - 450]:
-                        del seen[old_k]
+                self._trim_stat_points(seen)
                 pub_segs.setdefault(stat_id, {}).update(next_segs)
             return len(deltas)
 
@@ -486,9 +536,7 @@ class SgccHub:
                 published[stat_id] = seen
             for st in delta_items:
                 seen[str(st["start"])] = (float(st["state"]), float(st["sum"]))
-            if len(seen) > 450:
-                for old_k in list(seen)[: len(seen) - 450]:
-                    del seen[old_k]
+            self._trim_stat_points(seen)
             pub_segs.setdefault(stat_id, {}).update(next_segs)
         return len(deltas)
 
@@ -511,6 +559,8 @@ class SgccHub:
         }
 
     def _persist_sync_meta_sync(self, synced_at: float) -> None:
+        data_changed = self._account_data_changed
+        self._account_data_changed = False
         compact_stats = self._compact_published_stats()
         compact_segs = self._compact_published_segments()
         load_fn = getattr(self._store, "load", None)
@@ -519,24 +569,45 @@ class SgccHub:
             lock = getattr(self._store, "_lock", None) or contextlib.nullcontext()
             with lock:
                 root = load_fn()
+                dirty = data_changed
                 if isinstance(root, dict):
                     meta = root.setdefault("meta", {})
-                    meta["last_sync_at"] = synced_at
-                    if compact_stats is not None:
+                    if compact_stats is not None and meta.get("published_stats") != compact_stats:
                         meta["published_stats"] = compact_stats
-                    if compact_segs is not None:
+                        dirty = True
+                    if compact_segs is not None and meta.get("published_stat_segments") != compact_segs:
                         meta["published_stat_segments"] = compact_segs
-                save_fn()
+                        dirty = True
+                    if "last_sync_at" not in meta:
+                        dirty = True
+                    if dirty:
+                        meta["last_sync_at"] = synced_at
+                if dirty:
+                    save_fn()
             return
         put_meta = getattr(self._store, "put_meta", None)
         if callable(put_meta):
+            get_meta = getattr(self._store, "get_meta", None)
+            has_last = callable(get_meta) and get_meta("last_sync_at") is not None
+            stats_dirty = compact_stats is not None and (
+                not callable(get_meta) or get_meta("published_stats") != compact_stats
+            )
+            segs_dirty = compact_segs is not None and (
+                not callable(get_meta) or get_meta("published_stat_segments") != compact_segs
+            )
+            if not (data_changed or stats_dirty or segs_dirty or not has_last):
+                return
             if _util.accepts_kw(put_meta, "save"):
                 if compact_stats is not None:
                     put_meta("published_stats", compact_stats, save=False)
+                if compact_segs is not None:
+                    put_meta("published_stat_segments", compact_segs, save=False)
                 put_meta("last_sync_at", synced_at, save=True)
             else:
                 if compact_stats is not None:
                     put_meta("published_stats", compact_stats)
+                if compact_segs is not None:
+                    put_meta("published_stat_segments", compact_segs)
                 put_meta("last_sync_at", synced_at)
 
     def _prepare_sync_outputs(
@@ -548,15 +619,6 @@ class SgccHub:
         series_list = self._prepare_statistics_sync(cfg, account_ids or self._store.list_account_ids())
         return series_list, self.status_payload()
 
-    def _post_sync_sync(
-        self,
-        cfg: dict[str, Any],
-        account_ids: list[str],
-        synced_at: float,
-    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        self._persist_sync_meta_sync(synced_at)
-        return self._prepare_sync_outputs(cfg, account_ids)
-
     async def async_status_payload(self) -> dict[str, Any]:
         """Load SGCC summary and budget off the event loop."""
         return await self._run_blocking(self.status_payload)
@@ -566,7 +628,7 @@ class SgccHub:
         cfg = self._cfg()
         if not force and not cfg.get("enabled"):
             return {"skipped": True, "reason": "disabled", "status": await self.async_status_payload()}
-        if not self._has_credentials(cfg, require_password=True):
+        if not await self._async_has_credentials(cfg, require_password=True):
             if self._provider(cfg) == "csg":
                 raise ValueError("csg auth_token missing; please scan QR or login via SMS first")
             raise ValueError("sgcc account and password must be configured first")
@@ -606,11 +668,10 @@ class SgccHub:
 
     def _build_account_record(self, uid: str, override: str) -> dict[str, Any]:
         from unihome.platforms.sgcc.statistics import cost_statistic_id as _cost_sid, display_tag, usage_statistic_id as _usage_sid
-        from unihome.platforms.sgcc.tariff import calibrate, month_status, price_table, select_tariff
+        from unihome.platforms.sgcc.tariff import month_status, price_table
 
         snap = self._store.account_snapshot(uid)
-        base_t = select_tariff(snap["meta"], snap["months"], override=override, daily=snap["daily"])
-        tariff, _rep = calibrate(base_t, snap["daily"], snap["months"])
+        tariff = self._get_calibrated_tariff(uid, snap, override)
         ms = month_status(tariff, snap["daily"], months=snap["months"])
         monthly_history = []
         for m in snap["months"][-24:]:
@@ -701,12 +762,14 @@ class SgccHub:
                 "synced_at": rec["synced_at"],
             })
 
+        has_csg_sess = bool(cfg.get("auth_token") or self._csg_session_path.is_file())
+        self._csg_session_present = bool(self._csg_session_present or has_csg_sess) if cfg.get("auth_token") else has_csg_sess
         return {
             "enabled": bool(cfg.get("enabled")),
             "provider": self._provider(cfg),
             "account_masked": masked_account,
             "has_password": bool(cfg.get("password")),
-            "has_token": bool(cfg.get("auth_token") or self._csg_session_path.is_file()),
+            "has_token": has_csg_sess,
             "tariff_override": override,
             "daily_budget": budget_status(self._budget_path, budget=budget),
             "fresh_hours": int(cfg.get("fresh_hours") or FRESH_HOURS_DEFAULT),

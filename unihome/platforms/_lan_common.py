@@ -825,40 +825,34 @@ def norm_mac_colon(raw: str | bytes | bytearray | None) -> str:
     return comp
 
 
+_BCAST_CACHE_TTL_S = 30.0
+_BCAST_CACHE: tuple[float, list[str]] | None = None
+
+
 def ipv4_broadcast_addrs() -> list[str]:
-    """Return local IPv4 broadcast targets plus ``255.255.255.255`` without external deps."""
+    """Return local IPv4 broadcast targets plus ``255.255.255.255`` without blocking DNS."""
+    global _BCAST_CACHE
+    now = time.monotonic()
+    cached = _BCAST_CACHE
+    if cached is not None and (now - cached[0]) < _BCAST_CACHE_TTL_S:
+        return list(cached[1])
     found: list[str] = ["255.255.255.255"]
     seen: set[str] = {"255.255.255.255"}
-    try:
-        hostname = socket.gethostname()
-        infos = socket.getaddrinfo(hostname, None, socket.AF_INET)
-    except OSError:
-        infos = []
-    for info in infos:
-        ip_s = info[4][0]
+    for probe in ("10.255.255.255", "172.16.255.255", "192.168.255.255", "1.1.1.1"):
         try:
-            addr = ipaddress.IPv4Address(ip_s)
-        except ValueError:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe, 1))
+                local_ip = sock.getsockname()[0]
+            addr = ipaddress.IPv4Address(local_ip)
+            if not addr.is_loopback and not addr.is_link_local:
+                bcast = str(ipaddress.IPv4Network(f"{addr}/24", strict=False).broadcast_address)
+                if bcast not in seen:
+                    seen.add(bcast)
+                    found.append(bcast)
+        except OSError:
             continue
-        if addr.is_loopback or addr.is_link_local:
-            continue
-        bcast = str(ipaddress.IPv4Network(f"{addr}/24", strict=False).broadcast_address)
-        if bcast not in seen:
-            seen.add(bcast)
-            found.append(bcast)
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("10.255.255.255", 1))
-            local_ip = sock.getsockname()[0]
-        addr = ipaddress.IPv4Address(local_ip)
-        if not addr.is_loopback:
-            bcast = str(ipaddress.IPv4Network(f"{addr}/24", strict=False).broadcast_address)
-            if bcast not in seen:
-                seen.add(bcast)
-                found.append(bcast)
-    except OSError:
-        pass
-    return found
+    _BCAST_CACHE = (now, found)
+    return list(found)
 
 
 def build_discovery_targets(hosts: Iterable[str] = ()) -> list[str]:
@@ -1190,10 +1184,13 @@ class BaseLanPlatformTransport(Transport):
         self._poll_interval = float(poll_interval)
         if max_idle_poll_interval is not None:
             self._max_idle_poll = max(self._poll_interval, float(max_idle_poll_interval))
+            self._max_off_idle_poll = self._max_idle_poll
         elif self._poll_interval >= 2.0:
             self._max_idle_poll = max(self._poll_interval, min(60.0, self._poll_interval * 15.0))
+            self._max_off_idle_poll = max(self._max_idle_poll, min(240.0, self._poll_interval * 60.0))
         else:
             self._max_idle_poll = self._poll_interval
+            self._max_off_idle_poll = self._poll_interval
         self._poll_concurrency = max(1, int(poll_concurrency))
         self._readback_delay = max(0.05, float(post_write_readback_delay))
         self._clock = clock
@@ -1430,8 +1427,12 @@ class BaseLanPlatformTransport(Transport):
 
     async def _write_props(self, dev: ManagedLanDevice, items: list[PropValue]) -> dict[tuple[int, int], int | None]: ...
 
+    def _should_schedule_readback(self, dev: ManagedLanDevice) -> bool:
+        """Return True when a post-write confirmation readback poll is needed."""
+        return bool(dev.pending)
+
     def _schedule_readback(self, dev: ManagedLanDevice) -> None:
-        if not self._started:
+        if not self._started or not self._should_schedule_readback(dev):
             return
         if dev.readback_timer is not None:
             dev.readback_timer.cancel()
@@ -1454,7 +1455,7 @@ class BaseLanPlatformTransport(Transport):
         if not self._started:
             return
         now = self._clock()
-        if not force and dev.next_poll_at > now:
+        if not force and (dev.next_poll_at > now or dev.readback_timer is not None):
             return
         prev_activity = dev.last_activity_at
         was_online = dev.online
@@ -1472,9 +1473,11 @@ class BaseLanPlatformTransport(Transport):
                 dev.next_poll_at = 0.0
             else:
                 dev.idle_polls += 1
-                if self._max_idle_poll > self._poll_interval and dev.idle_polls >= 3:
-                    step = min(dev.idle_polls - 2, 4)
-                    delay = min(self._max_idle_poll, self._poll_interval * (2 ** step))
+                is_off = dev.values.get((2, 1)) is False
+                cap = self._max_off_idle_poll if is_off else self._max_idle_poll
+                if cap > self._poll_interval and dev.idle_polls >= 3:
+                    step = min(dev.idle_polls - 2, 6 if is_off else 4)
+                    delay = min(cap, self._poll_interval * (2 ** step))
                     dev.next_poll_at = self._clock() + delay
                 else:
                     dev.next_poll_at = 0.0
@@ -1609,7 +1612,8 @@ class BaseLanPlatformTransport(Transport):
             by_did.setdefault(pv.key.did, []).append(pv)
         codes: dict[tuple[str, int, int], int] = {}
         now = self._clock()
-        for did, group in by_did.items():
+
+        async def _write_did(did: str, group: list[PropValue]) -> None:
             dev = self._devices[did]
             before: dict[tuple[int, int], Any] = {}
             for pv in group:
@@ -1629,9 +1633,8 @@ class BaseLanPlatformTransport(Transport):
                     if dev.shown(p) != pv.value:
                         self._publish_prop(did, p, dev.shown(p))
                     codes[(did, p[0], p[1])] = CODE_TIMEOUT
-                continue
-            if did not in self._last_op_rtt_ms:
-                self._last_op_rtt_ms[did] = max(0.0, (self._clock() - t_wire) * 1000.0)
+                return
+            self._last_op_rtt_ms[did] = max(0.0, (self._clock() - t_wire) * 1000.0)
             accepted = False
             for pv in group:
                 p = (pv.key.siid, pv.key.piid)
@@ -1646,9 +1649,21 @@ class BaseLanPlatformTransport(Transport):
             if accepted:
                 dev.idle_polls = 0
                 dev.last_activity_at = now
-                dev.next_poll_at = 0.0
-                self._wake_poller()
-                self._schedule_readback(dev)
+                if self._should_schedule_readback(dev):
+                    if self._poll_task is None:
+                        dev.next_poll_at = 0.0
+                    self._schedule_readback(dev)
+                elif self._poll_task is None:
+                    dev.next_poll_at = 0.0
+
+        if len(by_did) == 1:
+            did, group = next(iter(by_did.items()))
+            await _write_did(did, group)
+        elif by_did:
+            await asyncio.gather(
+                *(_write_did(did, group) for did, group in by_did.items()),
+                return_exceptions=True,
+            )
         return [
             PropValue(
                 pv.key,
@@ -1690,7 +1705,3 @@ def crc16_ansi(data: bytes | Sequence[int], polynomial: int = 0xA001, init_val: 
     for b in data:
         crc = (crc >> 8) ^ tbl[(crc ^ b) & 0xFF]
     return crc & 0xFFFF
-
-
-def pack_u16_le(val: int) -> bytes:
-    return struct.pack("<H", val & 0xFFFF)

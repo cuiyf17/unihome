@@ -63,8 +63,6 @@ class UniHomeFan(UniHomeEntity, FanEntity):
         "_speed_step",
     )
 
-    _enable_turn_on_off_backwards_compatibility = False
-
     async_turn_off = const_role_method("on", False)
     async_oscillate = set_role_arg_method("swing", "oscillating")
 
