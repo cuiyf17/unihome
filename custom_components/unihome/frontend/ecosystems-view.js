@@ -2769,7 +2769,14 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
     )
     : "";
   const heardCnt = Number(pool.heard_devices || 0);
-  const vstLine = vst ? `<div class="meta-line mb8"><span>${esc(s.mp_verify_stats)}:</span><span class="pill num">✓ ${esc(vst.confirmed ?? 0)}</span><span class="pill num">↻ ${esc(vst.retries ?? 0)}</span><span class="pill num">+${esc(vst.recovered ?? 0)}</span><span class="pill num">GET ${esc(vst.queries ?? 0)}</span>${vst.mismatches ? `<span class="pill warn num">! ${esc(vst.mismatches)}</span>` : ""}${heardCnt > 0 ? `<span class="pill ok num">RX ${esc(heardCnt)}</span>` : ""}${pool.avg_ack_ms != null ? `<span class="pill num">ACK ${esc(pool.avg_ack_ms)} ms</span>` : ""}${gattCnt > 1 ? `<span class="pill ok num">GATT ×${esc(gattCnt)}</span>` : ""}${epoch > 0 ? `<span class="pill num">E${esc(epoch)}</span>` : ""}</div>` : "";
+  const candCnt = Number(pool.candidate_count || 0);
+  const nearbyCnt = Number(pool.nearby_1828_count || 0);
+  const chVal = String(pool.channel || "passive");
+  const showReadiness = !!(pool.available || proxies.length || pool.keys_ready);
+  const readyPills = showReadiness
+    ? `${pool.keys_ready ? `<span class="pill ok">${esc(isZh ? "密钥已就绪" : "Keys ready")}</span>` : `<span class="pill warn">${esc(isZh ? "缺少 Mesh 密钥" : "No Mesh keys")}</span>`}<span class="pill ${chVal !== "passive" ? "ok" : "warn"}">${esc(chVal !== "passive" ? chVal : (isZh ? "仅被动" : "Passive"))}</span>${candCnt > 0 ? `<span class="pill ok num">0x1828 ×${esc(candCnt)}</span>` : (nearbyCnt > 0 ? `<span class="pill warn num">0x1828 未匹配 ×${esc(nearbyCnt)}</span>` : "")}`
+    : "";
+  const vstLine = (vst || readyPills) ? `<div class="meta-line mb8">${vst ? `<span>${esc(s.mp_verify_stats)}:</span><span class="pill num">✓ ${esc(vst.confirmed ?? 0)}</span><span class="pill num">↻ ${esc(vst.retries ?? 0)}</span><span class="pill num">+${esc(vst.recovered ?? 0)}</span><span class="pill num">GET ${esc(vst.queries ?? 0)}</span>${vst.mismatches ? `<span class="pill warn num">! ${esc(vst.mismatches)}</span>` : ""}` : ""}${heardCnt > 0 ? `<span class="pill ok num">RX ${esc(heardCnt)}</span>` : ""}${pool.avg_ack_ms != null ? `<span class="pill num">ACK ${esc(pool.avg_ack_ms)} ms</span>` : ""}${gattCnt > 1 ? `<span class="pill ok num">GATT ×${esc(gattCnt)}</span>` : ""}${epoch > 0 ? `<span class="pill num">E${esc(epoch)}</span>` : ""}${readyPills}</div>` : "";
   const autoJoin = d.mp_auto_join !== undefined ? !!d.mp_auto_join : (pool.auto_discover_join !== false);
   const autoRoom = d.mp_auto_room !== undefined ? !!d.mp_auto_room : (pool.auto_assign_room !== false);
   const selfHeal = d.mp_self_heal !== undefined ? !!d.mp_self_heal : (pool.ble_mesh_reset_self_heal !== false);
@@ -2818,7 +2825,7 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
     ${healBanner}${candBlock}
     ${pool.last_gatt_error ? bannerHtml(icon, "warn", esc(pool.last_gatt_error), { style: "margin:0 0 8px", cls: "eco-err-msg" }) : ""}
     ${testRes ? bannerHtml(icon, testRes.reachable ? "ok" : "err", `<b>${esc(testRes.reachable ? s.probe_ok : s.probe_fail)}</b>${testRes.host ? ` <code>${esc(testRes.host)}:${esc(testRes.port ?? 6053)}</code>` : ""}${testRes.reachable && testRes.rtt_ms != null ? ` · <span class="num">${esc(testRes.rtt_ms)} ms</span>` : ""}`, { style: "margin:0 0 8px" }) : ""}
-    ${actionRes ? bannerHtml(icon, "ok", `${esc(s.mp_action_ok)}: <code>${esc(actionRes.label || "ok")}</code>`, { style: "margin:0 0 8px" }) : ""}
+    ${actionRes ? bannerHtml(icon, actionRes.tone || "ok", actionRes.text ? esc(actionRes.text) : `${esc(s.mp_action_ok)}: <code>${esc(actionRes.label || "ok")}</code>`, { style: "margin:0 0 8px" }) : ""}
     ${proxyRows ? `${conflictBanner}${proxyRows}` : ""}
     <div class="form-grid mt10">
       ${bf(esc, s.mp_host_ph, "mp_host", d.mp_host || "", { ph: "10.0.0.50", attrs: `${NO_AUTO} inputmode="decimal"` })}
@@ -4396,9 +4403,38 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
         d.mesh_test = await espWs("test_proxy", { proxy_id: ds.pid || "", host: ds.host || "", port: parseInt(ds.port || 6053, 10) || 6053 });
       } else if (fn === "mp_sync_keys" || fn === "mp_rotate_addr" || fn === "mp_reconnect_gatt") {
         const act = `mesh_${fn.slice(3)}`;
-        await espWs(act);
-        d.mesh_res = { label: act };
-        panel._toast(locStr.mp_action_ok);
+        const r = await espWs(act);
+        if (r && r.mesh_pool) eco.mesh_pool = r.mesh_pool;
+        if (fn === "mp_sync_keys") {
+          const isZh = locStr.connected === "已连接";
+          const kCnt = Number(r?.key_count || 0);
+          const mCnt = Number(r?.mesh_device_count || 0);
+          const cCnt = Number(r?.candidate_count || 0);
+          const ch = String(r?.channel || "passive");
+          if (!r?.keys_ready) {
+            const msg = isZh
+              ? "未同步到云端 Mesh 密钥，请先登录小米账号或检查云端权限后重试"
+              : "Mesh keys not ready — sign in to Xiaomi Cloud and try again";
+            d.mesh_res = { label: act, tone: "warn", text: msg };
+            panel._toast(msg);
+          } else if (ch === "passive" && !cCnt) {
+            const msg = isZh
+              ? `已同步 ${kCnt || mCnt} 台 Mesh 密钥，等待代理扫描到 0x1828 节点`
+              : `Synced ${kCnt || mCnt} Mesh keys; waiting for proxy 0x1828 bearer`;
+            d.mesh_res = { label: act, tone: "warn", text: msg };
+            panel._toast(msg);
+          } else {
+            const msg = isZh
+              ? `已同步 ${kCnt || mCnt} 台 Mesh 密钥 · 通道 ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}`
+              : `Synced ${kCnt || mCnt} Mesh keys · channel ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}`;
+            d.mesh_res = { label: act, tone: "ok", text: msg };
+            panel._toast(msg);
+          }
+          if (typeof panel._rf === "function") await panel._rf(panel._initSeq);
+        } else {
+          d.mesh_res = { label: act };
+          panel._toast(locStr.mp_action_ok);
+        }
       } else if (fn === "mp_discover_join" || fn === "mp_self_heal") {
         const isJoin = fn === "mp_discover_join";
         const r = await espWs(isJoin ? "ble_discover_join" : "ble_self_heal");

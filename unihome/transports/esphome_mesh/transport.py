@@ -737,6 +737,9 @@ class EspHomeMeshTransport(Transport):
             "avg_ack_ms": round(self.avg_ack_ms, 1) if self.avg_ack_ms is not None else None,
             "command_verify_stats": dict(self._cmd_verify_stats),
             "heard_devices": len(self._heard_prop_dids),
+            "keys_ready": self.state.keys_ready,
+            "mesh_device_count": sum(1 for d in self.state.devices.values() if d.pri_address > 0),
+            "channel": self.channel,
         }
 
     def _on_gatt_connected(self, _sess: ActiveGattSession) -> None:
@@ -831,7 +834,7 @@ class EspHomeMeshTransport(Transport):
         for d in self.state.devices.values():
             self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
 
-    async def list_devices(self) -> list[DeviceInfo]:
+    def _device_infos(self) -> list[DeviceInfo]:
         online = self.pool.has_connected_proxy or self.channel != "passive"
         return [
             DeviceInfo(
@@ -845,6 +848,9 @@ class EspHomeMeshTransport(Transport):
             for d in self.state.devices.values()
         ]
 
+    async def list_devices(self) -> list[DeviceInfo]:
+        return self._device_infos()
+
     def can_reach(self, did: str) -> bool:
         dev = self.state.devices.get(did)
         return dev is not None and dev.pri_address > 0 and self.state.keys_ready and did not in self._reset_dids
@@ -852,6 +858,9 @@ class EspHomeMeshTransport(Transport):
     def _build_pdus(self, dst: int, access: bytes) -> list[bytes]:
         if self.decoder is None:
             return []
+        dec_iv = int(getattr(self.decoder, "iv_index", 0) or 0)
+        if dec_iv > self.state.iv_index:
+            self.state.update_iv_index(dec_iv, persist=True)
         est_len = len(access) + 4
         seg_cnt = 1 if est_len <= 15 else (est_len + 11) // 12
         seq = self.state.next_seq(seg_cnt)
@@ -1377,6 +1386,7 @@ class EspHomeMeshTransport(Transport):
         persist: bool = True,
     ) -> bool:
         """Update Mesh network/app keys from explicit args or key_provider and refresh decoder."""
+        prev_keys_ready = self.state.keys_ready
         prev_net_key = self.state.net_key
         prev_app_key = self.state.app_key
         prev_iv = self.state.iv_index
@@ -1453,7 +1463,19 @@ class EspHomeMeshTransport(Transport):
                 self._refresh_decoder()
             elif cur_nodes_fp != prev_nodes_fp:
                 self._sync_mesh_to_adapter()
+            nodes_changed = changed or urgent_changed or not prev_keys_ready or cur_nodes_fp != prev_nodes_fp
+            if nodes_changed:
+                for d in self.state.devices.values():
+                    self._unreachable_dids.discard(d.did)
             self.pool.recheck_nearby_network_matches()
+            if self.pool._candidates and not self.pool.has_active_gatt:
+                self.pool._gatt_wake.set()
+            if nodes_changed and not self._stopped and self.health.connected:
+                self.bus.publish(DEVICES, DevicesEvent(self.kind, self._device_infos(), origin=self))
+                if self.pool.has_active_gatt or self.pool.has_adv_tx:
+                    for d in self.state.devices.values():
+                        if d.pri_address > 0 and d.did not in self._reset_dids and d.did not in self._unreachable_dids:
+                            self.bus.publish(AVAILABILITY, AvailEvent(d.did, True, self.kind, origin=self))
             return True
         return False
 
@@ -1484,6 +1506,7 @@ def create_transport(
             noise_psk=str(p.get("noise_psk") or ""),
             name=str(p.get("proxy_id") or p.get("name") or ""),
             enabled=bool(p.get("enabled", True)),
+            mac=str(p.get("mac") or "").strip().upper(),
         )
         for p in (opts.get("proxies") or ())
         if isinstance(p, dict) and p.get("host")

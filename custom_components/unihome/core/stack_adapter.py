@@ -238,6 +238,8 @@ def to_stack_options(
                     row_p["name"] = str(p.get("name") or pid)
                 if p.get("noise_psk"):
                     row_p["noise_psk"] = str(p["noise_psk"])
+                if p.get("mac"):
+                    row_p["mac"] = str(p["mac"]).strip().upper()
                 proxies_out.append(row_p)
             if proxies_out:
                 mesh_opts["proxies"] = proxies_out

@@ -2493,6 +2493,17 @@ class CloudAccountManager:
                     and merged.get("central") == old_central
                 ):
                     self.client_id = str(old_central["client_id"])
+            if (
+                getattr(api, "style", "") == "legacy"
+                or (not merged.get("ble_mesh_keys") and callable(getattr(api, "blemesh_ctl_info", None)))
+            ):
+                try:
+                    await asyncio.wait_for(
+                        self.async_sync_ble_mesh_keys(_persist=False, _target_data=merged, _api=api),
+                        timeout=15.0,
+                    )
+                except Exception as err:
+                    _LOG.debug("post-login ble_mesh_keys sync skipped: %s", err)
             await self._commit_snapshot(merged, new_api=api, allow_session=True)
             res = {"flow_id": flow_id, "method": method, "state": "done", "error": ""}
             while len(self._done) >= MAX_DONE_LOGINS:

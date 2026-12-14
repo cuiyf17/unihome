@@ -977,6 +977,16 @@ class Stack:
                     self.warnings.append(f"local BLE radio not started: {type(exc).__name__}")
                     _LOG.info("local BLE radio not started: %s", type(exc).__name__)
                     self.ble_source = None
+            if self.mesh_pool is not None:
+                recheck = getattr(self.mesh_pool, "recheck_nearby_network_matches", None)
+                if callable(recheck):
+                    recheck()
+                if getattr(self.mesh_pool, "_candidates", None) and not getattr(
+                    self.mesh_pool, "has_active_gatt", False
+                ):
+                    wake = getattr(self.mesh_pool, "_gatt_wake", None)
+                    if wake is not None:
+                        wake.set()
 
     def _seed_devices(self) -> None:
         """Known devices (name, room, parent) from the token provider, before any transport speaks.
@@ -1021,6 +1031,11 @@ class Stack:
             new = await self._build_all(only_new=True)
             for t in new:
                 self.transports.append(t)
+                if t.kind is TransportKind.ESPHOME_MESH:
+                    if self.mesh_pool is None:
+                        self.mesh_pool = getattr(t, "pool", None)
+                    if self.ble is None:
+                        self.ble = getattr(t, "adapter", None)
                 if self.router is not None:
                     prio = self.instance_priority.get(id(t))
                     if prio is None:
@@ -1034,9 +1049,28 @@ class Stack:
                             _LOG.warning("transport %s failed to start: %s", t.kind.value,
                                          type(exc).__name__)
                             self.warnings.append(f"{t.kind.value} failed to start: {type(exc).__name__}")
+                if t.kind is TransportKind.ESPHOME_MESH and self.started:
+                    sync_adapter_fn = getattr(t, "_sync_mesh_to_adapter", None)
+                    if callable(sync_adapter_fn):
+                        sync_adapter_fn()
+                    self._backfill_esphome_mesh_formats(t)
                 added.append(t.kind)
             if self.ble is not None and hasattr(self.ble, "forget_cache"):
                 self.ble.forget_cache()
+            if TransportKind.ESPHOME_MESH in added:
+                replay_fn = getattr(self.ble_source, "replay_mesh_proxies", None) if self.ble_source is not None else None
+                if callable(replay_fn):
+                    replay_fn()
+                if self.mesh_pool is not None:
+                    recheck = getattr(self.mesh_pool, "recheck_nearby_network_matches", None)
+                    if callable(recheck):
+                        recheck()
+                    if getattr(self.mesh_pool, "_candidates", None) and not getattr(
+                        self.mesh_pool, "has_active_gatt", False
+                    ):
+                        wake = getattr(self.mesh_pool, "_gatt_wake", None)
+                        if wake is not None:
+                            wake.set()
         _link_gateway_peers(self.transports)
         return added
 

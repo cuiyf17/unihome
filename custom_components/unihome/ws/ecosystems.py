@@ -327,6 +327,33 @@ def _node_id_slug(name_or_host: str) -> str:
     return slug or "esphome-node"
 
 
+def _extract_ha_esphome_mac(entry: Any, data: Any) -> str:
+    rd = getattr(entry, "runtime_data", None)
+    dinfo = getattr(rd, "device_info", None) if rd is not None else None
+    raw_candidates: list[Any] = []
+    if dinfo is not None:
+        if isinstance(dinfo, Mapping):
+            raw_candidates.extend((dinfo.get("bluetooth_mac_address"), dinfo.get("mac_address")))
+        else:
+            raw_candidates.extend(
+                (getattr(dinfo, "bluetooth_mac_address", None), getattr(dinfo, "mac_address", None))
+            )
+    if isinstance(data, Mapping):
+        raw_candidates.extend((data.get("bluetooth_mac_address"), data.get("mac")))
+    uid = str(getattr(entry, "unique_id", "") or "").strip()
+    if uid:
+        raw_candidates.append(uid)
+    for raw in raw_candidates:
+        hex_only = str(raw or "").strip().replace(":", "").replace("-", "").replace(".", "")
+        if len(hex_only) == 12:
+            try:
+                int(hex_only, 16)
+                return ":".join(hex_only[i:i + 2].upper() for i in range(0, 12, 2))
+            except ValueError:
+                pass
+    return ""
+
+
 def _iter_ha_esphome_entries(
     hass: Any,
 ) -> Iterator[tuple[str, str, str, str, int, str]]:
@@ -347,7 +374,7 @@ def _iter_ha_esphome_entries(
             nid,
             host,
             int(data.get("port") or 6053),
-            str(data.get("mac") or ""),
+            _extract_ha_esphome_mac(entry, data),
         )
 
 
@@ -635,7 +662,7 @@ def _collect_proxies(hass: HomeAssistant, rt: Any) -> list[dict[str, Any]]:
                     "source": "mesh_pool",
                 }
 
-    for entry_id, title, nid, host, port, _mac in _iter_ha_esphome_entries(hass):
+    for entry_id, title, nid, host, port, mac in _iter_ha_esphome_entries(hass):
         if not nid or nid in by_key:
             continue
         by_key[nid] = {
@@ -644,6 +671,7 @@ def _collect_proxies(hass: HomeAssistant, rt: Any) -> list[dict[str, Any]]:
             "name": title or nid,
             "host": host,
             "port": port,
+            "mac": mac,
             "ha_entry_id": entry_id,
             "source": "ha_esphome",
         }
@@ -694,14 +722,15 @@ async def _handle_esphome_proxy_or_mesh(
             or raw_cfg.get("node_id")
             or host
         ).strip()
-        if action == "enable_proxy" and not host and pid:
-            hit = next(
+        enable_hit: dict[str, Any] | None = None
+        if action == "enable_proxy" and pid:
+            enable_hit = next(
                 (p for p in _collect_proxies(hass, rt) if p.get("proxy_id") == pid or p.get("node_id") == pid),
                 None,
             )
-            if hit is not None:
-                host = str(hit.get("host") or "").strip()
-                port = int(hit.get("port") or port or 6053)
+            if enable_hit is not None and not host:
+                host = str(enable_hit.get("host") or "").strip()
+                port = int(enable_hit.get("port") or port or 6053)
 
         if action == "remove_proxy":
             if not pid and not host:
@@ -754,7 +783,13 @@ async def _handle_esphome_proxy_or_mesh(
         row["enabled"] = True
         name_val = str(msg.get("friendly_name") or msg.get("name") or raw_cfg.get("name") or row.get("name") or pid)
         row["name"] = name_val
-        mac_val = str(msg.get("mac") or raw_cfg.get("mac") or row.get("mac") or "").strip().upper()
+        mac_val = str(
+            msg.get("mac")
+            or raw_cfg.get("mac")
+            or row.get("mac")
+            or (enable_hit.get("mac") if enable_hit is not None else "")
+            or ""
+        ).strip().upper()
         if mac_val:
             row["mac"] = mac_val
         _apply_esphome_secrets(row, msg, raw_cfg)
@@ -767,6 +802,12 @@ async def _handle_esphome_proxy_or_mesh(
             existing.update(row)
         esp_opt["proxies"] = proxies_cfg
         update_entry_options(hass, rt.entry, esphome=esp_opt)
+        ensure_fn = getattr(rt, "async_ensure_esphome_mesh_ready", None)
+        if callable(ensure_fn):
+            try:
+                await ensure_fn(sync_keys=True, replay_bt=True)
+            except Exception as err:
+                _LOG.debug("ensure esphome mesh ready on %s skipped: %s", action, err)
         _ensure_mesh_pool_attached(rt)
 
         pool, mesh_tr = _find_mesh_pool_and_transport(rt)
@@ -857,12 +898,20 @@ async def _handle_esphome_proxy_or_mesh(
                     key_count = int(res.get("count") or 0)
             except Exception as err:
                 _LOG.debug("cloud mesh key sync skipped: %s", err)
+        ensured_sync = False
+        ensure_fn = getattr(rt, "async_ensure_esphome_mesh_ready", None)
+        if callable(ensure_fn):
+            try:
+                pool, mesh_tr = await ensure_fn(sync_keys=True, replay_bt=True)
+                ensured_sync = mesh_tr is not None
+            except Exception as err:
+                _LOG.debug("ensure esphome mesh ready failed: %s", err)
         targets: list[Any] = []
-        if mesh_tr is not None:
+        if mesh_tr is not None and not ensured_sync:
             targets.append(mesh_tr)
         if pool is not None and pool is not mesh_tr:
             targets.append(pool)
-        pool_synced = False
+        pool_synced = bool(ensured_sync)
         for target in targets:
             if (fn := _first_callable(target, "sync_keys", "async_sync_keys", "refresh_keys")) is not None:
                 try:
@@ -870,6 +919,9 @@ async def _handle_esphome_proxy_or_mesh(
                     pool_synced = True
                 except Exception as err:
                     _LOG.debug("mesh_sync_keys %s skipped: %s", type(target).__name__, err)
+        from ..ecosystems.payload import _mesh_pool_status
+
+        status_snap = _mesh_pool_status(hass, runtime=rt)
         connection.send_result(
             msg["id"],
             {
@@ -877,6 +929,13 @@ async def _handle_esphome_proxy_or_mesh(
                 "cloud_synced": cloud_synced,
                 "pool_synced": pool_synced,
                 "key_count": key_count,
+                "keys_ready": bool(status_snap.get("keys_ready")),
+                "mesh_device_count": int(status_snap.get("mesh_device_count") or 0),
+                "channel": str(status_snap.get("channel") or "passive"),
+                "connected": bool(status_snap.get("connected")),
+                "candidate_count": int(status_snap.get("candidate_count") or 0),
+                "nearby_1828_count": int(status_snap.get("nearby_1828_count") or 0),
+                "mesh_pool": status_snap,
             },
         )
         return True

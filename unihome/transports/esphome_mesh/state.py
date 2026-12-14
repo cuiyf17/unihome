@@ -352,7 +352,7 @@ class MeshStateStore:
     def update_iv_index(self, iv_index: int, *, iv_update: bool = False, persist: bool = True) -> None:
         with self._lock:
             new_iv = int(iv_index) & 0xFFFFFFFF
-            if new_iv < self.iv_index or new_iv > self.iv_index + 42:
+            if new_iv < self.iv_index or (self.iv_index > 0 and new_iv > self.iv_index + 42):
                 return
             changed = False
             if new_iv > self.iv_index:

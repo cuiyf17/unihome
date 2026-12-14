@@ -1008,6 +1008,110 @@ class UniHomeRuntime:
         except Exception as err:
             _LOG.warning("ESPHome startup failed: %s", err)
 
+    async def async_ensure_esphome_mesh_ready(
+        self,
+        *,
+        sync_keys: bool = True,
+        replay_bt: bool = True,
+    ) -> tuple[Any, Any]:
+        """Dynamically create/attach/start ESPHome Mesh transport when keys or proxies arrive post-boot."""
+        from .ecosystems.payload import find_mesh_pool_and_transport
+        from unihome.core.types import TransportKind
+
+        pool, mesh_tr = find_mesh_pool_and_transport(self)
+        esp_opt = self.option("esphome") or {}
+        proxies_cfg: list[dict[str, Any]] = []
+        for p in esp_opt.get("proxies") or ():
+            if not isinstance(p, Mapping) or p.get("enabled") is False:
+                continue
+            host = str(p.get("host") or "").strip()
+            if not host:
+                continue
+            row: dict[str, Any] = {"host": host, "port": int(p.get("port") or 6053)}
+            pid = str(p.get("proxy_id") or p.get("node_id") or p.get("name") or "").strip()
+            if pid:
+                row["proxy_id"] = pid
+                row["name"] = str(p.get("name") or pid)
+            if p.get("noise_psk"):
+                row["noise_psk"] = str(p["noise_psk"])
+            if p.get("mac"):
+                row["mac"] = str(p["mac"]).strip().upper()
+            proxies_cfg.append(row)
+
+        if mesh_tr is None and self.stack is not None:
+            tr_map = getattr(self.stack, "options", {}).setdefault("transports", {})
+            cfg = tr_map.setdefault(TransportKind.ESPHOME_MESH, {"enabled": None})
+            opts = cfg.setdefault("options", {})
+            opts["allow_shared_manager"] = True
+            cfg_dir = getattr(getattr(self.hass, "config", None), "config_dir", None)
+            if cfg_dir:
+                opts.setdefault("state_path", str(Path(str(cfg_dir)) / ".storage" / "unihome_mesh_state.json"))
+            if proxies_cfg:
+                opts["proxies"] = proxies_cfg
+            rescan_fn = getattr(self.stack, "rescan", None)
+            if callable(rescan_fn):
+                try:
+                    await rescan_fn()
+                except Exception as err:
+                    _LOG.warning("ESPHome Mesh rescan failed: %s", err)
+            pool, mesh_tr = find_mesh_pool_and_transport(self)
+
+        if pool is not None:
+            if getattr(self, "mesh_pool", None) is None:
+                self.mesh_pool = pool
+            if self._mesh_mgr_detach is None and self.is_esphome_enabled():
+                attach = getattr(pool, "attach_esphome_manager", None)
+                if callable(attach):
+                    self._mesh_mgr_detach = attach(self.esphome)
+            if getattr(self, "_router_ble", None) is not None:
+                excl_fn = getattr(pool, "set_excluded_sources", None)
+                ids_fn = getattr(self._router_ble, "proxy_ids", None)
+                if callable(excl_fn) and callable(ids_fn):
+                    excl_fn(ids_fn())
+            add_fn = getattr(pool, "add_proxy", None)
+            if callable(add_fn):
+                existing_cfgs = getattr(pool, "_configs", {}) or {}
+                shared_nodes = getattr(pool, "_shared_nodes", set()) or set()
+                for row in proxies_cfg:
+                    pkey = str(row.get("proxy_id") or row.get("name") or f"{row['host']}:{row['port']}")
+                    if pkey not in shared_nodes and (
+                        pkey not in existing_cfgs or (row.get("mac") and not getattr(existing_cfgs[pkey], "mac", ""))
+                    ):
+                        add_fn(dict(row))
+            if not getattr(pool, "_running", False):
+                start_fn = getattr(pool, "start", None)
+                if callable(start_fn):
+                    try:
+                        res = start_fn()
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as err:
+                        _LOG.debug("ESPHome Mesh pool start skipped: %s", err)
+
+        if sync_keys and mesh_tr is not None:
+            sk_fn = getattr(mesh_tr, "sync_keys", None)
+            if callable(sk_fn):
+                try:
+                    sk_fn()
+                except Exception as err:
+                    _LOG.debug("ESPHome Mesh sync_keys failed: %s", err)
+
+        if replay_bt:
+            ble_src = getattr(self.stack, "ble_source", None) if self.stack is not None else None
+            replay_fn = getattr(ble_src, "replay_mesh_proxies", None) if ble_src is not None else None
+            if callable(replay_fn):
+                replay_fn()
+            if pool is not None:
+                recheck = getattr(pool, "recheck_nearby_network_matches", None)
+                if callable(recheck):
+                    recheck()
+                if getattr(pool, "_candidates", None) and not getattr(pool, "has_active_gatt", False):
+                    wake = getattr(pool, "_gatt_wake", None)
+                    if wake is not None:
+                        wake.set()
+
+        return pool, mesh_tr
+
     def _schedule_esphome_room_warmup(self, *, delay_s: float = 25.0) -> None:
         """Schedule a one-shot proximity room check after ESPHome proxies warm up BLE scan data."""
         if (

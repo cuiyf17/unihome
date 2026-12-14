@@ -495,6 +495,38 @@ def _extract_relevant_ad(
     return name
 
 
+def _extract_ha_address_type(service_info: Any) -> int:
+    raw = getattr(service_info, "address_type", None)
+    if raw is None:
+        dev = getattr(service_info, "device", None)
+        details = getattr(dev, "details", None)
+        if isinstance(details, dict):
+            raw = details.get("address_type")
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw if raw in (0, 1) else 0
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("random", "1"):
+            return 1
+        if s in ("public", "0"):
+            return 0
+    return 0
+
+
+def _ha_info_has_mesh_proxy(service_info: Any) -> bool:
+    svc = getattr(service_info, "service_data", None) or {}
+    for k in svc:
+        if _service_uuid16(k) in (0x1828, 0x1827):
+            return True
+    suuids = getattr(service_info, "service_uuids", None) or ()
+    for u in suuids:
+        if _service_uuid16(u) in (0x1828, 0x1827):
+            return True
+    return False
+
+
 class HaBluetoothSource:
     """Subscribe passive BLE advertisements from Home Assistant's Bluetooth stack."""
 
@@ -562,7 +594,13 @@ class HaBluetoothSource:
                 return False
         return False
 
-    def _on_service_info(self, service_info: Any, _change: Any = None) -> None:
+    def _on_service_info(
+        self,
+        service_info: Any,
+        _change: Any = None,
+        *,
+        bypass_dedup: bool = False,
+    ) -> None:
         try:
             svc = getattr(service_info, "service_data", None) or {}
             sdata: dict[int, bytes] = {}
@@ -616,7 +654,12 @@ class HaBluetoothSource:
 
             fp_key = (norm_mac, source_node)
             prev_hit = self._recent_fps.get(fp_key)
-            if prev_hit is not None and prev_hit[0] == fp and (rx_mono - prev_hit[1]) < 0.1:
+            if (
+                not bypass_dedup
+                and prev_hit is not None
+                and prev_hit[0] == fp
+                and (rx_mono - prev_hit[1]) < 0.1
+            ):
                 return
             if fp_key in self._recent_fps:
                 del self._recent_fps[fp_key]
@@ -624,9 +667,11 @@ class HaBluetoothSource:
                 self._recent_fps.pop(next(iter(self._recent_fps)))
             self._recent_fps[fp_key] = (fp, rx_mono)
 
+            addr_type = _extract_ha_address_type(service_info)
             adv = Advertisement(
                 mac=norm_mac,
                 rssi=rssi_val,
+                address_type=addr_type,
                 name=name,
                 service_data=sdata,
                 manufacturer_data=mdata,
@@ -690,10 +735,13 @@ class HaBluetoothSource:
             self._nodes_unsub = add_nodes_l(self._sync_mesh_addresses)
         self._sync_mesh_addresses()
 
+        self.replay_mesh_proxies()
         discovered_fn = getattr(bluetooth, "async_discovered_service_info", None)
         if callable(discovered_fn):
             try:
                 for info in discovered_fn(self.hass, connectable=False) or ():
+                    if _ha_info_has_mesh_proxy(info):
+                        continue
                     svc = getattr(info, "service_data", None) or {}
                     mfr = getattr(info, "manufacturer_data", None) or {}
                     if MFR_SWITCHBOT in mfr or any(_service_uuid16(k) is not None for k in svc):
@@ -701,6 +749,27 @@ class HaBluetoothSource:
             except Exception as err:
                 _LOG.debug("HA bluetooth initial replay skipped: %s", err)
         return True
+
+    def replay_mesh_proxies(self) -> int:
+        """Re-ingest currently cached 0x1828/0x1827 advertisements from HA Bluetooth."""
+        if self.hass is None:
+            return 0
+        try:
+            from homeassistant.components import bluetooth
+        except Exception:
+            return 0
+        discovered_fn = getattr(bluetooth, "async_discovered_service_info", None)
+        if not callable(discovered_fn):
+            return 0
+        replayed = 0
+        try:
+            for info in discovered_fn(self.hass, connectable=False) or ():
+                if _ha_info_has_mesh_proxy(info):
+                    self._on_service_info(info, None, bypass_dedup=True)
+                    replayed += 1
+        except Exception as err:
+            _LOG.debug("HA bluetooth mesh proxy replay skipped: %s", err)
+        return replayed
 
     def stop(self) -> None:
         nodes_unsub, self._nodes_unsub = self._nodes_unsub, None

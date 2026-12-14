@@ -308,6 +308,11 @@ def _mesh_pool_status(hass: Any, *, runtime: Any = None) -> dict[str, Any]:
         "proxies": [],
         "active_proxy": "",
         "router_ble_proxies": [],
+        "keys_ready": False,
+        "mesh_device_count": 0,
+        "channel": "passive",
+        "candidate_count": 0,
+        "nearby_1828_count": 0,
     }
     rts: list[Any] = []
     if runtime is not None:
