@@ -5,6 +5,17 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.8] - 2026-12-15
+
+### Added
+
+- **Post-Boot `ESPHOME_MESH` Dynamic Activation & Readiness Status (Hassbian #319)**: Added `UniHomeRuntime.async_ensure_esphome_mesh_ready()`, `Stack.rescan()` format backfill and BT proxy replay (`HaBluetoothSource.replay_mesh_proxies()`), and ESPHome Mesh readiness indicators (`keys_ready`, `channel`, `0x1828` candidates) with actionable `mesh_sync_keys` feedback in the Ecosystems panel.
+- **Post-Login BLE Mesh Key Auto-Sync**: Best-effort sync of `/v2/blemesh/*` device keys during QR / legacy login finalization (`CloudAccountManager._finalize_login`) before config entry setup so newly logged-in accounts start with Mesh keys ready.
+
+### Fixed
+
+- **ESPHome BLE Mesh Proxy Alias Resolution & On-Demand GATT (Hassbian #319)**: Preserved `address_type` in `HaBluetoothSource` and proxy BT/Wi-Fi (`+2`) MAC aliases across `EspHomeProxyPool`, `stack_adapter`, and HA `esphome` entries; allowed `subscription_conflict` proxies with free GATT slots or `supports_adv_tx` to stay eligible for cluster election; added on-demand GATT session connect in `send_mesh_pdus_detailed()`, passive `iv_index` recovery (including initial recovery above 42), `DEVICES`/`AVAILABILITY` event publishing on `sync_keys()`, and `google_assistant` in `manifest.json` `after_dependencies` for `hassfest`.
+
 ## [0.4.7] - 2026-12-14
 
 ### Added

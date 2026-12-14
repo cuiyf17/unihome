@@ -947,9 +947,12 @@ class EspHomeProxyPool:
         src = str(raw_source or "").strip()
         if not src:
             return ""
-        if src in self._clients or src in self._configs:
+        clients = getattr(self, "_clients", None)
+        configs = getattr(self, "_configs", None)
+        if (clients is not None and src in clients) or (configs is not None and src in configs):
             return src
-        return self._proxy_aliases.get(_norm_proxy_alias(src), src)
+        aliases = getattr(self, "_proxy_aliases", None)
+        return aliases.get(_norm_proxy_alias(src), src) if aliases else src
 
     def _remap_cached_proxy_sources(self) -> None:
         """Migrate cached nearby/candidate/RSSI/affinity entries learned under a proxy alias."""
@@ -1006,8 +1009,10 @@ class EspHomeProxyPool:
         if self._in_adapter_forward or not adv.mesh_proxy:
             return
         raw_src = str(adv.source_node or "").strip()
+        if self.is_excluded_source(raw_src):
+            return
         pkey = self._resolve_proxy_key(raw_src) if raw_src else ""
-        if self.is_excluded_source(raw_src) or (pkey and self.is_excluded_source(pkey)):
+        if pkey and self.is_excluded_source(pkey):
             return
         if pkey in self._shared_nodes and any(
             getattr(mgr, "_ble_adv_callback", None) == self.adapter.ingest_advertisement
