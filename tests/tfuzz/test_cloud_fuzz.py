@@ -255,7 +255,8 @@ def test_token_refresh_raises_only_cloud_errors(text):
 
 @pytest.mark.parametrize("expires_in,want", [
     ('"x"', 3600.0), ("null", 3600.0), ("[1]", 3600.0), ("Infinity", 3600.0), ("NaN", 3600.0),
-    ("-5", 3600.0), ("0", 3600.0), ("7200", 7200.0), ('"600"', 600.0)])
+    ("-5", 3600.0), ("0", 3600.0), ("7200", 7200.0), ('"600"', 600.0),
+    ("2.225073858507203e-309", 3600.0), ("1e308", 3600.0), ("true", 3600.0)])
 def test_token_expires_in_is_sanitised(expires_in, want):
     # regression: "x"/null/[1] raised ValueError/TypeError; NaN never compared stale and
     # Infinity never expired, so the token was never refreshed

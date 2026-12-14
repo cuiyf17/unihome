@@ -26,17 +26,22 @@ from unihome.transports.cloud.tokens import TokenStore
 TOKEN_PATH = "/v2/ha/oauth/get_token"
 REFRESH_MARGIN_S = 300.0  # refresh this long before expiry
 DEFAULT_EXPIRES_S = 3600.0
+MIN_EXPIRES_S = 1.0
+MAX_EXPIRES_S = 315_360_000.0  # 10 years; prevents epoch+ttl overflow or subnormal rounding
 KEEPALIVE_S = 120.0  # idle HTTPS connection kept for the next poll
 
 
 def _expires_in(v: Any) -> float:
-    """Token lifetime in seconds; a missing, non-numeric, non-finite or non-positive value
-    (NaN would never compare stale, Infinity never expire) falls back to the default."""
+    """Token lifetime in seconds; a missing, non-numeric, non-finite or out-of-range value
+    (NaN would never compare stale, subnormals round away when added to epoch, huge floats
+    overflow to Infinity) falls back to the default."""
+    if isinstance(v, bool):
+        return DEFAULT_EXPIRES_S
     try:
         f = float(v)
     except (TypeError, ValueError, OverflowError):
         return DEFAULT_EXPIRES_S
-    return f if 0.0 < f < float("inf") else DEFAULT_EXPIRES_S
+    return f if MIN_EXPIRES_S <= f <= MAX_EXPIRES_S else DEFAULT_EXPIRES_S
 
 
 async def _json_body(r: Any, what: str) -> Any:
