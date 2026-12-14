@@ -304,7 +304,7 @@ class LogBuffer(logging.Handler):
             msg = scrub(record.getMessage())
         except Exception:
             msg = "(unformattable log record)"
-        row = {"ts": record.created, "level": record.levelname.lower(), "logger": record.name, "msg": msg[:500]}
+        row = {"ts": record.created, "level": record.levelname.upper(), "logger": record.name, "msg": msg[:500]}
         self.records.append(row)
         if self.listeners:
             for cb in tuple(self.listeners):
@@ -1221,16 +1221,22 @@ class UniHomeRuntime:
                 continue
             backoff = poll_backoff.get(did)
             backed_off = backoff is not None and now < backoff[1]
+            def _transport_push_verified(t: Any, tdid: str) -> bool:
+                check = getattr(t, "has_verified_push", None)
+                if callable(check):
+                    return bool(check(tdid))
+                return bool(t.has_push(tdid))
+
             fresh_skip = (
                 any(
-                    t.has_push(did) and _push_active(t, did)
+                    _transport_push_verified(t, did) and _push_active(t, did)
                     for k in srcs & per_device.keys()
                     for t in per_device[k]
                 )
                 or (
                     bool(push_only_per_device)
                     and ("cloud_http" in srcs or "cloud_mqtt" in srcs)
-                    and any(t.has_push(did) and _push_active(t, did) for t in push_only_per_device)
+                    and any(_transport_push_verified(t, did) and _push_active(t, did) for t in push_only_per_device)
                 )
                 or (callable(fresh) and self._pushed_recently(fresh, did))
             )
@@ -3274,6 +3280,11 @@ class UniHomeRuntime:
                         dev = devs.get(parent_did)
                 if dev is not None and getattr(dev, "online", None) is None and getattr(dev, "last_seen", 0.0) == 0.0:
                     return True
+                if dev is None and not is_non_xiaomi and did not in (getattr(t, "_excluded", None) or ()):
+                    info_fn = getattr(getattr(self, "hub", None), "device", None)
+                    info = info_fn(did) if callable(info_fn) else None
+                    if info is not None and getattr(info, "ip", None) and getattr(info, "token", None):
+                        return True
             elif kind in ("central_mips", "gateway_root", "xiaomihub") and not is_non_xiaomi:
                 if getattr(t, "connected", True) is False:
                     return True

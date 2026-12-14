@@ -49,6 +49,12 @@ DOMAIN_TO_MATTER: dict[str, MatterClusterSpec] = {
         ("Thermostat", "TemperatureMeasurement"),
         "TemperatureSetting",
     ),
+    "water_heater": MatterClusterSpec(
+        0x050F,
+        "WaterHeater",
+        ("OnOff", "Thermostat", "WaterHeaterMode"),
+        "TemperatureControl/OnOff/Modes",
+    ),
     "cover": MatterClusterSpec(
         0x0202,
         "WindowCovering",
@@ -187,6 +193,7 @@ _COMPANION_SENSOR_CLUSTERS: dict[str, tuple[str, ...]] = {
 _PRIMARY_MERGE_PRIORITY: dict[str, int] = {
     "climate": 100,
     "light": 95,
+    "water_heater": 92,
     "cover": 90,
     "lock": 85,
     "fan": 80,

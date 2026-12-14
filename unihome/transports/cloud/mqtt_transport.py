@@ -96,6 +96,7 @@ class CloudMqttTransport(Transport):
         self._auth_retried_once = False
         self._last_token: str | None = None
         self._watched: set[str] = set()
+        self._pushed_dids: set[str] = set()
         self._pending_watch: set[str] = set()
         self._known_dids: set[str] = set(self._initial_dids)
         self._excluded: set[str] = set()
@@ -134,6 +135,10 @@ class CloudMqttTransport(Transport):
     def has_push(self, did: str) -> bool:
         return bool(self.health.connected and did in self._watched)
 
+    def has_verified_push(self, did: str) -> bool:
+        """Return True only when connected, watched, and at least one live push was observed."""
+        return bool(self.health.connected and did in self._watched and did in self._pushed_dids)
+
     def push_dids(self) -> set[str]:
         return set(self._watched)
 
@@ -165,6 +170,7 @@ class CloudMqttTransport(Transport):
         if hasattr(self.client, "reconnect"):
             self.client.reconnect = self._want_reconnect
         if was_running:
+            self._pushed_dids.clear()
             await self.client.stop()
             await self.client.start()
 
@@ -215,6 +221,7 @@ class CloudMqttTransport(Transport):
     def _on_disconnect(self, err: BaseException | None) -> None:
         was_connected = bool(self.health.connected)
         self.health.connected = False
+        self._pushed_dids.clear()
         # The client reconnects on its own with a bounded backoff. Until stop() the path is
         # trying, not idle (unless paused on dead refresh token awaiting reauth).
         self.health.state = "idle" if self._stopped else ("error" if self._auth_paused else "connecting")
@@ -320,6 +327,7 @@ class CloudMqttTransport(Transport):
         self._start_task = None
         await cancel_tasks(tasks, exclude_current=False)
         self._pending_watch.clear()
+        self._pushed_dids.clear()
         await self.client.stop()
         self.health.connected = False
         self.health.state = "idle"
@@ -394,6 +402,7 @@ class CloudMqttTransport(Transport):
     async def unwatch(self, did: str) -> None:
         self._known_dids.discard(did)
         self._pending_watch.discard(did)
+        self._pushed_dids.discard(did)
         if did in self._watched:
             self._watched.discard(did)
             await self._unsubscribe_topics(device_topics(did))
@@ -430,9 +439,12 @@ class CloudMqttTransport(Transport):
         except ValueError:
             _LOG.debug("cloud mqtt: undecodable payload on %s", topic)
             return
-        if not isinstance(msg, dict):
+        if kind == "state":
+            if not isinstance(msg, dict):
+                return
+            self._state(did, msg)
             return
-        params = msg.get("params", msg)
+        params = msg.get("params", msg) if isinstance(msg, dict) else msg
         try:
             if kind == "up" and parts[3] == "properties_changed":
                 siid = self._parse_int(parts[4]) if len(parts) >= 5 else None
@@ -442,8 +454,6 @@ class CloudMqttTransport(Transport):
                 siid = self._parse_int(parts[4]) if len(parts) >= 5 else None
                 eiid = self._parse_int(parts[5]) if len(parts) >= 6 else None
                 self._event(did, siid, eiid, params)
-            else:
-                self._state(did, msg)
         except (TypeError, ValueError, KeyError, OverflowError):   # OverflowError: ids of Infinity
             _LOG.debug("cloud mqtt: bad message on %s", topic)
 
@@ -470,6 +480,7 @@ class CloudMqttTransport(Transport):
     def _prop(self, did: str, siid: int | None, piid: int | None, params: Any) -> None:
         if siid is not None and piid is not None and params is not None and not isinstance(params, (dict, list)):
             if did not in self._excluded:
+                self._pushed_dids.add(did)
                 self.bus.publish(topics.PROP, PropValue(PropKey(did, siid, piid), params, source=self.kind))
             return
         items = params if isinstance(params, list) else (params,)
@@ -483,6 +494,7 @@ class CloudMqttTransport(Transport):
             if target is None:
                 continue
             item_did, item_siid, item_piid = target
+            self._pushed_dids.add(item_did)
             self.bus.publish(topics.PROP, PropValue(
                 PropKey(item_did, item_siid, item_piid),
                 item["value"], source=self.kind))
@@ -500,6 +512,7 @@ class CloudMqttTransport(Transport):
                 continue
             ev_did, ev_siid, ev_eiid = target
             args = item.get("arguments", item.get("args", []))
+            self._pushed_dids.add(ev_did)
             self.bus.publish(topics.EVENT, Event(
                 did=ev_did, siid=ev_siid, eiid=ev_eiid,
                 args=[a for a in args if isinstance(a, dict)] if isinstance(args, list) else [],

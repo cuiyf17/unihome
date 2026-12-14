@@ -2246,4 +2246,86 @@ try {
   }
 }
 
+// Multi-Ecosystem Curator & Room Mapping card smoke tests
+{
+  const EcoCur = await import(pathToFileURL(`${dir}/ecosystems-view.js`));
+  const curDraft = {
+    cur_tab: "homekit",
+    curator_rm: {
+      audit: {
+        counts: { areas: 2, unassigned: 1, redundant_areas: 1, area_mismatches: 0, name_mismatches: 1 },
+        unassigned_entities: [{ entity_id: "media_player.nest1", suggested_area_name: "餐厅" }],
+      },
+      rooms: [
+        { area_id: "can_ting", ha_name: "餐厅", homekit_room: "餐厅", google_room: "Dining Room", matter_room: "餐厅", recommended_google_en: "Dining Room", entity_count: 4, flags: ["bilingual_detected_in_google_devices"] },
+        { area_id: "wo_shi", ha_name: "<b>x</b>", homekit_room: "卧室", google_room: "卧室", matter_room: "卧室", recommended_google_en: "", entity_count: 0, flags: ["empty_area", "ambiguous_with_specific_bedrooms"] },
+      ],
+    },
+    curator_plan: {
+      ok: true,
+      target: "homekit",
+      before_count: 112,
+      after_count: 48,
+      diff: { kept: ["light.a"], added: ["water_heater.re_shui"], removed: ["switch.dup"] },
+      critical_power_items: [{ entity_id: "switch.fridge", name: "冰箱总电源" }],
+      device_class_warnings: [{ entity_id: "switch.plug1", name: "插座1" }],
+      switch_as_x_warnings: [{ entity_id: "switch.strip1", name: "客厅灯带" }],
+      three_way_overlaps: [],
+      items: [
+        { entity_id: "light.a", clean_name: "<b>x</b>灯", target_room: "餐厅", decision: "include", reason: "primary_control", flags: [] },
+        { entity_id: "switch.fridge", clean_name: "冰箱总电源", target_room: "厨房", decision: "exclude", reason: "critical_power_guard", flags: ["critical_power"] },
+      ],
+      yaml_preview: "homekit:\n  - name: HASS Bridge\n",
+      snapshots: [{ snapshot_id: "homekit_123", target: "homekit" }],
+    },
+  };
+  for (const lang of ["zh", "en"]) {
+    const html = EcoCur.renderEcosystems({
+      data: { esphome: { nodes: [] }, counts: {}, matter_bridge: { config: {}, pairing: {}, native_ha: {} } },
+      busy: new Set(), esc: P.esc, icon: P.icon, lang, espDraft: null, draft: curDraft, ecoTab: "bridge",
+    });
+    assert.match(html, /role="tablist"/);
+    assert.match(html, /role="tab"/);
+    assert.match(html, /aria-selected="true"/);
+    assert.match(html, /cur-table/);
+    assert.match(html, /cur-crit/);
+    assert.match(html, /data-fn="cur_gg_lang"/);
+    assert.match(html, /prefer_group/);
+    assert.match(html, /112 → 48 \/ 149/);
+    assert.doesNotMatch(html, /<b>x<\/b>/);
+    assert.doesNotMatch(html, /undefined|NaN|\[object /);
+  }
+  const fakePanel = { _s: { eco: {}, lazyDraft: { ecosystems: curDraft } }, _render() {} };
+  await EcoCur.handleAction({ fn: "cur_gg_lang", el: { value: "en" }, ds: {}, panel: fakePanel, WS: {} });
+  assert.equal(curDraft.cur_gg_lang, "en");
+  assert.equal(curDraft["cur_rm_can_ting_google_room"], "Dining Room");
+  await EcoCur.handleAction({ fn: "cur_gg_lang", el: { value: "zh" }, ds: {}, panel: fakePanel, WS: {} });
+  assert.equal(curDraft["cur_rm_can_ting_google_room"], "餐厅");
+
+  // Mesh pool disconnected official HA proxy shows one-click Enable button (mp_enable)
+  const poolDiscHtml = EcoCur.renderEcosystems({
+    data: {
+      counts: { esphome: 1, esphome_connected: 0, appliances: 0, ble: 0, cameras: 0 },
+      esphome: { nodes: [] },
+      mesh_pool: {
+        connected: false,
+        proxies: [{ proxy_id: "bt-proxy", name: "Bluetooth Proxy", host: "10.0.0.189", port: 6053, connected: false }],
+      },
+    },
+    busy: new Set(), esc: P.esc, icon: P.icon, lang: "zh", espDraft: null, draft: {}, ecoTab: "bridge",
+  });
+  assert.match(poolDiscHtml, /data-fn="mp_enable"/);
+  assert.match(poolDiscHtml, /启用代理/);
+
+  // Log filter handles both uppercase and lowercase levels cleanly
+  el._s.logLevel = "INFO";
+  el._s.logQ = "";
+  el._s.logs = [
+    { ts: 1, level: "DEBUG", logger: "u", msg: "drop" },
+    { ts: 2, level: "INFO", logger: "u", msg: "keep_upper" },
+    { ts: 3, level: "warning", logger: "u", msg: "keep_lower" },
+  ];
+  assert.deepEqual(el._fl().map((x) => x.msg), ["keep_upper", "keep_lower"]);
+}
+
 console.log("panel smoke ok");

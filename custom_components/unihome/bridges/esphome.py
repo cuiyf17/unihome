@@ -634,6 +634,18 @@ class UniHomeEspSwitch(_UniHomeEspEntity, SwitchEntity):
         super().__init__(bridge, node_id, mac, info, esp_kind)
         dc_cls = getattr(ha_switch, "SwitchDeviceClass", None)
         self._attr_device_class = _coerce_enum(dc_cls, getattr(info, "device_class", None))
+        obj_id = str(getattr(info, "object_id", "") or "").strip()
+        is_aux = bool(_AUX_SWITCH_RE.search(f"{obj_id} {self._attr_name}"))
+        if self._attr_entity_category is None and is_aux:
+            self._attr_entity_category = EntityCategory.CONFIG
+        elif self._attr_device_class is None and self._attr_entity_category is None and dc_cls is not None:
+            dinfo = _mgr_device_info(bridge.manager, node_id)
+            dev_txt = " ".join(
+                str(dinfo.get(k) or "")
+                for k in ("name", "friendly_name", "model", "project_name")
+            )
+            if _PLUG_HINT_RE.search(f"{dev_txt} {node_id} {self._attr_name}"):
+                self._attr_device_class = getattr(dc_cls, "OUTLET", None)
         self._attr_assumed_state = bool(getattr(info, "assumed_state", False))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -712,6 +724,9 @@ class UniHomeEspLight(_UniHomeEspEntity, LightEntity):
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
+        obj_id = str(getattr(info, "object_id", "") or "").strip()
+        if self._attr_entity_category is None and _AUX_LIGHT_RE.search(f"{obj_id} {self._attr_name}"):
+            self._attr_entity_category = EntityCategory.CONFIG
         modes = self._map_color_modes(getattr(info, "supported_color_modes", None) or [])
         self._attr_supported_color_modes = modes
         effects = [str(e) for e in (getattr(info, "effects", None) or []) if str(e)]

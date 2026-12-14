@@ -126,7 +126,33 @@ def decode_ble_event(
                       source=TransportKind.GATEWAY_ROOT)
             )
         else:
-            _LOG.debug("ble: unmapped object id %#06x on %s", eid, did)
+            from unihome.ble.objects import decode_object, event_args
+
+            readings = decode_object(eid, raw)
+            if not readings:
+                _LOG.debug("ble: unmapped object id %#06x on %s", eid, did)
+                continue
+            for r in readings:
+                s, i = r.spec_id
+                if r.kind == "prop":
+                    props.append(
+                        PropValue(
+                            key=PropKey(did=did, siid=s, piid=i),
+                            value=r.value,
+                            source=TransportKind.GATEWAY_ROOT,
+                            origin=_BLE_VIRTUAL_ORIGIN,
+                        )
+                    )
+                else:
+                    events.append(
+                        Event(
+                            did=did,
+                            siid=s,
+                            eiid=i,
+                            args=event_args(r.value, r.key),
+                            source=TransportKind.GATEWAY_ROOT,
+                        )
+                    )
     return props, events
 
 

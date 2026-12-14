@@ -216,6 +216,12 @@ _CONFIG_PROPS = frozenset({
     "hygiene-plus",
     "intensiv-zone",
     "fade-time",
+    "sleep-aid-mode",
+    "wake-up-mode",
+    "delay",
+    "focus-mode",
+    "holiday-mode",
+    "vacation-mode",
 })
 _CONFIG_PREFIXES = (
     "hand-pull",
@@ -319,6 +325,9 @@ def _default_entity_category(
     svc: SpecService, p: SpecProperty, *, p_norm: str | None = None
 ) -> str | None:
     """Return built-in default HA entity_category (config/diagnostic) for generic properties."""
+    explicit_cat = str(getattr(p, "entity_category", None) or "").strip().lower()
+    if explicit_cat in ("config", "diagnostic"):
+        return explicit_cat
     if p_norm is None:
         p_norm = _norm_dash(p.name)
     s_norm = _norm_dash(svc.name)
@@ -329,7 +338,7 @@ def _default_entity_category(
     if p.writable and (
         p_norm in _CONFIG_PROPS
         or p_norm.startswith(_CONFIG_PREFIXES)
-        or s_norm == "indicator-light"
+        or s_norm in ("indicator-light", "delay", "focus-mode")
     ):
         return "config"
     return None
@@ -865,18 +874,22 @@ class _Builder:
         p = self.take(svc, ent, "on", "on", "switch-status", "physical-controls-locked")
         if p is None or not (p.writable or p.readable or p.notifiable):
             return False
-        if svc.name == "outlet":
+        if svc.name in ("physical-controls-locked", "indicator-light") or p.name == "physical-controls-locked":
+            ent.options.setdefault("entity_category", "config")
+        elif svc.name == "outlet" or (
+            svc.name == "switch" and self.spec.urn.name in ("outlet", "plug", "power-strip")
+        ):
             ent.device_class = "outlet"
             ent.options["device_class"] = "outlet"
-        elif svc.name in ("physical-controls-locked", "indicator-light") or p.name == "physical-controls-locked":
-            ent.options.setdefault("entity_category", "config")
         return True
 
     def _p_light(self, svc: SpecService, ent: EntityDesc) -> bool:
         on = self.take(svc, ent, "on", "on")
         if on is None or not (on.writable or on.readable or on.notifiable):
             return False
-        if svc.name == "indicator-light":
+        if svc.name == "indicator-light" or self.spec.urn.name in (
+            "occupancy-sensor", "motion-sensor", "presence-sensor", "sensor"
+        ):
             ent.options.setdefault("entity_category", "config")
             ent.options.setdefault("settings_group", "device")
         b = self.take(svc, ent, "brightness", "brightness")

@@ -5,6 +5,20 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.5] - 2026-12-14
+
+### Added
+
+- **Multi-Ecosystem Smart Curator & Room Mapping (`HomeKit` / `Google · Gemini Home` / `Matter`)**: Added Layer 1 entity classification & `device_class` normalization (including safe `outlet` mapping for appliance power switches), Layer 2 device clustering with dry-run preview and non-destructive apply, unified bilingual room mapping table, and selectable light-group retention toggle.
+- **One-Click ESPHome BLE Mesh Proxy Enable**: Added the `enable_proxy` WebSocket action and UI button in the ESPHome BLE Mesh Proxy Pool, automatically inheriting `noise_psk`/`password` secrets from Home Assistant's official ESPHome config entries and activating the pool without manual credential re-entry.
+
+### Fixed
+
+- **`yeelink.bhf_light.v13` spec resolution & Wi-Fi state sync**: Honored `miot_customizes` `miot_type` overrides (`yeelink-v13:1`) in `SpecLoader`, waited briefly at boot for local `miio_lan` initialization before stale cloud fallback, kept polling fallback active until a verified live push (`has_verified_push`) arrives on `miio_lan` or `cloud_mqtt`, and decoded top-level JSON list/scalar payloads on `cloud_mqtt` `properties_changed` / `event_occured` topics.
+- **BLE Mesh occupancy (`linp.sensor_occupy`) & model-less MiBeacon v5 decoding**: Stopped UniHome's own `miio/command_ack` and RPC-result `miio/report` replies in `gateway_root/mqtt_bridge.py` from prematurely shutting down polling fallback, and added fallback MiBeacon v5 object decoding in `gateway_root/converters/ble.py` when model metadata is missing.
+- **Panel Logs tab empty display**: Emitted uppercase severity levels in `LogBuffer`, added case-insensitive level filtering in the panel frontend, and synced both `unihome` and `custom_components.unihome` logger levels during setup and live option updates.
+- **ESPHome BLE Mesh Proxy Pool status & coexistence**: Fixed dict-row proxy serialization in `_collect_proxies`, derived pool connected badge from live proxy connections, and preserved user-enabled proxies in `stack_adapter` when Home Assistant's official ESPHome integration is active.
+
 ## [0.4.4] - 2026-12-14
 
 ### Fixed

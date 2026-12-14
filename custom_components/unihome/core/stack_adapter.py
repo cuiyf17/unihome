@@ -206,13 +206,22 @@ def to_stack_options(
                     bt_proxies = ()
             else:
                 bt_proxies = ()
-            raw_proxies: list[Mapping[str, Any]] = list(esp_opt.get("proxies") or ()) + list(bt_proxies)
-            if not raw_proxies and not yaml_dir:
-                raw_proxies = list(esp_opt.get("nodes") or ())
+            configured_proxies: list[tuple[Mapping[str, Any], bool]] = [
+                (p, True) for p in (esp_opt.get("proxies") or ()) if isinstance(p, Mapping)
+            ]
+            auto_proxies: list[tuple[Mapping[str, Any], bool]] = [
+                (p, False) for p in bt_proxies if isinstance(p, Mapping)
+            ]
+            if not configured_proxies and not auto_proxies and not yaml_dir:
+                auto_proxies = [
+                    (p, False) for p in (esp_opt.get("nodes") or ()) if isinstance(p, Mapping)
+                ]
             proxies_out: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
-            for p in raw_proxies:
-                if not isinstance(p, Mapping) or p.get("enabled") is False or bool(p.get("official_active")):
+            for p, is_user_cfg in configured_proxies + auto_proxies:
+                if p.get("enabled") is False:
+                    continue
+                if not is_user_cfg and bool(p.get("official_active")):
                     continue
                 host = str(p.get("host") or "").strip()
                 if not host:

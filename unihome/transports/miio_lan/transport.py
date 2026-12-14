@@ -190,6 +190,7 @@ class _Dev:
     # LAN push subscription state
     subscribed: bool = False
     ever_subscribed: bool = False
+    uplink_seen: bool = False
     sub_ts: int = 0
     wildcard: bool = False
     sub_busy: bool = False
@@ -370,6 +371,13 @@ class MiioLanTransport(Transport):
             )
         return False
 
+    def has_verified_push(self, did: str) -> bool:
+        """Return True only when LAN subscription is active AND an uplink push was actually observed."""
+        dev = self._devs.get(did)
+        if dev is not None:
+            return bool(dev.subscribed and dev.uplink_seen and dev.online is not False)
+        return self.has_push(did)
+
     # ------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         if self._udp is not None:
@@ -419,6 +427,7 @@ class MiioLanTransport(Transport):
                 tasks.append(dev.map_task)
                 dev.map_task = None
             dev.subscribed = False
+            dev.uplink_seen = False
         await cancel_tasks(tasks, exclude_current=False)
         self._tasks.clear()
         if self._udp is not None:
@@ -729,6 +738,7 @@ class MiioLanTransport(Transport):
         for did, dev in list(self._devs.items()):
             if did in self._excluded:
                 dev.subscribed = False
+                dev.uplink_seen = False
                 if dev.ka_task is not None and not dev.ka_task.done():
                     dev.ka_task.cancel()
                 dev.ka_task = None
@@ -793,6 +803,7 @@ class MiioLanTransport(Transport):
         dev.dev_stamp = 0
         dev.stamp_base = 0.0
         dev.subscribed = False
+        dev.uplink_seen = False
         dev.sub_ts = 0
         dev.sub_unsupported = False
         dev.plain_hellos = 0
@@ -1121,6 +1132,7 @@ class MiioLanTransport(Transport):
             if dev.subscribed:
                 _LOG.debug("miio %s: LAN subscription lapsed, renewing", dev.info.did)
             dev.subscribed = False
+            dev.uplink_seen = False
             self._spawn(self._subscribe(dev))
 
     async def _subscribe(self, dev: _Dev) -> bool:
@@ -1185,10 +1197,14 @@ class MiioLanTransport(Transport):
             return
         props, events = PU.parse_uplink(dev.info.did, msg, self.kind)
         for pv in props:
+            if pv.key.did == dev.info.did:
+                dev.uplink_seen = True
             if pv.key.did in self._children:
                 self._children[pv.key.did].uplink_seen = True
             self.bus.publish(PROP, pv)
         for ev in events:
+            if ev.did == dev.info.did:
+                dev.uplink_seen = True
             if ev.did in self._children:
                 self._children[ev.did].uplink_seen = True
             self.bus.publish(EVENT, ev)
@@ -1264,6 +1280,7 @@ class MiioLanTransport(Transport):
                     _LOG.debug("miio %s: no keepalive answer; LAN push off until it returns", dev.info.did)
                 was_offline = dev.online is False
                 dev.subscribed = False
+                dev.uplink_seen = False
                 if dev.last_seen == 0.0:
                     dev.dead_until = max(dev.dead_until, now + 300.0)
                     dev.fails = max(dev.fails, self.offline_after)

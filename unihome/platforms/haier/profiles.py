@@ -145,7 +145,7 @@ LHPA200_PROFILE = HaierProfile(
             device_class="energy",
             cloud_key="energySaved",
         ),
-        HaierAttrSpec("dual_heater", "双源速热", "switch", writable=True, cloud_key="dualHeaterMode"),
+        HaierAttrSpec("dual_heater", "双源速热", "switch", writable=True, cloud_key="dualHeaterMode", entity_category="config"),
         HaierAttrSpec(
             "odd_hot_water",
             "剩余热水量",
@@ -162,7 +162,7 @@ LHPA200_PROFILE = HaierProfile(
             value_map=(("1", "保温"), ("2", "加热")),
         ),
         # Cloud digital-model reservation, limit, and clock attributes (piids 15..31).
-        HaierAttrSpec("resn1_running", "预约1启停", "switch", writable=True, cloud_key="resn1RunningStatus"),
+        HaierAttrSpec("resn1_running", "预约1启停", "switch", writable=True, cloud_key="resn1RunningStatus", entity_category="config"),
         HaierAttrSpec(
             "resn1_cycle",
             "预约1循环",
@@ -207,7 +207,7 @@ LHPA200_PROFILE = HaierProfile(
             int_value=True,
         ),
         HaierAttrSpec("resn1_result", "预约1执行结果", "binary_sensor", cloud_key="resn1Result"),
-        HaierAttrSpec("resn2_running", "预约2启停", "switch", writable=True, cloud_key="resn2RunningStatus"),
+        HaierAttrSpec("resn2_running", "预约2启停", "switch", writable=True, cloud_key="resn2RunningStatus", entity_category="config"),
         HaierAttrSpec(
             "resn2_cycle",
             "预约2循环",

@@ -9,12 +9,9 @@ from collections.abc import Iterable, Mapping, Sequence
 import logging
 from typing import Any
 
-from unihome.platforms.matter_bridge import BridgeFilter, build_filter_preview
-
 from .._util import iter_device_entries, iter_entity_entries
 from .matter_bridge import (
     _area_name_map,
-    _collect_ha_entities,
     _entity_category_str,
     matter_bridge_manager,
     matter_bridge_summary,
@@ -376,56 +373,36 @@ def detect_cross_bridge_overlaps(
     matter_bridge_summary: Mapping[str, Any] | None = None,
     *,
     matter_entity_ids: Iterable[str] | None = None,
+    google_entity_ids: Iterable[str] | None = None,
+    exposure: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect duplicate Apple Home / Matter entity exposure across HomeKit & Matter bridges."""
-    hk_by_eid: dict[str, list[str]] = {}
-    for br in homekit_bridges:
-        label = f"homekit:{br.get('title') or br.get('entry_id') or 'bridge'}"
-        for eid in br.get("entity_ids") or ():
-            s = str(eid or "").strip()
-            if s:
-                hk_by_eid.setdefault(s, []).append(label)
+    """Detect duplicate Apple Home / Google Home / Matter entity tiles across bridges."""
+    from .curator.matter_adapter import detect_three_way_overlaps, resolve_matter_exposed_eids
 
-    mb_eids: set[str] = set()
+    mb_eids: set[str]
     if matter_entity_ids is not None:
         mb_eids = {str(x).strip() for x in matter_entity_ids if str(x).strip()}
-    elif isinstance(matter_bridge_summary, Mapping):
-        mb_cfg = matter_bridge_summary.get("config")
-        if isinstance(mb_cfg, Mapping) and mb_cfg.get("enabled"):
-            flt = BridgeFilter.from_mapping(mb_cfg.get("filter") if isinstance(mb_cfg.get("filter"), Mapping) else None)
-            snaps = _collect_ha_entities(hass, flt)
-            preview = build_filter_preview(snaps, flt, sample_limit=2000)
-            for ep in preview.get("endpoints") or ():
-                eid = str(ep.get("entity_id") or "").strip()
-                if eid:
-                    mb_eids.add(eid)
+    else:
+        mb_eids = resolve_matter_exposed_eids(hass, matter_summary=matter_bridge_summary)
 
-    states_mgr = getattr(hass, "states", None) if hass is not None else None
-    overlaps: list[dict[str, Any]] = []
-    for eid in sorted(hk_by_eid):
-        sources = list(hk_by_eid[eid])
-        in_matter = eid in mb_eids
-        if in_matter:
-            sources.append("matter_bridge")
-        if not in_matter and len(hk_by_eid[eid]) <= 1:
-            continue
-        st = states_mgr.get(eid) if states_mgr is not None and hasattr(states_mgr, "get") else None
-        attrs = getattr(st, "attributes", None) if st is not None else None
-        name = str(attrs.get("friendly_name") or eid) if isinstance(attrs, Mapping) else eid
-        overlaps.append(
-            {
-                "entity_id": eid,
-                "name": name,
-                "domain": eid.split(".", 1)[0] if "." in eid else "",
-                "bridges": sources,
-                "warning": (
-                    "duplicate_apple_home_tile"
-                    if in_matter
-                    else "duplicate_homekit_bridge_tile"
-                ),
-            }
-        )
-    return overlaps
+    ga_eids: set[str]
+    if google_entity_ids is not None:
+        ga_eids = {str(x).strip() for x in google_entity_ids if str(x).strip()}
+    elif isinstance(exposure, Mapping):
+        ga_eids = {
+            str(x).strip()
+            for x in ((exposure.get("assistants") or {}).get("cloud.google_assistant", {}).get("entity_ids") or ())
+            if str(x).strip()
+        }
+    else:
+        ga_eids = set()
+
+    return detect_three_way_overlaps(
+        hass,
+        homekit_bridges=homekit_bridges,
+        google_eids=ga_eids,
+        matter_eids=mb_eids,
+    )
 
 
 def _entity_area_lookup(hass: Any) -> tuple[dict[str, str], dict[str, str]]:
@@ -667,11 +644,14 @@ def bridges_summary(
 
 
 async def async_bridge_overview(hass: Any, entry: Any = None) -> dict[str, Any]:
-    """Return full bridge overview: HomeKit Bridges, Matter Bridge, HA Exposure, and Overlaps."""
+    """Return full bridge overview: HomeKit Bridges, Matter Bridge, HA Exposure, Overlaps, and Drift."""
+    from .curator import compute_bridge_drift
+
     hk_bridges = inspect_homekit_bridges(hass)
     mb_summary = await matter_bridge_manager(hass, entry).async_summary(include_pairing_svg=True)
     exposure = inspect_native_exposure(hass)
-    overlaps = detect_cross_bridge_overlaps(hass, hk_bridges, mb_summary)
+    overlaps = detect_cross_bridge_overlaps(hass, hk_bridges, mb_summary, exposure=exposure)
+    drift = compute_bridge_drift(hass, hk_bridges, entry=entry)
     return {
         "homekit": {
             "count": len(hk_bridges),
@@ -684,6 +664,9 @@ async def async_bridge_overview(hass: Any, entry: Any = None) -> dict[str, Any]:
         "exposure": exposure,
         "overlaps": overlaps,
         "overlap_count": len(overlaps),
+        "stale_in_filter": drift["stale_in_filter"],
+        "new_recommended": drift["new_recommended"],
+        "room_hygiene_summary": drift["room_hygiene_counts"],
     }
 
 

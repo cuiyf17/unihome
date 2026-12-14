@@ -39,6 +39,19 @@ NUMERIC_FORMATS = INT_FORMATS | {"float"}
 _SCALAR = (bool, int, float, str)      # what a value-list ``value`` may be
 
 
+def _hint_miot_type(model: str | None) -> str | None:
+    """Return explicit ``miot_type`` URN override from bundled customizes when present."""
+    if not model:
+        return None
+    with contextlib.suppress(Exception):
+        from unihome.core.customizes.hints import device_hints
+
+        mt = getattr(device_hints(None, str(model)), "miot_type", None)
+        if isinstance(mt, str) and mt.strip():
+            return mt.strip()
+    return None
+
+
 class SpecError(Exception):
     """Spec document is malformed or could not be loaded."""
 
@@ -137,6 +150,7 @@ class SpecProperty(_PropListCache):
     service_name: str = ""
     transform: dict[str, Any] | None = None     # read-side value fix from a spec patch
     icon: str | None = None
+    entity_category: str | None = None
 
     @property
     def name(self) -> str:
@@ -565,6 +579,12 @@ def _parse_property(siid: int, sname: str, d: dict[str, Any], *, dev_urn_raw: st
     unit = None if unit in ("none", "") or not isinstance(unit, str) else sys.intern(unit)
     raw_icon = d.get("x-unihome-icon")
     icon = sys.intern(raw_icon.strip()) if isinstance(raw_icon, str) and raw_icon.strip() else None
+    raw_cat = d.get("x-unihome-entity-category")
+    ent_cat: str | None = None
+    if isinstance(raw_cat, str):
+        cat_clean = raw_cat.strip().lower()
+        if cat_clean in ("config", "diagnostic"):
+            ent_cat = sys.intern(cat_clean)
     raw_access = _seq(d.get("access"), "access")
     if raw_access:
         access_tup = tuple(sys.intern(a) if type(a) is str else str(a) for a in raw_access)
@@ -592,6 +612,7 @@ def _parse_property(siid: int, sname: str, d: dict[str, Any], *, dev_urn_raw: st
         service_name=sname,
         transform=dict(raw_transform) if isinstance(raw_transform, dict) else None,
         icon=icon,
+        entity_category=ent_cat,
     )
 
 
@@ -838,6 +859,12 @@ class SpecLoader:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         urn = self._model_urn.get(model)
+        if urn and urn in self._specs:
+            return urn
+        override_urn = _hint_miot_type(model)
+        if override_urn:
+            self._model_urn[model] = override_urn
+            return override_urn
         if urn:
             return urn
 
@@ -887,7 +914,18 @@ class SpecLoader:
             spec = self._specs.get(urn)
             if spec is not None:
                 return spec
-            return await self.get(urn)
+        if model:
+            cached_urn = self._model_urn.get(model)
+            if cached_urn:
+                spec = self._specs.get(cached_urn)
+                if spec is not None:
+                    return spec
+        target_urn = _hint_miot_type(model) or urn
+        if target_urn:
+            spec = self._specs.get(target_urn)
+            if spec is not None:
+                return spec
+            return await self.get(target_urn)
         if model:
             return await self.get_by_model(model)
         raise SpecError("need urn or model")

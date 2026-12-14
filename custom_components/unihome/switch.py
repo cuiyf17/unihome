@@ -6,7 +6,7 @@ from typing import Any
 
 from homeassistant.components import switch as ha_switch
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.const import STATE_ON
+from homeassistant.const import STATE_ON, EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from unihome.core.values import safe_bool
@@ -56,6 +56,7 @@ class UniHomeG2hIrSwitch(SwitchEntity):
     _attr_has_entity_name = True
     _attr_should_poll = False
     _attr_icon = "mdi:led-on"
+    _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(self, rt: Any, source_id: str, cfg: Mapping[str, Any]) -> None:
         self.rt = rt

@@ -33,6 +33,8 @@ WS_COMMANDS = {
     "unihome/central_host_save", "unihome/central_host_clear",
     "unihome/ecosystems", "unihome/ecosystem_action", "unihome/esphome_action",
     "unihome/bridge_overview", "unihome/homekit_action", "unihome/expose_apply",
+    "unihome/room_mapping_get", "unihome/room_mapping_set", "unihome/ecosystem_curate_plan",
+    "unihome/ecosystem_curate_apply", "unihome/ecosystem_curate_rollback",
     "unihome/sgcc_status", "unihome/sgcc_save", "unihome/sgcc_sync",
     "unihome/csg_qr_start", "unihome/csg_qr_poll", "unihome/csg_sms_send", "unihome/csg_sms_login",
     "unihome/haier_probe", "unihome/haier_save",

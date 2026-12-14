@@ -955,7 +955,7 @@ class MqttBridge:
                 if pv.key.did in self._excluded or pv.key.did.startswith("lumi."):
                     continue
                 seen_keys.add((pv.key.did, pv.key.siid, pv.key.piid))
-                self._emit_prop(pv)
+                self._emit_prop(pv, from_push=False)
             acks = mgl03_conv.decode_miio_write_acks(data, default_did=gw_did)
             raw_code: int | None = None
             if isinstance(data, dict):
@@ -976,7 +976,7 @@ class MqttBridge:
                             value=None,
                             code=miss_code,
                             source=TransportKind.GATEWAY_ROOT,
-                        ))
+                        ), from_push=False)
             if not acks and not is_read and raw_code is not None:
                 acks = [(d, s, p, raw_code) for d, s, p in self.pending_miio_targets.get(req_id, ())]
             elif not is_read and isinstance(data, dict) and isinstance(data.get("result"), list):
@@ -1029,7 +1029,7 @@ class MqttBridge:
                 continue
             if is_rpc_result and pv.key.did.startswith("lumi."):
                 continue
-            self._emit_prop(pv)
+            self._emit_prop(pv, from_push=not is_rpc_result)
         for ev in mgl03_conv.decode_miio_events(raw_obj, default_did=gw_did, known_dids=self.devices):
             self._emit_event(ev, channel="miio")
 
@@ -1050,7 +1050,7 @@ class MqttBridge:
             dev.online = False
             self._emit_avail(did, False)
 
-    def _emit_prop(self, pv: PropValue) -> None:
+    def _emit_prop(self, pv: PropValue, *, from_push: bool = True) -> None:
         if pv.key.did in self._excluded:
             return
         tup = (pv.key.did, pv.key.siid, pv.key.piid)
@@ -1069,7 +1069,7 @@ class MqttBridge:
                         self.cache.pop(k, None)
                         self.cache_ts.pop(k, None)
         self._touch(pv.key.did)
-        if pv.code == 0 and (pv.key.did in self.devices or len(self.devices) < 4096):
+        if from_push and pv.code == 0 and (pv.key.did in self.devices or len(self.devices) < 4096):
             self.prop_pushed.add(pv.key.did)
         if pv.origin is None:
             pv.origin = self.instance_id

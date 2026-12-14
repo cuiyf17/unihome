@@ -33,9 +33,10 @@ from .gateway import (
 )
 from .ecosystems import (
     BRIDGE_COMMANDS, CSG_COMMANDS, ws_bridge_overview, ws_csg_qr_poll, ws_csg_qr_start,
-    ws_csg_sms_login, ws_csg_sms_send, ws_ecosystem_action, ws_ecosystems, ws_esphome_action,
-    ws_expose_apply, ws_haier_probe, ws_haier_save, ws_homekit_action, ws_sgcc_save,
-    ws_sgcc_status, ws_sgcc_sync,
+    ws_csg_sms_login, ws_csg_sms_send, ws_ecosystem_action, ws_ecosystem_curate_apply,
+    ws_ecosystem_curate_plan, ws_ecosystem_curate_rollback, ws_ecosystems, ws_esphome_action,
+    ws_expose_apply, ws_haier_probe, ws_haier_save, ws_homekit_action, ws_room_mapping_get,
+    ws_room_mapping_set, ws_sgcc_save, ws_sgcc_status, ws_sgcc_sync,
 )
 from .migration import (
     ws_migration_apply, ws_migration_backup, ws_migration_backups, ws_migration_delete,
@@ -81,6 +82,9 @@ __all__ = [
     "ws_devices",
     "ws_display_set",
     "ws_ecosystem_action",
+    "ws_ecosystem_curate_apply",
+    "ws_ecosystem_curate_plan",
+    "ws_ecosystem_curate_rollback",
     "ws_ecosystems",
     "ws_esphome_action",
     "ws_expose_apply",
@@ -103,6 +107,8 @@ __all__ = [
     "ws_migration_restore",
     "ws_migration_scan",
     "ws_path_set",
+    "ws_room_mapping_get",
+    "ws_room_mapping_set",
     "ws_root_attach",
     "ws_root_detect",
     "ws_root_execute",

@@ -149,7 +149,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         sanitize_stored_lan_brands(hass, entry)
     options = merged_options(dict(entry.options))
     options[CONF_MODE] = entry.data.get(CONF_MODE, MODE_LOCAL)
-    logging.getLogger("unihome").setLevel(str(options["log_level"]).upper())
+    _apply_log_level(options["log_level"])
 
     account = (data.get(INJECT_ACCOUNT) or _account)(hass, entry)
     rt: UniHomeRuntime | None = None
@@ -317,6 +317,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         raise
 
 
+def _apply_log_level(level: Any) -> None:
+    lvl = str(level or "warning").strip().upper()
+    for name in ("unihome", "custom_components.unihome"):
+        logging.getLogger(name).setLevel(lvl)
+
+
 def _attached_ai(rt: Any) -> Any:
     """Return already-attached AiManager without triggering lazy ``rt.ai`` creation."""
     if isinstance(getattr(type(rt), "attached_ai", None), property):
@@ -395,6 +401,8 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
     rt: UniHomeRuntime = entry.runtime_data  # type: ignore[assignment]
     cur_opts = dict(entry.options)
     prev_opts, rt.applied_options = rt.applied_options, cur_opts
+    if cur_opts.get("log_level") != prev_opts.get("log_level"):
+        _apply_log_level(cur_opts.get("log_level", "warning"))
     if (prev_opts.get("ble_bindkeys") or prev_opts.get("bindkeys")) != (
         cur_opts.get("ble_bindkeys") or cur_opts.get("bindkeys")
     ):
