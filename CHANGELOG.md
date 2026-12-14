@@ -5,6 +5,17 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.7] - 2026-12-14
+
+### Added
+
+- **Fast Occupancy Polling Lane (`FAST_OCCUPANCY_POLL_S = 5.0`)**: Added a dedicated 5-second fast sync lane in `UniHomeRuntime` exclusively for unpushed mains-powered occupancy sensors (e.g., `linp.sensor_occupy.hb01`), polling only the primary occupancy property (`(2, 1)`), strictly excluding battery/sleepy sensors, and automatically yielding back to normal cadence as soon as any push transport (`cloud_mqtt`, `gateway_root`, or `esphome_mesh`) delivers live updates.
+
+### Fixed
+
+- **Rooted Gateway Active Mesh Read & Top-Level `did` Decoding (Hassbian #315)**: Enabled bounded active MIoT `get_properties` queries over `miio/command` on `gateway_root` for mains-powered BLE Mesh devices (when pinned, sole-path, or on cloud fallback) with a 1.0s polled cache TTL, 120s silent-gateway cooldown without RTT poisoning, and top-level `data["did"]` fallback across `mgl03.py` decoders.
+- **Multi-Ecosystem Smart Curator UI Polish**: Refined `ecosystems-view.js` with a compact 2-column unassigned room grid, corrected `名称/区域错位` backend key bindings (`assigned_area_name` / `name_mentions_area_name` / `name_mentions_area_id`), uniform HA room card heights, bounded Step 1 Setup Sheet list, and fixed-layout Step 2 entity table eliminating horizontal overflow.
+
 ## [0.4.6] - 2026-12-14
 
 ### Added

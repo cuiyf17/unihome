@@ -90,11 +90,19 @@ def mgl03_entities() -> list[EntityDesc]:
     ]
 
 
+def _top_did(data: Mapping[str, Any]) -> str:
+    raw = data.get("did")
+    if raw in (None, "") or isinstance(raw, (bool, list, dict)):
+        return ""
+    return str(raw).strip()
+
+
 def decode_miio_props(payload: bytes | str | dict[str, Any], *, default_did: str | None = None) -> list[PropValue]:
     """Decode ``miio/report`` MIoT ``properties_changed`` or ``result`` frames."""
     data = payload if isinstance(payload, dict) else loads_object(payload)
     if not isinstance(data, dict):
         return []
+    top_did = _top_did(data)
 
     rows: list[Any] = []
     is_result = False
@@ -111,7 +119,7 @@ def decode_miio_props(payload: bytes | str | dict[str, Any], *, default_did: str
     for item in rows:
         if not isinstance(item, dict) or "siid" not in item or "piid" not in item:
             continue
-        did = str(item.get("did") or default_did or "").strip()
+        did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
         try:
@@ -139,11 +147,12 @@ def decode_miio_write_acks(
     data = payload if isinstance(payload, dict) else loads_object(payload)
     if not isinstance(data, dict) or not isinstance(data.get("result"), list):
         return []
+    top_did = _top_did(data)
     out: list[tuple[str, int, int, int]] = []
     for item in data["result"]:
         if not isinstance(item, dict) or "siid" not in item or "piid" not in item or "value" in item:
             continue
-        did = str(item.get("did") or default_did or "").strip()
+        did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
         try:
@@ -192,13 +201,14 @@ def decode_miio_events(
         )]
     if method not in ("event_occured", "event_occurred"):
         return []
+    top_did = _top_did(data)
     raw_params = data.get("params")
     items = raw_params if isinstance(raw_params, list) else ([raw_params] if isinstance(raw_params, dict) else [])
     out: list[Event] = []
     for item in items:
         if not isinstance(item, dict) or "siid" not in item or "eiid" not in item:
             continue
-        did = str(item.get("did") or default_did or "").strip()
+        did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
         try:

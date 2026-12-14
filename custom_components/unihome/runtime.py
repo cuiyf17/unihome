@@ -36,6 +36,30 @@ from .core.supervisor import ISSUE_LOGIN, Supervisor
 HISTORY = 60                 # latency samples kept per path (panel sparkline)
 SAMPLE_S = 10.0              # how often a latency sample is taken while the panel is open
 HEAVY_PROP_TTL_S = 300.0     # min refresh interval (s) for cached heavy router/diagnostic props
+FAST_OCCUPANCY_POLL_S = 5.0  # fast sync cadence (s) for unpushed mains-powered occupancy sensors
+_MAINS_OCCUPANCY_MODELS = frozenset({
+    "linp.sensor_occupy.hb01",
+    "linp.sensor_occupy.es4b",
+    "yeelink.sensor_occupy.a",
+    "ainice.sensor_occupy.rd",
+    "izq.sensor_occupy.24",
+    "izq.sensor_occupy.24n",
+    "090615.sensor_occupy.mw",
+    "090615.sensor_occupy.xw",
+    "rhj.sensor_occupy.l730a",
+    "lumi.motion.ac01",
+    "lumi.sensor_occupy.agl1",
+    "lumi.sensor_occupy.acn01",
+})
+_OCCUPANCY_PROP_NAMES = frozenset({
+    "occupancy-status",
+    "presence-status",
+    "occupancy",
+    "motion-state",
+})
+_MAINS_OCCUPANCY_FALLBACK_KEY: dict[str, tuple[int, int]] = {
+    "ainice.sensor_occupy.rd": (3, 4),
+}
 _ROUTER_HEAVY_PROPS = frozenset({(2, 20), (2, 24)})
 LOCAL_KINDS = frozenset({"xiaomihub", "gateway_root", "central_mips", "miio_lan", "esphome_mesh", "ble"})
 _MIGRATION_SOURCE_DOMAINS = frozenset({"xiaomi_home", "xiaomi_miot", "xiaomi_gateway3"})
@@ -461,6 +485,7 @@ class UniHomeRuntime:
         self._poll_task: asyncio.Task | None = None
         self._poll_interval: int = 0
         self._poll_backoff: dict[str, tuple[int, float]] = {}
+        self._fast_occ_backoff: dict[str, tuple[int, float]] = {}
         self.manager = EntityManager(self)
         self._scene_adder: Callable[[list[Any]], None] | None = None
         self._scene_entities: dict[str, Any] = {}
@@ -1131,19 +1156,57 @@ class UniHomeRuntime:
                 else:
                     self._poll_task = asyncio.create_task(self._poll_loop(interval))
 
+    def _restart_polling(self) -> None:
+        task, self._poll_task = self._poll_task, None
+        if task is not None and not task.done():
+            task.cancel()
+        if not getattr(self, "_stopped", False):
+            self.start_polling()
+
     async def _poll_loop(self, interval: int) -> None:
         while not getattr(self, "_stopped", False):
-            await asyncio.sleep(interval * random.uniform(0.9, 1.1))
+            full_wait = interval * random.uniform(0.9, 1.1)
+            if interval <= FAST_OCCUPANCY_POLL_S or not self._has_fast_occupancy_targets():
+                await asyncio.sleep(full_wait)
+            else:
+                remaining = full_wait
+                while remaining > 0.0 and not getattr(self, "_stopped", False):
+                    if not self._has_fast_occupancy_targets():
+                        await asyncio.sleep(remaining)
+                        break
+                    step = min(remaining, FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1))
+                    await asyncio.sleep(step)
+                    remaining -= step
+                    if getattr(self, "_stopped", False):
+                        break
+                    if remaining > 1.0:
+                        await self.async_poll_fast_occupancy_once()
             if getattr(self, "_stopped", False):
                 break
             await self.async_poll_once()
 
-    async def async_poll_once(self) -> int:
+    def _poll_transport_context(
+        self,
+    ) -> tuple[
+        list[Any],
+        dict[str, list[Any]],
+        list[Any],
+        list[Any],
+        Any,
+        Callable[[Any, str], bool],
+        Callable[[str, set[str]], bool],
+        Callable[[str], bool],
+        Callable[[str], bool],
+        Callable[[str], bool],
+        bool,
+    ]:
         wide_push: list[Any] = []
-        per_device: dict[str, list[Any]] = {}  # kind -> transports with per-device push (miio LAN sub)
+        per_device: dict[str, list[Any]] = {}
         push_only_per_device: list[Any] = []
         local_transports: list[Any] = []
-        for t in self.stack.transports:
+        stack = getattr(self, "stack", None)
+        transports = getattr(stack, "transports", ()) if stack is not None else ()
+        for t in transports or ():
             kind = sa.kind_str(t.kind)
             if kind in LOCAL_KINDS:
                 local_transports.append(t)
@@ -1159,7 +1222,7 @@ class UniHomeRuntime:
             else:
                 wide_push.append(t)
 
-        router = getattr(self.stack, "router", None)
+        router = getattr(stack, "router", None) if stack is not None else None
         is_push_active = getattr(router, "is_push_active_for", None)
 
         def _push_active(t: Any, did: str) -> bool:
@@ -1212,6 +1275,261 @@ class UniHomeRuntime:
                 for t in (*local_transports, *(t for ts in per_device.values() for t in ts))
             )
 
+        def _has_active_mesh_reader(did: str) -> bool:
+            for t in local_transports:
+                if not getattr(t, "supports_active_mesh_read", False):
+                    continue
+                if not _push_active(t, did):
+                    continue
+                with contextlib.suppress(Exception):
+                    if t.can_reach(did):
+                        return True
+            return False
+
+        poll_only_if_no_local = False
+        opt_fn = getattr(self, "option", None)
+        if callable(opt_fn):
+            try:
+                poll_only_if_no_local = bool(opt_fn("poll_only_if_no_local", False))
+            except AttributeError:
+                poll_only_if_no_local = False
+
+        return (
+            wide_push,
+            per_device,
+            push_only_per_device,
+            local_transports,
+            router,
+            _push_active,
+            _wide_push_covers,
+            _has_active_local_read_reach,
+            _is_push_only_local,
+            _has_active_mesh_reader,
+            poll_only_if_no_local,
+        )
+
+    def _fast_occupancy_plan(self) -> list[tuple[str, list[Any]]]:
+        """Return ``[(did, [occupancy PropKey, ...])]`` for unpushed mains-powered occupancy sensors."""
+        hub = getattr(self, "hub", None)
+        stack = getattr(self, "stack", None)
+        if hub is None or stack is None:
+            return []
+        devices_map = getattr(hub, "devices", None)
+        if not isinstance(devices_map, Mapping) or not devices_map:
+            return []
+        get_sources = getattr(hub, "sources_view", None)
+        if not callable(get_sources):
+            get_sources = getattr(hub, "sources", None)
+        if not callable(get_sources):
+            return []
+        spec_for = getattr(hub, "spec_for", None)
+        excluded = getattr(self, "excluded", ()) or ()
+        (
+            _wide_push,
+            per_device,
+            push_only_per_device,
+            _local_transports,
+            router,
+            _push_active,
+            _wide_push_covers,
+            _has_active_local_read_reach,
+            _is_push_only_local,
+            _has_active_mesh_reader,
+            poll_only_if_no_local,
+        ) = self._poll_transport_context()
+        pins_map = getattr(router, "_pins", None) if router is not None else None
+        backoff_map = getattr(self, "_fast_occ_backoff", None)
+        now = time.monotonic()
+
+        from unihome.core.types import PropKey
+
+        def _key_pushed(tdid: str, k: Any, tsrcs: set[str], tpin: Any) -> bool:
+            siid, piid = k.siid, k.piid
+            for src_kind in tsrcs & per_device.keys():
+                for t in per_device[src_kind]:
+                    if not _push_active(t, tdid):
+                        continue
+                    has_pk = getattr(t, "has_pushed_key", None)
+                    if callable(has_pk):
+                        if has_pk(tdid, siid, piid):
+                            return True
+                    else:
+                        has_vp = getattr(t, "has_verified_push", None)
+                        if callable(has_vp):
+                            if has_vp(tdid):
+                                return True
+                        elif t.has_push(tdid):
+                            return True
+            if ("cloud_http" in tsrcs or "cloud_mqtt" in tsrcs) and tpin in (None, "cloud_http", "cloud_mqtt"):
+                for t in push_only_per_device:
+                    has_pk = getattr(t, "has_pushed_key", None)
+                    if callable(has_pk):
+                        if has_pk(tdid, siid, piid):
+                            return True
+                    else:
+                        has_vp = getattr(t, "has_verified_push", None)
+                        if callable(has_vp) and has_vp(tdid):
+                            return True
+            return False
+
+        plan: list[tuple[str, list[Any]]] = []
+        for did, info in list(devices_map.items()):
+            raw_srcs = get_sources(did)
+            if not raw_srcs or did in excluded or did.startswith("blt.") or info is None:
+                continue
+            if _is_sleepy_or_passive_device(hub, did, info):
+                continue
+            proto = str(getattr(info, "protocol", "") or "").strip().lower()
+            if proto in ("ble", "bt"):
+                continue
+            model_low = str(getattr(info, "model", "") or "").strip().lower()
+            spec = spec_for(did) if callable(spec_for) else None
+            svc_names: set[str] = set()
+            if spec is not None:
+                services = getattr(spec, "services", None)
+                if isinstance(services, Mapping):
+                    svc_names = {
+                        str(getattr(s, "name", "") or "").lower()
+                        for s in services.values()
+                    }
+                if "battery" in svc_names:
+                    continue
+                if any(
+                    str(getattr(getattr(p, "urn", None), "name", "") or "").lower() == "battery-level"
+                    for p in spec.iter_props()
+                ):
+                    continue
+            is_mains_occ = model_low in _MAINS_OCCUPANCY_MODELS or (
+                spec is not None
+                and "occupancy-sensor" in svc_names
+                and proto in ("mesh", "ble_mesh", "wifi", "zigbee")
+            )
+            if not is_mains_occ:
+                continue
+            if isinstance(backoff_map, Mapping):
+                bo = backoff_map.get(did)
+                if bo is not None and now < bo[1]:
+                    continue
+            srcs = {sa.kind_str(s) for s in raw_srcs}
+            if _wide_push_covers(did, srcs):
+                continue
+            if poll_only_if_no_local and _has_active_local_read_reach(did) and not _is_push_only_local(did):
+                continue
+
+            occ_keys: list[Any] = []
+            if spec is not None:
+                pairs = sorted(
+                    {
+                        (int(p.siid), int(p.piid))
+                        for p in spec.iter_props()
+                        if p.readable
+                        and (
+                            str(getattr(getattr(p, "urn", None), "name", "") or "").lower() in _OCCUPANCY_PROP_NAMES
+                            or str(getattr(p, "name", "") or "").lower() in _OCCUPANCY_PROP_NAMES
+                        )
+                    }
+                )
+                occ_keys = [PropKey(did, s, p) for s, p in pairs]
+            if not occ_keys and model_low in _MAINS_OCCUPANCY_MODELS:
+                fs, fp = _MAINS_OCCUPANCY_FALLBACK_KEY.get(model_low, (2, 1))
+                occ_keys = [PropKey(did, fs, fp)]
+            if not occ_keys:
+                continue
+
+            pin = pins_map.get(did) if isinstance(pins_map, Mapping) else None
+            missing_keys = [k for k in occ_keys if not _key_pushed(did, k, srcs, pin)]
+            if missing_keys:
+                plan.append((did, missing_keys))
+        return plan
+
+    def _has_fast_occupancy_targets(self) -> bool:
+        return bool(self._fast_occupancy_plan())
+
+    async def async_poll_fast_occupancy_once(self) -> int:
+        plan = self._fast_occupancy_plan()
+        if not plan:
+            return 0
+        fast_bo = getattr(self, "_fast_occ_backoff", None)
+        if fast_bo is None:
+            fast_bo = self._fast_occ_backoff = {}
+
+        def _back_off(did: str) -> None:
+            prev = fast_bo.get(did)
+            fails = (prev[0] if prev is not None else 0) + 1
+            delay = min(300.0, 10.0 * (2 ** min(fails - 1, 5)))
+            fast_bo[did] = (fails, time.monotonic() + delay)
+
+        def _notify_ok(did: str, pvs: Iterable[Any]) -> bool:
+            pairs = list(dict.fromkeys(
+                (pv.key.siid, pv.key.piid)
+                for pv in pvs
+                if getattr(pv, "code", -1) == 0 and getattr(pv, "key", None) is not None
+            ))
+            if not pairs:
+                return False
+            fast_bo.pop(did, None)
+            try:
+                self._notify_props_batch(did, pairs)
+            except Exception:
+                _LOG.debug("fast occupancy notify for %s failed", did)
+            return True
+
+        all_keys = list(dict.fromkeys(k for _did, keys in plan for k in keys))
+        if not all_keys:
+            return 0
+        get_props = getattr(self.hub, "get_props", None)
+        if callable(get_props):
+            try:
+                res = await get_props(all_keys)
+            except Exception as e:
+                _LOG.debug("fast occupancy poll failed: %s", type(e).__name__)
+                for did, _keys in plan:
+                    _back_off(did)
+                return 0
+            by_did: dict[str, list[Any]] = {}
+            for pv in res or ():
+                k = getattr(pv, "key", None)
+                if k is not None:
+                    by_did.setdefault(k.did, []).append(pv)
+            ok_count = 0
+            for did, _keys in plan:
+                if _notify_ok(did, by_did.get(did, ())):
+                    ok_count += 1
+                else:
+                    _back_off(did)
+            return ok_count
+
+        refresh = getattr(self.hub, "refresh", None)
+        if not callable(refresh):
+            return 0
+        ok_count = 0
+        for did, _keys in plan:
+            try:
+                res = await refresh(did)
+            except Exception:
+                _back_off(did)
+                continue
+            if res and _notify_ok(did, res):
+                ok_count += 1
+            else:
+                _back_off(did)
+        return ok_count
+
+    async def async_poll_once(self) -> int:
+        (
+            wide_push,
+            per_device,
+            push_only_per_device,
+            local_transports,
+            router,
+            _push_active,
+            _wide_push_covers,
+            _has_active_local_read_reach,
+            _is_push_only_local,
+            _has_active_mesh_reader,
+            poll_only_if_no_local,
+        ) = self._poll_transport_context()
+
         has_recent_push = getattr(router, "has_recent_push", None)
         fresh = has_recent_push if callable(has_recent_push) else getattr(router, "push_sources", None)
         sources_view = getattr(self.hub, "sources_view", None)
@@ -1225,13 +1543,6 @@ class UniHomeRuntime:
         last_seen_map = getattr(self, "last_seen", None)
         if not isinstance(last_seen_map, Mapping):
             last_seen_map = {}
-        poll_only_if_no_local = False
-        opt_fn = getattr(self, "option", None)
-        if callable(opt_fn):
-            try:
-                poll_only_if_no_local = bool(opt_fn("poll_only_if_no_local", False))
-            except AttributeError:
-                poll_only_if_no_local = False
         now = time.monotonic()
         now_wall = time.time()
         eligible: list[str] = []
@@ -1276,7 +1587,7 @@ class UniHomeRuntime:
                     if (
                         poll_interval > 0
                         and not backed_off
-                        and ("cloud_http" in srcs or "cloud_mqtt" in srcs)
+                        and ("cloud_http" in srcs or "cloud_mqtt" in srcs or _has_active_mesh_reader(did))
                         and _is_push_only_local(did)
                     ):
                         unpushed_dids.append(did)
@@ -1289,7 +1600,7 @@ class UniHomeRuntime:
                 if poll_interval > 0 and not backed_off:
                     meter_dids.append(did)
                     meter_srcs[did] = srcs
-                    if ("cloud_http" in srcs or "cloud_mqtt" in srcs) and _is_push_only_local(did):
+                    if ("cloud_http" in srcs or "cloud_mqtt" in srcs or _has_active_mesh_reader(did)) and _is_push_only_local(did):
                         unpushed_dids.append(did)
                 continue
             if backed_off:
@@ -1631,6 +1942,9 @@ class UniHomeRuntime:
             with contextlib.suppress(asyncio.CancelledError):
                 await poll_task
         self._poll_backoff.clear()
+        fast_bo = getattr(self, "_fast_occ_backoff", None)
+        if fast_bo is not None:
+            fast_bo.clear()
         meter_at = getattr(self, "_meter_poll_at", None)
         if meter_at is not None:
             meter_at.clear()
@@ -3176,6 +3490,9 @@ class UniHomeRuntime:
         poll_backoff = getattr(self, "_poll_backoff", None)
         if poll_backoff is not None:
             poll_backoff.pop(did, None)
+        fast_bo = getattr(self, "_fast_occ_backoff", None)
+        if fast_bo is not None:
+            fast_bo.pop(did, None)
         healer = getattr(self, "_mesh_self_healer", None)
         forget_fn = getattr(healer, "forget_device", None) if healer is not None else None
         if callable(forget_fn):
@@ -5296,6 +5613,7 @@ class UniHomeRuntime:
 
         A pin whose path cannot reach its device yet (cold boot, path still connecting) stays
         pending and is applied when the device shows up or comes online."""
+        prev_pins = dict(getattr(self, "pins", {}) or {})
         want = {str(k): str(v) for k, v in (self.option("pins") or {}).items() if v}
         for did in set(self.pins) - set(want):
             self._router_pin(did, None)
@@ -5306,6 +5624,25 @@ class UniHomeRuntime:
         }
         self.pins = applied
         self.pending_pins = {d: n for d, n in want.items() if d not in applied}
+        changed_dids = {
+            did for did in set(prev_pins) | set(applied) if prev_pins.get(did) != applied.get(did)
+        }
+        if changed_dids:
+            fast_bo = getattr(self, "_fast_occ_backoff", None)
+            poll_bo = getattr(self, "_poll_backoff", None)
+            for did in changed_dids:
+                if isinstance(fast_bo, dict):
+                    fast_bo.pop(did, None)
+                if isinstance(poll_bo, dict):
+                    poll_bo.pop(did, None)
+            poll_task = getattr(self, "_poll_task", None)
+            if (
+                poll_task is not None
+                and not poll_task.done()
+                and int(getattr(self, "_poll_interval", 0) or 0) > FAST_OCCUPANCY_POLL_S
+                and self._has_fast_occupancy_targets()
+            ):
+                self._restart_polling()
         return want
 
     def _retry_pin(self, did: str) -> None:

@@ -19,7 +19,7 @@ import contextlib
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Set as AbstractSet
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import islice
@@ -65,6 +65,48 @@ DEFAULT_MIIO_SEND = "miio/command"
 CODE_TIMEOUT = -704001  # no confirmation from the gateway in time (local code)
 CODE_NO_VALUE = -4001   # push-only device with no cached value yet
 CODE_MESH_OFFLINE = -30013
+_POLL_CACHE_TTL_S = 1.0
+_MIIO_RPC_DEAD_COOLDOWN_S = 120.0
+_MESH_READ_BACKOFF_S = 60.0
+_MAINS_MESH_SENSOR_MODELS = frozenset({
+    "linp.sensor_occupy.hb01",
+    "linp.sensor_occupy.es4b",
+    "yeelink.sensor_occupy.a",
+    "ainice.sensor_occupy.rd",
+    "izq.sensor_occupy.24",
+    "izq.sensor_occupy.24n",
+    "090615.sensor_occupy.mw",
+    "090615.sensor_occupy.xw",
+    "rhj.sensor_occupy.l730a",
+})
+_MAINS_MESH_MODEL_TOKENS = (
+    "light",
+    "bulb",
+    "lamp",
+    "ceiling",
+    "curtain",
+    "cover",
+    "blind",
+    "aircondition",
+    "thermostat",
+    "heater",
+    "climate",
+    "plug",
+    "outlet",
+    "relay",
+    "switch",
+)
+_SLEEPY_MESH_MODEL_TOKENS = (
+    ".remote.",
+    ".button.",
+    ".knob.",
+    ".sensor",
+    ".magnet.",
+    ".motion.",
+    ".lock.",
+    "wireless_switch",
+    "door_lock",
+)
 _GROUP_FALLBACK_CODES = frozenset({
     CODE_MESH_OFFLINE,
     -704030013,
@@ -160,6 +202,7 @@ class GatewayRootConfig:
     devices: list[DeviceInfo] = field(default_factory=list)
     res_map: ResMap | None = None
     get_timeout: float = 3.0
+    mesh_get_timeout: float = 1.5
     set_timeout: float = 3.0
     partial_grace: float = 0.25
     cache_ttl: float = 30.0          # cached props older than this are re-read
@@ -179,6 +222,7 @@ class MqttBridge:
         self._excluded: set[str] = set()
         self.cache: dict[tuple[str, int, int], PropValue] = {}
         self.cache_ts: dict[tuple[str, int, int], float] = {}
+        self.cache_from_push: dict[tuple[str, int, int], bool] = {}
         self.clock: Callable[[], float] = time.monotonic
         self.connected = False
         self.on_state: Callable[[bool], None] | None = None  # transport health hook
@@ -199,6 +243,7 @@ class MqttBridge:
         self.pending_miio_ids: set[int] = set()
         self.pending_miio_reads: set[int] = set()
         self.pending_miio_targets: dict[int, list[tuple[str, int, int]]] = {}
+        self.miio_ack_seen: bool = False
         self.mesh_group_members: dict[str, list[str]] = {}
         self._write_ack_cbs: list[Callable[[str, int, int, int], None]] = []
         self._prop_cbs: list[Callable[[PropValue], None]] = []
@@ -431,7 +476,12 @@ class MqttBridge:
         ts = self.cache_ts.get(tup)
         if ts is None or tup not in self.cache:
             return False
-        return (self.clock() - ts) < self.config.cache_ttl
+        ttl = self.config.cache_ttl
+        if not self.cache_from_push.get(tup, True):
+            dev = self.devices.get(tup[0])
+            if dev is not None and self._is_mesh_dev(dev):
+                ttl = min(ttl, _POLL_CACHE_TTL_S)
+        return (self.clock() - ts) < ttl
 
     def _set_connected(self, value: bool) -> None:
         self.connected = value
@@ -496,6 +546,8 @@ class MqttBridge:
             self._mark_all_offline(owned_dids)
         self.cache.clear()
         self.cache_ts.clear()
+        self.cache_from_push.clear()
+        self.miio_ack_seen = False
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.get_running_loop().create_task(
                 self._reconnect([d.did for d in was_online], session_s=session_s))
@@ -933,6 +985,8 @@ class MqttBridge:
         if topic.endswith("command_ack"):
             data = loads_object(payload)
             if isinstance(data, dict):
+                if "result" in data or "error" in data:
+                    self.miio_ack_seen = True
                 self._observe_mesh_group_payload(data)
             req_id = data.get("id") if isinstance(data, dict) else None
             # Only honor command_ack IDs for UniHome's own RPCs; for foreign acks, drop
@@ -1062,17 +1116,21 @@ class MqttBridge:
             now = self.clock()
             self.cache[tup] = pv
             self.cache_ts[tup] = now
+            self.cache_from_push[tup] = bool(from_push)
             if len(self.cache) > 65536:
                 ttl = self.config.cache_ttl
                 stale = [k for k, ts in self.cache_ts.items() if (now - ts) >= ttl]
                 for k in stale:
                     self.cache.pop(k, None)
                     self.cache_ts.pop(k, None)
+                    self.cache_from_push.pop(k, None)
                 if len(self.cache) > 65536:
                     for k in tuple(islice(self.cache_ts, 32768)):
                         self.cache.pop(k, None)
                         self.cache_ts.pop(k, None)
-        self._touch(pv.key.did)
+                        self.cache_from_push.pop(k, None)
+        if pv.code == 0 or from_push:
+            self._touch(pv.key.did)
         if from_push and pv.code == 0 and (pv.key.did in self.devices or len(self.devices) < 4096):
             self.prop_pushed.add(pv.key.did)
             keys = self.prop_pushed_keys.get(pv.key.did)
@@ -1107,6 +1165,7 @@ class MqttBridge:
 
 class GatewayRootTransport(Transport):
     kind = TransportKind.GATEWAY_ROOT
+    supports_active_mesh_read: bool = True
 
     def __init__(
         self,
@@ -1148,6 +1207,10 @@ class GatewayRootTransport(Transport):
         self._rtt_spike_pending = False
         self._ping_cb_count = 0
         self._ping_probe_task: asyncio.Task[None] | None = None
+        self._active_mesh_read_ok: set[str] = set()
+        self._mesh_read_backoff_until: dict[str, float] = {}
+        self._miio_rpc_dead_until: float = 0.0
+        self._miio_rpc_warned: bool = False
         on_ping_reg = getattr(getattr(self.bridge, "client", None), "on_ping", None)
         if callable(on_ping_reg):
             on_ping_reg(self._on_ping_rtt)
@@ -1277,6 +1340,12 @@ class GatewayRootTransport(Transport):
         """Register sibling ``GatewayRootTransport`` instances for multi-gateway Mesh failover."""
         self._peers = tuple(p for p in peers if p is not self)
 
+    def _clear_active_mesh_state(self) -> None:
+        self._active_mesh_read_ok.clear()
+        self._mesh_read_backoff_until.clear()
+        self._miio_rpc_dead_until = 0.0
+        self._miio_rpc_warned = False
+
     def _on_bridge_state(self, connected: bool) -> None:
         if connected:
             mark_connected(self, state="connected", clock=None)
@@ -1288,6 +1357,7 @@ class GatewayRootTransport(Transport):
             self._has_ping_rtt = False
             self._rtt_spike_pending = False
             self._cancel_ping_probe()
+            self._clear_active_mesh_state()
         gw_did = self.bridge._gateway_did()
         if gw_did:
             self.bridge._emit_avail(gw_did, connected)
@@ -1301,6 +1371,7 @@ class GatewayRootTransport(Transport):
         self._cancel_ping_probe()
         await self.bridge.stop()
         self._last_op_rtt_ms.clear()
+        self._clear_active_mesh_state()
         self._has_ping_rtt = False
         self._rtt_spike_pending = False
         self.health.connected = False
@@ -1387,6 +1458,8 @@ class GatewayRootTransport(Transport):
 
     def is_push_only_read(self, did: str) -> bool:
         """Return True when reads for *did* only consult local push cache."""
+        if did in self._active_mesh_read_ok:
+            return False
         return self._is_push_only_read(did)
 
     def has_pushed_key(self, did: str, siid: int, piid: int) -> bool:
@@ -1398,23 +1471,81 @@ class GatewayRootTransport(Transport):
         return True
 
     # -- control -----------------------------------------------------------
-    async def get_props(self, keys: Iterable[PropKey]) -> list[PropValue]:
+    async def get_props(
+        self,
+        keys: Iterable[PropKey],
+        *,
+        allow_active_mesh: bool = False,
+    ) -> list[PropValue]:
         keys = list(keys)
         if not keys:
             return []
         self._require_connected()
         for k in keys:
             self._last_op_rtt_ms.pop(k.did, None)
+        if self.bridge.miio_ack_seen:
+            self._miio_rpc_dead_until = 0.0
+        now = self.bridge.clock()
         pending = [k for k in keys if not self.bridge.fresh((k.did, k.siid, k.piid))]
+        active_mesh_dids: set[str] = set()
+        if pending:
+            rpc_dead = (not self.bridge.miio_ack_seen) and now < self._miio_rpc_dead_until
+            if not rpc_dead:
+                for k in pending:
+                    did = k.did
+                    if (
+                        (allow_active_mesh or did in self._active_mesh_read_ok)
+                        and self._is_mains_mesh_subdevice(did)
+                        and now >= self._mesh_read_backoff_until.get(did, 0.0)
+                    ):
+                        active_mesh_dids.add(did)
+        non_skipped = [
+            k for k in pending if not self._is_push_only_read(k.did) or k.did in active_mesh_dids
+        ]
+        if non_skipped and all(k.did in active_mesh_dids for k in non_skipped):
+            req_timeout = min(self.config.get_timeout, self.config.mesh_get_timeout)
+        else:
+            req_timeout = self.config.get_timeout
         t0 = time.monotonic()
         hit_ts: dict[tuple[str, int, int], float] = {}
         collected = (
-            await self._request_and_collect(pending, self.config.get_timeout, hit_ts=hit_ts)
-            if pending
+            await self._request_and_collect(
+                pending,
+                req_timeout,
+                hit_ts=hit_ts,
+                active_mesh_dids=active_mesh_dids,
+            )
+            if non_skipped
             else {}
         )
-        if collected:
-            self._record_arrival_rtt(collected, hit_ts, t0)
+        ok_collected = {k: pv for k, pv in collected.items() if pv.code == 0}
+        if ok_collected:
+            self._record_arrival_rtt(ok_collected, hit_ts, t0)
+        if active_mesh_dids:
+            ack_now = self.bridge.clock()
+            for did in active_mesh_dids:
+                did_got = [pv for (d, _s, _p), pv in collected.items() if d == did]
+                if any(pv.code == 0 for pv in did_got):
+                    self._active_mesh_read_ok.add(did)
+                    self._mesh_read_backoff_until.pop(did, None)
+                    self._miio_rpc_dead_until = 0.0
+                elif did_got:
+                    self._miio_rpc_dead_until = 0.0
+                elif not self.bridge.miio_ack_seen:
+                    self._miio_rpc_dead_until = ack_now + _MIIO_RPC_DEAD_COOLDOWN_S
+                    if not self._miio_rpc_warned:
+                        self._miio_rpc_warned = True
+                        _LOG.warning(
+                            "gateway_root %s:%s did not reply on miio/command_ack for BLE Mesh read "
+                            "(%s); confirm openmiio_agent is running on the gateway (stock mosquitto only bridges Zigbee)",
+                            self.config.host,
+                            self.config.port,
+                            did,
+                        )
+                else:
+                    if did not in self._mesh_read_backoff_until and len(self._mesh_read_backoff_until) >= 4096:
+                        self._mesh_read_backoff_until.pop(next(iter(self._mesh_read_backoff_until)), None)
+                    self._mesh_read_backoff_until[did] = ack_now + _MESH_READ_BACKOFF_S
         out: list[PropValue] = []
         for k in keys:
             tup = (k.did, k.siid, k.piid)
@@ -1424,9 +1555,12 @@ class GatewayRootTransport(Transport):
                 if cached is not None and (not self._is_mesh_subdevice(k.did) or self.bridge.fresh(tup)):
                     pv = cached
             if pv is None:
-                code = CODE_NO_VALUE if self._is_push_only_read(k.did) else -1
+                push_only = (self._is_push_only_read(k.did) and k.did not in self._active_mesh_read_ok) or (
+                    k.did in active_mesh_dids
+                )
+                code = CODE_NO_VALUE if push_only else -1
                 pv = PropValue(key=k, value=None, code=code, source=self.kind)
-            elif tup not in collected and k.did not in self._last_op_rtt_ms and self.bridge.fresh(tup):
+            elif pv.code == 0 and tup not in collected and k.did not in self._last_op_rtt_ms and self.bridge.fresh(tup):
                 self._set_op_rtt(k.did, 0.2)
             out.append(pv)
         return out
@@ -1663,6 +1797,22 @@ class GatewayRootTransport(Transport):
             "lumi.airrtc.",
         ))
 
+    def _is_mains_mesh_subdevice(self, did: str) -> bool:
+        if not self._is_mesh_subdevice(did) or self._is_ble(did) or self._is_mesh_group(did):
+            return False
+        dev = self.bridge.devices.get(did)
+        if dev is None:
+            return False
+        extra = getattr(dev, "extra", None)
+        if isinstance(extra, Mapping) and (extra.get("sleepy") or extra.get("battery_powered") or extra.get("passive")):
+            return False
+        m = (dev.model or "").strip().lower()
+        if m in _MAINS_MESH_SENSOR_MODELS:
+            return True
+        if m and any(tok in m for tok in _SLEEPY_MESH_MODEL_TOKENS) and not any(tok in m for tok in _MAINS_MESH_MODEL_TOKENS):
+            return False
+        return True
+
     def _is_push_only_read(self, did: str) -> bool:
         return (
             self._is_ble(did)
@@ -1699,11 +1849,12 @@ class GatewayRootTransport(Transport):
         timeout: float,
         *,
         hit_ts: dict[tuple[str, int, int], float] | None = None,
+        active_mesh_dids: AbstractSet[str] = frozenset(),
     ) -> dict[tuple[str, int, int], PropValue]:
         by_did: dict[str, list[PropKey]] = {}
         for k in keys:
-            if self._is_push_only_read(k.did):
-                continue  # BLE / BLE Mesh / sleepy Zigbee are push-only; cache serves them
+            if self._is_push_only_read(k.did) and k.did not in active_mesh_dids:
+                continue  # BLE / sleepy / unprobed BLE Mesh / sleepy Zigbee are push-only
             by_did.setdefault(k.did, []).append(k)
         # Never block 3s waiting for a reply that cannot come
         want = {(k.did, k.siid, k.piid) for ks in by_did.values() for k in ks}

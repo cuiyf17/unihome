@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 import math
 import time
@@ -2513,20 +2514,51 @@ class TransportRouter:
                         task.cancel()
         return [_clone_pv(res[0])] if len(res) == 1 else [_clone_pv(pv) for pv in res]
 
+    @staticmethod
+    def _supports_active_mesh_kw(tr: Transport) -> bool:
+        if not getattr(tr, "supports_active_mesh_read", False):
+            return False
+        fn = getattr(tr, "get_props", None)
+        if not callable(fn):
+            return False
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return "allow_active_mesh" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
     async def _read(self, did: str, keys: list[PropKey]) -> list[PropValue]:
         _ERR_NO_VALUE = -4001
         read_t0 = self._clock()
-        res, t = await self._route(did, "get_props", lambda tr: tr.get_props(keys),
-                                   hedge=self.config.hedge_reads)
+        is_pinned = self._pins.get(did) is not None
+        cands_r, _, _ = self._get_order_cached(did, "read")
+        prefer_active_mesh = is_pinned or len(cands_r) <= 1
+        res, t = await self._route(
+            did,
+            "get_props",
+            lambda tr: (
+                tr.get_props(keys, allow_active_mesh=True)
+                if (prefer_active_mesh and self._supports_active_mesh_kw(tr))
+                else tr.get_props(keys)
+            ),
+            hedge=self.config.hedge_reads,
+        )
         out = _align(keys, res, t.kind)
         missing = [pv.key for pv in out if pv.code == _ERR_NO_VALUE]
-        if missing and self._pins.get(did) is None and len(self._transports) > 1:
+        if missing and not is_pinned and len(self._transports) > 1:
             # Push-only caches (e.g. xiaomihub) return -4001 before any push arrived.
             # Fall through to remaining readable paths without penalizing t's breaker.
-            cands_r, _, _ = self._get_order_cached(did, "read")
             rest = [c for c in cands_r if c is not t] if len(cands_r) > 1 else []
             if rest:
                 by_key = {pv.key: pv for pv in out}
+
+                def _merge_sub(raw_res: list[PropValue], src_kind: TransportKind) -> None:
+                    for pv in _align(missing, raw_res, src_kind):
+                        if pv.code == 0 or by_key[pv.key].code == _ERR_NO_VALUE:
+                            by_key[pv.key] = pv
+
                 for i, nxt in enumerate(rest):
                     if not missing:
                         break
@@ -2575,10 +2607,34 @@ class TransportRouter:
                         continue
                     if cloud_miss_probe and self.config.cloud_miss_gap_s > 0:
                         self._cloud_miss[did] = self._clock() + self.config.cloud_miss_gap_s
-                    for pv in _align(missing, sub_res, nxt.kind):
-                        if pv.code == 0 or by_key[pv.key].code == _ERR_NO_VALUE:
-                            by_key[pv.key] = pv
+                    _merge_sub(sub_res, nxt.kind)
                     missing = [k for k in missing if by_key[k].code != 0]
+                if missing and not prefer_active_mesh and self._supports_active_mesh_kw(t):
+                    sn_t = self.stats_name(t)
+                    ok_acq, d_probe, t_probe = self._acquire_path(t, did, sn_t)
+                    if ok_acq:
+                        to = self.attempt_timeout(t, did, "read", False)
+                        try:
+                            sub_res = await self._attempt(
+                                t,
+                                did,
+                                lambda tr, ks=list(missing): tr.get_props(ks, allow_active_mesh=True),
+                                "read",
+                                to,
+                                _sname=sn_t,
+                                _is_probe=d_probe,
+                                _t_probe=t_probe,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            _LOG.debug("active mesh read fallback %s via %s failed: %s",
+                                       did, self.name_of(t), type(exc).__name__)
+                        else:
+                            _merge_sub(sub_res, t.kind)
+                            missing = [k for k in missing if by_key[k].code != 0]
+                    else:
+                        self._bump(t, did, "skipped_open", op="read")
                 out = [by_key[k] for k in keys]
         if self._guards and did in self._guards:
             for pv in out:

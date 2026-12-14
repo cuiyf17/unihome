@@ -2260,7 +2260,7 @@ try {
       audit: {
         counts: { areas: 2, unassigned: 1, redundant_areas: 1, area_mismatches: 0, name_mismatches: 1 },
         unassigned_entities: [{ entity_id: "media_player.nest1", name: "餐厅音箱", suggested_area_id: "can_ting", suggested_area_name: "餐厅" }],
-        name_area_mismatches: [{ entity_id: "light.study_lamp", name: "书房台灯", current_area_name: "餐厅", suggested_area_id: "can_ting", suggested_area_name: "书房" }],
+        name_area_mismatches: [{ entity_id: "light.study_lamp", name: "客厅阳台灯", assigned_area_name: "阳台", name_mentions_area_id: "can_ting", name_mentions_area_name: "客厅" }],
       },
       rooms: [
         { area_id: "can_ting", ha_name: "餐厅", homekit_room: "餐厅", google_room: "Dining Room", matter_room: "餐厅", recommended_google_en: "Dining Room", en_candidates: ["Dining Room", "Dining Area"], entity_count: 4, flags: ["bilingual_detected_in_google_devices"] },
@@ -2295,6 +2295,11 @@ try {
     });
     assert.doesNotMatch(sRooms, /<nav\b/i, "renderCuratorCard must never nest a <nav> element");
     assert.match(sRooms, /cur-ha-card/);
+    assert.match(sRooms, /cur-assign-grid/);
+    assert.match(sRooms, /cur-eco-row/);
+    assert.match(sRooms, /cur-create-row/);
+    assert.match(sRooms, /阳台 → 客厅/);
+    assert.doesNotMatch(sRooms, /\?\s*→\s*\?/);
     assert.match(sRooms, /data-fn="cur_area_create"/);
     assert.match(sRooms, /data-fn="cur_area_assign_all"/);
     assert.match(sRooms, /data-fn="cur_area_rename_open"/);
@@ -2354,6 +2359,7 @@ try {
     assert.match(s2, /role="tab"/);
     assert.match(s2, /aria-selected="true"/);
     assert.match(s2, /<search class="cur-toolbar">/);
+    assert.match(s2, /cur-table-ents/);
     assert.match(s2, /cur-table/);
     assert.match(s2, /cur-crit/);
     assert.match(s2, /Light \(Lightbulb\)/);

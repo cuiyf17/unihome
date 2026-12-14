@@ -1050,17 +1050,35 @@ const ECO_CSS = `
 .cur-step-txt small{font-size:11.5px;color:var(--uh-sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cur-seg{display:inline-flex;flex-wrap:wrap;gap:4px;padding:3px;border-radius:10px;background:var(--uh-s2);border:1px solid var(--uh-div)}
 .cur-seg .btn.sm{border:0;min-height:28px}
-.cur-ha-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px;margin:10px 0}
-.cur-ha-card{display:grid;gap:8px;padding:12px 14px;border-radius:12px;border:1px solid var(--uh-div);background:var(--uh-s0)}
+.eco-page .eco-details-body{padding:12px 14px 14px}
+.cur-drawer-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:9px;background:color-mix(in oklab,var(--uh-s2) 60%,transparent);border:1px solid color-mix(in oklab,var(--uh-div) 75%,transparent);margin-bottom:10px}
+.cur-create-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:10px 12px;align-items:end}
+.cur-assign-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(370px,100%),1fr));gap:8px}
+.cur-assign-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:10px;border:1px solid var(--uh-div);background:var(--uh-s1);min-inline-size:0}
+.cur-assign-info{flex:1 1 0%;min-inline-size:0;display:grid;gap:3px}
+.cur-assign-top{display:flex;align-items:center;gap:6px;min-inline-size:0}
+.cur-assign-top b{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
+.cur-assign-top .pill{flex:none}
+.cur-eid{display:block;font-size:11.5px;color:var(--uh-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0}
+.cur-assign-act{display:flex;align-items:center;gap:6px;flex:none}
+.cur-assign-act select{width:104px;min-width:92px;min-height:30px;padding:3px 8px;font-size:12.5px}
+.cur-ha-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:10px;margin:10px 0;align-items:stretch}
+.cur-ha-card{display:grid;grid-template-rows:auto 1fr auto;gap:10px;padding:12px 14px;border-radius:12px;border:1px solid var(--uh-div);background:var(--uh-s0);height:100%}
 .cur-ha-card.dirty{border-color:color-mix(in oklab,var(--uh-warn) 55%,var(--uh-div))}
-.cur-eco-badges{display:flex;flex-wrap:wrap;gap:6px}
-.cur-eco-badge{display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border-radius:999px;border:1px solid var(--uh-div);background:var(--uh-s2);color:inherit;font:inherit;font-size:12px;cursor:pointer;transition:border-color .15s,background .15s}
-.cur-eco-badge:hover{border-color:var(--uh-pri);background:var(--us)}
-.cur-eco-badge b{font-weight:600}
-.cur-sheet-list{display:grid;gap:6px;margin:8px 0}
+.cur-ha-head{display:grid;gap:5px;min-inline-size:0}
+.cur-ha-flags{display:flex;flex-wrap:wrap;gap:4px}
+.cur-eco-rows{display:grid;gap:4px;align-content:start}
+.cur-eco-row{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:4px 9px;border-radius:7px;border:1px solid color-mix(in oklab,var(--uh-div) 70%,transparent);background:var(--uh-s1);color:inherit;font:inherit;font-size:12px;cursor:pointer;min-inline-size:0;transition:border-color .15s,background .15s}
+.cur-eco-row:hover{border-color:var(--uh-pri);background:var(--us)}
+.cur-eco-row.is-custom{border-color:color-mix(in oklab,var(--uh-pri) 35%,var(--uh-div));background:color-mix(in oklab,var(--us) 55%,var(--uh-s1))}
+.cur-eco-row>span{color:var(--uh-sec);flex:none}
+.cur-eco-row>b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-inline-size:0;text-align:right}
+.cur-ha-foot{display:flex;align-items:center;gap:6px;padding-top:8px;border-top:1px solid color-mix(in oklab,var(--uh-div) 65%,transparent);flex-wrap:wrap}
+.cur-ha-foot .danger-ghost{margin-inline-start:0}
+.cur-sheet-list{display:grid;gap:6px;margin:8px 0;max-height:300px;overflow-y:auto;scrollbar-gutter:stable;overscroll-behavior:contain}
 .cur-sheet-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border-radius:9px;border:1px solid var(--uh-div);background:var(--uh-s0);font-size:12.5px}
 .cur-rm-grid{display:grid;gap:8px;margin:10px 0;container-type:inline-size}
-.cur-rm-card{display:grid;grid-template-columns:minmax(150px,1fr) auto minmax(220px,1.5fr);gap:8px 12px;align-items:center;padding:10px 12px;border-radius:11px;border:1px solid var(--uh-div);background:var(--uh-s0)}
+.cur-rm-card{display:grid;grid-template-columns:minmax(150px,1fr) auto minmax(220px,1.5fr);gap:8px 12px;align-items:center;min-height:74px;padding:10px 12px;border-radius:11px;border:1px solid var(--uh-div);background:var(--uh-s0)}
 .cur-rm-card.dirty{border-color:color-mix(in oklab,var(--uh-pri) 55%,var(--uh-div))}
 .cur-rm-src{min-inline-size:0;display:grid;gap:4px}
 .cur-rm-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
@@ -1070,17 +1088,26 @@ const ECO_CSS = `
 .cur-rm-input-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .cur-rm-input-row input[type="text"]{flex:1 1 150px;min-width:120px;padding:5px 9px;font-size:13px;border:1px solid var(--uh-div);border-radius:8px;background:var(--uh-s1);color:inherit}
 .cur-rm-preview{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11.5px;color:var(--uh-sec)}
+.cur-rm-preview .btn.sm{min-height:24px;padding:2px 8px;font-size:11.5px}
 .cur-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
 .cur-toolbar .search{flex:1 1 200px;min-width:160px}
 .cur-toolbar select{width:auto;min-width:120px}
+.cur-pol-top{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px 12px;align-items:end;margin-bottom:10px}
 .cur-pol-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px 14px;margin:8px 0}
 .cur-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:8px;margin:8px 0 12px}
 .cur-kpi{padding:10px 12px;border-radius:10px;border:1px solid var(--uh-div);background:var(--uh-s2);display:grid;gap:4px}
 .cur-kpi small{font-size:12px;color:var(--uh-sec)}
 .cur-kpi b{font-size:17px;font-variant-numeric:tabular-nums}
 .cur-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--uh-div)}
+.cur-foot-note{font-size:12.5px;color:var(--uh-sec)}
 .table-wrapper{overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s0);container-type:inline-size}
 .cur-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.cur-table-ents{table-layout:fixed;width:100%}
+.cur-table-ents td,.cur-table-ents th{overflow:hidden}
+.cur-cell-ent{display:grid;gap:2px;min-inline-size:0}
+.cur-cell-ent b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cur-code-trunc{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+.cur-cell-type,.cur-cell-reason{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-inline-size:0}
 .cur-table th{position:sticky;top:0;background:var(--uh-s2);text-align:left;padding:8px 10px;font-weight:600;border-bottom:1px solid var(--uh-div);white-space:nowrap;z-index:1}
 .cur-table td{padding:7px 10px;border-bottom:1px solid color-mix(in oklab,var(--uh-div) 65%,transparent);vertical-align:middle}
 .cur-table tr:last-child td{border-bottom:0}
@@ -1091,6 +1118,8 @@ const ECO_CSS = `
   .cur-rm-arrow{display:none}
 }
 @container (max-width:560px){
+  .cur-table-ents{table-layout:auto}
+  .cur-table-ents colgroup{display:none}
   .cur-table thead{display:none}
   .cur-table tbody,.cur-table tr,.cur-table td{display:block;width:100%;box-sizing:border-box}
   .cur-table tr{padding:8px 10px;border-bottom:1px solid var(--uh-div)}
@@ -1098,6 +1127,7 @@ const ECO_CSS = `
   .cur-table td::before{content:attr(data-label);font-weight:600;color:var(--uh-sec);flex:none}
 }
 @media (max-width:720px){.cur-substeps{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:640px){.cur-create-row,.cur-pol-top{grid-template-columns:minmax(0,1fr)}.cur-foot{flex-direction:column;align-items:stretch}.cur-foot .acts{justify-content:flex-end;flex-wrap:wrap}.cur-assign-item{flex-wrap:wrap}.cur-assign-act{width:100%;justify-content:flex-end}}
 .mb6{margin-bottom:6px}.mb8{margin-bottom:8px}.mb10{margin-bottom:10px}.mb12{margin-bottom:12px}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}.my6{margin:6px 0}.my8{margin:8px 0}.my10{margin:10px 0}.eco-note{margin:0 0 10px;font-size:13px}.eco-sub-hdr{font-weight:600;font-size:13px;margin-bottom:6px}
 ${detailsCss("eco-details")}
 @media (max-width:640px){.eco-page .gd,.eco-cam-grid,.eco-node-grid,.eco-page .proto-grid,.eco-page .form-grid{grid-template-columns:minmax(0,1fr)}.eco-page .card>h2{flex-wrap:wrap;row-gap:6px}.eco-page .card:is(.eco-proto-card,.eco-cam-card,.eco-node-card)>h2{flex-wrap:nowrap}.eco-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .row{flex-wrap:wrap;gap:8px}.eco-page .row .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .btn,.eco-page .pill{white-space:nowrap}.eco-page code{overflow-wrap:anywhere}}
@@ -2075,7 +2105,7 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
       "lazy.ecosystems.cur_create_open",
       !!(d.cur_create_open || d.cur_new_area_name),
       `${icon("plus", 15)}<span>${esc(s.cur_create_area)}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}`,
-      `<div class="form-grid my6" style="align-items:end">
+      `<div class="cur-create-row">
         ${bf(esc, s.cur_create_area, "cur_new_area_name", draftOr(d, "cur_new_area_name", ""), { ph: s.cur_new_area_ph })}
         ${bf(esc, s.cur_gg_room, "cur_new_area_gg", draftOr(d, "cur_new_area_gg", ""), { ph: s.cur_new_area_gg_ph })}
         <div>${eb("cur_area_create", esc(s.cur_create_area), { cls: "pri", ic: spin || icon("plus", 14), dis: curBusy })}</div>
@@ -2090,22 +2120,23 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
         d.cur_unassigned_open !== false,
         `${icon("alert-circle-outline", 15)}<span>${esc(s.cur_unassigned)} (${esc(unassignedList.length)})</span><span class="sp"></span><span class="pill warn">${esc(unassignedList.length)}</span>${icon("chevron-down", 16, "chev")}`,
         rooms.length ? `
-          ${suggestedAssigns.length ? `<div class="acts mb8">
-            <span class="muted" style="font-size:12px">${esc(isZh ? `已按名称自动识别 ${suggestedAssigns.length} 项建议归属房间：` : `Auto-matched ${suggestedAssigns.length} suggested room(s):`)}</span>
-            <span class="sp"></span>
+          ${suggestedAssigns.length ? `<div class="cur-drawer-bar">
+            <span class="muted" style="font-size:12px">${esc(isZh ? `已按名称自动识别 ${suggestedAssigns.length} 项建议归属房间` : `Auto-matched ${suggestedAssigns.length} suggested room(s)`)}</span>
             ${eb("cur_area_assign_all", `${esc(s.cur_assign_all)} (${suggestedAssigns.length})`, { cls: "pri", ic: spin || icon("check", 14), dis: curBusy })}
           </div>` : ""}
-          <div style="display:grid;gap:6px">${unassignedList.slice(0, 14).map((u) => {
+          <div class="cur-assign-grid">${unassignedList.slice(0, 14).map((u) => {
             const eid = String(u.entity_id || "");
             const bindKey = `cur_assign_aid_${encodeURIComponent(eid)}`;
             const selAid = draftOr(d, bindKey, u.suggested_area_id || rooms[0].area_id || "");
-            return `<div class="row">
-              <div class="name">
-                <b>${esc(u.name || eid)}</b>
-                ${u.suggested_area_name ? `<span class="pill ok">${esc(isZh ? "建议" : "Match")}: ${esc(u.suggested_area_name)}</span>` : ""}
-                <small class="muted"><code>${esc(eid)}</code></small>
+            return `<div class="cur-assign-item">
+              <div class="cur-assign-info">
+                <div class="cur-assign-top">
+                  <b title="${esc(u.name || eid)}">${esc(u.name || eid)}</b>
+                  ${u.suggested_area_name ? `<span class="pill ok">${esc(isZh ? "建议" : "Match")}: ${esc(u.suggested_area_name)}</span>` : ""}
+                </div>
+                <code class="cur-eid" title="${esc(eid)}">${esc(eid)}</code>
               </div>
-              <div class="acts">
+              <div class="cur-assign-act">
                 <select aria-label="${esc(s.cur_assign_area)} ${esc(eid)}" data-bind="lazy.ecosystems.${esc(bindKey)}">${rooms.map((rm) => `<option value="${esc(rm.area_id)}"${rm.area_id === selAid ? " selected" : ""}>${esc(rm.ha_name)}</option>`).join("")}</select>
                 ${eb("cur_area_assign", esc(s.cur_assign_area), { attrs: `data-eid="${esc(eid)}"`, dis: curBusy })}
               </div>
@@ -2121,16 +2152,21 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
         "lazy.ecosystems.cur_mismatch_open",
         !!d.cur_mismatch_open,
         `${icon("swap-horizontal", 15)}<span>${esc(s.cur_name_mismatch)} (${esc(nameMismatchList.length)})</span><span class="sp"></span><span class="pill warn">${esc(nameMismatchList.length)}</span>${icon("chevron-down", 16, "chev")}`,
-        `<div style="display:grid;gap:6px">${nameMismatchList.slice(0, 10).map((m) => {
+        `<div class="cur-assign-grid">${nameMismatchList.slice(0, 10).map((m) => {
           const eid = String(m.entity_id || "");
-          return `<div class="row">
-            <div class="name">
-              <b>${esc(m.name || eid)}</b>
-              <span class="pill warn">${esc(m.current_area_name || "?")} → ${esc(m.suggested_area_name || "?")}</span>
-              <small class="muted"><code>${esc(eid)}</code></small>
+          const curArea = String(m.assigned_area_name || m.current_area_name || "?");
+          const tgtArea = String(m.name_mentions_area_name || m.suggested_area_name || "?");
+          const tgtAid = String(m.name_mentions_area_id || m.suggested_area_id || "");
+          return `<div class="cur-assign-item">
+            <div class="cur-assign-info">
+              <div class="cur-assign-top">
+                <b title="${esc(m.name || eid)}">${esc(m.name || eid)}</b>
+                <span class="pill warn">${esc(curArea)} → ${esc(tgtArea)}</span>
+              </div>
+              <code class="cur-eid" title="${esc(eid)}">${esc(eid)}</code>
             </div>
-            <div class="acts">
-              ${m.suggested_area_id ? eb("cur_mismatch_fix", esc(s.cur_mismatch_fix), { cls: "pri", attrs: `data-eid="${esc(eid)}" data-aid="${esc(m.suggested_area_id)}"`, dis: curBusy }) : ""}
+            <div class="cur-assign-act">
+              ${tgtAid ? eb("cur_mismatch_fix", esc(s.cur_mismatch_fix), { cls: "pri", attrs: `data-eid="${esc(eid)}" data-aid="${esc(tgtAid)}"`, dis: curBusy }) : ""}
             </div>
           </div>`;
         }).join("")}</div>`,
@@ -2158,23 +2194,29 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
         const isEmpty = flags.includes("empty_area");
         const renaming = d.cur_rename_aid === aid;
         return `<div class="cur-ha-card ${flags.some((f) => f.includes("empty") || f.includes("ambiguous")) ? "dirty" : ""}">
-          <div class="cur-rm-title">
-            <b>${esc(r.ha_name)}</b>
-            <span class="pill num">${esc(r.entity_count ?? 0)} ${esc(s.entities)}</span>
-            ${flags.map((fl) => `<span class="pill ${fl.includes("empty") || fl.includes("ambiguous") ? "warn" : "pri"}">${esc(localizeRoomFlag(fl, isZh))}</span>`).join("")}
+          <div class="cur-ha-head">
+            <div class="cur-rm-title">
+              <b>${esc(r.ha_name)}</b>
+              <span class="sp"></span>
+              <span class="pill num">${esc(r.entity_count ?? 0)} ${esc(s.entities)}</span>
+            </div>
+            ${flags.length ? `<div class="cur-ha-flags">${flags.map((fl) => `<span class="pill ${fl.includes("empty") || fl.includes("ambiguous") ? "warn" : "pri"}">${esc(localizeRoomFlag(fl, isZh))}</span>`).join("")}</div>` : ""}
           </div>
-          <div class="cur-eco-badges">
-            <button type="button" class="cur-eco-badge" title="${esc(s.cur_tab_hk)}" data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="homekit"><span>Apple:</span> <b>${esc(hkV)}</b></button>
-            <button type="button" class="cur-eco-badge" title="${esc(s.cur_tab_google)}" data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="google_assistant"><span>Google:</span> <b>${esc(ggV)}</b></button>
-            <button type="button" class="cur-eco-badge" title="${esc(s.cur_tab_matter)}" data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="matter_bridge"><span>Matter:</span> <b>${esc(mtV)}</b></button>
+          <div class="cur-eco-rows">
+            ${[
+              ["homekit", s.cur_tab_hk, "Apple", hkV],
+              ["google_assistant", s.cur_tab_google, "Google", ggV],
+              ["matter_bridge", s.cur_tab_matter, "Matter", mtV],
+            ].map(([vid, ttl, lbl, val]) => `<button type="button" class="cur-eco-row${val && r.ha_name && val !== r.ha_name ? " is-custom" : ""}" title="${esc(ttl)}" data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="${vid}"><span>${esc(lbl)}</span><b title="${esc(val)}">${esc(val)}</b></button>`).join("")}
           </div>
-          ${renaming ? `<div class="acts">
-            <input type="text" aria-label="${esc(isZh ? "重命名房间" : "Rename room")}" data-bind="lazy.ecosystems.cur_rename_val" value="${esc(draftOr(d, "cur_rename_val", r.ha_name))}" style="min-width:110px">
+          ${renaming ? `<div class="cur-ha-foot">
+            <input type="text" aria-label="${esc(isZh ? "重命名房间" : "Rename room")}" data-bind="lazy.ecosystems.cur_rename_val" value="${esc(draftOr(d, "cur_rename_val", r.ha_name))}" style="flex:1;min-width:110px">
             ${eb("cur_area_rename_save", esc(s.save), { cls: "pri", attrs: `data-aid="${esc(aid)}"`, dis: curBusy })}
             ${eb("cur_area_rename_cancel", esc(isZh ? "取消" : "Cancel"))}
-          </div>` : `<div class="acts">
+          </div>` : `<div class="cur-ha-foot">
             ${eb("cur_area_rename_open", esc(isZh ? "改名" : "Rename"), { attrs: `data-aid="${esc(aid)}" data-name="${esc(r.ha_name)}"`, dis: curBusy })}
             ${isEmpty ? eb("cur_area_delete", esc(s.cur_del_area), { cls: "danger-ghost", attrs: `data-aid="${esc(aid)}"`, dis: curBusy }) : ""}
+            <span class="sp"></span>
             ${eb("cur_inspect_room", esc(isZh ? "看设备 →" : "Devices →"), { attrs: `data-room="${esc(r.ha_name)}"` })}
           </div>`}
         </div>`;
@@ -2222,9 +2264,13 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
       <div class="cur-foot">
         <div class="acts">
           ${rmMode === "all" && allDirtyCount ? `<span class="pill warn num">${esc(isZh ? `待保存 ${allDirtyCount} 项` : `${allDirtyCount} modified`)}</span>` : ""}
-          ${rmMode === "all" ? eb("cur_save_rm_all", esc(isZh ? "保存三生态矩阵" : "Save All 3 Matrix"), { ic: icon("check", 14), dis: curBusy || !rooms.length }) : ""}
+          ${rmMode === "all"
+            ? eb("cur_save_rm_all", esc(isZh ? "保存三生态矩阵" : "Save All 3 Matrix"), { ic: icon("check", 14), dis: curBusy || !rooms.length })
+            : `<span class="cur-foot-note">${esc(isZh ? `已扫描 ${rooms.length} 房${unassignedList.length ? ` · ${unassignedList.length} 项待分配` : " · 房间底座已就绪"}` : `${rooms.length} rooms${unassignedList.length ? ` · ${unassignedList.length} unassigned` : " · ready"}`)}</span>`}
         </div>
         <div class="acts">
+          ${eb("cur_view", esc(isZh ? "Google · Gemini" : "Google"), { attrs: 'data-view="google_assistant" data-step="1"', dis: curBusy })}
+          ${eb("cur_view", "Matter", { attrs: 'data-view="matter_bridge" data-step="1"', dis: curBusy })}
           ${eb("cur_view", `${esc(isZh ? "进入 Apple HomeKit 梳理 →" : "Next: Apple HomeKit →")}`, { cls: "pri", attrs: 'data-view="homekit" data-step="1"', dis: curBusy })}
         </div>
       </div>
@@ -2309,17 +2355,17 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
             const enCands = Array.isArray(r.en_candidates) && r.en_candidates.length
               ? r.en_candidates
               : (r.recommended_google_en ? [r.recommended_google_en] : []);
-            const altCands = enCands.filter((c) => c && c !== val).slice(0, 4);
+            const altCands = enCands.filter((c) => c && c !== val).slice(0, 3);
             const hintLine = isGg && r.detected_google_hint
               ? (isZh ? `识别 Google 设备房间：${r.detected_google_hint}` : `Detected Google room: ${r.detected_google_hint}`)
-              : (r.recommended_google_en ? `${isZh ? "建议英文" : "Suggested EN"}: ${r.recommended_google_en}` : "");
+              : (r.recommended_google_en ? `${isZh ? "建议英文" : "Suggested EN"}: ${r.recommended_google_en}` : (isZh ? "沿用 HA 房间名" : "Uses HA area name"));
             return `<div class="cur-rm-card ${isDirty ? "dirty" : ""}">
               <div class="cur-rm-src">
                 <div class="cur-rm-title">
                   <b>${esc(r.ha_name)}</b>
                   <span class="pill num">${esc(r.entity_count ?? 0)} ${esc(s.entities)}</span>
                 </div>
-                ${hintLine ? `<small class="muted">${esc(hintLine)}</small>` : ""}
+                <small class="muted">${esc(hintLine)}</small>
               </div>
               <div class="cur-rm-arrow ${isMapped ? "changed" : ""}" aria-hidden="true">→</div>
               <div class="cur-rm-dst">
@@ -2344,9 +2390,8 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
       15,
       `${esc(s.cur_setup_sheet)}${setupSheet.length ? ` (${setupSheet.length} ${esc(isZh ? "房" : "rooms")})` : ""}`,
       setupSheet.length
-        ? `<div class="acts mb6">
+        ? `<div class="cur-drawer-bar">
             <span class="muted" style="font-size:12px">${esc(isZh ? "按你在 Apple「家庭」App 内应放入的房间归类，复制后可照单分房。" : "Grouped by Apple Home room for quick assignment inside the Home app.")}</span>
-            <span class="sp"></span>
             ${eb("cur_copy_hk_sheet", esc(s.cur_copy_hk_sheet), { ic: icon("text-box-outline", 14) })}
           </div>
           <div class="cur-sheet-list">
@@ -2392,8 +2437,9 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
   const optSyncGg = !!d.cur_opt_sync_gg;
 
   const renderEcoStep2 = () => {
-    const polBody = `<div class="form-grid mb8">
+    const polBody = `<div class="cur-pol-top">
       ${bs(esc, s.cur_lgp_lbl, "cur_lgp", lgp, [["prefer_individual", s.cur_lgp_ind], ["prefer_group", s.cur_lgp_grp], ["keep_both", s.cur_lgp_both]])}
+      ${eb("cur_plan", esc(s.cur_plan_btn), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}
     </div>
     <div class="cur-pol-grid">
       ${swRow('data-bind="lazy.ecosystems.cur_opt_crit"', optCrit, s.cur_opt_crit, esc)}
@@ -2403,9 +2449,6 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
       ${swRow('data-bind="lazy.ecosystems.cur_opt_alias"', optAlias, s.cur_opt_alias, esc)}
       ${curTab === "homekit" ? swRow('data-bind="lazy.ecosystems.cur_opt_reset_hk"', optResetHk, s.cur_opt_reset_hk, esc) : ""}
       ${curTab === "google_assistant" ? swRow('data-bind="lazy.ecosystems.cur_opt_sync_gg"', optSyncGg, s.cur_opt_sync_gg, esc) : ""}
-    </div>
-    <div class="acts mt8">
-      ${eb("cur_plan", esc(s.cur_plan_btn), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}
     </div>`;
 
     const polBox = detailsBox(
@@ -2443,11 +2486,14 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
     });
     const showAll = !!d.cur_show_all;
     const displayItems = showAll ? filtered : filtered.slice(0, 100);
+    const showingTxt = !showAll && filtered.length > 100
+      ? (isZh ? `前 100 / ${filtered.length} 项（共 ${allItems.length}）` : `Top 100 / ${filtered.length} (${allItems.length} total)`)
+      : (isZh ? `显示 ${filtered.length} / ${allItems.length} 项` : `Showing ${filtered.length} / ${allItems.length}`);
 
     const itemsSection = plan ? `<div class="mt8">
       <div class="meta-line mb6">
         <span class="pill ok num">${esc(s.cur_before_after)}: ${esc(befCount)} → ${esc(incCount)}${isHk ? " / 149" : ""}</span>
-        <span class="pill pri num">${esc(isZh ? `显示 ${filtered.length} / ${allItems.length} 项` : `Showing ${filtered.length} / ${allItems.length}`)}</span>
+        <span class="pill pri num">${esc(showingTxt)}</span>
       </div>
       ${isHk ? `<div class="eco-meter ${incCount >= 149 ? "err" : (incCount >= 120 ? "warn" : "")}"><i style="width:${pct}%"></i></div>` : ""}
       <search class="cur-toolbar">
@@ -2466,7 +2512,8 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
         </div>
       </search>
       ${displayItems.length ? `<div tabindex="0" role="region" aria-label="${esc(s.cur_step2)}" class="table-wrapper my8" style="max-height:380px;overflow-y:auto">
-        <table class="cur-table">
+        <table class="cur-table cur-table-ents">
+          <colgroup><col style="width:38%"><col style="width:13%"><col style="width:22%"><col style="width:9%"><col style="width:18%"></colgroup>
           <thead><tr>
             <th>${esc(s.cur_ent)}</th>
             <th>${esc(s.cur_room)}</th>
@@ -2491,17 +2538,18 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
               const haRm = String(it.ha_area_name || "").trim();
               const tgtRm = String(it.target_room || "").trim();
               const rmTxt = (haRm && tgtRm && haRm !== tgtRm) ? `${haRm} → ${tgtRm}` : (tgtRm || haRm || "–");
+              const dispName = it.clean_name || it.name || eid;
               return `<tr>
-                <td data-label="${esc(s.cur_ent)}"><b>${esc(it.clean_name || it.name || eid)}</b> <small class="muted"><code>${esc(eid)}</code></small></td>
+                <td data-label="${esc(s.cur_ent)}"><div class="cur-cell-ent"><b title="${esc(dispName)}">${esc(dispName)}</b><code class="cur-eid" title="${esc(eid)}">${esc(eid)}</code></div></td>
                 <td data-label="${esc(s.cur_room)}">${esc(rmTxt)}</td>
-                <td data-label="${esc(s.cur_mapped_type)}"${futHint ? ` title="${esc(futHint)}"` : ""}>${mpLabel ? `<code>${esc(mpLabel)}</code>` : "–"}${linkedCnt ? ` <span class="pill ok">+${esc(linkedCnt)} ${esc(s.cur_linked_cnt)}</span>` : ""}${mp.needs_accessory_mode ? ` <span class="pill warn">Accessory</span>` : ""}</td>
+                <td data-label="${esc(s.cur_mapped_type)}"${futHint ? ` title="${esc(futHint)}"` : ""}><div class="cur-cell-type">${mpLabel ? `<code class="cur-code-trunc" title="${esc(mpLabel)}">${esc(mpLabel)}</code>` : "–"}${linkedCnt ? `<span class="pill ok">+${esc(linkedCnt)} ${esc(s.cur_linked_cnt)}</span>` : ""}${mp.needs_accessory_mode ? `<span class="pill warn">Accessory</span>` : ""}</div></td>
                 <td data-label="${esc(s.cur_status)}">
                   <button type="button" class="btn sm ${effInc ? "pri" : ""}" data-a="lazy" data-mod="ecosystems" data-fn="cur_ov_toggle" data-eid="${esc(eid)}" data-cur="${effInc ? "1" : "0"}" ${blocked ? "disabled" : ""}>${esc(effInc ? s.cur_inc : s.cur_exc)}</button>
                 </td>
-                <td data-label="${esc(s.cur_reason)}">
-                  ${isCrit ? `<span class="pill cur-crit">${esc(s.cur_critical_warn.split("（")[0])}</span> ` : ""}
+                <td data-label="${esc(s.cur_reason)}"><div class="cur-cell-reason">
+                  ${isCrit ? `<span class="pill cur-crit">${esc(s.cur_critical_warn.split("（")[0])}</span>` : ""}
                   <span class="pill ${effInc ? "ok" : ""}">${esc(localizeCuratorReason(it.reason, isZh))}</span>
-                </td>
+                </div></td>
               </tr>`;
             }).join("")}
           </tbody>
