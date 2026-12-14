@@ -18,7 +18,7 @@ import re
 import struct
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from unihome.net.engine import finish_cleanup
@@ -397,12 +397,18 @@ class BleakSource:
             except Exception as exc:
                 raise SourceUnavailable("bleak is not installed") from exc
             self._factory = BleakScanner
+        def _is_passive_scan_error(exc: Exception) -> bool:
+            if isinstance(exc, TypeError):
+                return True
+            msg = str(exc).lower()
+            return "passive" in msg or "or_pattern" in msg or "bluez" in msg
+
         used_passive = False
         try:
             scanner = self._factory(detection_callback=self._on_detect, scanning_mode="passive")
             used_passive = True
         except Exception as exc:
-            if isinstance(exc, TypeError) or (sys.platform == "darwin" and "passive" in str(exc).lower()):
+            if _is_passive_scan_error(exc):
                 scanner = self._factory(detection_callback=self._on_detect)
             else:
                 raise
@@ -410,15 +416,17 @@ class BleakSource:
         try:
             _install_macos_autorelease_loop(asyncio.get_running_loop())
             try:
-                await scanner.start()
+                async with asyncio.timeout(10.0):
+                    await scanner.start()
             except Exception as exc:
-                if used_passive and sys.platform == "darwin" and "passive" in str(exc).lower():
+                if used_passive and _is_passive_scan_error(exc):
                     with contextlib.suppress(BaseException):
                         await finish_cleanup(scanner.stop())
                     _clear_seen_devices(scanner)
                     scanner = self._factory(detection_callback=self._on_detect)
                     self._scanner = scanner
-                    await scanner.start()
+                    async with asyncio.timeout(10.0):
+                        await scanner.start()
                 else:
                     raise
             _install_cb_service_data_filter(scanner)
@@ -490,14 +498,50 @@ def _extract_relevant_ad(
 class HaBluetoothSource:
     """Subscribe passive BLE advertisements from Home Assistant's Bluetooth stack."""
 
-    __slots__ = ("_last_err_ts", "_recent_fps", "_unsub", "adapter", "hass")
+    __slots__ = ("_addr_unsubs", "_last_err_ts", "_nodes_unsub", "_recent_fps", "_unsub", "adapter", "hass")
 
     def __init__(self, adapter: BleAdapter, hass: Any) -> None:
         self.adapter = adapter
         self.hass = hass
         self._unsub: Callable[[], None] | None = None
+        self._nodes_unsub: Callable[[], None] | None = None
+        self._addr_unsubs: dict[str, Callable[[], None]] = {}
         self._recent_fps: dict[tuple[str, str], tuple[Any, float]] = {}
         self._last_err_ts = -60.0
+
+    def _sync_mesh_addresses(self, macs: Iterable[str] | None = None) -> None:
+        """Subscribe per-MAC HA advertisement callbacks so raw ``0x2A`` Mesh frames bypass UUID filters."""
+        if self.hass is None or self._unsub is None:
+            return
+        try:
+            from homeassistant.components import bluetooth  # type: ignore[import-not-found]
+        except Exception:
+            return
+        reg_adv = getattr(bluetooth, "async_register_advertisement_callback", None)
+        if not callable(reg_adv):
+            return
+        if macs is None:
+            mesh_macs_fn = getattr(self.adapter, "mesh_macs", None)
+            raw_macs = mesh_macs_fn() if callable(mesh_macs_fn) else ()
+        else:
+            raw_macs = macs
+        target: set[str] = set()
+        for raw in raw_macs:
+            nmac = try_normalize_mac(raw) if raw else ""
+            if nmac:
+                target.add(nmac.upper())
+        for old_mac in [m for m in self._addr_unsubs if m not in target]:
+            unsub = self._addr_unsubs.pop(old_mac, None)
+            if callable(unsub):
+                with contextlib.suppress(Exception):
+                    unsub()
+        for mac in sorted(target):
+            if mac in self._addr_unsubs:
+                continue
+            try:
+                self._addr_unsubs[mac] = reg_adv(self.hass, self._on_service_info, mac)
+            except Exception as err:
+                _LOG.debug("HA bluetooth address register %s skipped: %s", mac, err)
 
     @property
     def active(self) -> bool:
@@ -641,6 +685,10 @@ class HaBluetoothSource:
                     u()
 
         self._unsub = _stop_all
+        add_nodes_l = getattr(self.adapter, "add_mesh_nodes_listener", None)
+        if callable(add_nodes_l):
+            self._nodes_unsub = add_nodes_l(self._sync_mesh_addresses)
+        self._sync_mesh_addresses()
 
         discovered_fn = getattr(bluetooth, "async_discovered_service_info", None)
         if callable(discovered_fn):
@@ -655,6 +703,15 @@ class HaBluetoothSource:
         return True
 
     def stop(self) -> None:
+        nodes_unsub, self._nodes_unsub = self._nodes_unsub, None
+        if callable(nodes_unsub):
+            with contextlib.suppress(Exception):
+                nodes_unsub()
+        for mac in list(self._addr_unsubs):
+            u = self._addr_unsubs.pop(mac, None)
+            if callable(u):
+                with contextlib.suppress(Exception):
+                    u()
         unsub, self._unsub = self._unsub, None
         if unsub is not None:
             unsub()

@@ -72,7 +72,7 @@ _AUX_LIGHT_RE = re.compile(
     r"\b(?:indicator|status[_ -]?led|backlight|power[_ -]?led|wifi[_ -]?led|sys(?:tem)?[_ -]?led|btn[_ -]?led|led[_ -]?(?:status|indicator|power|wifi|ring))\b",
     re.I,
 )
-_PLUG_HINT_RE = re.compile(r"plug|strip|outlet|socket|power[_ -]?strip|powerbar|排插|插座|插排|插线板|接线板|拖线板", re.I)
+_PLUG_HINT_RE = re.compile(r"plug|strip|outlet|socket|power[_ -]?strip|powerbar|cmpower|排插|插座|插排|插线板|接线板|拖线板", re.I)
 _MAJOR_CTL_PLATFORMS = ("climate", "water_heater", "humidifier", "fan", "cover", "lock", "vacuum", "camera", "media_player")
 _UNLOADING_ENTRY_STATES = frozenset({"loaded", "unload_in_progress", "setup_in_progress"})
 
@@ -644,7 +644,7 @@ class UniHomeEspSwitch(_UniHomeEspEntity, SwitchEntity):
                 str(dinfo.get(k) or "")
                 for k in ("name", "friendly_name", "model", "project_name")
             )
-            if _PLUG_HINT_RE.search(f"{dev_txt} {node_id} {self._attr_name}"):
+            if _PLUG_HINT_RE.search(f"{dev_txt} {node_id} {obj_id} {self._attr_name}"):
                 self._attr_device_class = getattr(dc_cls, "OUTLET", None)
         self._attr_assumed_state = bool(getattr(info, "assumed_state", False))
 

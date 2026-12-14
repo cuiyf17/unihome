@@ -26,6 +26,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import Any
 
 from unihome.net.engine import read_bounded_response
+from unihome.net.jsonwire import dumps_bytes as _json_dumps_bytes
 
 from .._util import accepts_kw as _accepts_kw
 from .._util import close_obj as _close_obj
@@ -261,8 +262,12 @@ def _snapshot_sig(data: Mapping[str, Any]) -> str:
             payload[k] = _canon_homes_for_sig(v)
         else:
             payload[k] = v
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+    try:
+        raw_bytes = _json_dumps_bytes(payload, sort_keys=True)
+    except (TypeError, ValueError):
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+        raw_bytes = raw.encode("utf-8")
+    return hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
 
 
 def snapshot_to_dict(snap: Any) -> dict[str, Any]:

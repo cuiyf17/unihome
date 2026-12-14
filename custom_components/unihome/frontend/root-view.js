@@ -2,7 +2,7 @@
 import { bannerHtml, copyText, ensureStyle, esc as _esc, isZhLang, NO_AUTO } from "./view-utils.js";
 
 const ROOT_CSS = `.steps{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:16px}.steps span{font-size:13px;color:var(--uh-sec);border-radius:999px;padding:6px 12px;background:var(--um)}.steps span.on{background:var(--uh-pri);color:#fff}.steps span.done{background:var(--us);color:var(--uh-pri)}ol.plan{display:grid;margin:0;padding-left:22px;gap:10px}ol.plan li{padding-left:4px}.subcard{background:color-mix(in oklab,var(--uh-s2) 36%,var(--uh-s1))}`;
-const LOGS_CSS = `.logs{font-family:var(--code-font-family,monospace);font-size:12.5px;scrollbar-width:thin;scrollbar-color:color-mix(in oklab,var(--uh-sec) 40%,transparent) transparent;line-height:1.55;max-height:calc(100dvh - 260px);min-height:300px;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;overscroll-behavior:contain;padding:8px 0}.logs div{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:1px 12px;white-space:pre-wrap;word-break:break-word}.logs div:hover{background:var(--um)}.logs .lv{font-weight:600;width:58px}.lv.INFO{color:var(--uh-pri)}.lv.DEBUG{color:var(--uh-sec)}.lv.WARNING{color:var(--uh-warn)}.lv.ERROR{color:var(--uh-err)}`;
+const LOGS_CSS = `.logs{font-family:var(--code-font-family,monospace);font-size:12.5px;scrollbar-width:thin;scrollbar-color:color-mix(in oklab,var(--uh-sec) 40%,transparent) transparent;line-height:1.55;max-height:calc(100dvh - 300px);min-height:300px;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;overscroll-behavior:contain;padding:8px 0}.logs div{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:1px 12px;white-space:pre-wrap;word-break:break-word}.logs div:hover{background:var(--um)}.logs .lv{font-weight:600;width:58px}.lv.INFO{color:var(--uh-pri)}.lv.DEBUG{color:var(--uh-sec)}.lv.WARNING{color:var(--uh-warn)}.lv.ERROR{color:var(--uh-err)}.log-diag{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px;font-size:12px}.log-diag .pill{font-size:11.5px}`;
 const SUB_CSS = `.qr{display:flex;align-items:center;flex-wrap:wrap;gap:20px}.qr img,.qr .ph{width:200px;height:200px;border-radius:12px;background:#fff;padding:8px;border:1px solid var(--uh-div);display:inline-flex;align-items:center;justify-content:center;color:var(--uh-sec)}.sticky-foot{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:2;padding:12px 18px;border-radius:14px;background:color-mix(in oklab,var(--uh-s1) 94%,transparent);border:1px solid var(--upb);backdrop-filter:blur(12px)}.dirty{color:var(--uh-warn);font-size:13px}.kin{width:250px;font-family:var(--code-font-family,monospace);font-size:12.5px}.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,210px) 36px;gap:8px 12px;align-items:center;padding:11px 0;border-top:1px solid var(--uh-div)}.set:first-of-type{border-top:0}.set input[type=checkbox]{justify-self:end;display:block;margin-inline-start:auto;flex:none;appearance:none;position:relative;width:40px;height:22px;min-width:40px;min-height:0;padding:0;border-radius:999px;border:1.5px solid var(--uh-bdr);background:var(--um);cursor:pointer;transition:background .15s,border-color .15s}.set input[type=checkbox]::before{content:"";position:absolute;top:50%;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;border:1px solid var(--uh-div);transform:translateY(-50%);transition:transform .15s}.set input[type=checkbox]:checked{background:var(--uh-pri);border-color:var(--uh-pri)}.set input[type=checkbox]:checked::before{transform:translate(18px,-50%);border-color:transparent}.set input[type=checkbox]:focus-visible{outline:2px solid var(--uh-pri);outline-offset:2px}.set b{font-weight:500;font-size:14px}.set small{display:block;font-size:12px;margin-top:2px;color:var(--uh-sec)}.set input:not([type=checkbox]),.set select{width:100%}.flt-sec{padding:14px 0;border-top:1px solid var(--uh-div)}.flt-sec:first-of-type{border-top:0;padding-top:4px}.flt-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.flt-hd select{width:auto;min-height:32px;padding:4px 12px;font-size:12.5px;border-radius:999px;background:var(--uh-s2);border-color:var(--uh-div);font-weight:500}.chips label{position:relative;display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:500;padding:6px 13px;min-height:34px;border-radius:999px;background:var(--uh-s2);border:1.5px solid var(--uh-div);color:var(--uh-pt);max-width:100%;overflow-wrap:anywhere;cursor:pointer;transition:background .15s,border-color .15s}.chips label:hover{border-color:var(--upb)}.chips label:is(.on,:has(:checked)){background:var(--us);border-color:var(--uh-pri);color:var(--uh-pri);font-weight:600}.chips label:is(.on,:has(:checked))::before{content:"✓";font-size:11.5px;font-weight:700}.chips label:has(:focus-visible){outline:2px solid var(--uh-pri);outline-offset:2px}.chips input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}.btn{white-space:nowrap}.set.nav{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 16px}.set.nav>:first-child{flex:1 1 240px;min-inline-size:0}.rb-sec{margin-top:12px;padding-top:12px;border-top:1px solid var(--uh-div)}.rb-hdr{display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px}.rb-rows{display:grid;gap:8px;margin-top:8px}.rb-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}.rb-row .name{flex:1 1 240px;min-inline-size:0}.rb-row .name small{display:block;font-size:12px;color:var(--uh-sec);margin-top:3px}.rb-pills{display:inline-flex;flex-wrap:wrap;gap:5px;margin-inline-start:6px;vertical-align:middle}.rb-togs{display:grid;gap:6px;margin-top:10px}.rb-acts{display:flex;flex-wrap:wrap;gap:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}@container(max-width:480px){.set{grid-template-columns:1fr auto}.set>:nth-child(2){grid-column:1/-1;grid-row:2}}@media(max-width:640px){.kform{flex-wrap:nowrap}.kin{flex:1;min-width:0;width:auto}}`;
 
 const useCss = (panel, attr, css) => {
@@ -50,7 +50,38 @@ export function renderLogs({ t, s, ls, LEVELS, opt, esc = _esc, icon, panel }) {
     const d = new Date(ts * 1000);
     return isNaN(d) ? esc(ts) : d.toTimeString().slice(0, 8);
   };
-  return `${useCss(panel, "data-uh-logs-css", LOGS_CSS)}<div class="toolbar"><select data-bind="logLevel" title="${t.logs_level}">${LEVELS.map((l) => opt(l, l, s.logLevel === l)).join("")}</select><div class="search">${icon("magnify")}<input type="search" data-bind="logQ" placeholder="${t.logs_filter}" value="${esc(s.logQ)}"></div><button class="btn sm ${s.follow ? "pri" : ""}" data-a="log_follow">${icon("chevron-right", 16)}${t.logs_follow}</button><button class="btn sm" data-a="log_copy">${t.logs_copy}</button><button class="btn sm" data-a="log_reload">${icon("refresh", 16)}</button></div><div class="card p0"><div class="logs">${ls.length ? ls.map((l) => `<div><span class="muted">${fmtT(l.ts)}</span><span class="lv ${esc(l.level)}">${esc(l.level)}</span><span><span class="muted">${esc(l.logger || "")}</span> ${esc(l.msg)}</span></div>`).join("") : `<p class="empty">${t.logs_empty}</p>`}</div></div>`;
+  const isZh = isZhLang(panel?._effLang?.() || "");
+  const bkLv = String(s.logBackendLevel || "").toUpperCase();
+  const cfgLv = String(s.logConfiguredLevel || "WARNING").toUpperCase();
+  const selIdx = LEVELS.indexOf(String(s.logLevel || "").toUpperCase());
+  const bkIdx = LEVELS.indexOf(bkLv);
+  const captureBlocked = !!(bkLv && selIdx >= 0 && bkIdx > selIdx);
+  const captureBtn = bkLv === "DEBUG"
+    ? `<button class="btn sm" data-a="log_set_level" data-level="RESET">${esc(isZh ? `恢复默认 (${cfgLv})` : `Reset (${cfgLv})`)}</button>`
+    : `<button class="btn sm pri" data-a="log_set_level" data-level="DEBUG">${esc(isZh ? "开启 DEBUG 采集" : "Capture DEBUG")}</button>`;
+  const warnBanner = captureBlocked
+    ? bannerHtml(
+      icon,
+      "warn",
+      `<span>${esc(isZh
+        ? `当前后端日志采集级别为 ${bkLv}，因此低于 ${bkLv} 的日志（含 DEBUG）不会被记录，下拉框仅作前端筛选。`
+        : `Backend log capture is currently ${bkLv}; records below ${bkLv} (including DEBUG) are not emitted yet.`)}</span> <button class="btn sm pri" data-a="log_set_level" data-level="${esc(s.logLevel)}">${esc(isZh ? `一键开启后端 ${s.logLevel} 采集` : `Enable ${s.logLevel} Capture`)}</button>`,
+      { style: "margin:0 0 10px" },
+    )
+    : "";
+  const st = s.logBleStats && s.logBleStats.available ? s.logBleStats : null;
+  const diagRow = `<div class="log-diag">
+    <span class="pill ${bkLv === "DEBUG" ? "ok" : ""}">${esc(isZh ? "后端采集" : "Backend")}: <b>${esc(bkLv || "–")}</b></span>
+    ${st ? `
+      <span class="pill num">BLE ${esc(st.frames ?? 0)}</span>
+      <span class="pill num">${esc(isZh ? "已发布" : "Pub")} ${esc(st.published ?? 0)}</span>
+      <span class="pill num">Mesh ${esc(st.mesh_messages ?? 0)}</span>
+      <span class="pill ${st.heard_devices > 0 ? "ok" : ""} num">${esc(isZh ? "已收推" : "Heard")} ${esc(st.heard_devices ?? 0)}</span>
+      ${st.no_key > 0 ? `<span class="pill warn num">${esc(isZh ? "缺密钥" : "No key")} ${esc(st.no_key)}</span>` : ""}
+      ${st.conflicts > 0 ? `<span class="pill warn num">${esc(isZh ? "代理槽冲突" : "Slot conflict")} ${esc(st.conflicts)}</span>` : ""}
+    ` : ""}
+  </div>`;
+  return `${useCss(panel, "data-uh-logs-css", LOGS_CSS)}<div class="toolbar"><select data-bind="logLevel" title="${t.logs_level}">${LEVELS.map((l) => opt(l, l, s.logLevel === l)).join("")}</select>${captureBtn}<div class="search">${icon("magnify")}<input type="search" data-bind="logQ" placeholder="${t.logs_filter}" value="${esc(s.logQ)}"></div><button class="btn sm ${s.follow ? "pri" : ""}" data-a="log_follow">${icon("chevron-right", 16)}${t.logs_follow}</button><button class="btn sm" data-a="log_copy">${t.logs_copy}</button><button class="btn sm" data-a="log_reload">${icon("refresh", 16)}</button></div>${diagRow}${warnBanner}<div class="card p0"><div class="logs">${ls.length ? ls.map((l) => `<div><span class="muted">${fmtT(l.ts)}</span><span class="lv ${esc(l.level)}">${esc(l.level)}</span><span><span class="muted">${esc(l.logger || "")}</span> ${esc(l.msg)}</span></div>`).join("") : `<p class="empty">${t.logs_empty}</p>`}</div></div>`;
 }
 
 const FCATS = ["rooms", "connection", "models", "devices"];
@@ -526,6 +557,24 @@ export async function handleRootAction({ a, el, ds, panel, WS, eq, clone, csshAr
     case "log_reload":
       await panel._lp("logs");
       return false;
+    case "log_set_level": {
+      const target = String((ds && ds.level) || "DEBUG").toUpperCase();
+      const r = await w(WS.LOG_LEVEL_SET, { level: target });
+      if (r) {
+        if (Array.isArray(r.lines)) s.logs = r.lines;
+        if (r.backend_level) s.logBackendLevel = r.backend_level;
+        if (r.configured_level) s.logConfiguredLevel = r.configured_level;
+        if (r.ble_stats !== undefined) s.logBleStats = r.ble_stats;
+        if (["DEBUG", "INFO", "WARNING", "ERROR"].includes(target)) s.logLevel = target;
+      }
+      const isZh = isZhLang(panel?._effLang?.() || "");
+      panel._toast(
+        target === "RESET"
+          ? (isZh ? `已恢复默认日志级别 (${r?.backend_level || ""})` : `Restored log level (${r?.backend_level || ""})`)
+          : (isZh ? `已开启后端 ${r?.backend_level || target} 实时采集` : `Backend ${r?.backend_level || target} capture enabled`),
+      );
+      return true;
+    }
     case "gw_ctl": {
       const r = await w(WS.GATEWAY_CONTROL, { gateway: ds.host, action: ds.act, dry_run: true });
       s.gwCtl = { host: ds.host, action: ds.act, plan: r.plan };

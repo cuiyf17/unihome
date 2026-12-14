@@ -201,7 +201,7 @@ async def test_gateway_root_linp_hb01_mesh_protocol_and_latency_seed_cleanup(has
         res = await tr.get_props([PropKey("1161972700", 2, 1)])
         assert res[0].code == CODE_NO_VALUE
         assert published == []
-        assert tr.pop_op_rtt_ms("1161972700") == pytest.approx(0.2)
+        assert tr.pop_op_rtt_ms("1161972700") is None
     finally:
         await tr.stop()
 

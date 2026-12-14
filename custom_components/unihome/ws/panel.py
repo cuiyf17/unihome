@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import itertools
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -43,12 +44,120 @@ def ws_status(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     connection.send_result(msg["id"], rt.status_payload())
 
 
+_VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+
+
+def _effective_log_level() -> str:
+    lvl = logging.getLogger("unihome").getEffectiveLevel()
+    name = str(logging.getLevelName(lvl) or "").upper()
+    return name if name in _VALID_LOG_LEVELS or name == "CRITICAL" else "WARNING"
+
+
+def _configured_log_level(rt: Any) -> str:
+    opt_fn = getattr(rt, "option", None)
+    raw = opt_fn("log_level", "warning") if callable(opt_fn) else "warning"
+    lvl = str(raw or "warning").strip().upper()
+    return lvl if lvl in _VALID_LOG_LEVELS else "WARNING"
+
+
+def _ble_diag_summary(rt: Any) -> dict[str, Any]:
+    """Return compact BLE / Mesh telemetry counters for the Log Panel (zero I/O)."""
+    from ..ecosystems.payload import find_mesh_pool_and_transport
+
+    pool, mesh_tr = find_mesh_pool_and_transport(rt)
+    adapter = getattr(mesh_tr, "adapter", None) or getattr(pool, "adapter", None) or getattr(rt, "ble_adapter", None)
+    if adapter is None:
+        stack = getattr(rt, "stack", None)
+        transports = getattr(stack, "transports", None)
+        t_iter = transports.values() if isinstance(transports, Mapping) else (transports or ())
+        for tr in t_iter:
+            cand = getattr(tr, "adapter", None)
+            if cand is not None and isinstance(getattr(cand, "stats", None), Mapping):
+                adapter = cand
+                break
+    stats = getattr(adapter, "stats", None)
+    has_stats = isinstance(stats, Mapping)
+    proxies_connected = 0
+    conflicts = 0
+    if pool is not None:
+        raw_px = getattr(pool, "proxies", None)
+        px_iter = raw_px.values() if isinstance(raw_px, Mapping) else (raw_px or ())
+        for px in px_iter:
+            if isinstance(px, Mapping):
+                if px.get("connected"):
+                    proxies_connected += 1
+                if px.get("subscription_conflict"):
+                    conflicts += 1
+    heard_devices = 0
+    vfn = getattr(mesh_tr, "verify_stats", None)
+    if callable(vfn):
+        try:
+            v = vfn()
+            if isinstance(v, Mapping):
+                heard_devices = int(v.get("heard_devices") or 0)
+        except Exception:
+            heard_devices = 0
+    return {
+        "available": bool(has_stats or mesh_tr is not None or pool is not None),
+        "frames": int(stats.get("frames", 0)) if has_stats else 0,
+        "published": int(stats.get("published", 0)) if has_stats else 0,
+        "mesh_messages": int(stats.get("mesh_messages", 0)) if has_stats else 0,
+        "no_key": int(stats.get("no_key", 0)) if has_stats else 0,
+        "decrypt_failed": int(stats.get("decrypt_failed", 0)) if has_stats else 0,
+        "heard_devices": heard_devices,
+        "proxies_connected": proxies_connected,
+        "conflicts": conflicts,
+    }
+
+
 @make_ws_cmd("unihome/logs", {vol.Optional("limit"): int}, pass_rt=True)
 def ws_logs(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     limit = _clamp_int(msg.get("limit"), 200, 1, LOG_BUFFER)
     records = rt.logs.records
     n = len(records)
-    connection.send_result(msg["id"], {"lines": list(itertools.islice(records, max(0, n - limit), n))})
+    connection.send_result(
+        msg["id"],
+        {
+            "lines": list(itertools.islice(records, max(0, n - limit), n)),
+            "backend_level": _effective_log_level(),
+            "configured_level": _configured_log_level(rt),
+            "ble_stats": _ble_diag_summary(rt),
+        },
+    )
+
+
+@make_ws_cmd(
+    "unihome/log_level_set",
+    {
+        vol.Required("level"): vol.In(("DEBUG", "INFO", "WARNING", "ERROR", "RESET")),
+        vol.Optional("persist", default=False): bool,
+        vol.Optional("limit"): int,
+    },
+    pass_rt=True,
+)
+def ws_log_level_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Dynamically change runtime log capture level for UniHome loggers without restart."""
+    from .. import _apply_log_level
+
+    raw = str(msg.get("level") or "DEBUG").strip().upper()
+    target = _configured_log_level(rt) if raw == "RESET" else raw
+    _apply_log_level(target)
+    if bool(msg.get("persist", False)) and raw != "RESET" and getattr(rt, "entry", None) is not None:
+        update_entry_options(hass, rt.entry, log_level=target.lower())
+    logging.getLogger("unihome").info("UniHome live log level set to %s", target)
+    limit = _clamp_int(msg.get("limit"), 500, 1, LOG_BUFFER)
+    records = rt.logs.records
+    n = len(records)
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "backend_level": _effective_log_level(),
+            "configured_level": _configured_log_level(rt),
+            "lines": list(itertools.islice(records, max(0, n - limit), n)),
+            "ble_stats": _ble_diag_summary(rt),
+        },
+    )
 
 
 @make_ws_cmd("unihome/subscribe", pass_rt=True)

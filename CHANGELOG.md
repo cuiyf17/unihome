@@ -5,6 +5,18 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.6] - 2026-12-14
+
+### Added
+
+- **Refactored Multi-Ecosystem Smart Curator UI & Independent Room Systems (`HomeKit` / `Google · Gemini Home` / `Matter`)**: Redesigned the Curator card into 4 top-level tabs (`HA 房间底座`, `Apple HomeKit`, `Google · Gemini Home`, `Matter Bridge`) with independent per-ecosystem room mapping fields (`homekit_room_lang`, `matter_room_lang`, `google_room_lang`), scoped room-mapping saves (`scope`) so editing one ecosystem never overwrites another, one-click batch HA area assignment (`batch_assign`), Apple Home Setup Sheet preview & clipboard copy, and expanded cross-ecosystem device mapping rules (`mapping_rules.py`), HA room management (`room_manage`), and ESPHome `cmpower` outlet classification.
+
+### Fixed
+
+- **Curator Panel Stepper Overlap & CSS Bleed**: Scoped top-level navigation sticky rules in `unihome-panel.js` to `.uh-shell>nav` and replaced the inner `<nav>` stepper inside `ecosystems-view.js` with a clean `role="tablist"` tab bar and 3-column workflow substeps, eliminating sticky overlap/clipping over KPI badges and excess whitespace.
+- **BLE Mesh Occupancy Real-Time Sync (`linp.sensor_occupy.hb01` / Hassbian #311)**: Added per-key push tracking (`has_pushed_key` / `is_push_only_read`) on `gateway_root` and `cloud_mqtt`, bypassed `_cloud_miss` throttling on unpushed keys in `TransportRouter`, polled unpushed keys in `async_poll_once`, and ensured `_get_property` notifies HA entities when live state updates arrive.
+- **Post-v0.3.6 Login / Reload Freeze Hardening (Hassbian #313)**: Offloaded `miot-spec` index JSON decode/compaction via `asyncio.to_thread`, enforced a bounded `bindkey_budget_s` in `CloudAccount.sync_account`, added Linux/BlueZ passive BLE fallback with a 10s start timeout, bounded `UniHomeRuntime.async_stop`, guarded `_on_auth_ok` against re-entrant reloads, used `async_locked_reload` in `_renew_devices`, added a fast HA `DeviceRegistry` lookup path in `_util.get_device_by_did`, and switched `_snapshot_sig` to `orjson`.
+
 ## [0.4.5] - 2026-12-14
 
 ### Added

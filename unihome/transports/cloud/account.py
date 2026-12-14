@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import secrets
 import time
@@ -293,7 +294,7 @@ class CloudAccount:
                 warnings.append(f"bindkey {did}: {e}")
                 return did, None
 
-    async def sync_account(self) -> AccountSnapshot:
+    async def sync_account(self, *, bindkey_budget_s: float = 25.0) -> AccountSnapshot:
         """Devices are required; rooms, bindkeys and the central cert are best
         effort and reported in ``warnings`` when they fail."""
         snap = AccountSnapshot(region=self.region, auth_style=self.api.style,
@@ -404,14 +405,34 @@ class CloudAccount:
                     if self.api.style == "oauth":
                         stop_ble = True
             if not stop_ble and len(ble_devs) > 1:
-                for did, key in await asyncio.gather(
-                    *(
+                tasks = [
+                    asyncio.create_task(
                         self._bindkey(d.did, snap.warnings, pdid=_extract_device_pdid(d))
-                        for d in ble_devs[1:]
                     )
-                ):
-                    if key:
-                        snap.ble_bindkeys[did] = key
+                    for d in ble_devs[1:]
+                ]
+                budget = max(0.05, float(bindkey_budget_s))
+                completed = 0
+                try:
+                    async with asyncio.timeout(budget):
+                        for fut in asyncio.as_completed(tasks):
+                            did, key = await fut
+                            completed += 1
+                            if key:
+                                snap.ble_bindkeys[did] = key
+                except TimeoutError:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                        elif not t.cancelled():
+                            with contextlib.suppress(Exception):
+                                did, key = t.result()
+                                if key and did not in snap.ble_bindkeys:
+                                    snap.ble_bindkeys[did] = key
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    snap.warnings.append(
+                        f"ble bindkeys partial ({completed}/{len(tasks)} fetched within {budget:.1f}s budget)"
+                    )
 
         if self.want_central_cert:
             if self.api.style != "oauth":

@@ -9,7 +9,16 @@ from .engine import CurateOptions, curate_entities
 from .google_adapter import async_apply_google, async_plan_google, async_rollback_google
 from .homekit_adapter import _find_homekit_entry, _stale_in_homekit_filter, async_apply_homekit, async_plan_homekit, async_rollback_homekit
 from .matter_adapter import async_apply_matter, async_plan_matter, async_rollback_matter, detect_three_way_overlaps, resolve_matter_exposed_eids
-from .room_mapping import audit_ha_rooms, build_room_mapping
+from .room_mapping import (
+    async_assign_ha_area,
+    async_batch_assign_ha_areas,
+    async_create_ha_area,
+    async_delete_ha_area,
+    async_rename_ha_area,
+    audit_ha_rooms,
+    build_room_mapping,
+    build_room_mapping_with_prefs,
+)
 from .store import CuratorStore, get_curator_store
 
 
@@ -18,14 +27,16 @@ async def async_get_room_mapping(hass: Any) -> dict[str, Any]:
     store = get_curator_store(hass)
     saved = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
-    gg_lang = str(prefs.get("google_room_lang") or "detected")
-    rm = build_room_mapping(hass, saved, google_room_lang=gg_lang)
+    rm = build_room_mapping_with_prefs(hass, saved, prefs)
     return {
         "ok": True,
         "rooms": rm["rooms"],
         "by_area_id": rm["by_area_id"],
         "audit": rm["audit"],
         "google_room_lang": rm["google_room_lang"],
+        "homekit_room_lang": rm["homekit_room_lang"],
+        "matter_room_lang": rm["matter_room_lang"],
+        "ecosystem_room_modes": rm["ecosystem_room_modes"],
         "prefs": prefs,
         "snapshots": await store.async_list_snapshots(),
     }
@@ -36,13 +47,81 @@ async def async_set_room_mapping(
     mapping: Mapping[str, Mapping[str, Any]],
     *,
     google_room_lang: str | None = None,
+    homekit_room_lang: str | None = None,
+    matter_room_lang: str | None = None,
+    scope: str = "all",
 ) -> dict[str, Any]:
-    """Persist cross-ecosystem room mapping overrides and return refreshed table."""
+    """Persist cross-ecosystem room mapping overrides (all or scoped per ecosystem) and return refreshed table."""
     store = get_curator_store(hass)
     if google_room_lang in ("detected", "zh", "en"):
         await store.async_set_pref("google_room_lang", google_room_lang)
-    await store.async_set_room_mapping(mapping)
+    if homekit_room_lang in ("zh", "en"):
+        await store.async_set_pref("homekit_room_lang", homekit_room_lang)
+    if matter_room_lang in ("ha", "google", "en"):
+        await store.async_set_pref("matter_room_lang", matter_room_lang)
+    await store.async_merge_room_mapping(mapping, scope=scope)
     return await async_get_room_mapping(hass)
+
+
+async def async_manage_room(
+    hass: Any,
+    action: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Create, rename, delete, or assign HA areas and return refreshed room mapping."""
+    store = get_curator_store(hass)
+    act = str(action or "").strip().lower()
+    if act == "create_area":
+        extra = await async_create_ha_area(
+            hass,
+            store,
+            name=str(kwargs.get("name") or ""),
+            aliases=kwargs.get("aliases") or (),
+            icon=str(kwargs.get("icon") or ""),
+            homekit_room=str(kwargs.get("homekit_room") or ""),
+            google_room=str(kwargs.get("google_room") or ""),
+            matter_room=str(kwargs.get("matter_room") or ""),
+            floor_id=str(kwargs.get("floor_id") or ""),
+        )
+    elif act == "rename_area":
+        extra = await async_rename_ha_area(
+            hass,
+            store,
+            area_id=str(kwargs.get("area_id") or ""),
+            name=str(kwargs.get("name") or ""),
+            aliases=kwargs.get("aliases"),
+            icon=kwargs.get("icon"),
+        )
+    elif act == "delete_area":
+        extra = await async_delete_ha_area(
+            hass,
+            store,
+            area_id=str(kwargs.get("area_id") or ""),
+            force=bool(kwargs.get("force", False)),
+        )
+    elif act == "assign_area":
+        extra = await async_assign_ha_area(
+            hass,
+            store,
+            area_id=str(kwargs.get("area_id") or ""),
+            entity_ids=kwargs.get("entity_ids") or (),
+            device_ids=kwargs.get("device_ids") or (),
+            sync_device=bool(kwargs.get("sync_device", True)),
+        )
+    elif act == "batch_assign":
+        extra = await async_batch_assign_ha_areas(
+            hass,
+            store,
+            assignments=kwargs.get("assignments") or (),
+            sync_device=bool(kwargs.get("sync_device", True)),
+        )
+    else:
+        raise ValueError(f"Unsupported room management action: {action!r}")
+
+    refreshed = await async_get_room_mapping(hass)
+    refreshed["action"] = act
+    refreshed["action_result"] = extra
+    return refreshed
 
 
 async def async_curate_plan(
@@ -184,10 +263,15 @@ def compute_bridge_drift(
 __all__ = [
     "CurateOptions",
     "CuratorStore",
+    "async_assign_ha_area",
+    "async_create_ha_area",
     "async_curate_apply",
     "async_curate_plan",
     "async_curate_rollback",
+    "async_delete_ha_area",
     "async_get_room_mapping",
+    "async_manage_room",
+    "async_rename_ha_area",
     "async_set_room_mapping",
     "audit_ha_rooms",
     "build_room_mapping",

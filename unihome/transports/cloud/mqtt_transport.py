@@ -97,6 +97,7 @@ class CloudMqttTransport(Transport):
         self._last_token: str | None = None
         self._watched: set[str] = set()
         self._pushed_dids: set[str] = set()
+        self._pushed_keys: dict[str, set[tuple[int, int]]] = {}
         self._pending_watch: set[str] = set()
         self._known_dids: set[str] = set(self._initial_dids)
         self._excluded: set[str] = set()
@@ -139,6 +140,14 @@ class CloudMqttTransport(Transport):
         """Return True only when connected, watched, and at least one live push was observed."""
         return bool(self.health.connected and did in self._watched and did in self._pushed_dids)
 
+    def has_pushed_key(self, did: str, siid: int, piid: int) -> bool:
+        """Return True when connected, watched, and *(siid, piid)* was pushed."""
+        return bool(
+            self.health.connected
+            and did in self._watched
+            and (siid, piid) in self._pushed_keys.get(did, ())
+        )
+
     def push_dids(self) -> set[str]:
         return set(self._watched)
 
@@ -171,6 +180,7 @@ class CloudMqttTransport(Transport):
             self.client.reconnect = self._want_reconnect
         if was_running:
             self._pushed_dids.clear()
+            self._pushed_keys.clear()
             await self.client.stop()
             await self.client.start()
 
@@ -222,6 +232,7 @@ class CloudMqttTransport(Transport):
         was_connected = bool(self.health.connected)
         self.health.connected = False
         self._pushed_dids.clear()
+        self._pushed_keys.clear()
         # The client reconnects on its own with a bounded backoff. Until stop() the path is
         # trying, not idle (unless paused on dead refresh token awaiting reauth).
         self.health.state = "idle" if self._stopped else ("error" if self._auth_paused else "connecting")
@@ -328,6 +339,7 @@ class CloudMqttTransport(Transport):
         await cancel_tasks(tasks, exclude_current=False)
         self._pending_watch.clear()
         self._pushed_dids.clear()
+        self._pushed_keys.clear()
         await self.client.stop()
         self.health.connected = False
         self.health.state = "idle"
@@ -403,6 +415,7 @@ class CloudMqttTransport(Transport):
         self._known_dids.discard(did)
         self._pending_watch.discard(did)
         self._pushed_dids.discard(did)
+        self._pushed_keys.pop(did, None)
         if did in self._watched:
             self._watched.discard(did)
             await self._unsubscribe_topics(device_topics(did))
@@ -477,10 +490,19 @@ class CloudMqttTransport(Transport):
             self._parse_int(iid if raw_iid is None else raw_iid),
         )
 
+    def _record_pushed(self, did: str, siid: int, piid: int) -> None:
+        self._pushed_dids.add(did)
+        keys = self._pushed_keys.get(did)
+        if keys is None:
+            if len(self._pushed_keys) < 8192:
+                self._pushed_keys[did] = {(siid, piid)}
+        elif len(keys) < 256:
+            keys.add((siid, piid))
+
     def _prop(self, did: str, siid: int | None, piid: int | None, params: Any) -> None:
         if siid is not None and piid is not None and params is not None and not isinstance(params, (dict, list)):
             if did not in self._excluded:
-                self._pushed_dids.add(did)
+                self._record_pushed(did, siid, piid)
                 self.bus.publish(topics.PROP, PropValue(PropKey(did, siid, piid), params, source=self.kind))
             return
         items = params if isinstance(params, list) else (params,)
@@ -494,7 +516,7 @@ class CloudMqttTransport(Transport):
             if target is None:
                 continue
             item_did, item_siid, item_piid = target
-            self._pushed_dids.add(item_did)
+            self._record_pushed(item_did, item_siid, item_piid)
             self.bus.publish(topics.PROP, PropValue(
                 PropKey(item_did, item_siid, item_piid),
                 item["value"], source=self.kind))

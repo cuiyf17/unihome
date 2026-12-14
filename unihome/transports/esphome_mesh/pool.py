@@ -1290,6 +1290,11 @@ class EspHomeProxyPool:
         if cfg is not None:
             row["host"] = cfg.host
             row["port"] = cfg.port
+        elif client is not None:
+            host = str(getattr(client, "host", "") or "").strip()
+            if host:
+                row["host"] = host
+                row["port"] = int(getattr(client, "port", 6053) or 6053)
         return row
 
     @property

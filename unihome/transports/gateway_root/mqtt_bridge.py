@@ -195,6 +195,7 @@ class MqttBridge:
         self._recent_events: dict[tuple[str, int, int], tuple[float, str]] = {}
         self.heard: set[str] = set()
         self.prop_pushed: set[str] = set()
+        self.prop_pushed_keys: dict[str, set[tuple[int, int]]] = {}
         self.pending_miio_ids: set[int] = set()
         self.pending_miio_reads: set[int] = set()
         self.pending_miio_targets: dict[int, list[tuple[str, int, int]]] = {}
@@ -478,6 +479,7 @@ class MqttBridge:
         was_online = [d for d in self.devices.values() if d.did in owned_dids and d.online is not False]
         self.heard.clear()
         self.prop_pushed.clear()
+        self.prop_pushed_keys.clear()
         if self._disconnect_grace is not None:
             self._disconnect_grace.cancel()
             self._disconnect_grace = None
@@ -993,6 +995,7 @@ class MqttBridge:
                 elif code in (CODE_MESH_OFFLINE, -704030013):
                     self.heard.discard(did)
                     self.prop_pushed.discard(did)
+                    self.prop_pushed_keys.pop(did, None)
                 if self._write_ack_cbs:
                     for cb in tuple(self._write_ack_cbs):
                         with contextlib.suppress(Exception):
@@ -1038,6 +1041,7 @@ class MqttBridge:
             return
         self.heard.discard(did)
         self.prop_pushed.discard(did)
+        self.prop_pushed_keys.pop(did, None)
         dev = self.devices.get(did)
         if dev is None:
             if len(self.devices) >= 4096:
@@ -1071,6 +1075,12 @@ class MqttBridge:
         self._touch(pv.key.did)
         if from_push and pv.code == 0 and (pv.key.did in self.devices or len(self.devices) < 4096):
             self.prop_pushed.add(pv.key.did)
+            keys = self.prop_pushed_keys.get(pv.key.did)
+            if keys is None:
+                if len(self.prop_pushed_keys) < 8192:
+                    self.prop_pushed_keys[pv.key.did] = {(pv.key.siid, pv.key.piid)}
+            elif len(keys) < 256:
+                keys.add((pv.key.siid, pv.key.piid))
         if pv.origin is None:
             pv.origin = self.instance_id
         if self._prop_cbs:
@@ -1375,6 +1385,18 @@ class GatewayRootTransport(Transport):
             return did in self.bridge.prop_pushed
         return True
 
+    def is_push_only_read(self, did: str) -> bool:
+        """Return True when reads for *did* only consult local push cache."""
+        return self._is_push_only_read(did)
+
+    def has_pushed_key(self, did: str, siid: int, piid: int) -> bool:
+        """Return True when *(siid, piid)* has actually been pushed for *did*."""
+        if not self.can_reach(did) or self.is_standby_for(did):
+            return False
+        if self._is_mesh_subdevice(did) or self._is_ble(did) or self._is_mesh_group(did):
+            return (siid, piid) in self.bridge.prop_pushed_keys.get(did, ())
+        return True
+
     # -- control -----------------------------------------------------------
     async def get_props(self, keys: Iterable[PropKey]) -> list[PropValue]:
         keys = list(keys)
@@ -1404,8 +1426,6 @@ class GatewayRootTransport(Transport):
             if pv is None:
                 code = CODE_NO_VALUE if self._is_push_only_read(k.did) else -1
                 pv = PropValue(key=k, value=None, code=code, source=self.kind)
-                if code == CODE_NO_VALUE and k.did not in self._last_op_rtt_ms and not self.is_standby_for(k.did):
-                    self._set_op_rtt(k.did, 0.2)
             elif tup not in collected and k.did not in self._last_op_rtt_ms and self.bridge.fresh(tup):
                 self._set_op_rtt(k.did, 0.2)
             out.append(pv)

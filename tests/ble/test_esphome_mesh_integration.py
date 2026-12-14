@@ -1262,3 +1262,143 @@ async def test_esphome_mesh_unacked_verify_marks_unreachable_and_fails_next_writ
             await tr.set_props([PropValue(PropKey("m_lost", 2, 1), False)])
     finally:
         await tr.stop()
+
+
+async def test_esphome_mesh_has_push_verified_and_cross_source_correlator() -> None:
+    from unihome.transports._common import mark_connected
+
+    bus = EventBus()
+    state = MeshStateStore(
+        net_key=NET,
+        app_key=APP,
+        devices={
+            "hb01_1": MeshDeviceSpec(
+                did="hb01_1",
+                mac=MAC1,
+                pri_address=0x0040,
+                model="linp.sensor_occupy.hb01",
+                category="sensor",
+            )
+        },
+    )
+    adapter = BleAdapter(bus)
+    tr = EspHomeMeshTransport(bus, state, adapter=adapter)
+    mark_connected(tr)
+    try:
+        # Before receiving live property push, has_verified_push MUST stay False so polling is not blackholed.
+        assert tr.can_reach("hb01_1") is True
+        assert tr.has_push("hb01_1") is False
+        assert tr.has_verified_push("hb01_1") is False
+
+        # Correlator waiter resolves when a Mesh status arrives through cross-source adapter ingestion.
+        waiter = tr.correlator.register(0x0040, 2, 1)
+        pdu = mesh.build_unsegmented_access_pdu(
+            net_key=NET,
+            app_key=APP,
+            iv_index=0,
+            seq=11,
+            src=0x0040,
+            dst=state.unicast_address,
+            access=mesh.OP_MIOT_STATUS + bytes([2, 1]) + b"\x01\x00\x00\x00" + bytes([1, mesh.MIOT_TYPE_BOOL]),
+        )
+        adapter.ingest_mesh_pdu(pdu, source=TransportKind.BLE, source_node="ha_bt")
+        assert waiter.done() and waiter.result().data["siid"] == 2
+        assert tr.has_push("hb01_1") is True
+        assert tr.has_verified_push("hb01_1") is True
+        assert tr.verify_stats()["heard_devices"] == 1
+
+        tr.mark_device_reset("hb01_1")
+        assert tr.has_verified_push("hb01_1") is False
+    finally:
+        await tr.stop()
+
+
+def test_ha_bluetooth_source_subscribes_mesh_mac_and_ingests_raw_0x2a(monkeypatch) -> None:
+    import sys
+    import types
+
+    registered_matchers: list[Any] = []
+    addr_cbs: dict[str, list[Any]] = {}
+    addr_unsub_calls: list[str] = []
+
+    def fake_register_cb(_hass, cb, matcher, _mode):
+        registered_matchers.append((cb, matcher))
+        return lambda: None
+
+    def fake_register_adv(_hass, cb, address: str):
+        addr_cbs.setdefault(address, []).append(cb)
+
+        def _unsub():
+            addr_unsub_calls.append(address)
+            addr_cbs.pop(address, None)
+
+        return _unsub
+
+    fake_bt = types.ModuleType("homeassistant.components.bluetooth")
+    fake_bt.BluetoothScanningMode = SimpleNamespace(PASSIVE="passive")
+    fake_bt.async_register_callback = fake_register_cb
+    fake_bt.async_register_advertisement_callback = fake_register_adv
+    monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", fake_bt)
+
+    bus = EventBus()
+    props: list[PropValue] = []
+    bus.subscribe(busmod.PROP, props.append)
+    adapter = BleAdapter(bus)
+    dec = mesh.MeshDecoder(NET, APP, iv_index=0, own_address=0x0001)
+    adapter.set_mesh(dec, [MeshNode(did="hb01_did", address=0x0050, mac=MAC1, category="sensor")])
+
+    src = HaBluetoothSource(adapter, SimpleNamespace())
+    assert src.start() is True
+    assert MAC1 in addr_cbs
+
+    # Send raw 0x2A-only Mesh PDU (no FE95 / 1828 service_data) via the per-MAC callback.
+    pdu = mesh.build_unsegmented_access_pdu(
+        net_key=NET,
+        app_key=APP,
+        iv_index=0,
+        seq=5,
+        src=0x0050,
+        dst=0x0001,
+        access=mesh.OP_MIOT_STATUS + bytes([2, 1]) + b"\x01\x00\x00\x00" + bytes([1, mesh.MIOT_TYPE_BOOL]),
+    )
+    raw_ad = ad.build_ad_structure(ad.AD_MESH_MESSAGE, pdu)
+    svc_info = SimpleNamespace(
+        address=MAC1,
+        name="",
+        rssi=-58,
+        source="esphome-px1",
+        service_data={},
+        manufacturer_data={},
+        service_uuids=[],
+        raw=raw_ad,
+    )
+    for cb in addr_cbs[MAC1]:
+        cb(svc_info)
+
+    assert any(p.key == PropKey("hb01_did", 2, 1) and p.value is True for p in props)
+
+    # Removing the node unsubscribes the per-MAC callback cleanly.
+    adapter.set_mesh(dec, [])
+    assert MAC1 in addr_unsub_calls
+    src.stop()
+
+
+def test_pool_build_proxy_row_preserves_host_for_shared_node() -> None:
+    pool = EspHomeProxyPool(BleAdapter(EventBus()), MeshStateStore())
+    pool._shared_nodes.add("esp32-bluetooth-proxy")
+    pool._clients["esp32-bluetooth-proxy"] = SimpleNamespace(
+        host="10.10.10.200",
+        port=6053,
+        connected=True,
+        connections_free=0,
+        supports_adv_tx=True,
+        subscription_conflict=True,
+        subscription_confirmed=False,
+        scanner_state=None,
+        scanner_mode=None,
+        rtt_ms=12.4,
+    )
+    row = pool.proxies["esp32-bluetooth-proxy"]
+    assert row["host"] == "10.10.10.200"
+    assert row["port"] == 6053
+    assert row["subscription_conflict"] is True

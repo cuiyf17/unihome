@@ -39,6 +39,8 @@ class RegistryEntry:
     entity_category: Any | None = None
     device_class: str | None = None
     original_device_class: str | None = None
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    supported_features: int | None = None
 
     @property
     def domain(self) -> str:
@@ -68,6 +70,8 @@ class EntityRegistry:
         hidden_by: RegistryEntryHider | str | None = None,
         original_device_class: str | None = None,
         entity_category: Any | None = None,
+        capabilities: dict[str, Any] | None = None,
+        supported_features: int | None = None,
     ) -> RegistryEntry:
         eid = self.async_get_entity_id(domain, platform, unique_id)
         if eid is not None:
@@ -120,6 +124,8 @@ class EntityRegistry:
             hidden_by=hidden_by,
             original_device_class=original_device_class,
             entity_category=entity_category,
+            capabilities=dict(capabilities or {}),
+            supported_features=supported_features,
         )
         self.entities[eid] = e
         return e

@@ -15,7 +15,7 @@ from unihome.platforms.matter_bridge import (
 
 from ..matter_bridge import _collect_ha_entities, matter_bridge_manager
 from .engine import CurateOptions, EntityRecord, curate_entities, is_blocked_by_registry
-from .room_mapping import build_room_mapping
+from .room_mapping import build_room_mapping_with_prefs
 from .store import CuratorStore
 
 
@@ -130,8 +130,7 @@ async def async_plan_matter(
     """Build dry-run plan for UniHome local Matter Bridge using unified curation."""
     saved_rm = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
-    gg_lang = str(prefs.get("google_room_lang") or "detected")
-    rm_data = build_room_mapping(hass, saved_rm, google_room_lang=gg_lang)
+    rm_data = build_room_mapping_with_prefs(hass, saved_rm, prefs)
     rm_by_id = rm_data["by_area_id"]
 
     curated = curate_entities(hass, options, rm_by_id)
@@ -225,6 +224,8 @@ async def async_plan_matter(
         "can_hot_apply": True,
         "room_mapping": rm_data["rooms"],
         "google_room_lang": rm_data["google_room_lang"],
+        "homekit_room_lang": rm_data["homekit_room_lang"],
+        "matter_room_lang": rm_data["matter_room_lang"],
         "prefs": prefs,
         "snapshots": snapshots,
     }
@@ -242,8 +243,7 @@ async def async_apply_matter(
     plan = await async_plan_matter(hass, options, store, entry=entry)
     saved_rm = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
-    gg_lang = str(prefs.get("google_room_lang") or "detected")
-    rm_by_id = build_room_mapping(hass, saved_rm, google_room_lang=gg_lang)["by_area_id"]
+    rm_by_id = build_room_mapping_with_prefs(hass, saved_rm, prefs)["by_area_id"]
     records = curate_entities(hass, options, rm_by_id)["records"]
 
     selected = set(plan["recommended_entity_ids"])

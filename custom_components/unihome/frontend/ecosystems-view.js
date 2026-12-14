@@ -309,13 +309,13 @@ const L = {
     hk_sheet_copied: "已复制 Apple Home 房间配置清单",
     hk_reset_acc: "重置改名设备缓存",
     hk_reset_ok: "已发送 homekit.reset_accessory 重置指令",
-    cur_title: "多生态智能梳理与房间映射（HomeKit / Google·Gemini / Matter）",
-    cur_hint: "基于实体规范、设备聚簇与主控选举自动消重，先校准 HA 区域与中英房间名，再按生态演练与安全落地。",
-    cur_step1: "第一步：房间对应关系校准",
-    cur_step2: "第二步：按生态梳理预览 & 应用",
+    cur_title: "多生态智能梳理与独立房间体系（HomeKit / Google·Gemini / Matter）",
+    cur_hint: "HA 区域作为统一房间底座；苹果、谷歌与 Matter 各自独立维护房间命名与筛选策略，互不覆盖。",
+    cur_step1: "房间体系校准",
+    cur_step2: "按生态梳理预览 & 应用",
     cur_load_rm: "扫描房间与体检",
-    cur_save_rm: "保存房间映射",
-    cur_rm_saved: "房间映射已保存",
+    cur_save_rm: "保存当前生态房间映射",
+    cur_rm_saved: "当前生态房间映射已保存",
     cur_unassigned: "未分房间",
     cur_redundant: "冗余/模糊区",
     cur_area_mismatch: "实体/设备区冲突",
@@ -327,9 +327,38 @@ const L = {
     cur_gg_lang_detected: "沿用识别语言（匹配既有 Google 房间）",
     cur_gg_lang_zh: "全部使用 HA 中文房间名",
     cur_gg_lang_en: "全部使用英文房间名",
+    cur_hk_lang_lbl: "Apple 房间命名模式",
+    cur_hk_lang_zh: "跟随 HA 房间名（推荐）",
+    cur_hk_lang_en: "全部使用英文房间名",
+    cur_hk_prefix_lbl: "Apple 设备名前缀裁剪策略",
+    cur_hk_prefix_strip: "裁剪重复房间前缀（推荐：客厅吸顶灯 → 吸顶灯）",
+    cur_hk_prefix_keep: "保留完整设备名",
+    cur_hk_prefix_all_strip: "始终裁剪房间前缀",
+    cur_mt_lang_lbl: "Matter 房间来源模式",
+    cur_mt_lang_ha: "跟随 HA 区域（默认）",
+    cur_mt_lang_gg: "沿用 Google 房间",
+    cur_mt_lang_en: "全部使用英文房间名",
     cur_mt_room: "Matter 房间",
     cur_room_flags: "诊断与建议",
     cur_accept_en: "填入英文建议",
+    cur_create_area: "创建 HA 房间",
+    cur_new_area_ph: "新 HA 房间名（如：电竞房）",
+    cur_new_area_gg_ph: "Google 房间名（可留空）",
+    cur_del_area: "删除空房",
+    cur_assign_area: "分配房间",
+    cur_assign_all: "一键按建议全部分配",
+    cur_mismatch_fix: "采纳建议房间",
+    cur_area_created: "已在 HA 创建房间",
+    cur_area_deleted: "已删除空房间",
+    cur_area_assigned: "已分配至房间",
+    cur_hk_room_note: "Apple Home 独立房间体系：HAP 协议不支持从 HA 自动分房。此处设置用于智能裁剪配件房间前缀，并生成「家庭 App 分房对照清单」。",
+    cur_gg_banner: "Google · Gemini 独立房间体系：自动写入 entity_config 的 room_hint 与中英双语 aliases（与 Apple 房间设置互不覆盖）。",
+    cur_mt_banner: "Matter Bridge 独立房间体系：按设定同步房间至 Matter 端点，可独立于 Apple 或复用 Google 房间。",
+    cur_tab_rooms: "HA 房间底座",
+    cur_copy_hk_sheet: "复制分房清单",
+    cur_hk_sheet_copied: "已复制 Apple 家庭 App 分房对照清单",
+    cur_mapped_type: "映射类型",
+    cur_linked_cnt: "联动传感",
     cur_tab_hk: "Apple HomeKit",
     cur_tab_google: "Google · Gemini Home",
     cur_tab_matter: "Matter Bridge",
@@ -729,13 +758,13 @@ const L = {
     hk_sheet_copied: "Apple Home room setup sheet copied",
     hk_reset_acc: "Reset renamed accessories",
     hk_reset_ok: "Triggered homekit.reset_accessory",
-    cur_title: "Multi-Ecosystem Smart Curator & Room Mapping",
-    cur_hint: "Cluster physical devices, suppress auxiliary switches/duplicates, calibrate HA areas vs HomeKit/Google rooms, and preview safely before applying.",
-    cur_step1: "Step 1: Room Mapping Calibration",
-    cur_step2: "Step 2: Ecosystem Curate Preview & Apply",
+    cur_title: "Multi-Ecosystem Smart Curator & Independent Room Systems",
+    cur_hint: "Use HA Areas as the shared base, while Apple HomeKit, Google·Gemini, and Matter keep independent room rules without overwriting one another.",
+    cur_step1: "Room Calibration",
+    cur_step2: "Ecosystem Curate Preview & Apply",
     cur_load_rm: "Scan Rooms & Audit",
-    cur_save_rm: "Save Room Mapping",
-    cur_rm_saved: "Room mapping saved",
+    cur_save_rm: "Save Scoped Mapping",
+    cur_rm_saved: "Ecosystem room mapping saved",
     cur_unassigned: "Unassigned",
     cur_redundant: "Redundant Areas",
     cur_area_mismatch: "Area Mismatches",
@@ -747,9 +776,38 @@ const L = {
     cur_gg_lang_detected: "Auto-detected (match existing Google rooms)",
     cur_gg_lang_zh: "All HA Chinese area names",
     cur_gg_lang_en: "All English room names",
+    cur_hk_lang_lbl: "Apple Room Naming",
+    cur_hk_lang_zh: "Match HA Area Names (Recommended)",
+    cur_hk_lang_en: "All English Room Names",
+    cur_hk_prefix_lbl: "Apple Device Name Prefix Policy",
+    cur_hk_prefix_strip: "Strip Room Prefix in HomeKit (Recommended)",
+    cur_hk_prefix_keep: "Keep Full Device Name",
+    cur_hk_prefix_all_strip: "Always Strip Room Prefix",
+    cur_mt_lang_lbl: "Matter Room Source",
+    cur_mt_lang_ha: "Follow HA Areas (Default)",
+    cur_mt_lang_gg: "Follow Google Rooms",
+    cur_mt_lang_en: "All English Room Names",
     cur_mt_room: "Matter Room",
     cur_room_flags: "Audit & Hints",
     cur_accept_en: "Use EN",
+    cur_create_area: "Create HA Room",
+    cur_new_area_ph: "New HA room name",
+    cur_new_area_gg_ph: "Google room (optional)",
+    cur_del_area: "Delete",
+    cur_assign_area: "Assign",
+    cur_assign_all: "Auto-Assign All Suggested",
+    cur_mismatch_fix: "Accept Suggested",
+    cur_area_created: "HA room created",
+    cur_area_deleted: "Empty HA room deleted",
+    cur_area_assigned: "Assigned to room",
+    cur_hk_room_note: "Apple Home uses an independent room table: HAP cannot auto-assign Home rooms, so these rooms drive prefix stripping and generate the Home App Setup Sheet.",
+    cur_gg_banner: "Google · Gemini independent room system: writes entity_config room_hint and bilingual aliases without touching Apple or Matter rooms.",
+    cur_mt_banner: "Matter Bridge independent room system: syncs endpoint areas independently or inherits HA / Google rooms.",
+    cur_tab_rooms: "HA Areas Base",
+    cur_copy_hk_sheet: "Copy Setup Sheet",
+    cur_hk_sheet_copied: "Apple Home setup sheet copied",
+    cur_mapped_type: "Mapped Type",
+    cur_linked_cnt: "linked",
     cur_tab_hk: "Apple HomeKit",
     cur_tab_google: "Google · Gemini Home",
     cur_tab_matter: "Matter Bridge",
@@ -973,19 +1031,65 @@ const ECO_CSS = `
 .eco-meter>i{display:block;height:100%;background:var(--uh-pri);border-radius:999px}
 .eco-meter.warn>i{background:var(--uh-warn)}
 .eco-meter.err>i{background:var(--uh-err)}
-.cur-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--uh-div);margin:10px 0 12px;scrollbar-width:none}
+.cur-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--uh-div);margin:8px 0 12px;scrollbar-width:none}
 .cur-tabs [role="tab"]{position:relative;flex:none;background:none;border:0;color:var(--uh-sec);font:inherit;font-size:13.5px;font-weight:500;padding:8px 14px;cursor:pointer;white-space:nowrap}
 .cur-tabs [role="tab"]:focus-visible{outline:2px solid var(--uh-pri);outline-offset:-2px;border-radius:6px}
 .cur-tabs [role="tab"][aria-selected="true"]{color:var(--uh-pri);font-weight:600}
-.cur-tabs [role="tab"][aria-selected="true"]::after{content:"";position:absolute;left:10px;right:10px;bottom:0;height:2.5px;background:var(--uh-pri);border-radius:2px}
+.cur-tabs [role="tab"][aria-selected="true"]::after{content:"";position:absolute;inset:auto 10px 0;border-block-end:2.5px solid var(--uh-pri);border-radius:2px}
 .cur-tabpanel[hidden]{display:none}
-.table-wrapper{overflow-x:auto;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s0);container-type:inline-size}
+.cur-substeps-wrap{margin:4px 0 12px}
+.cur-substeps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;list-style:none;padding:0;margin:0}
+.cur-step-btn{width:100%;display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:11px;border:1px solid var(--uh-div);background:var(--uh-s2);color:inherit;font:inherit;text-align:left;cursor:pointer;transition:border-color .15s,background .15s}
+.cur-step-btn:hover{border-color:var(--upb)}
+.cur-step-btn[aria-current="step"]{border-color:var(--uh-pri);background:var(--us)}
+.cur-step-num{flex:none;width:24px;height:24px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;background:var(--um);color:var(--uh-sec)}
+.cur-step-btn[aria-current="step"] .cur-step-num{background:var(--uh-pri);color:#fff}
+.cur-step-btn.done .cur-step-num{background:color-mix(in oklab,var(--uh-pri) 18%,transparent);color:var(--uh-pri)}
+.cur-step-txt{min-inline-size:0;display:grid;gap:2px}
+.cur-step-txt b{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cur-step-txt small{font-size:11.5px;color:var(--uh-sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cur-seg{display:inline-flex;flex-wrap:wrap;gap:4px;padding:3px;border-radius:10px;background:var(--uh-s2);border:1px solid var(--uh-div)}
+.cur-seg .btn.sm{border:0;min-height:28px}
+.cur-ha-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px;margin:10px 0}
+.cur-ha-card{display:grid;gap:8px;padding:12px 14px;border-radius:12px;border:1px solid var(--uh-div);background:var(--uh-s0)}
+.cur-ha-card.dirty{border-color:color-mix(in oklab,var(--uh-warn) 55%,var(--uh-div))}
+.cur-eco-badges{display:flex;flex-wrap:wrap;gap:6px}
+.cur-eco-badge{display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border-radius:999px;border:1px solid var(--uh-div);background:var(--uh-s2);color:inherit;font:inherit;font-size:12px;cursor:pointer;transition:border-color .15s,background .15s}
+.cur-eco-badge:hover{border-color:var(--uh-pri);background:var(--us)}
+.cur-eco-badge b{font-weight:600}
+.cur-sheet-list{display:grid;gap:6px;margin:8px 0}
+.cur-sheet-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border-radius:9px;border:1px solid var(--uh-div);background:var(--uh-s0);font-size:12.5px}
+.cur-rm-grid{display:grid;gap:8px;margin:10px 0;container-type:inline-size}
+.cur-rm-card{display:grid;grid-template-columns:minmax(150px,1fr) auto minmax(220px,1.5fr);gap:8px 12px;align-items:center;padding:10px 12px;border-radius:11px;border:1px solid var(--uh-div);background:var(--uh-s0)}
+.cur-rm-card.dirty{border-color:color-mix(in oklab,var(--uh-pri) 55%,var(--uh-div))}
+.cur-rm-src{min-inline-size:0;display:grid;gap:4px}
+.cur-rm-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.cur-rm-arrow{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:999px;background:var(--uh-s2);border:1px solid var(--uh-div);font-weight:700;color:var(--uh-sec)}
+.cur-rm-arrow.changed{background:var(--us);border-color:var(--uh-pri);color:var(--uh-pri)}
+.cur-rm-dst{min-inline-size:0;display:grid;gap:5px}
+.cur-rm-input-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.cur-rm-input-row input[type="text"]{flex:1 1 150px;min-width:120px;padding:5px 9px;font-size:13px;border:1px solid var(--uh-div);border-radius:8px;background:var(--uh-s1);color:inherit}
+.cur-rm-preview{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11.5px;color:var(--uh-sec)}
+.cur-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
+.cur-toolbar .search{flex:1 1 200px;min-width:160px}
+.cur-toolbar select{width:auto;min-width:120px}
+.cur-pol-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px 14px;margin:8px 0}
+.cur-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:8px;margin:8px 0 12px}
+.cur-kpi{padding:10px 12px;border-radius:10px;border:1px solid var(--uh-div);background:var(--uh-s2);display:grid;gap:4px}
+.cur-kpi small{font-size:12px;color:var(--uh-sec)}
+.cur-kpi b{font-size:17px;font-variant-numeric:tabular-nums}
+.cur-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--uh-div)}
+.table-wrapper{overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s0);container-type:inline-size}
 .cur-table{width:100%;border-collapse:collapse;font-size:12.5px}
-.cur-table th{position:sticky;top:0;background:var(--uh-s2);text-align:left;padding:8px 10px;font-weight:600;border-bottom:1px solid var(--uh-div);white-space:nowrap}
+.cur-table th{position:sticky;top:0;background:var(--uh-s2);text-align:left;padding:8px 10px;font-weight:600;border-bottom:1px solid var(--uh-div);white-space:nowrap;z-index:1}
 .cur-table td{padding:7px 10px;border-bottom:1px solid color-mix(in oklab,var(--uh-div) 65%,transparent);vertical-align:middle}
 .cur-table tr:last-child td{border-bottom:0}
 .cur-table input[type="text"]{min-width:110px;padding:4px 8px;font-size:12.5px;border:1px solid var(--uh-div);border-radius:7px;background:var(--uh-s1);color:inherit}
 .cur-crit{background:color-mix(in oklab,var(--uh-err) 14%,transparent);color:var(--uh-err);border-color:color-mix(in oklab,var(--uh-err) 40%,transparent)}
+@container (max-width:600px){
+  .cur-rm-card{grid-template-columns:minmax(0,1fr)}
+  .cur-rm-arrow{display:none}
+}
 @container (max-width:560px){
   .cur-table thead{display:none}
   .cur-table tbody,.cur-table tr,.cur-table td{display:block;width:100%;box-sizing:border-box}
@@ -993,6 +1097,7 @@ const ECO_CSS = `
   .cur-table td{border:0;padding:4px 0;display:flex;align-items:center;justify-content:space-between;gap:8px}
   .cur-table td::before{content:attr(data-label);font-weight:600;color:var(--uh-sec);flex:none}
 }
+@media (max-width:720px){.cur-substeps{grid-template-columns:minmax(0,1fr)}}
 .mb6{margin-bottom:6px}.mb8{margin-bottom:8px}.mb10{margin-bottom:10px}.mb12{margin-bottom:12px}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}.my6{margin:6px 0}.my8{margin:8px 0}.my10{margin:10px 0}.eco-note{margin:0 0 10px;font-size:13px}.eco-sub-hdr{font-weight:600;font-size:13px;margin-bottom:6px}
 ${detailsCss("eco-details")}
 @media (max-width:640px){.eco-page .gd,.eco-cam-grid,.eco-node-grid,.eco-page .proto-grid,.eco-page .form-grid{grid-template-columns:minmax(0,1fr)}.eco-page .card>h2{flex-wrap:wrap;row-gap:6px}.eco-page .card:is(.eco-proto-card,.eco-cam-card,.eco-node-card)>h2{flex-wrap:nowrap}.eco-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .row{flex-wrap:wrap;gap:8px}.eco-page .row .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .btn,.eco-page .pill{white-space:nowrap}.eco-page code{overflow-wrap:anywhere}}
@@ -1812,8 +1917,93 @@ function collectAvailableAreas(data, d, ov) {
   return out;
 }
 
+function localizeRoomFlag(flag, isZh) {
+  const f = String(flag || "").trim();
+  const zh = {
+    bilingual_detected_in_google_devices: "检测到英文设备",
+    zh_detected_in_google_devices: "检测到中文设备",
+    empty_area: "空房间",
+    ambiguous_with_specific_bedrooms: "与细分卧室易混",
+    home_level_area: "全屋区域",
+    duplicate_name: "名称重复",
+  };
+  const en = {
+    bilingual_detected_in_google_devices: "English Google devices",
+    zh_detected_in_google_devices: "Chinese Google devices",
+    empty_area: "Empty area",
+    ambiguous_with_specific_bedrooms: "Ambiguous bedroom",
+    home_level_area: "Home-level area",
+    duplicate_name: "Duplicate name",
+  };
+  return (isZh ? zh[f] : en[f]) || f.replace(/_/g, " ");
+}
+
+function localizeCuratorReason(reason, isZh) {
+  const r = String(reason || "").trim();
+  if (!r) return "";
+  if (r.startsWith("unsupported_homekit_sensor_class")) {
+    const cls = r.split(":")[1] || "";
+    return isZh ? `HomeKit 暂不支持 (${cls || "传感"})` : `Unsupported HK sensor (${cls || "class"})`;
+  }
+  const zh = {
+    primary_control: "主控核心设备",
+    critical_power_guard: "常电防误关保护",
+    light_group_prefer_individual: "单灯优先（避重复）",
+    light_group_prefer_group: "灯组优先（收纳单灯）",
+    light_group_keep_both: "灯组与单灯共存",
+    appliance_power_switch: "家电辅助开关",
+    safety_sensor: "安防传感",
+    climate_sensor: "环境传感",
+    security_domain_excluded: "门锁/安防域（默认隔离）",
+    security_domain: "门锁/安防域",
+    folded_into_parent: "已折叠至主设备",
+    linked_to_parent: "已联动至主设备",
+    disabled: "HA 已禁用",
+    hidden: "HA 已隐藏",
+    entity_category: "配置/诊断实体",
+    orphaned_restored_entity: "失效残留实体",
+    manual_override: "手动改写",
+    not_supported_in_target: "目标生态暂不支持",
+    room_prefix_duplicate: "精简房名前缀",
+    accessory_mode_recommended: "建议独立配件模式",
+  };
+  const en = {
+    primary_control: "Primary control",
+    critical_power_guard: "Critical power guard",
+    light_group_prefer_individual: "Prefer individual lights",
+    light_group_prefer_group: "Prefer light group",
+    light_group_keep_both: "Keep group & singles",
+    appliance_power_switch: "Appliance power switch",
+    safety_sensor: "Safety sensor",
+    climate_sensor: "Climate sensor",
+    security_domain_excluded: "Security domain (excluded)",
+    security_domain: "Security domain",
+    folded_into_parent: "Folded into parent",
+    linked_to_parent: "Linked to parent",
+    disabled: "Disabled in HA",
+    hidden: "Hidden in HA",
+    entity_category: "Config/diagnostic entity",
+    orphaned_restored_entity: "Orphaned entity",
+    manual_override: "Manual override",
+    not_supported_in_target: "Unsupported in target",
+    room_prefix_duplicate: "Strip room prefix",
+    accessory_mode_recommended: "Accessory mode",
+  };
+  return (isZh ? zh[r] : en[r]) || r.replace(/_/g, " ");
+}
+
 function renderCuratorCard(ov, d, busy, s, esc, icon) {
-  const curTab = ["homekit", "google_assistant", "matter_bridge"].includes(d.cur_tab) ? d.cur_tab : "homekit";
+  const isZh = s.connected === "已连接";
+  const validTabs = ["homekit", "google_assistant", "matter_bridge"];
+  let curView = ["rooms", ...validTabs].includes(d.cur_view) ? d.cur_view : "";
+  if (!curView) {
+    curView = (Number(d.cur_step) >= 2 && validTabs.includes(d.cur_tab)) ? d.cur_tab : "rooms";
+  }
+  const curTab = validTabs.includes(curView) ? curView : (validTabs.includes(d.cur_tab) ? d.cur_tab : "homekit");
+  const ecoStep = [1, 2, 3].includes(Number(d.cur_substep))
+    ? Number(d.cur_substep)
+    : ([2, 3].includes(Number(d.cur_step)) ? Number(d.cur_step) : 1);
+  const rmMode = d.cur_rm_mode === "all" ? "all" : "cards";
   const curBusy = busy && (busy.has("curator") || busy.has("curator_rm"));
   const spin = curBusy ? icon("refresh", 14, "spin") : "";
   const rmState = d.curator_rm || null;
@@ -1829,8 +2019,11 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
     return v !== undefined ? v : (r[field] || r.ha_name || "");
   };
   const ggLang = draftOr(d, "cur_gg_lang", (rmState && rmState.google_room_lang) || (plan && plan.google_room_lang) || "detected");
+  const hkLang = draftOr(d, "cur_hk_lang", (rmState && rmState.homekit_room_lang) || (plan && plan.homekit_room_lang) || "zh");
+  const mtLang = draftOr(d, "cur_mt_lang", (rmState && rmState.matter_room_lang) || (plan && plan.matter_room_lang) || "ha");
   const curPrefs = (rmState && rmState.prefs) || (plan && plan.prefs) || null;
   const tabPrefs = (curPrefs && curPrefs[curTab] && typeof curPrefs[curTab] === "object") ? curPrefs[curTab] : null;
+  const hkPrefixPolicy = draftOr(d, "cur_hk_prefix", (tabPrefs && tabPrefs.name_prefix_policy) || "strip_for_hk_keep_for_voice");
   const prefOr = (draftKey, prefKey, fallback) => (
     d[draftKey] !== undefined ? d[draftKey] : (tabPrefs && tabPrefs[prefKey] !== undefined ? tabPrefs[prefKey] : fallback)
   );
@@ -1838,53 +2031,356 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
     ? overrides
     : ((tabPrefs && tabPrefs.overrides && typeof tabPrefs.overrides === "object") ? tabPrefs.overrides : {});
 
-  const rmAuditBadges = `<div class="meta-line mb8">
-    <span class="pill ${auditCounts.unassigned ? "warn" : "ok"} num">${esc(s.cur_unassigned)}: ${esc(auditCounts.unassigned ?? 0)}</span>
-    <span class="pill ${auditCounts.redundant_areas ? "warn" : "ok"} num">${esc(s.cur_redundant)}: ${esc(auditCounts.redundant_areas ?? 0)}</span>
-    <span class="pill ${auditCounts.area_mismatches ? "warn" : "ok"} num">${esc(s.cur_area_mismatch)}: ${esc(auditCounts.area_mismatches ?? 0)}</span>
-    <span class="pill ${auditCounts.name_mismatches ? "warn" : "ok"} num">${esc(s.cur_name_mismatch)}: ${esc(auditCounts.name_mismatches ?? 0)}</span>
+  const scopeField = curTab === "homekit" ? "homekit_room" : (curTab === "google_assistant" ? "google_room" : "matter_room");
+  let scopeDirtyCount = 0;
+  let allDirtyCount = 0;
+  const mappedPairs = [];
+  for (const r of rooms) {
+    const ggV = rmRowVal(r, "google_room");
+    const hkV = rmRowVal(r, "homekit_room");
+    const mtV = rmRowVal(r, "matter_room");
+    const scV = rmRowVal(r, scopeField);
+    if (scV !== (r[scopeField] || r.ha_name || "")) scopeDirtyCount += 1;
+    if (ggV !== (r.google_room || r.ha_name || "") || hkV !== (r.homekit_room || r.ha_name || "") || mtV !== (r.matter_room || r.ha_name || "")) {
+      allDirtyCount += 1;
+    }
+    if (scV && r.ha_name && scV !== r.ha_name) {
+      mappedPairs.push({ from: r.ha_name, to: scV });
+    }
+  }
+
+  const renderTopTabs = () => `<div class="cur-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="${esc(s.cur_title)}">
+    ${[
+      ["rooms", s.cur_tab_rooms],
+      ["homekit", s.cur_tab_hk],
+      ["google_assistant", s.cur_tab_google],
+      ["matter_bridge", s.cur_tab_matter],
+    ].map(([tid, lbl]) => `<button type="button" role="tab" id="cur-tab-${tid}" aria-selected="${curView === tid ? "true" : "false"}" ${curView === tid ? "focusgroupstart" : ""} data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="${tid}">${esc(lbl)}</button>`).join("")}
   </div>`;
 
-  const unassignedHtml = Array.isArray(audit.unassigned_entities) && audit.unassigned_entities.length
-    ? bannerHtml(icon, "warn", `<b>${esc(s.cur_unassigned)} (${esc(audit.unassigned_entities.length)}):</b> <code>${esc(audit.unassigned_entities.slice(0, 6).map((x) => x.entity_id).join(", "))}${audit.unassigned_entities.length > 6 ? "…" : ""}</code>`, { style: "margin:0 0 8px" })
-    : "";
+  const unassignedList = Array.isArray(audit.unassigned_entities) ? audit.unassigned_entities : [];
+  const suggestedAssigns = unassignedList.filter((u) => u && u.suggested_area_id);
+  const nameMismatchList = Array.isArray(audit.name_area_mismatches) ? audit.name_area_mismatches : [];
 
-  const ggLangSelect = `<div class="form-grid mb8">
-    ${bs(esc, s.cur_gg_lang_lbl, "cur_gg_lang", ggLang, [
-      ["detected", s.cur_gg_lang_detected],
-      ["zh", s.cur_gg_lang_zh],
-      ["en", s.cur_gg_lang_en],
-    ], { attrs: 'data-ch="lazy" data-mod="ecosystems" data-fn="cur_gg_lang"' })}
-  </div>`;
+  const renderRoomsBase = () => {
+    const kpiHtml = `<div class="cur-kpi-grid">
+      <div class="cur-kpi"><small>${esc(isZh ? "HA 区域底座" : "HA Areas")}</small><b>${esc(rooms.length || auditCounts.areas || 0)}</b></div>
+      <div class="cur-kpi"><small>${esc(s.cur_unassigned)}</small><b style="color:${auditCounts.unassigned ? "var(--uh-warn)" : "var(--uh-ok)"}">${esc(auditCounts.unassigned ?? 0)}</b></div>
+      <div class="cur-kpi"><small>${esc(s.cur_redundant)}</small><b style="color:${auditCounts.redundant_areas ? "var(--uh-warn)" : "var(--uh-ok)"}">${esc(auditCounts.redundant_areas ?? 0)}</b></div>
+      <div class="cur-kpi"><small>${esc(s.cur_name_mismatch)}</small><b style="color:${auditCounts.name_mismatches ? "var(--uh-warn)" : "var(--uh-ok)"}">${esc(auditCounts.name_mismatches ?? 0)}</b></div>
+    </div>`;
 
-  const rmTable = rooms.length ? `<div tabindex="0" role="region" aria-labelledby="cur-room-hdr" class="table-wrapper my8">
-    <table class="cur-table">
-      <thead><tr>
-        <th>${esc(s.cur_ha_area)}</th>
-        <th>${esc(s.cur_hk_room)}</th>
-        <th>${esc(s.cur_gg_room)}</th>
-        <th>${esc(s.cur_mt_room)}</th>
-        <th>${esc(s.cur_room_flags)}</th>
-      </tr></thead>
-      <tbody>
-        ${rooms.map((r) => {
-          const aid = String(r.area_id || "");
-          const hkVal = rmRowVal(r, "homekit_room");
-          const ggVal = rmRowVal(r, "google_room");
-          const mtVal = rmRowVal(r, "matter_room");
-          const enSug = r.recommended_google_en || "";
-          const flags = Array.isArray(r.flags) ? r.flags : [];
-          return `<tr>
-            <td data-label="${esc(s.cur_ha_area)}"><b>${esc(r.ha_name)}</b> <small class="muted num">(${esc(r.entity_count ?? 0)})</small></td>
-            <td data-label="${esc(s.cur_hk_room)}"><input type="text" aria-label="${esc(s.cur_hk_room)} ${esc(r.ha_name)}" value="${esc(hkVal)}" data-bind="lazy.ecosystems.${rmKey(aid, "homekit_room")}"></td>
-            <td data-label="${esc(s.cur_gg_room)}"><input type="text" aria-label="${esc(s.cur_gg_room)} ${esc(r.ha_name)}" value="${esc(ggVal)}" data-bind="lazy.ecosystems.${rmKey(aid, "google_room")}">${enSug && ggVal !== enSug ? ` ${eb("cur_accept_en", esc(s.cur_accept_en), { attrs: `data-aid="${esc(aid)}" data-en="${esc(enSug)}"` })}` : ""}</td>
-            <td data-label="${esc(s.cur_mt_room)}"><input type="text" aria-label="${esc(s.cur_mt_room)} ${esc(r.ha_name)}" value="${esc(mtVal)}" data-bind="lazy.ecosystems.${rmKey(aid, "matter_room")}"></td>
-            <td data-label="${esc(s.cur_room_flags)}">${flags.length ? flags.map((fl) => `<span class="pill ${fl.includes("empty") || fl.includes("ambiguous") ? "warn" : "pri"}">${esc(fl)}</span>`).join(" ") : (r.detected_google_hint ? `<span class="pill ok">${esc(r.detected_google_hint)}</span>` : "–")}</td>
-          </tr>`;
-        }).join("")}
-      </tbody>
-    </table>
-  </div>` : "";
+    const createAreaDrawer = detailsBox(
+      "eco-details",
+      "lazy.ecosystems.cur_create_open",
+      !!(d.cur_create_open || d.cur_new_area_name),
+      `${icon("plus", 15)}<span>${esc(s.cur_create_area)}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}`,
+      `<div class="form-grid my6" style="align-items:end">
+        ${bf(esc, s.cur_create_area, "cur_new_area_name", draftOr(d, "cur_new_area_name", ""), { ph: s.cur_new_area_ph })}
+        ${bf(esc, s.cur_gg_room, "cur_new_area_gg", draftOr(d, "cur_new_area_gg", ""), { ph: s.cur_new_area_gg_ph })}
+        <div>${eb("cur_area_create", esc(s.cur_create_area), { cls: "pri", ic: spin || icon("plus", 14), dis: curBusy })}</div>
+      </div>`,
+      "margin:8px 0",
+    );
+
+    const unassignedHtml = unassignedList.length
+      ? detailsBox(
+        "eco-details",
+        "lazy.ecosystems.cur_unassigned_open",
+        d.cur_unassigned_open !== false,
+        `${icon("alert-circle-outline", 15)}<span>${esc(s.cur_unassigned)} (${esc(unassignedList.length)})</span><span class="sp"></span><span class="pill warn">${esc(unassignedList.length)}</span>${icon("chevron-down", 16, "chev")}`,
+        rooms.length ? `
+          ${suggestedAssigns.length ? `<div class="acts mb8">
+            <span class="muted" style="font-size:12px">${esc(isZh ? `已按名称自动识别 ${suggestedAssigns.length} 项建议归属房间：` : `Auto-matched ${suggestedAssigns.length} suggested room(s):`)}</span>
+            <span class="sp"></span>
+            ${eb("cur_area_assign_all", `${esc(s.cur_assign_all)} (${suggestedAssigns.length})`, { cls: "pri", ic: spin || icon("check", 14), dis: curBusy })}
+          </div>` : ""}
+          <div style="display:grid;gap:6px">${unassignedList.slice(0, 14).map((u) => {
+            const eid = String(u.entity_id || "");
+            const bindKey = `cur_assign_aid_${encodeURIComponent(eid)}`;
+            const selAid = draftOr(d, bindKey, u.suggested_area_id || rooms[0].area_id || "");
+            return `<div class="row">
+              <div class="name">
+                <b>${esc(u.name || eid)}</b>
+                ${u.suggested_area_name ? `<span class="pill ok">${esc(isZh ? "建议" : "Match")}: ${esc(u.suggested_area_name)}</span>` : ""}
+                <small class="muted"><code>${esc(eid)}</code></small>
+              </div>
+              <div class="acts">
+                <select aria-label="${esc(s.cur_assign_area)} ${esc(eid)}" data-bind="lazy.ecosystems.${esc(bindKey)}">${rooms.map((rm) => `<option value="${esc(rm.area_id)}"${rm.area_id === selAid ? " selected" : ""}>${esc(rm.ha_name)}</option>`).join("")}</select>
+                ${eb("cur_area_assign", esc(s.cur_assign_area), { attrs: `data-eid="${esc(eid)}"`, dis: curBusy })}
+              </div>
+            </div>`;
+          }).join("")}</div>` : `<p class="muted my6">${esc(isZh ? "请先在上方扫描或创建 HA 房间。" : "Create or scan HA areas above first.")}</p>`,
+        "margin:8px 0",
+      )
+      : "";
+
+    const mismatchHtml = nameMismatchList.length
+      ? detailsBox(
+        "eco-details",
+        "lazy.ecosystems.cur_mismatch_open",
+        !!d.cur_mismatch_open,
+        `${icon("swap-horizontal", 15)}<span>${esc(s.cur_name_mismatch)} (${esc(nameMismatchList.length)})</span><span class="sp"></span><span class="pill warn">${esc(nameMismatchList.length)}</span>${icon("chevron-down", 16, "chev")}`,
+        `<div style="display:grid;gap:6px">${nameMismatchList.slice(0, 10).map((m) => {
+          const eid = String(m.entity_id || "");
+          return `<div class="row">
+            <div class="name">
+              <b>${esc(m.name || eid)}</b>
+              <span class="pill warn">${esc(m.current_area_name || "?")} → ${esc(m.suggested_area_name || "?")}</span>
+              <small class="muted"><code>${esc(eid)}</code></small>
+            </div>
+            <div class="acts">
+              ${m.suggested_area_id ? eb("cur_mismatch_fix", esc(s.cur_mismatch_fix), { cls: "pri", attrs: `data-eid="${esc(eid)}" data-aid="${esc(m.suggested_area_id)}"`, dis: curBusy }) : ""}
+            </div>
+          </div>`;
+        }).join("")}</div>`,
+        "margin:8px 0",
+      )
+      : "";
+
+    const viewSwitchBar = rooms.length ? `<div class="row my6">
+      <div class="name"><b style="font-size:13px">${esc(isZh ? "各 HA 房间在三大生态中的独立映射总览" : "Independent Room Targets per HA Area")}</b></div>
+      <div class="acts">
+        <div class="cur-seg" role="group" aria-label="${esc(isZh ? "展示方式" : "View mode")}">
+          <button type="button" class="btn sm ${rmMode === "cards" ? "pri" : ""}" data-a="lazy" data-mod="ecosystems" data-fn="cur_rm_mode" data-mode="cards">${esc(isZh ? "房间总览卡" : "Room Cards")}</button>
+          <button type="button" class="btn sm ${rmMode === "all" ? "pri" : ""}" data-a="lazy" data-mod="ecosystems" data-fn="cur_rm_mode" data-mode="all">${esc(isZh ? "三生态矩阵编辑" : "All-3 Matrix")}</button>
+        </div>
+      </div>
+    </div>` : "";
+
+    const renderHaCards = () => `<div class="cur-ha-grid">
+      ${rooms.map((r) => {
+        const aid = String(r.area_id || "");
+        const hkV = rmRowVal(r, "homekit_room");
+        const ggV = rmRowVal(r, "google_room");
+        const mtV = rmRowVal(r, "matter_room");
+        const flags = Array.isArray(r.flags) ? r.flags : [];
+        const isEmpty = flags.includes("empty_area");
+        const renaming = d.cur_rename_aid === aid;
+        return `<div class="cur-ha-card ${flags.some((f) => f.includes("empty") || f.includes("ambiguous")) ? "dirty" : ""}">
+          <div class="cur-rm-title">
+            <b>${esc(r.ha_name)}</b>
+            <span class="pill num">${esc(r.entity_count ?? 0)} ${esc(s.entities)}</span>
+            ${flags.map((fl) => `<span class="pill ${fl.includes("empty") || fl.includes("ambiguous") ? "warn" : "pri"}">${esc(localizeRoomFlag(fl, isZh))}</span>`).join("")}
+          </div>
+          <div class="cur-eco-badges">
+            <button type="button" class="cur-eco-badge" title="${esc(s.cur_tab_hk)}" data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="homekit"><span>Apple:</span> <b>${esc(hkV)}</b></button>
+            <button type="button" class="cur-eco-badge" title="${esc(s.cur_tab_google)}" data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="google_assistant"><span>Google:</span> <b>${esc(ggV)}</b></button>
+            <button type="button" class="cur-eco-badge" title="${esc(s.cur_tab_matter)}" data-a="lazy" data-mod="ecosystems" data-fn="cur_view" data-view="matter_bridge"><span>Matter:</span> <b>${esc(mtV)}</b></button>
+          </div>
+          ${renaming ? `<div class="acts">
+            <input type="text" aria-label="${esc(isZh ? "重命名房间" : "Rename room")}" data-bind="lazy.ecosystems.cur_rename_val" value="${esc(draftOr(d, "cur_rename_val", r.ha_name))}" style="min-width:110px">
+            ${eb("cur_area_rename_save", esc(s.save), { cls: "pri", attrs: `data-aid="${esc(aid)}"`, dis: curBusy })}
+            ${eb("cur_area_rename_cancel", esc(isZh ? "取消" : "Cancel"))}
+          </div>` : `<div class="acts">
+            ${eb("cur_area_rename_open", esc(isZh ? "改名" : "Rename"), { attrs: `data-aid="${esc(aid)}" data-name="${esc(r.ha_name)}"`, dis: curBusy })}
+            ${isEmpty ? eb("cur_area_delete", esc(s.cur_del_area), { cls: "danger-ghost", attrs: `data-aid="${esc(aid)}"`, dis: curBusy }) : ""}
+            ${eb("cur_inspect_room", esc(isZh ? "看设备 →" : "Devices →"), { attrs: `data-room="${esc(r.ha_name)}"` })}
+          </div>`}
+        </div>`;
+      }).join("")}
+    </div>`;
+
+    const renderThreeTable = () => `<div tabindex="0" role="region" aria-label="${esc(s.cur_tab_rooms)}" class="table-wrapper my8">
+      <table class="cur-table">
+        <thead><tr>
+          <th>${esc(s.cur_ha_area)}</th>
+          <th>${esc(s.cur_hk_room)}</th>
+          <th>${esc(s.cur_gg_room)}</th>
+          <th>${esc(s.cur_mt_room)}</th>
+          <th>${esc(s.cur_room_flags)}</th>
+        </tr></thead>
+        <tbody>
+          ${rooms.map((r) => {
+            const aid = String(r.area_id || "");
+            const hkVal = rmRowVal(r, "homekit_room");
+            const ggVal = rmRowVal(r, "google_room");
+            const mtVal = rmRowVal(r, "matter_room");
+            const flags = Array.isArray(r.flags) ? r.flags : [];
+            const isEmpty = flags.includes("empty_area");
+            return `<tr>
+              <td data-label="${esc(s.cur_ha_area)}"><b>${esc(r.ha_name)}</b> <small class="muted num">(${esc(r.entity_count ?? 0)})</small></td>
+              <td data-label="${esc(s.cur_hk_room)}"><input type="text" aria-label="${esc(s.cur_hk_room)} ${esc(r.ha_name)}" value="${esc(hkVal)}" data-bind="lazy.ecosystems.${rmKey(aid, "homekit_room")}"></td>
+              <td data-label="${esc(s.cur_gg_room)}"><input type="text" aria-label="${esc(s.cur_gg_room)} ${esc(r.ha_name)}" value="${esc(ggVal)}" data-bind="lazy.ecosystems.${rmKey(aid, "google_room")}"></td>
+              <td data-label="${esc(s.cur_mt_room)}"><input type="text" aria-label="${esc(s.cur_mt_room)} ${esc(r.ha_name)}" value="${esc(mtVal)}" data-bind="lazy.ecosystems.${rmKey(aid, "matter_room")}"></td>
+              <td data-label="${esc(s.cur_room_flags)}">${flags.length ? flags.map((fl) => `<span class="pill ${fl.includes("empty") || fl.includes("ambiguous") ? "warn" : "pri"}">${esc(localizeRoomFlag(fl, isZh))}</span>`).join(" ") : "–"}${isEmpty ? ` <span class="mt4">${eb("cur_area_delete", esc(s.cur_del_area), { cls: "danger-ghost", attrs: `data-aid="${esc(aid)}"`, dis: curBusy })}</span>` : ""}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    </div>`;
+
+    return `<div role="tabpanel" id="cur-panel-rooms" aria-labelledby="cur-tab-rooms" class="cur-tabpanel">
+      ${kpiHtml}
+      ${createAreaDrawer}
+      ${unassignedHtml}
+      ${mismatchHtml}
+      ${viewSwitchBar}
+      ${rooms.length
+        ? (rmMode === "all" ? renderThreeTable() : renderHaCards())
+        : `<div class="sub-card my8"><div class="sub-card-body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="muted">${esc(isZh ? "尚未加载 HA 房间映射，点击右侧按钮立即扫描房间与体检。" : "Scan HA areas to inspect room hygiene and independent ecosystem room tables.")}</span><span class="sp"></span>${eb("cur_load_rm", esc(s.cur_load_rm), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}</div></div>`}
+      <div class="cur-foot">
+        <div class="acts">
+          ${rmMode === "all" && allDirtyCount ? `<span class="pill warn num">${esc(isZh ? `待保存 ${allDirtyCount} 项` : `${allDirtyCount} modified`)}</span>` : ""}
+          ${rmMode === "all" ? eb("cur_save_rm_all", esc(isZh ? "保存三生态矩阵" : "Save All 3 Matrix"), { ic: icon("check", 14), dis: curBusy || !rooms.length }) : ""}
+        </div>
+        <div class="acts">
+          ${eb("cur_view", `${esc(isZh ? "进入 Apple HomeKit 梳理 →" : "Next: Apple HomeKit →")}`, { cls: "pri", attrs: 'data-view="homekit" data-step="1"', dis: curBusy })}
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderEcoSubSteps = () => {
+    const isHk = curTab === "homekit";
+    const step1Title = isHk
+      ? (isZh ? "Apple 房间与前缀" : "Apple Rooms & Prefix")
+      : (curTab === "google_assistant"
+        ? (isZh ? "Google 房间映射 A→B" : "Google Rooms (A → B)")
+        : (isZh ? "Matter 房间映射" : "Matter Rooms"));
+    const step1Sub = rooms.length
+      ? (isZh ? `${rooms.length} 房 · ${mappedPairs.length} 项独立命名` : `${rooms.length} rooms · ${mappedPairs.length} custom`)
+      : (isZh ? "点击扫描房间" : "Load rooms");
+    const step2Sub = plan
+      ? `${plan.after_count ?? 0}${isHk ? "/149" : ""} ${esc(s.entities)}`
+      : (isZh ? "筛选规则 & 微调" : "Rules & filter");
+    const diffAdd = (plan && plan.diff && Array.isArray(plan.diff.added)) ? plan.diff.added.length : 0;
+    const diffRem = (plan && plan.diff && Array.isArray(plan.diff.removed)) ? plan.diff.removed.length : 0;
+    const step3Sub = plan
+      ? (isZh ? `+${diffAdd} / -${diffRem} 对比` : `+${diffAdd} / -${diffRem} diff`)
+      : (isZh ? "演练与安全应用" : "Dry run & apply");
+
+    return `<div class="cur-substeps-wrap" role="group" aria-label="${esc(s.cur_step2)}">
+      <ol class="cur-substeps">
+        ${[
+          [1, step1Title, step1Sub, ecoStep > 1],
+          [2, isZh ? "设备筛选与规则" : "Curate & Filter", step2Sub, !!plan && ecoStep > 2],
+          [3, isZh ? "演练对比与安全应用" : "Diff & Apply", step3Sub, !!(resBanner && resBanner.ok)],
+        ].map(([n, title, sub, done]) => `<li>
+          <button type="button" class="cur-step-btn ${done ? "done" : ""}" ${ecoStep === n ? 'aria-current="step"' : ""} data-a="lazy" data-mod="ecosystems" data-fn="cur_substep" data-step="${n}">
+            <span class="cur-step-num">${done && ecoStep !== n ? "✓" : n}</span>
+            <span class="cur-step-txt"><b>${esc(title)}</b><small>${esc(sub)}</small></span>
+          </button>
+        </li>`).join("")}
+      </ol>
+    </div>`;
+  };
+
+  const renderEcoStep1 = () => {
+    const isHk = curTab === "homekit";
+    const isGg = curTab === "google_assistant";
+    const ecoBannerText = isHk ? s.cur_hk_room_note : (isGg ? s.cur_gg_banner : s.cur_mt_banner);
+    const controlsHtml = isHk
+      ? `<div class="form-grid mb8" style="align-items:end">
+          ${bs(esc, s.cur_hk_lang_lbl, "cur_hk_lang", hkLang, [
+            ["zh", s.cur_hk_lang_zh],
+            ["en", s.cur_hk_lang_en],
+          ], { attrs: 'data-ch="lazy" data-mod="ecosystems" data-fn="cur_hk_lang"' })}
+          ${bs(esc, s.cur_hk_prefix_lbl, "cur_hk_prefix", hkPrefixPolicy, [
+            ["strip_for_hk_keep_for_voice", s.cur_hk_prefix_strip],
+            ["keep", s.cur_hk_prefix_keep],
+            ["strip", s.cur_hk_prefix_all_strip],
+          ], { attrs: 'data-ch="lazy" data-mod="ecosystems" data-fn="cur_hk_prefix"' })}
+        </div>`
+      : (isGg
+        ? `<div class="form-grid mb8" style="align-items:end">
+            ${bs(esc, s.cur_gg_lang_lbl, "cur_gg_lang", ggLang, [
+              ["detected", s.cur_gg_lang_detected],
+              ["zh", s.cur_gg_lang_zh],
+              ["en", s.cur_gg_lang_en],
+            ], { attrs: 'data-ch="lazy" data-mod="ecosystems" data-fn="cur_gg_lang"' })}
+          </div>`
+        : `<div class="form-grid mb8" style="align-items:end">
+            ${bs(esc, s.cur_mt_lang_lbl, "cur_mt_lang", mtLang, [
+              ["ha", s.cur_mt_lang_ha],
+              ["google", s.cur_mt_lang_gg],
+              ["en", s.cur_mt_lang_en],
+            ], { attrs: 'data-ch="lazy" data-mod="ecosystems" data-fn="cur_mt_lang"' })}
+          </div>`);
+
+    const roomListHtml = rooms.length
+      ? `<div class="cur-rm-grid">
+          ${rooms.map((r) => {
+            const aid = String(r.area_id || "");
+            const val = rmRowVal(r, scopeField);
+            const savedVal = r[scopeField] || r.ha_name || "";
+            const isDirty = val !== savedVal;
+            const isMapped = !!(val && r.ha_name && val !== r.ha_name);
+            const enCands = Array.isArray(r.en_candidates) && r.en_candidates.length
+              ? r.en_candidates
+              : (r.recommended_google_en ? [r.recommended_google_en] : []);
+            const altCands = enCands.filter((c) => c && c !== val).slice(0, 4);
+            const hintLine = isGg && r.detected_google_hint
+              ? (isZh ? `识别 Google 设备房间：${r.detected_google_hint}` : `Detected Google room: ${r.detected_google_hint}`)
+              : (r.recommended_google_en ? `${isZh ? "建议英文" : "Suggested EN"}: ${r.recommended_google_en}` : "");
+            return `<div class="cur-rm-card ${isDirty ? "dirty" : ""}">
+              <div class="cur-rm-src">
+                <div class="cur-rm-title">
+                  <b>${esc(r.ha_name)}</b>
+                  <span class="pill num">${esc(r.entity_count ?? 0)} ${esc(s.entities)}</span>
+                </div>
+                ${hintLine ? `<small class="muted">${esc(hintLine)}</small>` : ""}
+              </div>
+              <div class="cur-rm-arrow ${isMapped ? "changed" : ""}" aria-hidden="true">→</div>
+              <div class="cur-rm-dst">
+                <div class="cur-rm-input-row">
+                  <input type="text" aria-label="${esc(scopeField)} ${esc(r.ha_name)}" value="${esc(val)}" data-bind="lazy.ecosystems.${rmKey(aid, scopeField)}">
+                  ${isDirty ? `<span class="pill warn">● ${esc(isZh ? "待保存" : "Modified")}</span>` : (isMapped ? `<span class="pill ok">${esc(r.ha_name)} → ${esc(val)}</span>` : "")}
+                </div>
+                ${altCands.length ? `<div class="cur-rm-preview">
+                  <span>${esc(isZh ? "快捷填入：" : "Quick fill:")}</span>
+                  ${altCands.map((c) => eb("cur_accept_en", esc(c), { attrs: `data-aid="${esc(aid)}" data-en="${esc(c)}" data-field="${esc(scopeField)}"` })).join("")}
+                </div>` : ""}
+              </div>
+            </div>`;
+          }).join("")}
+        </div>`
+      : `<div class="sub-card my8"><div class="sub-card-body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="muted">${esc(isZh ? "先扫描 HA 房间底座，即可查看并独立编辑当前生态的房间映射。" : "Load HA rooms first to customize this ecosystem's room names.")}</span><span class="sp"></span>${eb("cur_load_rm", esc(s.cur_load_rm), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}</div></div>`;
+
+    const setupSheet = (isHk && plan && Array.isArray(plan.setup_sheet)) ? plan.setup_sheet : [];
+    const hkSheetHtml = isHk ? ecoBox(
+      icon,
+      "home-automation",
+      15,
+      `${esc(s.cur_setup_sheet)}${setupSheet.length ? ` (${setupSheet.length} ${esc(isZh ? "房" : "rooms")})` : ""}`,
+      setupSheet.length
+        ? `<div class="acts mb6">
+            <span class="muted" style="font-size:12px">${esc(isZh ? "按你在 Apple「家庭」App 内应放入的房间归类，复制后可照单分房。" : "Grouped by Apple Home room for quick assignment inside the Home app.")}</span>
+            <span class="sp"></span>
+            ${eb("cur_copy_hk_sheet", esc(s.cur_copy_hk_sheet), { ic: icon("text-box-outline", 14) })}
+          </div>
+          <div class="cur-sheet-list">
+            ${setupSheet.map((rm) => {
+              const ents = Array.isArray(rm.entities) ? rm.entities : [];
+              const previewNames = ents.slice(0, 5).map((e) => e.clean_name || e.name || e.entity_id).join(" · ");
+              return `<div class="cur-sheet-row">
+                <div><b>${esc(rm.room || "Unassigned")}</b> <span class="pill num">${esc(ents.length)} ${esc(s.entities)}</span> <small class="muted">${esc(previewNames)}${ents.length > 5 ? " …" : ""}</small></div>
+                <div class="acts">
+                  <span class="pill ok num">${esc(isZh ? "保持原位" : "Kept")}: ${esc(rm.kept_count ?? 0)}</span>
+                  ${(rm.new_or_reset_count || 0) > 0 ? `<span class="pill warn num">${esc(isZh ? "需确认分房" : "Assign")}: ${esc(rm.new_or_reset_count)}</span>` : ""}
+                </div>
+              </div>`;
+            }).join("")}
+          </div>`
+        : `<div class="acts my6"><span class="muted" style="font-size:12.5px">${esc(isZh ? "点击生成或刷新梳理预览，即可按 Apple 房间生成分房对照清单。" : "Generate a preview to inspect the room-grouped Apple Home Setup Sheet.")}</span><span class="sp"></span>${eb("cur_plan", esc(s.cur_plan_btn), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}</div>`,
+      { bind: "lazy.ecosystems.cur_hk_sheet_open", open: d.cur_hk_sheet_open !== undefined ? !!d.cur_hk_sheet_open : !!setupSheet.length, style: "margin:10px 0 0" },
+    ) : "";
+
+    return `
+      ${bannerHtml(icon, isHk ? "info" : (isGg ? "ok" : ""), esc(ecoBannerText), { style: "margin:0 0 10px" })}
+      ${controlsHtml}
+      ${roomListHtml}
+      ${hkSheetHtml}
+      <div class="cur-foot">
+        <div class="acts">
+          ${scopeDirtyCount ? `<span class="pill warn num">${esc(isZh ? `待保存 ${scopeDirtyCount} 项` : `${scopeDirtyCount} modified`)}</span>` : ""}
+          ${eb("cur_save_rm", esc(s.cur_save_rm), { ic: icon("check", 14), dis: curBusy || !rooms.length })}
+        </div>
+        <div class="acts">
+          ${eb("cur_save_and_next", esc(isZh ? (scopeDirtyCount ? "保存并筛选设备 →" : "下一步：筛选设备与规则 →") : (scopeDirtyCount ? "Save & Curate →" : "Next: Curate Entities →")), { cls: "pri", ic: spin || icon("chevron-right", 15), dis: curBusy })}
+        </div>
+      </div>`;
+  };
 
   const lgp = prefOr("cur_lgp", "light_group_policy", "prefer_individual");
   const optSafety = !!prefOr("cur_opt_safety", "include_safety_sensors", false);
@@ -1895,45 +2391,86 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
   const optResetHk = !!d.cur_opt_reset_hk;
   const optSyncGg = !!d.cur_opt_sync_gg;
 
-  const tabsHtml = `<div class="cur-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="${esc(s.cur_step2)}">
-    ${[
-      ["homekit", s.cur_tab_hk],
-      ["google_assistant", s.cur_tab_google],
-      ["matter_bridge", s.cur_tab_matter],
-    ].map(([tid, lbl]) => `<button type="button" role="tab" id="cur-tab-${tid}" aria-controls="cur-panel-${tid}" aria-selected="${curTab === tid ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="cur_tab" data-tab="${tid}">${esc(lbl)}</button>`).join("")}
-  </div>`;
+  const renderEcoStep2 = () => {
+    const polBody = `<div class="form-grid mb8">
+      ${bs(esc, s.cur_lgp_lbl, "cur_lgp", lgp, [["prefer_individual", s.cur_lgp_ind], ["prefer_group", s.cur_lgp_grp], ["keep_both", s.cur_lgp_both]])}
+    </div>
+    <div class="cur-pol-grid">
+      ${swRow('data-bind="lazy.ecosystems.cur_opt_crit"', optCrit, s.cur_opt_crit, esc)}
+      ${swRow('data-bind="lazy.ecosystems.cur_opt_safety"', optSafety, s.cur_opt_safety, esc)}
+      ${swRow('data-bind="lazy.ecosystems.cur_opt_climate"', optClimate, s.cur_opt_climate, esc)}
+      ${swRow('data-bind="lazy.ecosystems.cur_opt_security"', optSecurity, s.cur_opt_security, esc)}
+      ${swRow('data-bind="lazy.ecosystems.cur_opt_alias"', optAlias, s.cur_opt_alias, esc)}
+      ${curTab === "homekit" ? swRow('data-bind="lazy.ecosystems.cur_opt_reset_hk"', optResetHk, s.cur_opt_reset_hk, esc) : ""}
+      ${curTab === "google_assistant" ? swRow('data-bind="lazy.ecosystems.cur_opt_sync_gg"', optSyncGg, s.cur_opt_sync_gg, esc) : ""}
+    </div>
+    <div class="acts mt8">
+      ${eb("cur_plan", esc(s.cur_plan_btn), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}
+    </div>`;
 
-  const planBody = plan ? (() => {
-    const incCount = Number(plan.after_count ?? 0);
-    const befCount = Number(plan.before_count ?? 0);
+    const polBox = detailsBox(
+      "eco-details",
+      "lazy.ecosystems.cur_pol_open",
+      d.cur_pol_open !== undefined ? !!d.cur_pol_open : !plan,
+      `${icon("tune", 15)}<span>${esc(isZh ? "筛选规则与灯组策略" : "Curation Rules & Light Groups")}</span><span class="sp"></span><span class="pill pri">${esc(lgp === "prefer_group" ? s.cur_lgp_grp : (lgp === "keep_both" ? s.cur_lgp_both : s.cur_lgp_ind))}</span>${icon("chevron-down", 16, "chev")}`,
+      polBody,
+      "margin:8px 0",
+    );
+
     const isHk = curTab === "homekit";
-    const isGg = curTab === "google_assistant";
+    const allItems = (plan && Array.isArray(plan.items)) ? plan.items : [];
+    const incCount = Number((plan && plan.after_count) ?? 0);
+    const befCount = Number((plan && plan.before_count) ?? 0);
     const pct = isHk ? Math.min(100, Math.round((incCount / 149) * 100)) : 100;
-    const critList = Array.isArray(plan.critical_power_items) ? plan.critical_power_items : [];
-    const dcWarns = Array.isArray(plan.device_class_warnings) ? plan.device_class_warnings : [];
-    const saxWarns = Array.isArray(plan.switch_as_x_warnings) ? plan.switch_as_x_warnings : [];
-    const overlaps3 = Array.isArray(plan.three_way_overlaps) ? plan.three_way_overlaps : [];
-    const snaps = Array.isArray(plan.snapshots) ? plan.snapshots : [];
-    const latestSnap = snaps[0] || null;
-    const allItems = Array.isArray(plan.items) ? plan.items : [];
-    const displayItems = allItems.slice(0, 60);
+    const statusFilter = ["all", "include", "exclude", "warn"].includes(d.cur_filter) ? d.cur_filter : "all";
+    const roomFilter = String(d.cur_room_filter || "");
+    const q = String(d.cur_q || "").trim().toLowerCase();
+    const roomOpts = [...new Set(allItems.map((it) => it.ha_area_name || it.target_room).filter(Boolean))];
+    const filtered = allItems.filter((it) => {
+      const eid = String(it.entity_id || "");
+      const ovVal = effOverrides[eid];
+      const effInc = ovVal !== undefined ? !!ovVal : (it.decision === "include");
+      const isCrit = Array.isArray(it.flags) && it.flags.includes("critical_power");
+      if (statusFilter === "include" && !effInc) return false;
+      if (statusFilter === "exclude" && effInc) return false;
+      if (statusFilter === "warn" && !isCrit && !(it.mapping && it.mapping.needs_accessory_mode)) return false;
+      if (roomFilter && it.ha_area_name !== roomFilter && it.target_room !== roomFilter) return false;
+      if (q) {
+        const hay = `${it.clean_name || ""} ${it.name || ""} ${eid} ${it.target_room || ""} ${it.ha_area_name || ""} ${it.mapping?.display_label || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const showAll = !!d.cur_show_all;
+    const displayItems = showAll ? filtered : filtered.slice(0, 100);
 
-    return `<div class="mt10">
-      <div class="eco-strip">
-        <div class="eco-strip-item"><span>${esc(s.cur_before_after)}</span><span class="pill ok num">${esc(befCount)} → ${esc(incCount)}${isHk ? " / 149" : ""}</span></div>
-        <div class="eco-strip-item"><span>${esc(s.cur_inc)} / ${esc(s.cur_exc)}</span><span class="pill pri num">+${esc((plan.diff?.added || []).length)} / -${esc((plan.diff?.removed || []).length)}</span></div>
+    const itemsSection = plan ? `<div class="mt8">
+      <div class="meta-line mb6">
+        <span class="pill ok num">${esc(s.cur_before_after)}: ${esc(befCount)} → ${esc(incCount)}${isHk ? " / 149" : ""}</span>
+        <span class="pill pri num">${esc(isZh ? `显示 ${filtered.length} / ${allItems.length} 项` : `Showing ${filtered.length} / ${allItems.length}`)}</span>
       </div>
       ${isHk ? `<div class="eco-meter ${incCount >= 149 ? "err" : (incCount >= 120 ? "warn" : "")}"><i style="width:${pct}%"></i></div>` : ""}
-      ${critList.length ? bannerHtml(icon, "err", `<b>${esc(s.cur_critical_warn)} (${esc(critList.length)}):</b> ${critList.map((c) => `<span class="pill cur-crit">${esc(c.name || c.entity_id)}</span>`).join(" ")}`, { style: "margin:8px 0" }) : ""}
-      ${isGg && dcWarns.length ? bannerHtml(icon, "warn", `<b>${esc(s.cur_dc_warn)} (${esc(dcWarns.length)}):</b> <code>${esc(dcWarns.slice(0, 5).map((w) => w.entity_id).join(", "))}${dcWarns.length > 5 ? "…" : ""}</code>`, { style: "margin:8px 0" }) : ""}
-      ${saxWarns.length ? bannerHtml(icon, "warn", `<b>${esc(s.cur_sax_warn)} (${esc(saxWarns.length)}):</b> <code>${esc(saxWarns.slice(0, 5).map((w) => w.entity_id).join(", "))}</code>`, { style: "margin:8px 0" }) : ""}
-      ${overlaps3.length ? bannerHtml(icon, "warn", `<b>${esc(s.cur_overlap_warn)} (${esc(overlaps3.length)}):</b> <code>${esc(overlaps3.slice(0, 5).map((w) => w.entity_id).join(", "))}</code>`, { style: "margin:8px 0" }) : ""}
-      ${isGg && plan.sync_hint ? bannerHtml(icon, "", esc(plan.sync_hint), { style: "margin:8px 0" }) : ""}
-      ${displayItems.length ? `<div tabindex="0" role="region" aria-label="${esc(s.cur_step2)}" class="table-wrapper my8" style="max-height:320px;overflow-y:auto">
+      <search class="cur-toolbar">
+        <div class="search">${icon("magnify")}<input type="search" aria-label="${esc(isZh ? "搜索实体或房间" : "Search entities or rooms")}" placeholder="${esc(isZh ? "搜索设备、entity_id、房间…" : "Search entity, room, type…")}" data-bind="lazy.ecosystems.cur_q" value="${esc(d.cur_q || "")}"></div>
+        <select aria-label="${esc(s.cur_room)}" data-bind="lazy.ecosystems.cur_room_filter">
+          <option value="">${esc(isZh ? "全部房间" : "All rooms")}</option>
+          ${roomOpts.map((rm) => `<option value="${esc(rm)}"${roomFilter === rm ? " selected" : ""}>${esc(rm)}</option>`).join("")}
+        </select>
+        <div class="cur-seg">
+          ${[
+            ["all", isZh ? "全部" : "All"],
+            ["include", s.cur_inc],
+            ["exclude", s.cur_exc],
+            ["warn", isZh ? "预警" : "Warnings"],
+          ].map(([fk, fl]) => `<button type="button" class="btn sm ${statusFilter === fk ? "pri" : ""}" data-a="lazy" data-mod="ecosystems" data-fn="cur_filter" data-val="${fk}">${esc(fl)}</button>`).join("")}
+        </div>
+      </search>
+      ${displayItems.length ? `<div tabindex="0" role="region" aria-label="${esc(s.cur_step2)}" class="table-wrapper my8" style="max-height:380px;overflow-y:auto">
         <table class="cur-table">
           <thead><tr>
             <th>${esc(s.cur_ent)}</th>
             <th>${esc(s.cur_room)}</th>
+            <th>${esc(s.cur_mapped_type)}</th>
             <th>${esc(s.cur_status)}</th>
             <th>${esc(s.cur_reason)}</th>
           </tr></thead>
@@ -1943,66 +2480,126 @@ function renderCuratorCard(ov, d, busy, s, esc, icon) {
               const ovVal = effOverrides[eid];
               const effInc = ovVal !== undefined ? !!ovVal : (it.decision === "include");
               const isCrit = Array.isArray(it.flags) && it.flags.includes("critical_power");
-              const blocked = ["disabled", "hidden", "entity_category"].includes(it.reason);
+              const blocked = ["disabled", "hidden", "entity_category", "orphaned_restored_entity"].includes(it.reason);
+              const mp = (it.mapping && typeof it.mapping === "object") ? it.mapping : {};
+              const mpLabel = String(mp.display_label || it.recommended_type || "");
+              const sp = (mp.semantic_profile && typeof mp.semantic_profile === "object") ? mp.semantic_profile : null;
+              const futHint = (!mp.supported && sp && (sp.future_google_type || sp.future_matter_type))
+                ? `Future-ready: Google ${sp.future_google_type || "–"} / Matter ${sp.future_matter_type || "–"}`
+                : "";
+              const linkedCnt = (mp.linked_sensors && typeof mp.linked_sensors === "object") ? Object.keys(mp.linked_sensors).length : 0;
+              const haRm = String(it.ha_area_name || "").trim();
+              const tgtRm = String(it.target_room || "").trim();
+              const rmTxt = (haRm && tgtRm && haRm !== tgtRm) ? `${haRm} → ${tgtRm}` : (tgtRm || haRm || "–");
               return `<tr>
                 <td data-label="${esc(s.cur_ent)}"><b>${esc(it.clean_name || it.name || eid)}</b> <small class="muted"><code>${esc(eid)}</code></small></td>
-                <td data-label="${esc(s.cur_room)}">${esc(it.target_room || it.ha_area_name || "–")}</td>
+                <td data-label="${esc(s.cur_room)}">${esc(rmTxt)}</td>
+                <td data-label="${esc(s.cur_mapped_type)}"${futHint ? ` title="${esc(futHint)}"` : ""}>${mpLabel ? `<code>${esc(mpLabel)}</code>` : "–"}${linkedCnt ? ` <span class="pill ok">+${esc(linkedCnt)} ${esc(s.cur_linked_cnt)}</span>` : ""}${mp.needs_accessory_mode ? ` <span class="pill warn">Accessory</span>` : ""}</td>
                 <td data-label="${esc(s.cur_status)}">
                   <button type="button" class="btn sm ${effInc ? "pri" : ""}" data-a="lazy" data-mod="ecosystems" data-fn="cur_ov_toggle" data-eid="${esc(eid)}" data-cur="${effInc ? "1" : "0"}" ${blocked ? "disabled" : ""}>${esc(effInc ? s.cur_inc : s.cur_exc)}</button>
                 </td>
                 <td data-label="${esc(s.cur_reason)}">
                   ${isCrit ? `<span class="pill cur-crit">${esc(s.cur_critical_warn.split("（")[0])}</span> ` : ""}
-                  <span class="pill ${effInc ? "ok" : ""}">${esc(it.reason || "")}</span>
+                  <span class="pill ${effInc ? "ok" : ""}">${esc(localizeCuratorReason(it.reason, isZh))}</span>
                 </td>
               </tr>`;
             }).join("")}
           </tbody>
         </table>
-      </div>` : ""}
-      ${plan.yaml_preview ? `<div class="my8"><pre class="cur-yaml">${esc(plan.yaml_preview.slice(0, 2600))}${plan.yaml_preview.length > 2600 ? "\n# …" : ""}</pre></div>` : ""}
-      <div class="acts mt8">
-        ${plan.yaml_preview ? eb("cur_copy_yaml", esc(s.cur_copy_yaml), { ic: icon("text-box-outline", 14) }) : ""}
-        ${latestSnap ? eb("cur_rollback", `${esc(s.cur_rollback_btn)} (${esc(latestSnap.target || "")})`, { cls: "danger-ghost", ic: icon("undo", 14), attrs: `data-sid="${esc(latestSnap.snapshot_id)}"`, dis: curBusy }) : ""}
-      </div>
-    </div>`;
-  })() : "";
+      </div>${!showAll && filtered.length > 100 ? `<div class="acts mb6">${eb("cur_show_all", esc(isZh ? `展开全部 ${filtered.length} 项` : `Show all ${filtered.length}`))}</div>` : ""}` : `<p class="muted my8">${esc(isZh ? "当前筛选条件下无匹配设备。" : "No entities match current filter.")}</p>`}
+    </div>` : `<div class="sub-card my8"><div class="sub-card-body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="muted">${esc(isZh ? "选择上方规则后点击「生成梳理预览」，查看每个设备的去留与目标映射类型。" : "Generate a curation preview to review included/excluded entities and target types.")}</span><span class="sp"></span>${eb("cur_plan", esc(s.cur_plan_btn), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}</div></div>`;
+
+    return `
+      ${polBox}
+      ${itemsSection}
+      <div class="cur-foot">
+        <div class="acts">${eb("cur_substep", esc(isZh ? "← 上一步：生态房间体系" : "← Back: Rooms"), { attrs: 'data-step="1"' })}</div>
+        <div class="acts">
+          ${eb("cur_dry_run", esc(s.cur_dry_run_btn), { ic: icon("flash", 14), dis: curBusy })}
+          ${eb("cur_substep", esc(isZh ? "下一步：对比与安全应用 →" : "Next: Diff & Apply →"), { cls: "pri", ic: icon("chevron-right", 15), attrs: 'data-step="3"' })}
+        </div>
+      </div>`;
+  };
+
+  const renderEcoStep3 = () => {
+    const isHk = curTab === "homekit";
+    const isGg = curTab === "google_assistant";
+    const incCount = Number((plan && plan.after_count) ?? 0);
+    const befCount = Number((plan && plan.before_count) ?? 0);
+    const critList = (plan && Array.isArray(plan.critical_power_items)) ? plan.critical_power_items : [];
+    const dcWarns = (plan && Array.isArray(plan.device_class_warnings)) ? plan.device_class_warnings : [];
+    const saxWarns = (plan && Array.isArray(plan.switch_as_x_warnings)) ? plan.switch_as_x_warnings : [];
+    const overlaps3 = (plan && Array.isArray(plan.three_way_overlaps)) ? plan.three_way_overlaps : [];
+    const snaps = (plan && Array.isArray(plan.snapshots)) ? plan.snapshots : [];
+    const latestSnap = snaps[0] || null;
+    const addedList = (plan && plan.diff && Array.isArray(plan.diff.added)) ? plan.diff.added : [];
+    const removedList = (plan && plan.diff && Array.isArray(plan.diff.removed)) ? plan.diff.removed : [];
+
+    const rmSummaryText = mappedPairs.length
+      ? mappedPairs.slice(0, 4).map((p) => `${p.from} → ${p.to}`).join(" · ") + (mappedPairs.length > 4 ? ` +${mappedPairs.length - 4}` : "")
+      : (isZh ? `${rooms.length || 0} 房已对齐` : `${rooms.length || 0} rooms aligned`);
+
+    const kpiGrid = plan ? `<div class="cur-kpi-grid">
+      <div class="cur-kpi"><small>${esc(s.cur_before_after)}</small><b>${esc(befCount)} → ${esc(incCount)}${isHk ? " / 149" : ""}</b></div>
+      <div class="cur-kpi"><small>${esc(isZh ? "本次增减对比" : "Add / Remove")}</small><b>+${esc(addedList.length)} / -${esc(removedList.length)}</b></div>
+      <div class="cur-kpi"><small>${esc(isZh ? "当前生态房间确认" : "Scoped Room Check")}</small><b style="font-size:13px">${esc(rmSummaryText)}</b></div>
+    </div>` : "";
+
+    const diffBox = plan && (addedList.length || removedList.length) ? detailsBox(
+      "eco-details",
+      "lazy.ecosystems.cur_diff_open",
+      !!d.cur_diff_open,
+      `${icon("swap-horizontal", 15)}<span>${esc(isZh ? `变更明细 (+${addedList.length} / -${removedList.length})` : `Diff Details (+${addedList.length} / -${removedList.length})`)}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}`,
+      `<div style="display:grid;gap:6px;font-size:12.5px">
+        ${addedList.length ? `<div><b class="ok">+ ${esc(isZh ? "新增暴露" : "Added")} (${esc(addedList.length)}):</b> <code>${esc(addedList.slice(0, 20).join(", "))}${addedList.length > 20 ? "…" : ""}</code></div>` : ""}
+        ${removedList.length ? `<div><b class="muted">- ${esc(isZh ? "安全剔除" : "Removed")} (${esc(removedList.length)}):</b> <code>${esc(removedList.slice(0, 20).join(", "))}${removedList.length > 20 ? "…" : ""}</code></div>` : ""}
+      </div>`,
+      "margin:8px 0",
+    ) : "";
+
+    const yamlBox = plan && plan.yaml_preview ? detailsBox(
+      "eco-details",
+      "lazy.ecosystems.cur_yaml_open",
+      !!d.cur_yaml_open,
+      `${icon("text-box-outline", 15)}<span>${esc(isZh ? "配置 YAML 预览与复制" : "YAML Config Preview")}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}`,
+      `<pre class="cur-yaml" style="margin:0 0 8px">${esc(plan.yaml_preview.slice(0, 2600))}${plan.yaml_preview.length > 2600 ? "\n# …" : ""}</pre>${eb("cur_copy_yaml", esc(s.cur_copy_yaml), { ic: icon("text-box-outline", 14) })}`,
+      "margin:8px 0",
+    ) : "";
+
+    return `
+      ${plan ? `
+        ${kpiGrid}
+        ${critList.length ? bannerHtml(icon, "err", `<b>${esc(s.cur_critical_warn)} (${esc(critList.length)}):</b> ${critList.map((c) => `<span class="pill cur-crit">${esc(c.name || c.entity_id)}</span>`).join(" ")}`, { style: "margin:8px 0" }) : ""}
+        ${isGg && dcWarns.length ? bannerHtml(icon, "warn", `<b>${esc(s.cur_dc_warn)} (${esc(dcWarns.length)}):</b> <code>${esc(dcWarns.slice(0, 5).map((w) => w.entity_id).join(", "))}${dcWarns.length > 5 ? "…" : ""}</code>`, { style: "margin:8px 0" }) : ""}
+        ${saxWarns.length ? bannerHtml(icon, "warn", `<b>${esc(s.cur_sax_warn)} (${esc(saxWarns.length)}):</b> <code>${esc(saxWarns.slice(0, 5).map((w) => w.entity_id).join(", "))}</code>`, { style: "margin:8px 0" }) : ""}
+        ${overlaps3.length ? bannerHtml(icon, "warn", `<b>${esc(s.cur_overlap_warn)} (${esc(overlaps3.length)}):</b> <code>${esc(overlaps3.slice(0, 5).map((w) => w.entity_id).join(", "))}</code>`, { style: "margin:8px 0" }) : ""}
+        ${isGg && plan.sync_hint ? bannerHtml(icon, "", esc(plan.sync_hint), { style: "margin:8px 0" }) : ""}
+        ${diffBox}
+        ${yamlBox}
+      ` : `<div class="sub-card my8"><div class="sub-card-body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="muted">${esc(isZh ? "尚未生成当前生态的对比预览，点击按钮先生成完整清单与增删对比。" : "Generate a preview first to inspect exact additions, removals, and safety checks.")}</span><span class="sp"></span>${eb("cur_plan", esc(s.cur_plan_btn), { cls: "pri", ic: spin || icon("magnify", 14), dis: curBusy })}</div></div>`}
+      ${resBanner ? `<div role="status" aria-live="polite" style="margin-top:8px">${bannerHtml(icon, resBanner.ok ? "ok" : "err", esc(resBanner.msg || s.probe_fail))}</div>` : ""}
+      <div class="cur-foot">
+        <div class="acts">${eb("cur_substep", esc(isZh ? "← 上一步：微调设备" : "← Back: Entities"), { attrs: 'data-step="2"' })}</div>
+        <div class="acts">
+          ${latestSnap ? eb("cur_rollback", `${esc(s.cur_rollback_btn)} (${esc(latestSnap.target || "")})`, { cls: "danger-ghost", ic: icon("undo", 14), attrs: `data-sid="${esc(latestSnap.snapshot_id)}"`, dis: curBusy }) : ""}
+          ${eb("cur_dry_run", esc(s.cur_dry_run_btn), { ic: icon("flash", 14), dis: curBusy })}
+          ${eb("cur_apply", esc(s.cur_apply_btn), { cls: "pri", ic: spin || icon("check", 14), dis: curBusy })}
+        </div>
+      </div>`;
+  };
+
+  const ecoPanel = `<div role="tabpanel" id="cur-panel-${curTab}" aria-labelledby="cur-tab-${curTab}" class="cur-tabpanel">
+    ${renderEcoSubSteps()}
+    ${ecoStep === 1 ? renderEcoStep1() : (ecoStep === 2 ? renderEcoStep2() : renderEcoStep3())}
+  </div>`;
 
   return `<article class="card">
     <h2>${icon("tune", 20)}<span>${esc(s.cur_title)}</span><span class="sp"></span>
       ${eb("cur_load_rm", esc(s.cur_load_rm), { ic: spin || icon("magnify", 14), dis: curBusy })}
     </h2>
     <p class="muted eco-note">${esc(s.cur_hint)}</p>
-    ${fsBlock(icon, "translate", `<span id="cur-room-hdr">${esc(s.cur_step1)}</span>`, `
-      ${rmAuditBadges}
-      ${unassignedHtml}
-      ${ggLangSelect}
-      ${rmTable}
-      <div class="acts mt6">${eb("cur_save_rm", esc(s.cur_save_rm), { cls: "pri", ic: icon("check", 14), dis: curBusy || !rooms.length })}</div>
-    `, { mt: 8, pt: 10 })}
-    ${fsBlock(icon, "hub", esc(s.cur_step2), `
-      ${tabsHtml}
-      <div role="tabpanel" id="cur-panel-${curTab}" aria-labelledby="cur-tab-${curTab}" class="cur-tabpanel">
-        <div class="form-grid mb8">
-          ${bs(esc, s.cur_lgp_lbl, "cur_lgp", lgp, [["prefer_individual", s.cur_lgp_ind], ["prefer_group", s.cur_lgp_grp], ["keep_both", s.cur_lgp_both]])}
-        </div>
-        <div class="mb8" style="display:grid;gap:6px">
-          ${swRow('data-bind="lazy.ecosystems.cur_opt_crit"', optCrit, s.cur_opt_crit, esc)}
-          ${swRow('data-bind="lazy.ecosystems.cur_opt_safety"', optSafety, s.cur_opt_safety, esc)}
-          ${swRow('data-bind="lazy.ecosystems.cur_opt_climate"', optClimate, s.cur_opt_climate, esc)}
-          ${swRow('data-bind="lazy.ecosystems.cur_opt_security"', optSecurity, s.cur_opt_security, esc)}
-          ${swRow('data-bind="lazy.ecosystems.cur_opt_alias"', optAlias, s.cur_opt_alias, esc)}
-          ${curTab === "homekit" ? swRow('data-bind="lazy.ecosystems.cur_opt_reset_hk"', optResetHk, s.cur_opt_reset_hk, esc) : ""}
-          ${curTab === "google_assistant" ? swRow('data-bind="lazy.ecosystems.cur_opt_sync_gg"', optSyncGg, s.cur_opt_sync_gg, esc) : ""}
-        </div>
-        <div class="acts">
-          ${eb("cur_plan", esc(s.cur_plan_btn), { ic: spin || icon("magnify", 14), dis: curBusy })}
-          ${eb("cur_dry_run", esc(s.cur_dry_run_btn), { ic: icon("flash", 14), dis: curBusy })}
-          ${eb("cur_apply", esc(s.cur_apply_btn), { cls: "pri", ic: icon("check", 14), dis: curBusy })}
-        </div>
-        ${resBanner ? `<div role="status" aria-live="polite" style="margin-top:8px">${bannerHtml(icon, resBanner.ok ? "ok" : "err", esc(resBanner.msg || s.probe_fail))}</div>` : ""}
-        ${planBody}
-      </div>
-    `, { mt: 12, pt: 12 })}
+    ${renderTopTabs()}
+    ${curView === "rooms" ? renderRoomsBase() : ecoPanel}
   </article>`;
 }
 
@@ -2076,6 +2673,8 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
     const freeSlots = p.connections_free ?? p.free_slots;
     const gattOk = isActive || (p.connected && (freeSlots == null || freeSlots > 0));
     const hasAdvTx = !!p.supports_adv_tx;
+    const slotConflict = !!p.subscription_conflict;
+    const zeroFreeGatt = !!(p.connected && freeSlots === 0 && !hasAdvTx);
     const rssi = p.rssi ?? p.wifi_rssi;
     const rolePill = p.role === "primary"
       ? `<span class="pill ok">${isZh ? "主节点" : "Primary"}</span>`
@@ -2093,6 +2692,8 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
         ${isVoicePe ? ` <span class="pill pri">${esc(s.mp_voice_pe)}</span>` : ""}
         <span class="pill ${gattOk ? "ok" : ""}">${esc(s.mp_bearer_gatt)}</span>
         ${hasAdvTx ? `<span class="pill ok">${esc(s.mp_bearer_adv)}</span>` : ""}
+        ${slotConflict ? `<span class="pill warn">${esc(isZh ? "BLE 广告槽冲突" : "BLE adv slot conflict")}</span>` : ""}
+        ${zeroFreeGatt ? `<span class="pill warn">${esc(isZh ? "无空闲 GATT 槽" : "0 free GATT slots")}</span>` : ""}
         <small>${p.host ? `<code>${esc(p.host)}:${esc(p.port ?? 6053)}</code>` : `<code>${esc(pid)}</code>`}${rssi != null ? ` · ${esc(s.mp_rssi)} <span class="num">${esc(rssi)} dBm</span>` : ""}${freeSlots != null ? ` · ${esc(s.mp_slots)} <span class="num">${esc(freeSlots)}</span>` : ""}${p.ema_ack_ms != null ? ` · <span class="num">${esc(p.ema_ack_ms)} ms</span>` : ""}${p.assigned_devices > 0 ? ` · <span class="num">${esc(p.assigned_devices)} ${esc(s.devices)}</span>` : ""}</small>
       </div>
       <div class="acts">
@@ -2106,7 +2707,21 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
   const vst = pool.command_verify_stats || null;
   const gattCnt = Array.isArray(pool.gatt_sessions) ? pool.gatt_sessions.length : 0;
   const epoch = pool.cluster?.epoch || 0;
-  const vstLine = vst ? `<div class="meta-line mb8"><span>${esc(s.mp_verify_stats)}:</span><span class="pill num">✓ ${esc(vst.confirmed ?? 0)}</span><span class="pill num">↻ ${esc(vst.retries ?? 0)}</span><span class="pill num">+${esc(vst.recovered ?? 0)}</span><span class="pill num">GET ${esc(vst.queries ?? 0)}</span>${vst.mismatches ? `<span class="pill warn num">! ${esc(vst.mismatches)}</span>` : ""}${pool.avg_ack_ms != null ? `<span class="pill num">ACK ${esc(pool.avg_ack_ms)} ms</span>` : ""}${gattCnt > 1 ? `<span class="pill ok num">GATT ×${esc(gattCnt)}</span>` : ""}${epoch > 0 ? `<span class="pill num">E${esc(epoch)}</span>` : ""}</div>` : "";
+  const conflictIds = Array.isArray(pool.subscription_conflicts) && pool.subscription_conflicts.length
+    ? pool.subscription_conflicts
+    : proxies.filter((px) => px && px.subscription_conflict).map((px) => String(px.name || px.proxy_id || px.node_id || ""));
+  const conflictBanner = conflictIds.length
+    ? bannerHtml(
+      icon,
+      "warn",
+      esc(isZh
+        ? `${conflictIds.join("、")} 的单一 BLE 广播订阅槽被官方 ESPHome 集成占用。UniHome 已自动通过 HA 蓝牙总线共享接收广播并在未收推前保持轮询兜底；若需直连控灯请保留至少 1 个空闲槽位或使用独立代理。`
+        : `Single BLE adv slot on ${conflictIds.join(", ")} is held by HA's ESPHome integration. UniHome shares RX via HA Bluetooth & keeps polling fallback until pushes verify; free a GATT slot or add a dedicated proxy for direct TX.`),
+      { style: "margin:0 0 8px" },
+    )
+    : "";
+  const heardCnt = Number(pool.heard_devices || 0);
+  const vstLine = vst ? `<div class="meta-line mb8"><span>${esc(s.mp_verify_stats)}:</span><span class="pill num">✓ ${esc(vst.confirmed ?? 0)}</span><span class="pill num">↻ ${esc(vst.retries ?? 0)}</span><span class="pill num">+${esc(vst.recovered ?? 0)}</span><span class="pill num">GET ${esc(vst.queries ?? 0)}</span>${vst.mismatches ? `<span class="pill warn num">! ${esc(vst.mismatches)}</span>` : ""}${heardCnt > 0 ? `<span class="pill ok num">RX ${esc(heardCnt)}</span>` : ""}${pool.avg_ack_ms != null ? `<span class="pill num">ACK ${esc(pool.avg_ack_ms)} ms</span>` : ""}${gattCnt > 1 ? `<span class="pill ok num">GATT ×${esc(gattCnt)}</span>` : ""}${epoch > 0 ? `<span class="pill num">E${esc(epoch)}</span>` : ""}</div>` : "";
   const autoJoin = d.mp_auto_join !== undefined ? !!d.mp_auto_join : (pool.auto_discover_join !== false);
   const autoRoom = d.mp_auto_room !== undefined ? !!d.mp_auto_room : (pool.auto_assign_room !== false);
   const selfHeal = d.mp_self_heal !== undefined ? !!d.mp_self_heal : (pool.ble_mesh_reset_self_heal !== false);
@@ -2156,7 +2771,7 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
     ${pool.last_gatt_error ? bannerHtml(icon, "warn", esc(pool.last_gatt_error), { style: "margin:0 0 8px", cls: "eco-err-msg" }) : ""}
     ${testRes ? bannerHtml(icon, testRes.reachable ? "ok" : "err", `<b>${esc(testRes.reachable ? s.probe_ok : s.probe_fail)}</b>${testRes.host ? ` <code>${esc(testRes.host)}:${esc(testRes.port ?? 6053)}</code>` : ""}${testRes.reachable && testRes.rtt_ms != null ? ` · <span class="num">${esc(testRes.rtt_ms)} ms</span>` : ""}`, { style: "margin:0 0 8px" }) : ""}
     ${actionRes ? bannerHtml(icon, "ok", `${esc(s.mp_action_ok)}: <code>${esc(actionRes.label || "ok")}</code>`, { style: "margin:0 0 8px" }) : ""}
-    ${proxyRows}
+    ${proxyRows ? `${conflictBanner}${proxyRows}` : ""}
     <div class="form-grid mt10">
       ${bf(esc, s.mp_host_ph, "mp_host", d.mp_host || "", { ph: "10.0.0.50", attrs: `${NO_AUTO} inputmode="decimal"` })}
       ${bf(esc, s.haier_port, "mp_port", draftOr(d, "mp_port", 6053), { type: "number", attrs: 'min="1" max="65535" inputmode="numeric"' })}
@@ -2790,6 +3405,18 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       }
       s.ecoTab = nextTab;
     }
+    if (nextTab === "bridge" && !d.curator_rm && !d.curator_auto_loaded && typeof panel._ws === "function") {
+      d.curator_auto_loaded = true;
+      panel._ws((WS && WS.ROOM_MAPPING_GET) || "unihome/room_mapping_get")
+        .then((res) => {
+          if (res) {
+            d.curator_rm = res;
+            d.cur_gg_lang = (res && res.google_room_lang) || d.cur_gg_lang || "detected";
+            panel._render();
+          }
+        })
+        .catch(() => {});
+    }
     return panel._render();
   }
   if (fn === "open_entity") {
@@ -3276,6 +3903,8 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     const hydrateCuratorPrefs = (prefs, targetTab, { forceTarget = false } = {}) => {
       if (!prefs || typeof prefs !== "object") return;
       if (prefs.google_room_lang && d.cur_gg_lang === undefined) d.cur_gg_lang = prefs.google_room_lang;
+      if (prefs.homekit_room_lang && d.cur_hk_lang === undefined) d.cur_hk_lang = prefs.homekit_room_lang;
+      if (prefs.matter_room_lang && d.cur_mt_lang === undefined) d.cur_mt_lang = prefs.matter_room_lang;
       const tp = prefs[targetTab];
       if (!tp || typeof tp !== "object") {
         if (forceTarget) d.cur_overrides = {};
@@ -3288,6 +3917,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
         if (tp.include_security_domains !== undefined) d.cur_opt_security = !!tp.include_security_domains;
         if (tp.critical_power_guard !== undefined) d.cur_opt_crit = !!tp.critical_power_guard;
         if (tp.bilingual_aliases !== undefined) d.cur_opt_alias = !!tp.bilingual_aliases;
+        if (tp.name_prefix_policy) d.cur_hk_prefix = tp.name_prefix_policy;
       }
       if (forceTarget || !d.cur_overrides || !Object.keys(d.cur_overrides).length) {
         d.cur_overrides = (tp.overrides && typeof tp.overrides === "object") ? { ...tp.overrides } : {};
@@ -3302,22 +3932,109 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       include_security_domains: d.cur_opt_security !== undefined ? !!d.cur_opt_security : !!tabTp.include_security_domains,
       critical_power_guard: d.cur_opt_crit !== undefined ? !!d.cur_opt_crit : (tabTp.critical_power_guard !== undefined ? !!tabTp.critical_power_guard : true),
       bilingual_aliases: d.cur_opt_alias !== undefined ? !!d.cur_opt_alias : (tabTp.bilingual_aliases !== undefined ? !!tabTp.bilingual_aliases : true),
+      name_prefix_policy: d.cur_hk_prefix || tabTp.name_prefix_policy || "strip_for_hk_keep_for_voice",
       reset_changed_types: !!d.cur_opt_reset_hk,
       ...extra,
     });
-    const clearRmDraft = () => {
+    const clearRmDraft = (scope = "all") => {
       for (const k of Object.keys(d)) {
-        if (k.startsWith("cur_rm_")) delete d[k];
+        if (!k.startsWith("cur_rm_")) continue;
+        if (scope === "homekit" && !k.endsWith("_homekit_room")) continue;
+        if (scope === "google_assistant" && !k.endsWith("_google_room")) continue;
+        if (scope === "matter_bridge" && !k.endsWith("_matter_room")) continue;
+        delete d[k];
       }
     };
     const rmFieldKey = (aid, field) => `cur_rm_${encodeURIComponent(String(aid || ""))}_${field}`;
-    if (fn === "cur_tab") {
-      const nextTab = ds.tab || "homekit";
+    const switchToEco = (nextTab, nextStep) => {
+      d.cur_view = nextTab;
       d.cur_tab = nextTab;
+      d.cur_substep = nextStep;
       d.cur_overrides = {};
       d.curator_res = null;
       hydrateCuratorPrefs(activePrefs(), nextTab, { forceTarget: true });
+      const needRm = (!d.curator_rm || !Array.isArray(d.curator_rm.rooms) || !d.curator_rm.rooms.length) && typeof panel._ws === "function";
+      const needPlan = (!d.curator_plan || d.curator_plan.target !== nextTab) && typeof panel._ws === "function";
+      if (needRm || needPlan) {
+        panel._render();
+        return busyCall(panel, "curator", async () => {
+          if (needRm) {
+            const rmRes = await panel._ws((WS && WS.ROOM_MAPPING_GET) || "unihome/room_mapping_get");
+            d.curator_rm = rmRes;
+            if (rmRes && rmRes.google_room_lang) d.cur_gg_lang = rmRes.google_room_lang;
+            if (rmRes && rmRes.homekit_room_lang) d.cur_hk_lang = rmRes.homekit_room_lang;
+            if (rmRes && rmRes.matter_room_lang) d.cur_mt_lang = rmRes.matter_room_lang;
+          }
+          if (needPlan) {
+            const res = await panel._ws((WS && WS.CURATE_PLAN) || "unihome/ecosystem_curate_plan", {
+              ...curatePayload({ include_multi_bridge_plan: true }),
+              target: nextTab,
+            });
+            d.curator_plan = res;
+            if (res && res.prefs) hydrateCuratorPrefs(res.prefs, nextTab);
+          }
+        });
+      }
       return panel._render();
+    };
+    if (fn === "cur_view") {
+      const nextView = (ds && ["rooms", "homekit", "google_assistant", "matter_bridge"].includes(ds.view)) ? ds.view : "rooms";
+      if (nextView === "rooms") {
+        d.cur_view = "rooms";
+        d.cur_step = 1;
+        return panel._render();
+      }
+      const nextStep = [1, 2, 3].includes(Number(ds && ds.step)) ? Number(ds.step) : (Number(d.cur_substep) || 1);
+      return switchToEco(nextView, nextStep);
+    }
+    if (fn === "cur_substep" || fn === "cur_step") {
+      const nextStep = [1, 2, 3].includes(Number(ds && ds.step)) ? Number(ds.step) : 1;
+      d.cur_substep = nextStep;
+      d.cur_step = nextStep;
+      if (!["homekit", "google_assistant", "matter_bridge"].includes(d.cur_view)) {
+        d.cur_view = curTab;
+      }
+      if (nextStep >= 2 && (!d.curator_plan || d.curator_plan.target !== curTab) && typeof panel._ws === "function") {
+        panel._render();
+        return busyCall(panel, "curator", async () => {
+          const res = await panel._ws((WS && WS.CURATE_PLAN) || "unihome/ecosystem_curate_plan", curatePayload({ include_multi_bridge_plan: true }));
+          d.curator_plan = res;
+          if (res && res.prefs) hydrateCuratorPrefs(res.prefs, curTab);
+        });
+      }
+      return panel._render();
+    }
+    if (fn === "cur_rm_mode") {
+      d.cur_rm_mode = (ds && ds.mode === "all") ? "all" : "cards";
+      return panel._render();
+    }
+    if (fn === "cur_filter") {
+      d.cur_filter = (ds && ds.val) || "all";
+      d.cur_show_all = false;
+      return panel._render();
+    }
+    if (fn === "cur_show_all") {
+      d.cur_show_all = true;
+      return panel._render();
+    }
+    if (fn === "cur_inspect_room" && ds) {
+      d.cur_room_filter = ds.room || "";
+      d.cur_filter = "all";
+      return switchToEco(curTab, 2);
+    }
+    if (fn === "cur_area_rename_open" && ds && ds.aid) {
+      d.cur_rename_aid = ds.aid;
+      d.cur_rename_val = ds.name || "";
+      return panel._render();
+    }
+    if (fn === "cur_area_rename_cancel") {
+      delete d.cur_rename_aid;
+      delete d.cur_rename_val;
+      return panel._render();
+    }
+    if (fn === "cur_tab") {
+      const nextTab = (ds && ["homekit", "google_assistant", "matter_bridge"].includes(ds.tab)) ? ds.tab : "homekit";
+      return switchToEco(nextTab, Number(d.cur_substep) || Number(d.cur_step) || 1);
     }
     if (fn === "cur_gg_lang") {
       const mode = (el && el.value) || "detected";
@@ -3333,9 +4050,51 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       }
       return panel._render();
     }
-    if (fn === "cur_accept_en" && ds && ds.aid) {
-      d[rmFieldKey(ds.aid, "google_room")] = ds.en || "";
+    if (fn === "cur_hk_lang") {
+      const mode = (el && el.value) === "en" ? "en" : "zh";
+      d.cur_hk_lang = mode;
+      const rooms = (d.curator_rm && Array.isArray(d.curator_rm.rooms)) ? d.curator_rm.rooms : [];
+      for (const r of rooms) {
+        const val = mode === "en" ? (r.recommended_google_en || r.default_google_en || r.ha_name || "") : (r.ha_name || "");
+        d[rmFieldKey(r.area_id, "homekit_room")] = val;
+      }
       return panel._render();
+    }
+    if (fn === "cur_hk_prefix") {
+      d.cur_hk_prefix = (el && el.value) || "strip_for_hk_keep_for_voice";
+      return panel._render();
+    }
+    if (fn === "cur_mt_lang") {
+      const mode = (el && ["ha", "google", "en"].includes(el.value)) ? el.value : "ha";
+      d.cur_mt_lang = mode;
+      const rooms = (d.curator_rm && Array.isArray(d.curator_rm.rooms)) ? d.curator_rm.rooms : [];
+      for (const r of rooms) {
+        let val = r.ha_name || "";
+        if (mode === "google") {
+          const ggDraft = d[rmFieldKey(r.area_id, "google_room")];
+          val = ggDraft !== undefined ? ggDraft : (r.google_room || r.ha_name || "");
+        } else if (mode === "en") {
+          val = r.recommended_google_en || r.default_google_en || r.ha_name || "";
+        }
+        d[rmFieldKey(r.area_id, "matter_room")] = val;
+      }
+      return panel._render();
+    }
+    if (fn === "cur_accept_en" && ds && ds.aid) {
+      const field = (ds.field && ["homekit_room", "google_room", "matter_room"].includes(ds.field)) ? ds.field : "google_room";
+      d[rmFieldKey(ds.aid, field)] = ds.en || "";
+      return panel._render();
+    }
+    if (fn === "cur_copy_hk_sheet") {
+      const sheet = (d.curator_plan && d.curator_plan.target === "homekit" && Array.isArray(d.curator_plan.setup_sheet))
+        ? d.curator_plan.setup_sheet
+        : [];
+      const lines = sheet.map((rm) => {
+        const ents = (rm.entities || []).map((e) => `  - ${e.clean_name || e.name || e.entity_id} (${e.status || ""})`);
+        return `${rm.room || "Unassigned"} (${(rm.entities || []).length}):\n${ents.join("\n")}`;
+      }).join("\n\n");
+      if (lines) await copyText(lines, panel, locStr.cur_hk_sheet_copied);
+      return;
     }
     if (fn === "cur_ov_toggle" && ds && ds.eid) {
       if (!d.cur_overrides || !Object.keys(d.cur_overrides).length) {
@@ -3349,15 +4108,10 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       if (yaml) await copyText(yaml, panel, locStr.mb_copied);
       return;
     }
-    return busyCall(panel, fn === "cur_load_rm" || fn === "cur_save_rm" ? "curator_rm" : "curator", async () => {
-      if (fn === "cur_load_rm") {
-        const res = await panel._ws((WS && WS.ROOM_MAPPING_GET) || "unihome/room_mapping_get");
-        d.curator_rm = res;
-        d.cur_gg_lang = (res && res.google_room_lang) || "detected";
-        clearRmDraft();
-        hydrateCuratorPrefs(res && res.prefs, curTab, { forceTarget: true });
-      } else if (fn === "cur_save_rm") {
+    return busyCall(panel, ["cur_load_rm", "cur_save_rm", "cur_save_rm_all", "cur_save_and_next", "cur_area_create", "cur_area_rename_save", "cur_area_delete", "cur_area_assign", "cur_area_assign_all", "cur_mismatch_fix"].includes(fn) ? "curator_rm" : "curator", async () => {
+      const saveRoomMapping = async (scope = "all") => {
         const rooms = (d.curator_rm && Array.isArray(d.curator_rm.rooms)) ? d.curator_rm.rooms : [];
+        if (!rooms.length) return;
         const payload = {};
         for (const r of rooms) {
           const aid = r.area_id;
@@ -3369,18 +4123,124 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
             homekit_room: hkV !== undefined ? hkV : r.homekit_room,
             google_room: ggV !== undefined ? ggV : r.google_room,
             matter_room: mtV !== undefined ? mtV : r.matter_room,
-            name_prefix_policy: r.name_prefix_policy || "strip_for_hk_keep_for_voice",
+            name_prefix_policy: d.cur_hk_prefix || r.name_prefix_policy || "strip_for_hk_keep_for_voice",
           };
         }
-        const ggLangMode = d.cur_gg_lang || (d.curator_rm && d.curator_rm.google_room_lang) || "detected";
-        const res = await panel._ws((WS && WS.ROOM_MAPPING_SET) || "unihome/room_mapping_set", {
-          mapping: payload,
-          google_room_lang: ggLangMode,
+        const wsArgs = { mapping: payload, scope };
+        if (scope === "all" || scope === "google_assistant") {
+          wsArgs.google_room_lang = d.cur_gg_lang || (d.curator_rm && d.curator_rm.google_room_lang) || "detected";
+        }
+        if (scope === "all" || scope === "homekit") {
+          wsArgs.homekit_room_lang = d.cur_hk_lang || (d.curator_rm && d.curator_rm.homekit_room_lang) || "zh";
+        }
+        if (scope === "all" || scope === "matter_bridge") {
+          wsArgs.matter_room_lang = d.cur_mt_lang || (d.curator_rm && d.curator_rm.matter_room_lang) || "ha";
+        }
+        const res = await panel._ws((WS && WS.ROOM_MAPPING_SET) || "unihome/room_mapping_set", wsArgs);
+        d.curator_rm = res;
+        if (res && res.google_room_lang) d.cur_gg_lang = res.google_room_lang;
+        if (res && res.homekit_room_lang) d.cur_hk_lang = res.homekit_room_lang;
+        if (res && res.matter_room_lang) d.cur_mt_lang = res.matter_room_lang;
+        clearRmDraft(scope);
+      };
+      if (fn === "cur_load_rm") {
+        const res = await panel._ws((WS && WS.ROOM_MAPPING_GET) || "unihome/room_mapping_get");
+        d.curator_rm = res;
+        d.cur_gg_lang = (res && res.google_room_lang) || "detected";
+        d.cur_hk_lang = (res && res.homekit_room_lang) || "zh";
+        d.cur_mt_lang = (res && res.matter_room_lang) || "ha";
+        clearRmDraft("all");
+        hydrateCuratorPrefs(res && res.prefs, curTab, { forceTarget: true });
+      } else if (fn === "cur_area_create") {
+        const newName = String(d.cur_new_area_name || "").trim();
+        if (!newName) return;
+        const ggRoom = String(d.cur_new_area_gg || "").trim();
+        const res = await panel._ws((WS && WS.ROOM_MANAGE) || "unihome/room_manage", {
+          action: "create_area",
+          name: newName,
+          google_room: ggRoom,
         });
         d.curator_rm = res;
-        d.cur_gg_lang = (res && res.google_room_lang) || ggLangMode;
-        clearRmDraft();
+        d.cur_new_area_name = "";
+        d.cur_new_area_gg = "";
+        clearRmDraft("all");
+        panel._toast(locStr.cur_area_created);
+      } else if (fn === "cur_area_rename_save" && ds && ds.aid) {
+        const newName = String(d.cur_rename_val || "").trim();
+        if (!newName) return;
+        const res = await panel._ws((WS && WS.ROOM_MANAGE) || "unihome/room_manage", {
+          action: "rename_area",
+          area_id: ds.aid,
+          name: newName,
+        });
+        d.curator_rm = res;
+        delete d.cur_rename_aid;
+        delete d.cur_rename_val;
+        clearRmDraft("all");
+        panel._toast(locStr.saved || "Saved");
+      } else if (fn === "cur_area_delete" && ds && ds.aid) {
+        const res = await panel._ws((WS && WS.ROOM_MANAGE) || "unihome/room_manage", {
+          action: "delete_area",
+          area_id: ds.aid,
+        });
+        d.curator_rm = res;
+        clearRmDraft("all");
+        panel._toast(locStr.cur_area_deleted);
+      } else if (fn === "cur_area_assign" && ds && ds.eid) {
+        const bindKey = `cur_assign_aid_${encodeURIComponent(String(ds.eid))}`;
+        const aid = String(d[bindKey] || "").trim();
+        if (!aid) return;
+        const res = await panel._ws((WS && WS.ROOM_MANAGE) || "unihome/room_manage", {
+          action: "assign_area",
+          area_id: aid,
+          entity_ids: [ds.eid],
+          sync_device: true,
+        });
+        d.curator_rm = res;
+        delete d[bindKey];
+        clearRmDraft("all");
+        panel._toast(locStr.cur_area_assigned);
+      } else if (fn === "cur_area_assign_all") {
+        const unList = (d.curator_rm && d.curator_rm.audit && Array.isArray(d.curator_rm.audit.unassigned_entities))
+          ? d.curator_rm.audit.unassigned_entities
+          : [];
+        const assignments = unList
+          .filter((u) => u && u.entity_id && u.suggested_area_id)
+          .map((u) => ({ area_id: u.suggested_area_id, entity_ids: [u.entity_id] }));
+        if (!assignments.length) return;
+        const res = await panel._ws((WS && WS.ROOM_MANAGE) || "unihome/room_manage", {
+          action: "batch_assign",
+          assignments,
+          sync_device: true,
+        });
+        d.curator_rm = res;
+        clearRmDraft("all");
+        panel._toast(locStr.cur_area_assigned);
+      } else if (fn === "cur_mismatch_fix" && ds && ds.eid && ds.aid) {
+        const res = await panel._ws((WS && WS.ROOM_MANAGE) || "unihome/room_manage", {
+          action: "assign_area",
+          area_id: ds.aid,
+          entity_ids: [ds.eid],
+          sync_device: true,
+        });
+        d.curator_rm = res;
+        clearRmDraft("all");
+        panel._toast(locStr.cur_area_assigned);
+      } else if (fn === "cur_save_rm") {
+        await saveRoomMapping(curTab);
         panel._toast(locStr.cur_rm_saved);
+      } else if (fn === "cur_save_rm_all") {
+        await saveRoomMapping("all");
+        panel._toast(locStr.cur_rm_saved);
+      } else if (fn === "cur_save_and_next") {
+        await saveRoomMapping(curTab);
+        d.cur_view = curTab;
+        d.cur_substep = 2;
+        d.cur_step = 2;
+        const res = await panel._ws((WS && WS.CURATE_PLAN) || "unihome/ecosystem_curate_plan", curatePayload({ include_multi_bridge_plan: true }));
+        d.curator_plan = res;
+        d.curator_res = null;
+        if (res && res.prefs) hydrateCuratorPrefs(res.prefs, curTab);
       } else if (fn === "cur_plan") {
         const res = await panel._ws((WS && WS.CURATE_PLAN) || "unihome/ecosystem_curate_plan", curatePayload({ include_multi_bridge_plan: true }));
         d.curator_plan = res;

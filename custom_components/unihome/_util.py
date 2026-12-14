@@ -308,8 +308,21 @@ def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None
         hit = by_ident((DOMAIN, did), config_entry_id)
         if hit is not None:
             return hit
-    if getattr(type(dev_reg), "_bench_indexed", False):
-        return dev_reg.async_get_device(identifiers={(DOMAIN, did)})
+    fallback_hit = None
+    fn = getattr(dev_reg, "async_get_device", None)
+    if callable(fn):
+        is_indexed = getattr(type(dev_reg), "_bench_indexed", False) or getattr(
+            type(dev_reg), "__module__", ""
+        ).startswith("homeassistant.")
+        hit = fn(identifiers={(DOMAIN, did)})
+        if hit is not None:
+            if not config_entry_id or config_entry_id in device_config_entry_ids(hit):
+                return hit
+            if is_indexed:
+                return hit
+            fallback_hit = hit
+        elif is_indexed:
+            return None
     get_devs = getattr(dev_reg, "async_get_devices", None)
     rows: Any = None
     if callable(get_devs):
@@ -324,6 +337,5 @@ def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None
                 return d
             if fallback is None:
                 fallback = d
-        return fallback
-    fn = getattr(dev_reg, "async_get_device", None)
-    return fn(identifiers={(DOMAIN, did)}) if callable(fn) else None
+        return fallback or fallback_hit
+    return fallback_hit

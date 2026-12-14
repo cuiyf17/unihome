@@ -15,7 +15,7 @@ from .engine import (
     curate_entities,
     is_blocked_by_registry,
 )
-from .room_mapping import build_room_mapping
+from .room_mapping import build_room_mapping_with_prefs
 from .store import CuratorStore
 
 SAFE_BRIDGE_CAP = HOMEKIT_MAX_ACCESSORIES - 1  # Reserve 1 slot for the bridge accessory itself
@@ -117,6 +117,16 @@ def _build_homekit_yaml_snippet(
     return "\n".join(lines) + "\n"
 
 
+_HOMEKIT_EXPLICIT_SWITCH_OR_FAN_TYPES = frozenset({
+    "outlet",
+    "valve",
+    "faucet",
+    "sprinkler",
+    "shower",
+    "air_purifier",
+})
+
+
 def _build_entity_config_updates(
     final_eids: Iterable[str],
     records: Mapping[str, EntityRecord],
@@ -135,12 +145,29 @@ def _build_entity_config_updates(
             continue
         cur_ec = dict(merged.get(eid) or {}) if isinstance(merged.get(eid), Mapping) else {}
         changed = False
-        if rec.recommended_type == "outlet" and rec.domain == "switch":
-            if cur_ec.get("type") != "outlet":
+        rmap = rec.mapping if isinstance(rec.mapping, Mapping) else {}
+        cfg_type = str(rmap.get("config_type") or rec.recommended_type or "").strip()
+
+        # Write type for switch (outlet/valve/faucet/sprinkler/shower) and fan (air_purifier);
+        # preserve existing climate routing unless explicitly overridden in entity_config.
+        if (
+            (rec.domain == "switch" and cfg_type in ("outlet", "valve", "faucet", "sprinkler", "shower"))
+            or (rec.domain == "fan" and cfg_type == "air_purifier")
+        ):
+            if cur_ec.get("type") != cfg_type:
                 if eid in current_set:
                     type_changed.append(eid)
-                cur_ec["type"] = "outlet"
+                cur_ec["type"] = cfg_type
                 changed = True
+
+        # Attach HA HomeKit CONF_LINKED_* sensors without clobbering existing user settings
+        linked = rmap.get("linked_sensors")
+        if isinstance(linked, Mapping):
+            for lk_key, lk_eid in linked.items():
+                if lk_key and lk_eid and lk_key not in cur_ec:
+                    cur_ec[lk_key] = lk_eid
+                    changed = True
+
         is_new = eid not in current_set
         policy = name_prefix_policy or (
             str((room_mapping_by_id.get(rec.area_id) or {}).get("name_prefix_policy") or "")
@@ -262,13 +289,18 @@ def build_setup_sheet(
                 "new_or_reset_count": 0,
             },
         )
+        rmap = rec.mapping if isinstance(rec.mapping, Mapping) else {}
         bucket["entities"].append({
             "entity_id": eid,
             "name": rec.clean_name or rec.name,
             "domain": rec.domain,
             "status": status,
-            "needs_accessory_mode": needs_acc,
+            "needs_accessory_mode": bool(rmap.get("needs_accessory_mode", needs_acc)),
             "recommended_type": rec.recommended_type or rec.domain,
+            "accessory_type": str(rmap.get("accessory_type") or ""),
+            "hap_service": str(rmap.get("hap_service") or ""),
+            "linked_sensors": dict(rmap.get("linked_sensors") or {}),
+            "display_label": str(rmap.get("display_label") or ""),
         })
         if status == "kept_in_place":
             bucket["kept_count"] += 1
@@ -288,8 +320,7 @@ async def async_plan_homekit(
     """Build a complete dry-run curation plan for Apple HomeKit Bridge."""
     saved_rm = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
-    gg_lang = str(prefs.get("google_room_lang") or "detected")
-    rm_data = build_room_mapping(hass, saved_rm, google_room_lang=gg_lang)
+    rm_data = build_room_mapping_with_prefs(hass, saved_rm, prefs)
     rm_by_id = rm_data["by_area_id"]
 
     curated = curate_entities(hass, options, rm_by_id)
@@ -383,6 +414,8 @@ async def async_plan_homekit(
         "yaml_preview": yaml_preview,
         "room_mapping": rm_data["rooms"],
         "google_room_lang": rm_data["google_room_lang"],
+        "homekit_room_lang": rm_data["homekit_room_lang"],
+        "matter_room_lang": rm_data["matter_room_lang"],
         "prefs": prefs,
         "snapshots": snapshots,
     }
@@ -430,8 +463,7 @@ async def async_apply_homekit(
     plan = await async_plan_homekit(hass, options, store, include_multi_bridge_plan=True)
     saved_rm = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
-    gg_lang = str(prefs.get("google_room_lang") or "detected")
-    rm_by_id = build_room_mapping(hass, saved_rm, google_room_lang=gg_lang)["by_area_id"]
+    rm_by_id = build_room_mapping_with_prefs(hass, saved_rm, prefs)["by_area_id"]
     curated = curate_entities(hass, options, rm_by_id)
     records: dict[str, EntityRecord] = curated["records"]
 
@@ -468,6 +500,15 @@ async def async_apply_homekit(
         entity_config=merged_ec,
     )
 
+    states_mgr = getattr(hass, "states", None) if hass is not None else None
+    setup_sheet = build_setup_sheet(
+        final_eids,
+        records,
+        current_set,
+        set(type_changed),
+        rm_by_id,
+        states_mgr=states_mgr,
+    )
     result_base = {
         **plan,
         "dry_run": bool(dry_run),
@@ -481,6 +522,7 @@ async def async_apply_homekit(
         },
         "entity_config": merged_ec,
         "type_changed_entities": type_changed,
+        "setup_sheet": setup_sheet,
         "proposed_options": new_options,
         "rejected_overrides": rejected_overrides,
         "yaml_preview": yaml_preview,

@@ -223,6 +223,7 @@ class BleAdapter:
         "_mesh_elem_idx",
         "_mesh_listeners",
         "_mesh_nodes",
+        "_mesh_nodes_listeners",
         "_proxy_obs",
         "_registered_seen",
         "_unknown_seen",
@@ -252,6 +253,7 @@ class BleAdapter:
         self._mesh_nodes: dict[int, MeshNode] = {}
         self._mesh_elem_idx: dict[int, int] = {}
         self._mesh_listeners: list[Callable[[meshmod.MeshMessage, str], None]] = []
+        self._mesh_nodes_listeners: list[Callable[[frozenset[str]], None]] = []
         self._adv_listeners: list[tuple[Callable[[Advertisement], None], bool]] = []
         self._last_mesh_err_ts = -60.0
         self.on_unknown_device: Callable[[dict[str, Any]], None] | None = None
@@ -359,6 +361,22 @@ class BleAdapter:
         """Register callback invoked for each decoded :class:`MeshMessage` with ``source_node``."""
         self._mesh_listeners.append(cb)
         return lambda: self._mesh_listeners.remove(cb) if cb in self._mesh_listeners else None
+
+    def mesh_macs(self) -> frozenset[str]:
+        """Return normalized uppercase MAC addresses for all registered Mesh nodes."""
+        macs: set[str] = set()
+        for node in self._mesh_nodes.values():
+            raw = getattr(node, "mac", "")
+            if raw:
+                nmac = try_normalize_mac(raw)
+                if nmac:
+                    macs.add(nmac.upper())
+        return frozenset(macs)
+
+    def add_mesh_nodes_listener(self, cb: Callable[[frozenset[str]], None]) -> Callable[[], None]:
+        """Register callback invoked with normalized Mesh MACs whenever ``set_mesh`` runs."""
+        self._mesh_nodes_listeners.append(cb)
+        return lambda: self._mesh_nodes_listeners.remove(cb) if cb in self._mesh_nodes_listeners else None
 
     def add_adv_listener(
         self,
@@ -1147,6 +1165,16 @@ class BleAdapter:
                     elem_idx_map[addr] = idx
         self._mesh_nodes = elem_nodes
         self._mesh_elem_idx = elem_idx_map
+        if self._mesh_nodes_listeners:
+            macs = self.mesh_macs()
+            for cb in tuple(self._mesh_nodes_listeners):
+                try:
+                    cb(macs)
+                except Exception:
+                    now_err = time.monotonic()
+                    if (now_err - self._last_mesh_err_ts) >= 60.0:
+                        self._last_mesh_err_ts = now_err
+                        _LOG.exception("mesh nodes listener failed")
 
     def _record_mesh_proxy_obs(
         self,

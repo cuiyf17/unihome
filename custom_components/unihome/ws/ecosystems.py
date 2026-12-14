@@ -605,7 +605,19 @@ def _collect_proxies(hass: HomeAssistant, rt: Any) -> list[dict[str, Any]]:
                     "connected": bool(p.get("connected", False)),
                     "source": "mesh_pool",
                 }
-                for opt_k in ("role", "supports_adv_tx", "connections_free", "rssi", "ema_ack_ms", "assigned_devices"):
+                for opt_k in (
+                    "role",
+                    "supports_adv_tx",
+                    "connections_free",
+                    "rssi",
+                    "ema_ack_ms",
+                    "assigned_devices",
+                    "subscription_conflict",
+                    "subscription_confirmed",
+                    "scanner_state",
+                    "scanner_mode",
+                    "breaker",
+                ):
                     if p.get(opt_k) is not None:
                         row[opt_k] = p[opt_k]
                 by_key[pid] = row
@@ -1666,21 +1678,74 @@ async def ws_room_mapping_get(hass: HomeAssistant, connection: Any, msg: dict) -
 @make_ws_cmd("unihome/room_mapping_set", {
     vol.Required("mapping"): dict,
     vol.Optional("google_room_lang"): vol.In(("detected", "zh", "en")),
+    vol.Optional("homekit_room_lang"): vol.In(("zh", "en")),
+    vol.Optional("matter_room_lang"): vol.In(("ha", "google", "en")),
+    vol.Optional("scope", default="all"): vol.In(("all", "homekit", "google_assistant", "matter_bridge")),
 })
 async def ws_room_mapping_set(hass: HomeAssistant, connection: Any, msg: dict) -> None:
-    """Save cross-ecosystem room mapping overrides."""
+    """Save cross-ecosystem room mapping overrides (all or per-ecosystem scope)."""
     from ..ecosystems.curator import async_set_room_mapping
 
     raw_map = msg.get("mapping") or {}
-    gg_lang = msg.get("google_room_lang")
     await _answer(
         connection,
         msg,
-        lambda: async_set_room_mapping(hass, raw_map, google_room_lang=gg_lang),
+        lambda: async_set_room_mapping(
+            hass,
+            raw_map,
+            google_room_lang=msg.get("google_room_lang"),
+            homekit_room_lang=msg.get("homekit_room_lang"),
+            matter_room_lang=msg.get("matter_room_lang"),
+            scope=str(msg.get("scope") or "all"),
+        ),
     )
 
 
-@make_ws_cmd("unihome/ecosystem_curate_plan", {
+@make_ws_cmd("unihome/room_manage", {
+    vol.Required("action"): vol.In(("create_area", "rename_area", "delete_area", "assign_area", "batch_assign")),
+    vol.Optional("area_id", default=""): str,
+    vol.Optional("name", default=""): str,
+    vol.Optional("aliases"): [str],
+    vol.Optional("icon", default=""): str,
+    vol.Optional("homekit_room", default=""): str,
+    vol.Optional("google_room", default=""): str,
+    vol.Optional("matter_room", default=""): str,
+    vol.Optional("floor_id", default=""): str,
+    vol.Optional("entity_ids"): [str],
+    vol.Optional("device_ids"): [str],
+    vol.Optional("assignments"): list,
+    vol.Optional("sync_device", default=True): bool,
+    vol.Optional("force", default=False): bool,
+})
+async def ws_room_manage(hass: HomeAssistant, connection: Any, msg: dict) -> None:
+    """Create, rename, delete, or assign HA areas directly from Curator."""
+    from ..ecosystems.curator import async_manage_room
+
+    await _answer(
+        connection,
+        msg,
+        lambda: async_manage_room(
+            hass,
+            str(msg["action"]),
+            area_id=msg.get("area_id", ""),
+            name=msg.get("name", ""),
+            aliases=msg.get("aliases"),
+            icon=msg.get("icon", ""),
+            homekit_room=msg.get("homekit_room", ""),
+            google_room=msg.get("google_room", ""),
+            matter_room=msg.get("matter_room", ""),
+            floor_id=msg.get("floor_id", ""),
+            entity_ids=msg.get("entity_ids") or (),
+            device_ids=msg.get("device_ids") or (),
+            assignments=msg.get("assignments") or (),
+            sync_device=bool(msg.get("sync_device", True)),
+            force=bool(msg.get("force", False)),
+        ),
+        ((ValueError, "invalid_args"),),
+    )
+
+
+_CURATE_COMMON_SCHEMA: dict[Any, Any] = {
     vol.Optional("target", default="homekit"): vol.In(("homekit", "google_assistant", "matter_bridge")),
     vol.Optional("entry_id", default=""): str,
     vol.Optional("light_group_policy", default="prefer_individual"): vol.In(("prefer_individual", "prefer_group", "keep_both")),
@@ -1693,6 +1758,12 @@ async def ws_room_mapping_set(hass: HomeAssistant, connection: Any, msg: dict) -
     vol.Optional("critical_power_guard", default=True): bool,
     vol.Optional("bilingual_aliases", default=True): bool,
     vol.Optional("name_prefix_policy", default=""): str,
+    vol.Optional("reset_changed_types", default=False): bool,
+}
+
+
+@make_ws_cmd("unihome/ecosystem_curate_plan", {
+    **_CURATE_COMMON_SCHEMA,
     vol.Optional("include_multi_bridge_plan", default=False): bool,
 }, pass_rt=True)
 async def ws_ecosystem_curate_plan(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
@@ -1717,19 +1788,7 @@ async def ws_ecosystem_curate_plan(hass: HomeAssistant, connection: Any, msg: di
 
 
 @make_ws_cmd("unihome/ecosystem_curate_apply", {
-    vol.Optional("target", default="homekit"): vol.In(("homekit", "google_assistant", "matter_bridge")),
-    vol.Optional("entry_id", default=""): str,
-    vol.Optional("light_group_policy", default="prefer_individual"): vol.In(("prefer_individual", "prefer_group", "keep_both")),
-    vol.Optional("include_safety_sensors", default=False): bool,
-    vol.Optional("include_climate_sensors", default=False): bool,
-    vol.Optional("include_security_domains", default=False): bool,
-    vol.Optional("include_cameras", default=False): bool,
-    vol.Optional("include_media_players", default=False): bool,
-    vol.Optional("include_appliance_switches", default=False): bool,
-    vol.Optional("critical_power_guard", default=True): bool,
-    vol.Optional("bilingual_aliases", default=True): bool,
-    vol.Optional("name_prefix_policy", default=""): str,
-    vol.Optional("reset_changed_types", default=False): bool,
+    **_CURATE_COMMON_SCHEMA,
     vol.Optional("dry_run", default=True): bool,
     vol.Optional("overrides", default={}): dict,
     vol.Optional("sync_aliases", default=False): bool,
@@ -1780,6 +1839,7 @@ BRIDGE_COMMANDS = (
     ws_expose_apply,
     ws_room_mapping_get,
     ws_room_mapping_set,
+    ws_room_manage,
     ws_ecosystem_curate_plan,
     ws_ecosystem_curate_apply,
     ws_ecosystem_curate_rollback,

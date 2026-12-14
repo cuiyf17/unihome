@@ -2535,12 +2535,26 @@ class TransportRouter:
                     if not ok_acq:
                         self._bump(nxt, did, "skipped_open", op="read")
                         continue
+                    has_key_fn = getattr(t, "has_pushed_key", None)
+                    push_only_fn = getattr(t, "is_push_only_read", None)
+                    per_key_unpushed = (
+                        bool(missing)
+                        and callable(has_key_fn)
+                        and callable(push_only_fn)
+                        and bool(push_only_fn(did))
+                        and any(not has_key_fn(did, k.siid, k.piid) for k in missing)
+                    )
                     per_dev_unpushed = (
                         callable(getattr(t, "has_push", None))
                         and not self._is_push_for(t, did)
                         and len(missing) == len(keys)
                     )
-                    cloud_miss_probe = is_cloud(nxt.kind) and not is_cloud(t.kind) and not per_dev_unpushed
+                    cloud_miss_probe = (
+                        is_cloud(nxt.kind)
+                        and not is_cloud(t.kind)
+                        and not per_dev_unpushed
+                        and not per_key_unpushed
+                    )
                     if cloud_miss_probe and self._cloud_miss_held(did):
                         self._release_path(nxt, did, d_probe, t_probe, sn_nxt)
                         continue            # the local path answered; the cloud was asked lately

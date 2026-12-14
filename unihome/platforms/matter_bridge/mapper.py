@@ -5,10 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 import json
+import re
 from typing import Any
 
 
 _COLOR_MODES = frozenset({"hs", "rgb", "rgbw", "rgbww", "xy"})
+_SWITCH_VALVE_RE = re.compile(
+    r"水阀|电磁阀|阀门|\bvalve\b|sprinkler|喷淋|灌溉|faucet|水龙头|shower|花洒|淋浴",
+    re.I,
+)
+_SWITCH_PUMP_RE = re.compile(r"\bpump\b|循环泵|水泵", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,13 +162,18 @@ _SENSOR_DEVICE_CLASSES: dict[str, tuple[int, str, tuple[str, ...], str]] = {
     "pm25": (0x002C, "AirQualitySensor", ("AirQuality", "Pm25ConcentrationMeasurement"), "SensorState"),
     "pm10": (0x002C, "AirQualitySensor", ("AirQuality", "Pm10ConcentrationMeasurement"), "SensorState"),
     "carbon_dioxide": (0x002C, "AirQualitySensor", ("AirQuality", "CarbonDioxideConcentrationMeasurement"), "SensorState"),
+    "carbon_monoxide": (0x002C, "AirQualitySensor", ("AirQuality", "CarbonMonoxideConcentrationMeasurement"), "SensorState"),
     "volatile_organic_compounds": (0x002C, "AirQualitySensor", ("AirQuality", "TvocMeasurement"), "SensorState"),
+    "volatile_organic_compounds_parts": (0x002C, "AirQualitySensor", ("AirQuality", "TvocMeasurement"), "SensorState"),
+    "nitrogen_dioxide": (0x002C, "AirQualitySensor", ("AirQuality", "NitrogenDioxideConcentrationMeasurement"), "SensorState"),
+    "ozone": (0x002C, "AirQualitySensor", ("AirQuality", "OzoneConcentrationMeasurement"), "SensorState"),
+    "sulphur_dioxide": (0x002C, "AirQualitySensor", ("AirQuality", "SulphurDioxideConcentrationMeasurement"), "SensorState"),
     "aqi": (0x002C, "AirQualitySensor", ("AirQuality",), "SensorState"),
     "power": (0x0510, "ElectricalSensor", ("ElectricalPowerMeasurement",), "EnergyStorage"),
     "energy": (0x0510, "ElectricalSensor", ("ElectricalEnergyMeasurement",), "EnergyStorage"),
     "voltage": (0x0510, "ElectricalSensor", ("ElectricalPowerMeasurement",), "SensorState"),
     "current": (0x0510, "ElectricalSensor", ("ElectricalPowerMeasurement",), "SensorState"),
-    "battery": (0x0012, "PowerSource", ("PowerSource",), "SensorState"),
+    "battery": (0x0011, "PowerSource", ("PowerSource",), "SensorState"),
     "volume_flow_rate": (0x0306, "FlowSensor", ("FlowMeasurement",), "SensorState"),
 }
 
@@ -178,6 +189,9 @@ _BINARY_DEVICE_CLASSES: dict[str, tuple[int, str, tuple[str, ...], str]] = {
     "smoke": (0x0076, "SmokeCOAlarm", ("SmokeCoAlarm",), "SensorState"),
     "carbon_monoxide": (0x0076, "SmokeCOAlarm", ("SmokeCoAlarm",), "SensorState"),
     "gas": (0x0076, "SmokeCOAlarm", ("SmokeCoAlarm",), "SensorState"),
+    "rain": (0x0044, "RainSensor", ("BooleanState",), "SensorState"),
+    "cold": (0x0041, "WaterFreezeDetector", ("BooleanState",), "SensorState"),
+    "doorbell": (0x0148, "Doorbell", ("BooleanState",), "ObjectDetection"),
 }
 
 _COMPANION_SENSOR_CLUSTERS: dict[str, tuple[str, ...]] = {
@@ -456,9 +470,42 @@ def map_entity_to_matter(entity: EntitySnapshot) -> MatterClusterSpec | None:
         info = _BINARY_DEVICE_CLASSES.get(dclass)
         if info is not None:
             return MatterClusterSpec(*info)
-        return DOMAIN_TO_MATTER["binary_sensor"]
+        if not dclass:
+            return DOMAIN_TO_MATTER["binary_sensor"]
+        return None
 
-    if dom == "media_player" and dclass == "tv":
+    if dom == "switch":
+        if dclass == "outlet":
+            return DOMAIN_TO_MATTER["switch"]
+        txt = f"{entity.entity_id} {entity.name}"
+        if _SWITCH_VALVE_RE.search(txt):
+            return MatterClusterSpec(
+                0x0042,
+                "WaterValve",
+                ("ValveConfigurationAndControl", "OnOff"),
+                "OpenClose",
+            )
+        if _SWITCH_PUMP_RE.search(txt):
+            return MatterClusterSpec(
+                0x0303,
+                "Pump",
+                ("OnOff", "PumpConfigurationAndControl"),
+                "OnOff",
+            )
+        if dclass == "switch":
+            return MatterClusterSpec(0x010F, "MountedOnOffControl", ("OnOff",), "OnOff")
+        return DOMAIN_TO_MATTER["switch"]
+
+    if dom == "event" and dclass == "doorbell":
+        return MatterClusterSpec(0x0148, "Doorbell", ("Switch",), "ObjectDetection")
+
+    if dom == "fan":
+        txt = f"{entity.entity_id} {entity.name}".lower()
+        if any(k in txt for k in ("air_purifier", "purifier", "airfresh", "净化器", "空净")):
+            return MatterClusterSpec(0x002D, "AirPurifier", ("OnOff", "FanControl", "AirQuality"), "FanSpeed/OnOff")
+        return DOMAIN_TO_MATTER["fan"]
+
+    if dom == "media_player" and dclass in ("tv", "projector"):
         return MatterClusterSpec(
             0x0028,
             "BasicVideoPlayer",

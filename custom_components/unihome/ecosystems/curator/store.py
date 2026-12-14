@@ -112,6 +112,81 @@ class CuratorStore:
             await self._async_save_locked()
             return copy.deepcopy(clean)
 
+    async def async_merge_room_mapping(
+        self,
+        mapping: Mapping[str, Mapping[str, Any]],
+        *,
+        scope: str = "all",
+    ) -> dict[str, dict[str, str]]:
+        """Update only the requested ecosystem room field(s) while preserving other ecosystems."""
+        sc = str(scope or "all").strip().lower()
+        if sc not in ("homekit", "google_assistant", "matter_bridge"):
+            return await self.async_set_room_mapping(mapping)
+        async with self._lock:
+            if self._data is None:
+                self._data = _normalize_store_data(await self._store.async_load())
+            rm = dict(self._data.get("room_mapping") or {})
+            for aid, row in mapping.items():
+                key = str(aid or "").strip()
+                if not key or not isinstance(row, Mapping):
+                    continue
+                prev = dict(rm.get(key) or {})
+                merged = dict(prev)
+                if row.get("ha_name") or not merged.get("ha_name"):
+                    merged["ha_name"] = row.get("ha_name") or prev.get("ha_name") or key
+                if sc == "homekit":
+                    if row.get("homekit_room"):
+                        merged["homekit_room"] = row.get("homekit_room")
+                    if row.get("name_prefix_policy"):
+                        merged["name_prefix_policy"] = row.get("name_prefix_policy")
+                    merged.setdefault("google_room", row.get("google_room") or merged["ha_name"])
+                    merged.setdefault("matter_room", row.get("matter_room") or merged["ha_name"])
+                elif sc == "google_assistant":
+                    if row.get("google_room"):
+                        merged["google_room"] = row.get("google_room")
+                    merged.setdefault("homekit_room", row.get("homekit_room") or merged["ha_name"])
+                    merged.setdefault("matter_room", row.get("matter_room") or merged["ha_name"])
+                elif sc == "matter_bridge":
+                    if row.get("matter_room"):
+                        merged["matter_room"] = row.get("matter_room")
+                    merged.setdefault("homekit_room", row.get("homekit_room") or merged["ha_name"])
+                    merged.setdefault("google_room", row.get("google_room") or merged["ha_name"])
+                rm[key] = _normalize_room_entry(merged, key)
+            self._data["room_mapping"] = rm
+            await self._async_save_locked()
+            return copy.deepcopy(rm)
+
+    async def async_upsert_room_entry(self, area_id: str, row: Mapping[str, Any]) -> dict[str, str]:
+        """Insert or update a single *area_id* entry in persistent ``room_mapping``."""
+        key = str(area_id or "").strip()
+        if not key:
+            raise ValueError("area_id is required")
+        async with self._lock:
+            if self._data is None:
+                self._data = _normalize_store_data(await self._store.async_load())
+            rm = dict(self._data.get("room_mapping") or {})
+            merged = dict(rm.get(key) or {})
+            merged.update({k: v for k, v in row.items() if v is not None})
+            entry = _normalize_room_entry(merged, key)
+            rm[key] = entry
+            self._data["room_mapping"] = rm
+            await self._async_save_locked()
+            return copy.deepcopy(entry)
+
+    async def async_remove_room_entry(self, area_id: str) -> None:
+        """Delete a single *area_id* entry from persistent ``room_mapping`` if present."""
+        key = str(area_id or "").strip()
+        if not key:
+            return
+        async with self._lock:
+            if self._data is None:
+                self._data = _normalize_store_data(await self._store.async_load())
+            rm = dict(self._data.get("room_mapping") or {})
+            if key in rm:
+                del rm[key]
+                self._data["room_mapping"] = rm
+                await self._async_save_locked()
+
     async def async_get_prefs(self) -> dict[str, Any]:
         data = await self.async_load()
         return data["prefs"]

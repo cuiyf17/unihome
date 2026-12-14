@@ -8,6 +8,12 @@ import re
 from typing import Any
 
 from ..._util import enum_str, iter_area_entries, iter_device_entries, iter_entity_entries, iter_pairs, norm_mac_colon
+from .mapping_rules import (
+    CLIMATE_SENSOR_CLASSES_BY_TARGET,
+    PLUG_HINT_RE,
+    SAFETY_BINARY_CLASSES_BY_TARGET,
+    resolve_ecosystem_mapping,
+)
 from .room_mapping import _EN_ALIAS_TO_CN, bilingual_en_for_cn, resolve_target_room
 
 DOMAIN_PRIORITY: dict[str, int] = {
@@ -81,10 +87,14 @@ _AUX_SWITCH_RE = re.compile(
     r"指示灯|状态灯|背光|\bled\b|"
     r"按键锁|童锁|锁定禁止|双源速热|预约\d+(?:启停|循环)?|按需静音|超干|卫生\s*\+|强化区|"
     r"延时|专注模式|灯唤醒模式|灯助眠模式|唤醒模式|助眠模式|假期模式|红外夜视补光|"
+    r"提示音|提壶记忆|自动保温|自动息屏|污水箱提示|音量开.?关|静音|开始.?停止(?:加水|自清洁)|自清洁|加水|"
+    r"勿扰|物理控制锁|翻盖熄灯|灯光编辑|喂食保护|温度提醒|提醒开关|推送开关|"
     r"indicator|led[_ -]?(?:switch|指示灯)|child[_ -]?lock|key[_ -]?lock|btn[_ -]?lock|"
     r"physical[_ -]?controls?[_ -]?locked|silence[_ -]?on[_ -]?demand|extra[_ -]?dry|"
     r"hygiene|intensive[_ -]?zone|holiday[_ -]?mode|vacation[_ -]?mode|focus[_ -]?mode|"
-    r"sleep[_ -]?aid|wake[_ -]?up|night[_ -]?vision|ir[_ -]?led|delay(?:[_ -]?time)?$",
+    r"sleep[_ -]?aid|wake[_ -]?up|night[_ -]?vision|ir[_ -]?led|delay(?:[_ -]?time)?$|"
+    r"buzzer|beep|sound[_ -]?prompt|keep[_ -]?warm|screen[_ -]?off|auto[_ -]?off|self[_ -]?clean|"
+    r"do[_ -]?not[_ -]?disturb|feeding[_ -]?protect",
     re.I,
 )
 _OCCUPANCY_LIGHT_RE = re.compile(r"sensor_occupy|sensor_motion|sensor_presence|存在传感器|人体存在", re.I)
@@ -93,13 +103,38 @@ _CRITICAL_POWER_RE = re.compile(
     r"fish[_ -]?tank|aquarium|主电源|总电源",
     re.I,
 )
-_PLUG_RE = re.compile(
-    r"plug|outlet|socket|power[_ -]?strip|powerbar|cmpower|排插|插座|插排|插线板|接线板|拖线板|总开关|电源",
-    re.I,
-)
+_PLUG_RE = PLUG_HINT_RE
 _LIGHT_NAME_RE = re.compile(r"灯带|灯|射灯|筒灯|吊灯|台灯|吸顶灯|落地灯|lamp|light|strip", re.I)
 _NON_LIGHT_NAME_RE = re.compile(r"电源|插座|插线板|插排|排插|指示灯|indicator|switch_?as_?x", re.I)
-_DISHWASHER_RE = re.compile(r"dishwasher|洗碗机|sjs\d", re.I)
+_APPLIANCE_POWER_RE = re.compile(
+    r"dishwasher|洗碗机|sjs\d|washer|洗衣机|dryer|烘干机|干衣机|cooker|电饭煲|电压力锅|oven|烤箱|蒸烤|"
+    r"microwave|微波炉|coffee|咖啡机|净水器|waterpuri|饮水机|养生壶|电水壶|水壶|kettle|health[_ -]?pot|"
+    r"洗地机|擦地机|scrubber|空气炸锅|airfryer|破壁机|blender|计时器|hoto\.timer",
+    re.I,
+)
+_APPLIANCE_INTERNAL_SENSOR_RE = re.compile(
+    r"热水器.*(?:水箱|目标)|hotwater_(?:tank|target)_temperature|养生壶.*温|净水器.*温|"
+    r"waterpuri.*(?:temp|wen_du)|鱼缸.*温|kettle.*(?:temp|wen_du)|洗碗机.*(?:门|温)|"
+    r"洗衣机.*(?:门|温)|电饭煲.*(?:温|wen_du)|烤箱.*温|微波炉.*温|咖啡机.*温|"
+    r"aquarium.*temp|fish[_ -]?tank.*temp",
+    re.I,
+)
+_NON_HARDWARE_SENSOR_PLATFORMS = frozenset({
+    "mobile_app",
+    "sun",
+    "weather",
+    "systemmonitor",
+    "glances",
+    "uptime",
+    "backup",
+    "hacs",
+    "time_date",
+    "workday",
+    "hass",
+    "updater",
+    "version",
+})
+_LOCK_DEVICE_RE = re.compile(r"\.lock\.|door[_ -]?lock|门锁", re.I)
 _HUB_DEVICE_RE = re.compile(r"gateway|hub|router|bridge|中枢|网关|路由器", re.I)
 _GENERIC_ENTITY_TITLE_RE = re.compile(r"^(?:开关|电源|switch|power|light|灯|main)$", re.I)
 _LONG_MODEL_TOK_RE = re.compile(r"[a-z0-9]{6,}")
@@ -107,10 +142,17 @@ _EN_WORD_TYPE_MAP: tuple[tuple[str, str], ...] = (
     ("插线板", "Power Strip"),
     ("插座", "Outlet"),
     ("电源", "Power Outlet"),
+    ("打印机", "Printer"),
+    ("电视", "TV Outlet"),
+    ("洗碗机", "Dishwasher"),
+    ("洗衣机", "Washer"),
+    ("空气净化器", "Air Purifier"),
+    ("新风机", "Fresh Air"),
     ("空调", "AC"),
     ("除湿机", "Dehumidifier"),
     ("加湿器", "Humidifier"),
     ("热水器", "Water Heater"),
+    ("浴霸", "Bath Heater"),
     ("凉霸", "Ceiling Fan"),
     ("扫地机器人", "Vacuum"),
     ("灯带", "Light Strip"),
@@ -198,6 +240,8 @@ class EntityRecord:
     capabilities: Mapping[str, Any]
     attributes: Mapping[str, Any]
     existing_aliases: tuple[str, ...] = ()
+    state: str = ""
+    orphaned_restored: bool = False
     cluster_id: str = ""
     decision: str = "include"
     reason: str = "primary_control"
@@ -208,6 +252,7 @@ class EntityRecord:
     clean_name: str = ""
     target_room: str = ""
     aliases: list[str] = field(default_factory=list)
+    mapping: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -233,11 +278,14 @@ class EntityRecord:
             "risk_level": self.risk_level,
             "aliases": list(self.aliases),
             "cluster_id": self.cluster_id,
+            "mapping": dict(self.mapping),
         }
 
 
 def is_blocked_by_registry(rec: EntityRecord) -> str | None:
     """Return block reason if entity MUST NEVER be included in any whitelist."""
+    if rec.orphaned_restored:
+        return "orphaned_restored_entity"
     if rec.disabled_by:
         return "disabled"
     if rec.hidden_by:
@@ -563,7 +611,13 @@ def _collect_entity_records(hass: Any) -> dict[str, EntityRecord]:
         mfr = str(getattr(dev, "manufacturer", None) or "").strip() if dev is not None else ""
         model = str(getattr(dev, "model", None) or "").strip() if dev is not None else ""
         st = states_mgr.get(eid) if states_mgr is not None and hasattr(states_mgr, "get") else None
-        attrs = dict(getattr(st, "attributes", None) or {}) if st is not None and isinstance(getattr(st, "attributes", None), Mapping) else {}
+        caps = dict(getattr(ent, "capabilities", None) or {}) if isinstance(getattr(ent, "capabilities", None), Mapping) else {}
+        ent_sf = getattr(ent, "supported_features", None)
+        attrs: dict[str, Any] = dict(caps)
+        if ent_sf is not None:
+            attrs.setdefault("supported_features", ent_sf)
+        if st is not None and isinstance(getattr(st, "attributes", None), Mapping):
+            attrs.update(st.attributes)
         raw_name = str(getattr(ent, "name", None) or getattr(ent, "original_name", None) or "").strip()
         display_name = _display_name_for_entity(eid, raw_name, dev_name, attrs)
 
@@ -577,8 +631,8 @@ def _collect_entity_records(hass: Any) -> dict[str, EntityRecord]:
         dis = enum_str(getattr(ent, "disabled_by", None))
         hid = enum_str(getattr(ent, "hidden_by", None))
         mac, strong_ids = _extract_strong_ids(dev)
-        caps = dict(getattr(ent, "capabilities", None) or {}) if isinstance(getattr(ent, "capabilities", None), Mapping) else {}
         ex_aliases = tuple(str(a).strip() for a in (getattr(ent, "aliases", None) or ()) if str(a).strip())
+        st_val = str(getattr(st, "state", "") or "").strip().lower() if st is not None else ""
 
         records[eid] = EntityRecord(
             entity_id=eid,
@@ -603,9 +657,10 @@ def _collect_entity_records(hass: Any) -> dict[str, EntityRecord]:
             capabilities=caps,
             attributes=attrs,
             existing_aliases=ex_aliases,
+            state=st_val,
         )
 
-    # Also include state-only entities (tests / YAML groups not in entity_registry)
+    # Also include state-only entities (tests / YAML groups; mark restored/dead orphans)
     if states_mgr is not None and hasattr(states_mgr, "async_all"):
         for st in states_mgr.async_all():
             eid = str(getattr(st, "entity_id", "") or "").strip()
@@ -614,6 +669,8 @@ def _collect_entity_records(hass: Any) -> dict[str, EntityRecord]:
             dom = eid.split(".", 1)[0].lower()
             attrs = dict(getattr(st, "attributes", None) or {}) if isinstance(getattr(st, "attributes", None), Mapping) else {}
             fname = str(attrs.get("friendly_name") or eid).strip()
+            st_val = str(getattr(st, "state", "") or "").strip().lower()
+            is_orphan = bool(attrs.get("restored") or st_val in ("unavailable", "unknown"))
             records[eid] = EntityRecord(
                 entity_id=eid,
                 domain=dom,
@@ -636,6 +693,8 @@ def _collect_entity_records(hass: Any) -> dict[str, EntityRecord]:
                 unique_id="",
                 capabilities={},
                 attributes=attrs,
+                state=st_val,
+                orphaned_restored=is_orphan,
             )
     return records
 
@@ -860,7 +919,7 @@ def curate_entities(
                     m.reason = "secondary_to_primary_light"
                     continue
                 if (
-                    _DISHWASHER_RE.search(f"{m.model} {m.device_name} {m.name}")
+                    _APPLIANCE_POWER_RE.search(f"{m.model} {m.device_name} {m.name}")
                     and not _PLUG_RE.search(f"{m.device_name} {m.model}")
                     and not _CRITICAL_POWER_RE.search(f"{m.name} {m.raw_name} {m.device_name} {m.entity_id}")
                 ):
@@ -875,6 +934,8 @@ def curate_entities(
             # Elect at most 1 switch (preferring unihome) for multi-integration appliance like Bosch dishwasher
             real_switches.sort(key=lambda r: (r.platform != "unihome", r.entity_id))
             keeper = real_switches[0]
+            keeper.decision = "include"
+            keeper.reason = "primary_control"
             for dup in real_switches[1:]:
                 dup.decision = "exclude"
                 dup.reason = "cross_integration_duplicate"
@@ -884,39 +945,110 @@ def curate_entities(
                 keeper.reason = "appliance_power_switch"
                 keeper.advisory = "大型家电单电源开关默认折叠，可在下方手动勾选加入。"
 
-    # Third pass: process sensors & binary_sensors + HomeKit linked-sensor folding
+    # Resolve target mappings for primary controllables & track HomeKit linked/native companion sensors
+    cluster_linked_eids: dict[str, set[str]] = {}
+    cluster_covered_classes: dict[str, set[str]] = {}
     for cid, members in active_by_cluster.items():
+        all_members = clusters.get(cid, members)
+        linked_set: set[str] = set()
+        covered_cls: set[str] = set()
+        for m in members:
+            if m.domain not in CONTROLLABLE_DOMAINS:
+                continue
+            rmap = resolve_ecosystem_mapping(m, all_members, options.target)
+            m.mapping = rmap
+            if not rmap.get("supported", True) and m.decision == "include":
+                m.decision = "exclude"
+                m.reason = str(rmap.get("unsupported_reason") or "unsupported_by_target")
+                if "unsupported_by_target" not in m.flags:
+                    m.flags.append("unsupported_by_target")
+            if options.target == "homekit" and m.decision == "include":
+                linked_set.update(str(v) for v in (rmap.get("linked_sensors") or {}).values() if v)
+                covered_cls.update(str(c) for c in (rmap.get("natively_covered_sensor_classes") or ()))
+        cluster_linked_eids[cid] = linked_set
+        cluster_covered_classes[cid] = covered_cls
+
+    # Third pass: process sensors & binary_sensors + target capability checks & HomeKit linked folding
+    safety_classes = SAFETY_BINARY_CLASSES_BY_TARGET.get(options.target, SAFETY_BINARY_CLASSES)
+    climate_classes = CLIMATE_SENSOR_CLASSES_BY_TARGET.get(options.target, CLIMATE_SENSOR_CLASSES)
+    for cid, members in active_by_cluster.items():
+        all_members = clusters.get(cid, members)
         p_domains = cluster_primary_domains.get(cid, set())
         has_hk_linked = options.target == "homekit" and bool(p_domains & HOMEKIT_LINKED_PRIMARY_DOMAINS)
+        linked_eids = cluster_linked_eids.get(cid, set())
+        covered_cls = cluster_covered_classes.get(cid, set())
         for m in members:
             if m.domain in CONTROLLABLE_DOMAINS:
                 continue
+            rmap = resolve_ecosystem_mapping(m, all_members, options.target)
+            m.mapping = rmap
+            s_txt = f"{m.entity_id} {m.name} {m.raw_name} {m.device_name} {m.model}"
+            if m.domain in ("sensor", "binary_sensor"):
+                if m.platform in _NON_HARDWARE_SENSOR_PLATFORMS:
+                    m.decision = "exclude"
+                    m.reason = "non_home_hardware_platform"
+                    continue
+                if _APPLIANCE_INTERNAL_SENSOR_RE.search(s_txt):
+                    m.decision = "exclude"
+                    m.reason = "appliance_internal_sensor"
+                    continue
+                if (
+                    _LOCK_DEVICE_RE.search(f"{m.model} {m.device_name}")
+                    and m.device_class not in ("door", "lock", "battery", "battery_charging", "doorbell")
+                    and m.state == "unknown"
+                ):
+                    m.decision = "exclude"
+                    m.reason = "phantom_unreported_sensor"
+                    continue
             if m.domain == "binary_sensor":
-                if options.include_safety_sensors and m.device_class in SAFETY_BINARY_CLASSES:
-                    # Skip dishwasher internal door sensor unless appliance itself is kept
-                    if m.device_class == "door" and _DISHWASHER_RE.search(f"{m.model} {m.device_name}"):
+                if options.include_safety_sensors and m.device_class in safety_classes:
+                    if m.device_class == "door" and _APPLIANCE_POWER_RE.search(f"{m.model} {m.device_name}"):
                         m.decision = "exclude"
                         m.reason = "appliance_internal_sensor"
-                    elif has_hk_linked and m.device_class in ("motion", "occupancy"):
+                    elif options.target == "homekit" and (
+                        m.entity_id in linked_eids
+                        or (has_hk_linked and m.device_class in ("motion", "occupancy") and (not covered_cls or m.device_class in covered_cls))
+                    ):
                         m.decision = "exclude"
                         m.reason = "folded_by_homekit_linked_sensor"
+                    elif not rmap.get("supported", True):
+                        m.decision = "exclude"
+                        m.reason = str(rmap.get("unsupported_reason") or "unsupported_by_target")
+                        if "unsupported_by_target" not in m.flags:
+                            m.flags.append("unsupported_by_target")
                     else:
                         m.decision = "include"
                         m.reason = "safety_sensor_pack"
                 else:
                     m.decision = "exclude"
-                    m.reason = "sensor_not_selected"
+                    m.reason = (
+                        str(rmap.get("unsupported_reason") or "sensor_not_selected")
+                        if (options.include_safety_sensors and not rmap.get("supported", True))
+                        else "sensor_not_selected"
+                    )
             elif m.domain == "sensor":
-                if options.include_climate_sensors and m.device_class in CLIMATE_SENSOR_CLASSES:
-                    if has_hk_linked and m.device_class in ("temperature", "humidity", "pm25"):
+                if options.include_climate_sensors and m.device_class in climate_classes:
+                    if options.target == "homekit" and (
+                        m.entity_id in linked_eids
+                        or (has_hk_linked and m.device_class in covered_cls)
+                    ):
                         m.decision = "exclude"
                         m.reason = "folded_by_homekit_linked_sensor"
+                    elif not rmap.get("supported", True):
+                        m.decision = "exclude"
+                        m.reason = str(rmap.get("unsupported_reason") or "unsupported_by_target")
+                        if "unsupported_by_target" not in m.flags:
+                            m.flags.append("unsupported_by_target")
                     else:
                         m.decision = "include"
                         m.reason = "climate_sensor_pack"
                 else:
                     m.decision = "exclude"
-                    m.reason = "sensor_not_selected"
+                    m.reason = (
+                        str(rmap.get("unsupported_reason") or "sensor_not_selected")
+                        if (options.include_climate_sensors and not rmap.get("supported", True))
+                        else "sensor_not_selected"
+                    )
             else:
                 m.decision = "exclude"
                 m.reason = "non_primary_domain"
@@ -994,23 +1126,34 @@ def curate_entities(
                     rec.decision = "exclude"
                     rec.reason = "critical_power_guard"
 
-        # Advisories for plug switches & convertible switch lights (compute recommended_type even when critical-power-guarded
-        # so explicit user overrides still emit HomeKit type: outlet and Google device_class: outlet warnings)
-        if rec.domain == "switch" and rec.reason not in ("disabled", "hidden", "entity_category", "auxiliary_setting_switch"):
+        # Advisories for plug switches, general device_class fixes, & convertible switch lights
+        if rec.reason not in ("disabled", "hidden", "entity_category", "auxiliary_setting_switch"):
+            if not rec.mapping:
+                rec.mapping = resolve_ecosystem_mapping(rec, clusters.get(rec.cluster_id, (rec,)), options.target)
+            cfg_type = str(rec.mapping.get("config_type") or "").strip()
             sw_txt = f"{rec.name} {rec.raw_name} {rec.device_name} {rec.model} {rec.entity_id}"
-            if _PLUG_RE.search(sw_txt):
+            is_plug = rec.domain == "switch" and _PLUG_RE.search(sw_txt)
+            if cfg_type:
+                rec.recommended_type = cfg_type
+            elif is_plug:
                 rec.recommended_type = "outlet"
-                if rec.decision == "include" and rec.device_class != "outlet":
+
+            dc_fix = str(rec.mapping.get("device_class_fix") or ("outlet" if is_plug else "")).strip()
+            if rec.decision == "include" and dc_fix and rec.device_class != dc_fix:
+                if dc_fix == "outlet":
                     rec.flags.append("missing_outlet_device_class")
                     rec.advisory = "插座实体未设置 device_class: outlet（Google Home 强依赖此属性识别为插座）。"
-                    device_class_warnings.append({
-                        "entity_id": rec.entity_id,
-                        "name": rec.clean_name or rec.name,
-                        "area": rec.ha_area_name,
-                        "current_device_class": rec.device_class or "none",
-                        "recommended_device_class": "outlet",
-                    })
-            elif rec.decision == "include" and _LIGHT_NAME_RE.search(sw_txt) and not _NON_LIGHT_NAME_RE.search(sw_txt):
+                else:
+                    rec.flags.append(f"missing_{dc_fix}_device_class")
+                    rec.advisory = f"建议补充 device_class: {dc_fix} 以获得准确生态图标与语义。"
+                device_class_warnings.append({
+                    "entity_id": rec.entity_id,
+                    "name": rec.clean_name or rec.name,
+                    "area": rec.ha_area_name,
+                    "current_device_class": rec.device_class or "none",
+                    "recommended_device_class": dc_fix,
+                })
+            elif rec.domain == "switch" and rec.decision == "include" and _LIGHT_NAME_RE.search(sw_txt) and not _NON_LIGHT_NAME_RE.search(sw_txt):
                 rec.flags.append("switch_light_needs_switch_as_x")
                 rec.advisory = "照明负载仍以 switch 暴露，建议在 HA 中使用「开关变灯光 (switch_as_x)」转换为 light。"
                 switch_as_x_warnings.append({

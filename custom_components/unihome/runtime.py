@@ -651,7 +651,9 @@ class UniHomeRuntime:
     _started_at: float = 0.0
     _local_ready_ev: asyncio.Event | None = None
     _initial_sync_done: bool = True
+    _STOP_TIMEOUT_S: float = 5.0
     _poll_backoff: dict[str, tuple[int, float]] | None = None
+    _unpushed_poll_at: dict[str, float] | None = None
     _pending_props: dict[str, Any] | None = None
     _prop_notify_scheduled: bool = False
     _reg_idx_src: Any = None
@@ -1052,6 +1054,8 @@ class UniHomeRuntime:
         self.reauth_started = False
         self.invalidate_ble_cache()
         self.supervisor.issues.clear(ISSUE_LOGIN)
+        if getattr(self, "reload_scheduled", False):
+            return
         self._spawn(self.async_cloud_resumed())
 
     async def async_cloud_resumed(self) -> int:
@@ -1182,6 +1186,32 @@ class UniHomeRuntime:
                     return True
             return False
 
+        def _has_active_local_read_reach(did: str) -> bool:
+            for t in local_transports:
+                is_sb = getattr(t, "is_standby_for", None)
+                if callable(is_sb):
+                    with contextlib.suppress(Exception):
+                        if is_sb(did):
+                            continue
+                push_only = getattr(t, "is_push_only_read", None)
+                if callable(push_only):
+                    with contextlib.suppress(Exception):
+                        if push_only(did):
+                            continue
+                with contextlib.suppress(Exception):
+                    if t.can_reach(did):
+                        return True
+            return False
+
+        def _is_push_only_local(did: str) -> bool:
+            return not _has_active_local_read_reach(did) and any(
+                callable(getattr(t, "is_push_only_read", None))
+                and t.is_push_only_read(did)
+                and _push_active(t, did)
+                and (not callable(getattr(t, "can_reach", None)) or t.can_reach(did))
+                for t in (*local_transports, *(t for ts in per_device.values() for t in ts))
+            )
+
         has_recent_push = getattr(router, "has_recent_push", None)
         fresh = has_recent_push if callable(has_recent_push) else getattr(router, "push_sources", None)
         sources_view = getattr(self.hub, "sources_view", None)
@@ -1208,6 +1238,7 @@ class UniHomeRuntime:
         eligible_srcs: dict[str, set[str]] = {}
         meter_dids: list[str] = []
         meter_srcs: dict[str, set[str]] = {}
+        unpushed_dids: list[str] = []
         devices_map = self.hub.devices
         for did in list(devices_map):
             raw_srcs = get_sources(did)
@@ -1242,6 +1273,13 @@ class UniHomeRuntime:
             )
             if not fresh_skip:
                 if poll_only_if_no_local and self._has_local_reach(local_transports, did):
+                    if (
+                        poll_interval > 0
+                        and not backed_off
+                        and ("cloud_http" in srcs or "cloud_mqtt" in srcs)
+                        and _is_push_only_local(did)
+                    ):
+                        unpushed_dids.append(did)
                     continue
                 if poll_interval > 0:
                     last_ts = float(last_seen_map.get(did, 0.0) or 0.0)
@@ -1251,6 +1289,8 @@ class UniHomeRuntime:
                 if poll_interval > 0 and not backed_off:
                     meter_dids.append(did)
                     meter_srcs[did] = srcs
+                    if ("cloud_http" in srcs or "cloud_mqtt" in srcs) and _is_push_only_local(did):
+                        unpushed_dids.append(did)
                 continue
             if backed_off:
                 continue
@@ -1273,7 +1313,61 @@ class UniHomeRuntime:
                 if keys:
                     meter_jobs.append((did, keys))
 
-        if not eligible and not meter_jobs:
+        unpushed_at = getattr(self, "_unpushed_poll_at", None)
+        if unpushed_at is None:
+            unpushed_at = self._unpushed_poll_at = {}
+        unpushed_jobs: list[tuple[str, list[Any]]] = []
+        if unpushed_dids and callable(getattr(self.hub, "spec_for", None)):
+            from unihome.core.types import PropKey
+
+            spec_for_fn = self.hub.spec_for
+            active_keys_fn = getattr(self, "_active_refresh_keys", None)
+            meter_key_map = {
+                did: {(k.siid, k.piid) for k in mkeys}
+                for did, mkeys in meter_jobs
+            }
+            push_key_checkers = list(
+                dict.fromkeys(
+                    t
+                    for t in (*local_transports, *push_only_per_device, *(t for ts in per_device.values() for t in ts))
+                    if callable(getattr(t, "has_pushed_key", None))
+                )
+            )
+            for did in unpushed_dids:
+                if (now - float(unpushed_at.get(did, 0.0) or 0.0)) < poll_fresh_s * 0.85:
+                    continue
+                spec = spec_for_fn(did)
+                if spec is None:
+                    continue
+                already_meter = meter_key_map.get(did, ())
+                rkeys = [
+                    PropKey(did, p.siid, p.piid)
+                    for p in spec.iter_props()
+                    if p.readable and (p.siid, p.piid) not in already_meter
+                ]
+                if callable(active_keys_fn) and rkeys:
+                    filtered = active_keys_fn(did, rkeys)
+                    if filtered:
+                        rkeys = filtered
+                if not rkeys:
+                    continue
+                active_checkers = [
+                    t
+                    for t in push_key_checkers
+                    if _push_active(t, did)
+                    and (not callable(getattr(t, "can_reach", None)) or t.can_reach(did))
+                ]
+                if not active_checkers:
+                    continue
+                missing_keys = [
+                    k
+                    for k in rkeys
+                    if not any(t.has_pushed_key(did, k.siid, k.piid) for t in active_checkers)
+                ]
+                if missing_keys:
+                    unpushed_jobs.append((did, missing_keys))
+
+        if not eligible and not meter_jobs and not unpushed_jobs:
             return 0
 
         def _is_cloud_routed(did: str, srcs: set[str]) -> bool:
@@ -1293,6 +1387,7 @@ class UniHomeRuntime:
         cloud_eligible_dids: list[str] = []
         non_batched_eligible: list[str] = []
         cloud_meter_dids: list[str] = []
+        cloud_unpushed_dids: list[str] = []
         non_batched_meter_jobs: list[tuple[str, list[Any]]] = []
         all_cloud_keys: list[Any] = []
 
@@ -1322,6 +1417,11 @@ class UniHomeRuntime:
                     all_cloud_keys.extend(keys)
                 else:
                     non_batched_meter_jobs.append((did, keys))
+
+            for did, keys in unpushed_jobs:
+                unpushed_at[did] = now
+                cloud_unpushed_dids.append(did)
+                all_cloud_keys.extend(keys)
         else:
             non_batched_eligible = eligible
             non_batched_meter_jobs = meter_jobs
@@ -1375,6 +1475,8 @@ class UniHomeRuntime:
                     _back_off(did)
                 for did in cloud_meter_dids:
                     _back_off(did)
+                for did in cloud_unpushed_dids:
+                    _back_off(did)
                 return 0
             by_did: dict[str, list[Any]] = {}
             for pv in res or ():
@@ -1394,6 +1496,17 @@ class UniHomeRuntime:
             for did in cloud_meter_dids:
                 if did in eligible_set:
                     continue
+                pvs = by_did.get(did, ())
+                if pvs and not any(getattr(pv, "code", -1) == 0 for pv in pvs):
+                    _back_off(did)
+                    continue
+                poll_backoff.pop(did, None)
+                _notify_read(did, pvs)
+            seen_dids = eligible_set | set(cloud_meter_dids)
+            for did in cloud_unpushed_dids:
+                if did in seen_dids:
+                    continue
+                seen_dids.add(did)
                 pvs = by_did.get(did, ())
                 if pvs and not any(getattr(pv, "code", -1) == 0 for pv in pvs):
                     _back_off(did)
@@ -1521,6 +1634,9 @@ class UniHomeRuntime:
         meter_at = getattr(self, "_meter_poll_at", None)
         if meter_at is not None:
             meter_at.clear()
+        unpushed_at = getattr(self, "_unpushed_poll_at", None)
+        if unpushed_at is not None:
+            unpushed_at.clear()
         self._dirty.clear()
         state_only = getattr(self, "_dirty_state_only", None)
         if state_only is not None:
@@ -1542,52 +1658,56 @@ class UniHomeRuntime:
             for h in list(room_handles.values()):
                 h.cancel()
             room_handles.clear()
-        try:
-            if getattr(self, "light_groups", None) is not None:
-                await self.light_groups.async_stop()
-        except Exception:
-            _LOG.debug("light group manager did not stop cleanly")
-        try:
-            if getattr(self, "video", None) is not None:
-                await self.video.async_stop()
-        except Exception:
-            _LOG.debug("video manager did not stop cleanly")
-        try:
-            await self.notices.async_stop()
-        except Exception:
-            _LOG.debug("device notices did not stop cleanly")
+        stop_timeout = max(0.02, float(getattr(self, "_STOP_TIMEOUT_S", 5.0) or 5.0))
+
+        async def _bounded_stop(label: str, target: Any, timeout_s: float = stop_timeout) -> None:
+            try:
+                async with asyncio.timeout(timeout_s):
+                    await sa.maybe_await(target() if callable(target) else target)
+            except TimeoutError:
+                _LOG.warning("%s timed out after %.1fs during stop", label, timeout_s)
+            except Exception:
+                _LOG.debug("%s did not stop cleanly", label)
+
+        if getattr(self, "light_groups", None) is not None:
+            await _bounded_stop("light group manager", self.light_groups.async_stop)
+        if getattr(self, "video", None) is not None:
+            await _bounded_stop("video manager", self.video.async_stop)
+        if getattr(self, "notices", None) is not None:
+            await _bounded_stop("device notices", self.notices.async_stop)
         try:
             if self._esphome_bridge is not None:
                 self._esphome_bridge.close()
         except Exception:
             _LOG.debug("esphome bridge did not close cleanly")
-        try:
-            detach_mesh, self._mesh_mgr_detach = getattr(self, "_mesh_mgr_detach", None), None
-            if callable(detach_mesh):
+        detach_mesh, self._mesh_mgr_detach = getattr(self, "_mesh_mgr_detach", None), None
+        if callable(detach_mesh):
+            with contextlib.suppress(Exception):
                 detach_mesh()
-            esp = getattr(self, "_esphome", None)
-            if esp is not None:
-                set_ble_cb = getattr(esp, "set_ble_adv_callback", None)
-                if callable(set_ble_cb):
+        esp = getattr(self, "_esphome", None)
+        if esp is not None:
+            set_ble_cb = getattr(esp, "set_ble_adv_callback", None)
+            if callable(set_ble_cb):
+                with contextlib.suppress(Exception):
                     set_ble_cb(None)
-                await esp.async_close()
-        except Exception:
-            _LOG.debug("esphome manager did not stop cleanly")
-        try:
-            await self.sgcc.async_close()
-        except Exception:
-            _LOG.debug("sgcc hub did not stop cleanly")
-        try:
-            if getattr(self, "_router_ble", None) is not None:
-                await self._router_ble.stop(restore_router=False)
-        except Exception:
-            _LOG.debug("router BLE proxy manager did not stop cleanly")
+            await _bounded_stop("esphome manager", esp.async_close)
+        if getattr(self, "sgcc", None) is not None:
+            await _bounded_stop("sgcc hub", self.sgcc.async_close)
+        if getattr(self, "_router_ble", None) is not None:
+            await _bounded_stop(
+                "router BLE proxy manager",
+                lambda: self._router_ble.stop(restore_router=False),
+            )
         me = asyncio.current_task()
         tasks = [t for t in tuple(self._tasks) if t is not me and not t.done()]
         for t in tasks:
             t.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                async with asyncio.timeout(3.0):
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            except TimeoutError:
+                _LOG.warning("runtime background tasks did not finish within 3.0s")
         self._tasks.clear()
         self._seed_load_task = None
         mgr = getattr(self, "manager", None)
@@ -1603,17 +1723,14 @@ class UniHomeRuntime:
             if cache_obj is not None:
                 cache_obj.clear()
         router = getattr(getattr(self, "stack", None), "router", None)
+        if router is not None and getattr(self, "hass", None) is not None:
+            await _bounded_stop("latency seed save", lambda: async_save_seeds(self.hass, router), min(3.0, stop_timeout))
         try:
-            if router is not None and getattr(self, "hass", None) is not None:
-                await async_save_seeds(self.hass, router)
-        except Exception:
-            _LOG.debug("saving latency seeds during stop failed")
-        try:
-            await sa.maybe_await(self.stack.stop())
+            await _bounded_stop("transport stack", self.stack.stop, max(stop_timeout, min(8.0, stop_timeout * 1.6)))
         finally:
             close = getattr(self.account, "async_close", None)
             if callable(close):
-                await close()
+                await _bounded_stop("cloud account", close, stop_timeout)
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any] | None:
         if getattr(self, "_stopped", False):
@@ -3094,6 +3211,9 @@ class UniHomeRuntime:
         meter_at = getattr(self, "_meter_poll_at", None)
         if meter_at is not None:
             meter_at.pop(did, None)
+        unpushed_at = getattr(self, "_unpushed_poll_at", None)
+        if unpushed_at is not None:
+            unpushed_at.pop(did, None)
         er_handles = getattr(self, "_enable_refresh_handles", None)
         if er_handles is not None:
             handle = er_handles.pop(did, None)

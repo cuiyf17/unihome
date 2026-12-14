@@ -174,6 +174,10 @@ async def _get_property(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
         raise HomeAssistantError(
             f"passive BLE property {siid}.{piid} on {did} has no cached broadcast value yet (code {code})"
         ) from err
+    if pv is not None and pv.code == 0:
+        notify = getattr(rt, "_notify", None)
+        if callable(notify):
+            notify(did, "prop", (siid, piid))
     return {"did": did, "siid": siid, "piid": piid, "value": _jsonable(pv.value), "code": pv.code,
             "source": sa.kind_str(pv.source) if pv.source is not None else None}
 
@@ -394,8 +398,10 @@ async def _renew_devices(hass: HomeAssistant, call: ServiceCall) -> dict[str, An
         raise HomeAssistantError(f"UniHome: {e}" if type(e).__name__ == "LoginError"
                                  else f"device sync failed: {type(e).__name__}") from e
     if not rt.reload_scheduled:
+        from . import async_locked_reload
+
         rt.reload_scheduled = True
-        hass.async_create_task(hass.config_entries.async_reload(rt.entry.entry_id))
+        hass.async_create_task(async_locked_reload(hass, rt.entry.entry_id))
     return {"devices": summary.get("devices", 0), "with_token": summary.get("with_token", 0),
             "bindkeys": summary.get("bindkeys", 0), "rooms": summary.get("rooms", [])}
 

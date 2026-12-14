@@ -221,3 +221,73 @@ async def test_poll_once_is_safe_on_bare_new_mock():
     )
     assert await rt.async_poll_once() == 1
     assert refreshed == ["d_local"]
+
+
+async def test_esphome_mesh_without_verified_push_does_not_blackhole_polling():
+    from unihome.ble import mesh as meshmod
+    from unihome.ble.adapter import BleAdapter
+    from unihome.core.bus import EventBus
+    from unihome.core.types import DeviceInfo
+    from unihome.transports._common import mark_connected
+    from unihome.transports.esphome_mesh.state import MeshDeviceSpec, MeshStateStore
+    from unihome.transports.esphome_mesh.transport import EspHomeMeshTransport
+
+    did = "hb01_dev"
+    bus = EventBus()
+    state = MeshStateStore(
+        net_key=bytes(range(16)),
+        app_key=bytes(range(16, 32)),
+        devices={
+            did: MeshDeviceSpec(
+                did=did,
+                mac="AA:BB:CC:DD:EE:01",
+                pri_address=0x0040,
+                model="linp.sensor_occupy.hb01",
+                category="sensor",
+            )
+        },
+    )
+    mesh_tr = EspHomeMeshTransport(bus, state, adapter=BleAdapter(bus))
+    mark_connected(mesh_tr)
+
+    async def _noop_close():
+        return None
+
+    mesh_tr.pool._clients["px1"] = SimpleNamespace(
+        connected=True, connections_free=0, supports_adv_tx=True, close=_noop_close
+    )
+    cloud = _StubTransport(TransportKind.CLOUD_HTTP, {did}, push=False)
+
+    rt, refreshed = _stub_runtime(
+        [mesh_tr, cloud],
+        {did: [TransportKind.ESPHOME_MESH, TransportKind.CLOUD_HTTP]},
+        poll_interval=0,
+    )
+    rt.hub = SimpleNamespace(
+        devices={
+            did: DeviceInfo(
+                did=did,
+                model="linp.sensor_occupy.hb01",
+                name="Linptech ES1",
+                protocol="mesh",
+            )
+        },
+        sources=lambda d: [TransportKind.ESPHOME_MESH, TransportKind.CLOUD_HTTP] if d == did else [],
+        refresh=rt.hub.refresh,
+    )
+
+    try:
+        # 1. Proxy connected, keys_ready=True, but NO live Mesh push yet -> must still poll!
+        assert await rt.async_poll_once() == 1
+        assert refreshed == [did]
+
+        # 2. Once a live Mesh property message is heard, polling is suppressed!
+        refreshed.clear()
+        mesh_tr._learn_from_message(
+            meshmod.MeshMessage(0x0040, 0x0001, "miot_status", {"siid": 2, "piid": 1, "raw": b"\x01"}),
+            "px1",
+        )
+        assert await rt.async_poll_once() == 0
+        assert refreshed == []
+    finally:
+        await mesh_tr.stop()

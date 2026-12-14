@@ -61,8 +61,14 @@ _SLEEPY_MESH_CATEGORIES = frozenset({
 })
 _MAINS_MESH_SENSOR_MODELS = frozenset({
     "linp.sensor_occupy.hb01",
+    "linp.sensor_occupy.es4b",
     "yeelink.sensor_occupy.a",
     "ainice.sensor_occupy.rd",
+    "izq.sensor_occupy.24",
+    "izq.sensor_occupy.24n",
+    "090615.sensor_occupy.mw",
+    "090615.sensor_occupy.xw",
+    "rhj.sensor_occupy.l730a",
 })
 _MAINS_MODEL_TOKENS = (
     "light",
@@ -315,6 +321,7 @@ class EspHomeMeshTransport(Transport):
             "unacked": 0,
         }
         self._heard_dids: set[str] = set()
+        self._heard_prop_dids: set[str] = set()
         self._unreachable_dids: set[str] = set()
         self._reset_dids: set[str] = set()
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str]] = collections.OrderedDict()
@@ -378,6 +385,7 @@ class EspHomeMeshTransport(Transport):
         if lk is not None and not lk.locked():
             self._write_locks.pop(did, None)
         self._heard_dids.discard(did)
+        self._heard_prop_dids.discard(did)
         self._unreachable_dids.discard(did)
         self._reset_dids.discard(did)
         self._last_tx_meta.pop(did, None)
@@ -390,6 +398,7 @@ class EspHomeMeshTransport(Transport):
     def mark_device_unreachable(self, did: str, *, emit: bool = False) -> None:
         if did and (emit or did not in self._heard_dids):
             self._heard_dids.discard(did)
+            self._heard_prop_dids.discard(did)
             self._unreachable_dids.add(did)
             if emit:
                 self.bus.publish(AVAILABILITY, AvailEvent(did, False, self.kind, origin=self))
@@ -398,6 +407,7 @@ class EspHomeMeshTransport(Transport):
         if did:
             self._reset_dids.add(did)
             self._heard_dids.discard(did)
+            self._heard_prop_dids.discard(did)
             self.bus.publish(AVAILABILITY, AvailEvent(did, False, self.kind, origin=self))
 
     def clear_device_reset(self, did: str) -> None:
@@ -473,6 +483,7 @@ class EspHomeMeshTransport(Transport):
             return await self.pool.send_mesh_pdus_detailed(pdus)
 
     def _learn_from_message(self, msg: meshmod.MeshMessage, _source_node: str) -> None:
+        self.correlator.resolve(msg)
         hit = self.state.device_by_address(msg.src)
         if hit is None:
             return
@@ -552,6 +563,8 @@ class EspHomeMeshTransport(Transport):
         elif msg.kind == "light_hsl":
             _ensure_sig_rule(2, 4, "uint32", elem_idx, "8278")
         self._record_verify_message(dev, elem_idx, msg)
+        if msg.kind in ("miot_status", "miot_event", "onoff", "lightness", "ctl", "ctl_temp", "light_hsl"):
+            self._heard_prop_dids.add(dev.did)
         if self._mark_device_heard(dev.did):
             self.bus.publish(AVAILABILITY, AvailEvent(dev.did, True, self.kind, origin=self))
 
@@ -723,6 +736,7 @@ class EspHomeMeshTransport(Transport):
             "command_retries": self.command_retries,
             "avg_ack_ms": round(self.avg_ack_ms, 1) if self.avg_ack_ms is not None else None,
             "command_verify_stats": dict(self._cmd_verify_stats),
+            "heard_devices": len(self._heard_prop_dids),
         }
 
     def _on_gatt_connected(self, _sess: ActiveGattSession) -> None:
@@ -739,6 +753,17 @@ class EspHomeMeshTransport(Transport):
     @property
     def supports_push(self) -> bool:
         return True
+
+    def has_push(self, did: str) -> bool:
+        return bool(
+            self.health.connected
+            and self.can_reach(did)
+            and (self.pool.has_connected_proxy or did in self._heard_prop_dids)
+        )
+
+    def has_verified_push(self, did: str) -> bool:
+        """Return True only after receiving a live Mesh state/event message for *did*."""
+        return bool(self.has_push(did) and did in self._heard_prop_dids)
 
     @property
     def channel(self) -> str:

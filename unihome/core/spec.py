@@ -1164,8 +1164,12 @@ class SpecLoader:
                 return
             if self._fetcher is not None:
                 try:
-                    items = await self._fetcher.fetch_index()
-                    if not isinstance(items, list):
+                    fetch_models = getattr(self._fetcher, "fetch_index_models", None)
+                    if callable(fetch_models):
+                        items = await fetch_models()
+                    else:
+                        items = await self._fetcher.fetch_index()
+                    if not isinstance(items, (list, dict)):
                         raise SpecError("spec index is not a list")
                 except Exception as e:  # fall back to stale cache
                     _LOG.warning("spec index fetch failed: %s", type(e).__name__)
@@ -1173,12 +1177,12 @@ class SpecLoader:
                     best_models = self._apply_index(items)
                     self._index_loaded_at = now
                     if index_path is not None:
-                        if (
+                        same_models = (
                             cached is not None
                             and "models" in cached
                             and cached["models"] == best_models
-                            and index_path.is_file()
-                        ):
+                        )
+                        if same_models and await asyncio.to_thread(index_path.is_file):
                             try:
                                 await asyncio.to_thread(os.utime, index_path, (now, now))
                             except OSError:
@@ -1198,38 +1202,48 @@ class SpecLoader:
                 self._index_loaded_at = now - self._index_ttl + 300.0  # negative cache failed index fetch 5m
 
     def _apply_index(self, items: list[dict[str, Any]] | dict[str, str]) -> dict[str, str]:
-        if isinstance(items, dict):
-            models: dict[str, str] = {}
-            for model, urn in items.items():
-                if model and urn and isinstance(model, str) and isinstance(urn, str):
-                    models[model] = urn
-                    self._model_urn.setdefault(model, urn)
-            return models
-        best: dict[str, tuple[int, str]] = {}
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            model, urn = it.get("model"), it.get("type")
-            if not model or not urn or not isinstance(model, str) or not isinstance(urn, str):
-                continue
-            status = it.get("status", "released")
-            if status not in ("released", None):
-                continue
-            raw_ver = it.get("version")
-            if not raw_ver:
-                parts = urn.split(":")
-                raw_ver = parts[6] if len(parts) > 6 and parts[0] == "urn" and parts[6].isdigit() else 0
-            try:
-                ver = int(raw_ver)
-            except (TypeError, ValueError, OverflowError):
-                ver = 0
-            if model not in best or ver > best[model][0]:
-                best[model] = (ver, urn)
-        best_models: dict[str, str] = {}
-        for model, (_, urn) in best.items():
-            best_models[model] = urn
+        best_models = _best_models_from_items(items)
+        for model, urn in best_models.items():
             self._model_urn.setdefault(model, urn)
         return best_models
+
+
+def _best_models_from_items(items: list[dict[str, Any]] | dict[str, str]) -> dict[str, str]:
+    if isinstance(items, dict):
+        return {
+            model: urn
+            for model, urn in items.items()
+            if model and urn and isinstance(model, str) and isinstance(urn, str)
+        }
+    best: dict[str, tuple[int, str]] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        model, urn = it.get("model"), it.get("type")
+        if not model or not urn or not isinstance(model, str) or not isinstance(urn, str):
+            continue
+        status = it.get("status", "released")
+        if status not in ("released", None):
+            continue
+        raw_ver = it.get("version")
+        if not raw_ver:
+            parts = urn.split(":")
+            raw_ver = parts[6] if len(parts) > 6 and parts[0] == "urn" and parts[6].isdigit() else 0
+        try:
+            ver = int(raw_ver)
+        except (TypeError, ValueError, OverflowError):
+            ver = 0
+        if model not in best or ver > best[model][0]:
+            best[model] = (ver, urn)
+    return {model: urn for model, (_, urn) in best.items()}
+
+
+def _parse_index_models_bytes(raw: bytes) -> dict[str, str]:
+    doc = _json_loads(raw)
+    items = doc.get("instances") if isinstance(doc, dict) else None
+    if items is not None and not isinstance(items, list):
+        raise SpecError("spec index reply has no instance list")
+    return _best_models_from_items(items or [])
 
 
 def _clean_translations(data: Any) -> dict[str, dict[str, str]]:
@@ -1302,6 +1316,14 @@ class HttpSpecFetcher:
         self._base = (base or self.BASE).rstrip("/")
         self._timeout = timeout
 
+    async def _read_json_resp(self, resp: Any) -> Any:
+        read_fn = getattr(resp, "read", None)
+        if callable(read_fn):
+            raw = await read_fn()
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                return await asyncio.to_thread(_json_loads, bytes(raw))
+        return await resp.json(content_type=None)
+
     async def _get(self, path: str, params: dict[str, str]) -> Any:
         import aiohttp
 
@@ -1311,7 +1333,7 @@ class HttpSpecFetcher:
             timeout=aiohttp.ClientTimeout(total=self._timeout),
         ) as resp:
             resp.raise_for_status()
-            return await resp.json(content_type=None)
+            return await self._read_json_resp(resp)
 
     async def fetch_instance(self, urn: str) -> dict[str, Any]:
         doc = await self._get("instance", {"type": urn})
@@ -1326,6 +1348,27 @@ class HttpSpecFetcher:
             raise SpecError("spec index reply has no instance list")
         return items or []
 
+    async def fetch_index_models(self) -> dict[str, str]:
+        """Fetch the global spec index and compact it to ``{model: urn}`` off the event loop."""
+        import aiohttp
+
+        async with self._session.get(
+            f"{self._base}/instances",
+            params={"status": "released"},
+            timeout=aiohttp.ClientTimeout(total=self._timeout),
+        ) as resp:
+            resp.raise_for_status()
+            read_fn = getattr(resp, "read", None)
+            if callable(read_fn):
+                raw = await read_fn()
+                if isinstance(raw, (bytes, bytearray, memoryview)):
+                    return await asyncio.to_thread(_parse_index_models_bytes, bytes(raw))
+            doc = await resp.json(content_type=None)
+        items = doc.get("instances") if isinstance(doc, dict) else None
+        if items is not None and not isinstance(items, list):
+            raise SpecError("spec index reply has no instance list")
+        return _best_models_from_items(items or [])
+
     TRANSLATIONS_URL = "https://miot-spec.org/instance/v2/multiLanguage"
 
     async def fetch_translations(self, urn: str) -> dict[str, dict[str, str]]:
@@ -1336,7 +1379,7 @@ class HttpSpecFetcher:
             timeout=aiohttp.ClientTimeout(total=self._timeout),
         ) as resp:
             resp.raise_for_status()
-            doc = await resp.json(content_type=None)
+            doc = await self._read_json_resp(resp)
         data = doc.get("data") if isinstance(doc, dict) else None
         if not isinstance(data, dict):
             raise SpecError("translation reply has no data")

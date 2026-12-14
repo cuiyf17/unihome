@@ -571,3 +571,26 @@ async def test_ws_haier_probe_and_esphome_reject_invalid_numeric_inputs(hass, lo
     assert err_port[0] == "invalid_args"
     _, _, err_ttl = await ws("unihome/esphome_action", action="save_config", idle_ttl_s=float("nan"))
     assert err_ttl[0] == "invalid_args"
+
+
+async def test_ws_logs_and_live_debug_level_set(hass, loaded, ws):
+    import logging
+
+    logger = logging.getLogger("unihome")
+    orig_lvl = logger.level
+    try:
+        logger.setLevel(logging.WARNING)
+        _, _, res = await ws("unihome/logs", limit=50)
+        assert res["backend_level"] == "WARNING"
+        assert "ble_stats" in res
+
+        _, _, res2 = await ws("unihome/log_level_set", level="DEBUG")
+        assert res2["ok"] is True
+        assert res2["backend_level"] == "DEBUG"
+        assert logger.getEffectiveLevel() == logging.DEBUG
+
+        _, _, res3 = await ws("unihome/log_level_set", level="RESET")
+        assert res3["ok"] is True
+        assert res3["backend_level"] == res3["configured_level"]
+    finally:
+        logger.setLevel(orig_lvl)
