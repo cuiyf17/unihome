@@ -5,6 +5,15 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.4] - 2026-12-14
+
+### Fixed
+- **BLE Mesh Occupancy Sensor Real-Time Sync & Cloud Fallback (`linp.sensor_occupy.hb01` / ES1ZB, `gateway_root`, `router`, `runtime`, `esphome_mesh`)**:
+  - Implement per-device `has_push(did)` on `GatewayRootTransport` backed by live `prop_pushed` state (keepalive/unheard BLE Mesh frames no longer suppress periodic `cloud_http` polling), guard `async_poll_once()` and `TransportRouter.has_recent_push()` when a device is pinned to cloud or `gateway_root` is demoted/breaker-open, stop serving stale expired BLE Mesh cache values on `gateway_root.get_props()` so reads fall through cleanly, and skip the 5-minute `_cloud_miss` throttle when an active per-device push source has not pushed yet.
+  - Accept single-dict `params` on `properties_changed`, accept non-`lumi.*` result rows on `miio/command_ack` (while continuing to drop foreign Zigbee `lumi.*` default polls), coerce integer `did` in `_async.ble_event`, tag `_decode_virtual` updates with `origin="ble_virtual"` compatible with `TransportRouter._seen_push`, avoid false offline flips for unheard unparented BLE Mesh devices in `MqttBridge._on_lost()`, and restore gateway-owned BLE Mesh devices on `_reconnect()`.
+  - Exempt mains-powered USB BLE Mesh radar models (`linp.sensor_occupy.hb01`, `yeelink.sensor_occupy.a`, `ainice.sensor_occupy.rd`) from the sleepy-sensor read block in `EspHomeMeshTransport` (keeping battery sensors sleepy), decode 7-byte `OP_MIOT_STATUS`/`OP_MIOT_INDICATION` frames, infer float/bool/string types from `miot_type` when `fmt` is absent, cache passive `miot_status` updates, and fix `Stack._format_map_from_spec` so `DeviceSpec` formats backfill onto `ESPHOME_MESH` devices and `BleAdapter` nodes.
+  - Tolerate scalar topic-scoped `params` in `CloudMqttTransport._prop()`, and recognize cloud-synced `ble_mesh_keys` in `CloudAccountManager.bindkey_source()` so BLE Mesh devices no longer show `蓝牙密钥: 缺失`.
+
 ## [0.4.3] - 2026-12-14
 
 ### Added

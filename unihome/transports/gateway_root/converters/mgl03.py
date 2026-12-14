@@ -98,8 +98,9 @@ def decode_miio_props(payload: bytes | str | dict[str, Any], *, default_did: str
 
     rows: list[Any] = []
     is_result = False
-    if data.get("method") == "properties_changed" and isinstance(data.get("params"), list):
-        rows = data["params"]
+    raw_params = data.get("params")
+    if data.get("method") == "properties_changed" and isinstance(raw_params, (list, dict)):
+        rows = raw_params if isinstance(raw_params, list) else [raw_params]
     elif isinstance(data.get("result"), list):
         rows = data["result"]
         is_result = True

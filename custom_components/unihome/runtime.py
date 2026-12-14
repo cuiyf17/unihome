@@ -1155,8 +1155,24 @@ class UniHomeRuntime:
             else:
                 wide_push.append(t)
 
+        router = getattr(self.stack, "router", None)
+        is_push_active = getattr(router, "is_push_active_for", None)
+
+        def _push_active(t: Any, did: str) -> bool:
+            is_sb = getattr(t, "is_standby_for", None)
+            if callable(is_sb):
+                with contextlib.suppress(Exception):
+                    if is_sb(did):
+                        return False
+            if callable(is_push_active):
+                with contextlib.suppress(Exception):
+                    return bool(is_push_active(t, did))
+            return True
+
         def _wide_push_covers(did: str, srcs: set[str]) -> bool:
             for t in wide_push:
+                if not _push_active(t, did):
+                    continue
                 can_reach = getattr(t, "can_reach", None)
                 if callable(can_reach):
                     with contextlib.suppress(Exception):
@@ -1166,7 +1182,6 @@ class UniHomeRuntime:
                     return True
             return False
 
-        router = getattr(self.stack, "router", None)
         has_recent_push = getattr(router, "has_recent_push", None)
         fresh = has_recent_push if callable(has_recent_push) else getattr(router, "push_sources", None)
         sources_view = getattr(self.hub, "sources_view", None)
@@ -1207,11 +1222,15 @@ class UniHomeRuntime:
             backoff = poll_backoff.get(did)
             backed_off = backoff is not None and now < backoff[1]
             fresh_skip = (
-                any(t.has_push(did) for k in srcs & per_device.keys() for t in per_device[k])
+                any(
+                    t.has_push(did) and _push_active(t, did)
+                    for k in srcs & per_device.keys()
+                    for t in per_device[k]
+                )
                 or (
                     bool(push_only_per_device)
                     and ("cloud_http" in srcs or "cloud_mqtt" in srcs)
-                    and any(t.has_push(did) for t in push_only_per_device)
+                    and any(t.has_push(did) and _push_active(t, did) for t in push_only_per_device)
                 )
                 or (callable(fresh) and self._pushed_recently(fresh, did))
             )

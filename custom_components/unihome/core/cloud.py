@@ -1649,8 +1649,17 @@ class CloudAccountManager:
         return out
 
     def bindkey_source(self, did: str) -> str | None:
-        """``"cloud"`` when the account sync brought a BLE key for ``did``. Never the key."""
-        return "cloud" if (self.data.get("bindkeys") or {}).get(did) else None
+        """``"cloud"`` / ``"mesh_cloud"`` when the account sync brought a BLE/Mesh key for ``did``. Never the key."""
+        if (self.data.get("bindkeys") or {}).get(did):
+            return "cloud"
+        raw_mesh = self.data.get("ble_mesh_keys")
+        if isinstance(raw_mesh, Mapping):
+            entry = raw_mesh.get(did)
+            if isinstance(entry, Mapping) and (
+                entry.get("net_key") or entry.get("app_key") or entry.get("dev_key") or entry.get("pri_address")
+            ):
+                return "mesh_cloud"
+        return None
 
     def tokens(self) -> dict[str, str]:
         """did -> miio token from the account sync (for the masked get_token service)."""

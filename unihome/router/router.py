@@ -1525,6 +1525,27 @@ class TransportRouter:
                 return False
         return self._is_push(t)
 
+    def is_push_active_for(self, t: Transport, did: str) -> bool:
+        """True when *t* is actively usable for *did* (not superseded by pin, standby, or open breaker)."""
+        pin = self._pins.get(did)
+        if pin is not None and self.name_of(t) != pin:
+            return False
+        is_sb = getattr(t, "is_standby_for", None)
+        if callable(is_sb):
+            try:
+                if is_sb(did):
+                    return False
+            except Exception:
+                pass
+        sn = self.stats_name(t)
+        tbr = self._transport_breakers.get(sn)
+        if tbr is not None and tbr.state is BreakerState.OPEN:
+            return False
+        br = self._breakers.get((sn, did))
+        if br is not None and br.state is BreakerState.OPEN:
+            return False
+        return True
+
     def _is_push_source_for(self, kind: TransportKind, did: str) -> bool:
         """Per-device push capability check for bus publications from ``kind``."""
         ts = self._by_kind.get(kind)
@@ -1541,9 +1562,38 @@ class TransportRouter:
         return any(self._is_push(t) for t in ts)
 
     def has_recent_push(self, did: str) -> bool:
-        """O(1) check whether any push-capable source pushed for ``did`` within ``push_fresh_s``."""
+        """O(1) check whether an active push-capable source pushed for ``did`` within ``push_fresh_s``."""
         ts = self._last_push_did.get(did)
-        return ts is not None and (self._clock() - ts) <= self.config.push_fresh_s
+        now = self._clock()
+        fresh_s = self.config.push_fresh_s
+        if ts is None or (now - ts) > fresh_s:
+            return False
+        pin = self._pins.get(did)
+        if pin is not None:
+            hit = self._push.get((pin, did))
+            if hit is None or (now - hit[0]) > fresh_s:
+                return False
+            return any(
+                self.name_of(t) == pin and self.is_push_active_for(t, did) and self._is_push_for(t, did)
+                for ts_k in self._by_kind.values()
+                for t in ts_k
+            )
+        has_open = any(
+            (b := self._breakers.get(bk)) is not None and b.state is BreakerState.OPEN
+            for bk in self._breakers_by_did.get(did, ())
+        ) or any(tb.state is BreakerState.OPEN for tb in self._transport_breakers.values())
+        if not has_open:
+            return True
+        for k in _ALL_KINDS:
+            hit = self._push.get((k, did))
+            if hit is None or (now - hit[0]) > fresh_s:
+                continue
+            ts_k = self._by_kind.get(k)
+            if not ts_k:
+                return True
+            if any(self.is_push_active_for(t, did) and self._is_push_for(t, did) for t in ts_k):
+                return True
+        return False
 
     def push_sources(self, did: str) -> list[TransportKind]:
         """Kinds that pushed state or events for ``did`` within ``push_fresh_s``, newest first.
@@ -2485,7 +2535,12 @@ class TransportRouter:
                     if not ok_acq:
                         self._bump(nxt, did, "skipped_open", op="read")
                         continue
-                    cloud_miss_probe = is_cloud(nxt.kind) and not is_cloud(t.kind)
+                    per_dev_unpushed = (
+                        callable(getattr(t, "has_push", None))
+                        and not self._is_push_for(t, did)
+                        and len(missing) == len(keys)
+                    )
+                    cloud_miss_probe = is_cloud(nxt.kind) and not is_cloud(t.kind) and not per_dev_unpushed
                     if cloud_miss_probe and self._cloud_miss_held(did):
                         self._release_path(nxt, did, d_probe, t_probe, sn_nxt)
                         continue            # the local path answered; the cloud was asked lately
@@ -3071,6 +3126,8 @@ class TransportRouter:
     def _seen_push(self, kind: Any, did: Any, *, origin: Any = None) -> float | None:
         if (type(kind) is not TransportKind and not isinstance(kind, TransportKind)) or type(did) is not str:
             return None
+        if origin == "ble_virtual":
+            origin = None
         ts_of_kind = self._by_kind.get(kind, ())
         matched_names: list[str] | None = None
         extra_name: str | None = None

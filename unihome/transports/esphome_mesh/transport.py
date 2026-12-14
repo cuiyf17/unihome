@@ -59,6 +59,11 @@ _SLEEPY_MESH_CATEGORIES = frozenset({
     "lock",
     "door_lock",
 })
+_MAINS_MESH_SENSOR_MODELS = frozenset({
+    "linp.sensor_occupy.hb01",
+    "yeelink.sensor_occupy.a",
+    "ainice.sensor_occupy.rd",
+})
 _MAINS_MODEL_TOKENS = (
     "light",
     "bulb",
@@ -217,6 +222,9 @@ def _infer_mesh_category(model: str, current: str = "") -> str:
 
 def _is_sleepy_mesh_device(dev: MeshDeviceSpec) -> bool:
     """Return True for passive/battery BLE Mesh categories without mains actuators."""
+    m_exact = (dev.model or "").strip().lower()
+    if m_exact in _MAINS_MESH_SENSOR_MODELS:
+        return False
     cat = (dev.category or "").strip().lower()
     if cat in _SLEEPY_MESH_CATEGORIES:
         return True
@@ -574,11 +582,10 @@ class EspHomeMeshTransport(Transport):
         elif kind == "miot_status":
             siid = int(d["siid"])
             piid = int(d["piid"])
-            if (dev.did, siid, piid) in self._pending_cmd_verify or _is_sleepy_mesh_device(dev):
-                fmt = dev.formats.get((siid, piid), "")
-                val = meshmod.decode_miot_value(fmt, bytes(d.get("raw") or b""))
-                if val is not None:
-                    self._check_verify_prop(dev, siid, piid, val)
+            fmt = dev.formats.get((siid, piid), "")
+            val = meshmod.decode_miot_value(fmt, bytes(d.get("raw") or b""), miot_type=d.get("miot_type"))
+            if val is not None:
+                self._check_verify_prop(dev, siid, piid, val)
         elif kind == "lightness":
             self._check_verify_prop(dev, 2, 2, round(d["lightness"] * 100 / 65535))
         elif kind == "ctl":
@@ -924,7 +931,7 @@ class EspHomeMeshTransport(Transport):
             return bool(msg.data.get("on"))
         if msg.kind == "miot_status":
             fmt = dev.formats.get((siid, piid), "")
-            return meshmod.decode_miot_value(fmt, bytes(msg.data.get("raw") or b""))
+            return meshmod.decode_miot_value(fmt, bytes(msg.data.get("raw") or b""), miot_type=msg.data.get("miot_type"))
         if msg.kind == "lightness":
             return round(msg.data["lightness"] * 100 / 65535)
         if msg.kind == "ctl_temp":

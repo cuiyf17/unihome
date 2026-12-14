@@ -24,6 +24,7 @@ from unihome.core.types import Event, PropKey, PropValue, TransportKind
 from unihome.net.jsonwire import loads_object
 
 _LOG = logging.getLogger(__name__)
+_BLE_VIRTUAL_ORIGIN = "ble_virtual"
 
 
 def _u(data: bytes) -> int:
@@ -155,7 +156,7 @@ def _decode_virtual(
             s, i = r.spec_id
             if r.kind == "prop":
                 props.append(PropValue(key=PropKey(did=did, siid=s, piid=i), value=r.value,
-                                       source=TransportKind.GATEWAY_ROOT))
+                                       source=TransportKind.GATEWAY_ROOT, origin=_BLE_VIRTUAL_ORIGIN))
             else:
                 events.append(Event(did=did, siid=s, eiid=i, args=event_args(r.value, r.key),
                                     source=TransportKind.GATEWAY_ROOT))
@@ -188,6 +189,8 @@ def _frame(payload: bytes | str | dict) -> tuple[str | None, list[dict]]:
     params = data.get("params")
     dev = params.get("dev") if isinstance(params, dict) else None
     did = dev.get("did") if isinstance(dev, dict) else None
+    if isinstance(did, int) and not isinstance(did, bool):
+        did = str(did)
     if not isinstance(did, str) or not did:
         return None, []
     evt = params.get("evt")

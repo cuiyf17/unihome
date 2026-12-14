@@ -1233,7 +1233,7 @@ class BleAdapter:
         d = m.data
         if m.kind == "miot_status":
             fmt = node.formats.get((d["siid"], d["piid"]), "")
-            v = meshmod.decode_miot_value(fmt, d["raw"])
+            v = meshmod.decode_miot_value(fmt, d["raw"], miot_type=d.get("miot_type"))
             return self._publish_prop(node.did, d["siid"], d["piid"], v, src) if v is not None else 0
         if m.kind == "miot_event":
             self.bus.publish(busmod.EVENT, Event(node.did, d["siid"], d["eiid"],

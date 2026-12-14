@@ -468,6 +468,10 @@ class CloudMqttTransport(Transport):
         )
 
     def _prop(self, did: str, siid: int | None, piid: int | None, params: Any) -> None:
+        if siid is not None and piid is not None and params is not None and not isinstance(params, (dict, list)):
+            if did not in self._excluded:
+                self.bus.publish(topics.PROP, PropValue(PropKey(did, siid, piid), params, source=self.kind))
+            return
         items = params if isinstance(params, list) else (params,)
         for item in items:
             if not isinstance(item, dict) or "value" not in item:

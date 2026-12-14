@@ -194,6 +194,7 @@ class MqttBridge:
         self._bg_tasks: set[asyncio.Task] = set()
         self._recent_events: dict[tuple[str, int, int], tuple[float, str]] = {}
         self.heard: set[str] = set()
+        self.prop_pushed: set[str] = set()
         self.pending_miio_ids: set[int] = set()
         self.pending_miio_reads: set[int] = set()
         self.pending_miio_targets: dict[int, list[tuple[str, int, int]]] = {}
@@ -468,11 +469,15 @@ class MqttBridge:
             if not gw_did
             or d.did == gw_did
             or d.did.startswith("lumi.")
-            or d.parent_did in (None, "", "0", gw_did)
-            or d.did in self.heard
+            or (
+                (d.parent_did == gw_did or d.did in self.heard)
+                if self._is_mesh_dev(d)
+                else (d.parent_did in (None, "", "0", gw_did) or d.did in self.heard)
+            )
         }
         was_online = [d for d in self.devices.values() if d.did in owned_dids and d.online is not False]
         self.heard.clear()
+        self.prop_pushed.clear()
         if self._disconnect_grace is not None:
             self._disconnect_grace.cancel()
             self._disconnect_grace = None
@@ -541,7 +546,11 @@ class MqttBridge:
                     not gw_did
                     or did == gw_did
                     or did.startswith("lumi.")
-                    or (not self._is_mesh_dev(dev) and dev.parent_did in (None, "", "0", gw_did))
+                    or (
+                        dev.parent_did == gw_did
+                        if self._is_mesh_dev(dev)
+                        else dev.parent_did in (None, "", "0", gw_did)
+                    )
                 ):
                     continue
                 dev.online = True
@@ -805,6 +814,8 @@ class MqttBridge:
                 self._recent_events.clear()
         self._recent_events[ekey] = (now, channel)
         self._touch(ev.did)
+        if ev.did in self.devices or len(self.devices) < 4096:
+            self.prop_pushed.add(ev.did)
         if ev.origin is None:
             ev.origin = self.instance_id
         self.bus.publish(EVENT, ev)
@@ -922,9 +933,21 @@ class MqttBridge:
             if isinstance(data, dict):
                 self._observe_mesh_group_payload(data)
             req_id = data.get("id") if isinstance(data, dict) else None
-            # Only handle miio/command_ack frames matching UniHome's own in-flight miio/command id;
-            # gateway internal basic_app polls to sleepy Zigbee devices return default values on ack.
+            # Only honor command_ack IDs for UniHome's own RPCs; for foreign acks, drop
+            # sleepy Zigbee (lumi.*) frames (default values on gateway poll), while still
+            # accepting valid subdevice (e.g. BLE Mesh) result values.
             if not (is_strict_int(req_id) and req_id in self.pending_miio_ids):
+                if isinstance(data, dict) and isinstance(data.get("result"), list):
+                    for pv in mgl03_conv.decode_miio_props(data, default_did=gw_did):
+                        if (
+                            pv.code != 0
+                            or pv.value is None
+                            or pv.key.did in self._excluded
+                            or pv.key.did.startswith("lumi.")
+                            or (gw_did and pv.key.did == gw_did)
+                        ):
+                            continue
+                        self._emit_prop(pv)
                 return
             props = mgl03_conv.decode_miio_props(data, default_did=gw_did)
             seen_keys: set[tuple[str, int, int]] = set()
@@ -969,6 +992,7 @@ class MqttBridge:
                     self._touch(did)
                 elif code in (CODE_MESH_OFFLINE, -704030013):
                     self.heard.discard(did)
+                    self.prop_pushed.discard(did)
                 if self._write_ack_cbs:
                     for cb in tuple(self._write_ack_cbs):
                         with contextlib.suppress(Exception):
@@ -1013,6 +1037,7 @@ class MqttBridge:
         if did in self._excluded:
             return
         self.heard.discard(did)
+        self.prop_pushed.discard(did)
         dev = self.devices.get(did)
         if dev is None:
             if len(self.devices) >= 4096:
@@ -1044,6 +1069,8 @@ class MqttBridge:
                         self.cache.pop(k, None)
                         self.cache_ts.pop(k, None)
         self._touch(pv.key.did)
+        if pv.code == 0 and (pv.key.did in self.devices or len(self.devices) < 4096):
+            self.prop_pushed.add(pv.key.did)
         if pv.origin is None:
             pv.origin = self.instance_id
         if self._prop_cbs:
@@ -1340,6 +1367,14 @@ class GatewayRootTransport(Transport):
             return bool(self._peers) or bool(dev is not None and gw_did and dev.parent_did == gw_did)
         return True
 
+    def has_push(self, did: str) -> bool:
+        """Per-device push check: Zigbee/gateway push immediately; BLE/Mesh only once a live prop/event pushed."""
+        if not self.can_reach(did) or self.is_standby_for(did):
+            return False
+        if self._is_mesh_subdevice(did) or self._is_ble(did) or self._is_mesh_group(did):
+            return did in self.bridge.prop_pushed
+        return True
+
     # -- control -----------------------------------------------------------
     async def get_props(self, keys: Iterable[PropKey]) -> list[PropValue]:
         keys = list(keys)
@@ -1361,7 +1396,11 @@ class GatewayRootTransport(Transport):
         out: list[PropValue] = []
         for k in keys:
             tup = (k.did, k.siid, k.piid)
-            pv = collected.get(tup) or self.bridge.cache.get(tup)
+            pv = collected.get(tup)
+            if pv is None:
+                cached = self.bridge.cache.get(tup)
+                if cached is not None and (not self._is_mesh_subdevice(k.did) or self.bridge.fresh(tup)):
+                    pv = cached
             if pv is None:
                 code = CODE_NO_VALUE if self._is_push_only_read(k.did) else -1
                 pv = PropValue(key=k, value=None, code=code, source=self.kind)

@@ -508,20 +508,41 @@ def _dedup_service_records(records: Iterable[ServiceRecord]) -> list[ServiceReco
 
 def _format_map_from_spec(spec: Any) -> dict[tuple[int, int], str]:
     formats: dict[tuple[int, int], str] = {}
-    iter_props = getattr(spec, "iter_properties", None)
+    iter_props = getattr(spec, "iter_props", None)
     if callable(iter_props):
-        for siid, prop in iter_props():
+        for prop in iter_props():
+            siid = getattr(prop, "siid", None)
+            piid = getattr(prop, "piid", None)
+            if piid is None:
+                piid = getattr(prop, "iid", None)
+            fmt = getattr(prop, "format", None)
+            if siid is not None and piid is not None and fmt:
+                formats[(int(siid), int(piid))] = str(fmt)
+        return formats
+    iter_properties = getattr(spec, "iter_properties", None)
+    if callable(iter_properties):
+        for siid, prop in iter_properties():
             piid = getattr(prop, "iid", None)
+            if piid is None:
+                piid = getattr(prop, "piid", None)
             fmt = getattr(prop, "format", None)
             if piid is not None and fmt:
                 formats[(int(siid), int(piid))] = str(fmt)
         return formats
-    for svc in getattr(spec, "services", None) or ():
-        siid = getattr(svc, "iid", None)
+    raw_svcs = getattr(spec, "services", None)
+    svcs = raw_svcs.values() if isinstance(raw_svcs, Mapping) else (raw_svcs or ())
+    for svc in svcs:
+        siid = getattr(svc, "siid", None)
+        if siid is None:
+            siid = getattr(svc, "iid", None)
         if siid is None:
             continue
-        for prop in getattr(svc, "properties", None) or ():
-            piid = getattr(prop, "iid", None)
+        raw_props = getattr(svc, "properties", None)
+        props = raw_props.values() if isinstance(raw_props, Mapping) else (raw_props or ())
+        for prop in props:
+            piid = getattr(prop, "piid", None)
+            if piid is None:
+                piid = getattr(prop, "iid", None)
             fmt = getattr(prop, "format", None)
             if piid is not None and fmt:
                 formats[(int(siid), int(piid))] = str(fmt)
@@ -571,6 +592,27 @@ class Stack:
                     mnode = getattr(self.ble, "_mesh_nodes", None)
                     if isinstance(mnode, dict) and mdev.pri_address in mnode:
                         mnode[mdev.pri_address].formats.update(formats)
+
+    def _backfill_esphome_mesh_formats(self, t: Any) -> None:
+        """Populate ``formats`` on ``ESPHOME_MESH`` state and BLE nodes from already-resolved hub specs."""
+        spec_for = getattr(self.hub, "spec_for", None)
+        if not callable(spec_for):
+            return
+        state = getattr(t, "state", None)
+        devices = getattr(state, "devices", None)
+        if not isinstance(devices, dict):
+            return
+        mnode = getattr(self.ble, "_mesh_nodes", None)
+        for did, mdev in devices.items():
+            spec = spec_for(did)
+            if spec is None:
+                continue
+            formats = _format_map_from_spec(spec)
+            if not formats:
+                continue
+            mdev.formats.update(formats)
+            if isinstance(mnode, dict) and mdev.pri_address in mnode:
+                mnode[mdev.pri_address].formats.update(formats)
 
     # -- detection --------------------------------------------------------
     async def _probe(self, host: str, port: int) -> bool:
@@ -883,6 +925,7 @@ class Stack:
                 if callable(sync_fn):
                     with contextlib.suppress(Exception):
                         sync_fn()
+                self._backfill_esphome_mesh_formats(t)
         return await self.rescan()
 
     async def _preload_modules(self, kinds: Iterable[TransportKind] = (), *, extra: Iterable[str] = ()) -> None:
@@ -924,6 +967,9 @@ class Stack:
                 self._seed_devices()
             if self.router is not None:
                 await _maybe_await(self.router.start())
+            for t in self.transports:
+                if t.kind is TransportKind.ESPHOME_MESH:
+                    self._backfill_esphome_mesh_formats(t)
             if self.ble_source is not None:
                 try:
                     await _maybe_await(self.ble_source.start())

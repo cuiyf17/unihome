@@ -822,6 +822,13 @@ def decode_access(src: int, dst: int, access: bytes) -> MeshMessage | None:
                     "tid": params[6],
                     "miot_type": params[7],
                 }
+            elif len(params) == 7:
+                data = {
+                    "siid": params[0],
+                    "piid": params[1],
+                    "raw": bytes(params[2:6]),
+                    "tid": params[6],
+                }
             else:
                 data = {"siid": params[0], "piid": params[1], "raw": bytes(params[2:])}
             if op == OP_MIOT_INDICATION:
@@ -964,11 +971,20 @@ _FMT = {
 _FMT_STRUCTS: dict[str, struct.Struct] = {k: struct.Struct(v) for k, v in _FMT.items()}
 
 
-def decode_miot_value(fmt: str, raw: bytes) -> Any:
-    """Decode little endian MIoT value bytes. Unknown ``fmt`` falls back on the length."""
+def decode_miot_value(fmt: str, raw: bytes, *, miot_type: int | None = None) -> Any:
+    """Decode little endian MIoT value bytes. Unknown ``fmt`` falls back on ``miot_type`` or length."""
     f = (fmt or "").lower()
     if not raw:
         return None
+    if not f and miot_type is not None:
+        if miot_type == MIOT_TYPE_BOOL:
+            f = "bool"
+        elif miot_type == MIOT_TYPE_FLOAT:
+            f = "float"
+        elif miot_type == MIOT_TYPE_STRING:
+            f = "string"
+        elif miot_type == MIOT_TYPE_NUMBER and len(raw) >= 4:
+            f = "uint32"
     st = _FMT_STRUCTS.get(f)
     if st is not None:
         if len(raw) < st.size:
