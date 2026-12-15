@@ -51,7 +51,7 @@ jobs:
             ext: so
             use_zig: true
           - tag: darwin_arm64
-            os: macos-latest
+            os: macos-15
             rust_target: aarch64-apple-darwin
             zig_target: aarch64-apple-darwin
             ext: dylib
