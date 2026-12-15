@@ -30,7 +30,9 @@ from unihome.core.native import get_native_core
 from unihome.net.engine import cancel_tasks, configure_tcp_socket, finish_cleanup, safe_close_writer
 
 _LOG = logging.getLogger(__name__)
-_DECODE_ESPHOME_RAW_ADVS = get_native_core().decode_esphome_raw_advs
+_NATIVE = get_native_core()
+_DECODE_ESPHOME_RAW_ADVS = _NATIVE.decode_esphome_raw_advs
+_ESPHOME_STREAM_CODEC_CLS = _NATIVE.EsphomeStreamCodec
 
 MSG_HELLO_REQ = 1
 MSG_HELLO_RESP = 2
@@ -595,6 +597,8 @@ class EspHomeProxyClient:
         self._writer: asyncio.StreamWriter | None = None
         self._enc_cs: NoiseCipherState | None = None
         self._dec_cs: NoiseCipherState | None = None
+        self._codec: Any = None
+        self._rx_queue: deque[tuple[int, bytes]] = deque()
         self._rx_task: asyncio.Task[None] | None = None
         self._ping_task: asyncio.Task[None] | None = None
         self._sub_watchdog_task: asyncio.Task[None] | None = None
@@ -704,11 +708,12 @@ class EspHomeProxyClient:
                 timeout=timeout,
             )
             configure_tcp_socket(self._writer)
+            self._rx_queue.clear()
+            self._enc_cs = None
+            self._dec_cs = None
+            self._codec = _ESPHOME_STREAM_CODEC_CLS(bool(self.noise_psk))
             if self.noise_psk:
                 await asyncio.wait_for(self._noise_handshake(), timeout=timeout)
-            else:
-                self._enc_cs = None
-                self._dec_cs = None
 
             self._connected = True
             self._rx_task = asyncio.create_task(self._rx_loop(), name=f"esphome-rx-{self.name}")
@@ -799,6 +804,40 @@ class EspHomeProxyClient:
 
     async def _noise_handshake(self) -> None:
         assert self._reader is not None and self._writer is not None
+        read_fn = getattr(self._reader, "read", None)
+        if callable(read_fn):
+            codec = self._codec
+            if codec is None or not codec.is_noise():
+                codec = _ESPHOME_STREAM_CODEC_CLS(True)
+                self._codec = codec
+            try:
+                init_wire = codec.start_handshake(self.noise_psk)
+            except ValueError as exc:
+                raise EspHomeApiError(str(exc)) from exc
+            self._writer.write(init_wire)
+            await self._writer.drain()
+
+            while not codec.is_ready():
+                chunk = await read_fn(4096)
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"", 3)
+                try:
+                    if codec.complete_handshake(chunk):
+                        break
+                except ValueError as exc:
+                    msg = str(exc)
+                    if "plaintext" in msg:
+                        raise EspHomeApiError("device uses plaintext API; clear noise_psk to connect") from exc
+                    raise EspHomeApiError(msg) from exc
+            try:
+                trailing = codec.feed_bytes(b"")
+            except ValueError as exc:
+                raise EspHomeApiError(str(exc)) from exc
+            if trailing:
+                self._rx_queue.extend(trailing)
+            return
+
+        self._codec = None
         psk = decode_noise_psk(self.noise_psk)
         hs = NoiseNNpsk0Handshake(psk, initiator=True)
         msg1 = hs.write_message_1(b"")
@@ -936,9 +975,18 @@ class EspHomeProxyClient:
             data_hdr = _NOISE_DATA_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
             ct = self._enc_cs.encrypt_with_ad(b"", data_hdr if not payload else data_hdr + payload)
             self._writer.write(_ST_NOISE_FRAME_HDR.pack(0x01, len(ct) & 0xFFFF) + ct)
-        else:
-            hdr = b"\x00" + pb_encode_varint(len(payload)) + pb_encode_varint(msg_type)
-            self._writer.write(hdr if not payload else hdr + payload)
+            return
+        codec = self._codec
+        if codec is None:
+            if self.noise_psk:
+                raise EspHomeApiError("Noise handshake not completed")
+            codec = _ESPHOME_STREAM_CODEC_CLS(False)
+            self._codec = codec
+        try:
+            wire = codec.encode_frame(msg_type, payload)
+        except ValueError as exc:
+            raise EspHomeApiError(str(exc)) from exc
+        self._writer.write(wire)
 
     async def _write_and_drain(
         self,
@@ -1270,9 +1318,34 @@ class EspHomeProxyClient:
     async def _rx_loop(self) -> None:
         reason = "closed"
         try:
-            while self._connected and not self._closing:
-                msg_type, payload = await self._read_packet()
+            while self._rx_queue and self._connected and not self._closing:
+                msg_type, payload = self._rx_queue.popleft()
                 self._dispatch_packet(msg_type, payload)
+            reader = self._reader
+            codec = self._codec
+            read_fn = getattr(reader, "read", None) if reader is not None else None
+            if (
+                codec is not None
+                and codec.is_ready()
+                and self._dec_cs is None
+                and callable(read_fn)
+            ):
+                while self._connected and not self._closing:
+                    chunk = await read_fn(65536)
+                    if not chunk:
+                        raise asyncio.IncompleteReadError(b"", 1)
+                    try:
+                        frames = codec.feed_bytes(chunk)
+                    except ValueError as exc:
+                        raise EspHomeApiError(str(exc)) from exc
+                    for msg_type, payload in frames:
+                        if not self._connected or self._closing:
+                            break
+                        self._dispatch_packet(msg_type, payload)
+            else:
+                while self._connected and not self._closing:
+                    msg_type, payload = await self._read_packet()
+                    self._dispatch_packet(msg_type, payload)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -1561,6 +1634,10 @@ class EspHomeProxyClient:
         writer, self._writer = self._writer, None
         await safe_close_writer(writer, timeout=2.0)
         self._reader = None
+        self._codec = None
+        self._enc_cs = None
+        self._dec_cs = None
+        self._rx_queue.clear()
         await cancel_tasks(tasks, exclude_current=True)
 
     async def close(self) -> None:

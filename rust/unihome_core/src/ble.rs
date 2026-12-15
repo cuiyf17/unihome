@@ -195,9 +195,15 @@ impl BleMeshEngine {
         } else {
             return false;
         };
+        let dedup_cap = dedup_window.max(2);
+        if let Some(existing) = self.mibeacon_keys.get(&mac) {
+            if existing.raw_key == key16 && existing.dedup_window == dedup_cap {
+                return true;
+            }
+        }
         let cipher = Aes128Enc::new((&key16).into());
         self.mibeacon_keys
-            .insert(mac, CachedBleKey::new(cipher, key16, dedup_window));
+            .insert(mac, CachedBleKey::new(cipher, key16, dedup_cap));
         self.inner.pin_device(mac);
         self.inner.invalidate_device(mac);
         true

@@ -5,6 +5,7 @@ mod ble;
 mod catalog;
 mod media_energy;
 mod protocols;
+mod stream_codecs;
 
 #[pymodule]
 fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -24,5 +25,6 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ble::register(m)?;
     protocols::register(m)?;
     media_energy::register(m)?;
+    stream_codecs::register(m)?;
     Ok(())
 }

@@ -71,6 +71,7 @@ from typing import Any, TypeVar
 
 from unihome.core.bus import AVAILABILITY, EVENT, PROP, EventBus
 from unihome.core.codes import ACTION_AMBIGUOUS_CODES, ACTION_UNSUPPORTED_CODES, UNSUPPORTED_CODES
+from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, Event, PropKey, PropValue, TransportKind, is_write_ok
 from unihome.transports.base import (
     DEVICE_OFFLINE_CODES, AmbiguousTransportError, DeviceOffline, NotSupported, Transport, TransportError,
@@ -96,6 +97,8 @@ OPS = ("read", "write", "action", "event")
 _OP_OF = {"get_props": "read", "set_props": "write", "call_action": "action"}
 _ALL_KINDS = tuple(TransportKind)
 _ORDER_OPS = ("read", "write", "action")
+_OP_CODES = {"read": 0, "write": 1, "action": 2, "event": 3}
+_ROUTE_LATENCY_TABLE_CLS = get_native_core().RouteLatencyTable
 _INF = float("inf")
 _UNSET = object()
 
@@ -208,6 +211,7 @@ class TransportRouter:
         self._op_stats: dict[tuple[str, str, str], PathStats] = {}    # (name, did, op)
         self._nop_stats: dict[tuple[str, str], PathStats] = {}        # (name, op)
         self._all_stats_c: dict[tuple[str, str, str], tuple[PathStats, PathStats, PathStats, PathStats]] = {}
+        self._latency_table = _ROUTE_LATENCY_TABLE_CLS(4096)
         self._reads: dict[tuple[str, tuple[PropKey, ...]], asyncio.Task] = {}
         self._reads_by_did: dict[str, set[tuple[str, tuple[PropKey, ...]]]] = {}
         self._read_waiters: dict[asyncio.Task, int] = {}
@@ -1928,7 +1932,26 @@ class TransportRouter:
             s_name.add_latency(ms, now)
             s_op.add_latency(ms, now)
             s_nop.add_latency(ms, now)
+            self._record_route_sample(sname, did, op, ms, True)
         return res
+
+    def _record_route_sample(
+        self, path: str, did: str, op: str, ms: float | None, ok: bool
+    ) -> None:
+        op_code = _OP_CODES.get(op, 0)
+        rtt_us = 0 if ms is None or not math.isfinite(ms) else min(0xFFFFFFFF, int(max(0.0, ms) * 1000.0))
+        self._latency_table.record(path, did, op_code, rtt_us, ok)
+        self._latency_table.record(path, "", op_code, rtt_us, ok)
+
+    def route_quantiles(
+        self, path: str, did: str = "", op: str = "read"
+    ) -> tuple[float, float, float, int, float] | None:
+        """Return ``(p50_ms, p95_ms, p99_ms, count, fail_rate)`` from Rust ``RouteLatencyTable``."""
+        res = self._latency_table.quantiles(path, did, _OP_CODES.get(op, 0))
+        if res is None:
+            return None
+        p50_us, p95_us, p99_us, count, fail_rate = res
+        return (p50_us / 1000.0, p95_us / 1000.0, p99_us / 1000.0, count, fail_rate)
 
     def _clear_demotion(self, t: Transport, did: str) -> None:
         """Drop pre-outage failure outcomes once an open/half-open circuit recovers."""
@@ -1968,6 +1991,7 @@ class TransportRouter:
             for s in (s_path, s_name, s_op, s_nop):
                 setattr(s, counter, getattr(s, counter) + 1)
         s_op.add_outcome(False, self._clock())
+        self._record_route_sample(sname, did, op, None, False)
 
     def _retrieve_bg(self, task: asyncio.Task) -> None:
         self._bg_tasks.discard(task)
@@ -2199,6 +2223,7 @@ class TransportRouter:
                                     lose_ms = max(0.0, (now_win - l_t0) * 1000.0)
                                     for st_obj in self._all_stats(lt, did, kind_op, l_sname):
                                         st_obj.add_latency(lose_ms, now_win)
+                                    self._record_route_sample(l_sname, did, kind_op, lose_ms, False)
                         return task.result(), t
                     if isinstance(exc, NotSupported):
                         continue
@@ -2393,6 +2418,7 @@ class TransportRouter:
                     s_name.add_latency(did_ms, now)
                     s_op.add_latency(did_ms, now)
                     s_nop.add_latency(did_ms, now)
+                    self._record_route_sample(end_sname, d, "read", did_ms, True)
                 if self._guards and d in self._guards:
                     for pv in d_out:
                         if pv.code == 0:

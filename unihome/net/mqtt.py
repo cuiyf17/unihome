@@ -26,6 +26,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable
 from typing import Any, NamedTuple
 
 from .backoff import Backoff
+from unihome.core.native import get_native_core
 from .engine import (
     cancel_tasks,
     chunked,
@@ -36,6 +37,7 @@ from .engine import (
 )
 
 _LOG = logging.getLogger(__name__)
+_MQTT_STREAM_DECODER_CLS = get_native_core().MqttStreamDecoder
 
 # control packet header bytes (type in the high nibble, flags zero)
 CONNECT, CONNACK, PUBLISH, PUBACK = 0x10, 0x20, 0x30, 0x40
@@ -405,6 +407,9 @@ async def read_packet(reader: asyncio.StreamReader,
     if isinstance(buf, bytearray) and not buf and buf.__sizeof__() > 65536:
         reader._buffer = bytearray()  # type: ignore[attr-defined]
     return head[0], body
+
+
+_ORIG_READ_PACKET = read_packet
 
 
 def topic_matches(flt: str, topic: str) -> bool:
@@ -878,76 +883,119 @@ class MqttSession:
         await self.request(UNSUBACK, pid, build_unsubscribe(pid, filters, self.version))
 
     # -- receiving
+    async def _handle_rx_publish(self, msg: Publish) -> None:
+        if msg.qos == 2:
+            fresh = msg.packet_id not in self._rx_qos2
+            if fresh:
+                self._rx_qos2.add(msg.packet_id)
+                if self.on_message is not None:
+                    await call_maybe_async(
+                        self.on_message, msg, err_msg="mqtt message handler failed"
+                    )
+        elif self.on_message is not None:
+            await call_maybe_async(
+                self.on_message, msg, err_msg="mqtt message handler failed"
+            )
+        if msg.qos and not self._closed:
+            await self._ack_inbound(msg)
+
+    async def _handle_rx_control(
+        self, loop: asyncio.AbstractEventLoop, kind: int, hdr: int, body: bytes
+    ) -> None:
+        if kind == PUBREL and len(body) >= 2:
+            pid = _U16.unpack_from(body, 0)[0]
+            self._rx_qos2.discard(pid)
+            await self._send_ack(build_ack(PUBCOMP, pid))
+        elif kind in (PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK) and len(body) >= 2:
+            pid = _U16.unpack_from(body, 0)[0]
+            if self._on_ack is not None and self._on_ack(kind, pid, body):
+                return
+            fut = self._pending.get((kind, pid))
+            if fut is not None and not fut.done():
+                fut.set_result(body)
+        elif kind == PINGRESP:
+            if self._ping_sent is not None:
+                rtt = max(0.0, (loop.time() - self._ping_sent - self._ping_busy) * 1000.0)
+                self.ping_rtt_ms = rtt if self.ping_rtt_ms is None else 0.7 * self.ping_rtt_ms + 0.3 * rtt
+                self._ping_sent = None
+                pw, self._ping_wait = self._ping_wait, None
+                if pw is not None and not pw.done():
+                    pw.set_result(rtt)
+                if self._on_ping is not None:
+                    await call_maybe_async(
+                        self._on_ping, rtt, debug_only=True, err_msg="mqtt ping callback failed"
+                    )
+            elif self._ping_wait is not None and not self._ping_wait.done():
+                pw, self._ping_wait = self._ping_wait, None
+                pw.set_result(self.ping_rtt_ms or 0.0)
+        elif kind == DISCONNECT:
+            rc = body[0] if body else 0
+            auth = self.version == 5 and rc in AUTH_RC_5
+            raise MqttError(f"broker disconnect rc=0x{rc:02x}", auth=auth, code=rc)
+        else:
+            _LOG.debug("ignoring mqtt packet 0x%02x", hdr)
+
     async def _rx_loop(self) -> None:
         exc: BaseException | None = None
         reader = self.reader
         assert reader is not None
         loop = asyncio.get_running_loop()
         proc_start = loop.time()
+        read_fn = getattr(reader, "read", None)
+        use_stream_decoder = read_packet is _ORIG_READ_PACKET and callable(read_fn)
         try:
-            while True:
-                ping_sent = self._ping_sent
-                read_start = loop.time() if ping_sent is not None else 0.0
-                hdr, body = await read_packet(reader, self.max_packet)
-                self.last_rx = loop.time()
-                if self._ping_sent is not None and ping_sent is not None:
-                    # time this task spent in the previous packet's handlers after the ping
-                    # went out: the reply could not be read before that was done
-                    self._ping_busy += max(0.0, read_start - max(proc_start, self._ping_sent))
-                proc_start = self.last_rx
-                kind = hdr & 0xF0
-                if kind == PUBLISH:
+            if use_stream_decoder:
+                decoder = _MQTT_STREAM_DECODER_CLS(self.max_packet)
+                version = self.version
+                while not self._closed:
+                    ping_sent = self._ping_sent
+                    read_start = loop.time() if ping_sent is not None else 0.0
+                    chunk = await read_fn(65536)
+                    if not chunk:
+                        raise asyncio.IncompleteReadError(b"", 1)
+                    self.last_rx = loop.time()
+                    if self._ping_sent is not None and ping_sent is not None:
+                        self._ping_busy += max(0.0, read_start - max(proc_start, self._ping_sent))
                     try:
-                        msg = parse_publish(hdr, body, self.version)
-                    except MqttError as e:
-                        _LOG.debug("dropping malformed PUBLISH: %s", e)
-                        continue
-                    if msg.qos == 2:
-                        fresh = msg.packet_id not in self._rx_qos2
-                        if fresh:
-                            self._rx_qos2.add(msg.packet_id)
-                            if self.on_message is not None:
-                                await call_maybe_async(
-                                    self.on_message, msg, err_msg="mqtt message handler failed"
-                                )
-                    elif self.on_message is not None:
-                        await call_maybe_async(
-                            self.on_message, msg, err_msg="mqtt message handler failed"
-                        )
-                    if msg.qos and not self._closed:
-                        await self._ack_inbound(msg)
-                elif kind == PUBREL and len(body) >= 2:
-                    pid = _U16.unpack_from(body, 0)[0]
-                    self._rx_qos2.discard(pid)
-                    await self._send_ack(build_ack(PUBCOMP, pid))
-                elif kind in (PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK) and len(body) >= 2:
-                    pid = _U16.unpack_from(body, 0)[0]
-                    if self._on_ack is not None and self._on_ack(kind, pid, body):
-                        continue
-                    fut = self._pending.get((kind, pid))
-                    if fut is not None and not fut.done():
-                        fut.set_result(body)
-                elif kind == PINGRESP:
-                    if self._ping_sent is not None:
-                        rtt = max(0.0, (loop.time() - self._ping_sent - self._ping_busy) * 1000.0)
-                        self.ping_rtt_ms = rtt if self.ping_rtt_ms is None else 0.7 * self.ping_rtt_ms + 0.3 * rtt
-                        self._ping_sent = None
-                        pw, self._ping_wait = self._ping_wait, None
-                        if pw is not None and not pw.done():
-                            pw.set_result(rtt)
-                        if self._on_ping is not None:
-                            await call_maybe_async(
-                                self._on_ping, rtt, debug_only=True, err_msg="mqtt ping callback failed"
+                        frames = decoder.feed_bytes(chunk, version, True)
+                    except ValueError as err:
+                        raise MqttError(str(err)) from err
+                    for pkt_type, flags, topic, packet_id, msg_payload, body in frames:
+                        if self._closed:
+                            break
+                        kind = pkt_type << 4
+                        if kind == PUBLISH:
+                            msg = Publish(
+                                topic or "",
+                                msg_payload,
+                                (flags >> 1) & 0x03,
+                                bool(flags & 1),
+                                bool(flags & 8),
+                                packet_id,
                             )
-                    elif self._ping_wait is not None and not self._ping_wait.done():
-                        pw, self._ping_wait = self._ping_wait, None
-                        pw.set_result(self.ping_rtt_ms or 0.0)
-                elif kind == DISCONNECT:
-                    rc = body[0] if body else 0
-                    auth = self.version == 5 and rc in AUTH_RC_5
-                    raise MqttError(f"broker disconnect rc=0x{rc:02x}", auth=auth, code=rc)
-                else:
-                    _LOG.debug("ignoring mqtt packet 0x%02x", hdr)
+                            await self._handle_rx_publish(msg)
+                        else:
+                            await self._handle_rx_control(loop, kind, kind | flags, body)
+                    proc_start = loop.time()
+            else:
+                while not self._closed:
+                    ping_sent = self._ping_sent
+                    read_start = loop.time() if ping_sent is not None else 0.0
+                    hdr, body = await read_packet(reader, self.max_packet)
+                    self.last_rx = loop.time()
+                    if self._ping_sent is not None and ping_sent is not None:
+                        self._ping_busy += max(0.0, read_start - max(proc_start, self._ping_sent))
+                    proc_start = self.last_rx
+                    kind = hdr & 0xF0
+                    if kind == PUBLISH:
+                        try:
+                            msg = parse_publish(hdr, body, self.version)
+                        except MqttError as e:
+                            _LOG.debug("dropping malformed PUBLISH: %s", e)
+                            continue
+                        await self._handle_rx_publish(msg)
+                    else:
+                        await self._handle_rx_control(loop, kind, hdr, body)
         except asyncio.CancelledError:
             raise
         except (*LINK_ERRORS, MqttError) as e:

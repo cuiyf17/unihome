@@ -237,6 +237,7 @@ class BleAdapter:
         "_proxy_id_rev",
         "_proxy_obs",
         "_reg_key_fn",
+        "_registered_keys",
         "_registered_seen",
         "_rust_engine",
         "_seed_v4_fn",
@@ -277,6 +278,7 @@ class BleAdapter:
         self._inv_dev_fn = fn if callable(fn := getattr(eng, "invalidate_device", None)) else None
         self._clear_keys_fn = fn if callable(fn := getattr(eng, "clear_mibeacon_keys", None)) else None
         self._seed_v4_fn = fn if callable(fn := getattr(eng, "seed_mibeacon_v4_state", None)) else None
+        self._registered_keys: dict[int, tuple[bytes, int]] = {}
         self._proxy_id_map: dict[str, int] = {}
         self._proxy_id_rev: list[str] = [""]
         self._unknown_seen: dict[str, _UnknownRec] = {}
@@ -327,6 +329,7 @@ class BleAdapter:
             old_dev = self._devs.pop(old_mac)
             old_u64 = int(old_mac.replace(":", ""), 16)
             self._devs_u64.pop(old_u64, None)
+            self._registered_keys.pop(old_u64, None)
             if self._unreg_key_fn is not None:
                 self._unreg_key_fn(old_u64)
             elif self._unpin_dev_fn is not None:
@@ -349,13 +352,20 @@ class BleAdapter:
         self._by_did.add(dev.did)
         self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = mac
         if info.bindkey:
-            if self._reg_key_fn is not None:
-                self._reg_key_fn(mac_u64, info.bindkey, win)
-            elif self._pin_dev_fn is not None:
-                self._pin_dev_fn(mac_u64)
+            key_b = bytes(info.bindkey)
+            reg_entry = (key_b, win)
+            if self._registered_keys.get(mac_u64) != reg_entry:
+                if self._reg_key_fn is not None:
+                    self._reg_key_fn(mac_u64, key_b, win)
+                self._registered_keys[mac_u64] = reg_entry
             self._unknown_seen.pop(mac, None)
-        elif info.did and self._pin_dev_fn is not None:
-            self._pin_dev_fn(mac_u64)
+        else:
+            if mac_u64 in self._registered_keys:
+                self._registered_keys.pop(mac_u64, None)
+                if self._unreg_key_fn is not None:
+                    self._unreg_key_fn(mac_u64)
+            if info.did and self._pin_dev_fn is not None:
+                self._pin_dev_fn(mac_u64)
         return dev
 
     def _refresh_dev_from_keys(
@@ -368,8 +378,20 @@ class BleAdapter:
         """Refresh a cached ``_Dev`` when ``keys`` gains a bindkey, rotated key, or real cloud DID."""
         info = fresh if fresh is not None else self.keys.lookup(dev.mac)
         if info is None:
+            if force_key and dev.key:
+                mac_u64 = int(dev.mac.replace(":", ""), 16)
+                dev.key = None
+                self._registered_keys.pop(mac_u64, None)
+                if self._unreg_key_fn is not None:
+                    self._unreg_key_fn(mac_u64)
             return dev
         new_key = info.bindkey
+        if not new_key and dev.key and force_key:
+            mac_u64 = int(dev.mac.replace(":", ""), 16)
+            dev.key = None
+            self._registered_keys.pop(mac_u64, None)
+            if self._unreg_key_fn is not None:
+                self._unreg_key_fn(mac_u64)
         if new_key and (force_key or not dev.key) and new_key != dev.key:
             if self._inv_dev_fn is not None:
                 self._inv_dev_fn(int(dev.mac.replace(":", ""), 16))
@@ -408,6 +430,7 @@ class BleAdapter:
         self._devs_u64.clear()
         self._by_did.clear()
         self._by_hub_node.clear()
+        self._registered_keys.clear()
         if self._clear_keys_fn is not None:
             self._clear_keys_fn()
 
@@ -816,6 +839,7 @@ class BleAdapter:
         proxy_id = self._proxy_num(source_node)
         if not self._devs and self._devs_u64:
             self._devs_u64.clear()
+            self._registered_keys.clear()
             if self._clear_keys_fn is not None:
                 self._clear_keys_fn()
         fast_fn = self._fast_ingest_fn if self._devs else None

@@ -16,6 +16,7 @@ from typing import Any
 
 from unihome.core import bus as B
 from unihome.core.bus import EventBus
+from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
     DeviceInfo,
@@ -57,6 +58,7 @@ from .ssh_bridge import (
 )
 
 _LOG = logging.getLogger(__name__)
+_PROP_DIFF_CACHE_CLS = get_native_core().PropDiffCache
 
 CODE_TIMEOUT = -704001   # request timed out (local code, not from the hub)
 CODE_NO_RESULT = -704002  # hub reply did not mention this property
@@ -224,6 +226,7 @@ class CentralMipsTransport(Transport):
         self._devices: dict[str, DeviceInfo] = {}
         self._subscribed: set[str] = set()
         self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
+        self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
         self._excluded: set[str] = set()
         self._devlist_known = False
         self._refresh_task: asyncio.Task | None = None
@@ -855,6 +858,7 @@ class CentralMipsTransport(Transport):
         self._pending.clear()
         self._subscribed.clear()
         self._pushed_keys.clear()
+        self._prop_diff.clear()
         self._deferred_devices = None
         self._last_op_rtt_ms.clear()
         self._rtt_spike_pending = False
@@ -1285,6 +1289,7 @@ class CentralMipsTransport(Transport):
             return []
         for v in values:
             self._check(v.key.did)
+            self._prop_diff.invalidate_key(v.key.did, v.key.siid, v.key.piid)
 
         rtt_by_did: dict[str, list[float]] = {}
         batch_rids: set[int] = set()
@@ -1384,8 +1389,13 @@ class CentralMipsTransport(Transport):
                 if len(kmap) >= 128 and (n.siid, n.iid) not in kmap:
                     kmap.pop(next(iter(kmap)), None)
                 kmap[(n.siid, n.iid)] = time.monotonic()
+                val = n.body["value"]
+                if isinstance(val, (bool, int, float, str)) or val is None:
+                    val_repr = f"{type(val).__name__}:{val!r}"
+                    if not self._prop_diff.check_and_update(n.did, n.siid, n.iid, val_repr):
+                        continue
                 self.bus.publish(B.PROP, PropValue(key=PropKey(n.did, n.siid, n.iid),
-                                                   value=n.body["value"], source=self.kind))
+                                                   value=val, source=self.kind))
             else:
                 args = n.body.get("arguments", [])
                 self.bus.publish(B.EVENT, Event(did=n.did, siid=n.siid, eiid=n.iid,

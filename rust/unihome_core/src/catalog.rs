@@ -130,6 +130,10 @@ impl CatalogEngine {
         d.set_item("cached_entries", st.cached_entries)?;
         d.set_item("cache_maxsize", st.cache_maxsize)?;
         d.set_item("cached_bytes", st.cached_bytes)?;
+        d.set_item("entry_cached_bytes", st.entry_cached_bytes)?;
+        d.set_item("block_cached_entries", st.block_cached_entries)?;
+        d.set_item("block_cached_bytes", st.block_cached_bytes)?;
+        d.set_item("block_allocated_bytes", st.block_allocated_bytes)?;
         d.set_item("cache_max_bytes", st.cache_max_bytes)?;
         let total = st.cache_hits + st.cache_misses;
         let hit_pct = if total > 0 {

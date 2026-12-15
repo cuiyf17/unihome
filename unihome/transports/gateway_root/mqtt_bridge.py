@@ -26,6 +26,7 @@ from itertools import islice
 from typing import Any
 
 from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
+from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
     DeviceInfo,
@@ -55,6 +56,7 @@ from .converters import zigbee as zigbee_conv
 from .mqtt import AsyncMqttClient, MqttClient
 
 _LOG = logging.getLogger(__name__)
+_PROP_DIFF_CACHE_CLS = get_native_core().PropDiffCache
 
 ResMap = Mapping[str, tuple[int, int]]
 
@@ -247,6 +249,7 @@ class MqttBridge:
         self.mesh_group_members: dict[str, list[str]] = {}
         self._write_ack_cbs: list[Callable[[str, int, int, int], None]] = []
         self._prop_cbs: list[Callable[[PropValue], None]] = []
+        self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
         self.reconnects = 0
         self.instance_id = f"{self.config.host}:{self.config.port}"
         self._origin: Any = self
@@ -547,6 +550,7 @@ class MqttBridge:
         self.cache.clear()
         self.cache_ts.clear()
         self.cache_from_push.clear()
+        self._prop_diff.clear()
         self.miio_ack_seen = False
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.get_running_loop().create_task(
@@ -1077,16 +1081,16 @@ class MqttBridge:
 
         self._observe_mesh_group_payload(raw_obj)
 
-        is_rpc_result = (
-            "result" in raw_obj
-            and raw_obj.get("method") != "properties_changed"
-        )
+        is_prop_changed = raw_obj.get("method") == "properties_changed"
+        is_rpc_result = "result" in raw_obj and not is_prop_changed
         for pv in mgl03_conv.decode_miio_props(raw_obj, default_did=gw_did):
             if pv.key.did in self._excluded:
                 continue
             if is_rpc_result and pv.key.did.startswith("lumi."):
                 continue
-            self._emit_prop(pv, from_push=not is_rpc_result)
+            if is_rpc_result:
+                self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+            self._emit_prop(pv, from_push=not is_rpc_result, dedup_scalar=is_prop_changed)
         for ev in mgl03_conv.decode_miio_events(raw_obj, default_did=gw_did, known_dids=self.devices):
             self._emit_event(ev, channel="miio")
 
@@ -1108,7 +1112,7 @@ class MqttBridge:
             dev.online = False
             self._emit_avail(did, False)
 
-    def _emit_prop(self, pv: PropValue, *, from_push: bool = True) -> None:
+    def _emit_prop(self, pv: PropValue, *, from_push: bool = True, dedup_scalar: bool = False) -> None:
         if pv.key.did in self._excluded:
             return
         tup = (pv.key.did, pv.key.siid, pv.key.piid)
@@ -1145,6 +1149,15 @@ class MqttBridge:
             for cb in tuple(self._prop_cbs):
                 with contextlib.suppress(Exception):
                     cb(pv)
+        if (
+            dedup_scalar
+            and from_push
+            and pv.code == 0
+            and (isinstance(pv.value, (bool, int, float, str)) or pv.value is None)
+        ):
+            val_repr = f"{type(pv.value).__name__}:{pv.value!r}"
+            if not self._prop_diff.check_and_update(pv.key.did, pv.key.siid, pv.key.piid, val_repr):
+                return
         self.bus.publish(PROP, pv)
 
     def _touch(self, did: str) -> None:
@@ -1577,6 +1590,7 @@ class GatewayRootTransport(Transport):
         by_did: dict[str, list[PropValue]] = {}
         for v in values:
             self._last_op_rtt_ms.pop(v.key.did, None)
+            self.bridge._prop_diff.invalidate_key(v.key.did, v.key.siid, v.key.piid)
             if self._is_ble(v.key.did):
                 raise NotSupported(f"{v.key.did} is a BLE sensor; not writable via gateway")
             by_did.setdefault(v.key.did, []).append(v)
