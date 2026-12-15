@@ -8,7 +8,7 @@ while removing a member cleanly removes its contribution.
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -83,18 +83,24 @@ class GroupMemberStore:
         entity_ids: Sequence[str],
         member_dids: Sequence[str] = (),
         *,
+        member_did_map: Mapping[str, str] | None = None,
         hide_members: bool = False,
         sync_on_off: bool = False,
         room: str = "",
-    ) -> None:
-        """Reconcile membership without discarding learned state for surviving members."""
+    ) -> set[str]:
+        """Reconcile membership; preserve caps on transient offline but reset on device DID change."""
         new_order: dict[str, GroupMemberRecord] = {}
+        rebound: set[str] = set()
         room_s = str(room or "").strip()
-        for idx, raw_eid in enumerate(entity_ids):
-            eid = str(raw_eid or "").strip().lower()
-            if not eid:
-                continue
-            did = str(member_dids[idx]).strip() if idx < len(member_dids) and member_dids[idx] else ""
+        norm_eids = [eid for raw_eid in entity_ids if (eid := str(raw_eid or "").strip().lower())]
+        use_positional = member_did_map is None and len(member_dids) == len(norm_eids)
+        for idx, eid in enumerate(norm_eids):
+            if member_did_map is not None:
+                did = str(member_did_map.get(eid, "") or "").strip()
+            elif use_positional:
+                did = str(member_dids[idx] or "").strip()
+            else:
+                did = ""
             rec = self._records.get(eid)
             if rec is None:
                 domain = eid.split(".", 1)[0] if "." in eid else ""
@@ -107,14 +113,36 @@ class GroupMemberStore:
                     ),
                 )
             else:
-                if did:
+                if rec.identity.did != did:
+                    rec.capabilities = MemberCapabilities()
+                    rec.availability = MemberAvailability()
+                    rec.control.last_command_at = 0.0
+                    rec.identity.name = ""
                     rec.identity.did = did
+                    rebound.add(eid)
                 if room_s and not rec.identity.room:
                     rec.identity.room = room_s
                 rec.control.hidden_by_group = bool(hide_members)
                 rec.control.sync_participant = bool(sync_on_off)
             new_order[eid] = rec
         self._records = new_order
+        return rebound
+
+    def reset_member_for_rebind(self, eid: str, new_did: str) -> bool:
+        """Reset cached capabilities/availability/commands when *eid* rebinds to a new device DID."""
+        norm_eid = str(eid or "").strip().lower()
+        rec = self._records.get(norm_eid)
+        if rec is None:
+            return False
+        ndid = str(new_did or "").strip()
+        if rec.identity.did == ndid:
+            return False
+        rec.capabilities = MemberCapabilities()
+        rec.availability = MemberAvailability()
+        rec.control.last_command_at = 0.0
+        rec.identity.name = ""
+        rec.identity.did = ndid
+        return True
 
     def observe_state(
         self,

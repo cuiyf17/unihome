@@ -25,7 +25,13 @@ from unihome.transports._common import mark_connected, mark_error
 from unihome.transports.base import DeviceOffline, NotSupported, Transport, TransportError
 
 from .pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, proxy_seeds_within_epsilon
-from .state import MeshDeviceSpec, MeshRule, MeshStateStore, normalize_single_light_sig_rules
+from .state import (
+    MeshDeviceSpec,
+    MeshRule,
+    MeshSeqUnavailableError,
+    MeshStateStore,
+    normalize_single_light_sig_rules,
+)
 
 DEFAULT_ACK_TIMEOUT_S = 3.0
 _BATCH_ACK_TIMEOUT_CAP_S = 0.8
@@ -651,6 +657,7 @@ class EspHomeMeshTransport(Transport):
                     dst, access, _notify = _encode_set_access(
                         dev, pending.siid, pending.piid, pending.target, self.state.next_tid()
                     )
+                    await self._async_prepare_seq(2)
                     pdus = self._build_pdus(dst, access)
                     if not pdus:
                         break
@@ -692,6 +699,7 @@ class EspHomeMeshTransport(Transport):
                 if dev is None or dev.pri_address <= 0 or meshmod.is_group_address(dev.pri_address):
                     return
                 dst, access = _encode_get_access(dev, pending.siid, pending.piid)
+                await self._async_prepare_seq(2)
                 get_pdus = self._build_pdus(dst, access)
                 if get_pdus:
                     pending.received_any = False
@@ -738,6 +746,8 @@ class EspHomeMeshTransport(Transport):
             "command_verify_stats": dict(self._cmd_verify_stats),
             "heard_devices": len(self._heard_prop_dids),
             "keys_ready": self.state.keys_ready,
+            "seq_available": self.state.seq_available,
+            "seq_unavailable_reason": self.state.seq_unavailable_reason,
             "mesh_device_count": sum(1 for d in self.state.devices.values() if d.pri_address > 0),
             "channel": self.channel,
         }
@@ -785,15 +795,26 @@ class EspHomeMeshTransport(Transport):
             self.pool.import_health_seeds(self.state.proxy_health_seeds)
         if self._key_provider is not None:
             self.sync_keys(persist=False)
-        if self.state.keys_ready:
-            self.state.ensure_rpl_isolation(persist=False)
-            self.state.apply_startup_stride(persist=False)
-            if self.decoder is None:
-                self.decoder = self._build_decoder()
-                self.pool.decoder = self.decoder
-                self._sync_mesh_to_adapter()
-        if self.state._dirty:
-            await self.state.flush(fsync=True)
+        if self.state.seq_corrupted:
+            mark_error(self, self.state.seq_unavailable_reason)
+        else:
+            if self.state.keys_ready:
+                self.state.ensure_rpl_isolation(persist=False)
+                self.state.apply_startup_stride(persist=False)
+                if self.decoder is None:
+                    self.decoder = self._build_decoder()
+                    self.pool.decoder = self.decoder
+                    self._sync_mesh_to_adapter()
+            if self.state.keys_ready:
+                try:
+                    await self.state.ensure_seq_reserved(1, fsync=True)
+                except (MeshSeqUnavailableError, OSError) as exc:
+                    mark_error(self, str(exc))
+            if self.state._dirty:
+                try:
+                    await self.state.flush(fsync=True)
+                except OSError as exc:
+                    mark_error(self, f"mesh SEQ persist failed: {exc}")
         if self._esphome_manager is not None and self._mgr_detach is None:
             self._mgr_detach = self.pool.attach_esphome_manager(self._esphome_manager)
         if self._unsub_mesh_learn is None:
@@ -852,7 +873,23 @@ class EspHomeMeshTransport(Transport):
 
     def can_reach(self, did: str) -> bool:
         dev = self.state.devices.get(did)
-        return dev is not None and dev.pri_address > 0 and self.state.keys_ready and did not in self._reset_dids
+        return (
+            dev is not None
+            and dev.pri_address > 0
+            and self.state.keys_ready
+            and self.state.seq_available
+            and did not in self._reset_dids
+        )
+
+    async def _async_prepare_seq(self, count: int = 1) -> None:
+        if self.state.has_reserved_seq(count):
+            return
+        try:
+            await self.state.ensure_seq_reserved(count, fsync=True)
+        except (MeshSeqUnavailableError, OSError) as exc:
+            reason = self.state.seq_unavailable_reason or str(exc)
+            mark_error(self, reason)
+            raise TransportError(reason) from exc
 
     def _build_pdus(self, dst: int, access: bytes) -> list[bytes]:
         if self.decoder is None:
@@ -862,7 +899,12 @@ class EspHomeMeshTransport(Transport):
             self.state.update_iv_index(dec_iv, persist=True)
         est_len = len(access) + 4
         seg_cnt = 1 if est_len <= 15 else (est_len + 11) // 12
-        seq = self.state.next_seq(seg_cnt)
+        try:
+            seq = self.state.next_seq(seg_cnt)
+        except MeshSeqUnavailableError as exc:
+            reason = self.state.seq_unavailable_reason or str(exc)
+            mark_error(self, reason)
+            raise TransportError(reason) from exc
         pdus, _used = self.decoder.build_access_pdus(
             dst,
             access,
@@ -879,6 +921,10 @@ class EspHomeMeshTransport(Transport):
     def _require_ready(self) -> None:
         if not self.state.keys_ready or self.decoder is None:
             raise TransportError("mesh keys not configured")
+        if not self.state.seq_available:
+            reason = self.state.seq_unavailable_reason or "mesh SEQ allocation paused"
+            mark_error(self, reason)
+            raise TransportError(reason)
 
     def _require_device(self, did: str) -> MeshDeviceSpec:
         dev = self.state.devices.get(did)
@@ -908,8 +954,11 @@ class EspHomeMeshTransport(Transport):
         if not active_items:
             return [r for r in results if r is not None]
 
+        await self._async_prepare_seq(max(1, len(active_items) * 2))
+
         async def _fetch_one(k: PropKey, dev: MeshDeviceSpec) -> PropValue:
             dst, access = _encode_get_access(dev, k.siid, k.piid)
+            await self._async_prepare_seq(2)
             pdus = self._build_pdus(dst, access)
             fut = self.correlator.register(dst, k.siid, k.piid)
             t0 = time.monotonic()
@@ -1055,6 +1104,8 @@ class EspHomeMeshTransport(Transport):
         if not values_list:
             return []
 
+        await self._async_prepare_seq(max(1, len(values_list) * 4))
+
         prepared: list[dict[str, Any]] = []
         for pv in values_list:
             dev = self._require_device(pv.key.did)
@@ -1064,6 +1115,7 @@ class EspHomeMeshTransport(Transport):
             dst, access, _notify = _encode_set_access(
                 dev, pv.key.siid, pv.key.piid, pv.value, self.state.next_tid()
             )
+            await self._async_prepare_seq(4)
             pdus = self._build_pdus(dst, access)
             prepared.append(
                 {
@@ -1216,6 +1268,7 @@ class EspHomeMeshTransport(Transport):
                 parts.append(meshmod.encode_miot_value("string", param))
         in_bytes = b"".join(parts)
         access = meshmod.encode_miot_action(call.siid, call.aiid, self.state.next_tid(), in_bytes)
+        await self._async_prepare_seq(4)
         pdus = self._build_pdus(dev.pri_address, access)
         fut = self.correlator.register(dev.pri_address, call.siid, call.aiid)
         t0 = time.monotonic()
@@ -1437,12 +1490,12 @@ class EspHomeMeshTransport(Transport):
             or self.state.unicast_address != prev_addr
         )
         if changed or urgent_changed:
-            if persist:
+            if persist and not self.state.seq_corrupted:
                 if urgent_changed:
                     self.state._schedule_urgent_save()
                 else:
                     self.state._schedule_debounced_save()
-            else:
+            elif not self.state.seq_corrupted:
                 self.state._dirty = True
 
         if keys_ready:

@@ -5,6 +5,14 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.10] - 2026-12-15
+
+### Fixed
+
+- **Mesh SEQ Fail-Closed Reservation & Corruption Protection (`MeshStateStore` & `EspHomeMeshTransport`)**: Enforced durable block persistence (`reserve_seq` / `ensure_seq_reserved`) prior to issuing any sequence numbers in that range, kept in-memory issuance inside pre-reserved segments with background refill at low watermark (`SEQ_REFILL_WATERMARK`) to avoid per-frame fsync wear, paused allocation with explicit `seq_unavailable_reason` when exhausted & persistence fails, and ensured corrupted critical SEQ files fail closed without being masked or overwritten to `65` by readable `.meta.json` while preserving first-time init and legacy v1 single-file migration.
+- **ESPHome Proxy Runner Generation Guard (`EspHomeProxyPool`)**: Assigned monotonic generation tokens across proxy configs, runner tasks, clients, and `ActiveGattSession` records so delayed cleanup of a retired runner can never pop a replacement client or tear down a newer session, while equivalent configs continue reusing the active runner task.
+- **Light Group Member DID Binding, Capability Reset & Partial-Update Semantics (`GroupMemberStore`, `LightGroupManager`, `ws/panel.py`)**: Bound `member_did_map` explicitly per `entity_id` (checking runtime manager and HA registries instead of guessing from compressed `member_dids`), preserved learned capabilities across transient unavailability for the same DID while clearing stale capabilities, effects, and pending commands immediately upon device DID replacement, and preserved existing `all_mode=true` when omitted during partial `unihome/light_group_save` updates.
+
 ## [0.4.9] - 2026-12-15
 
 ### Added

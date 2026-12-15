@@ -21,8 +21,13 @@ CONTROLLER_RPL_DEFAULT = 0x7E88
 STARTUP_SEQ_STRIDE = 64
 SEQ_PERSIST_STEP = 32
 SEQ_BLOCK_RESERVE = 4096
+SEQ_REFILL_WATERMARK = 1024
 _MAX_STATE_BYTES = 256 * 1024
 _META_DEBOUNCE_S = 60.0
+
+
+class MeshSeqUnavailableError(RuntimeError):
+    """Raised when Mesh SEQ allocation is paused due to storage failure or corruption."""
 
 
 def _seeds_within_epsilon(
@@ -186,16 +191,27 @@ def _atomic_write_bytes(path: Path, raw: bytes, *, mode: int = 0o600, fsync: boo
         raise
 
 
-def _read_json_capped(path: Path) -> dict[str, Any] | None:
+def _read_json_capped_ex(path: Path) -> tuple[str, dict[str, Any] | None, str]:
+    try:
+        st_l = os.lstat(path)
+    except FileNotFoundError:
+        return ("missing", None, "")
+    except OSError as exc:
+        return ("corrupt", None, str(exc))
+    if stat.S_ISLNK(st_l.st_mode):
+        return ("corrupt", None, "symlink not allowed")
+
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
-    except OSError:
-        return None
+    except FileNotFoundError:
+        return ("missing", None, "")
+    except OSError as exc:
+        return ("corrupt", None, str(exc))
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return None
+            return ("corrupt", None, "not a regular file")
         chunks: list[bytes] = []
         total = 0
         limit = _MAX_STATE_BYTES + 1
@@ -206,18 +222,45 @@ def _read_json_capped(path: Path) -> dict[str, Any] | None:
             chunks.append(part)
             total += len(part)
         raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
-    except OSError:
-        return None
+    except OSError as exc:
+        return ("corrupt", None, str(exc))
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
-    if not raw or len(raw) > _MAX_STATE_BYTES:
-        return None
+    if not raw:
+        return ("corrupt", None, "empty file")
+    if len(raw) > _MAX_STATE_BYTES:
+        return ("corrupt", None, "file exceeds maximum size")
     try:
         doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return None
-    return doc if isinstance(doc, dict) else None
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        return ("corrupt", None, f"invalid JSON: {exc}")
+    if not isinstance(doc, dict):
+        return ("corrupt", None, "JSON root is not an object")
+    return ("ok", doc, "")
+
+
+def _read_json_capped(path: Path) -> dict[str, Any] | None:
+    status, doc, _ = _read_json_capped_ex(path)
+    return doc if status == "ok" else None
+
+
+def _validate_seq_doc(doc: dict[str, Any]) -> tuple[bool, str]:
+    raw_seq = doc.get("seq")
+    if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 1 or raw_seq > 0xFFFFFF:
+        return (False, "missing or invalid seq")
+    is_v2 = doc.get("schema") == 2
+    raw_iv = doc.get("iv_index")
+    if is_v2 or "iv_index" in doc:
+        if isinstance(raw_iv, bool) or not isinstance(raw_iv, int) or raw_iv < 0:
+            return (False, "missing or invalid iv_index")
+    raw_unicast = doc.get("unicast_address")
+    if is_v2 or "unicast_address" in doc:
+        if isinstance(raw_unicast, bool) or not isinstance(raw_unicast, int) or not (1 <= raw_unicast <= 0x7FFF):
+            return (False, "missing or invalid unicast_address")
+    if "iv_update_in_progress" in doc and not isinstance(doc["iv_update_in_progress"], bool):
+        return (False, "invalid iv_update_in_progress")
+    return (True, "")
 
 
 class MeshStateStore:
@@ -228,6 +271,7 @@ class MeshStateStore:
         "_io_lock",
         "_last_meta_raw",
         "_last_seq_raw",
+        "_legacy_migrated",
         "_loaded",
         "_lock",
         "_meta_debounce_s",
@@ -240,14 +284,19 @@ class MeshStateStore:
         "_persisted_meta_gen",
         "_persisted_seq",
         "_persisted_seq_gen",
+        "_persisted_unicast",
         "_reserved_seq",
         "_rev",
         "_save_debounce_s",
         "_save_handle",
         "_save_task",
+        "_seq_corrupted",
         "_seq_dirty",
         "_seq_gen",
+        "_seq_paused",
+        "_seq_unavailable_reason",
         "_seq_unfsynced",
+        "_seq_write_error",
         "_target_reserved_seq",
         "_tid",
         "app_key",
@@ -296,10 +345,16 @@ class MeshStateStore:
         self._tid = 1
         self._rev = 0
         self._loaded = False
+        self._seq_corrupted = False
+        self._seq_paused = False
+        self._seq_unavailable_reason = ""
+        self._seq_write_error = ""
+        self._legacy_migrated = False
         self._persisted_seq = self.seq
-        self._reserved_seq = self.seq
+        self._reserved_seq = self.seq if self.path is None else 0
         self._target_reserved_seq = self.seq
         self._persisted_iv = self.iv_index
+        self._persisted_unicast = self.unicast_address
         self._seq_gen = 0
         self._persisted_seq_gen = 0
         self._meta_gen = 1 if self.devices else 0
@@ -317,9 +372,56 @@ class MeshStateStore:
         self._meta_save_handle: asyncio.TimerHandle | None = None
         self._meta_save_task: asyncio.Task[None] | None = None
         if auto_load and self.path is not None and (
-            self.path.exists() or (self.meta_path is not None and self.meta_path.exists())
+            os.path.lexists(self.path) or (self.meta_path is not None and os.path.lexists(self.meta_path))
         ):
             self.load()
+
+    @property
+    def seq_corrupted(self) -> bool:
+        """Return True when an existing critical SEQ file failed integrity validation."""
+        return self._seq_corrupted
+
+    def _has_reserved_seq_locked(self, count: int = 1) -> bool:
+        if self.path is None:
+            return True
+        if self._seq_corrupted or not self._loaded:
+            return False
+        if self.iv_index != self._persisted_iv or self.unicast_address != self._persisted_unicast:
+            return False
+        n = max(1, int(count))
+        val = self.seq & 0xFFFFFF or 1
+        return (val + n) <= self._reserved_seq
+
+    def has_reserved_seq(self, count: int = 1) -> bool:
+        """Return True if *count* SEQ values are already backed by a persisted reservation."""
+        with self._lock:
+            return self._has_reserved_seq_locked(count)
+
+    @property
+    def seq_unavailable_reason(self) -> str:
+        """Explicit reason when critical SEQ allocation is paused or unavailable."""
+        with self._lock:
+            if self._seq_corrupted:
+                return self._seq_unavailable_reason or f"corrupted mesh SEQ state file: {self.path}"
+            if self.path is not None and not self._loaded and os.path.lexists(self.path):
+                return f"unloaded existing mesh SEQ state file: {self.path}"
+            if (self._seq_write_error or self._seq_paused) and not self._has_reserved_seq_locked(1):
+                return self._seq_write_error or "mesh SEQ segment exhausted; waiting for durable persistence"
+            return ""
+
+    @property
+    def seq_available(self) -> bool:
+        """Return True when SEQ allocation is safe to proceed."""
+        with self._lock:
+            if self.path is None:
+                return True
+            if self._seq_corrupted:
+                return False
+            if not self._loaded and os.path.lexists(self.path):
+                return False
+            if (self._seq_write_error or self._seq_paused) and not self._has_reserved_seq_locked(1):
+                return False
+            return True
 
     @property
     def _dirty(self) -> bool:
@@ -368,6 +470,8 @@ class MeshStateStore:
     def ensure_rpl_isolation(self, *, extra_used: set[int] | None = None, persist: bool = True) -> int:
         """Rotate controller address away from ``0x0001`` or colliding addresses onto ``0x7E88``."""
         with self._lock:
+            if self._seq_corrupted or (self.path is not None and not self._loaded and os.path.lexists(self.path)):
+                return self.unicast_address
             used = self._used_unicast_locked(extra_used)
             cur = self.unicast_address
             if cur != 1 and cur not in used and 1 <= cur <= 0x7FFF:
@@ -391,6 +495,7 @@ class MeshStateStore:
                     chosen = 0x7EFE
             self.unicast_address = chosen
             self.seq = 1
+            self._reserved_seq = 1 if self.path is None else 0
             self._target_reserved_seq = 1
             self._seq_gen += 1
             self._seq_dirty = True
@@ -401,6 +506,8 @@ class MeshStateStore:
     def apply_startup_stride(self, stride: int = STARTUP_SEQ_STRIDE, *, persist: bool = True) -> int:
         """Advance SEQ by ``+stride`` at startup so unclean restarts never trigger node RPL drops."""
         with self._lock:
+            if self._seq_corrupted or (self.path is not None and not self._loaded and os.path.lexists(self.path)):
+                return self.seq
             if not self.keys_ready:
                 return self.seq
             step = max(1, int(stride))
@@ -413,26 +520,140 @@ class MeshStateStore:
                 self.save_seq(fsync=True)
             return bumped
 
-    def next_seq(self, count: int = 1) -> int:
-        """Allocate *count* contiguous 24-bit SEQ numbers and persist without premature watermark mutation."""
+    def recover_corrupted_state(
+        self,
+        *,
+        seq: int | None = None,
+        iv_index: int | None = None,
+        unicast_address: int | None = None,
+        persist: bool = True,
+    ) -> None:
+        """Trusted recovery path after a corrupted SEQ file has been inspected or repaired."""
         with self._lock:
-            n = max(1, int(count))
-            val = self.seq & 0xFFFFFF
-            if val == 0:
-                val = 1
-            if val + n > 0xFFFFFF:
-                raise RuntimeError("SIG Mesh SEQ exhausted on current IV Index; trigger IV Update")
-            self.seq = val + n
+            if unicast_address is not None:
+                self.unicast_address = max(1, min(0x7FFF, int(unicast_address)))
+            if iv_index is not None:
+                self.iv_index = max(0, int(iv_index)) & 0xFFFFFFFF
+            if seq is not None:
+                self.seq = max(1, min(0xFFFFFF, int(seq)))
+            self._seq_corrupted = False
+            self._seq_paused = False
+            self._seq_unavailable_reason = ""
+            self._seq_write_error = ""
+            self._loaded = True
+            self._reserved_seq = 0 if self.path is not None else self.seq
+            self._target_reserved_seq = min(0xFFFFFF, self.seq + SEQ_BLOCK_RESERVE)
+            self._last_seq_raw = None
             self._seq_gen += 1
             self._seq_dirty = True
-            iv_changed = self.iv_index != self._persisted_iv
-            if self.seq > self._reserved_seq or iv_changed:
-                self._target_reserved_seq = max(
-                    self._target_reserved_seq,
-                    min(0xFFFFFF, self.seq + SEQ_BLOCK_RESERVE),
+        if persist and self.path is not None:
+            self.save_seq(fsync=True)
+
+    def reserve_seq(self, count: int = 1, *, fsync: bool = True) -> int:
+        """Reliably persist a SEQ reservation block before issuing any sequence numbers in it."""
+        n = max(1, int(count))
+        with self._lock:
+            if self._seq_corrupted:
+                raise MeshSeqUnavailableError(
+                    self._seq_unavailable_reason or f"corrupted mesh SEQ state file: {self.path}"
                 )
+            if self.path is not None and not self._loaded and os.path.lexists(self.path):
+                raise MeshSeqUnavailableError(f"unloaded existing mesh SEQ state file: {self.path}")
+            val = self.seq & 0xFFFFFF or 1
+            if val + n > 0xFFFFFF:
+                raise MeshSeqUnavailableError("SIG Mesh SEQ exhausted on current IV Index; trigger IV Update")
+            if self.path is None:
+                return 0xFFFFFF
+            if self._has_reserved_seq_locked(n):
+                return self._reserved_seq
+            ctx_changed = self.iv_index != self._persisted_iv or self.unicast_address != self._persisted_unicast
+            target = min(0xFFFFFF, val + n + SEQ_BLOCK_RESERVE)
+            self._target_reserved_seq = target if ctx_changed else max(self._target_reserved_seq, target)
+            self._seq_dirty = True
+        try:
+            self.save_seq(fsync=fsync)
+        except OSError as exc:
+            raise MeshSeqUnavailableError(
+                self.seq_unavailable_reason or f"mesh SEQ persist failed: {exc}"
+            ) from exc
+        with self._lock:
+            if not self._has_reserved_seq_locked(n):
+                raise MeshSeqUnavailableError(
+                    self.seq_unavailable_reason or "mesh SEQ reservation did not advance durable bound"
+                )
+            return self._reserved_seq
+
+    async def ensure_seq_reserved(self, count: int = 1, *, fsync: bool = True) -> int:
+        """Ensure *count* SEQ values are durably reserved off the asyncio event loop."""
+        if self.has_reserved_seq(count):
+            return self._reserved_seq if self.path is not None else 0xFFFFFF
+        prev = self._save_task
+        if prev is not None and not prev.done():
+            with contextlib.suppress(BaseException):
+                await prev
+        if self.has_reserved_seq(count):
+            return self._reserved_seq
+        return await asyncio.to_thread(self.reserve_seq, count, fsync=fsync)
+
+    def next_seq(self, count: int = 1) -> int:
+        """Allocate *count* contiguous 24-bit SEQ numbers only within durably persisted bounds."""
+        n = max(1, int(count))
+        with self._lock:
+            if self._seq_corrupted:
+                raise MeshSeqUnavailableError(
+                    self._seq_unavailable_reason or f"corrupted mesh SEQ state file: {self.path}"
+                )
+            if self.path is not None and not self._loaded and os.path.lexists(self.path):
+                raise MeshSeqUnavailableError(f"unloaded existing mesh SEQ state file: {self.path}")
+            val = self.seq & 0xFFFFFF or 1
+            if val + n > 0xFFFFFF:
+                raise MeshSeqUnavailableError("SIG Mesh SEQ exhausted on current IV Index; trigger IV Update")
+            if self.path is None:
+                self.seq = val + n
+                self._seq_gen += 1
+                return val
+
+            need_reserve = not self._has_reserved_seq_locked(n)
+            loop = _running_loop() if need_reserve else None
+
+            if need_reserve and loop is not None:
+                ctx_changed = self.iv_index != self._persisted_iv or self.unicast_address != self._persisted_unicast
+                target = min(0xFFFFFF, val + n + SEQ_BLOCK_RESERVE)
+                self._target_reserved_seq = target if ctx_changed else max(self._target_reserved_seq, target)
+                self._seq_dirty = True
+                self._seq_paused = True
+                self._schedule_urgent_save()
+                raise MeshSeqUnavailableError(
+                    self._seq_write_error
+                    or "mesh SEQ segment exhausted; waiting for durable persistence"
+                )
+
+        if need_reserve:
+            # No running event loop: persist durable reservation synchronously before issuing SEQ.
+            self.reserve_seq(n, fsync=True)
+
+        with self._lock:
+            if self._seq_corrupted:
+                raise MeshSeqUnavailableError(
+                    self._seq_unavailable_reason or f"corrupted mesh SEQ state file: {self.path}"
+                )
+            val = self.seq & 0xFFFFFF or 1
+            if val + n > 0xFFFFFF:
+                raise MeshSeqUnavailableError("SIG Mesh SEQ exhausted on current IV Index; trigger IV Update")
+            if not self._has_reserved_seq_locked(n):
+                raise MeshSeqUnavailableError(
+                    self._seq_write_error or "mesh SEQ segment exhausted; waiting for durable persistence"
+                )
+            self.seq = val + n
+            self._seq_gen += 1
+            if self._reserved_seq - self.seq <= SEQ_REFILL_WATERMARK and self._reserved_seq < 0xFFFFFF:
+                refill = min(0xFFFFFF, self.seq + SEQ_BLOCK_RESERVE)
+                if refill > self._target_reserved_seq:
+                    self._target_reserved_seq = refill
+                self._seq_dirty = True
                 self._schedule_urgent_save()
             elif self.seq > self._persisted_seq and (self.seq - self._persisted_seq) >= SEQ_PERSIST_STEP:
+                self._seq_dirty = True
                 self._schedule_debounced_save()
             return val
 
@@ -560,13 +781,14 @@ class MeshStateStore:
                         return res
             return None
 
-    def _build_seq_snapshot_locked(self) -> tuple[dict[str, Any], int, int, int]:
+    def _build_seq_snapshot_locked(self) -> tuple[dict[str, Any], int, int, int, int]:
         """Build critical SEQ/IV JSON payload without mutating confirmed persisted watermarks."""
         snap_gen = self._seq_gen
         snap_iv = self.iv_index
-        # When IV index changed relative to confirmed persisted IV, don't let stale old-IV _reserved_seq
-        # inflate seq on the new IV index.
-        if snap_iv != self._persisted_iv:
+        snap_unicast = self.unicast_address
+        # When IV index or source unicast changed relative to confirmed persisted state,
+        # don't let stale old-context _reserved_seq inflate seq on the new context.
+        if snap_iv != self._persisted_iv or snap_unicast != self._persisted_unicast:
             snap_seq = max(self.seq, self._target_reserved_seq)
         else:
             snap_seq = max(self.seq, self._reserved_seq, self._target_reserved_seq)
@@ -574,10 +796,10 @@ class MeshStateStore:
             "schema": 2,
             "iv_index": snap_iv,
             "iv_update_in_progress": self.iv_update_in_progress,
-            "unicast_address": self.unicast_address,
+            "unicast_address": snap_unicast,
             "seq": snap_seq,
         }
-        return payload, snap_gen, snap_seq, snap_iv
+        return payload, snap_gen, snap_seq, snap_iv, snap_unicast
 
     def _build_meta_snapshot_locked(self) -> tuple[dict[str, Any], int]:
         """Build volatile metadata/rules/proxy-seeds payload without mutating dirty flags."""
@@ -614,9 +836,13 @@ class MeshStateStore:
         return payload, snap_gen
 
     def _has_pending_seq_write_locked(self, *, fsync: bool) -> bool:
-        if self.path is None:
+        if self.path is None or self._seq_corrupted:
+            return False
+        if not self._loaded and os.path.lexists(self.path):
             return False
         if not os.path.lexists(self.path):
+            return True
+        if self._legacy_migrated:
             return True
         if self._seq_dirty:
             return True
@@ -624,7 +850,7 @@ class MeshStateStore:
             return True
         if self._target_reserved_seq > self._persisted_seq:
             return True
-        if self.iv_index != self._persisted_iv:
+        if self.iv_index != self._persisted_iv or self.unicast_address != self._persisted_unicast:
             return True
         return bool(fsync and self._seq_unfsynced)
 
@@ -633,30 +859,44 @@ class MeshStateStore:
         if self.path is None:
             return
         with self._lock:
-            if not self._loaded and os.path.lexists(self.path):
-                _LOG.warning("Refusing to overwrite unloaded mesh state file: %s", self.path)
+            if self._seq_corrupted or (not self._loaded and os.path.lexists(self.path)):
+                _LOG.warning("Refusing to overwrite unloaded or corrupted mesh state file: %s", self.path)
                 return
-            payload, snap_gen, snap_seq, snap_iv = self._build_seq_snapshot_locked()
+            if self._last_seq_raw is not None and not self._has_pending_seq_write_locked(fsync=fsync):
+                return
+            payload, snap_gen, snap_seq, snap_iv, snap_unicast = self._build_seq_snapshot_locked()
         raw = _serialize_payload(payload)
         with self._io_lock:
-            if not self._loaded and os.path.lexists(self.path):
+            if self._seq_corrupted or (not self._loaded and os.path.lexists(self.path)):
                 return
             if not (raw == self._last_seq_raw and not (fsync and self._seq_unfsynced)):
-                _atomic_write_bytes(self.path, raw, mode=0o600, fsync=fsync)
+                try:
+                    _atomic_write_bytes(self.path, raw, mode=0o600, fsync=fsync)
+                except OSError as exc:
+                    with self._lock:
+                        self._seq_paused = True
+                        self._seq_write_error = f"mesh SEQ persist failed: {exc}"
+                        self._seq_dirty = True
+                    raise
                 self._last_seq_raw = raw
                 self._seq_unfsynced = not fsync
             self._loaded = True
         with self._lock:
-            iv_rolled = snap_iv != self._persisted_iv
+            ctx_changed = snap_iv != self._persisted_iv or snap_unicast != self._persisted_unicast
             self._persisted_seq = snap_seq
-            self._reserved_seq = snap_seq if iv_rolled else max(self._reserved_seq, snap_seq)
-            self._target_reserved_seq = snap_seq if iv_rolled else max(self._target_reserved_seq, snap_seq)
+            self._reserved_seq = snap_seq if ctx_changed else max(self._reserved_seq, snap_seq)
+            self._target_reserved_seq = snap_seq if ctx_changed else max(self._target_reserved_seq, snap_seq)
             self._persisted_iv = snap_iv
+            self._persisted_unicast = snap_unicast
             self._persisted_seq_gen = max(self._persisted_seq_gen, snap_gen)
+            self._seq_paused = False
+            self._seq_write_error = ""
+            self._legacy_migrated = False
             if (
                 self._seq_gen == snap_gen
                 and self.seq <= self._persisted_seq
                 and self.iv_index == self._persisted_iv
+                and self.unicast_address == self._persisted_unicast
             ):
                 self._seq_dirty = False
 
@@ -665,12 +905,12 @@ class MeshStateStore:
         if self.meta_path is None:
             return
         with self._lock:
-            if not self._loaded and self.path is not None and os.path.lexists(self.path):
+            if self._seq_corrupted or (not self._loaded and self.path is not None and os.path.lexists(self.path)):
                 return
             payload, snap_gen = self._build_meta_snapshot_locked()
         raw = _serialize_payload(payload)
         with self._io_lock:
-            if not self._loaded and self.path is not None and os.path.lexists(self.path):
+            if self._seq_corrupted or (not self._loaded and self.path is not None and os.path.lexists(self.path)):
                 return
             if not (raw == self._last_meta_raw and not (fsync and self._meta_unfsynced)):
                 _atomic_write_bytes(self.meta_path, raw, mode=0o600, fsync=fsync)
@@ -686,12 +926,12 @@ class MeshStateStore:
         if self.path is None:
             return
         with self._lock:
-            if not self._loaded and os.path.lexists(self.path):
-                _LOG.warning("Refusing to overwrite unloaded mesh state file: %s", self.path)
+            if self._seq_corrupted or (not self._loaded and os.path.lexists(self.path)):
+                _LOG.warning("Refusing to overwrite unloaded or corrupted mesh state file: %s", self.path)
                 return
             need_seq = self._has_pending_seq_write_locked(fsync=fsync)
             need_meta = self._meta_dirty and self.meta_path is not None
-        if need_seq or not need_meta:
+        if need_seq or (not need_meta and self._last_seq_raw is None):
             self.save_seq(fsync=fsync)
         if need_meta:
             self.save_meta(fsync=False)
@@ -760,12 +1000,13 @@ class MeshStateStore:
         self._start_bg_meta_save(loop)
 
     def _start_bg_save(self, loop: asyncio.AbstractEventLoop, *, fsync: bool) -> None:
+        if self._seq_corrupted:
+            return
         prev = self._save_task
+        if prev is not None and not prev.done():
+            return
 
         async def _run() -> None:
-            if prev is not None and not prev.done():
-                with contextlib.suppress(BaseException):
-                    await prev
             try:
                 await asyncio.to_thread(self.save_seq, fsync=fsync)
             except OSError as exc:
@@ -826,6 +1067,8 @@ class MeshStateStore:
             with contextlib.suppress(BaseException):
                 await mprev
         with self._lock:
+            if self._seq_corrupted or (self.path is not None and not self._loaded and os.path.lexists(self.path)):
+                return
             need_seq = self._has_pending_seq_write_locked(fsync=fsync)
             need_meta = bool(self.meta_path is not None and self._meta_dirty)
         if need_seq:
@@ -833,81 +1076,130 @@ class MeshStateStore:
         if need_meta:
             await asyncio.to_thread(self.save_meta, fsync=False)
 
+    def _load_meta_fields_locked(self, src_meta: dict[str, Any]) -> None:
+        raw_seeds = src_meta.get("proxy_health_seeds")
+        if isinstance(raw_seeds, dict):
+            self.proxy_health_seeds = {
+                str(k): {
+                    str(mk): float(mv)
+                    for mk, mv in v.items()
+                    if mk in ("rtt_ms", "ema_rssi", "success_rate")
+                    and isinstance(mv, (int, float))
+                    and not isinstance(mv, bool)
+                }
+                for k, v in raw_seeds.items()
+                if isinstance(k, str) and k.strip() and isinstance(v, dict)
+            }
+        raw_stats = src_meta.get("runtime_stats")
+        if isinstance(raw_stats, dict):
+            self.runtime_stats = dict(raw_stats)
+        for item in src_meta.get("devices") or ():
+            if not isinstance(item, dict) or not item.get("did"):
+                continue
+            did = str(item["did"])
+            rules: dict[tuple[int, int], MeshRule] = {}
+            formats: dict[tuple[int, int], str] = {}
+            for raw_r in item.get("learned_rules") or ():
+                if not isinstance(raw_r, dict):
+                    continue
+                siid = int(raw_r.get("siid", 0))
+                piid = int(raw_r.get("piid", 0))
+                fmt = str(raw_r.get("fmt") or "bool")
+                idx = int(raw_r.get("index", 0))
+                notify = str(raw_r.get("notify") or "C5")
+                if siid > 0 and piid > 0:
+                    rules[(siid, piid)] = MeshRule(siid=siid, piid=piid, fmt=fmt, index=idx, notify=notify)
+                    formats[(siid, piid)] = fmt
+            existing = self.devices.get(did)
+            if existing is not None:
+                existing.learned_rules.update(rules)
+                existing.formats.update(formats)
+                if not existing.learned_proto and item.get("learned_proto"):
+                    existing.learned_proto = str(item["learned_proto"])
+                normalize_single_light_sig_rules(existing)
+            else:
+                spec = MeshDeviceSpec(
+                    did=did,
+                    mac=str(item.get("mac") or ""),
+                    pri_address=int(item.get("pri_address") or 0),
+                    ele_num=max(1, min(16, int(item.get("ele_num") or 1))),
+                    pdid=int(item.get("pdid") or 0),
+                    model=str(item.get("model") or ""),
+                    category=str(item.get("category") or "switch"),
+                    proto=str(item.get("proto") or "auto"),
+                    learned_proto=str(item.get("learned_proto") or ""),
+                    learned_rules=rules,
+                    formats=formats,
+                )
+                normalize_single_light_sig_rules(spec)
+                self.devices[did] = spec
+
     def load(self) -> None:
         if self.path is None:
             return
-        doc = _read_json_capped(self.path)
-        meta_doc = _read_json_capped(self.meta_path) if self.meta_path is not None else None
-        if doc is None and meta_doc is None:
+        seq_status, doc, seq_err = _read_json_capped_ex(self.path)
+        meta_status, meta_doc, _ = (
+            _read_json_capped_ex(self.meta_path) if self.meta_path is not None else ("missing", None, "")
+        )
+        if seq_status == "ok" and doc is not None:
+            valid, v_err = _validate_seq_doc(doc)
+            if not valid:
+                seq_status = "corrupt"
+                seq_err = v_err
+                doc = None
+
+        if seq_status == "corrupt":
+            with self._lock:
+                self._seq_corrupted = True
+                self._seq_unavailable_reason = f"corrupted mesh SEQ state file ({self.path}): {seq_err}"
+                self._seq_write_error = ""
+                self._loaded = False
+                self._persisted_seq = 0
+                self._reserved_seq = 0
+                self._target_reserved_seq = 0
+                self._seq_dirty = False
+                self._last_seq_raw = None
+            _LOG.error(
+                "Refusing to load corrupted mesh SEQ state file %s (%s); SEQ allocation paused",
+                self.path,
+                seq_err,
+            )
             return
+
         with self._lock:
-            if doc is not None:
-                if isinstance(doc.get("iv_index"), int):
-                    self.iv_index = max(0, int(doc["iv_index"])) & 0xFFFFFFFF
-                if isinstance(doc.get("iv_update_in_progress"), bool):
-                    self.iv_update_in_progress = bool(doc["iv_update_in_progress"])
-                if isinstance(doc.get("unicast_address"), int) and 1 <= int(doc["unicast_address"]) <= 0x7FFF:
-                    self.unicast_address = int(doc["unicast_address"])
-                if isinstance(doc.get("seq"), int):
-                    self.seq = max(1, int(doc["seq"]) & 0xFFFFFF)
-            # Load volatile metadata from split meta file first; fall back to legacy single-file fields.
-            src_meta = meta_doc if meta_doc is not None else (doc or {})
-            raw_seeds = src_meta.get("proxy_health_seeds")
-            if isinstance(raw_seeds, dict):
-                self.proxy_health_seeds = {
-                    str(k): {
-                        str(mk): float(mv)
-                        for mk, mv in v.items()
-                        if mk in ("rtt_ms", "ema_rssi", "success_rate")
-                        and isinstance(mv, (int, float))
-                        and not isinstance(mv, bool)
-                    }
-                    for k, v in raw_seeds.items()
-                    if isinstance(k, str) and k.strip() and isinstance(v, dict)
-                }
-            raw_stats = src_meta.get("runtime_stats")
-            if isinstance(raw_stats, dict):
-                self.runtime_stats = dict(raw_stats)
-            for item in src_meta.get("devices") or ():
-                if not isinstance(item, dict) or not item.get("did"):
-                    continue
-                did = str(item["did"])
-                rules: dict[tuple[int, int], MeshRule] = {}
-                formats: dict[tuple[int, int], str] = {}
-                for raw_r in item.get("learned_rules") or ():
-                    if not isinstance(raw_r, dict):
-                        continue
-                    siid = int(raw_r.get("siid", 0))
-                    piid = int(raw_r.get("piid", 0))
-                    fmt = str(raw_r.get("fmt") or "bool")
-                    idx = int(raw_r.get("index", 0))
-                    notify = str(raw_r.get("notify") or "C5")
-                    if siid > 0 and piid > 0:
-                        rules[(siid, piid)] = MeshRule(siid=siid, piid=piid, fmt=fmt, index=idx, notify=notify)
-                        formats[(siid, piid)] = fmt
-                existing = self.devices.get(did)
-                if existing is not None:
-                    existing.learned_rules.update(rules)
-                    existing.formats.update(formats)
-                    if not existing.learned_proto and item.get("learned_proto"):
-                        existing.learned_proto = str(item["learned_proto"])
-                    normalize_single_light_sig_rules(existing)
-                else:
-                    spec = MeshDeviceSpec(
-                        did=did,
-                        mac=str(item.get("mac") or ""),
-                        pri_address=int(item.get("pri_address") or 0),
-                        ele_num=max(1, min(16, int(item.get("ele_num") or 1))),
-                        pdid=int(item.get("pdid") or 0),
-                        model=str(item.get("model") or ""),
-                        category=str(item.get("category") or "switch"),
-                        proto=str(item.get("proto") or "auto"),
-                        learned_proto=str(item.get("learned_proto") or ""),
-                        learned_rules=rules,
-                        formats=formats,
-                    )
-                    normalize_single_light_sig_rules(spec)
-                    self.devices[did] = spec
+            self._seq_corrupted = False
+            self._seq_paused = False
+            self._seq_unavailable_reason = ""
+            self._seq_write_error = ""
+            if seq_status == "missing":
+                if meta_status == "ok" and meta_doc is not None:
+                    self._load_meta_fields_locked(meta_doc)
+                    self._addr_cache.clear()
+                    self._rev += 1
+                    meta_payload, _ = self._build_meta_snapshot_locked()
+                    self._last_meta_raw = _serialize_payload(meta_payload)
+                    self._meta_dirty = False
+                return
+
+            assert doc is not None
+            if isinstance(doc.get("iv_index"), int) and not isinstance(doc.get("iv_index"), bool):
+                self.iv_index = max(0, int(doc["iv_index"])) & 0xFFFFFFFF
+            if isinstance(doc.get("iv_update_in_progress"), bool):
+                self.iv_update_in_progress = bool(doc["iv_update_in_progress"])
+            if (
+                isinstance(doc.get("unicast_address"), int)
+                and not isinstance(doc.get("unicast_address"), bool)
+                and 1 <= int(doc["unicast_address"]) <= 0x7FFF
+            ):
+                self.unicast_address = int(doc["unicast_address"])
+            if isinstance(doc.get("seq"), int) and not isinstance(doc.get("seq"), bool):
+                self.seq = max(1, int(doc["seq"]) & 0xFFFFFF)
+
+            is_v2 = doc.get("schema") == 2
+            src_meta = meta_doc if (meta_status == "ok" and meta_doc is not None) else (doc if not is_v2 else {})
+            if src_meta:
+                self._load_meta_fields_locked(src_meta)
+
             self._addr_cache.clear()
             self._rev += 1
             self._loaded = True
@@ -915,13 +1207,24 @@ class MeshStateStore:
             self._reserved_seq = self.seq
             self._target_reserved_seq = self.seq
             self._persisted_iv = self.iv_index
-            self._seq_dirty = False
-            self._meta_dirty = False
+            self._persisted_unicast = self.unicast_address
             self._seq_unfsynced = False
             self._meta_unfsynced = False
-            if doc is not None:
-                seq_payload, _, _, _ = self._build_seq_snapshot_locked()
+            if is_v2:
+                self._legacy_migrated = False
+                self._seq_dirty = False
+                seq_payload, _, _, _, _ = self._build_seq_snapshot_locked()
                 self._last_seq_raw = _serialize_payload(seq_payload)
-            if meta_doc is not None:
+            else:
+                self._legacy_migrated = True
+                self._seq_dirty = True
+                self._last_seq_raw = None
+            if meta_status == "ok" and meta_doc is not None:
                 meta_payload, _ = self._build_meta_snapshot_locked()
                 self._last_meta_raw = _serialize_payload(meta_payload)
+                self._meta_dirty = False
+            elif not is_v2 and bool(self.devices or self.proxy_health_seeds or self.runtime_stats):
+                self._meta_dirty = True
+                self._last_meta_raw = None
+            else:
+                self._meta_dirty = False

@@ -849,6 +849,7 @@ def test_mesh_decoder_ingest_beacon_clears_net_dedup_on_iv_bump(monkeypatch) -> 
 @pytest.mark.asyncio
 async def test_seq_write_failure_does_not_advance_watermark_and_flush_retries(tmp_path, monkeypatch) -> None:
     import unihome.transports.esphome_mesh.state as st_mod
+    from unihome.transports.esphome_mesh.state import MeshSeqUnavailableError
 
     state_file = tmp_path / "mesh_state.json"
     seed = MeshStateStore(state_file, net_key=NET_KEY, app_key=APP_KEY, seq=100)
@@ -870,37 +871,44 @@ async def test_seq_write_failure_does_not_advance_watermark_and_flush_retries(tm
 
     monkeypatch.setattr(st_mod, "_atomic_write_bytes", _flaky_write)
 
-    issued = store.next_seq(1)
-    assert issued == 100
-    assert store.seq == 101
+    # Sustained failure while segment bound is exhausted MUST pause allocation and never issue unpersisted SEQ.
+    with pytest.raises(MeshSeqUnavailableError):
+        store.next_seq(1)
     await asyncio.sleep(0.05)
 
-    # Critical assertion: disk still holds 100, and memory MUST NOT believe 4197 is saved
     assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 100
+    assert store.seq == 100
     assert store._persisted_seq == 100
     assert store._reserved_seq == 100
     assert store._seq_dirty is True
+    assert store.seq_available is False
+    assert "simulated disk full" in store.seq_unavailable_reason
 
-    # Immediate flush() after first failure must retry and persist 4197
+    # Immediate flush() after failure must retry and persist the reserved block, resuming allocation.
     fail_write[0] = False
     await store.flush(fsync=True)
 
-    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 4197
-    assert store._persisted_seq == 4197
-    assert store._reserved_seq == 4197
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 100 + 1 + SEQ_BLOCK_RESERVE
+    assert store._persisted_seq == 100 + 1 + SEQ_BLOCK_RESERVE
+    assert store._reserved_seq == 100 + 1 + SEQ_BLOCK_RESERVE
     assert store._seq_dirty is False
+    assert store.seq_available is True
+    assert store.next_seq(1) == 100
+    assert store.seq == 101
 
-    # Even if another allocation fails before recovery, watermarks remain 4197 until write succeeds
+    # Another allocation larger than remaining segment while writes fail pauses safely without advancing watermarks.
     fail_write[0] = True
-    assert store.next_seq(4100) == 101
+    with pytest.raises(MeshSeqUnavailableError):
+        store.next_seq(4100)
     await asyncio.sleep(0.05)
-    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 4197
-    assert store._reserved_seq == 4197
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 100 + 1 + SEQ_BLOCK_RESERVE
+    assert store._reserved_seq == 100 + 1 + SEQ_BLOCK_RESERVE
     assert store._seq_dirty is True
     fail_write[0] = False
     await store.flush(fsync=True)
-    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 4201 + 4096
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 101 + 4100 + SEQ_BLOCK_RESERVE
     assert store._seq_dirty is False
+    assert store.next_seq(1) == 101
 
 
 @pytest.mark.asyncio

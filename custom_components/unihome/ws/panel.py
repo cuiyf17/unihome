@@ -427,7 +427,8 @@ def ws_device_home_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
     vol.Optional("home"): vol.Any(str, None),
     vol.Required("entities"): [str],
     vol.Optional("member_dids"): [str],
-    vol.Optional("all_mode", default=False): bool,
+    vol.Optional("member_did_map"): {str: str},
+    vol.Optional("all_mode"): bool,
     vol.Optional("sync_on_off"): bool,
     vol.Optional("hide_members"): bool,
 }, pass_rt=True)
@@ -472,9 +473,17 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
         return
 
     member_dids = list(msg.get("member_dids") or ())
+    member_did_map: dict[str, str] = {}
     inferred_room = ""
     inferred_home = ""
-    if lg_mgr is not None and callable(getattr(lg_mgr, "resolve_members_meta", None)):
+    resolve_map_fn = getattr(lg_mgr, "resolve_members_meta_map", None) if lg_mgr is not None else None
+    if callable(resolve_map_fn):
+        member_dids, member_did_map, inferred_room, inferred_home = resolve_map_fn(
+            entities,
+            explicit_dids=member_dids,
+            explicit_did_map=msg.get("member_did_map"),
+        )
+    elif lg_mgr is not None and callable(getattr(lg_mgr, "resolve_members_meta", None)):
         member_dids, inferred_room, inferred_home = lg_mgr.resolve_members_meta(
             entities, explicit_dids=member_dids
         )
@@ -503,7 +512,8 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
         "home": home,
         "entities": entities,
         "member_dids": member_dids,
-        "all_mode": bool(msg.get("all_mode", False)),
+        "member_did_map": member_did_map,
+        "all_mode": bool(msg["all_mode"] if "all_mode" in msg else prev_group.get("all_mode", False)),
         "sync_on_off": bool(msg["sync_on_off"] if "sync_on_off" in msg else prev_group.get("sync_on_off", False)),
         "hide_members": bool(msg["hide_members"] if "hide_members" in msg else prev_group.get("hide_members", False)),
     }

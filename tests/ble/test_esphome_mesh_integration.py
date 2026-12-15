@@ -1067,6 +1067,7 @@ async def test_esphome_v09_health_seeds_climate_rgb_and_pacing(tmp_path, monkeyp
     assert sleeps == [poolmod._GATT_SAR_PACE_S, poolmod._GATT_SAR_PACE_S]
 
     # Group RGB multicast
+    await state.ensure_seq_reserved(1, fsync=True)
     rx_member = mesh.MeshDecoder(NET, APP, iv_index=state.iv_index, own_address=0x0040)
     rgb_pdus = tr.build_group_command_pdus(0xC001, rgb_u32=0xFF3366, color_piid=4)
     assert len(rgb_pdus) == 1

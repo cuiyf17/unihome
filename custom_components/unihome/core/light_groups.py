@@ -209,6 +209,19 @@ def _norm_did_list(raw: Any) -> list[str]:
     return out
 
 
+def _norm_member_did_map(raw: Any, entities: Sequence[str]) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    allowed = {str(e or "").strip().lower() for e in entities if str(e or "").strip()}
+    out: dict[str, str] = {}
+    for raw_eid, raw_did in raw.items():
+        eid = str(raw_eid or "").strip().lower()
+        did = str(raw_did or "").strip()[:128]
+        if eid and eid in allowed and did:
+            out[eid] = did
+    return out
+
+
 def normalize_light_groups(raw: Any) -> dict[str, dict[str, Any]]:
     """Return normalized ``options['light_groups']`` mapping."""
     if not isinstance(raw, Mapping):
@@ -233,6 +246,7 @@ def normalize_light_groups(raw: Any) -> dict[str, dict[str, Any]]:
             "home": str(row.get("home") or "").strip()[:128],
             "entities": entities,
             "member_dids": _norm_did_list(row.get("member_dids")),
+            "member_did_map": _norm_member_did_map(row.get("member_did_map"), entities),
             "all_mode": bool(row.get("all_mode", False)),
             "sync_on_off": bool(row.get("sync_on_off", False)),
             "hide_members": bool(row.get("hide_members", False)),
@@ -325,6 +339,7 @@ class UniHomeLightGroupEntity(LightEntity):
         "_hide_members",
         "_last_member_edge_on",
         "_last_written_edge",
+        "_member_did_map",
         "_member_dids",
         "_members",
         "_own_sync_ctx_ids",
@@ -393,10 +408,13 @@ class UniHomeLightGroupEntity(LightEntity):
         self._cap_min_k: int | None = None
         self._cap_max_k: int | None = None
         self._cap_effects: list[str] = []
+        self._member_did_map: dict[str, str] = {}
         self._members = GroupMemberStore()
+        self._member_did_map = self._resolve_member_did_map(cfg)
         self._members.sync_members(
             self._entity_ids,
             self._member_dids,
+            member_did_map=self._member_did_map,
             hide_members=self._hide_members,
             sync_on_off=self._sync_on_off,
             room=str(cfg.get("room") or ""),
@@ -448,19 +466,26 @@ class UniHomeLightGroupEntity(LightEntity):
         self._group_cmd_until = 0.0
         self._last_member_edge_on = None
         self._consensus_on = None
-        self._members.sync_members(
+        self._member_did_map = self._resolve_member_did_map(cfg)
+        rebound_eids = self._members.sync_members(
             self._entity_ids,
             self._member_dids,
+            member_did_map=self._member_did_map,
             hide_members=self._hide_members,
             sync_on_off=self._sync_on_off,
             room=str(cfg.get("room") or ""),
         )
-        self._sync_legacy_cap_views()
+        if rebound_eids:
+            self._pending_sync_eids.difference_update(rebound_eids)
+        self._cached_mstates = None
+        self._cached_raw_states = None
+        if rebound_eids and getattr(self, "hass", None) is not None:
+            self._observe_member_states(self._member_states())
+        else:
+            self._sync_legacy_cap_views()
         if old_eids != self._entity_ids:
             self._flex_skew_s = 0.0
             self._flex_clean_syncs = 0
-        self._cached_mstates = None
-        self._cached_raw_states = None
         self._last_written_edge = None
         self._refresh_consensus()
         if old_eids != self._entity_ids and getattr(self, "hass", None) is not None:
@@ -624,6 +649,86 @@ class UniHomeLightGroupEntity(LightEntity):
                         eid_to_did[eeid] = edid
         return eid_to_did
 
+    def _lookup_authoritative_dids(self, eids: Sequence[str]) -> dict[str, str]:
+        """Resolve explicit ``entity_id -> did`` bindings from manager and HA registries only."""
+        want = {e for raw in eids if (e := str(raw or "").strip().lower())}
+        if not want:
+            return {}
+        mgr_map = self._build_eid_did_map()
+        out = {e: mgr_map[e] for e in want if mgr_map.get(e)}
+        hass = getattr(self, "hass", None)
+        if hass is not None and len(out) < len(want):
+            with contextlib.suppress(Exception):
+                from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+                ereg = er.async_get(hass)
+                dreg = dr.async_get(hass)
+                for eid in want:
+                    if eid in out:
+                        continue
+                    reg_e = ereg.async_get(eid) if hasattr(ereg, "async_get") else None
+                    if reg_e is None or not getattr(reg_e, "device_id", None):
+                        continue
+                    dev = dreg.async_get(reg_e.device_id) if hasattr(dreg, "async_get") else None
+                    if dev is None:
+                        continue
+                    for ns, ident in getattr(dev, "identifiers", ()) or ():
+                        if ns == DOMAIN and isinstance(ident, str) and ident.strip():
+                            out[eid] = ident.strip()
+                            break
+                    else:
+                        if getattr(dev, "id", None):
+                            out[eid] = f"ha_{dev.id}"
+        return out
+
+    def _resolve_member_did_map(self, cfg: Mapping[str, Any]) -> dict[str, str]:
+        """Bind each member entity_id explicitly without positional guessing on compressed lists."""
+        auth_map = self._lookup_authoritative_dids(self._entity_ids)
+        explicit_map = _norm_member_did_map(cfg.get("member_did_map"), self._entity_ids)
+        raw_dids = [str(x or "").strip()[:128] for x in (cfg.get("member_dids") or ())]
+        use_positional = len(raw_dids) == len(self._entity_ids)
+        prev_eids = getattr(self, "_member_did_map", {}) or {}
+        prev_pos = [prev_eids.get(e, "") for e in self._entity_ids]
+        prefer_raw_dids = (
+            use_positional
+            and raw_dids != prev_pos
+            and bool(explicit_map)
+            and explicit_map == prev_eids
+        )
+        out: dict[str, str] = {}
+        for idx, raw_eid in enumerate(self._entity_ids):
+            eid = str(raw_eid or "").strip().lower()
+            if not eid:
+                continue
+            did = auth_map.get(eid, "")
+            if not did:
+                if prefer_raw_dids and use_positional:
+                    did = raw_dids[idx]
+                elif explicit_map:
+                    did = explicit_map.get(eid, "")
+                elif use_positional:
+                    did = raw_dids[idx]
+            if did:
+                out[eid] = did
+        return out
+
+    def _reconcile_member_identities(self) -> set[str]:
+        """Detect runtime manager/registry DID changes and clear stale member state immediately."""
+        auth_map = self._lookup_authoritative_dids(self._entity_ids)
+        if not auth_map:
+            return set()
+        rebound: set[str] = set()
+        for eid, new_did in auth_map.items():
+            rec = self._members.member(eid)
+            if rec is not None and rec.identity.did != new_did:
+                if self._members.reset_member_for_rebind(eid, new_did):
+                    self._member_did_map[eid] = new_did
+                    self._pending_sync_eids.discard(eid)
+                    rebound.add(eid)
+        if rebound:
+            self._sync_legacy_cap_views()
+        return rebound
+
     @staticmethod
     def _norm_transport_kind(raw: Any) -> str:
         val = getattr(raw, "value", raw)
@@ -660,10 +765,9 @@ class UniHomeLightGroupEntity(LightEntity):
                             if ns == DOMAIN and isinstance(ident, str):
                                 did = ident
                                 break
-        if not did and len(self._member_dids) == len(self._entity_ids):
-            with contextlib.suppress(ValueError):
-                idx = [e.lower() for e in self._entity_ids].index(eid_low)
-                did = str(self._member_dids[idx] or "").strip()
+        if not did:
+            rec = self._members.member(eid_low)
+            did = (rec.identity.did if rec is not None else "") or self._member_did_map.get(eid_low, "")
         if not did:
             return "unknown"
 
@@ -1248,6 +1352,9 @@ class UniHomeLightGroupEntity(LightEntity):
             tasks.append(
                 hass.services.async_call("switch", "turn_on", {"entity_id": sw_eids}, blocking=True, context=ctx)
             )
+        rebound = self._reconcile_member_identities()
+        if rebound:
+            self._observe_member_states(self._member_states())
         states = getattr(hass, "states", None)
         buckets: dict[tuple[tuple[str, Any], ...], tuple[dict[str, Any], list[str]]] = {}
         for le in self._entity_ids:
@@ -1255,12 +1362,15 @@ class UniHomeLightGroupEntity(LightEntity):
                 continue
             st = states.get(le) if states is not None else None
             attrs = getattr(st, "attributes", None) or {}
+            st_low = str(getattr(st, "state", "") or "").lower()
+            is_online = st is not None and st_low in ("on", "off")
             learned = self._members.member_caps(le)
             ms = _member_mode_strs(attrs)
+            has_live_modes = is_online and bool(ms)
             if not ms and learned is not None and learned.raw_mode_strs:
                 ms = set(learned.raw_mode_strs)
             sf = int(attrs.get("supported_features") or 0)
-            if sf <= 0 and learned is not None and learned.supported_features > 0:
+            if sf <= 0 and not has_live_modes and learned is not None and learned.supported_features > 0:
                 sf = learned.supported_features
             params: dict[str, Any] = {}
             if attr_t in kwargs and (sf & int(LightEntityFeature.TRANSITION)):
@@ -1270,12 +1380,12 @@ class UniHomeLightGroupEntity(LightEntity):
             if ATTR_COLOR_TEMP_KELVIN in kwargs and (not ms or "color_temp" in ms):
                 lo_k = (
                     _safe_int_attr(attrs, "min_color_temp_kelvin")
-                    or (learned.min_color_temp_kelvin if learned is not None else None)
+                    or (None if has_live_modes else (learned.min_color_temp_kelvin if learned is not None else None))
                     or 2000
                 )
                 hi_k = (
                     _safe_int_attr(attrs, "max_color_temp_kelvin")
-                    or (learned.max_color_temp_kelvin if learned is not None else None)
+                    or (None if has_live_modes else (learned.max_color_temp_kelvin if learned is not None else None))
                     or 6500
                 )
                 req_k = round(float(kwargs[ATTR_COLOR_TEMP_KELVIN]))
@@ -1283,7 +1393,13 @@ class UniHomeLightGroupEntity(LightEntity):
             if ATTR_RGB_COLOR in kwargs and (ms & _COLOR_CAPABLE_MODES):
                 params[ATTR_RGB_COLOR] = tuple(kwargs[ATTR_RGB_COLOR])
             if ATTR_EFFECT in kwargs:
-                fx_list = attrs.get("effect_list") or (learned.effect_list if learned is not None else ()) or ()
+                live_fx = attrs.get("effect_list")
+                if isinstance(live_fx, (list, tuple)) and live_fx:
+                    fx_list = live_fx
+                elif not has_live_modes and learned is not None and learned.effect_list:
+                    fx_list = learned.effect_list
+                else:
+                    fx_list = ()
                 if kwargs[ATTR_EFFECT] in fx_list:
                     params[ATTR_EFFECT] = kwargs[ATTR_EFFECT]
             self._members.mark_command(le)
@@ -1637,17 +1753,18 @@ class LightGroupManager:
             self._last_reg_sync_sig = None
             _LOG.debug("light group registry sync deferred", exc_info=True)
 
-    def resolve_members_meta(
+    def resolve_members_meta_map(
         self,
         entities: Sequence[str],
         *,
         explicit_dids: Sequence[str] = (),
-    ) -> tuple[list[str], str, str]:
-        """Resolve member DIDs plus unambiguous inferred ``(room, home)`` from member entities."""
+        explicit_did_map: Mapping[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str], str, str]:
+        """Resolve explicit ``entity_id -> did`` bindings plus inferred ``(room, home)``."""
         norm_entities = _norm_entity_list(entities)
         want_eids = set(norm_entities)
-        dids: list[str] = list(_norm_did_list(explicit_dids))
-        seen_dids = set(dids)
+        raw_explicit_dids = [str(x or "").strip()[:128] for x in explicit_dids]
+        explicit_map = _norm_member_did_map(explicit_did_map, norm_entities)
         rooms: set[str] = set()
         homes: set[str] = set()
 
@@ -1701,12 +1818,22 @@ class LightGroupManager:
         batch_home_fn = getattr(self.runtime, "resolve_devices_home_batch", None)
         home_fn = getattr(self.runtime, "resolve_device_home_for_did", None)
 
+        use_positional = len(raw_explicit_dids) == len(norm_entities)
+        did_map: dict[str, str] = {}
+        dids: list[str] = []
+        seen_dids: set[str] = set()
         member_queries: list[tuple[str, str | None]] = []
-        for eid in norm_entities:
+        for idx, eid in enumerate(norm_entities):
             mdid = eid_to_did.get(eid, "")
-            if mdid and mdid not in seen_dids:
-                seen_dids.add(mdid)
-                dids.append(mdid)
+            if not mdid and eid in explicit_map:
+                mdid = explicit_map[eid]
+            if not mdid and use_positional:
+                mdid = raw_explicit_dids[idx]
+            if mdid:
+                did_map[eid] = mdid
+                if mdid not in seen_dids:
+                    seen_dids.add(mdid)
+                    dids.append(mdid)
             rm_val = eid_area_room.get(eid, "")
             if not rm_val and mdid and mdid in hub_devs:
                 info = hub_devs[mdid]
@@ -1735,6 +1862,19 @@ class LightGroupManager:
 
         inferred_room = next(iter(rooms)) if len(rooms) == 1 else ""
         inferred_home = next(iter(homes)) if len(homes) == 1 else ""
+        return dids, did_map, inferred_room, inferred_home
+
+    def resolve_members_meta(
+        self,
+        entities: Sequence[str],
+        *,
+        explicit_dids: Sequence[str] = (),
+        explicit_did_map: Mapping[str, str] | None = None,
+    ) -> tuple[list[str], str, str]:
+        """Resolve member DIDs plus unambiguous inferred ``(room, home)`` from member entities."""
+        dids, _did_map, inferred_room, inferred_home = self.resolve_members_meta_map(
+            entities, explicit_dids=explicit_dids, explicit_did_map=explicit_did_map
+        )
         return dids, inferred_room, inferred_home
 
     def _build_panel_device_row(
@@ -1840,6 +1980,7 @@ class LightGroupManager:
             "group_members": list(cfg_row.get("member_dids") or ()),
             "light_group_id": gid,
             "light_group_entities": list(cfg_row["entities"]),
+            "light_group_member_dids": dict(cfg_row.get("member_did_map") or {}),
             "light_group_all_mode": bool(cfg_row.get("all_mode", False)),
             "light_group_sync_on_off": bool(cfg_row.get("sync_on_off", False)),
             "light_group_hide_members": bool(cfg_row.get("hide_members", False)),
