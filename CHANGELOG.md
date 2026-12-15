@@ -5,6 +5,20 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.5.1] - 2026-12-15
+
+### Added
+
+- **Panasonic Multi-Region Integration (`unihome/platforms/panasonic/`)**: Added Mainland China SmartApp Cloud (`app.psmartcloud.com`) and Overseas local LAN control (ECHONET Lite UDP `3610` + TaiSEIA 101 TCP `57223`) with matching Ecosystems UI configuration.
+- **SGCC Native Android App 3.2.5 SMS Channel (`unihome/platforms/sgcc/app_client.py`)**: Added native `csc-service.sgcc.com.cn:28630` protocol with SM2/SM4 transport, 6-digit user SMS OTP login (`c1/f01` -> `c2/f02`), 15-day token lifecycle, full account/balance/monthly/daily TOU data, `unihome/sgcc_sms_send` & `unihome/sgcc_sms_login` WebSocket APIs, and Energy panel controls.
+- **Per-Architecture PyPI `abi3` Wheels & Slim Marketplace Bundle Mode**: Added `scripts/build_native_wheel.py` (`unihome-core`), `--slim-universal` / `--wheel-req` modes in `scripts/build_release_zip.py`, and PyPI OIDC Trusted Publishing with automatic universal fallback in `release.yml`.
+
+### Fixed & Improved
+
+- **SGCC Web Login Resilience**: Classified `RK1003` / `RK007` / `RK008` human-intervention states cleanly, extended token reuse window to 14 days, and added browser session cookie import.
+- **Modular `smarthome-core@c42dd0e` Feature-Gating & Midea V3 Fix**: Trimmed unused Rust dependencies (`Cargo.lock` `82 -> 69` crates, Darwin `.abi3.so` `-24%`, zero Tokio/mio/rand), and fixed Midea V3 `0x8370` handshake (`ptype == 0x1`) declared payload-length slicing in `protocols-core`.
+- **Test & Fuzz Hardening**: Updated Hypothesis `test_spec_fuzz.py` for contracted `KeyError` on missing value-list descriptions and updated `test_r32_v0138_no_blocking_product_names.py` to verify both `.rodata` zero-I/O lookup and executor-offloaded `gzip.open` fallback.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added

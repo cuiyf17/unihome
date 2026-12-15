@@ -19,6 +19,7 @@ for _p in (str(_ROOT / "tests" / "ha" / "stubs"), str(_ROOT)):
 from custom_components.unihome.core import filters as flt  # noqa: E402
 from custom_components.unihome.runtime import UniHomeRuntime, _trim_all_caches  # noqa: E402
 from tests.ha.conftest import hass  # noqa: E402, F401
+from unihome.core.customizes import product_names as product_names_mod  # noqa: E402
 from unihome.core.customizes.catalog import clear_market_index_cache  # noqa: E402
 from unihome.core.customizes.product_names import (  # noqa: E402
     clear_product_names_cache,
@@ -67,6 +68,8 @@ async def test_cold_cache_on_event_loop_offloads_to_executor_without_blocking(ha
     """Even if cache is cleared manually, calling product_name on event loop never opens files on loop thread."""
     clear_product_names_cache()
     assert not is_product_names_cached()
+    # Exercise the non-rodata fallback path explicitly (where .gz preload is needed on cold cache).
+    monkeypatch.setattr(product_names_mod, "_use_rodata_product_names", lambda: False)
 
     loop_tid = threading.get_ident()
     orig_open = gzip.open
@@ -100,3 +103,23 @@ async def test_cold_cache_on_event_loop_offloads_to_executor_without_blocking(ha
     assert is_product_names_cached()
     assert open_threads and all(tid != loop_tid for tid in open_threads)
     assert "BE6500" in rt.product_name("xiaomi.router.rd08")
+
+
+@pytest.mark.asyncio
+async def test_rodata_product_names_resolves_without_opening_gzip(hass, monkeypatch) -> None:
+    """With the compiled Rust .rodata catalog active, cold-cache lookups resolve without gzip I/O."""
+    clear_product_names_cache()
+    assert not is_product_names_cached()
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("gzip.open must not be called when .rodata product names are active!")
+
+    monkeypatch.setattr(gzip, "open", _boom)
+
+    rt = UniHomeRuntime.__new__(UniHomeRuntime)
+    rt.hass = hass
+    rt._product_names = {}
+    rt._tasks = set()
+
+    assert "BE6500" in rt.product_name("xiaomi.router.rd08")
+    assert not is_product_names_cached()
