@@ -262,7 +262,8 @@ jobs:
           }
           expected_bins = {f"_native/{tag}.abi3.so" for tag in expected}
           slim = os.environ.get("PYPI_PUBLISHED") == "true"
-          wheel_req = f"unihome-core=={os.environ[\"TAG\"].lstrip(\"v\")}"
+          tag_ver = os.environ["TAG"].lstrip("v")
+          wheel_req = f"unihome-core=={tag_ver}"
 
           with zipfile.ZipFile("dist/unihome.zip") as z:
               names = set(z.namelist())
