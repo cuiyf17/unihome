@@ -9,8 +9,13 @@ const L = {
     prov_sgcc: "国家电网 (95598)",
     prov_csg: "南方电网 (粤桂云贵琼)",
     enabled: "启用定时同步",
-    account: "95598 账号/手机号",
-    password: "密码（留空保留已存）",
+    account: "95598 手机号/账号",
+    password: "密码（网页通道备用，留空保留已存）",
+    sgcc_code: "短信验证码（推荐 App 通道，免 RK1003 滑块）",
+    sgcc_app_saved: "App 短信已登录",
+    sgcc_sess: "浏览器会话导入（遇到 RK1003 验证码时选填，留空保留已存）",
+    sess_saved: "会话已导入",
+    sgcc_sess_ph: '{"token":"...","keyCode":"..."}',
     csg_phone: "南网注册手机号",
     csg_code: "短信验证码",
     csg_send: "发送验证码",
@@ -77,8 +82,13 @@ const L = {
     prov_sgcc: "State Grid (95598)",
     prov_csg: "Southern Grid (CSG)",
     enabled: "Auto sync",
-    account: "95598 Account",
-    password: "Password (blank keeps saved)",
+    account: "95598 Mobile / Account",
+    password: "Password (web fallback; blank keeps saved)",
+    sgcc_code: "SMS OTP Code (App 3.2.5 channel, avoids RK1003 captcha)",
+    sgcc_app_saved: "App SMS logged in",
+    sgcc_sess: "Browser Session Import (optional for RK1003 verification; blank keeps saved)",
+    sess_saved: "Session imported",
+    sgcc_sess_ph: '{"token":"...","keyCode":"..."}',
     csg_phone: "CSG Mobile Phone",
     csg_code: "SMS Code",
     csg_send: "Send SMS",
@@ -311,6 +321,8 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   const enabled = d.enabled !== undefined ? !!d.enabled : !!data.enabled;
   const account = dv("account", "");
   const password = dv("password", "");
+  const sgccCode = dv("sgcc_code", "");
+  const sgccSession = dv("sgcc_session", "");
   const authToken = dv("auth_token", "");
   const csgPhone = dv("csg_phone", "");
   const csgCode = dv("csg_code", "");
@@ -321,6 +333,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   const b = data.daily_budget || {};
   const isBusy = busy && busy.has("sgcc_sync");
   const isAuthBusy = busy && busy.has("csg_auth");
+  const isSgccAuthBusy = busy && busy.has("sgcc_auth");
   const isFresh = !!(data.last_sync_at && (Date.now() / 1000 - Number(data.last_sync_at)) < (parseInt(fresh, 10) || 8) * 3600);
   const acctMasked = data.account_masked || "";
 
@@ -381,11 +394,16 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   const rem = Number(b.remaining ?? 0);
   const bud = Number(b.budget ?? 2);
   const rawErr = String(data.last_error || "").trim();
-  const isAuthErr = /auth|pass|token|login_failed|invalid|bad_password|密码|认证|登录失败/i.test(rawErr);
+  const isAuthErr = /auth|pass|token|login_failed|invalid|bad_password|RK1003|RK007|RK008|human verification|verification required|密码|认证|登录失败/i.test(rawErr);
   const budMatch = rawErr.match(/daily login budget exhausted\s*\((\d+\/\d+)\)/i);
+  const rkMatch = rawErr.match(/\b(RK1003|RK007|RK008)\b/);
   const dispErr = budMatch
     ? (isZh ? `今日登录次数已达上限 (${budMatch[1]})，为防锁号已暂停自动重试（缓存数据可正常查看）` : rawErr)
-    : rawErr;
+    : rkMatch
+      ? (isZh
+        ? `国家电网 95598 网页通道触发了图形/滑块人机验证（${rkMatch[1]}，并非网络超时）。请勿反复尝试密码登录以免触发限流（RK001）；建议在下方输入手机号后使用「发送验证码 → 短信登录」（App 3.2.5 通道，约 15 天免图形验证码），或粘贴浏览器会话。`
+        : `State Grid (95598) web channel requested graphic/slider verification (${rkMatch[1]}, not a network timeout). Avoid repeated password retries (triggers RK001 rate limit); enter your mobile below and use Send SMS → Login with SMS (App 3.2.5 channel, ~15-day token), or import a browser session.`)
+      : rawErr;
   const errCls = budMatch && acctsList.length ? "warn" : "err";
   const hasFormDraft = Object.keys(d).some((k) => k !== "cfg_open" && !k.startsWith("acct_open_"));
   const sr = panel?.shadowRoot;
@@ -440,11 +458,20 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   ${csgQr && csgQr.qr_url ? `<div class="banner" style="margin-bottom:10px;align-items:center">${icon("qrcode", 20)}<div style="flex:1"><div>${esc(s.csg_qr_wait)}</div><div class="mt8"><img src="${esc(csgQr.qr_url)}" alt="CSG QR" width="140" height="140" style="width:140px;height:140px;border-radius:10px;background:#fff;padding:4px" referrerpolicy="no-referrer"></div></div><button type="button" class="btn sm pri" data-a="lazy" data-mod="energy" data-fn="csg_qr_poll" ${isAuthBusy ? "disabled" : ""}>${esc(s.csg_qr_poll)}</button></div>` : ""}
   <div class="form-grid">${tariffSel(CSG_TARIFFS)}${freshFld}</div>` : `
   <div class="form-grid">
-    <label class="field"><span>${esc(s.account)}${acctMasked ? ` <span class="pill num">${esc(acctMasked)}</span>` : ""}</span>
-      <input data-bind="lazy.energy.account" value="${esc(account)}" placeholder="138..." autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
+    <label class="field"><span>${esc(s.account)}${acctMasked ? ` <span class="pill num">${esc(acctMasked)}</span>` : ""}${data.has_sgcc_app_session ? ` <span class="pill ok">✓ ${esc(s.sgcc_app_saved)}</span>` : ""}</span>
+      <input data-bind="lazy.energy.account" value="${esc(account)}" placeholder="138..." inputmode="tel" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
     </label>
     <label class="field"><span>${esc(s.password)}${data.has_password ? ` <span class="pill ok">✓ ${esc(s.pwd_saved)}</span>` : ""}</span>
       <input type="password" data-bind="lazy.energy.password" value="${esc(password)}" autocomplete="new-password">
+    </label>
+    <label class="field span2"><span>${esc(s.sgcc_code)}</span>
+      <div class="acts"><input style="flex:1" data-bind="lazy.energy.sgcc_code" value="${esc(sgccCode)}" placeholder="6-digit SMS code" inputmode="numeric" autocomplete="one-time-code">
+        <button type="button" class="btn sm" data-a="lazy" data-mod="energy" data-fn="sgcc_sms_send" ${isSgccAuthBusy ? "disabled" : ""}>${esc(s.csg_send)}</button>
+        <button type="button" class="btn sm pri" data-a="lazy" data-mod="energy" data-fn="sgcc_sms_login" ${isSgccAuthBusy ? "disabled" : ""}>${esc(s.csg_sms_login)}</button>
+      </div>
+    </label>
+    <label class="field span2"><span>${esc(s.sgcc_sess)}${data.has_sgcc_session ? ` <span class="pill ok">✓ ${esc(s.sess_saved)}</span>` : ""}</span>
+      <input type="password" data-bind="lazy.energy.sgcc_session" value="${esc(sgccSession)}" placeholder="${esc(s.sgcc_sess_ph)}" autocomplete="off" spellcheck="false">
     </label>
     ${tariffSel(SGCC_TARIFFS)}${freshFld}
   </div>`}
@@ -468,6 +495,7 @@ async function _saveConfig(panel, WS, d, cur) {
     account: d.account !== undefined ? d.account : "",
     password: d.password !== undefined ? d.password : "",
     keep_password: !d.password && !!cur.has_password,
+    sgcc_session: d.sgcc_session !== undefined ? d.sgcc_session : "",
     auth_token: d.auth_token !== undefined ? d.auth_token : "",
     keep_token: !d.auth_token && !!cur.has_token,
     tariff_override: d.tariff_override !== undefined ? d.tariff_override : (cur.tariff_override || ""),
@@ -500,6 +528,28 @@ export async function handleAction({ fn, ds, panel, WS }) {
       panel._toast(panel.t.saved);
     });
   }
+  if (fn === "sgcc_sms_send" || fn === "sgcc_sms_login") {
+    return busyCall(panel, "sgcc_auth", async () => {
+      const phone = String(d.account || "").trim();
+      if (fn === "sgcc_sms_send") {
+        const res = await panel._ws(WS.SGCC_SMS_SEND, { phone });
+        if (res && res.code_key) d.sgcc_sms = { code_key: res.code_key, business_type: res.business_type || "login" };
+        panel._toast(locStr.csg_send);
+      } else {
+        const meta = d.sgcc_sms || {};
+        const r = await panel._ws(WS.SGCC_SMS_LOGIN, {
+          phone,
+          code: String(d.sgcc_code || "").trim(),
+          code_key: String(meta.code_key || ""),
+          business_type: String(meta.business_type || ""),
+        });
+        if (r && r.sgcc) s.energy = r.sgcc;
+        delete d.sgcc_code;
+        delete d.sgcc_sms;
+        panel._toast(panel.t.saved);
+      }
+    });
+  }
   if (fn === "csg_qr_start" || fn === "csg_qr_poll" || fn === "csg_sms_send" || fn === "csg_sms_login") {
     return busyCall(panel, "csg_auth", async () => {
       if (fn === "csg_qr_start") {
@@ -524,7 +574,7 @@ export async function handleAction({ fn, ds, panel, WS }) {
   }
   if (fn === "sync") {
     return busyCall(panel, "sgcc_sync", async () => {
-      if (d.account || d.password || d.auth_token) {
+      if (d.account || d.password || d.auth_token || d.sgcc_session) {
         await _saveConfig(panel, WS, d, cur);
       }
       try {

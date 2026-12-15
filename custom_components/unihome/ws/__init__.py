@@ -37,7 +37,7 @@ from .ecosystems import (
     ws_csg_sms_login, ws_csg_sms_send, ws_ecosystem_action, ws_ecosystem_curate_apply,
     ws_ecosystem_curate_plan, ws_ecosystem_curate_rollback, ws_ecosystems, ws_esphome_action,
     ws_expose_apply, ws_haier_probe, ws_haier_save, ws_homekit_action, ws_room_mapping_get,
-    ws_room_mapping_set, ws_sgcc_save, ws_sgcc_status, ws_sgcc_sync,
+    ws_room_mapping_set, ws_sgcc_save, ws_sgcc_sms_login, ws_sgcc_sms_send, ws_sgcc_status, ws_sgcc_sync,
 )
 from .migration import (
     ws_migration_apply, ws_migration_backup, ws_migration_backups, ws_migration_delete,
@@ -121,6 +121,8 @@ __all__ = [
     "ws_settings_get",
     "ws_settings_set",
     "ws_sgcc_save",
+    "ws_sgcc_sms_login",
+    "ws_sgcc_sms_send",
     "ws_sgcc_status",
     "ws_sgcc_sync",
     "ws_spec_refresh",

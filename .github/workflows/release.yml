@@ -83,11 +83,13 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip cargo-zigbuild ziglang
 
-      - name: Build release abi3 library
-        working-directory: rust/unihome_core
+      - name: Build release abi3 library & PEP 427 wheel
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          TAG: ${{ github.ref_name }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
+          pushd rust/unihome_core >/dev/null
           if [ "${{ matrix.use_zig }}" = "true" ]; then
             export PYO3_NO_PYTHON=1
             cargo zigbuild --locked --release --target "${{ matrix.zig_target }}"
@@ -95,15 +97,22 @@ jobs:
             export PYO3_PYTHON="$(which python3)"
             cargo build --locked --release --target "${{ matrix.rust_target }}"
           fi
-          mkdir -p ../../_dist_native
+          mkdir -p ../../_dist_native ../../_dist_wheels
           cp "target/${{ matrix.rust_target }}/release/libunihome_core.${{ matrix.ext }}" "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          popd >/dev/null
           if [ "${{ runner.os }}" = "macOS" ]; then
-            strip -x "../../_dist_native/${{ matrix.tag }}.abi3.so"
+            strip -x "_dist_native/${{ matrix.tag }}.abi3.so"
           fi
-          chmod 755 "../../_dist_native/${{ matrix.tag }}.abi3.so"
-          ls -lh "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          chmod 755 "_dist_native/${{ matrix.tag }}.abi3.so"
+          ls -lh "_dist_native/${{ matrix.tag }}.abi3.so"
+          python3 scripts/build_native_wheel.py \
+            --so "_dist_native/${{ matrix.tag }}.abi3.so" \
+            --arch-tag "${{ matrix.tag }}" \
+            --version "${TAG#v}" \
+            --out-dir "_dist_wheels"
+          ls -lh _dist_wheels/*.whl
 
-      - name: Smoke test linux_x86_64_gnu .abi3.so
+      - name: Smoke test linux_x86_64_gnu .abi3.so & wheel
         if: matrix.tag == 'linux_x86_64_gnu'
         run: |
           python3 -c '
@@ -118,14 +127,18 @@ jobs:
           assert m.BleMeshEngine(256).stats()["capacity"] >= 256
           print("GNU smoke ok:", m.SMARTHOME_CORE_VERSION, m.CORE_BUILD_INFO)
           '
+          pip install --no-deps --target /tmp/whl_test _dist_wheels/*.whl
+          PYTHONPATH=/tmp/whl_test python3 -c 'import unihome_core as m; assert m.BACKEND == "rust-native-abi3"; print("GNU wheel ok:", m.SMARTHOME_CORE_VERSION)'
 
-      - name: Smoke test linux_x86_64_musl .abi3.so in Alpine 3.20
+      - name: Smoke test linux_x86_64_musl .abi3.so & wheel in Alpine 3.20
         if: matrix.tag == 'linux_x86_64_musl'
         run: |
-          docker run --rm -v "$PWD/_dist_native:/native:ro" alpine:3.20 sh -c '
-            apk add --no-cache python3 libgcc >/dev/null
+          docker run --rm -v "$PWD/_dist_native:/native:ro" -v "$PWD/_dist_wheels:/wheels:ro" alpine:3.20 sh -c '
+            apk add --no-cache python3 py3-pip libgcc >/dev/null
             ldd /native/linux_x86_64_musl.abi3.so || true
             python3 -c "import importlib.machinery, importlib.util; so = \"/native/linux_x86_64_musl.abi3.so\"; loader = importlib.machinery.ExtensionFileLoader(\"unihome_core\", so); spec = importlib.util.spec_from_file_location(\"unihome_core\", so, loader=loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); assert m.BACKEND == \"rust-native-abi3\"; assert m.CatalogEngine().stats()[\"total_entries\"] > 10000; assert m.BleMeshEngine(256).stats()[\"capacity\"] >= 256; print(\"MUSL smoke ok:\", m.SMARTHOME_CORE_VERSION, m.CORE_BUILD_INFO)"
+            pip install --break-system-packages --no-deps --target /tmp/whl_test /wheels/*.whl
+            PYTHONPATH=/tmp/whl_test python3 -c "import unihome_core as m; assert m.BACKEND == \"rust-native-abi3\"; print(\"MUSL wheel ok:\", m.SMARTHOME_CORE_VERSION)"
           '
 
       - name: Upload native binary artifact
@@ -135,8 +148,58 @@ jobs:
           path: _dist_native/${{ matrix.tag }}.abi3.so
           if-no-files-found: error
 
-  release:
+      - name: Upload per-arch wheel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: unihome-wheel-${{ matrix.tag }}
+          path: _dist_wheels/*.whl
+          if-no-files-found: error
+
+  publish-pypi:
     needs: build-native
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      published: ${{ steps.flag.outputs.published }}
+    steps:
+      - name: Download all 6 wheel artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist-wheels
+          pattern: unihome-wheel-*
+          merge-multiple: true
+
+      - name: Check wheel metadata with twine
+        run: |
+          COUNT=$(find dist-wheels -maxdepth 1 -name '*.whl' | wc -l)
+          echo "Wheel count: ${COUNT}"
+          test "${COUNT}" -eq 6
+          pip install --quiet twine
+          twine check dist-wheels/*.whl
+
+      - name: Publish unihome-core wheels to PyPI
+        id: pypi
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+      - name: Record PyPI publication status
+        id: flag
+        run: |
+          if [ "${{ steps.pypi.outcome }}" = "success" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::PyPI publish did not succeed (configure PyPI Trusted Publishing for elvin-li/unihome release.yml or set PYPI_API_TOKEN); falling back to universal unihome.zip"
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: [build-native, publish-pypi]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -146,6 +209,13 @@ jobs:
         with:
           path: custom_components/unihome/_native
           pattern: unihome-native-*
+          merge-multiple: true
+
+      - name: Download all 6 wheel artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist/wheels
+          pattern: unihome-wheel-*
           merge-multiple: true
 
       - name: Verify native artifacts
@@ -170,11 +240,17 @@ jobs:
       - name: Build zip, checksums, and release notes
         env:
           TAG: ${{ github.ref_name }}
+          PYPI_PUBLISHED: ${{ needs.publish-pypi.outputs.published }}
         run: |
           mkdir -p dist
-          python scripts/build_release_zip.py --tag "$TAG" --split-dir dist
+          WHEEL_REQ="unihome-core==${TAG#v}"
+          if [ "${PYPI_PUBLISHED}" = "true" ]; then
+            python scripts/build_release_zip.py --tag "$TAG" --split-dir dist --slim-universal --wheel-req "${WHEEL_REQ}"
+          else
+            python scripts/build_release_zip.py --tag "$TAG" --split-dir dist
+          fi
           python -c '
-          import pathlib, zipfile
+          import json, os, pathlib, zipfile
 
           expected = {
               "linux_x86_64_musl": "unihome-linux-x86_64-musl.zip",
@@ -185,36 +261,52 @@ jobs:
               "darwin_arm64": "unihome-darwin-arm64.zip",
           }
           expected_bins = {f"_native/{tag}.abi3.so" for tag in expected}
+          slim = os.environ.get("PYPI_PUBLISHED") == "true"
+          wheel_req = f"unihome-core=={os.environ[\"TAG\"].lstrip(\"v\")}"
 
           with zipfile.ZipFile("dist/unihome.zip") as z:
               names = set(z.namelist())
-          missing = sorted(expected_bins - names)
-          assert not missing, f"missing native binaries in unihome.zip: {missing}"
+              manifest = json.loads(z.read("manifest.json"))
+          if slim:
+              assert not any(n.startswith("_native/") and n.endswith((".so", ".pyd")) for n in names), "slim unihome.zip must omit _native binaries"
+              assert wheel_req in manifest.get("requirements", []), f"missing {wheel_req} in slim manifest"
+          else:
+              missing = sorted(expected_bins - names)
+              assert not missing, f"missing native binaries in unihome.zip: {missing}"
 
           for tag, zip_name in expected.items():
               p = pathlib.Path("dist") / zip_name
               assert p.is_file(), f"missing split zip: {p}"
               with zipfile.ZipFile(p) as z:
                   natives = sorted(n for n in z.namelist() if n.startswith("_native/") and n.endswith((".so", ".pyd")))
+                  split_manifest = json.loads(z.read("manifest.json"))
               assert natives == [f"_native/{tag}.abi3.so"], f"{zip_name} natives mismatch: {natives}"
-          print(f"Verified universal zip + {len(expected)} per-arch split zips")
+              assert wheel_req not in split_manifest.get("requirements", []), f"{zip_name} must remain offline without wheel req"
+          print(f"Verified marketplace zip (slim={slim}) + {len(expected)} per-arch split zips")
           '
           (cd custom_components/unihome/_native && sha256sum *.abi3.so) > dist/SHA256SUMS.txt
+          (cd dist/wheels && sha256sum *.whl) >> dist/SHA256SUMS.txt
           (cd dist && sha256sum *.zip) >> dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
-          ls -lh dist/*.zip
+          ls -lh dist/*.zip dist/wheels/*.whl
           python scripts/changelog_section.py "${TAG#v}" > dist/notes.md
           python -c '
-          import pathlib
+          import os, pathlib
 
+          slim = os.environ.get("PYPI_PUBLISHED") == "true"
+          univ_note = (
+              "Slim pure-Python bundle; HA installs matching single-arch `unihome-core` PyPI wheel automatically"
+              if slim
+              else "All 6 `_native/*.abi3.so` binaries"
+          )
           rows = [
-              ("unihome.zip", "Universal (HACS / Marketplace)", "All 6 `_native/*.abi3.so` binaries"),
-              ("unihome-linux-x86_64-musl.zip", "Linux x86_64 (HAOS / Alpine Docker)", "Single-arch slim package"),
-              ("unihome-linux-aarch64-musl.zip", "Linux ARM64 (HAOS RPi4/5 / Alpine Docker)", "Single-arch slim package"),
-              ("unihome-linux-armv7l-musl.zip", "Linux ARMv7 (HAOS / Alpine ARMv7)", "Single-arch slim package"),
-              ("unihome-linux-x86_64-gnu.zip", "Linux x86_64 (Debian / Ubuntu / venv)", "Single-arch slim package"),
-              ("unihome-linux-aarch64-gnu.zip", "Linux ARM64 (Debian / Ubuntu / venv)", "Single-arch slim package"),
-              ("unihome-darwin-arm64.zip", "macOS Apple Silicon (arm64)", "Single-arch slim package"),
+              ("unihome.zip", "HACS / Marketplace", univ_note),
+              ("unihome-linux-x86_64-musl.zip", "Linux x86_64 (HAOS / Alpine Docker)", "Offline single-arch package"),
+              ("unihome-linux-aarch64-musl.zip", "Linux ARM64 (HAOS RPi4/5 / Alpine Docker)", "Offline single-arch package"),
+              ("unihome-linux-armv7l-musl.zip", "Linux ARMv7 (HAOS / Alpine ARMv7)", "Offline single-arch package"),
+              ("unihome-linux-x86_64-gnu.zip", "Linux x86_64 (Debian / Ubuntu / venv)", "Offline single-arch package"),
+              ("unihome-linux-aarch64-gnu.zip", "Linux ARM64 (Debian / Ubuntu / venv)", "Offline single-arch package"),
+              ("unihome-darwin-arm64.zip", "macOS Apple Silicon (arm64)", "Offline single-arch package"),
           ]
           lines = [
               "",
@@ -236,10 +328,10 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.zip dist/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" dist/*.zip dist/wheels/*.whl dist/SHA256SUMS.txt --clobber
             gh release edit "$TAG" --notes-file dist/notes.md
           else
-            gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt \
+            gh release create "$TAG" dist/*.zip dist/wheels/*.whl dist/SHA256SUMS.txt \
               --title "UniHome $TAG" \
               --notes-file dist/notes.md \
               --verify-tag

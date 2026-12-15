@@ -273,3 +273,79 @@ def test_split_per_arch_zips_and_native_filtering(build, tmp_path, monkeypatch):
 
     with pytest.raises(FileNotFoundError):
         build.build(tag, tmp_path / "missing.zip", native_tags=("missing_arch",))
+
+    # Slim Marketplace zip omits all _native binaries and adds PyPI wheel req, while split zips stay self-contained
+    slim_dir = tmp_path / "slim_dist"
+    wheel_req = f"unihome-core=={build.manifest_version()}"
+    slim_outs = build.build_split_releases(tag, slim_dir, slim_universal=True, wheel_requirement=wheel_req)
+    assert [p.name for p in slim_outs] == [
+        "unihome.zip",
+        "unihome-darwin-arm64.zip",
+        "unihome-linux-x86_64-musl.zip",
+    ]
+    with zipfile.ZipFile(slim_dir / "unihome.zip") as z:
+        assert [n for n in z.namelist() if n.startswith("_native/")] == []
+        slim_manifest = json.loads(z.read("manifest.json"))
+        assert wheel_req in slim_manifest["requirements"]
+    with zipfile.ZipFile(slim_dir / "unihome-darwin-arm64.zip") as z:
+        assert [n for n in z.namelist() if n.startswith("_native/")] == ["_native/darwin_arm64.abi3.so"]
+        split_manifest = json.loads(z.read("manifest.json"))
+        assert wheel_req not in split_manifest["requirements"]
+
+
+def test_build_native_wheel_and_import_isolated(tmp_path):
+    import base64
+    import hashlib
+    import os
+    import subprocess
+
+    wheel_mod = _load("build_native_wheel")
+    so_path = ROOT / "custom_components" / "unihome" / "_native" / "darwin_arm64.abi3.so"
+    if not so_path.is_file():
+        pytest.skip("darwin_arm64.abi3.so not present")
+
+    ver = json.loads(MANIFEST.read_text(encoding="utf-8"))["version"]
+    whl_path = wheel_mod.build_wheel(so_path, "darwin_arm64", ver, tmp_path / "wheels")
+    assert whl_path.name == f"unihome_core-{ver}-cp312-abi3-macosx_11_0_arm64.whl"
+
+    site_dir = tmp_path / "site"
+    with zipfile.ZipFile(whl_path) as zf:
+        names = set(zf.namelist())
+        assert "unihome_core.abi3.so" in names
+        dist_info = f"unihome_core-{ver}.dist-info"
+        assert f"{dist_info}/METADATA" in names
+        assert f"{dist_info}/WHEEL" in names
+        assert f"{dist_info}/RECORD" in names
+
+        record_text = zf.read(f"{dist_info}/RECORD").decode("utf-8")
+        for line in record_text.strip().splitlines():
+            fname, digest, size = line.split(",")
+            if fname == f"{dist_info}/RECORD":
+                assert digest == "" and size == ""
+                continue
+            blob = zf.read(fname)
+            expected = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(blob).digest()).rstrip(b"=").decode("ascii")
+            assert digest == expected
+            assert int(size) == len(blob)
+
+        zf.extractall(site_dir)
+
+    empty_native = tmp_path / "empty_native"
+    empty_native.mkdir()
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(ROOT)!r}); "
+        f"sys.path.insert(0, {str(site_dir)!r}); "
+        "from unihome.core import native; "
+        "native.reset_native_cache(); "
+        "m = native.get_native_core(); "
+        "assert m.BACKEND == 'rust-native-abi3'; "
+        "assert m.CatalogEngine().stats()['total_entries'] > 10000; "
+        "assert m.BleMeshEngine(256).stats()['capacity'] >= 256; "
+        "assert len(m.sm3_hex(b'abc')) == 64; "
+    )
+    env = dict(os.environ)
+    env["UNIHOME_NATIVE_DIR"] = str(empty_native)
+    proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+

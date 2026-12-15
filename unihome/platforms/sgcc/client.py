@@ -51,8 +51,9 @@ USER_AGENT = (
 
 BEARER_SAFETY_S = 300
 GAP_RANGE_S = (0.3, 0.6)
-TOKEN_REUSE_S = 6 * 3600
+TOKEN_REUSE_S = 14 * 86400
 OK_CODES = ("1", "0000", "000000")
+CAPTCHA_CODES = ("RK1003", "RK007", "RK008")
 
 Transport = Callable[[str, str, dict[str, str], bytes | None], tuple[int, str]]
 
@@ -266,6 +267,13 @@ def classify_login_failure(plain: dict[str, Any]) -> ApiError:
     result_code = str(srv.get("resultCode") or "")
     if code in ("11401", "RK001") or "RK001" in text:
         return ApiRateLimited(f"RK001 daily limit reached: {text}", code)
+    if code in CAPTCHA_CODES or any(tok in text for tok in CAPTCHA_CODES):
+        tag = code if code in CAPTCHA_CODES else next((tok for tok in CAPTCHA_CODES if tok in text), "RK1003")
+        return ApiNeedsHuman(
+            f"human verification required ({tag}): 95598 requested graphic/slider verification (not a network timeout); "
+            "log in on www.95598.cn in your browser and import session",
+            tag,
+        )
     if result_code == "4006" or any(
         tok in text
         for tok in ("新设备", "短信", "验证码", "滑块", "图形", "风险", "风控", "锁定", "冻结", "账号安全", "账号异常")
@@ -293,6 +301,162 @@ def clear_bad_password_cache(state_path: Path | str) -> bool:
     data["badDigestMark"] = ""
     atomic_write_json(target, data, indent=None, separators=(",", ":"))
     return True
+
+
+def parse_imported_session(
+    raw_session: str = "",
+    *,
+    token: str = "",
+    key_code: str = "",
+    public_key: str = "",
+    account: str = "",
+) -> dict[str, Any]:
+    """Parse browser-exported 95598 session credentials into normalized fields."""
+    tok = str(token or "").strip()
+    kcode = str(key_code or "").strip()
+    pubkey = str(public_key or "").strip()
+    acct = str(account or "").strip()
+    access_tok = ""
+    bearer_deadline = 0.0
+    user_info: dict[str, Any] = {}
+
+    raw = str(raw_session or "").strip()
+    if raw:
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+            except ValueError as err:
+                raise ValueError("SGCC session requires both token and keyCode (keyCode >= 16 chars)") from err
+            if not isinstance(parsed, dict):
+                raise ValueError("SGCC session requires both token and keyCode (keyCode >= 16 chars)")
+            tok = str(parsed.get("token") or parsed.get("rsi") or tok).strip()
+            kcode = str(parsed.get("keyCode") or parsed.get("key_code") or kcode).strip()
+            pubkey = str(parsed.get("publicKey") or parsed.get("public_key") or pubkey).strip()
+            access_tok = str(parsed.get("accessToken") or parsed.get("access_token") or "").strip()
+            try:
+                bearer_deadline = float(parsed.get("bearerDeadline") or parsed.get("bearer_deadline") or 0.0)
+            except (TypeError, ValueError):
+                bearer_deadline = 0.0
+            raw_info = parsed.get("userInfo") if "userInfo" in parsed else parsed.get("user_info")
+            if isinstance(raw_info, dict):
+                user_info = dict(raw_info)
+            acct = str(
+                acct
+                or parsed.get("account")
+                or parsed.get("loginAccount")
+                or user_info.get("loginAccount")
+                or ""
+            ).strip()
+        elif ";" in raw and "=" in raw:
+            kv: dict[str, str] = {}
+            for seg in raw.split(";"):
+                if "=" in seg:
+                    k, v = seg.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            tok = str(kv.get("token") or kv.get("rsi") or tok).strip()
+            kcode = str(kv.get("keyCode") or kv.get("key_code") or kcode).strip()
+            pubkey = str(kv.get("publicKey") or kv.get("public_key") or pubkey).strip()
+            acct = str(acct or kv.get("account") or kv.get("loginAccount") or "").strip()
+        elif ":" in raw:
+            left, right = raw.split(":", 1)
+            tok = tok or left.strip()
+            kcode = kcode or right.strip()
+        else:
+            parts = raw.split()
+            if len(parts) >= 2:
+                tok = tok or parts[0].strip()
+                kcode = kcode or parts[1].strip()
+
+    if len(tok) < 8 or len(kcode) < 16:
+        raise ValueError("SGCC session requires both token and keyCode (keyCode >= 16 chars)")
+
+    return {
+        "token": tok,
+        "key_code": kcode,
+        "public_key": pubkey,
+        "account": acct,
+        "access_token": access_tok,
+        "bearer_deadline": bearer_deadline,
+        "user_info": user_info,
+    }
+
+
+def import_session_state(
+    state_path: Path | str,
+    *,
+    account: str = "",
+    raw_session: str = "",
+    token: str = "",
+    key_code: str = "",
+    public_key: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Validate and persist a browser-verified 95598 session into *state_path*."""
+    parsed = parse_imported_session(
+        raw_session,
+        token=token,
+        key_code=key_code,
+        public_key=public_key,
+        account=account,
+    )
+    target = Path(state_path)
+    existing: dict[str, Any] = {}
+    try:
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing = loaded
+    except (OSError, ValueError):
+        pass
+
+    ts = float(time.time() if now is None else now)
+    eff_account = str(account or parsed["account"] or existing.get("account") or "").strip()
+    eff_pubkey = str(parsed["public_key"] or existing.get("publicKey") or SERVER_PUBLIC_KEY).strip()
+    eff_info = parsed["user_info"] or (existing.get("userInfo") if isinstance(existing.get("userInfo"), dict) else {})
+    data = {
+        "account": eff_account,
+        "keyCode": parsed["key_code"],
+        "publicKey": eff_pubkey or SERVER_PUBLIC_KEY,
+        "token": parsed["token"],
+        "userInfo": eff_info,
+        "accessToken": parsed["access_token"],
+        "bearerDeadline": float(parsed["bearer_deadline"] or 0.0),
+        "cooldownUntil": 0.0,
+        "badDigestMark": "",
+        "tokenAt": ts,
+        "savedAt": int(ts),
+    }
+    atomic_write_json(target, data, indent=None, separators=(",", ":"))
+    return {"imported": True, "has_session": True, "token_at": ts}
+
+
+def has_reusable_session(
+    state_path: Path | str,
+    *,
+    account: str = "",
+    now: float | None = None,
+) -> bool:
+    """Return True if *state_path* contains a reusable imported/persisted 95598 session."""
+    target = Path(state_path)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    tok = str(data.get("token") or "").strip()
+    kcode = str(data.get("keyCode") or "").strip()
+    if len(tok) < 8 or len(kcode) < 16:
+        return False
+    saved_acct = str(data.get("account") or "").strip()
+    want_acct = str(account or "").strip()
+    if want_acct and saved_acct and saved_acct != want_acct:
+        return False
+    try:
+        token_at = float(data.get("tokenAt") or 0.0)
+    except (TypeError, ValueError):
+        token_at = 0.0
+    ts = float(time.time() if now is None else now)
+    return not token_at or (ts - token_at) < TOKEN_REUSE_S
 
 
 def session_dead(plain: dict[str, Any]) -> bool:
@@ -457,7 +621,10 @@ class SGCCApi:
             data = json.loads(self._state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        if not isinstance(data, dict) or data.get("account") != self.account:
+        if not isinstance(data, dict):
+            return
+        saved_acct = str(data.get("account") or "")
+        if saved_acct and self.account and saved_acct != self.account:
             return
         self.key_code = str(data.get("keyCode") or "")
         self.public_key = str(data.get("publicKey") or "") or SERVER_PUBLIC_KEY

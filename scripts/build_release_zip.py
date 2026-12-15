@@ -1021,13 +1021,13 @@ def manifest_version() -> str:
     return json.loads((INTEGRATION / "manifest.json").read_text(encoding="utf-8"))["version"]
 
 
-def stamped_manifest(tag: str) -> str:
+def stamped_manifest(tag: str, *, extra_requirements: tuple[str, ...] = ()) -> str:
     manifest = json.loads((INTEGRATION / "manifest.json").read_text(encoding="utf-8"))
     if tag != f"v{manifest['version']}":
         raise SystemExit(f"tag {tag} does not match manifest version v{manifest['version']}")
     reqs = list(manifest.get("requirements", []))
-    for dep in CORE_REQUIREMENTS:
-        if dep not in reqs:
+    for dep in (*CORE_REQUIREMENTS, *extra_requirements):
+        if dep and dep not in reqs:
             reqs.append(dep)
     manifest["requirements"] = reqs
     return json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
@@ -1202,8 +1202,14 @@ def _write_zip_from_transformed(out: Path, items: list[tuple[str, bytes, int]]) 
     return out
 
 
-def build(tag: str, out: Path, *, native_tags: tuple[str, ...] | None = None) -> Path:
-    manifest = stamped_manifest(tag)
+def build(
+    tag: str,
+    out: Path,
+    *,
+    native_tags: tuple[str, ...] | None = None,
+    extra_requirements: tuple[str, ...] = (),
+) -> Path:
+    manifest = stamped_manifest(tag, extra_requirements=extra_requirements)
     entries = _entries(native_tags=native_tags)
     locale_keys = _locale_key_tables()
     transformed = [_transform_entry(p, name, manifest, locale_keys) for p, name in entries]
@@ -1215,8 +1221,10 @@ def build_split_releases(
     out_dir: Path,
     *,
     include_universal: bool = True,
+    slim_universal: bool = False,
+    wheel_requirement: str | None = None,
 ) -> list[Path]:
-    """Build universal `unihome.zip` and one slim per-arch zip per staged native binary."""
+    """Build Marketplace `unihome.zip` and one offline per-arch zip per staged native binary."""
     manifest = stamped_manifest(tag)
     entries = _entries()
     locale_keys = _locale_key_tables()
@@ -1224,7 +1232,23 @@ def build_split_releases(
 
     outputs: list[Path] = []
     if include_universal:
-        outputs.append(_write_zip_from_transformed(out_dir / "unihome.zip", transformed))
+        if slim_universal:
+            univ_manifest = stamped_manifest(
+                tag,
+                extra_requirements=(wheel_requirement,) if wheel_requirement else (),
+            ).encode("utf-8")
+            univ_items = [
+                (
+                    arcname,
+                    univ_manifest if arcname == "manifest.json" else data,
+                    ctype,
+                )
+                for arcname, data, ctype in transformed
+                if not _is_native_binary_arcname(arcname)
+            ]
+            outputs.append(_write_zip_from_transformed(out_dir / "unihome.zip", univ_items))
+        else:
+            outputs.append(_write_zip_from_transformed(out_dir / "unihome.zip", transformed))
 
     tags = sorted(
         {
@@ -1268,9 +1292,24 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="directory for universal unihome.zip plus per-arch split zips",
     )
+    ap.add_argument(
+        "--slim-universal",
+        action="store_true",
+        help="omit bundled _native/*.abi3.so from unihome.zip (pairs with --wheel-req)",
+    )
+    ap.add_argument(
+        "--wheel-req",
+        default="",
+        help="PEP 508 requirement added to unihome.zip manifest.json when --slim-universal is set",
+    )
     args = ap.parse_args(argv)
     if args.split_dir is not None:
-        outs = build_split_releases(args.tag, args.split_dir)
+        outs = build_split_releases(
+            args.tag,
+            args.split_dir,
+            slim_universal=args.slim_universal,
+            wheel_requirement=args.wheel_req.strip() or None,
+        )
         for out in outs:
             print(f"{out} ({out.stat().st_size} bytes)")
         return 0

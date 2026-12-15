@@ -1535,6 +1535,7 @@ async def ws_sgcc_status(hass: HomeAssistant, connection: Any, msg: dict, rt: An
     vol.Optional("account", default=""): str,
     vol.Optional("password", default=""): str,
     vol.Optional("keep_password", default=False): bool,
+    vol.Optional("sgcc_session", default=""): str,
     vol.Optional("auth_token", default=""): str,
     vol.Optional("keep_token", default=False): bool,
     vol.Optional("tariff_override", default=""): str,
@@ -1549,6 +1550,7 @@ async def ws_sgcc_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
         provider = "sgcc"
     acct = str(msg.get("account") or "").strip() or str(stored.get("account") or "")
     pwd = _resolve_masked_secret(msg.get("password"), stored.get("password"), keep=bool(msg.get("keep_password")))
+    raw_sgcc_session = str(msg.get("sgcc_session") or "").strip()
     tok = _resolve_masked_secret(
         msg.get("auth_token"),
         stored.get("auth_token"),
@@ -1579,8 +1581,12 @@ async def ws_sgcc_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
     try:
         explicit_pwd = bool(str(msg.get("password") or ""))
         creds_changed = acct != stored.get("account") or pwd != stored.get("password")
+        if raw_sgcc_session:
+            await rt.sgcc.async_import_sgcc_session(raw_sgcc_session, account=acct)
         if saved != stored:
             update_entry_options(hass, rt.entry, sgcc=saved)
+            rt.sgcc.start()
+        elif raw_sgcc_session and saved["enabled"]:
             rt.sgcc.start()
         if explicit_pwd or creds_changed:
             await rt.sgcc.async_clear_bad_password_cache()
@@ -1680,7 +1686,50 @@ async def ws_csg_sms_login(hass: HomeAssistant, connection: Any, msg: dict, rt: 
     connection.send_result(msg["id"], {"ok": True, "sgcc": status})
 
 
-CSG_COMMANDS = (ws_csg_qr_start, ws_csg_qr_poll, ws_csg_sms_send, ws_csg_sms_login)
+@make_ws_cmd("unihome/sgcc_sms_send", {vol.Required("phone"): str}, pass_rt=True)
+async def ws_sgcc_sms_send(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Send 95598 native App SMS verification code."""
+    async def _work() -> dict[str, Any]:
+        res = await rt.sgcc.async_sgcc_sms_send(str(msg["phone"]))
+        return {"ok": True, **res}
+
+    await _answer(connection, msg, _work, ((Exception, "sgcc_auth_failed"),))
+
+
+@make_ws_cmd("unihome/sgcc_sms_login", {
+    vol.Required("phone"): str,
+    vol.Required("code"): str,
+    vol.Optional("code_key", default=""): str,
+    vol.Optional("business_type", default=""): str,
+}, pass_rt=True)
+async def ws_sgcc_sms_login(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Verify 95598 native App SMS OTP and persist session token."""
+    phone = str(msg["phone"]).strip()
+    try:
+        res = await rt.sgcc.async_sgcc_sms_login(
+            phone,
+            str(msg["code"]),
+            code_key=str(msg.get("code_key") or ""),
+            business_type=str(msg.get("business_type") or ""),
+        )
+    except Exception as err:
+        connection.send_error(msg["id"], "sgcc_auth_failed", str(err))
+        return
+    try:
+        stored = dict(rt.option("sgcc") or {})
+        stored["provider"] = "sgcc"
+        if phone:
+            stored["account"] = phone
+        update_entry_options(hass, rt.entry, sgcc=stored)
+        rt.sgcc.start()
+        status = await rt.sgcc.async_status_payload()
+    except Exception as err:
+        _fail(connection, msg, err)
+        return
+    connection.send_result(msg["id"], {"ok": True, "sgcc": status, **res})
+
+
+CSG_COMMANDS = (ws_csg_qr_start, ws_csg_qr_poll, ws_csg_sms_send, ws_csg_sms_login, ws_sgcc_sms_send, ws_sgcc_sms_login)
 
 
 @make_ws_cmd("unihome/bridge_overview", pass_rt=True)

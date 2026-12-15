@@ -7,8 +7,9 @@ from typing import Any
 from unihome.platforms._lan_common import expand_exports
 
 _EXPORTS = expand_exports({
+    ".app_client": ("SGCCAppApi", "has_valid_app_session"),
     ".budget": ("DEFAULT_BUDGET", "budget_status", "consume", "load_state", "save_state", "try_consume"),
-    ".client": ("ApiAuthError", "ApiError", "ApiNeedsHuman", "ApiRateLimited", "ApiSessionDead", "SGCCApi", "classify_login_failure", "decrypt_response", "parse_account_meta", "parse_balance", "parse_daily_rows", "parse_month_rows", "password_digest", "session_dead"),
+    ".client": ("ApiAuthError", "ApiError", "ApiNeedsHuman", "ApiRateLimited", "ApiSessionDead", "CAPTCHA_CODES", "SGCCApi", "classify_login_failure", "decrypt_response", "has_reusable_session", "import_session_state", "parse_account_meta", "parse_balance", "parse_daily_rows", "parse_imported_session", "parse_month_rows", "password_digest", "session_dead"),
     ".csg_client": ("CSGApi",),
     ".statistics": ("COST_UNIT", "ENERGY_UNIT", "MEAN_TYPE_NONE", "STAT_SOURCE", "UNIT_CLASS_ENERGY", "UNIT_CLASS_NONE", "active_periods", "build_all_account_statistics", "build_daily_cost_statistics", "build_usage_statistics", "display_tag", "slug_user"),
     ".store": ("SgccStore",),
@@ -23,7 +24,9 @@ def __getattr__(name: str) -> Any:
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     sub = target[0]
-    if sub == ".budget":
+    if sub == ".app_client":
+        from . import app_client as mod
+    elif sub == ".budget":
         from . import budget as mod
     elif sub == ".client":
         from . import client as mod

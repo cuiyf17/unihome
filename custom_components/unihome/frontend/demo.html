@@ -500,6 +500,8 @@ const HANDLERS = {
   }),
   "unihome/sgcc_save": (m) => ({ ok: true, sgcc: { enabled: !!m.enabled, account_masked: "***0000", has_password: !!m.password, tariff_override: m.tariff_override || "", daily_budget: { date: "2026-12-01", used: 0, budget: 2, remaining: 2 }, fresh_hours: m.fresh_hours || 8, cooldown_active: false, last_sync_at: 0, last_error: "", browser_fallback_note: "external", accounts: [] } }),
   "unihome/sgcc_sync": () => ({ skipped: false, accounts: 0, imported_series: 0, status: { enabled: true, provider: "sgcc", account_masked: "***0000", has_password: true, has_token: false, tariff_override: "", daily_budget: { date: "2026-12-01", used: 1, budget: 2, remaining: 1 }, fresh_hours: 8, cooldown_active: false, last_sync_at: 1700000000, last_error: "", browser_fallback_note: "external", accounts: [] } }),
+  "unihome/sgcc_sms_send": () => ({ ok: true, code_key: "demo-code-key", business_type: "login" }),
+  "unihome/sgcc_sms_login": () => ({ ok: true, sgcc: { enabled: true, provider: "sgcc", account_masked: "***0000", has_sgcc_app_session: true, sgcc_channel: "app_sms", daily_budget: { date: "2026-12-01", used: 0, budget: 2, remaining: 2 }, accounts: [] } }),
   "unihome/csg_qr_start": () => ({ login_id: "demo-csg-login", qr_url: "https://95598.csg.cn/qr/demo" }),
   "unihome/csg_qr_poll": () => ({ done: true, sgcc: { enabled: true, provider: "csg", has_token: true, daily_budget: { date: "2026-12-01", used: 0, budget: 2, remaining: 2 }, accounts: [] } }),
   "unihome/csg_sms_send": () => ({ ok: true }),

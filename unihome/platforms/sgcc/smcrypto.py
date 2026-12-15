@@ -275,3 +275,58 @@ def sm2_public_from_private(private_key: int) -> str:
 def random_key(length: int = 32) -> str:
     """Generate lowercase hex session key."""
     return "".join(secrets.choice("0123456789abcdef") for _ in range(length))
+
+
+def random_alnum(length: int = 34) -> str:
+    """Generate alphanumeric session key matching the 95598 native App envelope."""
+    alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def sm2_encrypt_app(text: str, public_key: str) -> str:
+    """Encrypt ASCII *text* for the native App envelope as ``04 || C1C3C2`` lowercase hex."""
+    return "04" + sm2_encrypt_raw(text.encode("ascii"), public_key).hex()
+
+
+def sm2_decrypt_app(cipher_hex: str, private_key_hex: str) -> str:
+    """Decrypt ``[04] || C1C3C2`` hex *respKey* with the native App private scalar."""
+    wire = (cipher_hex or "").strip()
+    if wire.lower().startswith("04"):
+        wire = wire[2:]
+    raw = bytes.fromhex(wire)
+    if len(raw) < 96:
+        raise ValueError("invalid SM2 app ciphertext length")
+    return sm2_decrypt_raw(raw, int(private_key_hex, 16)).decode("ascii")
+
+
+def _app_sm4_key(key: str) -> bytes:
+    raw = key.encode("ascii")
+    if len(raw) < 16:
+        raise ValueError(f"SM4 app key too short: {len(raw)} bytes")
+    return raw[:16]
+
+
+def sm4_ecb_encrypt_hex(plain: str | bytes, key: str) -> str:
+    """Encrypt *plain* with SM4-ECB + PKCS7 and return lowercase hex (native App envelope)."""
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    raw = plain.encode("utf-8") if isinstance(plain, str) else bytes(plain)
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(raw) + padder.finalize()
+    enc = Cipher(algorithms.SM4(_app_sm4_key(key)), modes.ECB()).encryptor()
+    return (enc.update(padded) + enc.finalize()).hex()
+
+
+def sm4_ecb_decrypt_hex(cipher_hex: str, key: str) -> bytes:
+    """Decrypt lowercase/uppercase hex SM4-ECB + PKCS7 payload (native App envelope)."""
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    ct = bytes.fromhex((cipher_hex or "").strip())
+    if not ct or len(ct) % 16 != 0:
+        raise ValueError(f"invalid SM4-ECB ciphertext length: {len(ct)}")
+    dec = Cipher(algorithms.SM4(_app_sm4_key(key)), modes.ECB()).decryptor()
+    padded = dec.update(ct) + dec.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return unpadder.update(padded) + unpadder.finalize()

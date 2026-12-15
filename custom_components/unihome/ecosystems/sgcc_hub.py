@@ -80,6 +80,7 @@ class SgccHub:
         self._store_obj: Any = None
         self._budget_path = self._dir / "budget.json"
         self._session_path = self._dir / "session.json"
+        self._sgcc_app_session_path = self._dir / "sgcc_app_session.json"
         self._csg_session_path = self._dir / "csg_session.json"
         self._api_factory = api_factory
         self._stats_importer = stats_importer
@@ -94,6 +95,8 @@ class SgccHub:
         self._published_stat_segments: dict[str, dict[str, str]] = {}
         self._stats_seeded = False
         self._csg_session_present: bool | None = None
+        self._sgcc_session_present: bool | None = None
+        self._sgcc_app_session_present: bool | None = None
         self._account_data_changed: bool = False
         self._tariff_cache: dict[tuple[Any, ...], Any] = {}
 
@@ -176,6 +179,8 @@ class SgccHub:
     def _has_credentials(self, cfg: dict[str, Any], *, require_password: bool = False) -> bool:
         if self._provider(cfg) == "csg":
             return bool(cfg.get("auth_token") or self._csg_session_present)
+        if self._sgcc_app_session_present or self._sgcc_session_present:
+            return True
         return bool(cfg.get("account") and (not require_password or cfg.get("password")))
 
     async def _async_has_credentials(self, cfg: dict[str, Any], *, require_password: bool = False) -> bool:
@@ -185,7 +190,27 @@ class SgccHub:
             if self._csg_session_present is None:
                 self._csg_session_present = bool(await self._run_blocking(self._csg_session_path.is_file))
             return bool(self._csg_session_present)
-        return bool(cfg.get("account") and (not require_password or cfg.get("password")))
+        if cfg.get("account") and (not require_password or cfg.get("password")):
+            return True
+        if self._sgcc_app_session_present is None:
+            from unihome.platforms.sgcc.app_client import has_valid_app_session
+
+            self._sgcc_app_session_present = bool(
+                await self._run_blocking(has_valid_app_session, self._sgcc_app_session_path)
+            )
+        if self._sgcc_app_session_present:
+            return True
+        if self._sgcc_session_present is None:
+            from unihome.platforms.sgcc.client import has_reusable_session
+
+            self._sgcc_session_present = bool(
+                await self._run_blocking(
+                    has_reusable_session,
+                    self._session_path,
+                    account=str(cfg.get("account") or ""),
+                )
+            )
+        return bool(self._sgcc_session_present)
 
     def start(self) -> None:
         """Start periodic background refresh if SGCC is enabled, or stop if disabled."""
@@ -193,7 +218,11 @@ class SgccHub:
         has_creds = (
             bool(cfg.get("auth_token") or self._csg_session_present is not False)
             if self._provider(cfg) == "csg"
-            else self._has_credentials(cfg)
+            else bool(
+                (cfg.get("account") and self._has_credentials(cfg))
+                or self._sgcc_app_session_present is not False
+                or self._sgcc_session_present is not False
+            )
         )
         if not cfg.get("enabled") or not has_creds:
             if self._task is not None:
@@ -280,6 +309,13 @@ class SgccHub:
                 state_path=self._csg_session_path,
                 login_gate=gate,
             )
+        from unihome.platforms.sgcc.app_client import SGCCAppApi, has_valid_app_session
+
+        if has_valid_app_session(self._sgcc_app_session_path):
+            return SGCCAppApi(
+                phone=str(cfg.get("account") or ""),
+                state_path=self._sgcc_app_session_path,
+            )
         from unihome.platforms.sgcc.client import SGCCApi
 
         return SGCCApi(
@@ -288,6 +324,37 @@ class SgccHub:
             state_path=self._session_path,
             login_gate=gate,
         )
+
+    def _make_sgcc_app_api(self, phone: str = "") -> Any:
+        from unihome.platforms.sgcc.app_client import SGCCAppApi
+
+        return SGCCAppApi(
+            phone=phone or str(self._cfg().get("account") or ""),
+            state_path=self._sgcc_app_session_path,
+        )
+
+    async def async_sgcc_sms_send(self, phone: str) -> dict[str, str]:
+        return await self._run_blocking(lambda: self._make_sgcc_app_api(phone).send_login_sms(phone))
+
+    async def async_sgcc_sms_login(
+        self,
+        phone: str,
+        code: str,
+        code_key: str = "",
+        business_type: str = "",
+    ) -> dict[str, Any]:
+        res = await self._run_blocking(
+            lambda: self._make_sgcc_app_api(phone).login_with_sms(
+                phone,
+                code,
+                code_key=code_key,
+                business_type=business_type,
+            )
+        )
+        self.cooldown_until = 0.0
+        self.last_error = ""
+        self._sgcc_app_session_present = True
+        return res
 
     def _make_csg_auth_api(self) -> Any:
         from unihome.platforms.sgcc.csg_client import CSGApi
@@ -312,6 +379,21 @@ class SgccHub:
         return await self._run_blocking(
             lambda: self._make_csg_auth_api().login_with_sms(phone, code, password)
         )
+
+    async def async_import_sgcc_session(self, raw_session: str = "", *, account: str = "") -> dict[str, Any]:
+        """Validate and store a browser-verified 95598 session, clearing cooldown locks."""
+        from unihome.platforms.sgcc.client import import_session_state
+
+        await self._run_blocking(
+            import_session_state,
+            self._session_path,
+            account=account,
+            raw_session=raw_session,
+        )
+        self.cooldown_until = 0.0
+        self.last_error = ""
+        self._sgcc_session_present = True
+        return await self.async_status_payload()
 
     async def async_clear_bad_password_cache(self) -> bool:
         """Clear cached SGCC bad-password mark so re-saved credentials can attempt login."""
@@ -794,13 +876,23 @@ class SgccHub:
                 "synced_at": rec["synced_at"],
             })
 
+        from unihome.platforms.sgcc.app_client import has_valid_app_session
+        from unihome.platforms.sgcc.client import has_reusable_session
+
         has_csg_sess = bool(cfg.get("auth_token") or self._csg_session_path.is_file())
         self._csg_session_present = bool(self._csg_session_present or has_csg_sess) if cfg.get("auth_token") else has_csg_sess
+        has_sgcc_app_sess = has_valid_app_session(self._sgcc_app_session_path)
+        self._sgcc_app_session_present = has_sgcc_app_sess
+        has_sgcc_sess = has_reusable_session(self._session_path, account=account)
+        self._sgcc_session_present = has_sgcc_sess
         return {
             "enabled": bool(cfg.get("enabled")),
             "provider": self._provider(cfg),
             "account_masked": masked_account,
             "has_password": bool(cfg.get("password")),
+            "has_sgcc_app_session": has_sgcc_app_sess,
+            "sgcc_channel": "app_sms" if has_sgcc_app_sess else "web",
+            "has_sgcc_session": has_sgcc_sess,
             "has_token": has_csg_sess,
             "tariff_override": override,
             "daily_budget": budget_status(self._budget_path, budget=budget),
