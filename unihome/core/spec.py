@@ -868,7 +868,7 @@ class SpecLoader:
         if urn:
             return urn
 
-        from unihome.core.customizes.catalog import bundled_model_urn, load_market_index
+        from unihome.core.customizes import catalog as _cat_mod
 
         if self._index_loaded_at is None and not self._index_disk_checked and self._dir is not None:
             async with self._index_lock:
@@ -887,10 +887,14 @@ class SpecLoader:
             urn = self._model_urn.get(model)
             if urn:
                 return urn
+        use_sync_rodata = (
+            _cat_mod.load_market_index.cache_info().currsize > 0
+            or _cat_mod.MARKET_INDEX_FILE == _cat_mod._DEFAULT_MARKET_INDEX_FILE
+        )
         urn = (
-            bundled_model_urn(model)
-            if load_market_index.cache_info().currsize
-            else await asyncio.to_thread(bundled_model_urn, model)
+            _cat_mod.bundled_model_urn(model)
+            if use_sync_rodata
+            else await asyncio.to_thread(_cat_mod.bundled_model_urn, model)
         )
         if urn:
             self._model_urn[model] = urn
@@ -1104,7 +1108,7 @@ class SpecLoader:
             raise
         except Exception as e:
             raise SpecError(f"fetch {urn!r} failed: {e}") from e
-        spec = self._parse(doc, urn=urn)
+        spec = await asyncio.to_thread(self._parse, doc, urn=urn)
         path = self._instance_path(urn)
         if path is not None:
             old_doc = await asyncio.to_thread(_read_json, path)
@@ -1130,7 +1134,7 @@ class SpecLoader:
             doc = await asyncio.to_thread(_read_json, path)
             if doc is not None:
                 try:
-                    return self._parse(doc, urn=urn)
+                    return await asyncio.to_thread(self._parse, doc, urn=urn)
                 except SpecError:
                     _LOG.warning("ignoring corrupt spec cache for %s", urn)
         if self._fetcher is None:
@@ -1141,7 +1145,7 @@ class SpecLoader:
             raise
         except Exception as e:
             raise SpecError(f"fetch {urn!r} failed: {e}") from e
-        spec = self._parse(doc, urn=urn)
+        spec = await asyncio.to_thread(self._parse, doc, urn=urn)
         if path is not None:
             await asyncio.to_thread(_write_json, path, doc)
         return spec

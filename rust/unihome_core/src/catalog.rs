@@ -11,7 +11,7 @@ fn global_catalog() -> PyResult<&'static CachedCatalog> {
     if let Some(c) = GLOBAL_CATALOG.get() {
         return Ok(c);
     }
-    let cat = CachedCatalog::with_limits(EMBEDDED_CATALOG, 32, DEFAULT_CACHE_MAX_BYTES)
+    let cat = CachedCatalog::with_limits(EMBEDDED_CATALOG, 64, DEFAULT_CACHE_MAX_BYTES)
         .map_err(|e| PyRuntimeError::new_err(format!("failed to load rodata catalog: {e}")))?;
     let _ = GLOBAL_CATALOG.set(cat);
     Ok(GLOBAL_CATALOG.get().expect("catalog initialized"))
@@ -30,20 +30,29 @@ impl CatalogEngine {
 
     pub fn get_json_bytes<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let cat = global_catalog()?;
-        let res = py
-            .allow_threads(|| cat.get_json_arc(key))
+        let res = cat
+            .get_json_arc(key)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(res.map(|arc| PyBytes::new_bound(py, &arc)))
     }
 
-    pub fn get_model_urn(&self, py: Python<'_>, model: &str) -> PyResult<Option<String>> {
+    pub fn get_model_urn(&self, _py: Python<'_>, model: &str) -> PyResult<Option<String>> {
         let cat = global_catalog()?;
         let key = format!("urn:{model}");
-        let res = py
-            .allow_threads(|| cat.get_json_bytes(&key))
+        let res = cat
+            .get_json_arc(&key)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         match res {
             Some(bytes) => {
+                if bytes.len() >= 2
+                    && bytes[0] == b'"'
+                    && bytes[bytes.len() - 1] == b'"'
+                    && !bytes[1..bytes.len() - 1].contains(&b'\\')
+                {
+                    let inner = std::str::from_utf8(&bytes[1..bytes.len() - 1])
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    return Ok(Some(inner.to_string()));
+                }
                 let s: String = serde_json::from_slice(&bytes)
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 Ok(Some(s))
@@ -109,9 +118,12 @@ impl CatalogEngine {
     }
 
     pub fn extract_entity_slots<'py>(&self, py: Python<'py>, spec_json: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let slots = py
-            .allow_threads(|| extract_entity_slot_specs(spec_json))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let slots = if spec_json.len() >= 4096 {
+            py.allow_threads(|| extract_entity_slot_specs(spec_json))
+        } else {
+            extract_entity_slot_specs(spec_json)
+        }
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
         for s in slots {
             out.append((s.siid, s.piid, s.prop_name, s.format, s.access_mask))?;

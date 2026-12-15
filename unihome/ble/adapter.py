@@ -303,9 +303,13 @@ class BleAdapter:
             old_dev = self._devs.pop(old_mac)
             old_u64 = int(old_mac.replace(":", ""), 16)
             self._devs_u64.pop(old_u64, None)
-            unpin_fn = getattr(self._rust_engine, "unpin_device", None)
-            if callable(unpin_fn):
-                unpin_fn(old_u64)
+            unreg_fn = getattr(self._rust_engine, "unregister_mibeacon_key", None)
+            if callable(unreg_fn):
+                unreg_fn(old_u64)
+            else:
+                unpin_fn = getattr(self._rust_engine, "unpin_device", None)
+                if callable(unpin_fn):
+                    unpin_fn(old_u64)
             if not any(d.did == old_dev.did for d in self._devs.values()):
                 self._by_did.discard(old_dev.did)
             old_hub = hub_node_id(old_dev.hub_did or old_dev.did)
@@ -323,12 +327,17 @@ class BleAdapter:
         self._devs_u64[mac_u64] = dev
         self._by_did.add(dev.did)
         self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = mac
-        if info.bindkey or info.did:
+        if info.bindkey:
+            reg_fn = getattr(self._rust_engine, "register_mibeacon_key", None)
+            if callable(reg_fn):
+                reg_fn(mac_u64, info.bindkey, win)
+            elif callable(pin_fn := getattr(self._rust_engine, "pin_device", None)):
+                pin_fn(mac_u64)
+            self._unknown_seen.pop(mac, None)
+        elif info.did:
             pin_fn = getattr(self._rust_engine, "pin_device", None)
             if callable(pin_fn):
                 pin_fn(mac_u64)
-        if info.bindkey:
-            self._unknown_seen.pop(mac, None)
         return dev
 
     def _refresh_dev_from_keys(
@@ -383,6 +392,9 @@ class BleAdapter:
         self._devs_u64.clear()
         self._by_did.clear()
         self._by_hub_node.clear()
+        clear_keys_fn = getattr(self._rust_engine, "clear_mibeacon_keys", None)
+        if callable(clear_keys_fn):
+            clear_keys_fn()
 
     def add_mesh_listener(self, cb: Callable[[meshmod.MeshMessage, str], None]) -> Callable[[], None]:
         """Register callback invoked for each decoded :class:`MeshMessage` with ``source_node``."""
@@ -787,12 +799,39 @@ class BleAdapter:
             norm_fb = try_normalize_mac(fallback_mac)
             if norm_fb:
                 fb_u64 = int(norm_fb.replace(":", ""), 16)
+        proxy_id = self._proxy_num(source_node)
+        if not self._devs and self._devs_u64:
+            self._devs_u64.clear()
+            clear_keys_fn = getattr(self._rust_engine, "clear_mibeacon_keys", None)
+            if callable(clear_keys_fn):
+                clear_keys_fn()
+        fast_fn = getattr(self._rust_engine, "ingest_mibeacon_fast", None) if self._devs else None
+        if callable(fast_fn):
+            now = time.monotonic()
+            fast = fast_fn(proxy_id, raw_b, fb_u64, int(rssi), int(now * 1000))
+            if fast is not None:
+                status, f_mac_u64, f_pdid, _f_cnt, f_objs, f_reg = fast
+                if status == 2:
+                    self.stats["bad_frame"] += 1
+                    return 0
+                fast_dev = self._devs_u64.get(f_mac_u64) if f_mac_u64 else None
+                if fast_dev is not None and self._devs.get(fast_dev.mac) is fast_dev:
+                    if f_reg:
+                        self._note_registered_seen(fast_dev.mac, now)
+                    if status == 0:
+                        return self._record_duplicate(fast_dev, source_node, rssi, now)
+                    if status == 1 and f_objs is not None:
+                        if source_node:
+                            self._record_proxy_obs(
+                                fast_dev.mac, source_node, rssi, now=now, won_dedup=True, table=fast_dev.proxy_obs
+                            )
+                        self._unknown_seen.pop(fast_dev.mac, None)
+                        return self._publish_object_pairs(fast_dev, f_objs, rssi, source, pdid=f_pdid)
         dedup = native.extract_fe95_dedup_fields(raw_b, fb_u64)
         if dedup is None:
             self.stats["bad_frame"] += 1
             return 0
         _fctrl, _ver, _pdid, _fcnt, mac_u64, pkt_id, d_enc, d_has_obj, d_mesh, _d_reg, _d_mi = dedup
-        proxy_id = self._proxy_num(source_node)
         fast_dev = self._devs_u64.get(mac_u64) if mac_u64 else None
         rust_checked = False
         if (
@@ -888,6 +927,9 @@ class BleAdapter:
             dev.auth_payloads.append(frame.payload)
             if not rust_checked and mac_u64:
                 self._rust_engine.ingest_and_check_new(proxy_id, mac_u64, pkt_id, int(rssi))
+            seed_fn = getattr(self._rust_engine, "seed_mibeacon_v4_state", None)
+            if callable(seed_fn) and mac_u64:
+                seed_fn(mac_u64, cnt, int(now * 1000), frame.payload)
             return self._publish_objects(dev, parse_objects(plain), rssi, source, pdid=frame.product_id)
         if cnt in dev.recent:
             return self._record_duplicate(dev, source_node, rssi, now)
@@ -921,12 +963,19 @@ class BleAdapter:
                 return decode_convs(convs, data)
         return decode_object(eid, data, model=dev.model or "")
 
-    def _publish_objects(self, dev: _Dev, objs: Iterable[Any], rssi: int | None,
-                         source: TransportKind | None, *, pdid: int | None = None) -> int:
+    def _publish_object_pairs(
+        self,
+        dev: _Dev,
+        pairs: Iterable[tuple[int, bytes]],
+        rssi: int | None,
+        source: TransportKind | None,
+        *,
+        pdid: int | None = None,
+    ) -> int:
         source = source if source is not None else TransportKind.BLE
         n = 0
-        for o in objs:
-            for r in self._decode(dev, o.eid, o.data, pdid):
+        for eid, data in pairs:
+            for r in self._decode(dev, eid, data, pdid):
                 if r.kind == "prop":
                     siid, piid = r.spec_id
                     self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), r.value,
@@ -958,6 +1007,12 @@ class BleAdapter:
             n += 1
         self.stats["published"] += n
         return n
+
+    def _publish_objects(self, dev: _Dev, objs: Iterable[Any], rssi: int | None,
+                         source: TransportKind | None, *, pdid: int | None = None) -> int:
+        return self._publish_object_pairs(
+            dev, ((o.eid, o.data) for o in objs), rssi, source, pdid=pdid
+        )
 
     def _expects_encryption(self, frame_mac: str, adv_info: BleKeyInfo | None) -> bool:
         if adv_info is not None and adv_info.bindkey:

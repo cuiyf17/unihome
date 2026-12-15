@@ -17,7 +17,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let build_info = PyDict::new_bound(m.py());
     build_info.set_item("core_rev", core_rev)?;
     build_info.set_item("bridge_api_version", mesh_core::BRIDGE_API_VERSION)?;
-    build_info.set_item("catalog_format", "uhcb-v1")?;
+    build_info.set_item("catalog_format", "uhcb-v2")?;
     build_info.set_item("target", env!("UNIHOME_BUILD_TARGET"))?;
     m.add("CORE_BUILD_INFO", build_info)?;
     catalog::register(m)?;

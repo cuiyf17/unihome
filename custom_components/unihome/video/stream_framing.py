@@ -14,7 +14,8 @@ def AnnexBFramer() -> Any:
 
 def split_annexb_nalus(stream: bytes | bytearray | memoryview) -> list[bytes]:
     """Extract H.264/H.265 NALUs from an Annex-B stream using Rust (GIL-free)."""
-    return list(get_native_core().split_annexb_nalus(bytes(stream)))
+    raw = stream if isinstance(stream, bytes) else bytes(stream)
+    return get_native_core().split_annexb_nalus(raw)
 
 
 def packetize_h264_rtp(

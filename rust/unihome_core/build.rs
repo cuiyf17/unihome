@@ -232,6 +232,7 @@ fn main() {
     }
 
     // 6. xg3_devices.json.gz -> xg3:<model> & __meta__:xg3_convs
+    // v2 array shape: [kind_str, [[model, dt, brand, name, sku, [aliases...]], ...], [conv_indices...]]
     let xg3_doc = read_json_auto(&sources[5]);
     let mut xg3_count = 0usize;
     if let Some(convs) = xg3_doc.get("convs") {
@@ -242,6 +243,27 @@ fn main() {
             if let Some(model) = dev.get("model").and_then(|v| v.as_str()) {
                 builder.insert_json(&format!("xg3:{model}"), dev).unwrap();
                 xg3_count += 1;
+            } else if let Some(arr) = dev.as_array() {
+                let kind = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+                let conv_idxs = arr.get(2);
+                if let Some(entries) = arr.get(1).and_then(|v| v.as_array()) {
+                    for entry in entries {
+                        let model = entry
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                            .or_else(|| entry.get("model").and_then(|v| v.as_str()));
+                        if let Some(m) = model.filter(|s| !s.is_empty()) {
+                            let val = serde_json::json!({
+                                "kind": kind,
+                                "meta": entry,
+                                "convs": conv_idxs,
+                            });
+                            builder.insert_json(&format!("xg3:{m}"), &val).unwrap();
+                            xg3_count += 1;
+                        }
+                    }
+                }
             }
         }
     }

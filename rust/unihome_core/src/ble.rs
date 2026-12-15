@@ -2,24 +2,147 @@ use mesh_core::crypto::{
     aes128_ccm_decrypt, aes128_ccm_encrypt, aes128_cmac, aes128_ecb_encrypt,
     aes128_ecb_encrypt_raw, ccm_keystream_xor, derive_beacon_key, derive_identity_key, mesh_k1,
     mesh_k2, mesh_k3, mesh_k4, mesh_s1, rgb_to_hsl16 as rust_rgb_to_hsl16, sar_encode as rust_sar_encode,
-    verify_secure_network_beacon as rust_verify_beacon,
+    verify_secure_network_beacon as rust_verify_beacon, Aes128Enc, AesKeyInit,
 };
 use mesh_core::esphome::{decode_esphome_raw_advs as rust_decode_raw_advs, has_relevant_ble_ad as rust_has_rel};
 use mesh_core::mibeacon::{
-    decrypt_mibeacon_frame, expand_legacy_beaconkey as rust_expand_bkey,
-    extract_fe95_dedup_fields as rust_extract_fe95, is_placeholder_beaconkey as rust_is_ph_bkey,
-    parse_mibeacon, parse_mibeacon_objects as rust_parse_objs,
+    decrypt_mibeacon_frame, decrypt_mibeacon_ref_with_cipher,
+    expand_legacy_beaconkey as rust_expand_bkey, extract_fe95_dedup_fields as rust_extract_fe95,
+    extract_mibeacon_full_counter_ref, is_placeholder_beaconkey as rust_is_ph_bkey, parse_mibeacon,
+    parse_mibeacon_objects as rust_parse_objs, parse_mibeacon_objects_ref, parse_mibeacon_ref,
+    u64_to_mac_le, MiBeaconReplayWindow,
 };
 use mesh_core::BleMeshEngine as InnerBleEngine;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+const GIL_RELEASE_MIN_BYTES: usize = 4096;
+const REBOOT_SILENCE_MS: u64 = 600_000;
+const U32_HALF: u32 = 0x7FFF_FFFF;
+
+struct CachedBleKey {
+    cipher: Aes128Enc,
+    raw_key: [u8; 16],
+    max_cnt: Option<u32>,
+    cnt_mask: u64,
+    last_seen_ms: u64,
+    reboot_cnt: Option<u32>,
+    reboot_hits: u8,
+    auth_payloads: VecDeque<Vec<u8>>,
+    dedup_window: usize,
+}
+
+impl CachedBleKey {
+    fn new(cipher: Aes128Enc, raw_key: [u8; 16], dedup_window: usize) -> Self {
+        Self {
+            cipher,
+            raw_key,
+            max_cnt: None,
+            cnt_mask: 0,
+            last_seen_ms: 0,
+            reboot_cnt: None,
+            reboot_hits: 0,
+            auth_payloads: VecDeque::with_capacity(dedup_window.max(2)),
+            dedup_window: dedup_window.max(2),
+        }
+    }
+
+    fn seed(&mut self, cnt: u32, now_ms: u64, payload: &[u8]) {
+        self.max_cnt = Some(cnt);
+        self.cnt_mask = 1;
+        self.last_seen_ms = now_ms;
+        self.reboot_cnt = None;
+        self.reboot_hits = 0;
+        self.auth_payloads.clear();
+        if !payload.is_empty() {
+            self.auth_payloads.push_back(payload.to_vec());
+        }
+    }
+
+    fn record_payload(&mut self, payload: &[u8]) {
+        if payload.is_empty() {
+            return;
+        }
+        let cap = self.dedup_window.max(2);
+        while self.auth_payloads.len() >= cap {
+            self.auth_payloads.pop_front();
+        }
+        self.auth_payloads.push_back(payload.to_vec());
+    }
+
+    /// Exact mirror of UniHome `BleAdapter._accept_v4_counter`.
+    /// Returns `(accepted, reset_triggered)`.
+    fn accept_v4_counter(&mut self, cnt: u32, now_ms: u64) -> (bool, bool) {
+        let Some(max_cnt) = self.max_cnt else {
+            self.max_cnt = Some(cnt);
+            self.cnt_mask = 1;
+            self.last_seen_ms = now_ms;
+            self.reboot_cnt = None;
+            self.reboot_hits = 0;
+            return (true, false);
+        };
+        let fwd = cnt.wrapping_sub(max_cnt);
+        if (1..=U32_HALF).contains(&fwd) {
+            self.cnt_mask = if fwd < 64 {
+                (self.cnt_mask << fwd) | 1
+            } else {
+                1
+            };
+            self.max_cnt = Some(cnt);
+            self.last_seen_ms = now_ms;
+            self.reboot_cnt = None;
+            self.reboot_hits = 0;
+            return (true, false);
+        }
+        let bwd = max_cnt.wrapping_sub(cnt);
+        let in_window = bwd < 64 && cnt != 0;
+        let next_after_reboot = self.reboot_cnt.is_some_and(|rc| cnt == rc.wrapping_add(1));
+        let seen_in_window = in_window && (self.cnt_mask & (1u64 << bwd)) != 0;
+        if (fwd == 0 || seen_in_window) && !next_after_reboot {
+            return (false, false);
+        }
+        if in_window && self.reboot_cnt.is_none() {
+            self.cnt_mask |= 1u64 << bwd;
+            self.last_seen_ms = now_ms;
+            return (true, false);
+        }
+        let mut reset_ok = false;
+        if self.last_seen_ms > 0
+            && now_ms.saturating_sub(self.last_seen_ms) >= REBOOT_SILENCE_MS
+            && (cnt < max_cnt || cnt <= 1)
+        {
+            reset_ok = true;
+        } else if self.reboot_cnt.is_some_and(|rc| cnt > rc) && (!in_window || next_after_reboot) {
+            self.reboot_hits = self.reboot_hits.saturating_add(1);
+            self.reboot_cnt = Some(cnt);
+            if self.reboot_hits >= 2 {
+                reset_ok = true;
+            }
+        } else if !in_window && cnt < max_cnt {
+            self.reboot_cnt = Some(cnt);
+            self.reboot_hits = 1;
+        }
+        if !reset_ok {
+            return (false, false);
+        }
+        self.auth_payloads.clear();
+        self.reboot_cnt = None;
+        self.reboot_hits = 0;
+        self.max_cnt = Some(cnt);
+        self.cnt_mask = 1;
+        self.last_seen_ms = now_ms;
+        (true, true)
+    }
+}
 
 #[pyclass]
 pub struct BleMeshEngine {
     inner: InnerBleEngine,
+    replay: MiBeaconReplayWindow,
+    mibeacon_keys: FxHashMap<u64, CachedBleKey>,
 }
 
 #[pymethods]
@@ -29,19 +152,146 @@ impl BleMeshEngine {
     pub fn new(capacity: usize) -> Self {
         Self {
             inner: InnerBleEngine::new(capacity),
+            replay: MiBeaconReplayWindow::with_limits(4096, 600_000),
+            mibeacon_keys: FxHashMap::default(),
         }
     }
 
     pub fn pin_device(&mut self, mac: u64) {
         self.inner.pin_device(mac);
+        self.replay.pin_device(mac);
     }
 
     pub fn unpin_device(&mut self, mac: u64) {
         self.inner.unpin_device(mac);
+        self.replay.unpin_device(mac);
     }
 
     pub fn invalidate_device(&mut self, mac: u64) {
         self.inner.invalidate_device(mac);
+        self.replay.invalidate_device(mac);
+        if let Some(kentry) = self.mibeacon_keys.get_mut(&mac) {
+            kentry.max_cnt = None;
+            kentry.cnt_mask = 0;
+            kentry.last_seen_ms = 0;
+            kentry.reboot_cnt = None;
+            kentry.reboot_hits = 0;
+            kentry.auth_payloads.clear();
+        }
+    }
+
+    #[pyo3(signature = (mac, key, dedup_window = 8))]
+    pub fn register_mibeacon_key(&mut self, mac: u64, key: &[u8], dedup_window: usize) -> bool {
+        if mac == 0 || rust_is_ph_bkey(key) {
+            return false;
+        }
+        let key16: [u8; 16] = if key.len() == 16 {
+            key.try_into().unwrap()
+        } else if key.len() == 12 {
+            let Ok(exp) = rust_expand_bkey(key, true) else {
+                return false;
+            };
+            let Ok(k16) = exp.as_slice().try_into() else {
+                return false;
+            };
+            k16
+        } else {
+            return false;
+        };
+        let cipher = Aes128Enc::new((&key16).into());
+        self.mibeacon_keys
+            .insert(mac, CachedBleKey::new(cipher, key16, dedup_window));
+        self.inner.pin_device(mac);
+        self.inner.invalidate_device(mac);
+        self.replay.pin_device(mac);
+        self.replay.invalidate_device(mac);
+        true
+    }
+
+    pub fn seed_mibeacon_v4_state(&mut self, mac: u64, cnt: u32, now_ms: u64, payload: &[u8]) {
+        if let Some(kentry) = self.mibeacon_keys.get_mut(&mac) {
+            kentry.seed(cnt, now_ms, payload);
+        }
+    }
+
+    pub fn unregister_mibeacon_key(&mut self, mac: u64) {
+        if self.mibeacon_keys.remove(&mac).is_some() {
+            self.inner.unpin_device(mac);
+            self.inner.invalidate_device(mac);
+            self.replay.unpin_device(mac);
+            self.replay.invalidate_device(mac);
+        }
+    }
+
+    pub fn clear_mibeacon_keys(&mut self) {
+        self.mibeacon_keys.clear();
+        self.replay = MiBeaconReplayWindow::with_limits(4096, 600_000);
+    }
+
+    /// Single-FFI fused MiBeacon v4/v5 ingest (pre-decrypt payload check + ARMv8 AES-CCM + exact UniHome replay + TLV split).
+    /// Returns `Some((status, mac_u64, pdid, cnt, objs_opt, registered))`:
+    /// - `status == 0`: duplicate/replay (RSSI observed)
+    /// - `status == 1`: authenticated & decrypted (`objs` is list of `(eid, bytes)`)
+    /// - `status == 2`: bad/malformed frame
+    /// - `None`: fallback to Python path (unknown/unregistered/plain/v2/mesh/auth-error).
+    #[allow(clippy::type_complexity)]
+    #[pyo3(signature = (proxy_id, raw, fallback_mac_u64 = 0, rssi = -75, now_ms = 0))]
+    pub fn ingest_mibeacon_fast<'py>(
+        &mut self,
+        py: Python<'py>,
+        proxy_id: u16,
+        raw: &[u8],
+        fallback_mac_u64: u64,
+        rssi: i16,
+        now_ms: u64,
+    ) -> PyResult<Option<(u8, u64, u16, u32, Option<Bound<'py, PyList>>, bool)>> {
+        let fb_ml = (fallback_mac_u64 != 0).then(|| u64_to_mac_le(fallback_mac_u64));
+        let Ok(fr) = parse_mibeacon_ref(raw, fb_ml) else {
+            return Ok(Some((2, 0, 0, 0, None, false)));
+        };
+        if !fr.has_object || !fr.encrypted || fr.version < 4 || fr.is_mesh {
+            return Ok(None);
+        }
+        let Some(kentry) = self.mibeacon_keys.get_mut(&fr.mac_u64) else {
+            if fr.mac_u64 != 0 && proxy_id != 0 {
+                self.inner.observe_rssi(proxy_id, fr.mac_u64, rssi);
+            }
+            return Ok(None);
+        };
+        let full_cnt = extract_mibeacon_full_counter_ref(&fr);
+        if kentry.reboot_cnt.is_none()
+            && kentry
+                .auth_payloads
+                .iter()
+                .any(|p| p.as_slice() == fr.payload)
+        {
+            self.inner
+                .ingest_frame_and_check_new(proxy_id, fr.mac_u64, raw, rssi, now_ms);
+            return Ok(Some((0, fr.mac_u64, fr.product_id, full_cnt, None, fr.registered)));
+        }
+        let Ok((plain, cnt)) = decrypt_mibeacon_ref_with_cipher(&fr, Some(&kentry.cipher), &kentry.raw_key)
+        else {
+            return Ok(None);
+        };
+        let (accepted, reset_ok) = kentry.accept_v4_counter(cnt, now_ms);
+        if !accepted {
+            if proxy_id != 0 {
+                self.inner.observe_rssi(proxy_id, fr.mac_u64, rssi);
+            }
+            return Ok(Some((0, fr.mac_u64, fr.product_id, cnt, None, fr.registered)));
+        }
+        if reset_ok {
+            self.inner.invalidate_device(fr.mac_u64);
+        }
+        kentry.record_payload(fr.payload);
+        self.inner
+            .ingest_frame_and_check_new(proxy_id, fr.mac_u64, raw, rssi, now_ms);
+        let objs = parse_mibeacon_objects_ref(&plain, true);
+        let out = PyList::empty_bound(py);
+        for (eid, edata) in objs {
+            out.append((eid, PyBytes::new_bound(py, edata)))?;
+        }
+        Ok(Some((1, fr.mac_u64, fr.product_id, cnt, Some(out), fr.registered)))
     }
 
     pub fn ingest_frame_and_check_new(
@@ -107,7 +357,11 @@ impl BleMeshEngine {
         ciphertext: &[u8],
         tag: &[u8],
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let out = py.allow_threads(|| self.inner.decrypt_mibeacon_v4(key, nonce, aad, ciphertext, tag));
+        let out = if ciphertext.len() >= GIL_RELEASE_MIN_BYTES {
+            py.allow_threads(|| self.inner.decrypt_mibeacon_v4(key, nonce, aad, ciphertext, tag))
+        } else {
+            self.inner.decrypt_mibeacon_v4(key, nonce, aad, ciphertext, tag)
+        };
         Ok(out.map(|b| PyBytes::new_bound(py, &b)))
     }
 
@@ -166,13 +420,20 @@ pub fn parse_and_decrypt_mibeacon<'py>(
     bindkey: &[u8],
     fallback_mac: Option<&str>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let (frame, plain, cnt) = py
-        .allow_threads(|| -> Result<_, String> {
+    let (frame, plain, cnt) = if raw.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| -> Result<_, String> {
             let f = parse_mibeacon(raw, fallback_mac).map_err(|e| e.to_string())?;
             let (p, c) = decrypt_mibeacon_frame(&f, bindkey).map_err(|e| e.to_string())?;
             Ok((f, p, c))
         })
-        .map_err(PyValueError::new_err)?;
+    } else {
+        (|| -> Result<_, String> {
+            let f = parse_mibeacon(raw, fallback_mac).map_err(|e| e.to_string())?;
+            let (p, c) = decrypt_mibeacon_frame(&f, bindkey).map_err(|e| e.to_string())?;
+            Ok((f, p, c))
+        })()
+    }
+    .map_err(PyValueError::new_err)?;
     let elems: [PyObject; 14] = [
         frame.version.into_py(py),
         frame.frame_ctrl.into_py(py),
@@ -204,7 +465,11 @@ pub fn decrypt_mibeacon_v2_ctr<'py>(
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
     let n13: &[u8; 13] = nonce13.try_into().unwrap();
-    let plain = py.allow_threads(|| ccm_keystream_xor(key16, n13, data));
+    let plain = if data.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| ccm_keystream_xor(key16, n13, data))
+    } else {
+        ccm_keystream_xor(key16, n13, data)
+    };
     Ok(PyBytes::new_bound(py, &plain))
 }
 
@@ -235,7 +500,11 @@ pub fn decode_esphome_raw_advs<'py>(
     payload: &[u8],
     relevant_only: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let items = py.allow_threads(|| rust_decode_raw_advs(payload, relevant_only));
+    let items = if payload.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| rust_decode_raw_advs(payload, relevant_only))
+    } else {
+        rust_decode_raw_advs(payload, relevant_only)
+    };
     let out = PyList::empty_bound(py);
     for adv in items {
         out.append((adv.address, adv.rssi, adv.address_type, PyBytes::new_bound(py, &adv.data)))?;
@@ -254,9 +523,12 @@ pub fn aes_ecb<'py>(py: Python<'py>, key: &[u8], data: &[u8]) -> PyResult<Bound<
         let out = aes128_ecb_encrypt(key16, b16);
         return Ok(PyBytes::new_bound(py, &out));
     }
-    let out = py
-        .allow_threads(|| aes128_ecb_encrypt_raw(key16, data))
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let out = if data.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| aes128_ecb_encrypt_raw(key16, data))
+    } else {
+        aes128_ecb_encrypt_raw(key16, data)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new_bound(py, &out))
 }
 
@@ -266,7 +538,11 @@ pub fn aes_cmac<'py>(py: Python<'py>, key: &[u8], msg: &[u8]) -> PyResult<Bound<
         return Err(PyValueError::new_err("AES-CMAC key must be 16 bytes"));
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
-    let tag = py.allow_threads(|| aes128_cmac(key16, msg));
+    let tag = if msg.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| aes128_cmac(key16, msg))
+    } else {
+        aes128_cmac(key16, msg)
+    };
     Ok(PyBytes::new_bound(py, &tag))
 }
 
@@ -284,9 +560,12 @@ pub fn aes_ccm_encrypt<'py>(
         return Err(PyValueError::new_err("AES key must be 16 bytes"));
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
-    let (ct, tag) = py
-        .allow_threads(|| aes128_ccm_encrypt(key16, nonce, aad, plaintext, tag_len))
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (ct, tag) = if plaintext.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| aes128_ccm_encrypt(key16, nonce, aad, plaintext, tag_len))
+    } else {
+        aes128_ccm_encrypt(key16, nonce, aad, plaintext, tag_len)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((PyBytes::new_bound(py, &ct), PyBytes::new_bound(py, &tag)))
 }
 
@@ -303,9 +582,12 @@ pub fn aes_ccm_decrypt<'py>(
         return Err(PyValueError::new_err("AES key must be 16 bytes"));
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
-    let pt = py
-        .allow_threads(|| aes128_ccm_decrypt(key16, nonce, aad, ciphertext, tag))
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let pt = if ciphertext.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| aes128_ccm_decrypt(key16, nonce, aad, ciphertext, tag))
+    } else {
+        aes128_ccm_decrypt(key16, nonce, aad, ciphertext, tag)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new_bound(py, &pt))
 }
 

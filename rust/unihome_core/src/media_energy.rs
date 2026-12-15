@@ -3,13 +3,16 @@ use energy_core::{
     sm3_hex as rust_sm3_hex, sm4_decrypt_b64 as rust_sm4_decrypt_b64,
     sm4_encrypt_b64 as rust_sm4_encrypt_b64, TariffConfig,
 };
+use media_core::annexb::scan_annexb_ranges;
 use media_core::{
     decrypt_smartcamera_image as rust_decrypt_img, packetize_h264_rtp as rust_packetize_rtp,
-    split_annexb_nalus as rust_split_nalus, AnnexBFramer as InnerAnnexBFramer,
+    AnnexBFramer as InnerAnnexBFramer,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
+
+const GIL_RELEASE_MIN_BYTES: usize = 4096;
 
 #[pyclass]
 pub struct AnnexBFramer {
@@ -27,7 +30,11 @@ impl AnnexBFramer {
     }
 
     pub fn push<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let items = py.allow_threads(|| self.inner.push(chunk));
+        let items = if chunk.len() >= GIL_RELEASE_MIN_BYTES {
+            py.allow_threads(|| self.inner.push(chunk))
+        } else {
+            self.inner.push(chunk)
+        };
         let out = PyList::empty_bound(py);
         for n in items {
             out.append(PyBytes::new_bound(py, &n))?;
@@ -51,10 +58,14 @@ impl AnnexBFramer {
 
 #[pyfunction]
 pub fn split_annexb_nalus<'py>(py: Python<'py>, stream: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let items = py.allow_threads(|| rust_split_nalus(stream));
+    let ranges = if stream.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| scan_annexb_ranges(stream))
+    } else {
+        scan_annexb_ranges(stream)
+    };
     let out = PyList::empty_bound(py);
-    for n in items {
-        out.append(PyBytes::new_bound(py, &n))?;
+    for (s, e) in ranges {
+        out.append(PyBytes::new_bound(py, &stream[s..e]))?;
     }
     Ok(out)
 }
@@ -71,8 +82,11 @@ pub fn packetize_h264_rtp<'py>(
     ssrc: u32,
     marker_end: bool,
 ) -> PyResult<(Bound<'py, PyList>, u16)> {
-    let (pkts, next_seq) =
-        py.allow_threads(|| rust_packetize_rtp(nalu, mtu, payload_type, seq_start, timestamp, ssrc, marker_end));
+    let (pkts, next_seq) = if nalu.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| rust_packetize_rtp(nalu, mtu, payload_type, seq_start, timestamp, ssrc, marker_end))
+    } else {
+        rust_packetize_rtp(nalu, mtu, payload_type, seq_start, timestamp, ssrc, marker_end)
+    };
     let out = PyList::empty_bound(py);
     for p in pkts {
         out.append(PyBytes::new_bound(py, &p))?;
@@ -87,7 +101,11 @@ pub fn decrypt_smartcamera_image<'py>(
     ssecurity_b64: &str,
     iv: &[u8],
 ) -> Option<Bound<'py, PyBytes>> {
-    let res = py.allow_threads(|| rust_decrypt_img(enc_bytes, ssecurity_b64, iv));
+    let res = if enc_bytes.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| rust_decrypt_img(enc_bytes, ssecurity_b64, iv))
+    } else {
+        rust_decrypt_img(enc_bytes, ssecurity_b64, iv)
+    };
     res.map(|b| PyBytes::new_bound(py, &b))
 }
 
@@ -103,14 +121,22 @@ pub fn sm3_hex(data: &[u8]) -> String {
 
 #[pyfunction]
 pub fn sm4_encrypt_b64(py: Python<'_>, plain: &str, key: &str) -> PyResult<String> {
-    py.allow_threads(|| rust_sm4_encrypt_b64(plain, key))
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+    if plain.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| rust_sm4_encrypt_b64(plain, key))
+    } else {
+        rust_sm4_encrypt_b64(plain, key)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
 pub fn sm4_decrypt_b64(py: Python<'_>, blob: &str, key: &str) -> PyResult<String> {
-    py.allow_threads(|| rust_sm4_decrypt_b64(blob, key))
-        .map_err(|e| PyValueError::new_err(e.to_string()))
+    if blob.len() >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(|| rust_sm4_decrypt_b64(blob, key))
+    } else {
+        rust_sm4_decrypt_b64(blob, key)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
@@ -129,6 +155,7 @@ pub fn compute_month_bill_json<'py>(
     peak_kwh: f64,
     tip_kwh: f64,
 ) -> Bound<'py, PyBytes> {
+    let _ = py;
     let cfg = TariffConfig {
         tier_limits,
         tier_prices,
@@ -137,9 +164,7 @@ pub fn compute_month_bill_json<'py>(
         peak_adj,
         tip_adj,
     };
-    let raw = py.allow_threads(|| {
-        rust_bill_json(&cfg, prev_kwh, valley_kwh, flat_kwh, peak_kwh, tip_kwh)
-    });
+    let raw = rust_bill_json(&cfg, prev_kwh, valley_kwh, flat_kwh, peak_kwh, tip_kwh);
     PyBytes::new_bound(py, &raw)
 }
 

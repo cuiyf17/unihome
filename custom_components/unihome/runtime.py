@@ -297,26 +297,61 @@ class _DidUnsub:
 
 
 class _EntUnsub:
-    __slots__ = ("_ent", "_listeners")
+    __slots__ = ("_ent", "_listeners", "_prop_idx")
 
-    def __init__(self, listeners: dict[str, tuple[Any, ...]], ent: Any) -> None:
+    def __init__(
+        self,
+        listeners: dict[str, tuple[Any, ...]],
+        ent: Any,
+        prop_idx: dict[str, tuple[dict[tuple[int, int], tuple[Any, ...]], tuple[Any, ...]]] | None = None,
+    ) -> None:
         self._listeners = listeners
         self._ent = ent
+        self._prop_idx = prop_idx
 
     def __call__(self) -> None:
         did = self._ent.did
         cur = self._listeners.get(did)
-        if not cur:
-            return
-        try:
-            idx = cur.index(self._ent)
-        except ValueError:
-            return
-        nxt = cur[:idx] + cur[idx + 1:]
-        if nxt:
-            self._listeners[did] = nxt
-        else:
-            self._listeners.pop(did, None)
+        if cur:
+            try:
+                idx = cur.index(self._ent)
+            except ValueError:
+                pass
+            else:
+                nxt = cur[:idx] + cur[idx + 1:]
+                if nxt:
+                    self._listeners[did] = nxt
+                else:
+                    self._listeners.pop(did, None)
+        prop_idx = self._prop_idx
+        if prop_idx is not None:
+            entry = prop_idx.get(did)
+            if entry is not None:
+                prop_map, wild = entry
+                if wild and self._ent in wild:
+                    wild = tuple(x for x in wild if x is not self._ent)
+                refs = getattr(self._ent, "_refs", None)
+                if refs:
+                    for ref in refs:
+                        bucket = prop_map.get(ref)
+                        if bucket and self._ent in bucket:
+                            nxt_b = tuple(x for x in bucket if x is not self._ent)
+                            if nxt_b:
+                                prop_map[ref] = nxt_b
+                            else:
+                                prop_map.pop(ref, None)
+                else:
+                    for ref, bucket in list(prop_map.items()):
+                        if self._ent in bucket:
+                            nxt_b = tuple(x for x in bucket if x is not self._ent)
+                            if nxt_b:
+                                prop_map[ref] = nxt_b
+                            else:
+                                prop_map.pop(ref, None)
+                if prop_map or wild:
+                    prop_idx[did] = (prop_map, wild)
+                else:
+                    prop_idx.pop(did, None)
 
 class LogBuffer(logging.Handler):
     """Ring buffer of recent ``unihome`` log records for the panel (scrubbed)."""
@@ -503,6 +538,7 @@ class UniHomeRuntime:
         self.started = time.time()
         self._listeners: dict[str, tuple[DeviceCb, ...]] = {}
         self._ent_listeners: dict[str, list[Any]] = {}
+        self._ent_prop_idx: dict[str, tuple[dict[tuple[int, int], tuple[Any, ...]], tuple[Any, ...]]] = {}
         self._enable_refresh_handles: dict[str, asyncio.TimerHandle] = {}
         self._pending_props: dict[str, Any] = {}
         self._prop_notify_scheduled = False
@@ -754,6 +790,7 @@ class UniHomeRuntime:
     _reg_idx_fp: tuple[int, Any] = (-1, None)
     _did_to_dev_id: dict[str, str] | None = None
     _ent_listeners: dict[str, tuple[Any, ...]] | None = None
+    _ent_prop_idx: dict[str, tuple[dict[tuple[int, int], tuple[Any, ...]], tuple[Any, ...]]] | None = None
     _cloud_stat_handle: asyncio.TimerHandle | None = None
     _cloud_stats: dict[str, dict[str, Any]] | None = None
     _cloud_stat_specs: dict[str, tuple[str, str, float]] | None = None
@@ -2236,6 +2273,9 @@ class UniHomeRuntime:
         ent_listeners = getattr(self, "_ent_listeners", None)
         if ent_listeners is not None:
             ent_listeners.clear()
+        ent_prop_idx = getattr(self, "_ent_prop_idx", None)
+        if ent_prop_idx is not None:
+            ent_prop_idx.clear()
         if getattr(self, "_pending_props", None):
             self._pending_props.clear()
         self._prop_notify_scheduled = False
@@ -3796,6 +3836,9 @@ class UniHomeRuntime:
         ent_listeners = getattr(self, "_ent_listeners", None)
         if ent_listeners is not None:
             ent_listeners.pop(did, None)
+        ent_prop_idx = getattr(self, "_ent_prop_idx", None)
+        if ent_prop_idx is not None:
+            ent_prop_idx.pop(did, None)
         pprops = getattr(self, "_pending_props", None)
         if pprops:
             pprops.pop(did, None)
@@ -4200,12 +4243,21 @@ class UniHomeRuntime:
                 and m_str not in self._product_names
                 and not (known_models and m_str in known_models)
             ):
-                from unihome.core.customizes.product_names import is_queryable_miot_model, load_product_names
+                from unihome.core.customizes.product_names import (
+                    _use_rodata_product_names,
+                    is_queryable_miot_model,
+                    load_product_names,
+                    product_name as _pname,
+                )
 
                 if is_queryable_miot_model(m_str):
-                    allow_io = self._allow_product_names_io()
-                    zh_map = load_product_names(allow_io=allow_io)[0]
-                    if m_str in zh_map:
+                    if _use_rodata_product_names():
+                        hit = _pname(m_str, lang="zh", allow_io=True)
+                    else:
+                        allow_io = self._allow_product_names_io()
+                        zh_map = load_product_names(allow_io=allow_io)[0]
+                        hit = zh_map.get(m_str, "")
+                    if hit:
                         if known_models is None:
                             known_models = self._known_catalog_models = set()
                         known_models.add(m_str)
@@ -4223,7 +4275,20 @@ class UniHomeRuntime:
             ent_listeners = self._ent_listeners = {}
         did = ent.did
         ent_listeners[did] = (*ent_listeners.get(did, ()), ent)
-        return _EntUnsub(ent_listeners, ent)
+        ent_prop_idx = getattr(self, "_ent_prop_idx", None)
+        if ent_prop_idx is None:
+            ent_prop_idx = self._ent_prop_idx = {}
+        entry = ent_prop_idx.get(did)
+        prop_map, wild = entry if entry is not None else ({}, ())
+        refs = getattr(ent, "_refs", None) if type(ent)._on_push is _BASE_ENTITY_ON_PUSH else None
+        if refs is not None:
+            for ref in refs:
+                cur_b = prop_map.get(ref)
+                prop_map[ref] = (*cur_b, ent) if cur_b else (ent,)
+        else:
+            wild = (*wild, ent)
+        ent_prop_idx[did] = (prop_map, wild)
+        return _EntUnsub(ent_listeners, ent, ent_prop_idx)
 
     def _notify_props_batch(self, did: str, pairs: Iterable[Any]) -> None:
         if self._stopped or did in self.excluded:
@@ -4236,7 +4301,29 @@ class UniHomeRuntime:
                 self._notify(did, "prop", pair)
             return
         ent_listeners = self._ent_listeners
-        if ent_listeners:
+        ent_prop_idx = getattr(self, "_ent_prop_idx", None)
+        idx_entry = ent_prop_idx.get(did) if ent_prop_idx is not None else None
+        if idx_entry is not None:
+            prop_map, wild = idx_entry
+            if prop_map:
+                seen_base: set[int] = set()
+                for pair in pair_list:
+                    for ent in prop_map.get(pair, ()):
+                        eid = id(ent)
+                        if eid not in seen_base:
+                            seen_base.add(eid)
+                            try:
+                                ent._on_push("prop", pair)
+                            except Exception:
+                                _LOG.exception("entity update failed for %s", did)
+            if wild:
+                for ent in wild:
+                    for pair in pair_list:
+                        try:
+                            ent._on_push("prop", pair)
+                        except Exception:
+                            _LOG.exception("entity update failed for %s", did)
+        elif ent_listeners:
             ecbs = ent_listeners.get(did)
             if ecbs:
                 for ent in ecbs:
@@ -4279,10 +4366,25 @@ class UniHomeRuntime:
         if self._stopped or did in self.excluded:
             return
         ent_listeners = self._ent_listeners
-        if ent_listeners:
+        is_prop = kind == "prop" and payload is not None
+        ent_prop_idx = getattr(self, "_ent_prop_idx", None)
+        idx_entry = ent_prop_idx.get(did) if (is_prop and ent_prop_idx is not None) else None
+        if idx_entry is not None:
+            prop_map, wild = idx_entry
+            for ent in prop_map.get(payload, ()):
+                try:
+                    ent._on_push(kind, payload)
+                except Exception:
+                    _LOG.exception("entity update failed for %s", did)
+            if wild:
+                for ent in wild:
+                    try:
+                        ent._on_push(kind, payload)
+                    except Exception:
+                        _LOG.exception("entity update failed for %s", did)
+        elif ent_listeners:
             ecbs = ent_listeners.get(did)
             if ecbs:
-                is_prop = kind == "prop" and payload is not None
                 if len(ecbs) == 1:
                     ent = ecbs[0]
                     if not (is_prop and type(ent)._on_push is _BASE_ENTITY_ON_PUSH and payload not in ent._refs):
