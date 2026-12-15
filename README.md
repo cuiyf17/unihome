@@ -9,9 +9,9 @@
 
 [简体中文](#中文) · [English](#english) · [安装手册](docs/INSTALL.md) · [实战教程](docs/TUTORIAL.md) · [常见问题 FAQ](docs/FAQ.md) · [更新日志](CHANGELOG.md)
 
-> 下列界面截图均采自实际运行中的 Home Assistant 面板（`v0.1.41`），所有账号、IP、MAC、电表户号、供电单位与自定义接口地址均已做打码处理。
+> 下列界面截图均基于 **UniHome `v0.5.0`** 前端面板与脱敏演示数据生成，**不含任何真实设备 DID、账号、IP、MAC、电表户号、供电单位、桥接端口或自定义接口地址**。
 >
-> All screenshots below are captured from a live Home Assistant `v0.1.41` panel with accounts, IPs, MACs, meter IDs, utility offices, and custom endpoints redacted.
+> All screenshots below are rendered from the **UniHome `v0.5.0`** panel using sanitized demo data—**no real device DIDs, accounts, IPs, MACs, meter IDs, utility offices, bridge ports, or private endpoints are included**.
 
 ![UniHome 设备控制面板 / Devices View](docs/ui/devices.png)
 
@@ -133,6 +133,10 @@
 
 ![多生态零开销中心](docs/ui/ecosystems.png)
 
+同页「**Apple / Google / Matter 桥接**」内置 **多生态智能梳理与独立房间体系**，以 HA 区域为底座分别管理 Apple HomeKit、Google · Gemini Home 与 Matter Bridge 的房间命名与实体筛选策略，互不覆盖。
+
+![多生态智能梳理与独立房间体系](docs/ui/curator.png)
+
 ### 电网电费与能源面板直连
 
 内置国家电网（95598）与南方电网（CSG，支持扫码与短信登录）账单同步器，适配多户号并列卡片与折叠式**电价与实体详情**（2 列尖/峰/平/谷分时电价、当前阶梯、余额与月末预估），并自动写入 Home Assistant 官方「能源」面板统计源。
@@ -173,7 +177,7 @@
 
 * **冷启动导入与内存占用**：核心模块冷导入 `~31.4 ms`；`500` 台设备 / `2,500` 实体静默常驻内存（RSS）约 **`49.0 MB`**。
 * **端到端扇出与页面渲染**：500 实体事件端到端 `p99` 延迟 **`~1.5 ms`**；前端首次渲染 `~12.6 ms`，HA 状态变更局部刷新 **`~0.6 ms`**。
-* **精简包体**：前端核心脚本（`unihome-panel.js + i18n.js + mdi-icons.js`）`gzip -9` 仅 **`~53.9 KB（55,173 B）`**；内置 `15,185` 款 MIoT 机型词典（`miot_models.json.gz`，`77.0 KB`）与 Zigbee/BLE/Mesh 型号库（`xg3_devices.json.gz`，`39.2 KB`）；`v0.3.9` 完整发布包 `unihome.zip` 仅 **`~1.72 MB`（`1,799,143 B`）**。
+* **精简包体与原生微内核**：`v0.5.0` 全量引入纯 Rust 无 GIL 原生微内核（`.rodata` 只读规格索引 + BLE Mesh / Crypto / Media 引擎）：单架构精简发布包（如 `unihome-linux-x86_64-musl.zip` / `unihome-linux-aarch64-musl.zip` / `unihome-darwin-arm64.zip`）仅 **`~2.68–2.78 MiB`**；含全 6 架构 `.abi3.so` 的 HACS / 市场通用包 `unihome.zip` 为 **`~7.20 MiB`（`7,545,157 B`）**。
 * **全量测试覆盖**：**`4,526`** 项自动化单元与集成测试、`ruff` 静态检查、`hassfest` / `hacs` 校验与实时 HA 零阻塞告警校验。
 
 ### 高频问答精选（FAQ）
@@ -350,6 +354,10 @@ The **Ecosystems** hub reuses Home Assistant's in-memory registries with zero ba
 
 ![Multi-Ecosystem Hub](docs/ui/ecosystems.png)
 
+The **Apple / Google / Matter Bridges** sub-tab provides **Multi-Ecosystem Smart Curator & Independent Room Systems**, using HA areas as the single source of truth while managing per-ecosystem room naming and entity filtering independently across HomeKit, Google·Gemini Home, and Matter Bridge.
+
+![Multi-Ecosystem Smart Curator & Independent Room Systems](docs/ui/curator.png)
+
 ### Grid Energy, AI Control & Zero-Hassle Migration
 
 * **Grid Energy Dashboard**: Multi-account **SGCC 95598** & **CSG** billing/TOU tariff sync feeding Home Assistant's native **Energy** statistics.
@@ -370,7 +378,7 @@ Measured via `python -m bench.gate` (`44/44` gates passing) and verified against
 
 * **Startup & Memory**: `startup.imports_ms ~31.4 ms`; `500` devices / `2,500` entities idle RSS **`~49.0 MB`**.
 * **Latency & Rendering**: `500`-entity fanout `p99 ~1.5 ms`; panel first render `~12.6 ms`; incremental HA state update **`~0.6 ms`**.
-* **Compact Bundle & Coverage**: Core UI gzip-9 **`~53.9 KB` (`55,173 B`)**; bundled `15,185` MIoT model index (`77.0 KB`) and Zigbee/BLE/Mesh catalog (`39.2 KB`); `v0.3.9` full `unihome.zip` **`~1.72 MB` (`1,799,143 B`)**; **`4,526`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
+* **Compact Bundles & Native Rust Core**: `v0.5.0` ships the zero-GIL Rust `abi3` native core (`.rodata` static catalog + BLE Mesh / Crypto / Media engines): per-architecture slim zips (`unihome-linux-x86_64-musl.zip`, `unihome-linux-aarch64-musl.zip`, `unihome-darwin-arm64.zip`, etc.) are **`~2.68–2.78 MiB`**, while the universal HACS/Marketplace `unihome.zip` bundling all 6 `.abi3.so` binaries is **`~7.20 MiB` (`7,545,157 B`)**; backed by **`4,526+`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
 
 ### Quick FAQ (English)
 
