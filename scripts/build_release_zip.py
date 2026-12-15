@@ -1071,7 +1071,38 @@ def _migrate_offline_deferred() -> bool:
     )
 
 
-def _entries() -> list[tuple[Path, str]]:
+def _is_native_binary_arcname(arcname: str) -> bool:
+    return arcname.startswith("_native/") and arcname.endswith((".so", ".pyd"))
+
+
+def _native_tag_from_filename(filename: str) -> str:
+    for suffix in (".abi3.so", ".abi3.pyd", ".so", ".pyd"):
+        if filename.endswith(suffix):
+            return filename[: -len(suffix)]
+    return Path(filename).stem
+
+
+def split_zip_filename(native_tag: str) -> str:
+    """Return the split release zip filename for a native arch tag."""
+    slug = native_tag.replace("x86_64", "x86\x0064").replace("_", "-").replace("\x00", "_")
+    return f"unihome-{slug}.zip"
+
+
+def available_native_tags(integration_dir: Path | None = None) -> tuple[str, ...]:
+    """Return sorted native binary tags currently staged under `_native/`."""
+    native_dir = (integration_dir or INTEGRATION) / "_native"
+    if not native_dir.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            _native_tag_from_filename(p.name)
+            for p in native_dir.iterdir()
+            if p.is_file() and p.name.endswith((".so", ".pyd"))
+        )
+    )
+
+
+def _entries(native_tags: tuple[str, ...] | None = None) -> list[tuple[Path, str]]:
     skip_core_rels = set(_SKIP_CORE_RELS)
     if _migrate_offline_deferred():
         skip_core_rels.add("cli/migrate_offline.py")
@@ -1082,6 +1113,20 @@ def _entries() -> list[tuple[Path, str]]:
         skip_top_dirs=_SKIP_CORE_TOP_DIRS,
         skip_rels=skip_core_rels,
     )
+    if native_tags is not None:
+        wanted = set(native_tags)
+        present = set(available_native_tags(INTEGRATION))
+        missing = sorted(wanted - present)
+        if missing:
+            raise FileNotFoundError(
+                f"missing requested native binary for tag(s): {', '.join(missing)}"
+            )
+        entries = [
+            (p, arcname)
+            for p, arcname in entries
+            if not _is_native_binary_arcname(arcname)
+            or _native_tag_from_filename(arcname.rsplit("/", 1)[-1]) in wanted
+        ]
     for src, arcname in _LEGAL_FILES:
         if not src.is_file():
             raise FileNotFoundError(f"required legal file missing: {src}")
@@ -1089,8 +1134,8 @@ def _entries() -> list[tuple[Path, str]]:
     return entries
 
 
-def files() -> list[Path]:
-    return [p for p, _ in _entries()]
+def files(native_tags: tuple[str, ...] | None = None) -> list[Path]:
+    return [p for p, _ in _entries(native_tags=native_tags)]
 
 
 def _minify_svg(src: str) -> str:
@@ -1136,16 +1181,12 @@ def _transform_entry(
     return name, data, zipfile.ZIP_DEFLATED
 
 
-def build(tag: str, out: Path) -> Path:
-    manifest = stamped_manifest(tag)
-    entries = _entries()
-    locale_keys = _locale_key_tables()
+def _write_zip_from_transformed(out: Path, items: list[tuple[str, bytes, int]]) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out.with_suffix(f"{out.suffix}.tmp")
     try:
         with zipfile.ZipFile(tmp_out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-            for p, name in entries:
-                arcname, data, ctype = _transform_entry(p, name, manifest, locale_keys)
+            for arcname, data, ctype in items:
                 info = zipfile.ZipInfo(arcname, _FIXED_TIME)
                 info.compress_type = ctype
                 info.external_attr = (0o755 if arcname.endswith((".so", ".pyd")) else 0o644) << 16
@@ -1161,13 +1202,81 @@ def build(tag: str, out: Path) -> Path:
     return out
 
 
+def build(tag: str, out: Path, *, native_tags: tuple[str, ...] | None = None) -> Path:
+    manifest = stamped_manifest(tag)
+    entries = _entries(native_tags=native_tags)
+    locale_keys = _locale_key_tables()
+    transformed = [_transform_entry(p, name, manifest, locale_keys) for p, name in entries]
+    return _write_zip_from_transformed(out, transformed)
+
+
+def build_split_releases(
+    tag: str,
+    out_dir: Path,
+    *,
+    include_universal: bool = True,
+) -> list[Path]:
+    """Build universal `unihome.zip` and one slim per-arch zip per staged native binary."""
+    manifest = stamped_manifest(tag)
+    entries = _entries()
+    locale_keys = _locale_key_tables()
+    transformed = [_transform_entry(p, name, manifest, locale_keys) for p, name in entries]
+
+    outputs: list[Path] = []
+    if include_universal:
+        outputs.append(_write_zip_from_transformed(out_dir / "unihome.zip", transformed))
+
+    tags = sorted(
+        {
+            _native_tag_from_filename(arcname.rsplit("/", 1)[-1])
+            for arcname, _, _ in transformed
+            if _is_native_binary_arcname(arcname)
+        }
+    )
+    for native_tag in tags:
+        arch_items = [
+            item
+            for item in transformed
+            if not _is_native_binary_arcname(item[0])
+            or _native_tag_from_filename(item[0].rsplit("/", 1)[-1]) == native_tag
+        ]
+        outputs.append(_write_zip_from_transformed(out_dir / split_zip_filename(native_tag), arch_items))
+    return outputs
+
+
+def _parse_native_arg(raw: str) -> tuple[str, ...] | None:
+    cleaned = raw.strip()
+    if cleaned.lower() in ("all", "*"):
+        return None
+    if cleaned.lower() in ("none", ""):
+        return ()
+    return tuple(part.strip() for part in cleaned.split(",") if part.strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--tag", required=True, help="release tag, for example v0.1.1")
     ap.add_argument("--out", type=Path, default=ROOT / "dist" / "unihome.zip")
+    ap.add_argument(
+        "--native",
+        default="all",
+        help="native binaries to include: 'all', 'none', or comma-separated arch tags",
+    )
+    ap.add_argument(
+        "--split-dir",
+        type=Path,
+        default=None,
+        help="directory for universal unihome.zip plus per-arch split zips",
+    )
     args = ap.parse_args(argv)
-    out = build(args.tag, args.out)
-    print(f"{out} ({out.stat().st_size} bytes, {len(files())} files)")
+    if args.split_dir is not None:
+        outs = build_split_releases(args.tag, args.split_dir)
+        for out in outs:
+            print(f"{out} ({out.stat().st_size} bytes)")
+        return 0
+    native_tags = _parse_native_arg(args.native)
+    out = build(args.tag, args.out, native_tags=native_tags)
+    print(f"{out} ({out.stat().st_size} bytes, {len(files(native_tags=native_tags))} files)")
     return 0
 
 

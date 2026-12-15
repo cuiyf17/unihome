@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -223,3 +224,52 @@ def test_changelog_section():
     assert "## [" not in body
     with pytest.raises(SystemExit):
         sec.section("9.9.9", text)
+
+
+def test_split_per_arch_zips_and_native_filtering(build, tmp_path, monkeypatch):
+    tag = f"v{build.manifest_version()}"
+    fake_integ = tmp_path / "unihome"
+    shutil.copytree(
+        build.INTEGRATION,
+        fake_integ,
+        ignore=shutil.ignore_patterns("_native", "__pycache__", ".pytest_cache"),
+    )
+    native_dir = fake_integ / "_native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    (native_dir / "linux_x86_64_musl.abi3.so").write_bytes(b"ELF-x86_64-musl")
+    (native_dir / "darwin_arm64.abi3.so").write_bytes(b"MACH-arm64")
+
+    monkeypatch.setattr(build, "INTEGRATION", fake_integ)
+    assert build.available_native_tags() == ("darwin_arm64", "linux_x86_64_musl")
+
+    dist_dir = tmp_path / "dist"
+    outs = build.build_split_releases(tag, dist_dir)
+    assert [p.name for p in outs] == [
+        "unihome.zip",
+        "unihome-darwin-arm64.zip",
+        "unihome-linux-x86_64-musl.zip",
+    ]
+
+    with zipfile.ZipFile(dist_dir / "unihome.zip") as z:
+        univ_natives = sorted(n for n in z.namelist() if n.startswith("_native/"))
+        assert univ_natives == [
+            "_native/darwin_arm64.abi3.so",
+            "_native/linux_x86_64_musl.abi3.so",
+        ]
+
+    for zip_name, native_arc in (
+        ("unihome-darwin-arm64.zip", "_native/darwin_arm64.abi3.so"),
+        ("unihome-linux-x86_64-musl.zip", "_native/linux_x86_64_musl.abi3.so"),
+    ):
+        with zipfile.ZipFile(dist_dir / zip_name) as z:
+            natives = [n for n in z.namelist() if n.startswith("_native/")]
+            assert natives == [native_arc]
+            info = z.getinfo(native_arc)
+            assert (info.external_attr >> 16) == 0o755
+
+    no_native = build.build(tag, tmp_path / "no-native.zip", native_tags=())
+    with zipfile.ZipFile(no_native) as z:
+        assert [n for n in z.namelist() if n.startswith("_native/")] == []
+
+    with pytest.raises(FileNotFoundError):
+        build.build(tag, tmp_path / "missing.zip", native_tags=("missing_arch",))
