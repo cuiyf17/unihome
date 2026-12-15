@@ -414,6 +414,29 @@ const HANDLERS = {
   "unihome/csg_sms_login": () => ({ ok: true, sgcc: { enabled: true, provider: "csg", has_token: true, daily_budget: { date: "2026-12-01", used: 1, budget: 2, remaining: 1 }, accounts: [] } }),
   "unihome/haier_probe": (m) => ({ reachable: true, host: m.host, port: m.port || 56800, mac: m.mac || "001122334455", model: m.model || "LHPA200-1.0HU1", attrs: { target_temp: 50, current_temp: 48 }, error: "" }),
   "unihome/haier_save": (m) => ({ ok: true, haier_lan: [{ host: m.host, port: m.port || 56800, mac: m.mac || "", model: m.model || "LHPA200-1.0HU1", name: m.name || "", enabled: true, has_key: !!m.key }] }),
+  "unihome/ha_entity_card_save": (m) => {
+    const eid = String(m.entity_id || "").replace(/^ha_ent:/, "").trim().toLowerCase();
+    const dom = eid.split(".")[0] || "switch";
+    return {
+      ok: true,
+      did: `ha_ent:${eid}`,
+      device: {
+        did: `ha_ent:${eid}`,
+        name: m.name || eid,
+        room: m.room || "",
+        home: m.home || "",
+        protocol: "ha_entity",
+        ha_entity_card: true,
+        ha_entity_id: eid,
+        online: true,
+        entities: [{ entity_id: eid, platform: dom, name: m.name || eid, key: eid, primary: true }],
+      },
+    };
+  },
+  "unihome/ha_entity_card_delete": (m) => ({
+    ok: true,
+    deleted: String(m.entity_id || "").replace(/^ha_ent:/, "").trim().toLowerCase(),
+  }),
   "unihome/customizes_get": () => ({ shipped: { model_count: 1500, pattern_count: 200, entity_pattern_count: 100, meta: {}, models: ["yeelink.light.ceiling1"] }, market: { model_count: 15185, meta: { synced_at: "2026-12-02" } }, user: {}, loaded_models: [{ model: "yeelink.light.ceiling1", name: "Ceiling Light", count: 1, spec_url: "https://home.miot-spec.com/spec/yeelink.light.ceiling1", has_shipped: true, has_user: false, effective: {} }] }),
   "unihome/customizes_search": (m) => {
     const q = String(m.query || "").trim().toLowerCase();

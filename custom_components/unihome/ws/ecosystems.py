@@ -1950,7 +1950,7 @@ BRIDGE_COMMANDS = (
     vol.Optional("refresh_token", default=""): str,
     vol.Optional("access_token", default=""): str,
     vol.Optional("client_id", default=""): str,
-    vol.Optional("app_source", default="app"): str,
+    vol.Optional("app_source", default=""): str,
 }, pass_rt=True)
 async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Probe a Haier LAN appliance, sweep UDP 7083, or manage Haier cloud account & sync."""
@@ -1975,10 +1975,28 @@ async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: An
                     refresh_token=str(msg.get("refresh_token") or ""),
                     access_token=str(msg.get("access_token") or ""),
                     client_id=str(msg.get("client_id") or ""),
-                    app_source=str(msg.get("app_source") or "app"),
+                    app_source=str(msg.get("app_source") or ""),
                 )
-                synced = await mgr.async_sync_devices(rt)
-                connection.send_result(msg["id"], {**synced, "haier_account": acct})
+                try:
+                    synced = await mgr.async_sync_devices(rt)
+                except Exception as sync_err:
+                    from ..ecosystems.payload import redact_haier_devices
+
+                    cur_devs = list((rt.option("haier") or {}).get("devices") or ())
+                    connection.send_result(
+                        msg["id"],
+                        {
+                            "ok": True,
+                            "haier_account": acct,
+                            "haier_lan": redact_haier_devices(cur_devs),
+                            "discovered": [],
+                            "cloud_devices": [],
+                            "sync_error": str(sync_err)[:200],
+                            "sync_error_code": getattr(sync_err, "code", type(sync_err).__name__),
+                        },
+                    )
+                else:
+                    connection.send_result(msg["id"], {**synced, "haier_account": acct})
             else:
                 connection.send_result(msg["id"], await mgr.async_sync_devices(rt))
         except HaierCloudError as err:

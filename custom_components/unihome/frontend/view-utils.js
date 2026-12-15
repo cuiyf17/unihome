@@ -290,13 +290,21 @@ export async function copyText(text, panel, toastMsg) {
   } catch {
     ok = false;
   }
-  if (!ok && typeof document !== "undefined" && document.body?.appendChild) {
+  const openDlg =
+    panel?._dlg?.open ? panel._dlg
+    : panel?.shadowRoot?.querySelector?.("dialog[open]")
+    || (typeof document !== "undefined" ? document.querySelector?.("dialog[open]") : null);
+  const host = (openDlg && typeof openDlg.appendChild === "function" ? openDlg : null)
+    || (typeof document !== "undefined" ? document.body : null);
+  if (!ok && host && typeof document !== "undefined" && typeof document.createElement === "function") {
     const ta = document.createElement("textarea");
     ta.value = s;
     ta.setAttribute("readonly", "");
-    ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
-    document.body.appendChild(ta);
+    ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none";
+    host.appendChild(ta);
+    ta.focus?.({ preventScroll: true });
     ta.select?.();
+    ta.setSelectionRange?.(0, s.length);
     try {
       ok = !!document.execCommand?.("copy");
     } catch {
@@ -304,7 +312,16 @@ export async function copyText(text, panel, toastMsg) {
     }
     ta.remove?.();
   }
+  if (!ok && s && typeof window !== "undefined" && typeof window.prompt === "function") {
+    const isZh = isZhLang(panel?._effLang?.() ?? panel?.lang ?? panel?._hass?.language);
+    window.prompt(
+      isZh ? "当前浏览器限制自动复制，请手动复制以下内容：" : "Browser blocked automatic copy; copy manually:",
+      s,
+    );
+    return false;
+  }
   if (ok) panel?._toast?.(toastMsg ?? panel?.t?.copied ?? "");
+  return ok;
 }
 
 export function openMoreInfo(panel, eid) {

@@ -5428,6 +5428,7 @@ class UniHomeRuntime:
         return out
 
     def devices_payload(self) -> dict[str, Any]:
+        from .core.ha_entity_cards import collect_panel_device_rows as collect_ha_entity_card_rows
         from .ecosystems.appliances import collect_bridged_ha_devices
 
         dids = list(self.hub.devices)
@@ -5466,6 +5467,22 @@ class UniHomeRuntime:
             bridged.extend(
                 self.esphome_bridge.collect_panel_device_rows(
                     existing_esp, excluded=self.excluded, lang=self.language
+                )
+            )
+        raw_cards = self.option("ha_entity_cards")
+        if raw_cards:
+            existing_eids = {
+                str(e.get("entity_id") or "").strip().lower()
+                for row in (dev_rows + bridged)
+                for e in (row.get("entities") or ())
+                if isinstance(e, Mapping) and e.get("entity_id")
+            }
+            bridged.extend(
+                collect_ha_entity_card_rows(
+                    self.hass,
+                    raw_cards,
+                    existing_entity_ids=existing_eids,
+                    lang=self.language,
                 )
             )
         if home_overrides:
@@ -5699,6 +5716,13 @@ class UniHomeRuntime:
                 return dict(self._bridged_ha_cache[did])
         if did.startswith("group.uh_") and getattr(self, "light_groups", None) is not None:
             for row in self.light_groups.collect_panel_device_rows():
+                self._bridged_ha_cache[str(row["did"])] = row
+            if did in self._bridged_ha_cache:
+                return dict(self._bridged_ha_cache[did])
+        if did.startswith("ha_ent:"):
+            from .core.ha_entity_cards import collect_panel_device_rows as collect_ha_entity_card_rows
+
+            for row in collect_ha_entity_card_rows(self.hass, self.option("ha_entity_cards"), lang=self.language):
                 self._bridged_ha_cache[str(row["did"])] = row
             if did in self._bridged_ha_cache:
                 return dict(self._bridged_ha_cache[did])

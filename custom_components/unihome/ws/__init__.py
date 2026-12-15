@@ -19,8 +19,9 @@ from .common import (
 from .panel import (
     _filters_body, ws_customizes_get, ws_customizes_search, ws_customizes_set, ws_device_extended_detail,
     ws_device_home_set, ws_devices, ws_display_set, ws_filters_get, ws_filters_preview, ws_filters_set,
-    ws_light_group_delete, ws_light_group_save, ws_log_level_set, ws_logs, ws_path_set, ws_settings_get,
-    ws_settings_set, ws_spec_refresh, ws_status, ws_subscribe,
+    ws_ha_entity_card_delete, ws_ha_entity_card_save, ws_light_group_delete, ws_light_group_save,
+    ws_log_level_set, ws_logs, ws_path_set, ws_settings_get, ws_settings_set, ws_spec_refresh,
+    ws_status, ws_subscribe,
 )
 from .cloud import (
     ws_cloud_import_xh, ws_cloud_login_poll, ws_cloud_login_start, ws_cloud_logout,
@@ -93,6 +94,8 @@ __all__ = [
     "ws_filters_preview",
     "ws_filters_set",
     "ws_gateway_control",
+    "ws_ha_entity_card_delete",
+    "ws_ha_entity_card_save",
     "ws_haier_probe",
     "ws_haier_save",
     "ws_homekit_action",
@@ -129,6 +132,8 @@ COMMANDS = (
     ws_devices,
     ws_device_extended_detail,
     ws_device_home_set,
+    ws_ha_entity_card_save,
+    ws_ha_entity_card_delete,
     ws_light_group_save,
     ws_light_group_delete,
     ws_status,

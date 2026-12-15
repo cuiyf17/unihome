@@ -127,7 +127,12 @@ const L = {
     haier_pass: "密码（仅登录换取令牌，不落盘）",
     haier_rtok: "refresh_token（可选）",
     haier_atok: "access_token（可选）",
+    haier_cid: "client_id（可选，OAuth / 小程序抓包）",
     haier_app_src: "客户端来源",
+    haier_src_app: "海尔智家 App（账密 / App 令牌）",
+    haier_src_wxapp: "微信小程序（抓包 refresh_token）",
+    haier_src_oauth: "官方网页 OAuth（ha.haier.net）",
+    haier_login_sync_warn: "已登录海尔账号，但同步设备超时（可点击“同步云端与密钥”重试）",
     haier_login: "登录并同步",
     haier_sync: "同步云端与密钥",
     haier_discover: "UDP 7083 局域网扫描",
@@ -576,7 +581,12 @@ const L = {
     haier_pass: "Password (used for login only, never stored)",
     haier_rtok: "refresh_token (optional)",
     haier_atok: "access_token (optional)",
+    haier_cid: "client_id (optional, OAuth / wxapp)",
     haier_app_src: "App source",
+    haier_src_app: "Haier App (Password / App Token)",
+    haier_src_wxapp: "WeChat Mini-Program (refresh_token)",
+    haier_src_oauth: "Official Web OAuth (ha.haier.net)",
+    haier_login_sync_warn: "Signed in to Haier, but device sync timed out (retry Sync Cloud & Keys)",
     haier_login: "Sign in & Sync",
     haier_sync: "Sync Cloud & Keys",
     haier_discover: "UDP 7083 LAN Sweep",
@@ -1861,7 +1871,8 @@ function renderHaierSection(data, hd, haierProbe, busy, s, esc, icon) {
       ${bf(esc, s.haier_pass, "haier_pass", hd.haier_pass || "", { type: "password", attrs: 'autocomplete="new-password"' })}
       ${bf(esc, s.haier_rtok, "haier_rtok", hd.haier_rtok || "", { type: "password", attrs: 'autocomplete="off"' })}
       ${bf(esc, s.haier_atok, "haier_atok", hd.haier_atok || "", { type: "password", attrs: 'autocomplete="off"' })}
-      ${bs(esc, s.haier_app_src, "haier_app_src", hd.haier_app_src || haierAcct.app_source || "app", [["app", "Haier App"], ["haier", "Haier"]])}
+      ${bf(esc, s.haier_cid, "haier_cid", hd.haier_cid !== undefined ? hd.haier_cid : (haierAcct.client_id || ""), { attrs: 'autocomplete="off"' })}
+      ${bs(esc, s.haier_app_src, "haier_app_src", hd.haier_app_src || haierAcct.app_source || "app", [["app", s.haier_src_app], ["wxapp", s.haier_src_wxapp], ["oauth", s.haier_src_oauth]])}
     </div>
     <div class="acts mb8">
       ${eb("haier_login", esc(s.haier_login), { cls: "pri", ic: hcBusy ? icon("refresh", 14, "spin") : icon("check", 15), dis: hcBusy })}
@@ -4793,7 +4804,8 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
         req.password = d.haier_pass || "";
         req.refresh_token = (d.haier_rtok || "").trim();
         req.access_token = (d.haier_atok || "").trim();
-        req.app_source = d.haier_app_src || "app";
+        req.client_id = (d.haier_cid || "").trim();
+        req.app_source = d.haier_app_src || "";
       }
       const r = await panel._ws(WS.HAIER_PROBE, req);
       if (r) {
@@ -4810,7 +4822,11 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
             s.haierProbe = null;
           }
         }
-        if (act !== "discover") panel._toast(panel.t.saved);
+        if (r.sync_error) {
+          panel._toast(`${s.haier_login_sync_warn}: ${r.sync_error}`);
+        } else if (act !== "discover") {
+          panel._toast(panel.t.saved);
+        }
       }
     });
   }

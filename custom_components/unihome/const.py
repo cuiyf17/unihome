@@ -157,6 +157,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     "pins": {},                                 # did -> router path name (panel "Switch path")
     "device_homes": {},                         # did -> home name override for non-Xiaomi / multi-home devices
     "light_groups": {},                         # gid -> local multi-light/switch group definition
+    "ha_entity_cards": {},                      # entity_id -> user-pinned external HA entity card
     # Import filters + home picker, see core/filters.py (edited in the panel only)
     "filters": {},
     # Per-entity display options {unique_id: {...}}, see core/display.py
@@ -223,7 +224,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
 # changing only these keys does not rebuild the stack (applied live)
 CONF_CENTRAL_CLIENT_ID = "central_client_id"   # persistent hub client id
 LIVE_KEYS = frozenset({
-    "pins", "device_homes", "light_groups", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
+    "pins", "device_homes", "light_groups", "ha_entity_cards", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
     "ai", "ai_rules", "panel", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
     "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video",
     "auto_import_xh", "central_hosts",

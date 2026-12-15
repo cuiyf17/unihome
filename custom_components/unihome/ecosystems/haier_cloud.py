@@ -319,7 +319,9 @@ class HaierAccountManager:
         rtok = str(refresh_token or "").strip()
         atok = str(access_token or "").strip()
         cid = str(client_id or "").strip()
-        src = str(app_source or ("app" if (u and pw) else "wxapp")).strip() or "wxapp"
+        raw_src = str(app_source or "").strip().lower()
+        explicit_src = raw_src if raw_src in ("app", "wxapp", "oauth") else ""
+        src = explicit_src or ("app" if (u and pw) else "wxapp")
 
         if u and pw:
             creds = await client.login_password(u, pw, client_id=cid, app_source=src)
@@ -332,7 +334,37 @@ class HaierAccountManager:
                 expires_at=0.0,
                 account_hint=_mask_account(u or rtok[-6:]),
             )
-            creds = seed if atok else await client.refresh_tokens(seed)
+            if atok:
+                creds = seed
+            else:
+                try_srcs: list[str] = [src]
+                for alt in ("wxapp", "app"):
+                    if alt not in try_srcs:
+                        try_srcs.append(alt)
+                if cid and "oauth" not in try_srcs:
+                    try_srcs.append("oauth")
+                first_err: HaierCloudError | None = None
+                creds = None  # type: ignore[assignment]
+                for cand_src in try_srcs:
+                    cand_seed = HaierCredentials(
+                        access_token="",
+                        refresh_token=rtok,
+                        client_id=cid or "unihome",
+                        app_source=cand_src,
+                        expires_at=0.0,
+                        account_hint=_mask_account(u or rtok[-6:]),
+                    )
+                    try:
+                        creds = await client.refresh_tokens(cand_seed)
+                        break
+                    except HaierCloudError as err:
+                        if first_err is None:
+                            first_err = err
+                        if err.code != "haier_auth" or explicit_src == "oauth":
+                            raise
+                if creds is None:
+                    assert first_err is not None
+                    raise first_err
         elif atok:
             creds = HaierCredentials(
                 access_token=atok,
@@ -569,7 +601,11 @@ class HaierAccountManager:
                                 pending_dm_profiles.append((eff_model, did))
 
         if pending_enrich:
-            await asyncio.gather(*(_enrich_one(d_id, rec, cld) for d_id, rec, cld in pending_enrich))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*(_enrich_one(d_id, rec, cld) for d_id, rec, cld in pending_enrich)),
+                    timeout=15.0,
+                )
 
         saved = {"enabled": bool(cur.get("enabled", False) or devs), "devices": devs}
         will_reload = saved != cur and bool(cur or devs)

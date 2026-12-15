@@ -249,6 +249,7 @@ class HaierCloudClient:
         "gw_host",
         "gw_port",
         "oauth_host",
+        "retries",
         "timeout",
         "uws_host",
     )
@@ -264,6 +265,7 @@ class HaierCloudClient:
         gw_port: int = CHINA_GW_PORT,
         app_id: str = DEFAULT_APP_ID,
         timeout: float = 15.0,
+        retries: int = 2,
     ) -> None:
         self._session = session
         self.account_host = account_host.rstrip("/")
@@ -273,6 +275,7 @@ class HaierCloudClient:
         self.gw_port = int(gw_port)
         self.app_id = app_id
         self.timeout = max(2.0, float(timeout))
+        self.retries = max(1, int(retries))
         self._refresh_cooldown_until: dict[str, float] = {}
 
     async def _req_json(
@@ -285,22 +288,46 @@ class HaierCloudClient:
     ) -> Any:
         import aiohttp
 
-        try:
-            async with asyncio.timeout(self.timeout):
-                async with self._session.request(
-                    method,
-                    url,
-                    json=json_body,
-                    headers=dict(headers or {}),
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
-                ) as resp:
-                    raw = await read_bounded_response(resp, _MAX_BODY_BYTES) or b""
-                    status = resp.status
-        except TimeoutError:
-            raise HaierCloudError("haier_timeout", "Haier cloud request timed out") from None
-        except aiohttp.ClientError as err:
-            raise HaierCloudError("haier_http", f"Haier cloud unreachable: {type(err).__name__}") from None
+        host = urlsplit(url).netloc or "haier cloud"
+        connect_to = min(8.0, self.timeout)
+        client_timeout = aiohttp.ClientTimeout(
+            total=self.timeout,
+            connect=connect_to,
+            sock_connect=connect_to,
+            sock_read=self.timeout,
+        )
+        raw = b""
+        status = 0
+        for attempt in range(self.retries):
+            req_headers = dict(headers or {})
+            if attempt > 0:
+                await asyncio.sleep(0.25)
+                req_headers["Connection"] = "close"
+            try:
+                async with asyncio.timeout(self.timeout):
+                    async with self._session.request(
+                        method,
+                        url,
+                        json=json_body,
+                        headers=req_headers,
+                        allow_redirects=False,
+                        timeout=client_timeout,
+                    ) as resp:
+                        raw = await read_bounded_response(resp, _MAX_BODY_BYTES) or b""
+                        status = resp.status
+                        break
+            except TimeoutError:
+                if attempt + 1 >= self.retries:
+                    raise HaierCloudError(
+                        "haier_timeout",
+                        f"Haier cloud request timed out ({host}; check network or proxy bypass for *.haier.net)",
+                    ) from None
+            except aiohttp.ClientError as err:
+                if attempt + 1 >= self.retries:
+                    raise HaierCloudError(
+                        "haier_http",
+                        f"Haier cloud unreachable ({host}): {type(err).__name__}",
+                    ) from None
         if status in (401, 403):
             raise HaierCloudError("haier_auth", f"Haier auth rejected (HTTP {status})")
         if status >= 400:
@@ -335,6 +362,7 @@ class HaierCloudClient:
             "sign": _sign_request(app_id, app_key, ts, url, body_text),
             "timezone": "+8",
             "language": "zh-CN",
+            "User-Agent": "okhttp/4.9.3",
         }
         if access_token:
             hdr["accessToken"] = access_token
@@ -354,7 +382,8 @@ class HaierCloudClient:
         if not user or not pw:
             raise HaierCloudError("haier_config", "username and password are required")
         cid = client_id.strip() or f"unihome-{secrets.token_hex(8)}"
-        src = app_source or APP_SOURCE_APP
+        raw_src = str(app_source or "").strip().lower()
+        src = APP_SOURCE_APP if raw_src in ("", "haier") else raw_src
         url = f"{self.account_host}/api-gw/oauthserver/account/v1/login"
         body = {"username": user, "password": pw}
         raw = await self._req_json(

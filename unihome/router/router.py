@@ -2559,61 +2559,77 @@ class TransportRouter:
                         if pv.code == 0 or by_key[pv.key].code == _ERR_NO_VALUE:
                             by_key[pv.key] = pv
 
-                for i, nxt in enumerate(rest):
-                    if not missing:
-                        break
-                    sn_nxt = self.stats_name(nxt)
-                    ok_acq, d_probe, t_probe = self._acquire_path(nxt, did, sn_nxt)
-                    if not ok_acq:
-                        self._bump(nxt, did, "skipped_open", op="read")
-                        continue
-                    has_key_fn = getattr(t, "has_pushed_key", None)
-                    push_only_fn = getattr(t, "is_push_only_read", None)
-                    per_key_unpushed = (
-                        bool(missing)
-                        and callable(has_key_fn)
-                        and callable(push_only_fn)
-                        and bool(push_only_fn(did))
-                        and any(not has_key_fn(did, k.siid, k.piid) for k in missing)
-                    )
-                    per_dev_unpushed = (
-                        callable(getattr(t, "has_push", None))
-                        and not self._is_push_for(t, did)
-                        and len(missing) == len(keys)
-                    )
-                    cloud_miss_probe = (
-                        is_cloud(nxt.kind)
-                        and not is_cloud(t.kind)
-                        and not per_dev_unpushed
-                        and not per_key_unpushed
-                    )
-                    if cloud_miss_probe and self._cloud_miss_held(did):
-                        self._release_path(nxt, did, d_probe, t_probe, sn_nxt)
-                        continue            # the local path answered; the cloud was asked lately
-                    has_more = self._has_usable_next(did, rest, i + 1)
-                    to = self.attempt_timeout(nxt, did, "read", has_more)
-                    try:
-                        sub_res = await self._attempt(
-                            nxt, did, lambda tr, ks=list(missing): tr.get_props(ks), "read", to,
-                            _sname=sn_nxt, _is_probe=d_probe, _t_probe=t_probe,
+                local_rest = [c for c in rest if not is_cloud(c.kind)]
+                cloud_rest = [c for c in rest if is_cloud(c.kind)]
+
+                async def _run_rest_candidates(cands: list[Transport]) -> None:
+                    nonlocal missing
+                    for nxt in cands:
+                        if not missing:
+                            break
+                        sn_nxt = self.stats_name(nxt)
+                        ok_acq, d_probe, t_probe = self._acquire_path(nxt, did, sn_nxt)
+                        if not ok_acq:
+                            self._bump(nxt, did, "skipped_open", op="read")
+                            continue
+                        has_key_fn = getattr(t, "has_pushed_key", None)
+                        push_only_fn = getattr(t, "is_push_only_read", None)
+                        per_key_unpushed = (
+                            bool(missing)
+                            and callable(has_key_fn)
+                            and callable(push_only_fn)
+                            and bool(push_only_fn(did))
+                            and any(not has_key_fn(did, k.siid, k.piid) for k in missing)
                         )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
+                        per_dev_unpushed = (
+                            callable(getattr(t, "has_push", None))
+                            and not self._is_push_for(t, did)
+                            and len(missing) == len(keys)
+                        )
+                        cloud_miss_probe = (
+                            is_cloud(nxt.kind)
+                            and not is_cloud(t.kind)
+                            and not per_dev_unpushed
+                            and not per_key_unpushed
+                        )
+                        if cloud_miss_probe and self._cloud_miss_held(did):
+                            self._release_path(nxt, did, d_probe, t_probe, sn_nxt)
+                            continue            # the local path answered; the cloud was asked lately
+                        nxt_idx = rest.index(nxt)
+                        has_more = self._has_usable_next(did, rest, nxt_idx + 1)
+                        to = self.attempt_timeout(nxt, did, "read", has_more)
+                        try:
+                            sub_res = await self._attempt(
+                                nxt, did, lambda tr, ks=list(missing): tr.get_props(ks), "read", to,
+                                _sname=sn_nxt, _is_probe=d_probe, _t_probe=t_probe,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            if cloud_miss_probe and self.config.cloud_miss_gap_s > 0:
+                                self._cloud_miss[did] = self._clock() + min(15.0, self.config.cloud_miss_gap_s)
+                            _LOG.debug("cache-miss fallthrough %s via %s failed: %s",
+                                       did, self.name_of(nxt), type(exc).__name__)
+                            continue
                         if cloud_miss_probe and self.config.cloud_miss_gap_s > 0:
-                            self._cloud_miss[did] = self._clock() + min(15.0, self.config.cloud_miss_gap_s)
-                        _LOG.debug("cache-miss fallthrough %s via %s failed: %s",
-                                   did, self.name_of(nxt), type(exc).__name__)
-                        continue
-                    if cloud_miss_probe and self.config.cloud_miss_gap_s > 0:
-                        self._cloud_miss[did] = self._clock() + self.config.cloud_miss_gap_s
-                    _merge_sub(sub_res, nxt.kind)
-                    missing = [k for k in missing if by_key[k].code != 0]
-                if missing and not prefer_active_mesh and self._supports_active_mesh_kw(t):
+                            self._cloud_miss[did] = self._clock() + self.config.cloud_miss_gap_s
+                        _merge_sub(sub_res, nxt.kind)
+                        missing = [k for k in missing if by_key[k].code != 0]
+
+                if local_rest:
+                    await _run_rest_candidates(local_rest)
+                can_active_mesh = not prefer_active_mesh and self._supports_active_mesh_kw(t)
+                prefer_fn = getattr(t, "prefer_local_active_mesh", None)
+                active_before_cloud = bool(
+                    can_active_mesh and callable(prefer_fn) and prefer_fn(did)
+                )
+
+                async def _try_active_mesh(has_cloud_fallback: bool) -> None:
+                    nonlocal missing
                     sn_t = self.stats_name(t)
                     ok_acq, d_probe, t_probe = self._acquire_path(t, did, sn_t)
                     if ok_acq:
-                        to = self.attempt_timeout(t, did, "read", False)
+                        to = self.attempt_timeout(t, did, "read", has_cloud_fallback)
                         try:
                             sub_res = await self._attempt(
                                 t,
@@ -2635,6 +2651,13 @@ class TransportRouter:
                             missing = [k for k in missing if by_key[k].code != 0]
                     else:
                         self._bump(t, did, "skipped_open", op="read")
+
+                if missing and active_before_cloud:
+                    await _try_active_mesh(bool(cloud_rest))
+                if missing and cloud_rest:
+                    await _run_rest_candidates(cloud_rest)
+                if missing and can_active_mesh and not active_before_cloud:
+                    await _try_active_mesh(False)
                 out = [by_key[k] for k in keys]
         if self._guards and did in self._guards:
             for pv in out:

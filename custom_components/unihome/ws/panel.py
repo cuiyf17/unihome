@@ -785,3 +785,121 @@ async def ws_device_extended_detail(hass: HomeAssistant, connection: Any, msg: d
         "ble_engine": ble_stats,
         "spec_summary": spec_summary,
     })
+
+
+@make_ws_cmd("unihome/ha_entity_card_save", {
+    vol.Required("entity_id"): str,
+    vol.Optional("name"): vol.Any(None, str),
+    vol.Optional("room"): vol.Any(None, str),
+    vol.Optional("home"): vol.Any(None, str),
+}, pass_rt=True)
+def ws_ha_entity_card_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Pin an existing Home Assistant entity onto the UniHome Devices panel (Issue #112)."""
+    from ..core.ha_entity_cards import (
+        HA_ENTITY_DID_PREFIX,
+        MAX_HA_ENTITY_CARDS,
+        build_ha_entity_card_row,
+        normalize_ha_entity_cards,
+        normalize_ha_entity_id,
+    )
+
+    eid = normalize_ha_entity_id(msg.get("entity_id"))
+    if not eid:
+        connection.send_error(msg["id"], "invalid_format", "invalid or unsupported HA entity_id")
+        return
+
+    mgr = getattr(rt, "manager", None)
+    objs = getattr(mgr, "objects", None)
+    if isinstance(objs, Mapping):
+        for ent in objs.values():
+            if str(getattr(ent, "entity_id", "") or "").strip().lower() == eid:
+                connection.send_error(msg["id"], "invalid_format", "entity already managed natively by UniHome")
+                return
+
+    cur = normalize_ha_entity_cards(rt.option("ha_entity_cards"))
+    if eid not in cur and len(cur) >= MAX_HA_ENTITY_CARDS:
+        connection.send_error(msg["id"], "invalid_format", f"at most {MAX_HA_ENTITY_CARDS} HA entity cards supported")
+        return
+
+    prev = cur.get(eid) or {}
+    name = (
+        str(msg.get("name") or "").strip()[:128]
+        if "name" in msg
+        else str(prev.get("name") or "").strip()[:128]
+    )
+    room = (
+        str(msg.get("room") or "").strip()[:64]
+        if "room" in msg
+        else str(prev.get("room") or "").strip()[:64]
+    )
+    home = (
+        str(msg.get("home") or "").strip()[:64]
+        if "home" in msg
+        else str(prev.get("home") or "").strip()[:64]
+    )
+
+    nxt = dict(cur)
+    nxt[eid] = {"entity_id": eid, "name": name, "room": room, "home": home}
+    norm_next = normalize_ha_entity_cards(nxt)
+    if eid not in norm_next:
+        connection.send_error(msg["id"], "invalid_format", "failed to save HA entity card")
+        return
+
+    if isinstance(getattr(rt, "applied_options", None), dict):
+        rt.applied_options["ha_entity_cards"] = fast_copy(norm_next)
+    update_entry_options(hass, rt.entry, ha_entity_cards=norm_next)
+
+    did = f"{HA_ENTITY_DID_PREFIX}{eid}"
+    row = build_ha_entity_card_row(hass, eid, norm_next[eid], lang=str(getattr(rt, "language", "zh") or "zh"))
+    if isinstance(getattr(rt, "_bridged_ha_cache", None), dict):
+        rt._bridged_ha_cache[did] = row
+    bump_fn = getattr(rt, "bump_devices_rev", None)
+    base_rev, rev = bump_fn() if callable(bump_fn) else (0, 0)
+    push_fn = getattr(rt, "panel_push", None)
+    if callable(push_fn) and getattr(rt, "_panel_subs", None):
+        push_fn("devices_delta", {"items": [row], "base_rev": base_rev, "rev": rev})
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "did": did,
+            "card": norm_next[eid],
+            "device": row,
+            **({"base_rev": base_rev, "rev": rev} if rev else {}),
+        },
+    )
+
+
+@make_ws_cmd("unihome/ha_entity_card_delete", {
+    vol.Required("entity_id"): str,
+}, pass_rt=True)
+def ws_ha_entity_card_delete(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Remove a user-pinned HA entity card from the UniHome panel without altering HA state/registry."""
+    from ..core.ha_entity_cards import HA_ENTITY_DID_PREFIX, normalize_ha_entity_cards
+
+    raw = str(msg.get("entity_id") or "").strip().lower()
+    if raw.startswith(HA_ENTITY_DID_PREFIX):
+        raw = raw[len(HA_ENTITY_DID_PREFIX) :].strip()
+    if not raw:
+        connection.send_error(msg["id"], "invalid_format", "invalid entity_id")
+        return
+    cur = normalize_ha_entity_cards(rt.option("ha_entity_cards"))
+    if raw not in cur:
+        connection.send_error(msg["id"], "not_found", "unknown HA entity card")
+        return
+    nxt = {k: v for k, v in cur.items() if k != raw}
+    if isinstance(getattr(rt, "applied_options", None), dict):
+        rt.applied_options["ha_entity_cards"] = fast_copy(nxt)
+    update_entry_options(hass, rt.entry, ha_entity_cards=nxt)
+    did = f"{HA_ENTITY_DID_PREFIX}{raw}"
+    if isinstance(getattr(rt, "_bridged_ha_cache", None), dict):
+        rt._bridged_ha_cache.pop(did, None)
+    bump_fn = getattr(rt, "bump_devices_rev", None)
+    base_rev, rev = bump_fn() if callable(bump_fn) else (0, 0)
+    push_fn = getattr(rt, "panel_push", None)
+    if callable(push_fn) and getattr(rt, "_panel_subs", None):
+        push_fn(
+            "devices_delta",
+            {"items": [{"did": did, "removed": True}], "base_rev": base_rev, "rev": rev},
+        )
+    connection.send_result(msg["id"], {"ok": True, "deleted": raw})

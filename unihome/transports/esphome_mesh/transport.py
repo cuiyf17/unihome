@@ -958,7 +958,9 @@ class EspHomeMeshTransport(Transport):
 
         await self._async_prepare_seq(max(1, len(active_items) * 2))
 
-        async def _fetch_one(k: PropKey, dev: MeshDeviceSpec) -> PropValue:
+        async def _fetch_one(
+            k: PropKey, dev: MeshDeviceSpec, *, mark_unreachable: bool = True
+        ) -> PropValue:
             dst, access = _encode_get_access(dev, k.siid, k.piid)
             await self._async_prepare_seq(2)
             pdus = self._build_pdus(dst, access)
@@ -973,7 +975,8 @@ class EspHomeMeshTransport(Transport):
                 try:
                     reply = await asyncio.wait_for(fut, timeout=self.ack_timeout_s)
                 except TimeoutError as exc:
-                    self.mark_device_unreachable(k.did, emit=True)
+                    if mark_unreachable:
+                        self.mark_device_unreachable(k.did, emit=True)
                     raise DeviceOffline(f"mesh get timeout for {k.did} {k.siid}:{k.piid}", code=-704083036) from exc
             finally:
                 if not fut.done():
@@ -992,9 +995,12 @@ class EspHomeMeshTransport(Transport):
         else:
             sem = asyncio.Semaphore(_GET_CONCURRENCY)
 
-            async def _bounded_fetch(k: PropKey, dev: MeshDeviceSpec) -> PropValue:
+            async def _bounded_fetch(k: PropKey, dev: MeshDeviceSpec) -> PropValue | BaseException:
                 async with sem:
-                    return await _fetch_one(k, dev)
+                    try:
+                        return await _fetch_one(k, dev, mark_unreachable=False)
+                    except (DeviceOffline, NotSupported, TransportError) as exc:
+                        return exc
 
             tasks = [asyncio.create_task(_bounded_fetch(k, dev)) for _idx, k, dev in active_items]
             try:
@@ -1005,8 +1011,22 @@ class EspHomeMeshTransport(Transport):
                         t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
-            for (idx, _k, _dev), pv in zip(active_items, fetched, strict=True):
-                results[idx] = pv
+            ok_count = sum(1 for item in fetched if isinstance(item, PropValue) and item.code == 0)
+            first_err: BaseException | None = None
+            offline_dids: set[str] = set()
+            for (idx, k, _dev), item in zip(active_items, fetched, strict=True):
+                if isinstance(item, PropValue):
+                    results[idx] = item
+                else:
+                    if first_err is None:
+                        first_err = item
+                    if isinstance(item, DeviceOffline):
+                        offline_dids.add(k.did)
+                    results[idx] = PropValue(key=k, value=None, code=-4001, source=self.kind)
+            if ok_count == 0 and first_err is not None:
+                for odid in offline_dids:
+                    self.mark_device_unreachable(odid, emit=True)
+                raise first_err
         return [r for r in results if r is not None]
 
     @staticmethod

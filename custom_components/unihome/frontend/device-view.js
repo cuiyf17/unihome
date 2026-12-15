@@ -400,7 +400,7 @@ const HVAC_ZH={off:"关闭",cool:"制冷",heat:"制热",dry:"除湿",fan_only:"�
 const FAN_ZH={auto:"自动",breeze:"微风",low:"低风","medium low":"中低",medium_low:"中低","medium-low":"中低",medium:"中风",mid:"中风",middle:"中风","medium high":"中高",medium_high:"中高","medium-high":"中高",high:"高风",basic:"标准","full speed":"强力",full_speed:"强力",quiet:"静音",silent:"静音",mute:"静音",turbo:"强力",strong:"强力",boost:"强力",full:"强力",sleep:"睡眠",natural:"自然风",gentle:"柔风",soft:"柔风",diffuse:"柔风"};
 const PRESET_ZH={none:"常规",normal:"常规",standard:"标准",smart:"智能","clothes drying":"干衣",clothes_drying:"干衣",continuous:"连续",eco:"节能",away:"离家",boost:"强力",turbo:"强力",comfort:"舒适",home:"在家",sleep:"睡眠",activity:"活动",quiet:"静音",silent:"静音",auto:"自动",baby:"母婴",health:"健康","wind free":"无风感","anti direct":"防直吹",heater:"电辅热"};
 const SWING_ZH={on:"开启",off:"关闭",vertical:"上下扫风",horizontal:"左右扫风",both:"立体扫风",auto:"自动扫风",all:"全向扫风",none:"定风"};
-const CONN_ZH={conn_mesh:"蓝牙 Mesh 网关",conn_ble:"蓝牙直连 (BLE)",conn_zigbee:"Zigbee 网关",conn_wifi:"Wi-Fi 局域网",conn_zhonghong:"中弘中央空调网关",mesh:"蓝牙 Mesh",ble:"蓝牙 (BLE)",zigbee:"Zigbee",wifi:"Wi-Fi",lan:"局域网直连",cloud:"米家云端",zhonghong:"中弘中央空调网关",haier:"海尔本地直连",home_connect:"Home Connect 云端",homeconnect:"博西局域网",aqara:"绿米局域网",esphome:"ESPHome 本地直连",matter:"Matter",thread:"Thread",light_group:"本地联动灯组"};
+const CONN_ZH={conn_mesh:"蓝牙 Mesh 网关",conn_ble:"蓝牙直连 (BLE)",conn_zigbee:"Zigbee 网关",conn_wifi:"Wi-Fi 局域网",conn_zhonghong:"中弘中央空调网关",mesh:"蓝牙 Mesh",ble:"蓝牙 (BLE)",zigbee:"Zigbee",wifi:"Wi-Fi",lan:"局域网直连",cloud:"米家云端",zhonghong:"中弘中央空调网关",haier:"海尔本地直连",home_connect:"Home Connect 云端",homeconnect:"博西局域网",aqara:"绿米局域网",esphome:"ESPHome 本地直连",matter:"Matter",thread:"Thread",light_group:"本地联动灯组",ha_entity:"HA 现有实体"};
 const ENT_ZH={switch:"开关","switch status":"电源开关",light:"照明开关","indicator light":"指示灯","physical controls locked":"童锁","child lock":"童锁","power-on state":"上电默认状态","default power-on state":"上电默认状态",firmware:"固件版本",battery:"电量","battery level":"电池电量",temperature:"温度","indoor temperature":"室内温度","target temperature":"目标温度","relative humidity":"相对湿度",humidity:"湿度",illumination:"光照度",illuminance:"光照度","motion detection":"人体移动","occupancy status":"存在状态","no motion duration":"无人持续时间",fault:"设备故障","device fault":"设备故障","air conditioner fault":"空调故障","air conditioner":"空调","working time":"运行时长","filter life level":"滤芯剩余寿命","fan level":"风速档位",mode:"运行模式","delay off":"延时关闭","flex switch":"凌动模式","wireless switch":"转无线开关","normal switch":"普通开关","inching switch":"点动开关","turn off indicator light":"关闭指示灯","night light":"夜灯开关","night light switch":"夜灯开关","color temperature":"色温",brightness:"亮度",volume:"音量",mute:"静音",smoke:"烟雾告警",gas:"燃气告警","water leak":"漏水检测",moisture:"浸水状态",door:"门磁状态",lock:"门锁状态",conductivity:"土壤电导率",formaldehyde:"甲醛浓度","idle time":"无人时长",power:"电源",remote:"遥控器",motion:"人体移动",led:"指示灯",sleep:"睡眠状态",supply:"供电","has someone duration":"有人持续时长","no one duration":"无人持续时长","customized property":"自定义属性","door open":"门状态","pause program":"暂停程序","resume program":"继续程序","start program":"启动程序","stop program":"停止程序","remaining time":"剩余时间","program progress":"程序进度","silence on demand":"按需静音",pair:"配对"};
 const STATE_ZH={...COMMON_STATE_ZH,"no faults":"无故障","no fault":"无故障",detected:"检测到",clear:"未检测到",occupied:"有人",unoccupied:"无人",breeze:"微风",low:"低","medium low":"中低",medium_low:"中低",medium:"中","medium high":"中高",medium_high:"中高",high:"高",quiet:"静音",silent:"静音",strong:"强力",turbo:"强力",boost:"强力",eco:"节能",comfort:"舒适",standard:"标准",sleep:"睡眠",natural:"自然风",warm:"暖光",cool:"冷光",daylight:"日光",default:"默认",remember:"断电记忆","power off":"默认关闭","power on":"默认开启","always on":"常亮","always off":"常灭","normal switch":"普通开关","wireless switch":"无线开关","flex switch":"凌动开关","inching switch":"点动开关",leak:"漏水告警",overheat:"过热告警",enabled:"已启用",disabled:"已禁用",false:"关闭",true:"开启","not charging":"未充电","authorized always":"始终允许","authorized when in use":"使用时允许",...HVAC_ZH};
 const EVENT_TYPE_ZH={click:"单击",single:"单击",single_click:"单击",press:"按压",short_press:"短按",double:"双击",double_click:"双击",double_press:"双击",hold:"长按",long_press:"长按",long_click:"长按",long_click_press:"长按",ring:"响铃",doorbell:"门铃",motion:"移动触发",detected:"检测到",cleared:"已恢复",opened:"已打开",closed:"已关闭",rotate:"旋转",shake:"摇一摇",flip:"翻转",locked:"已上锁",unlocked:"已解锁",alarm:"告警"};
@@ -1220,9 +1220,17 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       return wrap(togSvc(on, "fan", eid, disHa, esc), pctRow);
     }
     case "cover": {
-      const hasPos = a.current_position != null || ((a.supported_features || 0) & 4);
+      const sf = a.supported_features;
+      const canOpen = sf == null || Boolean(sf & 1);
+      const canClose = sf == null || Boolean(sf & 2);
+      const canStop = sf == null || Boolean(sf & 8);
+      const hasPos = a.current_position != null || (sf != null && Boolean(sf & 4));
       const pos = a.current_position != null ? Number(a.current_position) : (st.state === "open" ? 100 : 0);
-      const cmds = `<div class="icbs">${sb("cover", "open_cover", eid, esc(s.open), { dis: disHa }, esc)}${sb("cover", "stop_cover", eid, esc(s.stop), { dis: disHa }, esc)}${sb("cover", "close_cover", eid, esc(s.close_cover), { dis: disHa }, esc)}</div>`;
+      const btns = [];
+      if (canOpen) btns.push(sb("cover", "open_cover", eid, esc(s.open), { dis: disHa }, esc));
+      if (canStop) btns.push(sb("cover", "stop_cover", eid, esc(s.stop), { dis: disHa }, esc));
+      if (canClose) btns.push(sb("cover", "close_cover", eid, esc(s.close_cover), { dis: disHa }, esc));
+      const cmds = btns.length ? `<div class="icbs">${btns.join("")}</div>` : "";
       return wrap(cmds, hasPos ? srow({ min: 0, max: 100, value: pos, pct: sliderPct(pos, 0, 100), unit: "%", mode: "cover_pos", dis: disHa, attrs: eidAttr, escFn: esc }, `${pos}%`) : "");
     }
     case "humidifier": {
@@ -1526,16 +1534,28 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
 
   if (prim.platform === "cover") {
     const sf = a.supported_features;
-    const canPos = sf == null || Boolean(sf & 4);
+    const canOpen = sf == null || Boolean(sf & 1);
+    const canClose = sf == null || Boolean(sf & 2);
+    const canPos = (sf == null && a.current_position != null) || Boolean(sf != null && (sf & 4));
     const canStop = sf == null || Boolean(sf & 8);
-    const pos = a.current_position != null ? Number(a.current_position) : (st.state === "open" ? 100 : 0);
+    const hasRealPos = a.current_position != null && Number.isFinite(Number(a.current_position));
+    const isAssumed = Boolean(a.assumed_state);
+    const isUnconfirmed = !hasValState(st.state);
+    const pos = hasRealPos ? Number(a.current_position) : (st.state === "open" ? 100 : (st.state === "closed" ? 0 : 50));
     const panelW = Math.max(4, Math.min(50, (100 - pos) / 2));
-    return `<section class="mi-stage lit">
-      <div class="mi-curtain-box"><div class="mi-curt-l" style="width:${panelW}%"></div><div class="mi-curt-r" style="width:${panelW}%"></div><div class="mi-curt-val">${pos}%</div></div>
+    const stateBadgeText = isUnconfirmed
+      ? (isZh ? "未确认 · 无实测回报" : "Unconfirmed · No feedback")
+      : (isAssumed && !hasRealPos ? (isZh ? "估算 · 无实测回报" : "Assumed · No feedback") : "");
+    const curtainLabel = hasRealPos
+      ? `${pos}%`
+      : (isUnconfirmed ? (isZh ? "未确认" : "Unconfirmed") : (isAssumed ? (isZh ? "估算" : "Assumed") : `${pos}%`));
+    return `<section class="mi-stage${isAssumed || isUnconfirmed ? "" : " lit"}">
+      <div class="mi-curtain-box"><div class="mi-curt-l" style="width:${panelW}%"></div><div class="mi-curt-r" style="width:${panelW}%"></div><div class="mi-curt-val">${esc(curtainLabel)}</div></div>
+      ${stateBadgeText ? `<div style="text-align:center"><span class="pill">${esc(stateBadgeText)}</span></div>` : ""}
       <div class="dev-presets" style="justify-content:center">
-        <button type="button" class="btn sm pri" ${disHa} data-a="svc" data-domain="cover" data-svc="open_cover" data-eid="${esc(eid)}">${icon("arrow-up", 15)}${esc(s.open)}</button>
+        ${canOpen ? `<button type="button" class="btn sm pri" ${disHa} data-a="svc" data-domain="cover" data-svc="open_cover" data-eid="${esc(eid)}">${icon("arrow-up", 15)}${esc(s.open)}</button>` : ""}
         ${canStop ? `<button type="button" class="btn sm" ${disHa} data-a="svc" data-domain="cover" data-svc="stop_cover" data-eid="${esc(eid)}">${icon("stop", 15)}${esc(s.stop)}</button>` : ""}
-        <button type="button" class="btn sm" ${disHa} data-a="svc" data-domain="cover" data-svc="close_cover" data-eid="${esc(eid)}">${icon("arrow-down", 15)}${esc(s.close_cover)}</button>
+        ${canClose ? `<button type="button" class="btn sm" ${disHa} data-a="svc" data-domain="cover" data-svc="close_cover" data-eid="${esc(eid)}">${icon("arrow-down", 15)}${esc(s.close_cover)}</button>` : ""}
       </div>
       ${canPos ? ctlBlock({ title: esc(s.position), out: `<output>${pos}%</output>`, body: `${rangeSlider({ min: 0, max: 100, value: pos, pct: sliderPct(pos, 0, 100), unit: "%", mode: "cover_pos", dis: disHa, attrs: `data-eid="${esc(eid)}"`, escFn: esc })}<div class="dev-presets">${[0, 25, 50, 100].map((p) => `<button type="button" class="btn sm" ${disHa} data-a="lazy" data-mod="device" data-fn="cover_pos_preset" data-eid="${esc(eid)}" data-pos="${p}">${p}%</button>`).join("")}</div>` }) : ""}
       ${a.current_tilt_position != null ? (() => { const tp = sliderPct(Number(a.current_tilt_position) || 0, 0, 100); return ctlBlock({ title: esc(s.tilt), out: `<output>${Math.round(tp)}%</output>`, body: rangeSlider({ min: 0, max: 100, value: Math.round(tp), pct: tp, unit: "%", mode: "cover_tilt", dis: disHa, attrs: `data-eid="${esc(eid)}"`, escFn: esc }) }); })() : ""}
@@ -2466,7 +2486,15 @@ function _fmtControlStatusMeta(dev, e, panel, s, isZh) {
   } else if (pf === "water_heater") {
     stateText = rawLow === "off" ? s.power_off : fmtWhMode(raw, isZh);
   } else if (pf === "cover") {
-    stateText = rawLow === "open" ? (isZh ? "已打开" : "Open") : (rawLow === "closed" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+    if (sa.assumed_state) {
+      stateText = rawLow === "open"
+        ? (isZh ? "估算·开" : "Est. open")
+        : (rawLow === "closed" ? (isZh ? "估算·关" : "Est. closed") : (isZh ? "估算" : "Assumed"));
+    } else if (!hasValState(raw)) {
+      stateText = isZh ? "未确认" : "Unconfirmed";
+    } else {
+      stateText = rawLow === "open" ? (isZh ? "已打开" : "Open") : (rawLow === "closed" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+    }
   } else if (pf === "lock") {
     stateText = rawLow === "locked" ? (isZh ? "已上锁" : "Locked") : (rawLow === "unlocked" ? (isZh ? "已解锁" : "Unlocked") : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
   } else {
@@ -2476,7 +2504,7 @@ function _fmtControlStatusMeta(dev, e, panel, s, isZh) {
     if (u && !String(stateText).trim().endsWith(u)) stateText = `${stateText} ${u}`;
   }
 
-  const isOn = !isUnavail && (
+  const isOn = !isUnavail && !(pf === "cover" && sa.assumed_state) && (
     pf === "climate" || pf === "water_heater"
       ? rawLow !== "off"
       : (pf === "lock" ? rawLow === "unlocked" : ACTIVE_ST.has(rawLow))
@@ -3064,7 +3092,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
 
   const prim = ctlEnts.find((e) => e.primary && !e.disabled) || ctlEnts.find((e) => !e.disabled) || ctlEnts[0] || null;
   const primSt = prim ? entState(panel, prim) : { state: "unknown", attributes: {} };
-  const active = dev.online && (prim && (prim.platform === "climate" || prim.platform === "water_heater")
+  const active = dev.online && !(prim && prim.platform === "cover" && primSt.attributes?.assumed_state) && (prim && (prim.platform === "climate" || prim.platform === "water_heater")
     ? !["off", "unavailable", "unknown", ""].includes(primSt.state)
     : ACTIVE_ST.has(primSt.state));
   const type = deviceType ? deviceType(dev) : "other";
@@ -3075,6 +3103,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const pathLabel = (n) => {
     if (n === "home_connect") return isZh ? "Home Connect 云端" : "Home Connect Cloud";
     if (n === "light_group") return isZh ? "本地联动灯组" : "Local Light Group";
+    if (n === "ha_entity") return isZh ? "HA 现有实体" : "HA Entity";
     return panel && typeof panel._pathLabel === "function" ? panel._pathLabel(n) : n;
   };
 
@@ -3260,7 +3289,8 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       ? `${iosGroup(icon("cog-outline", 15), esc(s.dev_cfg_title), `<div class="ios-row hint"><small class="muted">${esc(s.dev_cfg_hint)}</small></div>${devSetMain.map(ctlRow).join("")}`)}${schedFold(devSetSched, "dev_sched_open")}${disabledFold(devSetDisabled, "cog-outline", ctlRow, "dev_dis_open", s.hidden_dev_disabled)}`
       : "";
     const noiseFold = disabledFold(noiseEnts, "console", ctlRow, "noise_dis_open", s.hidden_noise_disabled);
-    const isNonMiotProto = dev.bridged_ha || ["zhonghong", "homeconnect", "haier", "haier_lan", "esphome", "sgcc"].includes(String(dev.protocol || "").toLowerCase());
+    const isHaCard = Boolean(dev.ha_entity_card || dev.protocol === "ha_entity");
+    const isNonMiotProto = isHaCard || dev.bridged_ha || ["zhonghong", "homeconnect", "haier", "haier_lan", "esphome", "sgcc"].includes(String(dev.protocol || "").toLowerCase());
     const toolsGroup = !isNonMiotProto ? iosGroup(icon("swap-horizontal", 15), esc(s.tools_title), `<div class="ios-row"><div class="acts"><button type="button" class="btn sm" data-a="spec_refresh" data-did="${esc(dev.did)}" ${specBusy ? "disabled" : ""}>${icon("refresh", 15, specBusy ? "spin" : "")}${esc(s.spec_refresh)}</button>${dev.model ? db("go_customizes", `${icon("tune", 15)}${esc(s.customizes_btn)}`, { cls: "btn pri sm", attrs: `data-model="${esc(dev.model)}"` }) : ""}</div></div>`) : "";
     const rawFold = !isNonMiotProto ? `<details class="dev-fold" data-bind="lazy.device.raw_open" ${d.raw_open ? "open" : ""}>
       <summary>${icon("console", 16)}<span>${esc(s.raw_title)}</span><span class="f1"></span>${icon("chevron-down", 18, "muted")}</summary>
@@ -3337,7 +3367,19 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
 
     const specUrl = dev.spec_url && /^https:\/\/home\.miot-spec\.com\//.test(dev.spec_url) ? dev.spec_url : "";
     const bkPill = dev.bindkey === "set" ? `<span class="pill ok">${icon("key-variant", 13)}${esc(s.key_set)}</span>` : (dev.protocol === "ble" || dev.protocol === "mesh" || dev.bindkey ? db("go_keys", `${icon("shield-key-outline", 14)}${esc(s.key_missing)}`) : "");
-    const diagSummary = JSON.stringify({ name: dev.name || "", did: dev.did || "", model: dev.model || "", path: dev.path || "", p50_ms: dev.p50_ms ?? null, home: dev.home || "", room: dev.room || "" });
+    const diagSummary = JSON.stringify({
+      name: dev.name || "",
+      did: dev.did || "",
+      model: dev.model || "",
+      urn: dev.urn || "",
+      fw: dev.fw_version || "",
+      protocol: dev.protocol || "",
+      path: dev.path || "",
+      p50_ms: dev.p50_ms ?? null,
+      home: dev.home || "",
+      room: dev.room || "",
+      paths: paths.map((p) => ({ name: p.name, p50_ms: p.p50_ms ?? null, avail: p.available !== false })),
+    });
     const infoGroup = iosGroup(icon("information-outline", 15), esc(s.info_title), `<div class="ios-row"><div class="kv">
       <span>${esc(s.did)}</span><span><code>${esc(dev.did)}</code> ${db("copy_txt", esc(s.copy), { cls: "btn sm mi-copy-btn", attrs: `data-txt="${esc(dev.did)}"` })}</span>
       ${dev.home ? `<span>${esc(s.home)}</span><span>${esc(dev.home)}</span>` : ""}
@@ -3351,7 +3393,8 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       <span>${esc(s.latency)}</span><span class="num">p50 ${fmtMs(dev.p50_ms)} · p95 ${fmtMs(dev.p95_ms)} ${esc(s.ms)}${dev.circuit === "open" ? ` · <span class="err">${esc(s.circuit_open)}</span>` : ""}</span>
       ${(dev.fallbacks || []).length ? `<span>${esc(s.fallbacks)}</span><span>${dev.fallbacks.map((f) => esc(pathLabel(f))).join(" → ")}</span>` : ""}
     </div></div>`, `<span class="f1"></span>${db("copy_txt", `${icon("text-box-outline", 13)}${esc(s.copy_summary)}`, { cls: "btn sm mi-copy-btn", attrs: `data-txt="${esc(diagSummary)}"` })}`);
-    activeBody = `${devSetGroup}${noiseFold}${lgDevGroup}${genGroup}${netGroup}${infoGroup}${toolsGroup}${rawFold}`;
+    const haCardGroup = isHaCard ? iosGroup(icon("plus", 15), esc(isZh ? "已有 HA 实体卡片" : "Pinned HA Entity Card"), `<div class="ios-row"><div class="ios-info"><b><code>${esc(dev.ha_entity_id || "")}</code></b><small>${esc(isZh ? "直接复用原有 HA 实体与服务，不新建重复实体或 HomeKit 桥接。" : "Reuses existing HA entity & services without duplicates or extra HomeKit bridges.")}</small></div></div><div class="ios-row"><div class="acts"><button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="ha_ent_delete" data-eid="${esc(dev.ha_entity_id || String(dev.did || "").replace(/^ha_ent:/, ""))}">${icon("delete-outline", 14)}${esc(isZh ? "从 UniHome 主页移除卡片（保留原实体）" : "Remove Card from UniHome (Keep HA Entity)")}</button></div></div>`) : "";
+    activeBody = `${devSetGroup}${noiseFold}${haCardGroup}${lgDevGroup}${genGroup}${netGroup}${infoGroup}${toolsGroup}${rawFold}`;
   }
 
   const isFav = !!(panel && panel._favs && panel._favs.has(dev.did));
@@ -3736,6 +3779,64 @@ function renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh) {
   );
 }
 
+const _SUPPORTED_HA_ENT_DOMAINS = new Set([
+  "cover", "switch", "light", "fan", "climate", "water_heater", "lock", "button",
+  "vacuum", "humidifier", "media_player", "valve", "sensor", "binary_sensor",
+  "number", "select", "input_boolean", "input_button",
+]);
+
+function _collectExistingHaEntityCandidates(panel, isZh, draft) {
+  const states = panel?._hass?.states || {};
+  const allDevs = panel?._devs || panel?._s?.devices || [];
+  const nativeEids = new Set();
+  const pinnedMap = new Map();
+  for (const dev of allDevs) {
+    const isCard = Boolean(dev && (dev.ha_entity_card || dev.protocol === "ha_entity"));
+    if (isCard) {
+      const eid = String(dev.ha_entity_id || String(dev.did || "").replace(/^ha_ent:/, "")).trim().toLowerCase();
+      if (eid) pinnedMap.set(eid, dev);
+      continue;
+    }
+    for (const ent of dev?.entities || []) {
+      const eid = String(ent?.entity_id || "").trim().toLowerCase();
+      if (eid) nativeEids.add(eid);
+    }
+  }
+  const q = String(draft?.ha_ent_q || "").trim().toLowerCase();
+  const domFilter = String(draft?.ha_ent_dom || "all").trim().toLowerCase();
+  const mainDoms = new Set(["cover", "switch", "light", "fan", "climate", "lock", "button", "sensor", "binary_sensor"]);
+  const domainRank = (dom) => (dom === "cover" ? 0 : (dom === "switch" || dom === "light" || dom === "lock" || dom === "climate" ? 1 : 2));
+  const out = [];
+  for (const [rawEid, st] of Object.entries(states)) {
+    const eid = String(rawEid || "").trim().toLowerCase();
+    if (!eid || nativeEids.has(eid)) continue;
+    const dot = eid.indexOf(".");
+    if (dot <= 0) continue;
+    const dom = eid.slice(0, dot);
+    if (!_SUPPORTED_HA_ENT_DOMAINS.has(dom)) continue;
+    if (domFilter !== "all") {
+      if (domFilter === "other") {
+        if (mainDoms.has(dom)) continue;
+      } else if (dom !== domFilter) {
+        continue;
+      }
+    }
+    const name = String(st?.attributes?.friendly_name || "").trim() || eid;
+    if (q && !eid.includes(q) && !name.toLowerCase().includes(q)) continue;
+    out.push({
+      entity_id: eid,
+      domain: dom,
+      name,
+      state: String(st?.state ?? "unknown"),
+      assumed: Boolean(st?.attributes?.assumed_state),
+      pinned: pinnedMap.has(eid),
+      pinnedDev: pinnedMap.get(eid) || null,
+    });
+  }
+  out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? 1 : -1) : domainRank(a.domain) - domainRank(b.domain) || a.name.localeCompare(b.name, isZh ? "zh-CN" : "en")));
+  return { items: out, pinned: [...pinnedMap.values()] };
+}
+
 export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
   const isZh = isZhLang(lang);
   const dp = panel?._dp || { dh: "", lg: 0, hs: 0, ro: [] };
@@ -3772,6 +3873,54 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
     ? `<div class="ios-row"><div style="display:grid;gap:6px"><small class="muted">${esc(isZh ? "同房间一键建组：" : "1-click room presets:")}</small><div class="lg-chips">${quickRooms.map(([rm, items]) => `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_room_quick" data-room="${esc(rm)}">${icon("plus", 13)}${esc(rm)} (${items.length})</button>`).join("")}</div></div></div>`
     : "";
   const lgEditorHtml = draft.lg_editing ? renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid: String(draft.lg_id || ""), showCancel: true, panel }) : "";
+  const { items: haEntItems, pinned: haPinned } = _collectExistingHaEntityCandidates(panel, isZh, draft);
+  const haDomTabs = [
+    ["all", isZh ? "全部" : "All"],
+    ["cover", isZh ? "门控 / 窗帘" : "Cover"],
+    ["switch", isZh ? "开关" : "Switch"],
+    ["light", isZh ? "灯光" : "Light"],
+    ["climate", isZh ? "空调" : "Climate"],
+    ["fan", isZh ? "风扇" : "Fan"],
+    ["lock", isZh ? "门锁" : "Lock"],
+    ["button", isZh ? "按钮" : "Button"],
+    ["sensor", isZh ? "传感器" : "Sensor"],
+    ["other", isZh ? "其他" : "Other"],
+  ];
+  const curHaDom = String(draft.ha_ent_dom || "all");
+  const haPinnedHtml = haPinned.length
+    ? haPinned.map((g) => {
+        const eid = String(g.ha_entity_id || String(g.did || "").replace(/^ha_ent:/, ""));
+        return `<div class="ios-row"><div class="ios-row-top">
+          <div class="ios-ic">${icon("plus", 16, g.online ? "pri" : "muted")}</div>
+          <div class="ios-info"><b>${esc(g.name || eid)}</b><small><code>${esc(eid)}</code>${g.room ? ` · ${esc(g.room)}` : ""}</small></div>
+          <div class="acts" style="display:flex;gap:4px">
+            <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="open_did" data-did="${esc(g.did)}">${esc(isZh ? "控制" : "Control")}</button>
+            <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="ha_ent_delete" data-eid="${esc(eid)}" aria-label="${esc(isZh ? "移除卡片" : "Remove")}">${icon("delete-outline", 14)}</button>
+          </div>
+        </div></div>`;
+      }).join("")
+    : "";
+  const haCandRows = haEntItems.slice(0, 40).map((it) => {
+    const stateDesc = it.assumed
+      ? (isZh ? `估算 · ${it.state}` : `Assumed · ${it.state}`)
+      : (it.state === "unknown" ? (isZh ? "未确认" : "Unconfirmed") : it.state);
+    return `<div class="ios-row"><div class="ios-row-top">
+      <div class="ios-info"><b>${esc(it.name)}</b><small><code>${esc(it.entity_id)}</code> · ${esc(stateDesc)}</small></div>
+      ${it.pinned
+        ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="ha_ent_delete" data-eid="${esc(it.entity_id)}">${esc(isZh ? "移除" : "Remove")}</button>`
+        : `<button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="ha_ent_add" data-eid="${esc(it.entity_id)}">${icon("plus", 14)}${esc(isZh ? "添加" : "Add")}</button>`}
+    </div></div>`;
+  }).join("");
+  const haEntGroupHtml = `<div class="ios-group">
+    <div class="ios-hd">${icon("plus", 15)}${esc(isZh ? "添加已有 HA 实体卡片" : "Add Existing HA Entity Cards")}<span style="flex:1"></span><span class="muted num">${haEntItems.length}</span></div>
+    <div class="ios-row hint"><small class="muted">${esc(isZh ? "搜索并添加其他集成或 YAML（如 MQTT cover）创建的已有实体，无需关联设备；直接复用原实体，不产生重复实体或 HomeKit 桥接，移除不影响原自动化。" : "Search & pin existing HA entities (including YAML/MQTT entities without device_id). Reuses original entities with no duplicates or extra HomeKit bridges.")}</small></div>
+    ${haPinnedHtml}
+    <div class="ios-row"><div class="raw-grid">
+      ${fieldHtml(esc(isZh ? "搜索名称 / 实体 ID" : "Search name or entity_id"), `<input type="search" data-bind="lazy.device.ha_ent_q" value="${esc(draft.ha_ent_q || "")}" placeholder="${esc(isZh ? "例如：cover.garage 或 车库门" : "e.g. cover.garage")}">`)}
+      ${fieldHtml(esc(isZh ? "指定房间（可选）" : "Assign room (optional)"), `<input type="text" list="uh-ha-ent-rooms" data-bind="lazy.device.ha_ent_room" value="${esc(draft.ha_ent_room || "")}" placeholder="${esc(isZh ? "留空则按 HA 区域" : "Auto from HA area")}"><datalist id="uh-ha-ent-rooms">${rooms.map((r) => `<option value="${esc(r.includes(" · ") ? r.split(" · ").pop() : r)}"></option>`).join("")}</datalist>`)}
+    </div><div class="lg-chips" style="margin-top:8px">${haDomTabs.map(([dm, lb]) => `<button type="button" class="btn sm ${curHaDom === dm ? "pri" : ""}" data-a="lazy" data-mod="device" data-fn="ha_ent_filter_dom" data-dom="${esc(dm)}">${esc(lb)}</button>`).join("")}</div></div>
+    ${haCandRows || `<div class="ios-row"><div class="ios-info"><small>${esc(isZh ? "没有匹配的 HA 实体，请尝试清空筛选条件或更换关键词。" : "No matching HA entities found.")}</small></div></div>`}
+  </div>`;
   const lgModes = [
     [0, isZh ? "全部灯光" : "All lights"],
     [1, isZh ? "隐藏灯组内单灯" : "Hide grouped lights"],
@@ -3802,6 +3951,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
       <button type="button" class="dlg-close" data-a="dev_close" title="${isZh ? "关闭" : "Close"}" aria-label="${isZh ? "关闭" : "Close"}">${icon("close", 18)}</button>
     </div>
     <div class="dlg-body">
+      ${draft.ha_ent_picker ? haEntGroupHtml : ""}
       <div class="ios-group">
         <div class="ios-hd">${icon("home-automation", 15)}${isZh ? "家庭与设备过滤" : "Home & Device Filters"}</div>
         ${homeSelect}
@@ -3812,6 +3962,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
           <label><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="prefs_hs" ${dp.hs ? "checked" : ""}></label>
         </div></div>
       </div>
+      ${!draft.ha_ent_picker ? haEntGroupHtml : ""}
       <div class="ios-group">
         <div class="ios-hd">${icon("lightbulb", 15)}${esc(isZh ? "灯组配置与管理" : "Light Group Manager")}<span style="flex:1"></span><button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="lg_new">${icon("plus", 14)}${esc(isZh ? "新建灯组" : "New Group")}</button></div>
         ${lgListHtml}
@@ -4055,6 +4206,23 @@ export async function handleAction({ fn, el, ds, panel }) {
       const hasHomeEdit = draft.edit_home !== undefined;
       const editHome = hasHomeEdit ? String(draft.edit_home || "").trim() : undefined;
       const prevHome = String((dev && dev.home) || "").trim();
+      if (dev && (dev.ha_entity_card || dev.protocol === "ha_entity")) {
+        const eid = String(dev.ha_entity_id || String(ds.did || "").replace(/^ha_ent:/, "")).trim().toLowerCase();
+        const nextHome = parsedHome || (hasHomeEdit ? editHome : prevHome);
+        const prevRev = panel?._devRev | 0;
+        const res = await panel._ws("unihome/ha_entity_card_save", {
+          entity_id: eid,
+          name: newName,
+          room: newRoom,
+          home: String(nextHome || "").trim(),
+        });
+        await _applyLightGroupSync(panel, res, res?.device || null, prevRev);
+        delete draft.edit_name;
+        delete draft.edit_room;
+        delete draft.edit_home;
+        panel._toast(s.gen_saved);
+        return panel._render();
+      }
       const didLow = String(ds.did || "").toLowerCase();
       const devs = await panel._ws("config/device_registry/list");
       const haDev = (Array.isArray(devs) ? devs : []).find((x) => (dev && dev.ha_device_id && x.id === dev.ha_device_id) || (Array.isArray(x.identifiers) && x.identifiers.some((id) => id[0] === "unihome" && (id[1] === ds.did || String(id[1] || "").toLowerCase() === didLow))));
@@ -4398,6 +4566,39 @@ export async function handleAction({ fn, el, ds, panel }) {
       draft.lg_id = "";
       panel._toast(isZh ? "已解散灯组" : "Light group deleted");
       return renderDlg();
+    }
+    case "ha_ent_filter_dom":
+      draft.ha_ent_dom = String(ds.dom || "all");
+      return renderDlg();
+    case "ha_ent_add": {
+      const eid = String(ds.eid || "").trim().toLowerCase();
+      if (!eid) return;
+      const prevRev = panel?._devRev | 0;
+      const roomOv = String(draft.ha_ent_room || "").trim();
+      const res = await panel._ws("unihome/ha_entity_card_save", {
+        entity_id: eid,
+        ...(roomOv ? { room: roomOv } : {}),
+      });
+      await _applyLightGroupSync(panel, res, res?.device || null, prevRev);
+      panel._toast(isZh ? "已添加到 UniHome 主页" : "Entity card added");
+      return renderDlg();
+    }
+    case "ha_ent_delete": {
+      const eid = String(ds.eid || "").trim().toLowerCase().replace(/^ha_ent:/, "");
+      if (!eid) return;
+      const prevRev = panel?._devRev | 0;
+      const delRes = await panel._ws("unihome/ha_entity_card_delete", { entity_id: eid });
+      await _applyLightGroupSync(
+        panel,
+        delRes,
+        { did: `ha_ent:${eid}`, removed: true },
+        prevRev
+      );
+      if (panel._s?.devDid === `ha_ent:${eid}`) {
+        closeDlg(panel);
+      }
+      panel._toast(isZh ? "已从 UniHome 移除（原 HA 实体保留）" : "Removed from UniHome (HA entity untouched)");
+      return panel._s?.devCfg ? renderDlg() : panel._render();
     }
   }
 }
