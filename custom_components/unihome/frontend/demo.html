@@ -531,6 +531,7 @@ const HANDLERS = {
   "unihome/filters_set": (m) => { filters = structuredClone(m.filters); return { filters, preview: fltPreview(filters) }; },
   "unihome/status": () => status(),
   "unihome/devices": () => ({ devices: structuredClone(DEVICES), rooms: ["客厅", "餐厅", "卧室", "书房", "走廊", "玄关"] }),
+  "unihome/device_extended_detail": (m) => { const d = DEVICES.find((x) => x.did === m.did); return { ok: true, did: m.did || "", entity_id: m.entity_id || "", route: d ? { kind: d.kind, ok: true } : {}, proxy_rssi: {}, ble_engine: {}, spec_summary: d ? { model: d.model || "", urn: d.urn || "", protocol: d.kind || "" } : {} }; },
   "unihome/settings_get": () => ({ options: { ...options }, schema: SCHEMA }),
   "unihome/settings_set": (m) => { options = { ...options, ...m.options }; return { options: { ...options } }; },
   "unihome/logs": (m) => ({ lines: logs.slice(-(m.limit || 500)), backend_level: "INFO", configured_level: "WARNING", ble_stats: { available: true, frames: 120, published: 85, mesh_messages: 42, no_key: 0, decrypt_failed: 0, heard_devices: 3, proxies_connected: 2, conflicts: 0 } }),

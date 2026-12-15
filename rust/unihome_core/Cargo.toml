@@ -1,0 +1,33 @@
+[package]
+name = "unihome_core"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "unihome_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
+energy-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
+hex = "0.4"
+media-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py312"] }
+rustc-hash = "2.1"
+serde_json = "1"
+
+[build-dependencies]
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "a4af0a478974920bf7f02ebd744f2fe3a72f3897" }
+flate2 = "1.1"
+serde_json = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
+panic = "unwind"

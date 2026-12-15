@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import struct
-import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
@@ -26,7 +25,6 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from . import protocol_core as _pc
-from .mibeacon import _get_aes_alg
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.ciphers.aead import AESCCM
@@ -142,27 +140,20 @@ def _get_ccm(key: bytes, tag_length: int) -> Any:
 
 # ---- crypto primitives ------------------------------------------------------
 
-_ECB_TLS = threading.local()
+class _RustEcbEncryptor:
+    """Zero-allocation ECB encryptor adapter backed by Rust ``unihome_core.aes_ecb``."""
+
+    __slots__ = ("_key",)
+
+    def __init__(self, key: bytes) -> None:
+        self._key = bytes(key)
+
+    def update(self, block: bytes | bytearray | memoryview) -> bytes:
+        return _pc.aes_ecb(self._key, bytes(block))
 
 
-def _ecb_encryptor(key: bytes) -> Any:
-    cache: dict[bytes, Any] | None = getattr(_ECB_TLS, "cache", None)
-    if cache is None:
-        cache = {}
-        _ECB_TLS.cache = cache
-    enc = cache.get(key)
-    if enc is None:
-        from cryptography.hazmat.primitives.ciphers import Cipher, modes
-
-        if len(cache) >= 64:
-            cache.pop(next(iter(cache)))
-        enc = Cipher(_get_aes_alg(key), modes.ECB()).encryptor()
-        cache[key] = enc
-    return enc
-
-
-def _ecb_encryptor(key: bytes) -> Any:
-    return _pc._ecb_encryptor(key)
+def _ecb_encryptor(key: bytes) -> _RustEcbEncryptor:
+    return _RustEcbEncryptor(key)
 
 
 def aes_ecb(key: bytes, block: bytes) -> bytes:
@@ -1027,7 +1018,6 @@ class MeshDecoder:
     ) -> None:
         if len(net_key) != 16 or len(app_key) != 16:
             raise ValueError("net_key and app_key must be 16 bytes")
-        from cryptography.hazmat.primitives.ciphers import Cipher, modes
         from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
         self.net_key, self.app_key = net_key, app_key
@@ -1042,7 +1032,7 @@ class MeshDecoder:
         self.aid = k4(app_key)
         self._beacon_key = beacon_key(net_key)
         self._net_k2 = k2(net_key)
-        self._priv_enc = Cipher(_get_aes_alg(self._net_k2[2]), modes.ECB()).encryptor()
+        self._priv_enc = _RustEcbEncryptor(self._net_k2[2])
         self._net_ccm = {
             4: AESCCM(self._net_k2[1], tag_length=4),
             8: AESCCM(self._net_k2[1], tag_length=8),

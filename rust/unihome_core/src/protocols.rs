@@ -1,0 +1,607 @@
+use mesh_core::crypto::rc4_drop as rust_rc4_drop;
+use protocols_core::{
+    aqara, broadlink, cloud_rc4, gree, haier, midea, miio::MiioCrypto as InnerMiioCrypto, reactor,
+    tplink, tuya, zhonghong,
+};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyList};
+
+#[pyclass]
+pub struct MiioCrypto {
+    inner: InnerMiioCrypto,
+}
+
+#[pymethods]
+impl MiioCrypto {
+    #[new]
+    pub fn new(token: &[u8]) -> PyResult<Self> {
+        let inner = InnerMiioCrypto::new(token).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    pub fn encrypt<'py>(&self, py: Python<'py>, plaintext: &[u8]) -> Bound<'py, PyBytes> {
+        let out = py.allow_threads(|| self.inner.encrypt(plaintext));
+        PyBytes::new_bound(py, &out)
+    }
+
+    pub fn decrypt<'py>(&self, py: Python<'py>, ciphertext: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let out = py
+            .allow_threads(|| self.inner.decrypt(ciphertext))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &out))
+    }
+
+    pub fn pack<'py>(&self, py: Python<'py>, did: u64, stamp: u32, plaintext: &[u8]) -> Bound<'py, PyBytes> {
+        let out = py.allow_threads(|| self.inner.pack(did, stamp, plaintext));
+        PyBytes::new_bound(py, &out)
+    }
+
+    pub fn unpack<'py>(&self, py: Python<'py>, frame: &[u8]) -> PyResult<(u64, u32, Bound<'py, PyBytes>)> {
+        let (did, stamp, plain) = py
+            .allow_threads(|| self.inner.unpack(frame))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((did, stamp, PyBytes::new_bound(py, &plain)))
+    }
+}
+
+#[pyfunction]
+pub fn rc4_drop<'py>(py: Python<'py>, key: &[u8], drop_bytes: usize, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    if key.is_empty() {
+        return Err(PyValueError::new_err("empty RC4 key"));
+    }
+    let out = py.allow_threads(|| rust_rc4_drop(key, drop_bytes, data));
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn rc4_sign_nonce(ssecurity: &str, nonce: &str) -> PyResult<String> {
+    cloud_rc4::sign_nonce(ssecurity, nonce).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn rc4_signature(method: &str, path: &str, signed_nonce: &str, params: Vec<(String, String)>) -> String {
+    cloud_rc4::signature(method, path, signed_nonce, &params)
+}
+
+#[pyfunction]
+pub fn rc4_encrypt_b64(py: Python<'_>, signed_nonce: &str, text: &[u8]) -> PyResult<String> {
+    py.allow_threads(|| cloud_rc4::encrypt_b64(signed_nonce, text))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn rc4_decrypt_b64<'py>(
+    py: Python<'py>,
+    signed_nonce: &str,
+    data_b64: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| cloud_rc4::decrypt_b64(signed_nonce, data_b64))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn rc4_encrypt_params(
+    py: Python<'_>,
+    method: &str,
+    path: &str,
+    ssecurity: &str,
+    nonce: &str,
+    params: Vec<(String, String)>,
+) -> PyResult<(Vec<(String, String)>, String)> {
+    py.allow_threads(|| cloud_rc4::encrypt_params(method, path, ssecurity, nonce, &params))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (key, plain, pad = true))]
+pub fn tuya_aes_ecb_encrypt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    plain: &[u8],
+    pad: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| tuya::aes_ecb_encrypt(key, plain, pad))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (key, ciphertext, unpad = true))]
+pub fn tuya_aes_ecb_decrypt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    ciphertext: &[u8],
+    unpad: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| tuya::aes_ecb_decrypt(key, ciphertext, unpad))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (key, plain, iv, aad = None))]
+pub fn tuya_aes_gcm_encrypt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    plain: &[u8],
+    iv: &[u8],
+    aad: Option<&[u8]>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    let aad_bytes = aad.unwrap_or(b"");
+    let (ct, tag) = py
+        .allow_threads(|| tuya::aes_gcm_encrypt(key, plain, iv, aad_bytes))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((PyBytes::new_bound(py, &ct), PyBytes::new_bound(py, &tag)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (key, ciphertext, iv, tag, aad = None))]
+pub fn tuya_aes_gcm_decrypt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    ciphertext: &[u8],
+    iv: &[u8],
+    tag: &[u8],
+    aad: Option<&[u8]>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let aad_bytes = aad.unwrap_or(b"");
+    let out = py
+        .allow_threads(|| tuya::aes_gcm_decrypt(key, ciphertext, iv, tag, aad_bytes))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn tuya_hmac_sha256<'py>(py: Python<'py>, key: &[u8], data: &[u8]) -> Bound<'py, PyBytes> {
+    let out = tuya::tuya_hmac_sha256(key, data);
+    PyBytes::new_bound(py, &out)
+}
+
+#[pyfunction]
+pub fn tuya_crc32(data: &[u8]) -> u32 {
+    tuya::crc32_u32(data)
+}
+
+#[pyfunction]
+pub fn tuya_derive_session_key<'py>(
+    py: Python<'py>,
+    local_key: &[u8],
+    client_nonce: &[u8],
+    device_nonce: &[u8],
+    version: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = tuya::derive_session_key(local_key, client_nonce, device_nonce, version)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_sign_v2<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &midea::sign_v2(data))
+}
+
+#[pyfunction]
+pub fn midea_aes_ecb_encrypt<'py>(py: Python<'py>, data: &[u8], key: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| midea::encrypt_aes_ecb(data, key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_aes_ecb_decrypt<'py>(py: Python<'py>, data: &[u8], key: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| midea::decrypt_aes_ecb(data, key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_aes_cbc_encrypt<'py>(py: Python<'py>, key: &[u8], data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| midea::encrypt_aes_cbc(key, data))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_aes_cbc_decrypt<'py>(py: Python<'py>, key: &[u8], data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| midea::decrypt_aes_cbc(key, data))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_encode_v2_packet<'py>(
+    py: Python<'py>,
+    device_id: u64,
+    command: &[u8],
+    message_type: &[u8],
+    magic: &[u8],
+    message_id: &[u8],
+    timestamp: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    if message_type.len() != 2 || magic.len() != 2 || message_id.len() != 4 || timestamp.len() != 8 {
+        return Err(PyValueError::new_err("invalid V2 header slice lengths"));
+    }
+    let out = midea::encode_v2_packet(
+        device_id,
+        command,
+        message_type.try_into().unwrap(),
+        magic.try_into().unwrap(),
+        message_id.try_into().unwrap(),
+        timestamp.try_into().unwrap(),
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_decode_v2_packet<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| midea::decode_v2_packet(data))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_encode_v3_encrypted<'py>(
+    py: Python<'py>,
+    packet_id: u16,
+    data: &[u8],
+    local_key: &[u8],
+    packet_type: u8,
+    padding_bytes: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| midea::encode_v3_encrypted(packet_id, data, local_key, packet_type, padding_bytes))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (packet, local_key = None))]
+pub fn midea_decode_v3_packet<'py>(
+    py: Python<'py>,
+    packet: &[u8],
+    local_key: Option<&[u8]>,
+) -> PyResult<(u8, Bound<'py, PyBytes>)> {
+    let (ptype, out) = py
+        .allow_threads(|| midea::decode_v3_packet(packet, local_key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((ptype, PyBytes::new_bound(py, &out)))
+}
+
+#[pyfunction]
+pub fn midea_derive_local_key<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    handshake_payload: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = midea::derive_local_key(key, handshake_payload)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn midea_udpid_bytes<'py>(py: Python<'py>, device_id: &[u8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &midea::udpid_bytes(device_id))
+}
+
+#[pyfunction]
+pub fn gree_v1_encrypt(py: Python<'_>, key: &[u8], payload: &[u8]) -> PyResult<String> {
+    py.allow_threads(|| gree::v1_encrypt(key, payload))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn gree_v1_decrypt<'py>(py: Python<'py>, key: &[u8], pack_b64: &str) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| gree::v1_decrypt(key, pack_b64))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn gree_v2_encrypt(py: Python<'_>, key: &[u8], payload: &[u8]) -> PyResult<(String, String)> {
+    py.allow_threads(|| gree::v2_encrypt(key, payload))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn gree_v2_decrypt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    pack_b64: &str,
+    tag_b64: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| gree::v2_decrypt(key, pack_b64, tag_b64))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn broadlink_aes_encrypt<'py>(
+    py: Python<'py>,
+    payload: &[u8],
+    key: &[u8],
+    iv: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| broadlink::aes_encrypt(payload, key, iv))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn broadlink_aes_decrypt<'py>(
+    py: Python<'py>,
+    ciphertext: &[u8],
+    key: &[u8],
+    iv: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| broadlink::aes_decrypt(ciphertext, key, iv))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn broadlink_pack_packet<'py>(
+    py: Python<'py>,
+    devtype: u16,
+    packet_type: u16,
+    count: u16,
+    mac_be: &[u8],
+    device_id: u32,
+    payload: &[u8],
+    key: &[u8],
+    iv: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    if mac_be.len() != 6 {
+        return Err(PyValueError::new_err("mac must be 6 bytes"));
+    }
+    let out = py
+        .allow_threads(|| {
+            broadlink::pack_packet(
+                devtype,
+                packet_type,
+                count,
+                mac_be.try_into().unwrap(),
+                device_id,
+                payload,
+                key,
+                iv,
+            )
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (resp, key = None, iv = None, check_error = true))]
+pub fn broadlink_unpack_packet<'py>(
+    py: Python<'py>,
+    resp: &[u8],
+    key: Option<&[u8]>,
+    iv: Option<&[u8]>,
+    check_error: bool,
+) -> PyResult<(u16, u16, u16, Bound<'py, PyBytes>, u32, i16, Bound<'py, PyBytes>)> {
+    let iv_bytes = iv.unwrap_or(&broadlink::INIT_IV);
+    let (devtype, ptype, count, mac, did, err, payload) = py
+        .allow_threads(|| broadlink::unpack_packet(resp, key, iv_bytes, check_error))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((
+        devtype,
+        ptype,
+        count,
+        PyBytes::new_bound(py, &mac),
+        did,
+        err,
+        PyBytes::new_bound(py, &payload),
+    ))
+}
+
+#[pyfunction]
+pub fn zhonghong_checksum(data: &[u8]) -> u8 {
+    zhonghong::checksum(data)
+}
+
+#[pyfunction]
+pub fn zhonghong_build_frame<'py>(
+    py: Python<'py>,
+    gateway: u8,
+    function: u8,
+    control: u8,
+    count: u8,
+    payload: &[u8],
+) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &zhonghong::build_frame(gateway, function, control, count, payload))
+}
+
+#[pyfunction]
+pub fn haier_uss_aes_key<'py>(py: Python<'py>, local_key: &str) -> PyResult<Bound<'py, PyBytes>> {
+    let out = haier::uss_aes_key(local_key).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn haier_destuff_epp<'py>(py: Python<'py>, blob: &[u8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &haier::destuff_epp(blob))
+}
+
+#[pyfunction]
+pub fn haier_stuff_epp<'py>(py: Python<'py>, frame: &[u8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &haier::stuff_epp(frame))
+}
+
+#[pyfunction]
+pub fn haier_biz_encrypt<'py>(
+    py: Python<'py>,
+    sn: u32,
+    data: &[u8],
+    local_key: &str,
+    nonce5: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    if nonce5.len() < 5 {
+        return Err(PyValueError::new_err("nonce5 must be at least 5 bytes"));
+    }
+    let n5: &[u8; 5] = nonce5[..5].try_into().unwrap();
+    let out = py
+        .allow_threads(|| haier::biz_encrypt(sn, data, local_key, n5))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn haier_biz_decrypt<'py>(
+    py: Python<'py>,
+    ciphertext: &[u8],
+    local_key: &str,
+) -> PyResult<(u32, Bound<'py, PyBytes>)> {
+    let (sn, body) = py
+        .allow_threads(|| haier::biz_decrypt(ciphertext, local_key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((sn, PyBytes::new_bound(py, &body)))
+}
+
+#[pyfunction]
+pub fn aqara_lan_key(password: &[u8], token: &[u8]) -> PyResult<String> {
+    aqara::lan_key(password, token).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn tplink_xor_encrypt<'py>(py: Python<'py>, plain: &[u8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &tplink::xor_encrypt(plain))
+}
+
+#[pyfunction]
+pub fn tplink_xor_decrypt<'py>(py: Python<'py>, cipher: &[u8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &tplink::xor_decrypt(cipher))
+}
+
+#[pyfunction]
+pub fn tplink_pack_tcp_frame<'py>(py: Python<'py>, plain: &[u8]) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &tplink::pack_tcp_frame(plain))
+}
+
+#[pyfunction]
+pub fn tplink_klap_auth_hash<'py>(py: Python<'py>, username: &str, password: &str) -> Bound<'py, PyBytes> {
+    PyBytes::new_bound(py, &tplink::klap_auth_hash(username, password))
+}
+
+#[pyfunction]
+#[pyo3(signature = (addr, port, payload, timeout_ms = 2500))]
+pub fn lan_udp_exchange<'py>(
+    py: Python<'py>,
+    addr: &str,
+    port: u16,
+    payload: &[u8],
+    timeout_ms: u64,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| reactor::udp_exchange(addr, port, payload, timeout_ms))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (targets, payload, timeout_ms = 1500, broadcast = true))]
+pub fn lan_udp_discover<'py>(
+    py: Python<'py>,
+    targets: Vec<(String, u16)>,
+    payload: &[u8],
+    timeout_ms: u64,
+    broadcast: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let items = py
+        .allow_threads(|| reactor::udp_discover(&targets, payload, timeout_ms, broadcast))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let out = PyList::empty_bound(py);
+    for (ip, port, bytes) in items {
+        out.append((ip, port, PyBytes::new_bound(py, &bytes)))?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (addr, port, payload, timeout_ms = 2500, max_bytes = 65536))]
+pub fn lan_tcp_exchange<'py>(
+    py: Python<'py>,
+    addr: &str,
+    port: u16,
+    payload: &[u8],
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .allow_threads(|| reactor::tcp_exchange(addr, port, payload, timeout_ms, max_bytes))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn lan_reactor_started() -> bool {
+    reactor::is_started()
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<MiioCrypto>()?;
+    m.add_function(wrap_pyfunction!(rc4_drop, m)?)?;
+    m.add_function(wrap_pyfunction!(rc4_sign_nonce, m)?)?;
+    m.add_function(wrap_pyfunction!(rc4_signature, m)?)?;
+    m.add_function(wrap_pyfunction!(rc4_encrypt_b64, m)?)?;
+    m.add_function(wrap_pyfunction!(rc4_decrypt_b64, m)?)?;
+    m.add_function(wrap_pyfunction!(rc4_encrypt_params, m)?)?;
+    m.add_function(wrap_pyfunction!(tuya_aes_ecb_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(tuya_aes_ecb_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(tuya_aes_gcm_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(tuya_aes_gcm_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(tuya_hmac_sha256, m)?)?;
+    m.add_function(wrap_pyfunction!(tuya_crc32, m)?)?;
+    m.add_function(wrap_pyfunction!(tuya_derive_session_key, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_sign_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_aes_ecb_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_aes_ecb_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_aes_cbc_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_aes_cbc_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_encode_v2_packet, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_decode_v2_packet, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_encode_v3_encrypted, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_decode_v3_packet, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_derive_local_key, m)?)?;
+    m.add_function(wrap_pyfunction!(midea_udpid_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(gree_v1_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(gree_v1_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(gree_v2_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(gree_v2_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(broadlink_aes_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(broadlink_aes_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(broadlink_pack_packet, m)?)?;
+    m.add_function(wrap_pyfunction!(broadlink_unpack_packet, m)?)?;
+    m.add_function(wrap_pyfunction!(zhonghong_checksum, m)?)?;
+    m.add_function(wrap_pyfunction!(zhonghong_build_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(haier_uss_aes_key, m)?)?;
+    m.add_function(wrap_pyfunction!(haier_destuff_epp, m)?)?;
+    m.add_function(wrap_pyfunction!(haier_stuff_epp, m)?)?;
+    m.add_function(wrap_pyfunction!(haier_biz_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(haier_biz_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(aqara_lan_key, m)?)?;
+    m.add_function(wrap_pyfunction!(tplink_xor_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(tplink_xor_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(tplink_pack_tcp_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(tplink_klap_auth_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(lan_udp_exchange, m)?)?;
+    m.add_function(wrap_pyfunction!(lan_udp_discover, m)?)?;
+    m.add_function(wrap_pyfunction!(lan_tcp_exchange, m)?)?;
+    m.add_function(wrap_pyfunction!(lan_reactor_started, m)?)?;
+    Ok(())
+}

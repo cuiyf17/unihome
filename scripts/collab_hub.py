@@ -328,13 +328,16 @@ def pull_findings(
 
 
 def _run_git(repo: Path, args: Sequence[str]) -> str:
-    res = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     return res.stdout.rstrip("\r\n") if res.returncode == 0 else ""
 
 

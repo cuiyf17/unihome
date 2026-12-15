@@ -4486,3 +4486,26 @@ export async function handleChange({ el, ds, panel }) {
     }
   }
 }
+
+export async function loadDeviceExtendedDetail(panel, did, entityId) {
+  const cleanDid = String(did || "").trim();
+  const cleanEid = String(entityId || "").trim();
+  const legacyAttrs = (panel && panel._hass && panel._hass.states && cleanEid && panel._hass.states[cleanEid] && panel._hass.states[cleanEid].attributes) || {};
+  if (panel && typeof panel._ws === "function") {
+    try {
+      const res = await panel._ws("unihome/device_extended_detail", { did: cleanDid, entity_id: cleanEid });
+      if (res && res.ok) return res;
+    } catch (_err) {
+      // Fall back to legacy attributes if state was hydrated before upgrade.
+    }
+  }
+  return {
+    ok: true,
+    did: cleanDid,
+    entity_id: cleanEid,
+    route: legacyAttrs.mesh_route || {},
+    proxy_rssi: legacyAttrs.proxy_rssi || {},
+    ble_engine: {},
+    spec_summary: legacyAttrs.raw_spec || {},
+  };
+}

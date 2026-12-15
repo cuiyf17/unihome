@@ -22,7 +22,6 @@ from typing import Any
 
 from unihome.ble.ad import (
     Advertisement,
-    has_relevant_ble_ad,
     mac_from_int,
     parse_ad_structures,
     parse_esphome_message,
@@ -1312,129 +1311,28 @@ class EspHomeProxyClient:
         return t() if callable(t) else t
 
     def _dispatch_raw_adv_resp(self, payload: bytes | memoryview) -> None:
+        from unihome.core.native import get_native_core
+
         now = time.monotonic()
         tracked = self._current_tracked_addrs()
-        mv = payload if isinstance(payload, memoryview) else memoryview(payload)
-        pos, n = 0, len(mv)
-        while pos < n:
-            b0 = mv[pos]
-            if b0 < 0x80:
-                tag = b0
-                pos += 1
-            elif pos + 1 < n and mv[pos + 1] < 0x80:
-                tag = (b0 & 0x7F) | (mv[pos + 1] << 7)
-                pos += 2
-            else:
-                tag, pos = pb_decode_varint(mv, pos)
-            fnum, wtype = tag >> 3, tag & 0x07
-            if wtype == 2:
-                if pos >= n:
-                    break
-                lb0 = mv[pos]
-                if lb0 < 0x80:
-                    length = lb0
-                    pos += 1
-                elif pos + 1 < n and mv[pos + 1] < 0x80:
-                    length = (lb0 & 0x7F) | (mv[pos + 1] << 7)
-                    pos += 2
-                else:
-                    length, pos = pb_decode_varint(mv, pos)
-                end = pos + length
-                if end > n:
-                    break
-                if fnum == 1:
-                    spos = pos
-                    addr = atype = 0
-                    rssi = -75
-                    data_start = -1
-                    data_len = 0
-                    while spos < end:
-                        sb0 = mv[spos]
-                        if sb0 < 0x80:
-                            stag = sb0
-                            spos += 1
-                        elif spos + 1 < end and mv[spos + 1] < 0x80:
-                            stag = (sb0 & 0x7F) | (mv[spos + 1] << 7)
-                            spos += 2
-                        else:
-                            stag, spos = pb_decode_varint(mv, spos)
-                        sf, sw = stag >> 3, stag & 0x07
-                        if sw == 0:
-                            if spos >= end:
-                                break
-                            vb0 = mv[spos]
-                            if vb0 < 0x80:
-                                sval = vb0
-                                spos += 1
-                            elif spos + 1 < end and mv[spos + 1] < 0x80:
-                                sval = (vb0 & 0x7F) | (mv[spos + 1] << 7)
-                                spos += 2
-                            else:
-                                sval, spos = pb_decode_varint(mv, spos)
-                            if sf == 1:
-                                addr = sval
-                            elif sf == 2:
-                                rssi = (sval >> 1) ^ -(sval & 1)
-                            elif sf == 3:
-                                atype = sval
-                        elif sw == 2:
-                            if spos >= end:
-                                break
-                            sl0 = mv[spos]
-                            if sl0 < 0x80:
-                                slen = sl0
-                                spos += 1
-                            elif spos + 1 < end and mv[spos + 1] < 0x80:
-                                slen = (sl0 & 0x7F) | (mv[spos + 1] << 7)
-                                spos += 2
-                            else:
-                                slen, spos = pb_decode_varint(mv, spos)
-                            if spos + slen > end:
-                                break
-                            if sf == 4:
-                                data_start = spos
-                                data_len = slen
-                            spos += slen
-                        elif sw == 1:
-                            spos += 8
-                        elif sw == 5:
-                            spos += 4
-                        else:
-                            break
-                    if addr and not (addr >> 48):
-                        is_tracked = tracked is not None and addr in tracked
-                        if data_start >= 0:
-                            data_mv = mv[data_start : data_start + data_len]
-                            if not is_tracked and not has_relevant_ble_ad(data_mv):
-                                pos = end
-                                continue
-                            raw_bytes = bytes(data_mv)
-                        else:
-                            if not is_tracked:
-                                pos = end
-                                continue
-                            raw_bytes = b""
-                        adv = parse_ad_structures(
-                            mac_from_int(addr),
-                            rssi,
-                            raw_bytes,
-                            address_type=atype,
-                            source_node=self.name,
-                            rx_mono=now,
-                        )
-                        self._emit_adv(adv)
-                pos = end
-            elif wtype == 0:
-                while pos < n and (mv[pos] & 0x80):
-                    pos += 1
-                if pos < n:
-                    pos += 1
-            elif wtype == 1:
-                pos += 8
-            elif wtype == 5:
-                pos += 4
-            else:
-                break
+        native = get_native_core()
+        raw_payload = payload if isinstance(payload, bytes) else bytes(payload)
+        for addr, rssi, atype, raw_bytes in native.decode_esphome_raw_advs(raw_payload, False):
+            is_tracked = tracked is not None and addr in tracked
+            if raw_bytes:
+                if not is_tracked and not native.has_relevant_ble_ad(raw_bytes):
+                    continue
+            elif not is_tracked:
+                continue
+            adv = parse_ad_structures(
+                mac_from_int(addr),
+                rssi,
+                raw_bytes,
+                address_type=atype,
+                source_node=self.name,
+                rx_mono=now,
+            )
+            self._emit_adv(adv)
 
     def _dispatch_packet(self, msg_type: int, payload: bytes | memoryview) -> None:
         if msg_type == MSG_BLE_RAW_ADV_RESP:

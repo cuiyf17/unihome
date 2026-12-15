@@ -5,6 +5,18 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- **All-in Rust Native Core (`unihome_core` `abi3-py312` + `elvin-li/smarthome-core@a4af0a478974`)**: Unified Rust microkernel across BLE / MiBeacon / SIG Mesh (`BleMeshEngine` with O(1) dedup, RSSI EMA + 5 dB hysteresis, device pinning, AES-CCM/CMAC/ECB/KDF), multi-brand LAN protocol cryptography (`MiioCrypto`, Cloud RC4, Tuya, Midea, Gree, Broadlink, ZhongHong, Haier uSS, Aqara, TP-Link), media/video framing (`AnnexBFramer`, H.264/H.265 NALU splitting, RTP packetization, Xiaomi smart camera decryption), and SGCC/CSG SM3/SM4 + tiered billing. Prebuilt stripped multi-arch `.abi3.so` binaries (`linux_x86_64_musl`, `linux_aarch64_musl`, `linux_armv7l_musl`, `linux_x86_64_gnu`, `linux_aarch64_gnu`, `darwin_arm64`) are bundled inside `unihome.zip` with zero added PyPI requirements.
+- **Compile-Time `.rodata` Catalog Engine & `elvin-li/miot-catalog` Remote Shards**: Embedded 17,103 catalog entries (`1.85 MB` compressed UHCB archive in `.rodata`) via `CatalogEngine` + bounded LRU `SpecStore` (reducing 50-device steady-state spec heap by **98.2%**, `4874.08 KB -> 87.60 KB`), plus non-blocking 256-way remote shard fallback (`unihome/core/customizes/remote_catalog.py`).
+- **Lazy Drivers, Recorder Diet & Performance Diagnostics**: Added on-demand `driver_registry.py` (18 drivers), lazy `sgcc`/`video` runtime subsystems, debounced post-setup cache trim, `UniHomeEntity._unrecorded_attributes`, `unihome/device_extended_detail` WebSocket API + panel integration, and live `performance` telemetry in Home Assistant Diagnostics.
+
+### Fixed & Hardened
+
+- **Native Core Hardening & Multi-Arch CI Pipeline**: Switched `unihome_core` release builds to `panic = "unwind"`, verified P0/P1 cross-repo audit gates across Python 3.12 & 3.14, and added automated 6-target CI builds (`cargo-zigbuild`) with Alpine 3.20 musl + GNU smoke verification.
+
 ## [0.4.11] - 2026-12-15
 
 ### Added

@@ -26,14 +26,11 @@ import re
 import struct
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any
 
+from unihome.core.native import get_native_core
 from unihome.core.values import accepts
 
 from . import protocol_core as _pc
-
-if TYPE_CHECKING:
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 FE95_UUID128 = "0000fe95-0000-1000-8000-00805f9b34fb"
 
@@ -50,40 +47,12 @@ _NONCE_V2 = struct.Struct("<HHB3B5s")
 
 # the 4 bytes Xiaomi inserts when a 12 byte token is expanded to a legacy beacon key
 _LEGACY_KEY_PAD = bytes.fromhex("8d3d3c97")
-_CCM_CACHE: dict[bytes, AESCCM] = {}
-_AES_ALG_CACHE: dict[bytes, Any] = {}
 _MAC_LE_TO_STR: dict[bytes, str] = {}
 _MAC_BE_TO_STR: dict[bytes, str] = {}
 _MAC_STR_CACHE: dict[str, tuple[str, bytes]] = {}
 _MAC_BE_CACHE: dict[str, tuple[str, bytes]] = {}
 _PLACEHOLDER_BYTES = frozenset({b"\x00" * 12, b"\xff" * 12, b"\x00" * 16, b"\xff" * 16})
 _PLACEHOLDER_STRS = frozenset({"0" * 24, "f" * 24, "0" * 32, "f" * 32})
-_CIPHER_CLS: Any = None
-_MODES_MOD: Any = None
-
-
-def _get_ccm(bindkey: bytes) -> AESCCM:
-    ccm = _CCM_CACHE.get(bindkey)
-    if ccm is None:
-        from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
-        if len(_CCM_CACHE) >= _MAX_CACHE:
-            _CCM_CACHE.pop(next(iter(_CCM_CACHE)))
-        ccm = AESCCM(bindkey, tag_length=4)
-        _CCM_CACHE[bindkey] = ccm
-    return ccm
-
-
-def _get_aes_alg(key: bytes) -> Any:
-    alg = _AES_ALG_CACHE.get(key)
-    if alg is None:
-        from cryptography.hazmat.primitives.ciphers import algorithms
-
-        if len(_AES_ALG_CACHE) >= _MAX_CACHE:
-            _AES_ALG_CACHE.pop(next(iter(_AES_ALG_CACHE)))
-        alg = algorithms.AES(key)
-        _AES_ALG_CACHE[key] = alg
-    return alg
 
 
 class MiBeaconError(ValueError):
@@ -295,21 +264,14 @@ def expand_legacy_key(key: bytes) -> bytes:
 
 
 def _ccm_keystream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
-    """CCM payload encryption/decryption without tag (counter blocks start at 1)."""
-    global _CIPHER_CLS, _MODES_MOD
+    """CCM payload encryption/decryption via Rust ``unihome_core`` (counter blocks start at 1)."""
     if len(nonce) != 13:
         raise MiBeaconError("legacy nonce must be 13 bytes")
     if len(data) > 65535 * 16:
         raise MiBeaconError("payload exceeds CCM 16-bit counter limit")
     if not data:
         return b""
-    if _CIPHER_CLS is None or _MODES_MOD is None:
-        from cryptography.hazmat.primitives.ciphers import Cipher, modes
-
-        _CIPHER_CLS = Cipher
-        _MODES_MOD = modes
-    enc = _CIPHER_CLS(_get_aes_alg(key), _MODES_MOD.CTR(b"\x01" + nonce + b"\x00\x01")).encryptor()
-    return enc.update(data) + enc.finalize()
+    return get_native_core().decrypt_mibeacon_v2_ctr(bytes(key), bytes(nonce), bytes(data))
 
 
 def is_placeholder_bindkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
@@ -330,6 +292,7 @@ def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
     if is_placeholder_bindkey(bindkey):
         raise MiBeaconError("placeholder bindkey")
     p = frame.payload
+    native = get_native_core()
     if frame.version >= 4:
         if len(bindkey) != 16:
             raise MiBeaconError("v4/v5 bindkey must be 16 bytes")
@@ -338,7 +301,7 @@ def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
         e0, e1, e2 = p[-7], p[-6], p[-5]
         nonce = _pc.build_mibeacon_v4_nonce(frame.mac_le, frame.product_id, frame.frame_cnt, e0, e1, e2)
         try:
-            plain = _get_ccm(bindkey).decrypt(nonce, p[:-7] + p[-4:], b"\x11")
+            plain = native.aes_ccm_decrypt(bytes(bindkey), bytes(nonce), b"\x11", p[:-7], p[-4:])
         except Exception as exc:  # InvalidTag
             raise MiBeaconError("authentication failed") from exc
     else:
@@ -413,10 +376,11 @@ def build_frame(
     ext = (ext_cnt & 0xFFFFFF).to_bytes(3, "little")
     body = objects
     if bindkey is not None and objects:
+        native = get_native_core()
         if version >= 4:
             nonce = mac_le + head[2:5] + ext
-            enc = _get_ccm(bindkey).encrypt(nonce, objects, b"\x11")
-            body = enc[:-4] + ext + enc[-4:]
+            ct, tag = native.aes_ccm_encrypt(bytes(bindkey), nonce, b"\x11", objects, 4)
+            body = ct + ext + tag
         else:
             key = expand_legacy_key(bindkey)
             nonce = head[0:5] + ext + mac_le[:5]

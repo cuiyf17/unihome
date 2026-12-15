@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
+from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.net.jsonwire import dumps_bytes, dumps_compact, loads_object
 from unihome.transports.base import NotSupported, Transport, TransportError
@@ -47,22 +48,10 @@ LanHandler = Callable[[dict[str, Any], Addr], None]
 LAN_KIND = TransportKind.MIIO_LAN
 
 
-@functools.lru_cache(maxsize=8)
-def _lan_cipher(pw: bytes) -> Any:
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-    return Cipher(algorithms.AES(pw), modes.CBC(_IV))
-
-
 @functools.lru_cache(maxsize=16)
 def lan_key(password: str, token: str) -> str:
-    """Write key for the current heartbeat token. Both inputs are 16 ASCII chars."""
-    pw = password.encode("ascii")
-    tk = token.encode("ascii")
-    if len(pw) != 16 or len(tk) != 16:
-        raise ValueError("LAN password and token must be 16 characters")
-    enc = _lan_cipher(pw).encryptor()
-    return (enc.update(tk) + enc.finalize()).hex()
+    """Write key for the current heartbeat token via Rust ``unihome_core``."""
+    return get_native_core().aqara_lan_key(password.encode("ascii"), token.encode("ascii"))
 
 
 def encode(msg: Mapping[str, Any]) -> bytes:

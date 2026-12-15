@@ -294,7 +294,7 @@ async def async_get_config_entry_diagnostics(
         patch_summary = _spec_patch_summary(rt)
         if patch_summary is not None:
             out["spec_patches"] = patch_summary
-        sgcc = getattr(rt, "sgcc", None)
+        sgcc = rt.attached_sgcc if hasattr(rt, "attached_sgcc") else getattr(rt, "sgcc", None)
         if sgcc is not None:
             out["sgcc"] = {
                 "last_sync_at": getattr(sgcc, "last_sync_at", 0.0),
@@ -341,7 +341,59 @@ async def async_get_config_entry_diagnostics(
         routes = batch_fn(dids) if callable(batch_fn) else {}
         out["devices"] = [_device_row(rt, d, _route=routes.get(d)) for d in dids]
         out["recent_logs"] = list(rt.logs.records)[-50:]
+    out["performance"] = _performance_telemetry(rt)
     return redact(out)
+
+
+def _performance_telemetry(rt: Any) -> dict[str, Any]:
+    """Collect zero-overhead runtime telemetry for native kernel, drivers, CatalogEngine, and BLE engine."""
+    perf: dict[str, Any] = {}
+    try:
+        from .native import native_diagnostics
+
+        perf["native"] = native_diagnostics()
+    except Exception as e:
+        perf["native"] = {"error": type(e).__name__}
+    try:
+        from .driver_registry import dormant_driver_keys, loaded_driver_keys
+
+        loaded = list(loaded_driver_keys())
+        dormant = list(dormant_driver_keys())
+        perf["drivers"] = {
+            "loaded": loaded,
+            "loaded_count": len(loaded),
+            "dormant": dormant,
+            "dormant_count": len(dormant),
+        }
+    except Exception as e:
+        perf["drivers"] = {"error": type(e).__name__}
+    try:
+        from .core.spec_store import get_spec_store
+
+        perf["catalog_engine"] = get_spec_store().stats()
+    except Exception as e:
+        perf["catalog_engine"] = {"error": type(e).__name__}
+
+    ble_stats: dict[str, Any] = {}
+    stack = getattr(rt, "stack", None) if rt is not None else None
+    if stack is not None and hasattr(stack, "transports"):
+        trs = stack.transports() if callable(stack.transports) else stack.transports
+        for item in trs:
+            if isinstance(item, tuple) and len(item) == 2:
+                kind_key, tr = item
+            else:
+                tr = item
+                kind_key = getattr(tr, "kind", None)
+            stats_fn = getattr(tr, "rust_engine_stats", None)
+            if kind_key == "ble" or callable(stats_fn):
+                if callable(stats_fn):
+                    ble_stats = dict(stats_fn())
+                eng = getattr(tr, "_rust_engine", None)
+                if eng is not None and hasattr(eng, "all_nearest_proxies"):
+                    ble_stats["nearest_proxy_count"] = len(eng.all_nearest_proxies(5))
+                break
+    perf["ble_mesh_engine"] = ble_stats
+    return perf
 
 
 async def async_get_device_diagnostics(

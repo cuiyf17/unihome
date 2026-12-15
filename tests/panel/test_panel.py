@@ -23,7 +23,7 @@ LAZY_FILES = ["view-utils.js", "device-view.js", "ecosystems-view.js", "energy-v
 LANG_FILES = [f"i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
 AI_LANG_FILES = [f"ai-i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
 WS_COMMANDS = {
-    "unihome/devices", "unihome/status", "unihome/cloud_login_start", "unihome/cloud_login_poll", "unihome/cloud_oauth_submit",
+    "unihome/devices", "unihome/device_extended_detail", "unihome/status", "unihome/cloud_login_start", "unihome/cloud_login_poll", "unihome/cloud_oauth_submit",
     "unihome/cloud_xh_accounts", "unihome/cloud_logout", "unihome/cloud_import_xh",
     "unihome/root_detect", "unihome/root_attach", "unihome/root_plan", "unihome/root_execute", "unihome/settings_get",
     "unihome/settings_set", "unihome/logs", "unihome/log_level_set", "unihome/subscribe", "unihome/path_set", "unihome/device_home_set",

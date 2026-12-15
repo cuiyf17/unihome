@@ -9,7 +9,6 @@ import contextlib
 from dataclasses import dataclass
 import functools
 import hashlib
-import hmac
 import json
 import logging
 import random
@@ -22,8 +21,7 @@ from typing import Any
 import weakref
 import zlib
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
+from unihome.core.native import get_native_core
 from unihome.net.engine import configure_tcp_socket
 from unihome.platforms._lan_common import norm_mac_compact
 from unihome.transports.base import NotSupported
@@ -401,60 +399,32 @@ def parse_hello_resp(
 
 @functools.lru_cache(maxsize=16)
 def uss_aes_key(local_key: str) -> bytes:
-    """Derive 16-byte uSS AES-128 key as MD5 of the 32-char ASCII hex *local_key*."""
-    clean = local_key.strip()
-    if not clean:
-        raise HaierProtocolError("haier uSS requires localKey")
-    return hashlib.md5(clean.encode("ascii")).digest()
-
-
-@functools.lru_cache(maxsize=16)
-def _uss_cipher(key: bytes) -> Cipher:
-    return Cipher(algorithms.AES(key), modes.CBC(_ZERO_IV))
-
-
-def _aes_cbc(key: bytes, data: bytes | bytearray | memoryview, *, decrypt: bool) -> bytes:
-    cipher = _uss_cipher(key)
-    op = cipher.decryptor() if decrypt else cipher.encryptor()
-    return op.update(data) + op.finalize()
+    """Derive 16-byte uSS AES-128 key via Rust ``unihome_core``."""
+    try:
+        return get_native_core().haier_uss_aes_key(str(local_key))
+    except ValueError as exc:
+        raise HaierProtocolError(str(exc)) from exc
 
 
 def destuff_epp(blob: bytes) -> bytes:
     """Unescape ``FF 55 -> FF`` inside any EPP frame carried by *blob*."""
-    at = blob.find(EPP_HEAD)
-    if at < 0:
-        return blob
-    body = blob[at + 2 :]
-    if _EPP_ESCAPE not in body:
-        return blob
-    return blob[: at + 2] + body.replace(_EPP_ESCAPE, b"\xff")
+    return get_native_core().haier_destuff_epp(bytes(blob))
 
 
 def stuff_epp(frame: bytes) -> bytes:
     """Escape ``FF -> FF 55`` after the leading ``FF FF`` delimiter of *frame*."""
-    if not frame.startswith(EPP_HEAD):
-        return frame
-    body = frame[2:]
-    if b"\xff" not in body:
-        return frame
-    return EPP_HEAD + body.replace(b"\xff", _EPP_ESCAPE)
+    return get_native_core().haier_stuff_epp(bytes(frame))
 
 
 def biz_decrypt(ciphertext: bytes, local_key: str) -> tuple[int, bytes]:
     """Decrypt a uSS biz-data payload, verify integrity MD5, and return ``(biz_sn, body)``."""
-    n = (len(ciphertext) // 16) * 16
-    if n < 48:
-        raise HaierProtocolError("uSS biz ciphertext too short")
-    pt = _aes_cbc(uss_aes_key(local_key), ciphertext[:n], decrypt=True)
-    rawlen, sn = _BIZ_HDR_STRUCT.unpack_from(pt, 0)
-    datalen = rawlen - 0x28
-    if not 0x28 < rawlen <= min(len(ciphertext) - 2, 0xE028) or 0x2A + datalen > len(pt):
-        raise HaierProtocolError(
-            f"uSS biz decrypt bad rawlen={rawlen} (payload={len(ciphertext)}B); check localKey"
-        )
-    if not hmac.compare_digest(hashlib.md5(pt[0x26 : 0x26 + datalen + 4]).digest(), pt[6:22]):
-        raise HaierProtocolError("uSS biz MD5 integrity check failed; wrong or stale localKey")
-    return sn, destuff_epp(pt[0x2A : 0x2A + datalen])
+    try:
+        return get_native_core().haier_biz_decrypt(bytes(ciphertext), str(local_key))
+    except ValueError as exc:
+        msg = str(exc)
+        if "localKey" not in msg:
+            msg = f"{msg}; check localKey"
+        raise HaierProtocolError(msg) from exc
 
 
 def biz_encrypt(sn: int, data: bytes, local_key: str, *, pre4: bytes | None = None) -> bytes:
@@ -465,18 +435,10 @@ def biz_encrypt(sn: int, data: bytes, local_key: str, *, pre4: bytes | None = No
         nonce5 = pre4[:5]
     else:
         nonce5 = pre4 + f"{random.randint(0, 9)}".encode("ascii")
-    pre4b = nonce5[:4]
-    rawlen = 0x28 + len(data)
-    pt = (
-        _BIZ_HDR_STRUCT.pack(rawlen, sn & 0xFFFFFFFF)
-        + hashlib.md5(pre4b + data).digest()
-        + b"\x00" * 16
-        + pre4b
-        + data
-    )
-    if len(pt) % 16:
-        pt += b"\x00" * (16 - len(pt) % 16)
-    return _aes_cbc(uss_aes_key(local_key), pt, decrypt=False) + nonce5
+    try:
+        return get_native_core().haier_biz_encrypt(int(sn) & 0xFFFFFFFF, bytes(data), str(local_key), nonce5)
+    except ValueError as exc:
+        raise HaierProtocolError(str(exc)) from exc
 
 
 def build_epp_frame(frame_type: int, cmd: bytes, data: bytes = b"") -> bytes:
@@ -1619,8 +1581,7 @@ def derive_gateway_auth(username_body: str | None = None) -> tuple[str, str]:
     """Derive ``(username, password)`` for Haier's uSDK MQTT gateway CONNECT packet."""
     body = username_body if username_body is not None else f"{secrets.randbelow(100_000_000):08d}"
     key = hashlib.md5(body.encode("ascii")).digest()
-    enc = Cipher(algorithms.AES(key), modes.CBC(_ZERO_IV)).encryptor()
-    return "01" + body, (enc.update(_GATEWAY_AUTH_BLOCK) + enc.finalize()).hex()
+    return "01" + body, get_native_core().aes_ecb(key, _GATEWAY_AUTH_BLOCK).hex()
 
 
 def localkey_request_payload(device_id: str, access_token: str, *, sn: str | int) -> str:

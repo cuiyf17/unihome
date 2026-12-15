@@ -1148,7 +1148,7 @@ def build(tag: str, out: Path) -> Path:
                 arcname, data, ctype = _transform_entry(p, name, manifest, locale_keys)
                 info = zipfile.ZipInfo(arcname, _FIXED_TIME)
                 info.compress_type = ctype
-                info.external_attr = 0o644 << 16
+                info.external_attr = (0o755 if arcname.endswith((".so", ".pyd")) else 0o644) << 16
                 if ctype == zipfile.ZIP_DEFLATED:
                     z.writestr(info, data, compresslevel=9)
                 else:

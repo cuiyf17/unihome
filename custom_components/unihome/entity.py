@@ -478,6 +478,19 @@ class UniHomeEntity(Entity):
     _last_write_ts: float | None = None
     _coalesce_handle: Any = None
     _enum_cache: tuple[Any, ...] | None = None
+    _unrecorded_attributes = frozenset({
+        "rssi",
+        "ble_rssi",
+        "proxy_node",
+        "proxy_nodes",
+        "proxy_rssi",
+        "heartbeat_count",
+        "frame_counter",
+        "p2p_debug",
+        "last_seen_proxy",
+        "mesh_route",
+        "raw_spec",
+    })
 
     def __init__(self, rt: UniHomeRuntime, info: Any, desc: Any, use_device_name: bool = False) -> None:
         self.rt = rt

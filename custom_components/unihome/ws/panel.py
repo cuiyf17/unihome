@@ -717,3 +717,71 @@ async def ws_customizes_set(hass: HomeAssistant, connection: Any, msg: dict, rt:
             _fail(connection, msg, e)
             return
     connection.send_result(msg["id"], {"ok": True, "user": clean, "rebuilt": rebuilt})
+
+
+@make_ws_cmd("unihome/device_extended_detail", {
+    vol.Optional("did", default=""): str,
+    vol.Optional("entity_id", default=""): str,
+}, pass_rt=True)
+async def ws_device_extended_detail(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Return stripped non-recorded device telemetry (RSSI matrix, proxy route, spec summary)."""
+    did = str(msg.get("did") or "").strip()[:MAX_DID]
+    entity_id = str(msg.get("entity_id") or "").strip()
+    if not did and entity_id:
+        mgr = getattr(rt, "manager", None)
+        objs = getattr(mgr, "objects", None)
+        if isinstance(objs, dict):
+            for ent in objs.values():
+                if getattr(ent, "entity_id", None) == entity_id:
+                    did = str(getattr(ent, "did", "") or "")
+                    break
+
+    info = rt.stack.devices.get(did) if (did and getattr(rt, "stack", None)) else None
+    route: dict[str, Any] = {}
+    proxy_rssi: dict[str, Any] = {}
+    ble_stats: dict[str, Any] = {}
+    ble_tr = None
+    stack = getattr(rt, "stack", None)
+    if stack is not None and hasattr(stack, "transports"):
+        trs = stack.transports() if callable(stack.transports) else stack.transports
+        for item in trs:
+            if isinstance(item, tuple) and len(item) == 2:
+                kind_key, tr = item
+            else:
+                tr = item
+                kind_key = getattr(tr, "kind", None)
+            if kind_key == "ble" or getattr(tr, "_rust_engine", None) is not None:
+                ble_tr = tr
+                break
+        best_fn = getattr(stack, "route_of", None)
+        if did and callable(best_fn):
+            r = best_fn(did)
+            if r is not None:
+                route = {"kind": str(getattr(r, "kind", "") or ""), "ok": bool(getattr(r, "connected", False))}
+
+    if ble_tr is not None:
+        rust_stats_fn = getattr(ble_tr, "rust_engine_stats", None)
+        if callable(rust_stats_fn):
+            ble_stats = dict(rust_stats_fn())
+        mac = str(getattr(info, "mac", "") or "").strip()
+        obs_fn = getattr(ble_tr, "proxy_observations_for", None)
+        if mac and callable(obs_fn):
+            proxy_rssi = dict(obs_fn(mac))
+
+    spec_summary: dict[str, Any] = {}
+    if info is not None:
+        spec_summary = {
+            "model": str(getattr(info, "model", "") or ""),
+            "urn": str(getattr(info, "urn", "") or ""),
+            "protocol": str(getattr(info, "protocol", "") or ""),
+        }
+
+    connection.send_result(msg["id"], {
+        "ok": True,
+        "did": did,
+        "entity_id": entity_id,
+        "route": route,
+        "proxy_rssi": proxy_rssi,
+        "ble_engine": ble_stats,
+        "spec_summary": spec_summary,
+    })

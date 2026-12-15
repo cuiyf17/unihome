@@ -384,9 +384,13 @@ class MiioLanTransport(Transport):
             return
         from unihome.core.customizes import miio2miot
 
-        if miio2miot._data.cache_info().currsize == 0 and any(
-            not i.extra.get("miio_legacy_map") and not is_roborock_miio(i.model) and i.model
-            for i in self._configured
+        if (
+            not miio2miot._use_rodata()
+            and miio2miot._data.cache_info().currsize == 0
+            and any(
+                not i.extra.get("miio_legacy_map") and not is_roborock_miio(i.model) and i.model
+                for i in self._configured
+            )
         ):
             await asyncio.to_thread(miio2miot._data)
         loop = asyncio.get_running_loop()

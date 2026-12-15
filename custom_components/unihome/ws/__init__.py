@@ -17,8 +17,8 @@ from .common import (
     _runtime, _save_gateway_entry, make_ws_cmd, MAX_DID,
 )
 from .panel import (
-    _filters_body, ws_customizes_get, ws_customizes_search, ws_customizes_set, ws_device_home_set,
-    ws_devices, ws_display_set, ws_filters_get, ws_filters_preview, ws_filters_set,
+    _filters_body, ws_customizes_get, ws_customizes_search, ws_customizes_set, ws_device_extended_detail,
+    ws_device_home_set, ws_devices, ws_display_set, ws_filters_get, ws_filters_preview, ws_filters_set,
     ws_light_group_delete, ws_light_group_save, ws_log_level_set, ws_logs, ws_path_set, ws_settings_get,
     ws_settings_set, ws_spec_refresh, ws_status, ws_subscribe,
 )
@@ -78,6 +78,7 @@ __all__ = [
     "ws_customizes_get",
     "ws_customizes_search",
     "ws_customizes_set",
+    "ws_device_extended_detail",
     "ws_device_home_set",
     "ws_devices",
     "ws_display_set",
@@ -126,6 +127,7 @@ __all__ = [
 
 COMMANDS = (
     ws_devices,
+    ws_device_extended_detail,
     ws_device_home_set,
     ws_light_group_save,
     ws_light_group_delete,

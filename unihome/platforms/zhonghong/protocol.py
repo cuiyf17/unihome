@@ -26,6 +26,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from struct import Struct
 
+from unihome.core.native import get_native_core
+
 _STATUS_REC_STRUCT = Struct("9Bx")
 _PRESENCE_REC_STRUCT = Struct("3B")
 _ADDR_REC_STRUCT = Struct("2B")
@@ -99,7 +101,7 @@ class ZhongHongProtocolError(ValueError):
 
 
 def checksum(data: bytes | bytearray | memoryview) -> int:
-    return sum(data) & 0xFF
+    return int(get_native_core().zhonghong_checksum(bytes(data)))
 
 
 def _byte(v: int, what: str) -> int:
@@ -122,18 +124,7 @@ def build(gateway: int, function: int, control: int, count: int, payload: bytes 
         fn = _byte(function, "function")
         ctl = _byte(control, "control")
         cnt = _byte(count, "count")
-    if not payload:
-        return bytes((gw, fn, ctl, cnt, (gw + fn + ctl + cnt) & 0xFF))
-    raw_payload = payload if type(payload) is bytes else bytes(payload)
-    n_payload = len(raw_payload)
-    frame = bytearray(5 + n_payload)
-    frame[0] = gw
-    frame[1] = fn
-    frame[2] = ctl
-    frame[3] = cnt
-    frame[4 : 4 + n_payload] = raw_payload
-    frame[-1] = (gw + fn + ctl + cnt + sum(raw_payload)) & 0xFF
-    return bytes(frame)
+    return get_native_core().zhonghong_build_frame(gw, fn, ctl, cnt, bytes(payload))
 
 
 def _query_frame(gateway: int, control: int) -> bytes:

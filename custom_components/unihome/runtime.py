@@ -5,6 +5,7 @@ import asyncio
 import collections
 import contextlib
 import copy
+import gc
 import inspect
 import logging
 import math
@@ -68,6 +69,8 @@ _CONFIGURATION_URL = f"homeassistant://{PANEL_URL_PATH}"
 _LOG = logging.getLogger(__name__)
 _MISSING = object()
 _AI_UNSET = object()
+_SGCC_UNSET = object()
+_VIDEO_UNSET = object()
 _BASE_ENTITY_ON_PUSH = UniHomeEntity._on_push
 _FLEX_PROP_NAME_RE = re.compile(r"flex[-_]?switch|flex[-_]?mode|intel+igent[-_]?switch|lingdong")
 _FLEX_DESC_RE = re.compile(r"灵动|凌动|flex\s*switch", re.I)
@@ -360,6 +363,12 @@ def _trim_all_caches(loader: Any) -> None:
         xg3_catalog.clear_cache()
     except Exception:
         pass
+    try:
+        from unihome.core import spec_store
+
+        spec_store.clear_cache()
+    except Exception:
+        pass
 
 
 def esphome_enabled(options: Mapping[str, Any] | None) -> bool:
@@ -558,15 +567,12 @@ class UniHomeRuntime:
             rble = self.router_ble
             if self.mesh_pool is not None and callable(getattr(self.mesh_pool, "set_excluded_sources", None)):
                 self.mesh_pool.set_excluded_sources(rble.proxy_ids())
-        from .ecosystems.sgcc_hub import SgccHub
-
-        self.sgcc = SgccHub(hass, self)
+        self._sgcc: Any = _SGCC_UNSET
+        self._video: Any = _VIDEO_UNSET
+        self._post_trim_handle: asyncio.TimerHandle | None = None
         from .core.light_groups import LightGroupManager
 
         self.light_groups = LightGroupManager(hass, entry, self)
-        from .video import VideoManager
-
-        self.video = VideoManager(hass, entry, self)
         from unihome.core.customizes.store import set_user_customizes
 
         set_user_customizes(self.option("customizes") or {})
@@ -615,6 +621,68 @@ class UniHomeRuntime:
     def attached_ai(self) -> Any:
         ai = getattr(self, "_ai", _AI_UNSET)
         return None if ai is _AI_UNSET else ai
+
+    @property
+    def sgcc(self) -> Any:
+        hub = getattr(self, "_sgcc", _SGCC_UNSET)
+        if hub is _SGCC_UNSET:
+            if getattr(self, "hass", None) is None:
+                return None
+            from .ecosystems.sgcc_hub import SgccHub
+
+            hub = SgccHub(self.hass, self)
+            self._sgcc = hub
+        return hub
+
+    @sgcc.setter
+    def sgcc(self, value: Any) -> None:
+        self._sgcc = value
+
+    @property
+    def attached_sgcc(self) -> Any:
+        hub = getattr(self, "_sgcc", _SGCC_UNSET)
+        return None if hub is _SGCC_UNSET else hub
+
+    @property
+    def video(self) -> Any:
+        mgr = getattr(self, "_video", _VIDEO_UNSET)
+        if mgr is _VIDEO_UNSET:
+            if getattr(self, "hass", None) is None or getattr(self, "_stopped", False):
+                return None
+            from .video import VideoManager
+
+            mgr = VideoManager(self.hass, self.entry, self)
+            self._video = mgr
+        return mgr
+
+    @video.setter
+    def video(self, value: Any) -> None:
+        self._video = value
+
+    @property
+    def attached_video(self) -> Any:
+        mgr = getattr(self, "_video", _VIDEO_UNSET)
+        return None if mgr is _VIDEO_UNSET else mgr
+
+    def schedule_post_setup_trim(self, delay_s: float = 5.0) -> None:
+        """Debounced one-shot trim releasing transient catalog/AST caches after setup."""
+        handle = getattr(self, "_post_trim_handle", None)
+        if handle is not None:
+            handle.cancel()
+            self._post_trim_handle = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def _run_trim() -> None:
+            self._post_trim_handle = None
+            if getattr(self, "_stopped", False):
+                return
+            _trim_all_caches(getattr(getattr(self, "stack", None), "spec_loader", None))
+            gc.collect()
+
+        self._post_trim_handle = loop.call_later(max(0.1, float(delay_s)), _run_trim)
 
     @property
     def esphome(self) -> Any:
@@ -766,12 +834,18 @@ class UniHomeRuntime:
             self.account.on_auth_error = self._on_auth_error
             self.account.on_auth_ok = self._on_auth_ok
         self.supervisor.start()
-        self.sgcc.start()
+        sgcc_opt = self.option("sgcc")
+        if self.attached_sgcc is not None or (isinstance(sgcc_opt, Mapping) and sgcc_opt.get("enabled")):
+            self.sgcc.start()
         self.apply_ble_discovery_options()
         if self.option("ble_mesh_reset_self_heal", True):
             self._spawn(self._async_load_mesh_self_heal_if_saved())
         self.start_ble_mesh_self_heal_watchdog()
-        if getattr(self, "video", None) is not None:
+        vid_opt = self.option("video")
+        if self.attached_video is not None or (
+            isinstance(vid_opt, Mapping)
+            and (vid_opt.get("sources") or vid_opt.get("lock_cameras") or vid_opt.get("enabled") is True)
+        ):
             self.video.start()
         self._start_seed_load()
         self._spawn(self.notices.async_start())
@@ -2185,10 +2259,14 @@ class UniHomeRuntime:
             except Exception:
                 _LOG.debug("%s did not stop cleanly", label)
 
+        trim_h = getattr(self, "_post_trim_handle", None)
+        if trim_h is not None:
+            trim_h.cancel()
+            self._post_trim_handle = None
         if getattr(self, "light_groups", None) is not None:
             await _bounded_stop("light group manager", self.light_groups.async_stop)
-        if getattr(self, "video", None) is not None:
-            await _bounded_stop("video manager", self.video.async_stop)
+        if self.attached_video is not None:
+            await _bounded_stop("video manager", self.attached_video.async_stop)
         if getattr(self, "notices", None) is not None:
             await _bounded_stop("device notices", self.notices.async_stop)
         try:
@@ -2207,8 +2285,8 @@ class UniHomeRuntime:
                 with contextlib.suppress(Exception):
                     set_ble_cb(None)
             await _bounded_stop("esphome manager", esp.async_close)
-        if getattr(self, "sgcc", None) is not None:
-            await _bounded_stop("sgcc hub", self.sgcc.async_close)
+        if self.attached_sgcc is not None:
+            await _bounded_stop("sgcc hub", self.attached_sgcc.async_close)
         if getattr(self, "_router_ble", None) is not None:
             await _bounded_stop(
                 "router BLE proxy manager",

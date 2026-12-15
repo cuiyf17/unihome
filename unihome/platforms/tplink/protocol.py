@@ -15,6 +15,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from unihome.core.native import get_native_core
 from unihome.platforms._lan_common import (
     build_discovery_targets,
     norm_mac_compact,
@@ -44,30 +45,18 @@ class TpLinkAuthError(TpLinkProtocolError):
 
 
 def xor_encrypt(plain: bytes) -> bytes:
-    """Encrypt *plain* with TP-Link Kasa autokey XOR starting at ``0xAB``."""
-    raw = bytes(plain)
-    key = XOR_INIT_KEY
-    out = bytearray(len(raw))
-    for idx, byte in enumerate(raw):
-        enc = byte ^ key
-        out[idx] = enc
-        key = enc
-    return bytes(out)
+    """Encrypt *plain* with TP-Link Kasa autokey XOR starting at ``0xAB`` via Rust."""
+    return get_native_core().tplink_xor_encrypt(bytes(plain))
 
 
 def xor_decrypt(cipher: bytes | bytearray | memoryview) -> bytes:
-    """Decrypt *cipher* encrypted with TP-Link Kasa autokey XOR starting at ``0xAB``."""
-    n = len(cipher)
-    if n == 0:
-        return b""
-    c_int = int.from_bytes(cipher, "big")
-    return (c_int ^ ((XOR_INIT_KEY << ((n - 1) * 8)) | (c_int >> 8))).to_bytes(n, "big")
+    """Decrypt *cipher* encrypted with TP-Link Kasa autokey XOR starting at ``0xAB`` via Rust."""
+    return get_native_core().tplink_xor_decrypt(bytes(cipher))
 
 
 def pack_tcp_frame(plain: bytes) -> bytes:
-    """Frame *plain* for Kasa TCP port 9999 (4-byte big-endian length + XOR ciphertext)."""
-    cipher = xor_encrypt(plain)
-    return _U32_BE.pack(len(cipher)) + cipher
+    """Frame *plain* for Kasa TCP port 9999 via Rust."""
+    return get_native_core().tplink_pack_tcp_frame(bytes(plain))
 
 
 GET_SYSINFO_UDP_PROBE: bytes = xor_encrypt(GET_SYSINFO_QUERY)
@@ -127,10 +116,8 @@ def decode_json_response(raw: bytes) -> dict[str, Any]:
 
 
 def klap_auth_hash(username: str, password: str) -> bytes:
-    """Compute Tapo KLAP v2 credential digest ``SHA256(SHA1(username) + SHA1(password))``."""
-    user_digest = hashlib.sha1(username.encode("utf-8")).digest()
-    pass_digest = hashlib.sha1(password.encode("utf-8")).digest()
-    return hashlib.sha256(user_digest + pass_digest).digest()
+    """Compute Tapo KLAP v2 credential digest via Rust ``unihome_core``."""
+    return get_native_core().tplink_klap_auth_hash(str(username), str(password))
 
 
 def _wrap_i32(value: int) -> int:

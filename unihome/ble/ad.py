@@ -81,34 +81,10 @@ def mac_from_int(address: int) -> str:
 
 
 def has_relevant_ble_ad(raw: bytes | bytearray | memoryview) -> bool:
-    """Zero-copy LTV scan returning True if *raw* carries MiBeacon, BTHome, or SIG Mesh AD data."""
-    n = len(raw)
-    pos = 3 if n >= 3 and raw[0] == 2 and raw[1] == 0x01 else 0
-    while pos < n:
-        ln = raw[pos]
-        pos += 1
-        if ln == 0 or pos + ln > n:
-            break
-        ad_type = raw[pos]
-        if ad_type == 0x01:
-            pos += ln
-            continue
-        if ad_type in (AD_MESH_MESSAGE, AD_MESH_BEACON):
-            if ln >= 2:
-                return True
-        elif ad_type == AD_SERVICE_DATA_16:
-            if ln >= 3 and (raw[pos + 1] | (raw[pos + 2] << 8)) in _RELEVANT_SVC_UUID16:
-                return True
-        elif ad_type == AD_MANUFACTURER_DATA:
-            if ln >= 3 and (raw[pos + 1] | (raw[pos + 2] << 8)) == MFR_SWITCHBOT:
-                return True
-        elif ad_type in (AD_UUID16_INCOMPLETE, AD_UUID16_COMPLETE):
-            end = pos + ln
-            for idx in range(pos + 1, end - 1, 2):
-                if (raw[idx] | (raw[idx + 1] << 8)) in _RELEVANT_LIST_UUID16:
-                    return True
-        pos += ln
-    return False
+    """Zero-copy LTV scan delegated to Rust ``unihome_core.has_relevant_ble_ad``."""
+    from unihome.core.native import get_native_core
+
+    return bool(get_native_core().has_relevant_ble_ad(bytes(raw)))
 
 
 def parse_ad_structures(

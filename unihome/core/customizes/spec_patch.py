@@ -45,6 +45,7 @@ _LOG = logging.getLogger(__name__)
 FORMAT_TAG = "unihome-spec-patch"
 VERSION = 1
 SHIPPED = Path(__file__).parent / "data" / "spec_patches.json"
+_DEFAULT_SHIPPED = SHIPPED
 TRANSFORM_KEY = "x-unihome-transform"      # set on a property document by ``modify.transform``
 ICON_KEY = "x-unihome-icon"
 
@@ -214,19 +215,36 @@ def urn_base(urn: str) -> str:
 class SpecPatches:
     """Patch data merged from the shipped file and optional user files (later files win)."""
 
-    __slots__ = ("errors", "patches")
+    __slots__ = ("_rodata_shipped", "errors", "patches")
 
-    def __init__(self, patches: Mapping[str, Any] | None = None, *, errors: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        patches: Mapping[str, Any] | None = None,
+        *,
+        errors: Iterable[str] = (),
+        rodata_shipped: bool = False,
+    ) -> None:
         self.patches: dict[str, Any] = dict(patches or {})
         self.errors: list[str] = list(errors)
+        self._rodata_shipped: bool = bool(rodata_shipped)
 
     def __len__(self) -> int:
-        return len(self.patches)
+        if not self._rodata_shipped:
+            return len(self.patches)
+        from unihome.core.spec_store import get_spec_store
+
+        shipped_cnt = int(get_spec_store().manifest().get("patch_count", 0))
+        return max(shipped_cnt, len(self.patches))
 
     def entries_for(self, urn: str) -> list[dict[str, Any]]:
         """Entries that apply to ``urn``: base (no version) first, then the exact urn."""
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
+        if self._rodata_shipped:
+            from unihome.core.spec_store import get_spec_store
+
+            ro_entries = get_spec_store().spec_patch_entries(urn)
+            out.extend(ro_entries)
         for key in dict.fromkeys((urn_base(urn), urn)):
             k, hops = key, 0
             chain: list[dict[str, Any]] = []
@@ -563,13 +581,18 @@ def _read(path: Path, *, st_size: int | None = None) -> Any:
     return json.loads(path.read_bytes())
 
 
-def load_patches(*paths: str | Path | None, shipped: bool = True) -> SpecPatches:
+def load_patches(
+    *paths: str | Path | None,
+    shipped: bool = True,
+    lazy_shipped: bool = False,
+) -> SpecPatches:
     """Shipped data plus each existing user file in order. An invalid file is skipped as a
     whole (its errors are kept on the result and logged); missing files are ignored."""
     merged: dict[str, Any] = {}
     errors: list[str] = []
     candidates: list[tuple[Path, os.stat_result]] = []
-    if shipped:
+    use_rodata = bool(shipped and lazy_shipped and SHIPPED == _DEFAULT_SHIPPED)
+    if shipped and not use_rodata:
         st = _stat_regular(SHIPPED)
         if st is not None:
             candidates.append((SHIPPED, st))
@@ -610,4 +633,4 @@ def load_patches(*paths: str | Path | None, shipped: bool = True) -> SpecPatches
             while len(_PATCH_CACHE) > _PATCH_CACHE_MAX:
                 _PATCH_CACHE.popitem(last=False)
         merged.update(patches)
-    return SpecPatches(merged, errors=errors)
+    return SpecPatches(merged, errors=errors, rodata_shipped=use_rodata)

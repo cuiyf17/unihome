@@ -1053,6 +1053,12 @@ class SpecLoader:
         from unihome.core.customizes.catalog import clear_market_index_cache
 
         clear_market_index_cache()
+        try:
+            from unihome.core import spec_store
+
+            spec_store.clear_cache()
+        except Exception:
+            pass
         _parse_urn_cached.cache_clear()
         _norm_str.cache_clear()
         _safe_name.cache_clear()
@@ -1368,6 +1374,16 @@ class HttpSpecFetcher:
         if items is not None and not isinstance(items, list):
             raise SpecError("spec index reply has no instance list")
         return _best_models_from_items(items or [])
+
+    async def fetch_catalog_entry(
+        self, model: str, *, cache_dir: Path | None = None
+    ) -> dict[str, Any] | None:
+        """O(1) fallback lookup via public ``elvin-li/miot-catalog`` 256-way shards."""
+        from unihome.core.customizes.remote_catalog import async_fetch_remote_model_entry
+
+        return await async_fetch_remote_model_entry(
+            model, self._session, cache_dir=cache_dir, timeout=min(self._timeout, 8.0)
+        )
 
     TRANSLATIONS_URL = "https://miot-spec.org/instance/v2/multiLanguage"
 

@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import functools
 import secrets
 
-from cryptography.hazmat.primitives import hashes, padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from unihome.core.native import get_native_core
 
 _P = int("FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFF", 16)
 _A = int("FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFC", 16)
@@ -25,41 +23,25 @@ _G_TABLE: tuple[tuple[tuple[int, int] | None, ...], ...] | None = None
 
 
 def sm3_digest(data: bytes | str) -> bytes:
-    """Return raw 32-byte SM3 digest."""
-    raw = data.encode("utf-8") if isinstance(data, str) else data
-    h = hashes.Hash(hashes.SM3())
-    h.update(raw)
-    return h.finalize()
+    """Return raw 32-byte SM3 digest via Rust ``unihome_core``."""
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    return get_native_core().sm3_digest(raw)
 
 
 def sm3_hex(data: bytes | str) -> str:
-    """Return lowercase hexadecimal SM3 digest."""
-    return sm3_digest(data).hex()
-
-
-def _sm4_parts(key: str) -> tuple[bytes, bytes]:
-    raw = key.encode("utf-8")
-    if len(raw) < 16:
-        raise ValueError(f"SM4 key too short: {len(raw)} bytes")
-    return raw[:16], raw[:8] + raw[-8:]
+    """Return lowercase hexadecimal SM3 digest via Rust ``unihome_core``."""
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    return get_native_core().sm3_hex(raw)
 
 
 def sm4_encrypt_b64(plain: str, key: str) -> str:
-    """Encrypt UTF-8 *plain* with SM4-CBC + PKCS7 and encode as base64."""
-    k, iv = _sm4_parts(key)
-    padder = padding.PKCS7(128).padder()
-    padded = padder.update(plain.encode("utf-8")) + padder.finalize()
-    enc = Cipher(algorithms.SM4(k), modes.CBC(iv)).encryptor()
-    return base64.b64encode(enc.update(padded) + enc.finalize()).decode("ascii")
+    """Encrypt UTF-8 *plain* with Rust SM4-CBC + PKCS7 and encode as base64."""
+    return get_native_core().sm4_encrypt_b64(str(plain), str(key))
 
 
 def sm4_decrypt_b64(blob: str, key: str) -> str:
-    """Inverse of :func:`sm4_encrypt_b64`."""
-    k, iv = _sm4_parts(key)
-    dec = Cipher(algorithms.SM4(k), modes.CBC(iv)).decryptor()
-    data = dec.update(base64.b64decode(blob)) + dec.finalize()
-    unpadder = padding.PKCS7(128).unpadder()
-    return (unpadder.update(data) + unpadder.finalize()).decode("utf-8")
+    """Inverse of :func:`sm4_encrypt_b64` via Rust."""
+    return get_native_core().sm4_decrypt_b64(str(blob), str(key))
 
 
 def _inv(x: int) -> int:

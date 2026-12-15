@@ -244,6 +244,10 @@ async def _start_xhub(
         kw["spec_lookup"] = spec_lookup
     t = XiaomiHubTransport(bus, cfg, **kw)
     await t.start()
+    for _ in range(50):
+        if t.can_reach("5001"):
+            break
+        await asyncio.sleep(0.01)
     t.register_dids(["5001"])
     return broker, hub, bus, t
 

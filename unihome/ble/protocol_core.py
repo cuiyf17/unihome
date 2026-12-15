@@ -6,14 +6,12 @@ value/color codecs, and MiBeacon frame helpers stay 100% consistent.
 """
 from __future__ import annotations
 
-import colorsys
-import contextlib
 import functools
-import hmac
 import math
 import struct
-import threading
 from typing import Any
+
+from unihome.core.native import get_native_core
 
 XIAOMI_COMPANY_ID = 0x038F
 XIAOMI_COMPANY_LE = b"\x8f\x03"
@@ -83,52 +81,9 @@ _DECODE_INT_SPECS: dict[str, struct.Struct] = {
     "int32": _ST_I32_LE,
 }
 
-_CRYPTO_LOCK = threading.Lock()
-_CRYPTO_CACHE: tuple | None = None
-_CRYPTO_CHECKED = False
-_ECB_TLS = threading.local()
-
-
-def _crypto():
-    global _CRYPTO_CACHE, _CRYPTO_CHECKED
-    if not _CRYPTO_CHECKED:
-        with _CRYPTO_LOCK:
-            if not _CRYPTO_CHECKED:
-                _CRYPTO_CHECKED = True
-                try:
-                    from cryptography.hazmat.primitives import cmac
-                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-                    from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
-                    _CRYPTO_CACHE = (cmac, Cipher, algorithms, modes, AESCCM)
-                except Exception:
-                    _CRYPTO_CACHE = None
-    return _CRYPTO_CACHE
-
-
 def has_crypto() -> bool:
-    """Return True if ``cryptography`` AES primitives are available."""
-    return (_CRYPTO_CACHE or _crypto()) is not None
-
-
-def _ecb_encryptor(key: bytes):
-    cache: dict[bytes, Any] | None = getattr(_ECB_TLS, "cache", None)
-    if cache is None:
-        cache = {}
-        _ECB_TLS.cache = cache
-    enc = cache.get(key)
-    if enc is None:
-        mod = _CRYPTO_CACHE or _crypto()
-        if mod is None:
-            raise RuntimeError("cryptography unavailable")
-        _cmac, cipher_cls, algorithms, modes, _aesccm = mod
-        if len(cache) >= 64:
-            old_enc = cache.pop(next(iter(cache)))
-            with contextlib.suppress(Exception):
-                old_enc.finalize()
-        enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
-        cache[key] = enc
-    return enc
+    """Return True — native Rust crypto in ``unihome_core`` is always required and active."""
+    return get_native_core() is not None
 
 
 def aes_ecb(
@@ -138,80 +93,51 @@ def aes_ecb(
     cipher_obj: Any = None,
     encryptor_obj: Any = None,
 ) -> bytes:
-    """Encrypt a 16-byte block (or multi-block buffer) using AES-128-ECB."""
-    if encryptor_obj is not None and len(block) == 16:
-        return encryptor_obj.update(block)
-    if cipher_obj is not None:
-        enc = cipher_obj.encryptor()
-        return enc.update(block) + enc.finalize()
-    if len(block) == 16:
-        return _ecb_encryptor(key).update(block)
-    mod = _CRYPTO_CACHE or _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography unavailable")
-    _cmac, cipher_cls, algorithms, modes, _aesccm = mod
-    enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
-    return enc.update(block) + enc.finalize()
+    """Encrypt a 16-byte block (or multi-block buffer) using Rust AES-128-ECB."""
+    del cipher_obj, encryptor_obj
+    return get_native_core().aes_ecb(bytes(key), bytes(block))
 
 
 def aes_cmac(key: bytes, msg: bytes, *, _aes_alg: Any = None) -> bytes:
-    """Compute AES-128-CMAC."""
-    mod = _CRYPTO_CACHE or _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography unavailable")
-    cmac_mod, _cipher_cls, algorithms, _modes, _aesccm = mod
-    alg = _aes_alg if _aes_alg is not None else algorithms.AES(key)
-    c = cmac_mod.CMAC(alg)
-    c.update(msg)
-    return c.finalize()
+    """Compute AES-128-CMAC using Rust ``unihome_core``."""
+    del _aes_alg
+    return get_native_core().aes_cmac(bytes(key), bytes(msg))
 
 
 @functools.lru_cache(maxsize=32)
 def s1(m: bytes) -> bytes:
     """SIG Mesh ``s1`` salt generation function (Section 3.8.2.4)."""
-    return aes_cmac(b"\x00" * 16, bytes(m))
+    return get_native_core().py_mesh_s1(bytes(m))
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
     """SIG Mesh ``k1`` derivation function (Section 3.8.2.5)."""
-    return aes_cmac(aes_cmac(salt, n), p)
+    return get_native_core().py_mesh_k1(bytes(n), bytes(salt), bytes(p))
 
 
 def k2(net_key: bytes, p: bytes = b"\x00") -> tuple[int, bytes, bytes]:
     """Derive ``(NID, EncryptionKey, PrivacyKey)`` from 16-byte ``NetKey`` (Section 3.8.2.6)."""
-    t = aes_cmac(s1(b"smk2"), net_key)
-    t1 = aes_cmac(t, p + b"\x01")
-    t2 = aes_cmac(t, t1 + p + b"\x02")
-    t3 = aes_cmac(t, t2 + p + b"\x03")
-    return t1[15] & 0x7F, t2, t3
+    return get_native_core().py_mesh_k2(bytes(net_key), bytes(p))
 
 
 def k3(net_key: bytes) -> bytes:
     """Derive 8-byte ``NetworkID`` from 16-byte ``NetKey`` (Section 3.8.2.7)."""
-    return aes_cmac(aes_cmac(s1(b"smk3"), net_key), b"id64\x01")[-8:]
+    return get_native_core().py_mesh_k3(bytes(net_key))
 
 
 def k4(app_key: bytes) -> int:
     """Derive 6-bit ``AID`` from 16-byte ``AppKey`` (Section 3.8.2.8)."""
-    return aes_cmac(aes_cmac(s1(b"smk4"), app_key), b"id6\x01")[15] & 0x3F
+    return int(get_native_core().py_mesh_k4(bytes(app_key)))
 
 
 def derive_identity_key(net_key: bytes) -> bytes:
     """Derive 16-byte ``IdentityKey`` for Node Identity matching (Section 3.8.6.3.2)."""
-    return k1(net_key, s1(b"nkik"), b"id128\x01")
+    return get_native_core().py_derive_identity_key(bytes(net_key))
 
 
 def derive_beacon_key(net_key: bytes) -> bytes:
     """Derive 16-byte ``BeaconKey`` for Secure Network Beacon authentication (Section 3.8.6.3.1)."""
-    return k1(net_key, s1(b"nkbk"), b"id128\x01")
-
-
-@functools.lru_cache(maxsize=64)
-def _verify_beacon_cached(beacon22: bytes, beacon_key: bytes) -> tuple[int, int] | None:
-    calc = aes_cmac(beacon_key, beacon22[1:14])[:8]
-    if not hmac.compare_digest(calc, beacon22[14:22]):
-        return None
-    return beacon22[1], _ST_U32_BE.unpack_from(beacon22, 10)[0]
+    return get_native_core().py_derive_beacon_key(bytes(net_key))
 
 
 def verify_secure_network_beacon(
@@ -220,18 +146,12 @@ def verify_secure_network_beacon(
     beacon_key: bytes,
 ) -> dict[str, Any] | None:
     """Verify a 22-byte Secure Network Beacon (``0x01 | flags | net_id[8] | iv_index[4] | auth[8]``)."""
-    if (
-        len(beacon) < 22
-        or beacon[0] != 0x01
-        or len(beacon_key) != 16
-        or len(network_id) != 8
-        or not hmac.compare_digest(beacon[2:10], network_id)
-    ):
+    res = get_native_core().verify_secure_network_beacon(
+        bytes(beacon), bytes(network_id), bytes(beacon_key)
+    )
+    if res is None:
         return None
-    verified = _verify_beacon_cached(bytes(beacon[:22]), bytes(beacon_key))
-    if verified is None:
-        return None
-    flags, iv_index = verified
+    flags, iv_index = res
     return {
         "flags": flags,
         "key_refresh": bool(flags & 0x01),
@@ -242,24 +162,7 @@ def verify_secure_network_beacon(
 
 def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
     """Split a Proxy PDU into GATT Proxy SAR chunks (Section 6.3.1)."""
-    body_max = max(4, int(mtu) - 3) - 1
-    mtype = msg_type & 0x3F
-    total = len(payload)
-    if total <= body_max:
-        return [bytes((mtype,)) + payload]
-    chunks: list[bytes] = []
-    pos = 0
-    while pos < total:
-        end = min(total, pos + body_max)
-        if pos == 0:
-            sar = 0b01
-        elif end >= total:
-            sar = 0b11
-        else:
-            sar = 0b10
-        chunks.append(bytes(((sar << 6) | mtype,)) + payload[pos:end])
-        pos = end
-    return chunks
+    return list(get_native_core().sar_encode(int(msg_type) & 0x3F, bytes(payload), int(mtu)))
 
 
 def is_group_address(addr: int) -> bool:
@@ -342,19 +245,17 @@ def mesh_values_match(
 
 def rgb_to_hsl16(r: int, g: int, b: int) -> tuple[int, int, int]:
     """Convert 8-bit ``(r, g, b)`` into SIG Mesh ``(hue16, sat16, light16)``."""
-    rr = max(0, min(255, int(r))) / 255.0
-    gg = max(0, min(255, int(g))) / 255.0
-    bb = max(0, min(255, int(b))) / 255.0
-    h, lv, s = colorsys.rgb_to_hls(rr, gg, bb)
-    return (
-        round(h * 65536.0) & 0xFFFF,
-        max(0, min(65535, round(s * 65535.0))),
-        max(0, min(65535, round(lv * 65535.0))),
+    return get_native_core().rgb_to_hsl16(
+        max(0, min(255, int(r))),
+        max(0, min(255, int(g))),
+        max(0, min(255, int(b))),
     )
 
 
 def hsl16_to_rgb(hue16: int, sat16: int, light16: int) -> tuple[int, int, int]:
     """Convert SIG Mesh ``(hue16, sat16, light16)`` into 8-bit ``(r, g, b)``."""
+    import colorsys
+
     h = (int(hue16) & 0xFFFF) / 65536.0
     s = max(0, min(65535, int(sat16))) / 65535.0
     lv = max(0, min(65535, int(light16))) / 65535.0
@@ -592,20 +493,21 @@ def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -
     """Return True if ``raw`` is an all-zero or all-F placeholder Xiaomi BeaconKey."""
     if raw is None:
         return False
-    if isinstance(raw, (bytes, bytearray, memoryview)):
-        return len(raw) in (12, 16) and bytes(raw) in _PLACEHOLDER_BKEY_BYTES
     if isinstance(raw, str):
-        return raw.strip().lower() in _PLACEHOLDER_BKEY_STRS
-    return False
+        s = raw.strip().lower()
+        if s in _PLACEHOLDER_BKEY_STRS:
+            return True
+        try:
+            raw_b = bytes.fromhex(s)
+        except ValueError:
+            return False
+        return bool(get_native_core().is_placeholder_beaconkey(raw_b))
+    return bool(get_native_core().is_placeholder_beaconkey(bytes(raw)))
 
 
 def expand_legacy_beaconkey(beaconkey: bytes, *, strict: bool = False) -> bytes:
     """Expand a 12-byte MiBeacon v2/v3 token into a 16-byte AES key."""
-    if len(beaconkey) == 12:
-        return beaconkey[:6] + LEGACY_MIBEACON_KEY_PAD + beaconkey[6:12]
-    if strict and len(beaconkey) != 16:
-        raise ValueError("bindkey must be 16 bytes (or a 12 byte legacy token)")
-    return beaconkey
+    return get_native_core().expand_legacy_beaconkey(bytes(beaconkey), bool(strict))
 
 
 def build_mibeacon_v4_nonce(
@@ -647,19 +549,7 @@ def parse_mibeacon_objects(
     stop_on_zero_len: bool = True,
 ) -> list[tuple[int, bytes]]:
     """Decode TLV objects ``[eid:u16le][len:u8][data:len]`` from decrypted MiBeacon plaintext."""
-    out: list[tuple[int, bytes]] = []
-    pos = 0
-    n = len(plaintext)
-    unpack_tlv = _ST_TLV_LE.unpack_from
-    while pos + 3 <= n:
-        eid, elen = unpack_tlv(plaintext, pos)
-        pos += 3
-        end = pos + elen
-        if (stop_on_zero_len and elen == 0) or end > n:
-            break
-        out.append((eid, plaintext[pos:end]))
-        pos = end
-    return out
+    return list(get_native_core().parse_mibeacon_objects(bytes(plaintext), bool(stop_on_zero_len)))
 
 
 __all__ = [

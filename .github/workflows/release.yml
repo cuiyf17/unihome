@@ -9,30 +9,202 @@ permissions:
   contents: write
 
 jobs:
+  build-native:
+    name: Build abi3 (${{ matrix.tag }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: linux_x86_64_musl
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-musl
+            zig_target: x86_64-unknown-linux-musl
+            ext: so
+            use_zig: true
+          - tag: linux_aarch64_musl
+            os: ubuntu-24.04
+            rust_target: aarch64-unknown-linux-musl
+            zig_target: aarch64-unknown-linux-musl
+            ext: so
+            use_zig: true
+          - tag: linux_armv7l_musl
+            os: ubuntu-24.04
+            rust_target: armv7-unknown-linux-musleabihf
+            zig_target: armv7-unknown-linux-musleabihf
+            ext: so
+            use_zig: true
+          - tag: linux_x86_64_gnu
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.28
+            ext: so
+            use_zig: true
+          - tag: linux_aarch64_gnu
+            os: ubuntu-24.04
+            rust_target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.28
+            ext: so
+            use_zig: true
+          - tag: darwin_arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            zig_target: aarch64-apple-darwin
+            ext: dylib
+            use_zig: false
+
+    steps:
+      - name: Checkout UniHome
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure git credentials for private smarthome-core
+        env:
+          SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
+        run: |
+          if [ -z "${SMARTHOME_CORE_TOKEN}" ]; then
+            echo "::error::SMARTHOME_CORE_TOKEN secret is required to fetch elvin-li/smarthome-core" >&2
+            exit 1
+          fi
+          git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install zig & cargo-zigbuild (Linux cross targets)
+        if: matrix.use_zig
+        run: |
+          python3 -m pip install --upgrade pip cargo-zigbuild ziglang
+
+      - name: Build release abi3 library
+        working-directory: rust/unihome_core
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            export PYO3_NO_PYTHON=1
+            cargo zigbuild --locked --release --target "${{ matrix.zig_target }}"
+          else
+            export PYO3_PYTHON="$(which python3)"
+            cargo build --locked --release --target "${{ matrix.rust_target }}"
+          fi
+          mkdir -p ../../_dist_native
+          cp "target/${{ matrix.rust_target }}/release/libunihome_core.${{ matrix.ext }}" "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            strip -x "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          fi
+          chmod 755 "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          ls -lh "../../_dist_native/${{ matrix.tag }}.abi3.so"
+
+      - name: Smoke test linux_x86_64_gnu .abi3.so
+        if: matrix.tag == 'linux_x86_64_gnu'
+        run: |
+          python3 -c '
+          import importlib.machinery, importlib.util
+          so = "_dist_native/linux_x86_64_gnu.abi3.so"
+          loader = importlib.machinery.ExtensionFileLoader("unihome_core", so)
+          spec = importlib.util.spec_from_file_location("unihome_core", so, loader=loader)
+          m = importlib.util.module_from_spec(spec)
+          loader.exec_module(m)
+          assert m.BACKEND == "rust-native-abi3", m.BACKEND
+          assert m.CatalogEngine().stats()["total_entries"] > 10000
+          assert m.BleMeshEngine(256).stats()["capacity"] >= 256
+          print("GNU smoke ok:", m.SMARTHOME_CORE_VERSION, m.CORE_BUILD_INFO)
+          '
+
+      - name: Smoke test linux_x86_64_musl .abi3.so in Alpine 3.20
+        if: matrix.tag == 'linux_x86_64_musl'
+        run: |
+          docker run --rm -v "$PWD/_dist_native:/native:ro" alpine:3.20 sh -c '
+            apk add --no-cache python3 libgcc >/dev/null
+            ldd /native/linux_x86_64_musl.abi3.so || true
+            python3 -c "import importlib.machinery, importlib.util; so = \"/native/linux_x86_64_musl.abi3.so\"; loader = importlib.machinery.ExtensionFileLoader(\"unihome_core\", so); spec = importlib.util.spec_from_file_location(\"unihome_core\", so, loader=loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); assert m.BACKEND == \"rust-native-abi3\"; assert m.CatalogEngine().stats()[\"total_entries\"] > 10000; assert m.BleMeshEngine(256).stats()[\"capacity\"] >= 256; print(\"MUSL smoke ok:\", m.SMARTHOME_CORE_VERSION, m.CORE_BUILD_INFO)"
+          '
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unihome-native-${{ matrix.tag }}
+          path: _dist_native/${{ matrix.tag }}.abi3.so
+          if-no-files-found: error
+
   release:
-    runs-on: ubuntu-latest
+    needs: build-native
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download all 6 native abi3 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: custom_components/unihome/_native
+          pattern: unihome-native-*
+          merge-multiple: true
+
+      - name: Verify native artifacts
+        run: |
+          chmod 755 custom_components/unihome/_native/*.abi3.so
+          COUNT=$(find custom_components/unihome/_native -maxdepth 1 -name '*.abi3.so' | wc -l)
+          echo "Native binary count: ${COUNT}"
+          test "${COUNT}" -eq 6
+          ls -lh custom_components/unihome/_native/
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest pytest-asyncio pytest-cov hypothesis cryptography aiohttp ruff==0.17.6
+
+      - run: pip install pytest pytest-asyncio pytest-cov pytest-xdist hypothesis cryptography aiohttp orjson ruff==0.17.6
+
       - name: Lint and test
         run: |
           ruff check .
-          python -m pytest -q
-      - name: Build zip and release notes
+          python -m pytest -n auto --dist loadfile -q
+
+      - name: Build zip, checksums, and release notes
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          mkdir -p dist
           python scripts/build_release_zip.py --tag "$TAG" --out dist/unihome.zip
+          python -c '
+          import zipfile
+          with zipfile.ZipFile("dist/unihome.zip") as z:
+              names = set(z.namelist())
+          expected = {
+              "_native/linux_x86_64_musl.abi3.so",
+              "_native/linux_aarch64_musl.abi3.so",
+              "_native/linux_armv7l_musl.abi3.so",
+              "_native/linux_x86_64_gnu.abi3.so",
+              "_native/linux_aarch64_gnu.abi3.so",
+              "_native/darwin_arm64.abi3.so",
+          }
+          missing = sorted(expected - names)
+          assert not missing, f"missing native binaries in zip: {missing}"
+          print("Verified all 6 native binaries inside dist/unihome.zip")
+          '
+          (cd custom_components/unihome/_native && sha256sum *.abi3.so) > dist/SHA256SUMS.txt
+          (cd dist && sha256sum unihome.zip) >> dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+          ls -lh dist/unihome.zip
           python scripts/changelog_section.py "${TAG#v}" > dist/notes.md
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/unihome.zip \
-            --title "UniHome $TAG" \
-            --notes-file dist/notes.md \
-            --verify-tag
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/unihome.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/unihome.zip dist/SHA256SUMS.txt \
+              --title "UniHome $TAG" \
+              --notes-file dist/notes.md \
+              --verify-tag
+          fi

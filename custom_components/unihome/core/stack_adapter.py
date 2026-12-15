@@ -592,7 +592,7 @@ def reload_spec_patches(loader: Any) -> int | None:
         return None
     from unihome.core.customizes.spec_patch import load_patches
 
-    patches = load_patches(*loader.patch_paths)
+    patches = load_patches(*loader.patch_paths, lazy_shipped=True)
     loader.set_patches(patches)
     return len(patches)
 
@@ -606,7 +606,7 @@ async def async_reload_spec_patches(loader: Any) -> int | None:
         return None
     from unihome.core.customizes.spec_patch import load_patches
 
-    patches = await asyncio.to_thread(load_patches, *patch_paths)
+    patches = await asyncio.to_thread(load_patches, *patch_paths, lazy_shipped=True)
     loader.set_patches(patches)
     return len(patches)
 

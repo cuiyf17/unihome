@@ -22,16 +22,68 @@ jobs:
       - run: pip install ruff==0.17.6
       - run: ruff check .
 
+  build-native:
+    runs-on: ubuntu-24.04
+    outputs:
+      available: ${{ steps.core_auth.outputs.available }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure private smarthome-core git auth
+        id: core_auth
+        env:
+          SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ -z "${SMARTHOME_CORE_TOKEN}" ]; then
+            echo "::error::SMARTHOME_CORE_TOKEN secret is required on push" >&2
+            exit 1
+          fi
+          if [ -n "${SMARTHOME_CORE_TOKEN}" ]; then
+            git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install Rust toolchain
+        if: steps.core_auth.outputs.available == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build linux_x86_64_gnu native core
+        if: steps.core_auth.outputs.available == 'true'
+        working-directory: rust/unihome_core
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          PYO3_PYTHON="$(which python3)" cargo build --locked --release
+          mkdir -p ../../_dist_native
+          cp target/release/libunihome_core.so ../../_dist_native/linux_x86_64_gnu.abi3.so
+          chmod 755 ../../_dist_native/linux_x86_64_gnu.abi3.so
+      - name: Upload host native artifact
+        if: steps.core_auth.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unihome-native-linux_x86_64_gnu
+          path: _dist_native/linux_x86_64_gnu.abi3.so
+          if-no-files-found: error
+
   pytest:
-    runs-on: ubuntu-latest
+    needs: build-native
+    if: needs.build-native.outputs.available == 'true'
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: unihome-native-linux_x86_64_gnu
+          path: custom_components/unihome/_native
+      - run: chmod 755 custom_components/unihome/_native/*.abi3.so
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install pytest pytest-asyncio pytest-cov pytest-xdist hypothesis cryptography aiohttp
+      - run: pip install pytest pytest-asyncio pytest-cov pytest-xdist hypothesis cryptography aiohttp orjson
       - run: python -m pytest -n auto --dist loadfile -q

@@ -29,6 +29,7 @@ from typing import Any
 from unihome.core.customizes.spec_patch import is_finite_number as _finite_num
 
 DATA = Path(__file__).parent / "data" / "miio2miot.json"
+_DEFAULT_DATA = DATA
 _DATA_LOCK = threading.RLock()
 _PROP_KEY = re.compile(r"^prop\.(\d+)\.(\d+)$")
 _ACTION_KEY = re.compile(r"^action\.(\d+)\.(\d+)$")
@@ -292,14 +293,23 @@ def _data() -> dict[str, Any]:
 
 _data.cache_info = _data_cached.cache_info  # type: ignore[attr-defined]
 _data.cache_clear = _data_cached.cache_clear  # type: ignore[attr-defined]
-
-
+_ORIG_DATA_FN = _data
 _LOWER_CACHE: tuple[dict[str, Any], int, dict[str, str]] | None = None
 _ACTIVE_DATA_REF: tuple[dict[str, Any], int] | None = None
 
 
+def _use_rodata() -> bool:
+    return (
+        DATA == _DEFAULT_DATA
+        and _data is _ORIG_DATA_FN
+        and _data_cached.cache_info().currsize == 0
+    )
+
+
 def _sync_data_cache() -> dict[str, Any]:
     global _ACTIVE_DATA_REF
+    if _use_rodata():
+        return {}
     data = _data()
     with _DATA_LOCK:
         ref = _ACTIVE_DATA_REF
@@ -324,6 +334,10 @@ def clear_cache() -> None:
 def _lookup_raw(model: str) -> Any:
     """Look up ``model`` in the mapping table, prioritizing exact match then case-insensitive."""
     global _LOWER_CACHE
+    if _use_rodata():
+        from unihome.core.spec_store import get_spec_store
+
+        return get_spec_store().miio_raw(model)
     data = _data()
     if model in data:
         return data[model]

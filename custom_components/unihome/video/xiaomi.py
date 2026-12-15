@@ -120,27 +120,17 @@ def _unwrap_result(body: Any) -> dict[str, Any]:
 
 
 def decrypt_smartcamera_image(enc_bytes: bytes, ssecurity_b64: str, iv: bytes) -> bytes | None:
-    """Decrypt AES-CBC + PKCS7 Xiaomi smartcamera thumbnail or pass through plain JPEG/PNG."""
+    """Decrypt AES-CBC + PKCS7 Xiaomi smartcamera thumbnail via Rust ``unihome_core``."""
     if not enc_bytes:
         return None
-    if enc_bytes.startswith((b"\xff\xd8", b"\x89PNG")):
-        return bytes(enc_bytes) if len(enc_bytes) <= _EVENT_STILL_MAX_BYTES else None
-    if not ssecurity_b64 or len(iv) != 16:
-        return None
-    with contextlib.suppress(Exception):
-        from cryptography.hazmat.primitives import padding as sym_padding
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from unihome.core.native import get_native_core
 
-        aes_key = base64.b64decode(ssecurity_b64)
-        if len(aes_key) not in (16, 24, 32):
-            return None
-        dec = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
-        padded = dec.update(enc_bytes) + dec.finalize()
-        unpad = sym_padding.PKCS7(128).unpadder()
-        plain = unpad.update(padded) + unpad.finalize()
-        if len(plain) <= _EVENT_STILL_MAX_BYTES and plain.startswith((b"\xff\xd8", b"\x89PNG")):
-            return bytes(plain)
-    return None
+    plain = get_native_core().decrypt_smartcamera_image(
+        bytes(enc_bytes), str(ssecurity_b64 or ""), bytes(iv)
+    )
+    if plain is None or len(plain) > _EVENT_STILL_MAX_BYTES:
+        return None
+    return bytes(plain)
 
 
 def build_xiaomi_p2p_url(

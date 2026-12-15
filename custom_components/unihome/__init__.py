@@ -271,6 +271,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         from .panel import async_register_panel
 
         await async_register_panel(hass)
+        rt.schedule_post_setup_trim(delay_s=5.0)
         entry.async_on_unload(entry.add_update_listener(_async_options_updated))
         return True
     except BaseException:

@@ -17,6 +17,7 @@ from typing import Any
 _LOG = logging.getLogger(__name__)
 
 PRODUCT_NAMES_FILE = Path(__file__).with_name("data") / "product_names.json.gz"
+_DEFAULT_PRODUCT_NAMES_FILE = PRODUCT_NAMES_FILE
 _LOCK = threading.RLock()
 
 BAIKE_URL_TEMPLATE = "https://home.mi.com/cgi-op/api/v1/baike/v2/product?model={model}"
@@ -128,6 +129,36 @@ def clear_product_names_cache() -> None:
         _load_product_names_cached.cache_clear()
 
 
+def _use_rodata_product_names() -> bool:
+    return (
+        PRODUCT_NAMES_FILE == _DEFAULT_PRODUCT_NAMES_FILE
+        and _load_product_names_cached.cache_info().currsize == 0
+    )
+
+
+def _lookup_single_product_name(m: str, *, is_zh: bool, allow_io: bool) -> str:
+    if _use_rodata_product_names():
+        if is_zh:
+            hit = _BUILTIN_ZH.get(m) or _BUILTIN_EN.get(m)
+        else:
+            hit = _BUILTIN_EN.get(m) or _BUILTIN_ZH.get(m)
+        if hit:
+            return hit
+        if not allow_io:
+            return ""
+        from unihome.core.spec_store import get_spec_store
+
+        pair = get_spec_store().product_name_pair(m)
+        if pair is None:
+            return ""
+        zh_n, en_n = pair
+        return (zh_n or en_n) if is_zh else (en_n or zh_n)
+    zh_map, en_map = load_product_names(allow_io=allow_io)
+    if is_zh:
+        return zh_map.get(m) or en_map.get(m) or ""
+    return en_map.get(m) or zh_map.get(m) or ""
+
+
 def product_name(
     model: str | None,
     *,
@@ -145,10 +176,8 @@ def product_name(
             ev_s = ev.strip()
             if ev_s:
                 return ev_s
-    zh_map, en_map = load_product_names(allow_io=allow_io)
-    if str(lang or "zh").strip().lower().startswith("zh"):
-        return zh_map.get(m) or en_map.get(m) or ""
-    return en_map.get(m) or zh_map.get(m) or ""
+    is_zh = str(lang or "zh").strip().lower().startswith("zh")
+    return _lookup_single_product_name(m, is_zh=is_zh, allow_io=allow_io)
 
 
 def disambiguate_model_names(
@@ -162,11 +191,13 @@ def disambiguate_model_names(
     distinct = sorted({str(m).strip() for m in models if isinstance(m, str) and m.strip()})
     if not distinct:
         return {}
-    zh_map, en_map = load_product_names(allow_io=allow_io)
-    if str(lang or "zh").strip().lower().startswith("zh"):
-        primary_map, fallback_map = zh_map, en_map
-    else:
-        primary_map, fallback_map = en_map, zh_map
+    is_zh = str(lang or "zh").strip().lower().startswith("zh")
+    use_rodata = _use_rodata_product_names()
+    primary_map: Mapping[str, str] = {}
+    fallback_map: Mapping[str, str] = {}
+    if not use_rodata:
+        zh_map, en_map = load_product_names(allow_io=allow_io)
+        primary_map, fallback_map = (zh_map, en_map) if is_zh else (en_map, zh_map)
     resolved: dict[str, str] = {}
     counts: dict[str, int] = {}
     for m in distinct:
@@ -178,7 +209,10 @@ def disambiguate_model_names(
                 if ev_s:
                     nm = ev_s
         if not nm:
-            nm = primary_map.get(m) or fallback_map.get(m) or ""
+            if use_rodata:
+                nm = _lookup_single_product_name(m, is_zh=is_zh, allow_io=allow_io)
+            else:
+                nm = primary_map.get(m) or fallback_map.get(m) or ""
         if not nm:
             continue
         resolved[m] = nm

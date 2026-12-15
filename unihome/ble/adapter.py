@@ -32,6 +32,7 @@ from typing import Any, Protocol
 
 from unihome.core import bus as busmod
 from unihome.core.bus import EventBus
+from unihome.core.native import get_native_core
 from unihome.core.types import DeviceInfo, Event, PropKey, PropValue, TransportKind
 
 from . import mesh as meshmod
@@ -218,14 +219,18 @@ class BleAdapter:
         "_by_did",
         "_by_hub_node",
         "_devs",
+        "_devs_u64",
         "_last_mesh_err_ts",
         "_mesh",
         "_mesh_elem_idx",
         "_mesh_listeners",
         "_mesh_nodes",
         "_mesh_nodes_listeners",
+        "_proxy_id_map",
+        "_proxy_id_rev",
         "_proxy_obs",
         "_registered_seen",
+        "_rust_engine",
         "_unknown_seen",
         "_unprov_seen_ts",
         "bus",
@@ -243,9 +248,13 @@ class BleAdapter:
         self.keys: KeyProvider = key_provider if key_provider is not None else CachedKeyProvider()
         self.settings = settings or BleSettings()
         self._devs: dict[str, _Dev] = {}
+        self._devs_u64: dict[int, _Dev] = {}
         self._by_did: set[str] = set()
         self._by_hub_node: dict[str, str] = {}
         self._proxy_obs: dict[str, dict[str, ProxyObs]] = {}
+        self._rust_engine = get_native_core().BleMeshEngine(2048)
+        self._proxy_id_map: dict[str, int] = {}
+        self._proxy_id_rev: list[str] = [""]
         self._unknown_seen: dict[str, _UnknownRec] = {}
         self._registered_seen: dict[str, float] = {}
         self._unprov_seen_ts: dict[str, float] = {}
@@ -292,6 +301,11 @@ class BleAdapter:
         while len(self._devs) >= _MAX_DEVS:
             old_mac = next((m for m, d in self._devs.items() if d.key is None), next(iter(self._devs)))
             old_dev = self._devs.pop(old_mac)
+            old_u64 = int(old_mac.replace(":", ""), 16)
+            self._devs_u64.pop(old_u64, None)
+            unpin_fn = getattr(self._rust_engine, "unpin_device", None)
+            if callable(unpin_fn):
+                unpin_fn(old_u64)
             if not any(d.did == old_dev.did for d in self._devs.values()):
                 self._by_did.discard(old_dev.did)
             old_hub = hub_node_id(old_dev.hub_did or old_dev.did)
@@ -304,9 +318,15 @@ class BleAdapter:
             recent=deque(maxlen=win),
             proxy_obs=dict(self._proxy_obs.pop(mac, {})),
         )
+        mac_u64 = int(mac.replace(":", ""), 16)
         self._devs[mac] = dev
+        self._devs_u64[mac_u64] = dev
         self._by_did.add(dev.did)
         self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = mac
+        if info.bindkey or info.did:
+            pin_fn = getattr(self._rust_engine, "pin_device", None)
+            if callable(pin_fn):
+                pin_fn(mac_u64)
         if info.bindkey:
             self._unknown_seen.pop(mac, None)
         return dev
@@ -324,6 +344,9 @@ class BleAdapter:
             return dev
         new_key = info.bindkey
         if new_key and (force_key or not dev.key) and new_key != dev.key:
+            inv_fn = getattr(self._rust_engine, "invalidate_device", None)
+            if callable(inv_fn):
+                inv_fn(int(dev.mac.replace(":", ""), 16))
             return self._add(info)
         if dev.did.startswith("ble_") and info.did and info.did != dev.did:
             old_did = dev.did
@@ -344,6 +367,9 @@ class BleAdapter:
             self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = dev.mac
             if info.bindkey:
                 self._unknown_seen.pop(dev.mac, None)
+            pin_fn = getattr(self._rust_engine, "pin_device", None)
+            if callable(pin_fn):
+                pin_fn(int(dev.mac.replace(":", ""), 16))
         return dev
 
     def forget_cache(self) -> None:
@@ -354,6 +380,7 @@ class BleAdapter:
                     self._proxy_obs.pop(next(iter(self._proxy_obs)))
                 self._proxy_obs[mac] = dict(dev.proxy_obs)
         self._devs.clear()
+        self._devs_u64.clear()
         self._by_did.clear()
         self._by_hub_node.clear()
 
@@ -467,6 +494,35 @@ class BleAdapter:
     def proxy_observations(self, mac_or_did: str) -> dict[str, ProxyObs]:
         """Return per-proxy RSSI/TTL observations for a MAC address or device id."""
         return dict(self._obs_map_for(mac_or_did) or {})
+
+    def _proxy_num(self, source_node: str) -> int:
+        if not source_node:
+            return 0
+        pid = self._proxy_id_map.get(source_node)
+        if pid is None:
+            pid = ((len(self._proxy_id_rev) - 1) % 65534) + 1
+            if pid == len(self._proxy_id_rev):
+                self._proxy_id_rev.append(source_node)
+            else:
+                self._proxy_id_rev[pid] = source_node
+            self._proxy_id_map[source_node] = pid
+        return pid
+
+    def proxy_observations_for(self, mac_or_did: str) -> dict[str, dict[str, Any]]:
+        """Return JSON-safe proxy RSSI summary (combining ``ProxyObs`` and Rust EMA)."""
+        out: dict[str, dict[str, Any]] = {}
+        for node, obs in self.proxy_observations(mac_or_did).items():
+            out[node] = {
+                "rssi_ewma": round(float(obs.rssi_ewma), 1),
+                "last_rssi": int(obs.last_rssi),
+                "pkt_count": int(obs.pkt_count),
+                "dedup_wins": int(obs.dedup_wins),
+            }
+        return out
+
+    def rust_engine_stats(self) -> dict[str, Any]:
+        """Return deduplication & RSSI statistics from the Rust ``BleMeshEngine``."""
+        return dict(self._rust_engine.stats())
 
     def best_proxy(self, mac_or_did: str, *, max_age_s: float = 60.0) -> tuple[str, ProxyObs] | None:
         """Return the highest-EWMA-RSSI fresh proxy observation for *mac_or_did*."""
@@ -724,8 +780,53 @@ class BleAdapter:
         if not self.settings.enabled:
             return 0
         self.stats["frames"] += 1
+        native = get_native_core()
+        raw_b = bytes(raw) if not isinstance(raw, bytes) else raw
+        fb_u64 = 0
+        if fallback_mac:
+            norm_fb = try_normalize_mac(fallback_mac)
+            if norm_fb:
+                fb_u64 = int(norm_fb.replace(":", ""), 16)
+        dedup = native.extract_fe95_dedup_fields(raw_b, fb_u64)
+        if dedup is None:
+            self.stats["bad_frame"] += 1
+            return 0
+        _fctrl, _ver, _pdid, _fcnt, mac_u64, pkt_id, d_enc, d_has_obj, d_mesh, _d_reg, _d_mi = dedup
+        proxy_id = self._proxy_num(source_node)
+        fast_dev = self._devs_u64.get(mac_u64) if mac_u64 else None
+        rust_checked = False
+        if (
+            d_enc
+            and d_has_obj
+            and fast_dev is not None
+            and fast_dev.reboot_cnt is None
+            and fast_dev.key
+            and fast_dev.auth_payloads
+            and fast_dev.max_cnt is not None
+        ):
+            payload_hit = any(
+                (raw_b[-len(p) - 2 : -2] == p if d_mesh and len(raw_b) >= len(p) + 2 else raw_b.endswith(p))
+                for p in fast_dev.auth_payloads
+            )
+            if payload_hit:
+                rust_checked = True
+                if not self._rust_engine.ingest_and_check_new(proxy_id, mac_u64, pkt_id, int(rssi)):
+                    now_dup = time.monotonic()
+                    if source_node:
+                        self._record_proxy_obs(
+                            fast_dev.mac,
+                            source_node,
+                            rssi,
+                            now=now_dup,
+                            won_dedup=False,
+                            table=fast_dev.proxy_obs,
+                        )
+                    self.stats["duplicate"] += 1
+                    return 0
+        elif mac_u64 and proxy_id:
+            self._rust_engine.observe_rssi(proxy_id, mac_u64, int(rssi))
         try:
-            frame = parse_frame(raw, fallback_mac)
+            frame = parse_frame(raw_b, fallback_mac)
         except MiBeaconError:
             self.stats["bad_frame"] += 1
             return 0
@@ -785,6 +886,8 @@ class BleAdapter:
             if dev.auth_payloads is None:
                 dev.auth_payloads = deque(maxlen=max(2, self.settings.dedup_window))
             dev.auth_payloads.append(frame.payload)
+            if not rust_checked and mac_u64:
+                self._rust_engine.ingest_and_check_new(proxy_id, mac_u64, pkt_id, int(rssi))
             return self._publish_objects(dev, parse_objects(plain), rssi, source, pdid=frame.product_id)
         if cnt in dev.recent:
             return self._record_duplicate(dev, source_node, rssi, now)
@@ -794,6 +897,8 @@ class BleAdapter:
         n = self._publish_objects(dev, parse_objects(plain), rssi, source, pdid=frame.product_id)
         if n > 0:
             dev.recent.append(cnt)
+            if not rust_checked and mac_u64:
+                self._rust_engine.ingest_and_check_new(proxy_id, mac_u64, pkt_id, int(rssi))
             if frame.encrypted:
                 if dev.auth_payloads is None:
                     dev.auth_payloads = deque(maxlen=max(2, self.settings.dedup_window))

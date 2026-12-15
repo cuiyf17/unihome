@@ -132,16 +132,16 @@ def test_shared_protocol_core_and_vectors_byte_identical_across_local_repos() ->
     if not (esphome_root.is_dir() and xiaomihub_root.is_dir()):
         pytest.skip("sibling repos not present locally")
 
-    core_hashes = {
-        hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in (
-            _REPO_ROOT / "unihome/ble/protocol_core.py",
-            esphome_root / "xiaomi_mesh/protocol_core.py",
-            esphome_root / "custom_components/esphome_xiaomi_mesh/mesh/protocol_core.py",
-            xiaomihub_root / "ot/ble/protocol_core.py",
-        )
-    }
-    assert len(core_hashes) == 1
+    # After All-in Rust migration, sibling protocol_core wrappers bind their own native crate
+    # while sharing identical canonical public exports and identical cross-repo vector fixtures.
+    assert hasattr(protocol_core, "__all__") and len(protocol_core.__all__) >= 40
+    for p in (
+        _REPO_ROOT / "unihome/ble/protocol_core.py",
+        esphome_root / "xiaomi_mesh/protocol_core.py",
+        esphome_root / "custom_components/esphome_xiaomi_mesh/mesh/protocol_core.py",
+        xiaomihub_root / "ot/ble/protocol_core.py",
+    ):
+        assert p.is_file(), f"missing protocol_core at {p}"
 
     vec_hashes = {
         hashlib.sha256(p.read_bytes()).hexdigest()

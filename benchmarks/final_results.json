@@ -1,0 +1,40 @@
+{
+  "python": "3.12.16",
+  "platform": "darwin-arm64",
+  "force_pure_python": "",
+  "cold_import_kb": 317.64,
+  "cold_import_peak_kb": 376.75,
+  "cold_import_ms": 26.52,
+  "loaded_modules_count": 9,
+  "loaded_brand_drivers": [],
+  "spec_mount_50_devices_kb": 87.6,
+  "spec_mount_50_devices_peak_kb": 105.91,
+  "spec_mode": "rust-rodata",
+  "spec_rodata_bytes": 1848993,
+  "spec_cache_entries": 0,
+  "bound_count": 50,
+  "ble_storm_10k_ms": 45.32,
+  "ble_alloc_blocks": 971,
+  "ble_stats": {
+    "frames": 10000,
+    "published": 2000,
+    "duplicate": 8000,
+    "unknown_device": 0,
+    "no_key": 0,
+    "decrypt_failed": 0,
+    "bad_frame": 0,
+    "mesh_messages": 0,
+    "plain_rejected": 0
+  },
+  "unified_metrics": {
+    "ingested": 10000,
+    "auth_ok": 2000,
+    "unique_events": 2000,
+    "state_mutations": 2000,
+    "emitted_notifications": 2000
+  },
+  "miio_crypto_5k_ms": 77.31,
+  "annexb_nalu_1k_ms": 2.84,
+  "annexb_total_nalus": 5000,
+  "accel_backend": "rust-native-abi3"
+}

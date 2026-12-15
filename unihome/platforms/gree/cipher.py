@@ -1,15 +1,11 @@
-"""Gree Wi-Fi LAN packet ciphers (V1 AES-128-ECB and V2 AES-128-GCM)."""
+"""Gree Wi-Fi LAN packet ciphers (V1 AES-128-ECB and V2 AES-128-GCM) delegated to Rust ``unihome_core``."""
 from __future__ import annotations
 
-import base64
 from collections.abc import Mapping
 from typing import Any
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
+from unihome.core.native import get_native_core
 from unihome.net.jsonwire import dumps_bytes, loads_object
-from unihome.platforms._lan_common import pkcs7_pad, pkcs7_unpad
 
 GENERIC_KEY_V1: bytes = b"a3K8Bx%2r8Y7#xDh"
 GENERIC_KEY_V2: bytes = b"{yxAHAY_Lm6pbC/<"
@@ -25,14 +21,6 @@ def _normalize_aes_key(key: str | bytes | bytearray) -> bytes:
     if len(raw) != AES_BLOCK_SIZE:
         raise ValueError(f"Gree AES-128 key must be {AES_BLOCK_SIZE} bytes, got {len(raw)}")
     return raw
-
-
-def _b64_decode(data: str) -> bytes:
-    cleaned = data.strip()
-    pad = (-len(cleaned)) % 4
-    if pad:
-        cleaned += "=" * pad
-    return base64.b64decode(cleaned)
 
 
 def _serialize_payload(payload: Mapping[str, Any] | str | bytes) -> bytes:
@@ -59,15 +47,14 @@ def _parse_json_with_trailing_tolerance(raw: bytes) -> dict[str, Any]:
 
 
 class CipherV1:
-    """Gree V1 cipher: AES-128-ECB with PKCS7 padding."""
+    """Gree V1 cipher: AES-128-ECB with PKCS7 padding backed by Rust."""
 
-    __slots__ = ("_cipher", "_key")
+    __slots__ = ("_key",)
 
     version = 1
 
     def __init__(self, key: str | bytes | None = None) -> None:
         self._key: bytes = GENERIC_KEY_V1 if key is None else _normalize_aes_key(key)
-        self._cipher = Cipher(algorithms.AES(self._key), modes.ECB())
 
     @property
     def key(self) -> bytes:
@@ -75,48 +62,26 @@ class CipherV1:
 
     def set_key(self, key: str | bytes) -> None:
         """Install the per-device session key from ``bindok``."""
-        new_key = _normalize_aes_key(key)
-        if new_key != self._key:
-            self._key = new_key
-            self._cipher = Cipher(algorithms.AES(new_key), modes.ECB())
+        self._key = _normalize_aes_key(key)
 
     def encrypt(self, payload: Mapping[str, Any] | str | bytes) -> tuple[str, str | None]:
-        padded = pkcs7_pad(_serialize_payload(payload), AES_BLOCK_SIZE)
-        enc = self._cipher.encryptor()
-        ct = enc.update(padded) + enc.finalize()
-        return base64.b64encode(ct).decode("ascii"), None
+        return get_native_core().gree_v1_encrypt(self._key, _serialize_payload(payload)), None
 
     def decrypt(self, pack: str, tag: str | None = None) -> dict[str, Any]:
         del tag
-        ct = _b64_decode(pack)
-        usable = (len(ct) // AES_BLOCK_SIZE) * AES_BLOCK_SIZE
-        if usable == 0:
-            raise ValueError("CipherV1 payload shorter than one AES block")
-        if usable != len(ct):
-            ct = ct[:usable]
-        dec = self._cipher.decryptor()
-        pt = dec.update(ct) + dec.finalize()
-        try:
-            unpadded = pkcs7_unpad(pt, AES_BLOCK_SIZE)
-        except ValueError:
-            unpadded = None
-        if unpadded is not None:
-            obj = loads_object(unpadded, None, lossy=False)
-            if obj is not None:
-                return obj
+        pt = get_native_core().gree_v1_decrypt(self._key, str(pack))
         return _parse_json_with_trailing_tolerance(pt)
 
 
 class CipherV2:
-    """Gree V2 cipher: AES-128-GCM with fixed 12-byte nonce and ``qualcomm-test`` AAD."""
+    """Gree V2 cipher: AES-128-GCM with fixed 12-byte nonce and ``qualcomm-test`` AAD backed by Rust."""
 
-    __slots__ = ("_aes", "_key")
+    __slots__ = ("_key",)
 
     version = 2
 
     def __init__(self, key: str | bytes | None = None) -> None:
         self._key: bytes = GENERIC_KEY_V2 if key is None else _normalize_aes_key(key)
-        self._aes = algorithms.AES(self._key)
 
     @property
     def key(self) -> bytes:
@@ -124,34 +89,15 @@ class CipherV2:
 
     def set_key(self, key: str | bytes) -> None:
         """Install the per-device session key from ``bindok``."""
-        new_key = _normalize_aes_key(key)
-        if new_key != self._key:
-            self._key = new_key
-            self._aes = algorithms.AES(new_key)
+        self._key = _normalize_aes_key(key)
 
     def encrypt(self, payload: Mapping[str, Any] | str | bytes) -> tuple[str, str]:
-        plaintext = _serialize_payload(payload)
-        enc = Cipher(self._aes, modes.GCM(NONCE_V2)).encryptor()
-        enc.authenticate_additional_data(AAD_V2)
-        ct = enc.update(plaintext) + enc.finalize()
-        return (
-            base64.b64encode(ct).decode("ascii"),
-            base64.b64encode(enc.tag).decode("ascii"),
-        )
+        return get_native_core().gree_v2_encrypt(self._key, _serialize_payload(payload))
 
     def decrypt(self, pack: str, tag: str | None = None) -> dict[str, Any]:
         if not tag:
             raise ValueError("CipherV2 requires a base64 GCM tag")
-        ct = _b64_decode(pack)
-        tag_bytes = _b64_decode(tag)
-        if len(tag_bytes) != GCM_TAG_SIZE:
-            raise ValueError(f"CipherV2 GCM tag must be {GCM_TAG_SIZE} bytes, got {len(tag_bytes)}")
-        dec = Cipher(self._aes, modes.GCM(NONCE_V2, tag_bytes)).decryptor()
-        dec.authenticate_additional_data(AAD_V2)
-        try:
-            pt = dec.update(ct) + dec.finalize()
-        except InvalidTag as exc:
-            raise ValueError("CipherV2 GCM authentication failed") from exc
+        pt = get_native_core().gree_v2_decrypt(self._key, str(pack), str(tag))
         return _parse_json_with_trailing_tolerance(pt)
 
 

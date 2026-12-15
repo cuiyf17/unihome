@@ -91,6 +91,29 @@ def _default_clock() -> float:
 
 
 class DeviceNotices:
+    __slots__ = (
+        "_buffer",
+        "_clock",
+        "_dirty",
+        "_first_change",
+        "_handle",
+        "_persisted_sig",
+        "_seed_until",
+        "_stopped",
+        "_store",
+        "added",
+        "debounce_s",
+        "entry_id",
+        "hass",
+        "known",
+        "loaded",
+        "max_wait_s",
+        "notified",
+        "removed",
+        "rt",
+        "seed_s",
+    )
+
     def __init__(self, rt: Any, *, store: Any = None, debounce_s: float = DEBOUNCE_S,
                  max_wait_s: float = MAX_WAIT_S, seed_s: float = SEED_S,
                  clock: Callable[[], float] = _default_clock) -> None:

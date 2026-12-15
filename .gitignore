@@ -13,3 +13,9 @@ build/
 *.egg-info/
 .local/
 .collab/
+rust/unihome_core/target/
+*.dylib
+custom_components/unihome/_native/*.so
+custom_components/unihome/_native/*.pyd
+dist/
+
