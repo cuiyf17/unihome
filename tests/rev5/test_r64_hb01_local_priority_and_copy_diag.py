@@ -65,8 +65,8 @@ async def test_router_tries_local_active_mesh_before_cloud_on_cache_miss() -> No
     cfg = GatewayRootConfig(host="10.0.0.10", gateway_did="gw1", devices=[gw, hb01], cache_ttl=30.0)
     bridge = MqttBridge(bus, mqtt, cfg)
     bridge.clock = clock
-    bridge.miio_ack_seen = True
     gw_tr = GatewayRootTransport(bus, cfg, bridge=bridge)
+    gw_tr._active_mesh_read_ok.add("other_mesh_did")
     cloud = _DummyCloudHttp(val=9)
     cloud.health = type("_H", (), {"connected": True, "state": "connected", "rtt_ms_ewma": None})()
     router = TransportRouter([gw_tr, _PassiveEsphomeStub(), cloud], bus, config=RouterConfig(hedge_reads=False), clock=clock)

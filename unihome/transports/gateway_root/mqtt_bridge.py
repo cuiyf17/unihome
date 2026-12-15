@@ -1471,8 +1471,8 @@ class GatewayRootTransport(Transport):
         return True
 
     def prefer_local_active_mesh(self, did: str) -> bool:
-        """Return True when this gateway is proven to answer miio/command RPCs (openmiio_agent)."""
-        return bool(self.bridge.miio_ack_seen or did in self._active_mesh_read_ok)
+        """Return True once this gateway has answered at least one active BLE Mesh get_properties RPC."""
+        return bool(self._active_mesh_read_ok)
 
     # -- control -----------------------------------------------------------
     async def get_props(
