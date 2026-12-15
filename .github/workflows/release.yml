@@ -204,20 +204,31 @@ jobs:
           cat dist/SHA256SUMS.txt
           ls -lh dist/*.zip
           python scripts/changelog_section.py "${TAG#v}" > dist/notes.md
-          cat <<'EOF' >> dist/notes.md
+          python -c '
+          import pathlib
 
-### Package Downloads / 安装包说明
-
-| Package | Target Platform | Notes |
-| --- | --- | --- |
-| `unihome.zip` | Universal (HACS / Marketplace) | Bundles all 6 `_native/*.abi3.so` binaries (~7.5 MB) |
-| `unihome-linux-x86_64-musl.zip` | Linux x86_64 (HAOS / Alpine Docker) | Single-arch slim package (~2.8 MB) |
-| `unihome-linux-aarch64-musl.zip` | Linux ARM64 (HAOS RPi4/5 / Alpine Docker) | Single-arch slim package (~2.8 MB) |
-| `unihome-linux-armv7l-musl.zip` | Linux ARMv7 (HAOS / Alpine ARMv7) | Single-arch slim package (~2.8 MB) |
-| `unihome-linux-x86_64-gnu.zip` | Linux x86_64 (Debian / Ubuntu / venv) | Single-arch slim package (~2.8 MB) |
-| `unihome-linux-aarch64-gnu.zip` | Linux ARM64 (Debian / Ubuntu / venv) | Single-arch slim package (~2.8 MB) |
-| `unihome-darwin-arm64.zip` | macOS Apple Silicon (arm64) | Single-arch slim package (~2.8 MB) |
-EOF
+          rows = [
+              ("unihome.zip", "Universal (HACS / Marketplace)", "All 6 `_native/*.abi3.so` binaries"),
+              ("unihome-linux-x86_64-musl.zip", "Linux x86_64 (HAOS / Alpine Docker)", "Single-arch slim package"),
+              ("unihome-linux-aarch64-musl.zip", "Linux ARM64 (HAOS RPi4/5 / Alpine Docker)", "Single-arch slim package"),
+              ("unihome-linux-armv7l-musl.zip", "Linux ARMv7 (HAOS / Alpine ARMv7)", "Single-arch slim package"),
+              ("unihome-linux-x86_64-gnu.zip", "Linux x86_64 (Debian / Ubuntu / venv)", "Single-arch slim package"),
+              ("unihome-linux-aarch64-gnu.zip", "Linux ARM64 (Debian / Ubuntu / venv)", "Single-arch slim package"),
+              ("unihome-darwin-arm64.zip", "macOS Apple Silicon (arm64)", "Single-arch slim package"),
+          ]
+          lines = [
+              "",
+              "### Package Downloads / 安装包说明",
+              "",
+              "| Package | Size | Target Platform | Notes |",
+              "| --- | --- | --- | --- |",
+          ]
+          for fname, platform_desc, note in rows:
+              size_mb = pathlib.Path("dist", fname).stat().st_size / (1024 * 1024)
+              lines.append(f"| `{fname}` | {size_mb:.2f} MB | {platform_desc} | {note} |")
+          p = pathlib.Path("dist/notes.md")
+          p.write_text(p.read_text(encoding="utf-8").rstrip() + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+          '
 
       - name: Publish release
         env:
