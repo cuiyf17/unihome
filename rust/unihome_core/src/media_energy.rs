@@ -1,7 +1,6 @@
 use energy_core::{
-    compute_month_bill_json as rust_bill_json, sm3_digest as rust_sm3_digest,
-    sm3_hex as rust_sm3_hex, sm4_decrypt_b64 as rust_sm4_decrypt_b64,
-    sm4_encrypt_b64 as rust_sm4_encrypt_b64, TariffConfig,
+    sm3_digest as rust_sm3_digest, sm3_hex as rust_sm3_hex, sm4_decrypt_b64 as rust_sm4_decrypt_b64,
+    sm4_encrypt_b64 as rust_sm4_encrypt_b64,
 };
 use media_core::annexb::scan_annexb_ranges;
 use media_core::{
@@ -139,35 +138,6 @@ pub fn sm4_decrypt_b64(py: Python<'_>, blob: &str, key: &str) -> PyResult<String
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-pub fn compute_month_bill_json<'py>(
-    py: Python<'py>,
-    tier_limits: Vec<f64>,
-    tier_prices: Vec<f64>,
-    valley_adj: f64,
-    flat_adj: f64,
-    peak_adj: f64,
-    tip_adj: f64,
-    prev_kwh: f64,
-    valley_kwh: f64,
-    flat_kwh: f64,
-    peak_kwh: f64,
-    tip_kwh: f64,
-) -> Bound<'py, PyBytes> {
-    let _ = py;
-    let cfg = TariffConfig {
-        tier_limits,
-        tier_prices,
-        valley_adj,
-        flat_adj,
-        peak_adj,
-        tip_adj,
-    };
-    let raw = rust_bill_json(&cfg, prev_kwh, valley_kwh, flat_kwh, peak_kwh, tip_kwh);
-    PyBytes::new_bound(py, &raw)
-}
-
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnnexBFramer>()?;
     m.add_function(wrap_pyfunction!(split_annexb_nalus, m)?)?;
@@ -177,6 +147,5 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sm3_hex, m)?)?;
     m.add_function(wrap_pyfunction!(sm4_encrypt_b64, m)?)?;
     m.add_function(wrap_pyfunction!(sm4_decrypt_b64, m)?)?;
-    m.add_function(wrap_pyfunction!(compute_month_bill_json, m)?)?;
     Ok(())
 }

@@ -218,21 +218,32 @@ class BleAdapter:
         "_adv_listeners",
         "_by_did",
         "_by_hub_node",
+        "_clear_keys_fn",
         "_devs",
         "_devs_u64",
+        "_extract_fe95_fn",
+        "_fast_ingest_fn",
+        "_ingest_and_check_new_fn",
+        "_inv_dev_fn",
         "_last_mesh_err_ts",
         "_mesh",
         "_mesh_elem_idx",
         "_mesh_listeners",
         "_mesh_nodes",
         "_mesh_nodes_listeners",
+        "_observe_rssi_fn",
+        "_pin_dev_fn",
         "_proxy_id_map",
         "_proxy_id_rev",
         "_proxy_obs",
+        "_reg_key_fn",
         "_registered_seen",
         "_rust_engine",
+        "_seed_v4_fn",
         "_unknown_seen",
+        "_unpin_dev_fn",
         "_unprov_seen_ts",
+        "_unreg_key_fn",
         "bus",
         "keys",
         "on_unknown_device",
@@ -252,7 +263,20 @@ class BleAdapter:
         self._by_did: set[str] = set()
         self._by_hub_node: dict[str, str] = {}
         self._proxy_obs: dict[str, dict[str, ProxyObs]] = {}
-        self._rust_engine = get_native_core().BleMeshEngine(2048)
+        native = get_native_core()
+        eng = native.BleMeshEngine(2048)
+        self._rust_engine = eng
+        self._extract_fe95_fn = native.extract_fe95_dedup_fields
+        self._ingest_and_check_new_fn = eng.ingest_and_check_new
+        self._observe_rssi_fn = eng.observe_rssi
+        self._fast_ingest_fn = fn if callable(fn := getattr(eng, "ingest_mibeacon_fast", None)) else None
+        self._reg_key_fn = fn if callable(fn := getattr(eng, "register_mibeacon_key", None)) else None
+        self._unreg_key_fn = fn if callable(fn := getattr(eng, "unregister_mibeacon_key", None)) else None
+        self._pin_dev_fn = fn if callable(fn := getattr(eng, "pin_device", None)) else None
+        self._unpin_dev_fn = fn if callable(fn := getattr(eng, "unpin_device", None)) else None
+        self._inv_dev_fn = fn if callable(fn := getattr(eng, "invalidate_device", None)) else None
+        self._clear_keys_fn = fn if callable(fn := getattr(eng, "clear_mibeacon_keys", None)) else None
+        self._seed_v4_fn = fn if callable(fn := getattr(eng, "seed_mibeacon_v4_state", None)) else None
         self._proxy_id_map: dict[str, int] = {}
         self._proxy_id_rev: list[str] = [""]
         self._unknown_seen: dict[str, _UnknownRec] = {}
@@ -303,13 +327,10 @@ class BleAdapter:
             old_dev = self._devs.pop(old_mac)
             old_u64 = int(old_mac.replace(":", ""), 16)
             self._devs_u64.pop(old_u64, None)
-            unreg_fn = getattr(self._rust_engine, "unregister_mibeacon_key", None)
-            if callable(unreg_fn):
-                unreg_fn(old_u64)
-            else:
-                unpin_fn = getattr(self._rust_engine, "unpin_device", None)
-                if callable(unpin_fn):
-                    unpin_fn(old_u64)
+            if self._unreg_key_fn is not None:
+                self._unreg_key_fn(old_u64)
+            elif self._unpin_dev_fn is not None:
+                self._unpin_dev_fn(old_u64)
             if not any(d.did == old_dev.did for d in self._devs.values()):
                 self._by_did.discard(old_dev.did)
             old_hub = hub_node_id(old_dev.hub_did or old_dev.did)
@@ -328,16 +349,13 @@ class BleAdapter:
         self._by_did.add(dev.did)
         self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = mac
         if info.bindkey:
-            reg_fn = getattr(self._rust_engine, "register_mibeacon_key", None)
-            if callable(reg_fn):
-                reg_fn(mac_u64, info.bindkey, win)
-            elif callable(pin_fn := getattr(self._rust_engine, "pin_device", None)):
-                pin_fn(mac_u64)
+            if self._reg_key_fn is not None:
+                self._reg_key_fn(mac_u64, info.bindkey, win)
+            elif self._pin_dev_fn is not None:
+                self._pin_dev_fn(mac_u64)
             self._unknown_seen.pop(mac, None)
-        elif info.did:
-            pin_fn = getattr(self._rust_engine, "pin_device", None)
-            if callable(pin_fn):
-                pin_fn(mac_u64)
+        elif info.did and self._pin_dev_fn is not None:
+            self._pin_dev_fn(mac_u64)
         return dev
 
     def _refresh_dev_from_keys(
@@ -353,9 +371,8 @@ class BleAdapter:
             return dev
         new_key = info.bindkey
         if new_key and (force_key or not dev.key) and new_key != dev.key:
-            inv_fn = getattr(self._rust_engine, "invalidate_device", None)
-            if callable(inv_fn):
-                inv_fn(int(dev.mac.replace(":", ""), 16))
+            if self._inv_dev_fn is not None:
+                self._inv_dev_fn(int(dev.mac.replace(":", ""), 16))
             return self._add(info)
         if dev.did.startswith("ble_") and info.did and info.did != dev.did:
             old_did = dev.did
@@ -376,9 +393,8 @@ class BleAdapter:
             self._by_hub_node[hub_node_id(dev.hub_did or dev.did)] = dev.mac
             if info.bindkey:
                 self._unknown_seen.pop(dev.mac, None)
-            pin_fn = getattr(self._rust_engine, "pin_device", None)
-            if callable(pin_fn):
-                pin_fn(int(dev.mac.replace(":", ""), 16))
+            if self._pin_dev_fn is not None:
+                self._pin_dev_fn(int(dev.mac.replace(":", ""), 16))
         return dev
 
     def forget_cache(self) -> None:
@@ -392,9 +408,8 @@ class BleAdapter:
         self._devs_u64.clear()
         self._by_did.clear()
         self._by_hub_node.clear()
-        clear_keys_fn = getattr(self._rust_engine, "clear_mibeacon_keys", None)
-        if callable(clear_keys_fn):
-            clear_keys_fn()
+        if self._clear_keys_fn is not None:
+            self._clear_keys_fn()
 
     def add_mesh_listener(self, cb: Callable[[meshmod.MeshMessage, str], None]) -> Callable[[], None]:
         """Register callback invoked for each decoded :class:`MeshMessage` with ``source_node``."""
@@ -792,21 +807,19 @@ class BleAdapter:
         if not self.settings.enabled:
             return 0
         self.stats["frames"] += 1
-        native = get_native_core()
         raw_b = bytes(raw) if not isinstance(raw, bytes) else raw
         fb_u64 = 0
-        if fallback_mac:
+        if fallback_mac and (not raw_b or (raw_b[0] & 0x10) == 0):
             norm_fb = try_normalize_mac(fallback_mac)
             if norm_fb:
                 fb_u64 = int(norm_fb.replace(":", ""), 16)
         proxy_id = self._proxy_num(source_node)
         if not self._devs and self._devs_u64:
             self._devs_u64.clear()
-            clear_keys_fn = getattr(self._rust_engine, "clear_mibeacon_keys", None)
-            if callable(clear_keys_fn):
-                clear_keys_fn()
-        fast_fn = getattr(self._rust_engine, "ingest_mibeacon_fast", None) if self._devs else None
-        if callable(fast_fn):
+            if self._clear_keys_fn is not None:
+                self._clear_keys_fn()
+        fast_fn = self._fast_ingest_fn if self._devs else None
+        if fast_fn is not None:
             now = time.monotonic()
             fast = fast_fn(proxy_id, raw_b, fb_u64, int(rssi), int(now * 1000))
             if fast is not None:
@@ -816,6 +829,8 @@ class BleAdapter:
                     return 0
                 fast_dev = self._devs_u64.get(f_mac_u64) if f_mac_u64 else None
                 if fast_dev is not None and self._devs.get(fast_dev.mac) is fast_dev:
+                    if fast_dev.did.startswith("ble_"):
+                        fast_dev = self._refresh_dev_from_keys(fast_dev)
                     if f_reg:
                         self._note_registered_seen(fast_dev.mac, now)
                     if status == 0:
@@ -827,7 +842,9 @@ class BleAdapter:
                             )
                         self._unknown_seen.pop(fast_dev.mac, None)
                         return self._publish_object_pairs(fast_dev, f_objs, rssi, source, pdid=f_pdid)
-        dedup = native.extract_fe95_dedup_fields(raw_b, fb_u64)
+                elif status == 1:
+                    return 0
+        dedup = self._extract_fe95_fn(raw_b, fb_u64)
         if dedup is None:
             self.stats["bad_frame"] += 1
             return 0
@@ -849,7 +866,7 @@ class BleAdapter:
             )
             if payload_hit:
                 rust_checked = True
-                if not self._rust_engine.ingest_and_check_new(proxy_id, mac_u64, pkt_id, int(rssi)):
+                if not proxy_id or not self._ingest_and_check_new_fn(proxy_id, mac_u64, pkt_id, int(rssi)):
                     now_dup = time.monotonic()
                     if source_node:
                         self._record_proxy_obs(
@@ -863,7 +880,7 @@ class BleAdapter:
                     self.stats["duplicate"] += 1
                     return 0
         elif mac_u64 and proxy_id:
-            self._rust_engine.observe_rssi(proxy_id, mac_u64, int(rssi))
+            self._observe_rssi_fn(proxy_id, mac_u64, int(rssi))
         try:
             frame = parse_frame(raw_b, fallback_mac)
         except MiBeaconError:
@@ -925,11 +942,10 @@ class BleAdapter:
             if dev.auth_payloads is None:
                 dev.auth_payloads = deque(maxlen=max(2, self.settings.dedup_window))
             dev.auth_payloads.append(frame.payload)
-            if not rust_checked and mac_u64:
-                self._rust_engine.ingest_and_check_new(proxy_id, mac_u64, pkt_id, int(rssi))
-            seed_fn = getattr(self._rust_engine, "seed_mibeacon_v4_state", None)
-            if callable(seed_fn) and mac_u64:
-                seed_fn(mac_u64, cnt, int(now * 1000), frame.payload)
+            if not rust_checked and mac_u64 and proxy_id:
+                self._ingest_and_check_new_fn(proxy_id, mac_u64, pkt_id, int(rssi))
+            if self._seed_v4_fn is not None and mac_u64:
+                self._seed_v4_fn(mac_u64, cnt, int(now * 1000), frame.payload)
             return self._publish_objects(dev, parse_objects(plain), rssi, source, pdid=frame.product_id)
         if cnt in dev.recent:
             return self._record_duplicate(dev, source_node, rssi, now)
@@ -939,8 +955,8 @@ class BleAdapter:
         n = self._publish_objects(dev, parse_objects(plain), rssi, source, pdid=frame.product_id)
         if n > 0:
             dev.recent.append(cnt)
-            if not rust_checked and mac_u64:
-                self._rust_engine.ingest_and_check_new(proxy_id, mac_u64, pkt_id, int(rssi))
+            if not rust_checked and mac_u64 and proxy_id:
+                self._ingest_and_check_new_fn(proxy_id, mac_u64, pkt_id, int(rssi))
             if frame.encrypted:
                 if dev.auth_payloads is None:
                     dev.auth_payloads = deque(maxlen=max(2, self.settings.dedup_window))

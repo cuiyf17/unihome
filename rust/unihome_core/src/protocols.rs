@@ -1,11 +1,11 @@
 use mesh_core::crypto::rc4_drop as rust_rc4_drop;
 use protocols_core::{
-    aqara, broadlink, cloud_rc4, gree, haier, midea, miio::MiioCrypto as InnerMiioCrypto, reactor,
+    aqara, broadlink, cloud_rc4, gree, haier, midea, miio::MiioCrypto as InnerMiioCrypto,
     tplink, tuya, zhonghong,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList};
+use pyo3::types::PyBytes;
 
 const GIL_RELEASE_MIN_BYTES: usize = 4096;
 
@@ -52,6 +52,62 @@ impl MiioCrypto {
         let (did, stamp, plain) = maybe_allow_threads!(py, frame.len(), self.inner.unpack(frame))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok((did, stamp, PyBytes::new_bound(py, &plain)))
+    }
+}
+
+#[pyclass]
+pub struct Rc4Cipher {
+    s: [u8; 256],
+    i: u8,
+    j: u8,
+}
+
+#[pymethods]
+impl Rc4Cipher {
+    #[new]
+    pub fn new(key: &[u8]) -> PyResult<Self> {
+        if key.is_empty() {
+            return Err(PyValueError::new_err("empty RC4 key"));
+        }
+        let mut s = [0u8; 256];
+        for (idx, slot) in s.iter_mut().enumerate() {
+            *slot = idx as u8;
+        }
+        let mut j: u8 = 0;
+        for idx in 0..256 {
+            j = j.wrapping_add(s[idx]).wrapping_add(key[idx % key.len()]);
+            s.swap(idx, j as usize);
+        }
+        Ok(Self { s, i: 0, j: 0 })
+    }
+
+    pub fn drop(&mut self, n: usize) {
+        for _ in 0..n {
+            self.i = self.i.wrapping_add(1);
+            self.j = self.j.wrapping_add(self.s[self.i as usize]);
+            self.s.swap(self.i as usize, self.j as usize);
+        }
+    }
+
+    pub fn crypt<'py>(&mut self, py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
+        let mut s = self.s;
+        let mut i = self.i;
+        let mut j = self.j;
+        let (out, next_s, next_i, next_j) = maybe_allow_threads!(py, data.len(), {
+            let mut out = Vec::with_capacity(data.len());
+            for &b in data {
+                i = i.wrapping_add(1);
+                j = j.wrapping_add(s[i as usize]);
+                s.swap(i as usize, j as usize);
+                let k = s[(s[i as usize].wrapping_add(s[j as usize])) as usize];
+                out.push(b ^ k);
+            }
+            (out, s, i, j)
+        });
+        self.s = next_s;
+        self.i = next_i;
+        self.j = next_j;
+        PyBytes::new_bound(py, &out)
     }
 }
 
@@ -506,63 +562,9 @@ pub fn tplink_klap_auth_hash<'py>(py: Python<'py>, username: &str, password: &st
     PyBytes::new_bound(py, &tplink::klap_auth_hash(username, password))
 }
 
-#[pyfunction]
-#[pyo3(signature = (addr, port, payload, timeout_ms = 2500))]
-pub fn lan_udp_exchange<'py>(
-    py: Python<'py>,
-    addr: &str,
-    port: u16,
-    payload: &[u8],
-    timeout_ms: u64,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = py
-        .allow_threads(|| reactor::udp_exchange(addr, port, payload, timeout_ms))
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    Ok(PyBytes::new_bound(py, &out))
-}
-
-#[pyfunction]
-#[pyo3(signature = (targets, payload, timeout_ms = 1500, broadcast = true))]
-pub fn lan_udp_discover<'py>(
-    py: Python<'py>,
-    targets: Vec<(String, u16)>,
-    payload: &[u8],
-    timeout_ms: u64,
-    broadcast: bool,
-) -> PyResult<Bound<'py, PyList>> {
-    let items = py
-        .allow_threads(|| reactor::udp_discover(&targets, payload, timeout_ms, broadcast))
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    let out = PyList::empty_bound(py);
-    for (ip, port, bytes) in items {
-        out.append((ip, port, PyBytes::new_bound(py, &bytes)))?;
-    }
-    Ok(out)
-}
-
-#[pyfunction]
-#[pyo3(signature = (addr, port, payload, timeout_ms = 2500, max_bytes = 65536))]
-pub fn lan_tcp_exchange<'py>(
-    py: Python<'py>,
-    addr: &str,
-    port: u16,
-    payload: &[u8],
-    timeout_ms: u64,
-    max_bytes: usize,
-) -> PyResult<Bound<'py, PyBytes>> {
-    let out = py
-        .allow_threads(|| reactor::tcp_exchange(addr, port, payload, timeout_ms, max_bytes))
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    Ok(PyBytes::new_bound(py, &out))
-}
-
-#[pyfunction]
-pub fn lan_reactor_started() -> bool {
-    reactor::is_started()
-}
-
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MiioCrypto>()?;
+    m.add_class::<Rc4Cipher>()?;
     m.add_function(wrap_pyfunction!(rc4_drop, m)?)?;
     m.add_function(wrap_pyfunction!(rc4_sign_nonce, m)?)?;
     m.add_function(wrap_pyfunction!(rc4_signature, m)?)?;
@@ -607,9 +609,5 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tplink_xor_decrypt, m)?)?;
     m.add_function(wrap_pyfunction!(tplink_pack_tcp_frame, m)?)?;
     m.add_function(wrap_pyfunction!(tplink_klap_auth_hash, m)?)?;
-    m.add_function(wrap_pyfunction!(lan_udp_exchange, m)?)?;
-    m.add_function(wrap_pyfunction!(lan_udp_discover, m)?)?;
-    m.add_function(wrap_pyfunction!(lan_tcp_exchange, m)?)?;
-    m.add_function(wrap_pyfunction!(lan_reactor_started, m)?)?;
     Ok(())
 }

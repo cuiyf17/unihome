@@ -26,9 +26,11 @@ from unihome.ble.ad import (
     parse_ad_structures,
     parse_esphome_message,
 )
+from unihome.core.native import get_native_core
 from unihome.net.engine import cancel_tasks, configure_tcp_socket, finish_cleanup, safe_close_writer
 
 _LOG = logging.getLogger(__name__)
+_DECODE_ESPHOME_RAW_ADVS = get_native_core().decode_esphome_raw_advs
 
 MSG_HELLO_REQ = 1
 MSG_HELLO_RESP = 2
@@ -1311,19 +1313,12 @@ class EspHomeProxyClient:
         return t() if callable(t) else t
 
     def _dispatch_raw_adv_resp(self, payload: bytes | memoryview) -> None:
-        from unihome.core.native import get_native_core
-
         now = time.monotonic()
         tracked = self._current_tracked_addrs()
-        native = get_native_core()
-        raw_payload = payload if isinstance(payload, bytes) else bytes(payload)
-        for addr, rssi, atype, raw_bytes in native.decode_esphome_raw_advs(raw_payload, False):
-            is_tracked = tracked is not None and addr in tracked
-            if raw_bytes:
-                if not is_tracked and not native.has_relevant_ble_ad(raw_bytes):
-                    continue
-            elif not is_tracked:
-                continue
+        raw_payload = payload if isinstance(payload, (bytes, bytearray)) else bytes(payload)
+        for addr, rssi, atype, raw_bytes in _DECODE_ESPHOME_RAW_ADVS(
+            raw_payload, True, tracked if tracked else None
+        ):
             adv = parse_ad_structures(
                 mac_from_int(addr),
                 rssi,

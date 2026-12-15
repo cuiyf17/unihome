@@ -7,6 +7,7 @@ import importlib.util
 import os
 import platform
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Final
@@ -22,6 +23,7 @@ __all__ = [
 ]
 
 NATIVE_BACKEND: Final[str] = "rust-native-abi3"
+_INIT_LOCK = threading.Lock()
 _MODULE_CACHE: ModuleType | None = None
 _LOADED_PATH: Path | None = None
 
@@ -32,19 +34,20 @@ class NativeKernelUnavailableError(RuntimeError):
 
 def _detect_linux_libc() -> str:
     """Return ``'musl'`` or ``'gnu'`` on Linux hosts."""
-    if any(Path("/lib").glob("ld-musl-*.so*")) or any(Path("/lib64").glob("ld-musl-*.so*")):
-        return "musl"
     libc_ver = platform.libc_ver()
     libc_name = (libc_ver[0] or "").lower()
-    if "musl" in libc_name:
-        return "musl"
     if "glibc" in libc_name:
         return "gnu"
-    try:
-        os.confstr("CS_GNU_LIBC_VERSION")
-    except (ValueError, OSError, AttributeError):
+    if "musl" in libc_name:
         return "musl"
-    return "gnu"
+    try:
+        if os.confstr("CS_GNU_LIBC_VERSION"):
+            return "gnu"
+    except (ValueError, OSError, AttributeError):
+        pass
+    if any(Path("/lib").glob("ld-musl-*.so*")) or any(Path("/lib64").glob("ld-musl-*.so*")):
+        return "musl"
+    return "musl"
 
 
 def abi3_binary_name() -> str:
@@ -121,49 +124,55 @@ def _load_extension_file(path: Path) -> ModuleType:
 def get_native_core() -> ModuleType:
     """Return the loaded ``unihome_core`` Rust extension module, failing fast if absent."""
     global _MODULE_CACHE, _LOADED_PATH
-    if _MODULE_CACHE is not None:
-        return _MODULE_CACHE
+    cached = _MODULE_CACHE
+    if cached is not None:
+        return cached
 
-    existing = sys.modules.get("unihome_core")
-    if existing is not None:
-        _MODULE_CACHE = existing
-        return existing
-
-    expected = abi3_binary_name()
-    bin_path = find_native_binary()
-    if bin_path is not None:
-        try:
-            _MODULE_CACHE = _load_extension_file(bin_path)
-            _LOADED_PATH = bin_path
-            return _MODULE_CACHE
-        except Exception as err:
-            raise NativeKernelUnavailableError(
-                f"Failed to load UniHome native Rust kernel '{bin_path}': {err}"
-            ) from err
-
-    if not os.environ.get("UNIHOME_DISABLE_INSTALLED_NATIVE"):
-        try:
-            import unihome_core as installed  # type: ignore[import-not-found]
-        except ImportError:
-            installed = None
-        if installed is not None:
-            _MODULE_CACHE = installed
-            mod_file = getattr(installed, "__file__", None)
-            _LOADED_PATH = Path(mod_file) if mod_file else None
+    with _INIT_LOCK:
+        if _MODULE_CACHE is not None:
             return _MODULE_CACHE
 
-    dirs_text = ", ".join(str(p) for p in _candidate_dirs())
-    raise NativeKernelUnavailableError(
-        f"UniHome requires the compiled Rust native kernel '{expected}'. "
-        f"Searched: [{dirs_text}]. No Python fallback is provided."
-    )
+        existing = sys.modules.get("unihome_core")
+        if existing is not None:
+            _MODULE_CACHE = existing
+            return existing
+
+        expected = abi3_binary_name()
+        bin_path = find_native_binary()
+        if bin_path is not None:
+            try:
+                _MODULE_CACHE = _load_extension_file(bin_path)
+                _LOADED_PATH = bin_path
+                return _MODULE_CACHE
+            except Exception as err:
+                raise NativeKernelUnavailableError(
+                    f"Failed to load UniHome native Rust kernel '{bin_path}': {err}"
+                ) from err
+
+        if not os.environ.get("UNIHOME_DISABLE_INSTALLED_NATIVE"):
+            try:
+                import unihome_core as installed  # type: ignore[import-not-found]
+            except ImportError:
+                installed = None
+            if installed is not None:
+                _MODULE_CACHE = installed
+                mod_file = getattr(installed, "__file__", None)
+                _LOADED_PATH = Path(mod_file) if mod_file else None
+                return _MODULE_CACHE
+
+        dirs_text = ", ".join(str(p) for p in _candidate_dirs())
+        raise NativeKernelUnavailableError(
+            f"UniHome requires the compiled Rust native kernel '{expected}'. "
+            f"Searched: [{dirs_text}]. No Python fallback is provided."
+        )
 
 
 def reset_native_cache() -> None:
     """Clear the cached module reference (primarily for tests)."""
     global _MODULE_CACHE, _LOADED_PATH
-    _MODULE_CACHE = None
-    _LOADED_PATH = None
+    with _INIT_LOCK:
+        _MODULE_CACHE = None
+        _LOADED_PATH = None
 
 
 def native_diagnostics() -> dict[str, Any]:

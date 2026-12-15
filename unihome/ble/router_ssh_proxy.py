@@ -85,9 +85,8 @@ def parse_hci_le_adv_reports(
             rssi_byte = mv[off + 9 + data_len]
             rssi = rssi_byte - 256 if rssi_byte >= 128 else rssi_byte
             if data_len > 0 and rssi != 127:
-                ad_mv = mv[off + 9 : off + 9 + data_len]
-                if not filter_relevant or has_relevant_ble_ad(ad_mv):
-                    raw_data = bytes(ad_mv)
+                raw_data = bytes(mv[off + 9 : off + 9 + data_len])
+                if not filter_relevant or has_relevant_ble_ad(raw_data):
                     mac = mac_from_int(int.from_bytes(mv[off + 2 : off + 8], "little"))
                     out.append(
                         parse_ad_structures(
@@ -115,9 +114,8 @@ def parse_hci_le_adv_reports(
             if end > n:
                 break
             if data_len > 0 and rssi != 127:
-                ad_mv = mv[off + 24 : off + 24 + data_len]
-                if not filter_relevant or has_relevant_ble_ad(ad_mv):
-                    raw_data = bytes(ad_mv)
+                raw_data = bytes(mv[off + 24 : off + 24 + data_len])
+                if not filter_relevant or has_relevant_ble_ad(raw_data):
                     mac = mac_from_int(int.from_bytes(mv[off + 3 : off + 9], "little"))
                     out.append(
                         parse_ad_structures(

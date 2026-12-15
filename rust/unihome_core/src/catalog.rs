@@ -44,16 +44,7 @@ impl CatalogEngine {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         match res {
             Some(bytes) => {
-                if bytes.len() >= 2
-                    && bytes[0] == b'"'
-                    && bytes[bytes.len() - 1] == b'"'
-                    && !bytes[1..bytes.len() - 1].contains(&b'\\')
-                {
-                    let inner = std::str::from_utf8(&bytes[1..bytes.len() - 1])
-                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                    return Ok(Some(inner.to_string()));
-                }
-                let s: String = serde_json::from_slice(&bytes)
+                let s = String::from_utf8(bytes.to_vec())
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 Ok(Some(s))
             }
@@ -103,14 +94,6 @@ impl CatalogEngine {
 
     pub fn get_customizes_globs_bytes<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
         self.get_json_bytes(py, "__meta__:cust_globs")
-    }
-
-    pub fn get_xg3_device_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        model: &str,
-    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        self.get_json_bytes(py, &format!("xg3:{model}"))
     }
 
     pub fn get_manifest_bytes<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {

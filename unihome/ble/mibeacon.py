@@ -32,6 +32,11 @@ from unihome.core.values import accepts
 
 from . import protocol_core as _pc
 
+_NATIVE = get_native_core()
+_DECRYPT_V2_CTR_FN = _NATIVE.decrypt_mibeacon_v2_ctr
+_AES_CCM_DECRYPT_FN = _NATIVE.aes_ccm_decrypt
+_AES_CCM_ENCRYPT_FN = _NATIVE.aes_ccm_encrypt
+
 FE95_UUID128 = "0000fe95-0000-1000-8000-00805f9b34fb"
 
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
@@ -271,7 +276,11 @@ def _ccm_keystream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
         raise MiBeaconError("payload exceeds CCM 16-bit counter limit")
     if not data:
         return b""
-    return get_native_core().decrypt_mibeacon_v2_ctr(bytes(key), bytes(nonce), bytes(data))
+    return _DECRYPT_V2_CTR_FN(
+        key if isinstance(key, (bytes, bytearray)) else bytes(key),
+        nonce if isinstance(nonce, (bytes, bytearray)) else bytes(nonce),
+        data if isinstance(data, (bytes, bytearray)) else bytes(data),
+    )
 
 
 def is_placeholder_bindkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
@@ -292,7 +301,6 @@ def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
     if is_placeholder_bindkey(bindkey):
         raise MiBeaconError("placeholder bindkey")
     p = frame.payload
-    native = get_native_core()
     if frame.version >= 4:
         if len(bindkey) != 16:
             raise MiBeaconError("v4/v5 bindkey must be 16 bytes")
@@ -301,7 +309,13 @@ def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
         e0, e1, e2 = p[-7], p[-6], p[-5]
         nonce = _pc.build_mibeacon_v4_nonce(frame.mac_le, frame.product_id, frame.frame_cnt, e0, e1, e2)
         try:
-            plain = native.aes_ccm_decrypt(bytes(bindkey), bytes(nonce), b"\x11", p[:-7], p[-4:])
+            plain = _AES_CCM_DECRYPT_FN(
+                bindkey if isinstance(bindkey, (bytes, bytearray)) else bytes(bindkey),
+                nonce,
+                b"\x11",
+                p[:-7],
+                p[-4:],
+            )
         except Exception as exc:  # InvalidTag
             raise MiBeaconError("authentication failed") from exc
     else:
@@ -376,10 +390,15 @@ def build_frame(
     ext = (ext_cnt & 0xFFFFFF).to_bytes(3, "little")
     body = objects
     if bindkey is not None and objects:
-        native = get_native_core()
         if version >= 4:
             nonce = mac_le + head[2:5] + ext
-            ct, tag = native.aes_ccm_encrypt(bytes(bindkey), nonce, b"\x11", objects, 4)
+            ct, tag = _AES_CCM_ENCRYPT_FN(
+                bindkey if isinstance(bindkey, (bytes, bytearray)) else bytes(bindkey),
+                nonce,
+                b"\x11",
+                objects,
+                4,
+            )
             body = ct + ext + tag
         else:
             key = expand_legacy_key(bindkey)

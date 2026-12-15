@@ -20,32 +20,43 @@ from collections.abc import Callable, Mapping
 from unihome.core.native import get_native_core
 
 _DROP = 1024
+_CORE = get_native_core()
+_RC4_CIPHER_CLS = _CORE.Rc4Cipher
+_RC4_DROP_FN = _CORE.rc4_drop
+_RC4_SIGN_NONCE_FN = _CORE.rc4_sign_nonce
+_RC4_ENCRYPT_B64_FN = _CORE.rc4_encrypt_b64
+_RC4_DECRYPT_B64_FN = _CORE.rc4_decrypt_b64
+_RC4_SIGNATURE_FN = _CORE.rc4_signature
+_RC4_ENCRYPT_PARAMS_FN = _CORE.rc4_encrypt_params
 
 
 class RC4:
-    """RC4 stream cipher wrapper delegating keystream generation to Rust ``unihome_core``."""
+    """Stateful RC4 stream cipher wrapper backed by Rust ``unihome_core.Rc4Cipher``."""
 
-    __slots__ = ("_key", "_offset")
+    __slots__ = ("_cipher",)
 
     def __init__(self, key: bytes) -> None:
         if not key:
             raise ValueError("empty RC4 key")
-        self._key = bytes(key)
-        self._offset = 0
+        self._cipher = _RC4_CIPHER_CLS(key if isinstance(key, (bytes, bytearray)) else bytes(key))
 
     def drop(self, n: int = _DROP) -> None:
-        """Advance the keystream offset by *n* bytes."""
-        self._offset += max(0, int(n))
+        """Advance the keystream state by *n* bytes."""
+        steps = int(n)
+        if steps > 0:
+            self._cipher.drop(steps)
 
     def crypt(self, data: bytes) -> bytes:
-        raw = bytes(data)
-        out = get_native_core().rc4_drop(self._key, self._offset, raw)
-        self._offset += len(raw)
-        return out
+        raw = data if isinstance(data, (bytes, bytearray)) else bytes(data)
+        return self._cipher.crypt(raw)
 
 
 def _crypt_raw(key: bytes, data: bytes) -> bytes:
-    return get_native_core().rc4_drop(bytes(key), _DROP, bytes(data))
+    return _RC4_DROP_FN(
+        key if isinstance(key, (bytes, bytearray)) else bytes(key),
+        _DROP,
+        data if isinstance(data, (bytes, bytearray)) else bytes(data),
+    )
 
 
 def make_nonce(now: float | None = None, rand: Callable[[int], bytes] = os.urandom) -> str:
@@ -54,22 +65,22 @@ def make_nonce(now: float | None = None, rand: Callable[[int], bytes] = os.urand
 
 
 def sign_nonce(ssecurity: str, nonce: str) -> str:
-    return get_native_core().rc4_sign_nonce(str(ssecurity), str(nonce))
+    return _RC4_SIGN_NONCE_FN(str(ssecurity), str(nonce))
 
 
 def encrypt(signed_nonce: str, text: str) -> str:
-    return get_native_core().rc4_encrypt_b64(str(signed_nonce), str(text).encode("utf-8"))
+    return _RC4_ENCRYPT_B64_FN(str(signed_nonce), str(text).encode("utf-8"))
 
 
 def decrypt(signed_nonce: str, b64: str | bytes) -> bytes:
-    raw_b64 = b64.encode("ascii") if isinstance(b64, str) else bytes(b64)
-    return get_native_core().rc4_decrypt_b64(str(signed_nonce), raw_b64)
+    raw_b64 = b64.encode("ascii") if isinstance(b64, str) else (b64 if isinstance(b64, (bytes, bytearray)) else bytes(b64))
+    return _RC4_DECRYPT_B64_FN(str(signed_nonce), raw_b64)
 
 
 def signature(method: str, path: str, signed_nonce: str, params: Mapping[str, str]) -> str:
     """``path`` is the API path below ``/app``, e.g. ``/miotspec/prop/get``."""
     pairs = [(str(k), str(v)) for k, v in params.items()]
-    return get_native_core().rc4_signature(str(method), str(path), str(signed_nonce), pairs)
+    return _RC4_SIGNATURE_FN(str(method), str(path), str(signed_nonce), pairs)
 
 
 def encrypt_params(
@@ -77,7 +88,7 @@ def encrypt_params(
 ) -> tuple[dict[str, str], str]:
     """Return (wire params, signed_nonce). signed_nonce is needed to decrypt the reply."""
     pairs = [(str(k), str(v)) for k, v in params.items()]
-    out_pairs, sn = get_native_core().rc4_encrypt_params(
+    out_pairs, sn = _RC4_ENCRYPT_PARAMS_FN(
         str(method), str(path), str(ssecurity), str(nonce), pairs
     )
     return dict(out_pairs), sn

@@ -162,8 +162,6 @@ def _lookup_single_product_name(m: str, *, is_zh: bool, allow_io: bool) -> str:
             hit = _BUILTIN_EN.get(m) or _BUILTIN_ZH.get(m)
         if hit:
             return hit
-        if not allow_io:
-            return ""
         from unihome.core.spec_store import get_spec_store
 
         pair = get_spec_store().product_name_pair(m)

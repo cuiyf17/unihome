@@ -12,9 +12,15 @@ try:
 except ImportError:
     _AESCCM_CLS = None  # type: ignore[assignment]
 
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.core.types import Event, PropKey, PropValue, TransportKind
 
 from .mibeacon import mac_str_from_be, resolve_mac_be
+
+try:
+    _NATIVE_AES_CCM_DECRYPT = get_native_core().aes_ccm_decrypt
+except NativeKernelUnavailableError:
+    _NATIVE_AES_CCM_DECRYPT = None
 
 BTHOME_V2_UUID16 = 0xFCD2
 BTHOME_V2_UUID128 = "0000fcd2-0000-1000-8000-00805f9b34fb"
@@ -208,7 +214,36 @@ def _get_ccm(key: bytes) -> Any:
     return ccm
 
 
+def _decrypt_ccm_parts(nonce: bytes, ciphertext: bytes, tag: bytes, key: bytes) -> bytes:
+    if len(key) != 16:
+        raise BTHomeError(f"BTHome encryption requires 16-byte key, got {len(key)}")
+    if sys.modules.get("cryptography.hazmat.primitives.ciphers.aead", True) is None:
+        raise BTHomeError("cryptography library unavailable")
+    if _NATIVE_AES_CCM_DECRYPT is not None:
+        key_b = key if isinstance(key, (bytes, bytearray)) else bytes(key)
+        nonce_b = nonce if isinstance(nonce, (bytes, bytearray)) else bytes(nonce)
+        ct_b = ciphertext if isinstance(ciphertext, (bytes, bytearray)) else bytes(ciphertext)
+        tag_b = tag if isinstance(tag, (bytes, bytearray)) else bytes(tag)
+        try:
+            return _NATIVE_AES_CCM_DECRYPT(key_b, nonce_b, b"", ct_b, tag_b)
+        except Exception as exc:
+            raise BTHomeError("BTHome decryption failed") from exc
+    ccm = _get_ccm(key)
+    try:
+        return ccm.decrypt(nonce, ciphertext + tag, None)
+    except Exception as exc:
+        raise BTHomeError("BTHome decryption failed") from exc
+
+
 def _decrypt_ccm(nonce: bytes, ciphertext_and_tag: bytes, key: bytes) -> bytes:
+    if len(key) != 16:
+        raise BTHomeError(f"BTHome encryption requires 16-byte key, got {len(key)}")
+    if sys.modules.get("cryptography.hazmat.primitives.ciphers.aead", True) is None:
+        raise BTHomeError("cryptography library unavailable")
+    if _NATIVE_AES_CCM_DECRYPT is not None:
+        if len(ciphertext_and_tag) < 4:
+            raise BTHomeError("BTHome decryption failed")
+        return _decrypt_ccm_parts(nonce, ciphertext_and_tag[:-4], ciphertext_and_tag[-4:], key)
     ccm = _get_ccm(key)
     try:
         return ccm.decrypt(nonce, ciphertext_and_tag, None)
@@ -377,7 +412,7 @@ def parse_bthome(
                 raise BTHomeError("truncated encrypted BTHome v2 payload")
             counter = _U32_LE.unpack_from(payload, len(payload) - 8)[0]
             nonce = _NONCE_V2_FULL.pack(mac_be, BTHOME_V2_UUID16, dev_info, counter)
-            obj_bytes = _decrypt_ccm(nonce, payload[idx:-8] + payload[-4:], bindkey)
+            obj_bytes = _decrypt_ccm_parts(nonce, payload[idx:-8], payload[-4:], bindkey)
         else:
             obj_bytes = payload[idx:]
         meas, pkt_id = _decode_v2_objects(obj_bytes)
@@ -395,7 +430,7 @@ def parse_bthome(
                 raise BTHomeError("truncated encrypted BTHome v1 payload")
             counter = _U32_LE.unpack_from(payload, len(payload) - 8)[0]
             nonce = _NONCE_V1_FULL.pack(mac_be, uuid16, counter)
-            obj_bytes = _decrypt_ccm(nonce, payload[:-8] + payload[-4:], bindkey)
+            obj_bytes = _decrypt_ccm_parts(nonce, payload[:-8], payload[-4:], bindkey)
         else:
             obj_bytes = payload
         meas, pkt_id = _decode_v1_objects(obj_bytes)

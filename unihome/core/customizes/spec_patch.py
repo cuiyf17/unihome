@@ -240,23 +240,44 @@ class SpecPatches:
         """Entries that apply to ``urn``: base (no version) first, then the exact urn."""
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
-        if self._rodata_shipped:
-            from unihome.core.spec_store import get_spec_store
+        if not self._rodata_shipped:
+            for key in dict.fromkeys((urn_base(urn), urn)):
+                k, hops = key, 0
+                while isinstance(k, str) and k in self.patches and k not in seen and hops < 5:
+                    seen.add(k)
+                    v = self.patches[k]
+                    if isinstance(v, str):
+                        k, hops = v, hops + 1
+                        continue
+                    if isinstance(v, dict):
+                        out.append(v)
+                    break
+            return out
 
-            ro_entries = get_spec_store().spec_patch_entries(urn)
-            out.extend(ro_entries)
+        from unihome.core.spec_store import get_spec_store
+        from unihome.net.jsonwire import loads as _fast_loads
+
+        store = get_spec_store()
+        if not self.patches:
+            return store.spec_patch_entries(urn)
         for key in dict.fromkeys((urn_base(urn), urn)):
-            k, hops = key, 0
-            chain: list[dict[str, Any]] = []
-            while isinstance(k, str) and k in self.patches and k not in seen and hops < 5:
+            k: Any = key
+            hops = 0
+            while isinstance(k, str) and k and k not in seen and hops < 5:
                 seen.add(k)
-                v = self.patches[k]
+                if k in self.patches:
+                    v = self.patches[k]
+                else:
+                    raw = store._eng.get_spec_patch_bytes(k)
+                    if raw is None:
+                        break
+                    v = _fast_loads(raw)
                 if isinstance(v, str):
                     k, hops = v, hops + 1
                     continue
-                chain.append(v)
+                if isinstance(v, dict):
+                    out.append(v)
                 break
-            out.extend(chain)
         return out
 
     def has(self, urn: str) -> bool:
@@ -264,10 +285,38 @@ class SpecPatches:
 
     def summary(self) -> dict[str, Any]:
         """Return compact counts and validation errors for diagnostics."""
-        aliases = sum(1 for v in self.patches.values() if isinstance(v, str))
+        user_aliases = sum(1 for v in self.patches.values() if isinstance(v, str))
+        user_entries = len(self.patches)
+        user_rules = user_entries - user_aliases
+        if not self._rodata_shipped:
+            return {
+                "entries": user_entries,
+                "rules": user_rules,
+                "aliases": user_aliases,
+                "errors": list(self.errors[:20]),
+            }
+        from unihome.core.spec_store import get_spec_store
+
+        store = get_spec_store()
+        manifest = store.manifest()
+        shipped_entries = int(manifest.get("patch_count", 0))
+        shipped_aliases = int(manifest.get("patch_alias_count", 0))
+        shipped_rules = max(0, shipped_entries - shipped_aliases)
+        overridden_entries = 0
+        overridden_aliases = 0
+        for key in self.patches:
+            raw = store._eng.get_spec_patch_bytes(key)
+            if raw is not None:
+                overridden_entries += 1
+                if raw.lstrip().startswith(b'"'):
+                    overridden_aliases += 1
+        overridden_rules = overridden_entries - overridden_aliases
+        entries = max(0, shipped_entries - overridden_entries) + user_entries
+        aliases = max(0, shipped_aliases - overridden_aliases) + user_aliases
+        rules = max(0, shipped_rules - overridden_rules) + user_rules
         return {
-            "entries": len(self.patches),
-            "rules": len(self.patches) - aliases,
+            "entries": entries,
+            "rules": rules,
             "aliases": aliases,
             "errors": list(self.errors[:20]),
         }

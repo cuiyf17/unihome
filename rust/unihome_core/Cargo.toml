@@ -9,25 +9,37 @@ name = "unihome_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-base64 = "0.22"
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
-energy-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
-hex = "0.4"
-media-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["reader", "spec-extract"] }
+energy-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["smcrypto"] }
+media-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["annexb", "camera"] }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["crypto-rc4", "crypto-aes", "crypto-hash", "engine", "mibeacon", "esphome"] }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["lan-all", "cloud-rc4"] }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py312"] }
 rustc-hash = "2.1"
-serde_json = "1"
 
 [build-dependencies]
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "e3aa8f34fb8eec377513c0c817cd8dd6d05ed093", default-features = false, features = ["builder", "spec-extract"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 serde_json = "1"
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
-opt-level = 3
+opt-level = "s"
 strip = "symbols"
 panic = "unwind"
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.mesh-core]
+opt-level = 3
+
+[profile.release.package.media-core]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3

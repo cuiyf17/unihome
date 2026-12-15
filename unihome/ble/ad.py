@@ -15,6 +15,10 @@ import struct
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from unihome.core.native import get_native_core
+
+_HAS_RELEVANT_BLE_AD = get_native_core().has_relevant_ble_ad
+
 AD_SERVICE_DATA_16 = 0x16
 AD_UUID16_INCOMPLETE = 0x02
 AD_UUID16_COMPLETE = 0x03
@@ -82,9 +86,8 @@ def mac_from_int(address: int) -> str:
 
 def has_relevant_ble_ad(raw: bytes | bytearray | memoryview) -> bool:
     """Zero-copy LTV scan delegated to Rust ``unihome_core.has_relevant_ble_ad``."""
-    from unihome.core.native import get_native_core
-
-    return bool(get_native_core().has_relevant_ble_ad(bytes(raw)))
+    raw_b = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
+    return bool(_HAS_RELEVANT_BLE_AD(raw_b))
 
 
 def parse_ad_structures(

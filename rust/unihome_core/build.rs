@@ -30,15 +30,12 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let data_dir = repo_root.join("unihome/core/customizes/data");
-    let xg3_path = repo_root.join("unihome/transports/gateway_root/converters/data/xg3_devices.json.gz");
-
     let sources = [
         data_dir.join("miot_models.json.gz"),
         data_dir.join("miot_customizes.json"),
         data_dir.join("miio2miot.json"),
         data_dir.join("spec_patches.json"),
         data_dir.join("product_names.json.gz"),
-        xg3_path.clone(),
     ];
     for p in &sources {
         println!("cargo:rerun-if-changed={}", p.display());
@@ -94,7 +91,7 @@ fn main() {
         }
     }
     for (model, urn) in &urn_models {
-        builder.insert_bytes(&format!("urn:{model}"), serde_json::to_vec(urn).unwrap().as_slice());
+        builder.insert_bytes(&format!("urn:{model}"), urn.as_bytes());
         urn_count += 1;
     }
     if let Some(meta) = miot_doc.get("meta") {
@@ -180,10 +177,14 @@ fn main() {
 
     // 4. spec_patches.json -> patch:<urn>
     let patch_doc = read_json_auto(&sources[3]);
+    let mut patch_alias_count = 0usize;
     if let Some(patches) = patch_doc.get("patches").and_then(|v| v.as_object()) {
         for (urn, val) in patches {
             builder.insert_json(&format!("patch:{urn}"), val).unwrap();
             patch_count += 1;
+            if val.is_string() {
+                patch_alias_count += 1;
+            }
         }
     }
 
@@ -231,51 +232,14 @@ fn main() {
         pname_count += 1;
     }
 
-    // 6. xg3_devices.json.gz -> xg3:<model> & __meta__:xg3_convs
-    // v2 array shape: [kind_str, [[model, dt, brand, name, sku, [aliases...]], ...], [conv_indices...]]
-    let xg3_doc = read_json_auto(&sources[5]);
-    let mut xg3_count = 0usize;
-    if let Some(convs) = xg3_doc.get("convs") {
-        builder.insert_json("__meta__:xg3_convs", convs).unwrap();
-    }
-    if let Some(devs) = xg3_doc.get("devices").and_then(|v| v.as_array()) {
-        for dev in devs {
-            if let Some(model) = dev.get("model").and_then(|v| v.as_str()) {
-                builder.insert_json(&format!("xg3:{model}"), dev).unwrap();
-                xg3_count += 1;
-            } else if let Some(arr) = dev.as_array() {
-                let kind = arr.first().and_then(|v| v.as_str()).unwrap_or("");
-                let conv_idxs = arr.get(2);
-                if let Some(entries) = arr.get(1).and_then(|v| v.as_array()) {
-                    for entry in entries {
-                        let model = entry
-                            .as_array()
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_str())
-                            .or_else(|| entry.get("model").and_then(|v| v.as_str()));
-                        if let Some(m) = model.filter(|s| !s.is_empty()) {
-                            let val = serde_json::json!({
-                                "kind": kind,
-                                "meta": entry,
-                                "convs": conv_idxs,
-                            });
-                            builder.insert_json(&format!("xg3:{m}"), &val).unwrap();
-                            xg3_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let manifest = serde_json::json!({
         "urn_count": urn_count,
         "miio_count": miio_count,
         "patch_count": patch_count,
+        "patch_alias_count": patch_alias_count,
         "pname_count": pname_count,
         "cust_model_count": cust_model_count,
         "cust_ent_count": cust_ent_count,
-        "xg3_count": xg3_count,
     });
     builder.insert_json("__meta__:manifest", &manifest).unwrap();
 

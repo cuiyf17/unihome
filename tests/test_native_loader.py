@@ -30,7 +30,34 @@ def test_detect_linux_libc_prefers_ld_musl_over_generic_libc_ver(
 
     monkeypatch.setattr(native_mod, "Path", _fake_path)
     monkeypatch.setattr(platform, "libc_ver", lambda: ("libc", ""))
+    monkeypatch.setattr(os, "confstr", lambda _k: (_ for _ in ()).throw(ValueError("not glibc")))
     assert native_mod._detect_linux_libc() == "musl"
+
+
+def test_detect_linux_libc_prefers_glibc_over_ld_musl_when_both_present(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On glibc hosts that also have /lib/ld-musl-*.so* installed, glibc must win."""
+    lib_dir = tmp_path / "lib"
+    lib_dir.mkdir()
+    (lib_dir / "ld-musl-x86_64.so.1").write_bytes(b"")
+
+    orig_path = native_mod.Path
+
+    def _fake_path(p: str) -> Path:
+        if p == "/lib":
+            return lib_dir
+        if p == "/lib64":
+            return tmp_path / "lib64"
+        return orig_path(p)
+
+    monkeypatch.setattr(native_mod, "Path", _fake_path)
+    monkeypatch.setattr(platform, "libc_ver", lambda: ("glibc", "2.39"))
+    assert native_mod._detect_linux_libc() == "gnu"
+
+    monkeypatch.setattr(platform, "libc_ver", lambda: ("libc", ""))
+    monkeypatch.setattr(os, "confstr", lambda _k: "glibc 2.39")
+    assert native_mod._detect_linux_libc() == "gnu"
 
 
 def test_detect_linux_libc_glibc_and_generic_libc_fallback(
@@ -60,6 +87,8 @@ def test_abi3_binary_name_normalizes_linux_arches(
     monkeypatch.setattr(
         native_mod, "Path", lambda p: lib_dir if p == "/lib" else tmp_path / p.lstrip("/")
     )
+    monkeypatch.setattr(platform, "libc_ver", lambda: ("libc", ""))
+    monkeypatch.setattr(os, "confstr", lambda _k: (_ for _ in ()).throw(ValueError("not glibc")))
     monkeypatch.setattr(native_mod.sys, "platform", "linux")
 
     for raw_arch, expected in (

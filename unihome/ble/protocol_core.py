@@ -13,6 +13,23 @@ from typing import Any
 
 from unihome.core.native import get_native_core
 
+_NATIVE = get_native_core()
+_AES_ECB_FN = _NATIVE.aes_ecb
+_AES_CMAC_FN = _NATIVE.aes_cmac
+_MESH_S1_FN = _NATIVE.py_mesh_s1
+_MESH_K1_FN = _NATIVE.py_mesh_k1
+_MESH_K2_FN = _NATIVE.py_mesh_k2
+_MESH_K3_FN = _NATIVE.py_mesh_k3
+_MESH_K4_FN = _NATIVE.py_mesh_k4
+_DERIVE_ID_KEY_FN = _NATIVE.py_derive_identity_key
+_DERIVE_BCN_KEY_FN = _NATIVE.py_derive_beacon_key
+_VERIFY_BCN_FN = _NATIVE.verify_secure_network_beacon
+_SAR_ENCODE_FN = _NATIVE.sar_encode
+_RGB_TO_HSL16_FN = _NATIVE.rgb_to_hsl16
+_IS_PH_BKEY_FN = _NATIVE.is_placeholder_beaconkey
+_EXPAND_BKEY_FN = _NATIVE.expand_legacy_beaconkey
+_PARSE_MIBEACON_OBJS_FN = _NATIVE.parse_mibeacon_objects
+
 XIAOMI_COMPANY_ID = 0x038F
 XIAOMI_COMPANY_LE = b"\x8f\x03"
 
@@ -83,7 +100,7 @@ _DECODE_INT_SPECS: dict[str, struct.Struct] = {
 
 def has_crypto() -> bool:
     """Return True — native Rust crypto in ``unihome_core`` is always required and active."""
-    return get_native_core() is not None
+    return _NATIVE is not None
 
 
 def aes_ecb(
@@ -95,49 +112,62 @@ def aes_ecb(
 ) -> bytes:
     """Encrypt a 16-byte block (or multi-block buffer) using Rust AES-128-ECB."""
     del cipher_obj, encryptor_obj
-    return get_native_core().aes_ecb(bytes(key), bytes(block))
+    return _AES_ECB_FN(
+        key if isinstance(key, (bytes, bytearray)) else bytes(key),
+        block if isinstance(block, (bytes, bytearray)) else bytes(block),
+    )
 
 
 def aes_cmac(key: bytes, msg: bytes, *, _aes_alg: Any = None) -> bytes:
     """Compute AES-128-CMAC using Rust ``unihome_core``."""
     del _aes_alg
-    return get_native_core().aes_cmac(bytes(key), bytes(msg))
+    return _AES_CMAC_FN(
+        key if isinstance(key, (bytes, bytearray)) else bytes(key),
+        msg if isinstance(msg, (bytes, bytearray)) else bytes(msg),
+    )
 
 
 @functools.lru_cache(maxsize=32)
 def s1(m: bytes) -> bytes:
     """SIG Mesh ``s1`` salt generation function (Section 3.8.2.4)."""
-    return get_native_core().py_mesh_s1(bytes(m))
+    return _MESH_S1_FN(m if isinstance(m, (bytes, bytearray)) else bytes(m))
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
     """SIG Mesh ``k1`` derivation function (Section 3.8.2.5)."""
-    return get_native_core().py_mesh_k1(bytes(n), bytes(salt), bytes(p))
+    return _MESH_K1_FN(
+        n if isinstance(n, (bytes, bytearray)) else bytes(n),
+        salt if isinstance(salt, (bytes, bytearray)) else bytes(salt),
+        p if isinstance(p, (bytes, bytearray)) else bytes(p),
+    )
 
 
 def k2(net_key: bytes, p: bytes = b"\x00") -> tuple[int, bytes, bytes]:
     """Derive ``(NID, EncryptionKey, PrivacyKey)`` from 16-byte ``NetKey`` (Section 3.8.2.6)."""
-    return get_native_core().py_mesh_k2(bytes(net_key), bytes(p))
+    return _MESH_K2_FN(
+        net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key),
+        p if isinstance(p, (bytes, bytearray)) else bytes(p),
+    )
 
 
 def k3(net_key: bytes) -> bytes:
     """Derive 8-byte ``NetworkID`` from 16-byte ``NetKey`` (Section 3.8.2.7)."""
-    return get_native_core().py_mesh_k3(bytes(net_key))
+    return _MESH_K3_FN(net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key))
 
 
 def k4(app_key: bytes) -> int:
     """Derive 6-bit ``AID`` from 16-byte ``AppKey`` (Section 3.8.2.8)."""
-    return int(get_native_core().py_mesh_k4(bytes(app_key)))
+    return int(_MESH_K4_FN(app_key if isinstance(app_key, (bytes, bytearray)) else bytes(app_key)))
 
 
 def derive_identity_key(net_key: bytes) -> bytes:
     """Derive 16-byte ``IdentityKey`` for Node Identity matching (Section 3.8.6.3.2)."""
-    return get_native_core().py_derive_identity_key(bytes(net_key))
+    return _DERIVE_ID_KEY_FN(net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key))
 
 
 def derive_beacon_key(net_key: bytes) -> bytes:
     """Derive 16-byte ``BeaconKey`` for Secure Network Beacon authentication (Section 3.8.6.3.1)."""
-    return get_native_core().py_derive_beacon_key(bytes(net_key))
+    return _DERIVE_BCN_KEY_FN(net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key))
 
 
 def verify_secure_network_beacon(
@@ -146,8 +176,10 @@ def verify_secure_network_beacon(
     beacon_key: bytes,
 ) -> dict[str, Any] | None:
     """Verify a 22-byte Secure Network Beacon (``0x01 | flags | net_id[8] | iv_index[4] | auth[8]``)."""
-    res = get_native_core().verify_secure_network_beacon(
-        bytes(beacon), bytes(network_id), bytes(beacon_key)
+    res = _VERIFY_BCN_FN(
+        beacon if isinstance(beacon, (bytes, bytearray)) else bytes(beacon),
+        network_id if isinstance(network_id, (bytes, bytearray)) else bytes(network_id),
+        beacon_key if isinstance(beacon_key, (bytes, bytearray)) else bytes(beacon_key),
     )
     if res is None:
         return None
@@ -162,7 +194,11 @@ def verify_secure_network_beacon(
 
 def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
     """Split a Proxy PDU into GATT Proxy SAR chunks (Section 6.3.1)."""
-    return list(get_native_core().sar_encode(int(msg_type) & 0x3F, bytes(payload), int(mtu)))
+    return _SAR_ENCODE_FN(
+        int(msg_type) & 0x3F,
+        payload if isinstance(payload, (bytes, bytearray)) else bytes(payload),
+        int(mtu),
+    )
 
 
 def is_group_address(addr: int) -> bool:
@@ -245,7 +281,7 @@ def mesh_values_match(
 
 def rgb_to_hsl16(r: int, g: int, b: int) -> tuple[int, int, int]:
     """Convert 8-bit ``(r, g, b)`` into SIG Mesh ``(hue16, sat16, light16)``."""
-    return get_native_core().rgb_to_hsl16(
+    return _RGB_TO_HSL16_FN(
         max(0, min(255, int(r))),
         max(0, min(255, int(g))),
         max(0, min(255, int(b))),
@@ -501,13 +537,16 @@ def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -
             raw_b = bytes.fromhex(s)
         except ValueError:
             return False
-        return bool(get_native_core().is_placeholder_beaconkey(raw_b))
-    return bool(get_native_core().is_placeholder_beaconkey(bytes(raw)))
+        return bool(_IS_PH_BKEY_FN(raw_b))
+    return bool(_IS_PH_BKEY_FN(raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)))
 
 
 def expand_legacy_beaconkey(beaconkey: bytes, *, strict: bool = False) -> bytes:
     """Expand a 12-byte MiBeacon v2/v3 token into a 16-byte AES key."""
-    return get_native_core().expand_legacy_beaconkey(bytes(beaconkey), bool(strict))
+    return _EXPAND_BKEY_FN(
+        beaconkey if isinstance(beaconkey, (bytes, bytearray)) else bytes(beaconkey),
+        bool(strict),
+    )
 
 
 def build_mibeacon_v4_nonce(
@@ -549,7 +588,10 @@ def parse_mibeacon_objects(
     stop_on_zero_len: bool = True,
 ) -> list[tuple[int, bytes]]:
     """Decode TLV objects ``[eid:u16le][len:u8][data:len]`` from decrypted MiBeacon plaintext."""
-    return list(get_native_core().parse_mibeacon_objects(bytes(plaintext), bool(stop_on_zero_len)))
+    return _PARSE_MIBEACON_OBJS_FN(
+        plaintext if isinstance(plaintext, (bytes, bytearray)) else bytes(plaintext),
+        bool(stop_on_zero_len),
+    )
 
 
 __all__ = [

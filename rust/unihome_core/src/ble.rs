@@ -4,19 +4,21 @@ use mesh_core::crypto::{
     mesh_k2, mesh_k3, mesh_k4, mesh_s1, rgb_to_hsl16 as rust_rgb_to_hsl16, sar_encode as rust_sar_encode,
     verify_secure_network_beacon as rust_verify_beacon, Aes128Enc, AesKeyInit,
 };
-use mesh_core::esphome::{decode_esphome_raw_advs as rust_decode_raw_advs, has_relevant_ble_ad as rust_has_rel};
+use mesh_core::esphome::{
+    decode_esphome_raw_advs_ref, for_each_esphome_raw_adv, has_relevant_ble_ad as rust_has_rel,
+};
 use mesh_core::mibeacon::{
     decrypt_mibeacon_frame, decrypt_mibeacon_ref_with_cipher,
     expand_legacy_beaconkey as rust_expand_bkey, extract_fe95_dedup_fields as rust_extract_fe95,
     extract_mibeacon_full_counter_ref, is_placeholder_beaconkey as rust_is_ph_bkey, parse_mibeacon,
     parse_mibeacon_objects as rust_parse_objs, parse_mibeacon_objects_ref, parse_mibeacon_ref,
-    u64_to_mac_le, MiBeaconReplayWindow,
+    u64_to_mac_le,
 };
 use mesh_core::BleMeshEngine as InnerBleEngine;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, VecDeque};
 
 const GIL_RELEASE_MIN_BYTES: usize = 4096;
@@ -141,7 +143,6 @@ impl CachedBleKey {
 #[pyclass]
 pub struct BleMeshEngine {
     inner: InnerBleEngine,
-    replay: MiBeaconReplayWindow,
     mibeacon_keys: FxHashMap<u64, CachedBleKey>,
 }
 
@@ -152,24 +153,20 @@ impl BleMeshEngine {
     pub fn new(capacity: usize) -> Self {
         Self {
             inner: InnerBleEngine::new(capacity),
-            replay: MiBeaconReplayWindow::with_limits(4096, 600_000),
             mibeacon_keys: FxHashMap::default(),
         }
     }
 
     pub fn pin_device(&mut self, mac: u64) {
         self.inner.pin_device(mac);
-        self.replay.pin_device(mac);
     }
 
     pub fn unpin_device(&mut self, mac: u64) {
         self.inner.unpin_device(mac);
-        self.replay.unpin_device(mac);
     }
 
     pub fn invalidate_device(&mut self, mac: u64) {
         self.inner.invalidate_device(mac);
-        self.replay.invalidate_device(mac);
         if let Some(kentry) = self.mibeacon_keys.get_mut(&mac) {
             kentry.max_cnt = None;
             kentry.cnt_mask = 0;
@@ -203,14 +200,19 @@ impl BleMeshEngine {
             .insert(mac, CachedBleKey::new(cipher, key16, dedup_window));
         self.inner.pin_device(mac);
         self.inner.invalidate_device(mac);
-        self.replay.pin_device(mac);
-        self.replay.invalidate_device(mac);
         true
     }
 
     pub fn seed_mibeacon_v4_state(&mut self, mac: u64, cnt: u32, now_ms: u64, payload: &[u8]) {
         if let Some(kentry) = self.mibeacon_keys.get_mut(&mac) {
-            kentry.seed(cnt, now_ms, payload);
+            if kentry.max_cnt.is_none() {
+                kentry.seed(cnt, now_ms, payload);
+            } else {
+                let (accepted, _) = kentry.accept_v4_counter(cnt, now_ms);
+                if accepted && !kentry.auth_payloads.iter().any(|p| p.as_slice() == payload) {
+                    kentry.record_payload(payload);
+                }
+            }
         }
     }
 
@@ -218,14 +220,14 @@ impl BleMeshEngine {
         if self.mibeacon_keys.remove(&mac).is_some() {
             self.inner.unpin_device(mac);
             self.inner.invalidate_device(mac);
-            self.replay.unpin_device(mac);
-            self.replay.invalidate_device(mac);
         }
     }
 
     pub fn clear_mibeacon_keys(&mut self) {
-        self.mibeacon_keys.clear();
-        self.replay = MiBeaconReplayWindow::with_limits(4096, 600_000);
+        for (mac, _) in self.mibeacon_keys.drain() {
+            self.inner.unpin_device(mac);
+            self.inner.invalidate_device(mac);
+        }
     }
 
     /// Single-FFI fused MiBeacon v4/v5 ingest (pre-decrypt payload check + ARMv8 AES-CCM + exact UniHome replay + TLV split).
@@ -265,8 +267,10 @@ impl BleMeshEngine {
                 .iter()
                 .any(|p| p.as_slice() == fr.payload)
         {
-            self.inner
-                .ingest_frame_and_check_new(proxy_id, fr.mac_u64, raw, rssi, now_ms);
+            if proxy_id != 0 {
+                self.inner
+                    .ingest_frame_and_check_new(proxy_id, fr.mac_u64, raw, rssi, now_ms);
+            }
             return Ok(Some((0, fr.mac_u64, fr.product_id, full_cnt, None, fr.registered)));
         }
         let Ok((plain, cnt)) = decrypt_mibeacon_ref_with_cipher(&fr, Some(&kentry.cipher), &kentry.raw_key)
@@ -284,8 +288,10 @@ impl BleMeshEngine {
             self.inner.invalidate_device(fr.mac_u64);
         }
         kentry.record_payload(fr.payload);
-        self.inner
-            .ingest_frame_and_check_new(proxy_id, fr.mac_u64, raw, rssi, now_ms);
+        if proxy_id != 0 {
+            self.inner
+                .ingest_frame_and_check_new(proxy_id, fr.mac_u64, raw, rssi, now_ms);
+        }
         let objs = parse_mibeacon_objects_ref(&plain, true);
         let out = PyList::empty_bound(py);
         for (eid, edata) in objs {
@@ -386,6 +392,7 @@ impl BleMeshEngine {
 
     pub fn reset(&mut self) {
         self.inner.reset();
+        self.mibeacon_keys.clear();
     }
 }
 
@@ -463,6 +470,9 @@ pub fn decrypt_mibeacon_v2_ctr<'py>(
     if key.len() != 16 || nonce13.len() != 13 {
         return Err(PyValueError::new_err("expected 16-byte key and 13-byte nonce"));
     }
+    if data.len() > 65535 * 16 {
+        return Err(PyValueError::new_err("MiBeacon v2 CTR payload exceeds 65535 AES blocks"));
+    }
     let key16: &[u8; 16] = key.try_into().unwrap();
     let n13: &[u8; 13] = nonce13.try_into().unwrap();
     let plain = if data.len() >= GIL_RELEASE_MIN_BYTES {
@@ -493,21 +503,99 @@ pub fn has_relevant_ble_ad(raw: &[u8]) -> bool {
     rust_has_rel(raw)
 }
 
+fn extract_tracked_u64s(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    if let Ok(v) = obj.extract::<Vec<u64>>() {
+        return Ok(v);
+    }
+    let iter = obj.iter()?;
+    let mut out = Vec::with_capacity(obj.len().unwrap_or(0));
+    for item in iter {
+        out.push(item?.extract::<u64>()?);
+    }
+    Ok(out)
+}
+
 #[pyfunction]
-#[pyo3(signature = (payload, relevant_only = false))]
+#[pyo3(signature = (payload, relevant_only = false, tracked_u64s = None))]
 pub fn decode_esphome_raw_advs<'py>(
     py: Python<'py>,
     payload: &[u8],
     relevant_only: bool,
+    tracked_u64s: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let items = if payload.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| rust_decode_raw_advs(payload, relevant_only))
-    } else {
-        rust_decode_raw_advs(payload, relevant_only)
-    };
     let out = PyList::empty_bound(py);
-    for adv in items {
-        out.append((adv.address, adv.rssi, adv.address_type, PyBytes::new_bound(py, &adv.data)))?;
+    let tracked_vec = match tracked_u64s {
+        Some(obj) if !obj.is_none() => extract_tracked_u64s(&obj)?,
+        _ => Vec::new(),
+    };
+    if tracked_vec.is_empty() {
+        if payload.len() >= GIL_RELEASE_MIN_BYTES {
+            let items = py.allow_threads(|| decode_esphome_raw_advs_ref(payload, relevant_only));
+            for adv in items {
+                out.append((adv.address, adv.rssi, adv.address_type, PyBytes::new_bound(py, adv.data)))?;
+            }
+        } else {
+            let mut err: PyResult<()> = Ok(());
+            for_each_esphome_raw_adv(payload, relevant_only, |adv| {
+                if err.is_ok() {
+                    if let Err(e) = out.append((
+                        adv.address,
+                        adv.rssi,
+                        adv.address_type,
+                        PyBytes::new_bound(py, adv.data),
+                    )) {
+                        err = Err(e);
+                    }
+                }
+            });
+            err?;
+        }
+        return Ok(out);
+    }
+
+    let tracked_set: Option<FxHashSet<u64>> = (tracked_vec.len() > 16)
+        .then(|| tracked_vec.iter().copied().collect());
+    let is_tracked = |addr: u64| -> bool {
+        if let Some(ref set) = tracked_set {
+            set.contains(&addr)
+        } else {
+            tracked_vec.contains(&addr)
+        }
+    };
+    if payload.len() >= GIL_RELEASE_MIN_BYTES {
+        let items = py.allow_threads(|| {
+            let mut kept = Vec::new();
+            for_each_esphome_raw_adv(payload, false, |adv| {
+                let keep = is_tracked(adv.address)
+                    || (!relevant_only || (!adv.data.is_empty() && rust_has_rel(adv.data)));
+                if keep {
+                    kept.push(adv);
+                }
+            });
+            kept
+        });
+        for adv in items {
+            out.append((adv.address, adv.rssi, adv.address_type, PyBytes::new_bound(py, adv.data)))?;
+        }
+    } else {
+        let mut err: PyResult<()> = Ok(());
+        for_each_esphome_raw_adv(payload, false, |adv| {
+            if err.is_ok() {
+                let keep = is_tracked(adv.address)
+                    || (!relevant_only || (!adv.data.is_empty() && rust_has_rel(adv.data)));
+                if keep {
+                    if let Err(e) = out.append((
+                        adv.address,
+                        adv.rssi,
+                        adv.address_type,
+                        PyBytes::new_bound(py, adv.data),
+                    )) {
+                        err = Err(e);
+                    }
+                }
+            }
+        });
+        err?;
     }
     Ok(out)
 }

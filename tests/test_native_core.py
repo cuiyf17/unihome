@@ -233,3 +233,80 @@ def test_jsonwire_orjson_preserves_ensure_ascii_parity(monkeypatch: pytest.Monke
     before = len(calls)
     assert jsonwire.dumps_bytes({"b": 2, "a": 1}, sort_keys=True) == b'{"a":1,"b":2}'
     assert len(calls) == before + 1
+
+
+def test_wave2a_rust_and_adapter_bugfixes() -> None:
+    from unihome.ble import ad as ble_ad
+    from unihome.ble.adapter import BleAdapter, BleKeyInfo, CachedKeyProvider
+    from unihome.core.bus import EventBus
+    from unihome.transports.cloud.rc4 import RC4
+
+    native = get_native_core()
+    assert not hasattr(native, "lan_udp_exchange")
+    assert not hasattr(native, "compute_month_bill_json")
+    assert not hasattr(native.CatalogEngine, "get_xg3_device_bytes")
+
+    # 1. BleMeshEngine: proxy_id==0 does not insert phantom proxy; clear_mibeacon_keys unpins; reset clears keys.
+    eng = native.BleMeshEngine(256)
+    mac = "A4:C1:38:22:33:44"
+    mac_u64 = 0xA4C138223344
+    bkey = bytes(range(1, 17))
+    assert eng.register_mibeacon_key(mac_u64, bkey, 8) is True
+    assert eng.stats()["pinned_devices"] == 1
+
+    f1 = mibeacon.build_frame(
+        version=5, product_id=0x055B, frame_cnt=1, ext_cnt=0, mac=mac,
+        objects=b"\x04\x10\x02\xe8\x00", bindkey=bkey,
+    )
+    res = eng.ingest_mibeacon_fast(0, f1, 0, -60, 1000)
+    assert res is not None and res[0] == 1
+    assert eng.proxy_rssi_map(mac_u64) == []
+
+    # seed_mibeacon_v4_state on already-seeded key preserves auth_payloads/cnt_mask.
+    f2 = mibeacon.build_frame(
+        version=5, product_id=0x055B, frame_cnt=2, ext_cnt=0, mac=mac,
+        objects=b"\x04\x10\x02\xe9\x00", bindkey=bkey,
+    )
+    eng.seed_mibeacon_v4_state(mac_u64, 2, 1100, mibeacon.parse_frame(f2).payload)
+    dup_f1 = eng.ingest_mibeacon_fast(1, f1, 0, -62, 1200)
+    assert dup_f1 is not None and dup_f1[0] == 0
+
+    eng.clear_mibeacon_keys()
+    assert eng.stats()["pinned_devices"] == 0
+    assert eng.register_mibeacon_key(mac_u64, bkey, 8) is True
+    eng.reset()
+    assert eng.ingest_mibeacon_fast(1, f1, 0, -60, 1300) is None
+
+    # 2. decrypt_mibeacon_v2_ctr bounds check.
+    with pytest.raises(ValueError):
+        native.decrypt_mibeacon_v2_ctr(bkey, b"\x00" * 13, b"\x00" * (65535 * 16 + 1))
+
+    # 3. decode_esphome_raw_advs tracked_u64s pre-filter.
+    tracked_mac = "11:22:33:44:55:66"
+    noise_mac = "AA:BB:CC:DD:EE:FF"
+    payload = ble_ad.build_esphome_raw_advs([
+        (tracked_mac, -65, b""),
+        (noise_mac, -55, ble_ad.build_ad_structure(0xFF, b"\x4c\x00\x02\x15")),
+    ])
+    filtered = native.decode_esphome_raw_advs(payload, True, {int(tracked_mac.replace(":", ""), 16)})
+    assert len(filtered) == 1 and filtered[0][0] == int(tracked_mac.replace(":", ""), 16)
+
+    # 4. BleAdapter upgrades stale ble_... DID on ingest_mibeacon_fast path.
+    bus = EventBus()
+    prov = CachedKeyProvider([BleKeyInfo(mac=mac, bindkey=bkey, did="", model="lywsd03mmc")])
+    adapter = BleAdapter(bus, prov)
+    seen_dids: list[str] = []
+    bus.subscribe("prop", lambda pv: seen_dids.append(pv.key.did))
+    assert adapter.ingest_mibeacon(f1, -60, source_node="proxy1") == 1
+    assert seen_dids == ["ble_a4c138223344"]
+    prov.replace([BleKeyInfo(mac=mac, bindkey=bkey, did="blt.3.upgraded", model="lywsd03mmc")])
+    seen_dids.clear()
+    assert adapter.ingest_mibeacon(f2, -58, source_node="proxy1") == 1
+    assert seen_dids == ["blt.3.upgraded"]
+
+    # 5. RC4 stateful multi-chunk streaming parity.
+    r_stream = RC4(b"stream-key-123")
+    r_stream.drop(1024)
+    c1 = r_stream.crypt(b"hello ")
+    c2 = r_stream.crypt(b"world!")
+    assert c1 + c2 == native.rc4_drop(b"stream-key-123", 1024, b"hello world!")
