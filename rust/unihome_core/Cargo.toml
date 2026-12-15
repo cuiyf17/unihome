@@ -10,18 +10,18 @@ crate-type = ["cdylib"]
 
 [dependencies]
 base64 = "0.22"
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
-energy-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
+energy-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
 hex = "0.4"
-media-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
-mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
-protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
+media-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
+mesh-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
+protocols-core = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py312"] }
 rustc-hash = "2.1"
 serde_json = "1"
 
 [build-dependencies]
-catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "f04b78029ab3ee265bdc94ac762056586898a2d8" }
+catalog-engine = { git = "https://github.com/elvin-li/smarthome-core.git", rev = "01d0566a86f0e9646f37c96fd6bb702b14aa70d0" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 serde_json = "1"
 

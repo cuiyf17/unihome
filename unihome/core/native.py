@@ -32,11 +32,14 @@ class NativeKernelUnavailableError(RuntimeError):
 
 def _detect_linux_libc() -> str:
     """Return ``'musl'`` or ``'gnu'`` on Linux hosts."""
-    libc_ver = platform.libc_ver()
-    if libc_ver[0]:
-        return "musl" if "musl" in libc_ver[0].lower() else "gnu"
-    if any(Path("/lib").glob("ld-musl-*.so*")):
+    if any(Path("/lib").glob("ld-musl-*.so*")) or any(Path("/lib64").glob("ld-musl-*.so*")):
         return "musl"
+    libc_ver = platform.libc_ver()
+    libc_name = (libc_ver[0] or "").lower()
+    if "musl" in libc_name:
+        return "musl"
+    if "glibc" in libc_name:
+        return "gnu"
     try:
         os.confstr("CS_GNU_LIBC_VERSION")
     except (ValueError, OSError, AttributeError):
@@ -54,8 +57,12 @@ def abi3_binary_name() -> str:
         "x86_64": "x86_64",
         "arm64": "arm64" if sys_name == "darwin" else "aarch64",
         "aarch64": "arm64" if sys_name == "darwin" else "aarch64",
+        "armhf": "armv7l",
     }
-    arch = arch_map.get(machine, machine)
+    if machine.startswith("armv7"):
+        arch = "armv7l"
+    else:
+        arch = arch_map.get(machine, machine)
     if sys_name == "darwin":
         return f"darwin_{arch}.abi3.so"
     if sys_name.startswith("linux"):
