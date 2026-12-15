@@ -15,8 +15,8 @@ jobs:
   ruff:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install ruff==0.17.6
@@ -27,8 +27,8 @@ jobs:
     outputs:
       available: ${{ steps.core_auth.outputs.available }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Configure private smarthome-core git auth
@@ -61,7 +61,7 @@ jobs:
           chmod 755 ../../_dist_native/linux_x86_64_gnu.abi3.so
       - name: Upload host native artifact
         if: steps.core_auth.outputs.available == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unihome-native-linux_x86_64_gnu
           path: _dist_native/linux_x86_64_gnu.abi3.so
@@ -76,13 +76,13 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: unihome-native-linux_x86_64_gnu
           path: custom_components/unihome/_native
       - run: chmod 755 custom_components/unihome/_native/*.abi3.so
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install pytest pytest-asyncio pytest-cov pytest-xdist hypothesis cryptography aiohttp orjson

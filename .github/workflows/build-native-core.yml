@@ -58,7 +58,7 @@ jobs:
 
     steps:
       - name: Checkout UniHome
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure git credentials for private smarthome-core
         env:
@@ -71,7 +71,7 @@ jobs:
           git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
 
       - name: Setup Python 3.12 (for abi3 header validation)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -131,7 +131,7 @@ jobs:
           '
 
       - name: Upload native binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unihome-native-${{ matrix.tag }}
           path: _dist_native/${{ matrix.tag }}.abi3.so
