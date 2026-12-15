@@ -888,6 +888,7 @@ async def _handle_esphome_proxy_or_mesh(
     if action == "mesh_sync_keys":
         key_count = 0
         cloud_synced = False
+        sync_reason = ""
         acct = getattr(rt, "account", None)
         sync_fn = getattr(acct, "async_sync_ble_mesh_keys", None)
         if callable(sync_fn):
@@ -896,6 +897,7 @@ async def _handle_esphome_proxy_or_mesh(
                 if isinstance(res, dict):
                     cloud_synced = bool(res.get("ok"))
                     key_count = int(res.get("count") or 0)
+                    sync_reason = str(res.get("reason") or "")
             except Exception as err:
                 _LOG.debug("cloud mesh key sync skipped: %s", err)
         ensured_sync = False
@@ -922,6 +924,35 @@ async def _handle_esphome_proxy_or_mesh(
         from ..ecosystems.payload import _mesh_pool_status
 
         status_snap = _mesh_pool_status(hass, runtime=rt)
+        keys_ready = bool(status_snap.get("keys_ready"))
+        acct_data = getattr(acct, "data", None)
+        auth_style = str(
+            (acct_data.get("auth_style") if isinstance(acct_data, Mapping) else "")
+            or getattr(getattr(acct, "api", None), "style", "")
+            or ""
+        ).lower()
+        reason = ""
+        if not keys_ready:
+            has_stored_mesh_keys = False
+            bmk_fn = getattr(acct, "ble_mesh_keys", None) if acct is not None else None
+            if callable(bmk_fn):
+                try:
+                    has_stored_mesh_keys = any(
+                        isinstance(v, Mapping) and v.get("net_key") and v.get("app_key")
+                        for v in (bmk_fn() or {}).values()
+                    )
+                except Exception:
+                    has_stored_mesh_keys = False
+            if sync_reason:
+                reason = sync_reason
+            elif acct is None or getattr(acct, "api", None) is None:
+                reason = "not_logged_in"
+            elif auth_style == "oauth":
+                reason = "oauth_requires_qr"
+            elif mesh_tr is None and has_stored_mesh_keys:
+                reason = "transport_disabled"
+            else:
+                reason = "no_mesh_keys"
         connection.send_result(
             msg["id"],
             {
@@ -929,7 +960,9 @@ async def _handle_esphome_proxy_or_mesh(
                 "cloud_synced": cloud_synced,
                 "pool_synced": pool_synced,
                 "key_count": key_count,
-                "keys_ready": bool(status_snap.get("keys_ready")),
+                "keys_ready": keys_ready,
+                "reason": reason,
+                "auth_style": auth_style,
                 "mesh_device_count": int(status_snap.get("mesh_device_count") or 0),
                 "channel": str(status_snap.get("channel") or "passive"),
                 "connected": bool(status_snap.get("connected")),

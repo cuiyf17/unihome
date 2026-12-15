@@ -336,7 +336,10 @@ class Harness:
 
 
 @pytest.fixture
-def harness(hass, spec_loader):
+def harness(hass, spec_loader, monkeypatch):
+    import unihome.stack as _stack_mod
+
+    monkeypatch.setattr(_stack_mod, "_unix_socket_present", lambda _p: False)
     return Harness(hass, spec_loader)
 
 

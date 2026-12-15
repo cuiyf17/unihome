@@ -148,7 +148,7 @@ def parse_daily_rows(raw_rows: Any) -> list[dict[str, Any]]:
         ml = raw.get("meterList")
         if raw.get("thisVPq") in (None, "") and isinstance(ml, list) and ml and isinstance(ml[0], dict):
             src = ml[0]
-        by_date[date] = {
+        row_out: dict[str, Any] = {
             "date": date,
             "total_usage": 0.0 if total < 0 else total,
             "valley_usage": _nonneg(src.get("thisVPq")),
@@ -156,6 +156,10 @@ def parse_daily_rows(raw_rows: Any) -> list[dict[str, Any]]:
             "peak_usage": _nonneg(src.get("thisPPq")),
             "tip_usage": _nonneg(src.get("thisTPq")),
         }
+        raw_cost = safe_float(src.get("dayEleCost") if src.get("dayEleCost") not in (None, "") else src.get("charge"))
+        if raw_cost is not None and raw_cost >= 0:
+            row_out["charge"] = round(raw_cost, 4)
+        by_date[date] = row_out
     return [by_date[d] for d in sorted(by_date)]
 
 

@@ -611,7 +611,7 @@ class LinkedXiaomiHubTransport(Transport):
                     convs = resolve_ble_convs(model, pdid, piid) if (model or pdid) else ()
                     readings = decode_convs(convs, raw) if convs else []
                     if not readings:
-                        readings = decode_object(piid, raw)
+                        readings = decode_object(piid, raw, model=model)
                     if readings:
                         for r in readings:
                             if r.kind == "prop":

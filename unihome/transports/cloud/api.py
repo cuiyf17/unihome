@@ -27,7 +27,7 @@ _PERMANENT_PROP_ERRORS = frozenset({-4004, -4005})
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
-_PID_PROTOCOLS = {"6": "ble", "16": "mesh", "3": "zigbee", "0": "wifi"}
+_PID_PROTOCOLS = {"6": "ble", "16": "mesh", "21": "mesh", "3": "zigbee", "0": "wifi"}
 _KEEP_CLOUD_EXTRA_KEYS = frozenset({
     "pid", "pdid", "uid", "owner", "fw_version", "split_names", "extra",
     "subclass_id", "members", "group_members", "child_dids", "member_dids",

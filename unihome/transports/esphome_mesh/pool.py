@@ -361,6 +361,9 @@ class ProxyConfig:
     def key(self) -> str:
         return self.name.strip() or f"{self.host}:{self.port}"
 
+    def conn_sig(self) -> tuple[str, int, str, bool]:
+        return (self.host, self.port, self.noise_psk, self.enabled)
+
 
 @dataclass(slots=True)
 class ProxyCandidate:
@@ -1805,9 +1808,9 @@ class EspHomeProxyPool:
             p.key: p for p in proxies if p.enabled and p.host and p.key not in self._shared_nodes
         }
         removed = set(self._configs) - set(incoming)
-        modified = {
+        conn_modified = {
             k for k, cfg in incoming.items()
-            if k in self._configs and self._configs[k] != cfg
+            if k in self._configs and self._configs[k].conn_sig() != cfg.conn_sig()
         }
         new_map: dict[str, ProxyConfig] = {}
         for k, cfg in incoming.items():
@@ -1838,7 +1841,7 @@ class EspHomeProxyPool:
         self._remap_cached_proxy_sources()
         if not self._running:
             return
-        for key in removed | modified:
+        for key in removed | conn_modified:
             self._stop_proxy_task(key)
         for key, cfg in new_map.items():
             if key not in self._tasks or self._tasks[key].done():

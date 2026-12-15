@@ -177,7 +177,7 @@ def _decode_virtual(
             continue
         readings = decode_for_model(model, eid, raw)
         if readings is None:
-            readings = decode_object(eid, raw)
+            readings = decode_object(eid, raw, model=str(model or ""))
         for r in readings:
             s, i = r.spec_id
             if r.kind == "prop":

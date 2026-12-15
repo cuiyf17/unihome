@@ -4411,22 +4411,38 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           const mCnt = Number(r?.mesh_device_count || 0);
           const cCnt = Number(r?.candidate_count || 0);
           const ch = String(r?.channel || "passive");
+          const reason = String(r?.reason || "");
           if (!r?.keys_ready) {
-            const msg = isZh
+            const errMap = isZh
+              ? {
+                  not_logged_in: "请先前往「账号与接入」登录小米账号，再同步云端 Mesh 密钥",
+                  oauth_requires_qr: "当前为 OAuth 授权会话，小米 OAuth 接口不开放 BLE Mesh 密钥；请前往「账号与接入」改用米家 App「扫码登录」后重试",
+                  transport_disabled: "云端 Mesh 密钥已获取，但 ESPHome Mesh 传输已关闭，请先在设置中启用后再试",
+                  no_mesh_keys: "小米云端未返回可用 Mesh 密钥，请确认该账号下已配网 BLE Mesh 设备或家庭权限正常",
+                }
+              : {
+                  not_logged_in: "Sign in to Xiaomi Cloud under Accounts first, then sync Mesh keys",
+                  oauth_requires_qr: "Current OAuth session cannot fetch BLE Mesh keys; sign in via Mi Home QR scan under Accounts and retry",
+                  transport_disabled: "Cloud Mesh keys synced, but ESPHome Mesh transport is disabled in settings",
+                  no_mesh_keys: "Xiaomi Cloud returned no BLE Mesh keys; verify this account owns paired Mesh devices",
+                };
+            const msg = errMap[reason] || (isZh
               ? "未同步到云端 Mesh 密钥，请先登录小米账号或检查云端权限后重试"
-              : "Mesh keys not ready — sign in to Xiaomi Cloud and try again";
+              : "Mesh keys not ready — sign in to Xiaomi Cloud and try again");
             d.mesh_res = { label: act, tone: "warn", text: msg };
             panel._toast(msg);
           } else if (ch === "passive" && !cCnt) {
+            const countLabel = kCnt || mCnt;
             const msg = isZh
-              ? `已同步 ${kCnt || mCnt} 台 Mesh 密钥，等待代理扫描到 0x1828 节点`
-              : `Synced ${kCnt || mCnt} Mesh keys; waiting for proxy 0x1828 bearer`;
+              ? (countLabel ? `已同步 ${countLabel} 台 Mesh 密钥，等待代理扫描到 0x1828 节点` : "已同步云端 Mesh 家族密钥，等待代理扫描到 0x1828 节点")
+              : (countLabel ? `Synced ${countLabel} Mesh keys; waiting for proxy 0x1828 bearer` : "Synced family Mesh keys; waiting for proxy 0x1828 bearer");
             d.mesh_res = { label: act, tone: "warn", text: msg };
             panel._toast(msg);
           } else {
+            const countLabel = kCnt || mCnt;
             const msg = isZh
-              ? `已同步 ${kCnt || mCnt} 台 Mesh 密钥 · 通道 ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}`
-              : `Synced ${kCnt || mCnt} Mesh keys · channel ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}`;
+              ? (countLabel ? `已同步 ${countLabel} 台 Mesh 密钥 · 通道 ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}` : `已同步云端 Mesh 家族密钥 · 通道 ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}`)
+              : (countLabel ? `Synced ${countLabel} Mesh keys · channel ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}` : `Synced family Mesh keys · channel ${ch}${cCnt ? ` · 0x1828 ×${cCnt}` : ""}`);
             d.mesh_res = { label: act, tone: "ok", text: msg };
             panel._toast(msg);
           }

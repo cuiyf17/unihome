@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from unihome.transports.cloud.api import AuthError, CloudApi, CloudError
+from unihome.transports.cloud.api import AuthError, CloudApi, CloudError, TwoFactorRequired
 from unihome.transports.cloud.legacy import LegacyApi, LegacyAuth
 from unihome.transports.cloud.oauth import OAuthApi, OAuthClient
 
@@ -155,6 +155,11 @@ class LoginManager:
         except asyncio.CancelledError:
             await auth.close()
             raise
+        except TwoFactorRequired as e:
+            flow.state = "error"
+            flow.error = f"{e}: {e.url}"[:300]
+            await auth.close()
+            return
         except (AuthError, CloudError) as e:
             flow.state = "expired" if "expired" in str(e) else "error"
             flow.error = str(e)[:200]

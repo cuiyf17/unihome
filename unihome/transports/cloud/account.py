@@ -286,12 +286,26 @@ class CloudAccount:
                 return retry_key
         return None
 
-    async def _bindkey(self, did: str, warnings: list[str], pdid: int = 0) -> tuple[str, str | None]:
+    async def _bindkey(
+        self,
+        did: str,
+        warnings: list[str],
+        pdid: int = 0,
+        abort_event: asyncio.Event | None = None,
+    ) -> tuple[str, str | None]:
+        if abort_event is not None and abort_event.is_set():
+            return did, None
         async with self._sem:
+            if abort_event is not None and abort_event.is_set():
+                return did, None
             try:
                 return did, await self._call_ble_bindkey(did, pdid=pdid)
             except TransportError as e:
-                warnings.append(f"bindkey {did}: {e}")
+                status = getattr(e, "status", None)
+                if abort_event is not None and (status in (401, 403, 404) or isinstance(e, AuthError)):
+                    abort_event.set()
+                if status not in (403, 404):
+                    warnings.append(f"bindkey {did}: {e}")
                 return did, None
 
     async def sync_account(self, *, bindkey_budget_s: float = 25.0) -> AccountSnapshot:
@@ -405,9 +419,15 @@ class CloudAccount:
                     if self.api.style == "oauth":
                         stop_ble = True
             if not stop_ble and len(ble_devs) > 1:
+                abort_event = asyncio.Event()
                 tasks = [
                     asyncio.create_task(
-                        self._bindkey(d.did, snap.warnings, pdid=_extract_device_pdid(d))
+                        self._bindkey(
+                            d.did,
+                            snap.warnings,
+                            pdid=_extract_device_pdid(d),
+                            abort_event=abort_event,
+                        )
                     )
                     for d in ble_devs[1:]
                 ]

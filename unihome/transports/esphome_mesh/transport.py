@@ -201,6 +201,8 @@ def _encode_get_access(dev: MeshDeviceSpec, siid: int, piid: int) -> tuple[int, 
 
 
 def _parse_key16(val: Any) -> bytes | None:
+    if isinstance(val, Mapping):
+        val = val.get("key") or val.get("net_key") or val.get("app_key") or val.get("dev_key")
     if isinstance(val, (bytes, bytearray)):
         b = bytes(val)
         return b if len(b) == 16 else None
@@ -1489,7 +1491,7 @@ class EspHomeMeshTransport(Transport):
             or self.state.iv_update_in_progress != prev_upd
             or self.state.unicast_address != prev_addr
         )
-        if changed or urgent_changed:
+        if changed or urgent_changed or self.state._dirty:
             if persist and not self.state.seq_corrupted:
                 if urgent_changed:
                     self.state._schedule_urgent_save()

@@ -814,7 +814,7 @@ class BleAdapter:
                     cache[ckey] = convs
             if convs:
                 return decode_convs(convs, data)
-        return decode_object(eid, data)
+        return decode_object(eid, data, model=dev.model or "")
 
     def _publish_objects(self, dev: _Dev, objs: Iterable[Any], rssi: int | None,
                          source: TransportKind | None, *, pdid: int | None = None) -> int:

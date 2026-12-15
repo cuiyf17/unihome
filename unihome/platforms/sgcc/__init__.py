@@ -12,7 +12,7 @@ _EXPORTS = expand_exports({
     ".csg_client": ("CSGApi",),
     ".statistics": ("COST_UNIT", "ENERGY_UNIT", "MEAN_TYPE_NONE", "STAT_SOURCE", "UNIT_CLASS_ENERGY", "UNIT_CLASS_NONE", "active_periods", "build_all_account_statistics", "build_daily_cost_statistics", "build_usage_statistics", "display_tag", "slug_user"),
     ".store": ("SgccStore",),
-    ".tariff": ("FUJIAN_EV_TOU", "FUJIAN_RESIDENT_TOU", "GD_RESIDENT_SUMMER", "GD_RESIDENT_WINTER", "PRESETS", "Tariff", "calibrate", "daily_costs", "day_cost", "day_period_costs", "estimate_month", "flat_tariff", "month_status", "price_table", "select_tariff"),
+    ".tariff": ("FUJIAN_EV_TOU", "FUJIAN_RESIDENT_TOU", "GD_RESIDENT_SUMMER", "GD_RESIDENT_WINTER", "SZ_RESIDENT_SUMMER", "SZ_RESIDENT_WINTER", "PRESETS", "Tariff", "calibrate", "daily_costs", "day_cost", "day_period_costs", "estimate_month", "flat_tariff", "month_status", "price_table", "select_tariff"),
 })
 
 __all__ = sorted(_EXPORTS)

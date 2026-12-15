@@ -377,6 +377,38 @@ class SgccHub:
                 for s, e in _year_spans(since, yesterday):
                     raw_daily.extend(api.daily(acct, s, e))
 
+                charge_detail_fn = getattr(api, "current_month_charge_detail", None)
+                if callable(charge_detail_fn):
+                    try:
+                        detail = charge_detail_fn(acct, yesterday.year, yesterday.month)
+                    except Exception as err:
+                        _LOG.debug("CSG charge detail skipped for %s: %s", uid, err)
+                        detail = None
+                    if isinstance(detail, dict):
+                        daily_chgs = detail.get("daily_charges") or {}
+                        daily_pwrs = detail.get("daily_powers") or {}
+                        seen_days: set[str] = set()
+                        for r in raw_daily:
+                            d_key = str(r.get("day") or "")[:10]
+                            if d_key:
+                                seen_days.add(d_key)
+                                if d_key in daily_chgs:
+                                    r["dayEleCost"] = daily_chgs[d_key]
+                        for d_key, pwr_val in daily_pwrs.items():
+                            if d_key not in seen_days:
+                                raw_daily.append({
+                                    "day": d_key,
+                                    "dayElePq": pwr_val,
+                                    **({"dayEleCost": daily_chgs[d_key]} if d_key in daily_chgs else {}),
+                                })
+                        ladder_meta = {
+                            k: detail[k]
+                            for k in ("month", "tier", "tariff", "remaining_kwh", "total_cost")
+                            if detail.get(k) is not None
+                        }
+                        if any(k in ladder_meta for k in ("tier", "tariff", "total_cost")):
+                            meta["csg_ladder"] = ladder_meta
+
                 upsert_kw: dict[str, Any] = {
                     "meta": meta,
                     "balance": bal,
@@ -672,7 +704,7 @@ class SgccHub:
 
         snap = self._store.account_snapshot(uid)
         tariff = self._get_calibrated_tariff(uid, snap, override)
-        ms = month_status(tariff, snap["daily"], months=snap["months"])
+        ms = month_status(tariff, snap["daily"], months=snap["months"], meta=snap["meta"])
         monthly_history = []
         for m in snap["months"][-24:]:
             mon = m.get("month")

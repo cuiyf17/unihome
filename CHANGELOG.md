@@ -5,6 +5,20 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.11] - 2026-12-15
+
+### Added
+
+- **Model-Aware MiBeacon Lock, Linptech & Battery Decoders**: Added model-aware `decode_object(..., model=...)` dispatch supporting MIoT locks (`0x4A14`/`0x4E14`, `0x4A07`/`0x4E07`, `0x4C15`/`0x5015`, `0x5606`/`0x5A06`/`0x5E06`), Linptech `0x4835` / `0x484F`–`0x4852` / `0x4A1C` / `0x5661`, extended battery & low-battery EIDs, `battery_low`/`lock_position`/`lock_error` in `default_ble_lock_entities()`, and enhanced `gateway_root` `BLELockAction`/`BLELockError` converters.
+
+### Fixed
+
+- **Cloud BLE Mesh Key Sync & QR / STS / Reauth Flow**:
+  - Classified BLE Mesh 2.0 (`pid=21`) devices alongside `pid=16`, unwrapped nested `primary_netkey`/`ctl_appkey`/`dev_key`/`net_keys`/`app_keys`, hex key IDs, `iv_index`, and family-only `__family__` keys with self-healing for pre-existing dict-wrapped records, and surfaced actionable UI status (`oauth_requires_qr` / `no_mesh_keys`) without falsely revoking OAuth sessions.
+  - Hardened `make_qr_fetcher` with standard `User-Agent` and bounded Xiaomi HTTPS 3xx follow (preserving `allow_redirects=False` and rejecting off-domain targets); validated `lp`/STS redirect hosts in `LegacyAuth`, handled `serviceToken`/`yetAnotherServiceToken` across STS hops (skipping `EXPIRED`/`deleted` and preferring `.api.io.mi.com`), sent `cUserId` in `LegacyApi._post_to`, surfaced `notificationUrl` 2FA / terminal QR error codes / HTTP 4xx immediately while retrying `ServerDisconnectedError` & `502`/`503`/`504`, and aborted remaining concurrent `ble_bindkey` calls upon `401`/`403`/`404`.
+- **Shenzhen CSG Tariff & Live Daily-Charge Alignment (#111)**: Separated `csg_09` (Shenzhen) from `csg_03`, added Shenzhen resident summer/winter presets (`0.6628` / `0.7128` / `0.9628` CNY/kWh), anchored live `current_ladder` & daily charges from `charge/queryDayElectricChargeByMPoint`, gated `fit_base_offset()` to non-TOU tariffs, and updated Energy panel selector presets.
+- **ESPHome Native API & Proxy Pool Stability**: Fixed `ExecuteServiceArgument` protobuf field numbers (`bool=1`, `legacy_int=2` + `int_=5` zigzag `sint32`, `float=3` fixed32, `string=4`), matched short `2902`/`0x2902` CCCD UUIDs in `GattCharacteristic.cccd_handle`, converted `_pending_one` to FIFO queues while failing superseded connect/GATT Futures, and avoided proxy disconnects in `EspHomeProxyPool.set_proxies` when only metadata (`room`/`mac`) changes.
+
 ## [0.4.10] - 2026-12-15
 
 ### Fixed

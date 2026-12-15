@@ -57,6 +57,7 @@ ATTR_KEYS: dict[str, str] = {
     "pm25": "pm25",
     "pm10": "pm10",
     "voltage": "voltage",
+    "battery_low": "battery_low",
     "occupancy_close_range": "occupancy_close_range",
     "door_left_open": "door_left_open",
     "tamper": "tamper",
@@ -65,15 +66,17 @@ ATTR_KEYS: dict[str, str] = {
     "lock_action": "lock_action",
     "lock_method": "lock_method",
     "lock_key_id": "lock_key_id",
+    "lock_position": "lock_position",
+    "lock_error": "lock_error",
     "no_one_duration": "no_one_minutes",
     "has_someone_duration": "has_someone_minutes",
 }
 # upstream convention is "on = unlocked"; the virtual spec says "locked"
 INVERTED = {"lock"}
-BINARY_KEYS = {"moisture_leak", "smoke", "gas", "bright", "door_open", "locked", "motion",
+BINARY_KEYS = {"battery_low", "moisture_leak", "smoke", "gas", "bright", "door_open", "locked", "motion",
                "switch", "sleep", "armed", "occupancy_close_range", "door_left_open",
                "tamper", "door_stuck", "knock"}
-BINARY_CLASS = {"moisture_leak": "moisture", "smoke": "smoke", "gas": "gas", "bright": "light",
+BINARY_CLASS = {"battery_low": "battery", "moisture_leak": "moisture", "smoke": "smoke", "gas": "gas", "bright": "light",
                 "door_open": "door", "locked": "lock", "motion": "motion", "switch": "power",
                 "sleep": None, "occupancy_close_range": "occupancy", "door_left_open": "problem",
                 "tamper": "tamper", "door_stuck": "problem", "knock": "vibration"}
@@ -568,6 +571,29 @@ def default_ble_lock_entities() -> list[EntityDesc]:
             "Lock key id",
             PROPS["lock_key_id"][0],
             props={"value": _ref("lock_key_id")},
+        ),
+        EntityDesc(
+            Platform.SENSOR,
+            "lock_position",
+            "Lock position",
+            PROPS["lock_position"][0],
+            props={"value": _ref("lock_position")},
+        ),
+        EntityDesc(
+            Platform.SENSOR,
+            "lock_error",
+            "Lock error",
+            PROPS["lock_error"][0],
+            props={"value": _ref("lock_error")},
+        ),
+        EntityDesc(
+            Platform.BINARY_SENSOR,
+            "battery_low",
+            "Low battery",
+            PROPS["battery_low"][0],
+            props={"value": _ref("battery_low")},
+            device_class="battery",
+            options={"invert": False},
         ),
         EntityDesc(
             Platform.EVENT,

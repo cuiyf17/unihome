@@ -31,6 +31,8 @@ const L = {
     t_ev: "福建充电桩·峰谷",
     t_gd_s: "广东居民·夏季(5-10月)",
     t_gd_w: "广东居民·非夏季(11-4月)",
+    t_sz_s: "深圳居民·夏季(5-10月)",
+    t_sz_w: "深圳居民·非夏季(11-4月)",
     t_zj: "浙江居民·峰谷阶梯(年)",
     t_js: "江苏居民·峰谷阶梯(年)",
     t_sh: "上海居民·峰谷阶梯(年)",
@@ -97,6 +99,8 @@ const L = {
     t_ev: "Fujian EV Charger TOU",
     t_gd_s: "Guangdong Summer (May-Oct)",
     t_gd_w: "Guangdong Non-Summer (Nov-Apr)",
+    t_sz_s: "Shenzhen Summer (May-Oct)",
+    t_sz_w: "Shenzhen Non-Summer (Nov-Apr)",
     t_zj: "Zhejiang Resident Tier+TOU",
     t_js: "Jiangsu Resident Tier+TOU",
     t_sh: "Shanghai Resident Tier+TOU",
@@ -180,6 +184,8 @@ const TARIFF_ZH = {
   fj_ev_tou: "福建充电桩·峰谷",
   gd_resident_summer: "广东居民·夏季(5-10月)",
   gd_resident_winter: "广东居民·非夏季(11-4月)",
+  sz_resident_summer: "深圳居民·夏季(5-10月)",
+  sz_resident_winter: "深圳居民·非夏季(11-4月)",
   zj_resident_tou: "浙江居民阶梯·峰谷(年)",
   js_resident_tou: "江苏居民阶梯·峰谷(年)",
   sh_resident_tou: "上海居民阶梯·峰谷(年)",
@@ -244,14 +250,17 @@ function acctTokens(a) {
 }
 
 const CSG_TARIFFS = [
-  ["", "t_auto"], ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
+  ["", "t_auto"], ["sz_resident_summer", "t_sz_s"], ["sz_resident_winter", "t_sz_w"],
+  ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
   ["fj_resident_tou", "t_res"], ["fj_ev_tou", "t_ev"],
 ];
 const SGCC_TARIFFS = [
   ["", "t_auto"], ["zj_resident_tou", "t_zj"], ["js_resident_tou", "t_js"], ["sh_resident_tou", "t_sh"],
   ["bj_resident_tou", "t_bj"], ["sd_resident_tou", "t_sd"], ["ah_resident_tou", "t_ah"], ["hb_resident_tou", "t_hb"],
   ["hn_resident_tou", "t_hn"], ["sc_resident_tou", "t_sc"], ["he_resident_tou", "t_he"], ["ha_resident_tou", "t_ha"],
-  ["fj_resident_tou", "t_res"], ["fj_ev_tou", "t_ev"], ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
+  ["fj_resident_tou", "t_res"], ["fj_ev_tou", "t_ev"],
+  ["sz_resident_summer", "t_sz_s"], ["sz_resident_winter", "t_sz_w"],
+  ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
 ];
 
 const _candCache = new WeakMap();

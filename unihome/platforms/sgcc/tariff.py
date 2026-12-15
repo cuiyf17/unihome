@@ -88,6 +88,24 @@ GD_RESIDENT_WINTER = Tariff(
     source="广东居民阶梯电价(非夏季)",
 )
 
+SZ_RESIDENT_SUMMER = Tariff(
+    key="sz_resident_summer",
+    name="深圳居民阶梯·夏季(5-10月)",
+    tier_limits=(260.0, 600.0),
+    tier_prices=(0.6628, 0.7128, 0.9628),
+    adjust={},
+    source="深圳居民阶梯电价(夏季)",
+)
+
+SZ_RESIDENT_WINTER = Tariff(
+    key="sz_resident_winter",
+    name="深圳居民阶梯·非夏季(11-4月)",
+    tier_limits=(200.0, 400.0),
+    tier_prices=(0.6628, 0.7128, 0.9628),
+    adjust={},
+    source="深圳居民阶梯电价(非夏季)",
+)
+
 ZJ_RESIDENT_TOU = Tariff(
     key="zj_resident_tou",
     name="浙江居民阶梯·峰谷(年)",
@@ -201,6 +219,8 @@ _ALL_PRESETS: tuple[Tariff, ...] = (
     FUJIAN_EV_TOU,
     GD_RESIDENT_SUMMER,
     GD_RESIDENT_WINTER,
+    SZ_RESIDENT_SUMMER,
+    SZ_RESIDENT_WINTER,
     ZJ_RESIDENT_TOU,
     JS_RESIDENT_TOU,
     SH_RESIDENT_TOU,
@@ -256,6 +276,58 @@ def flat_tariff(price: float, source: str) -> Tariff:
     )
 
 
+def _latest_month_num(months: list[dict[str, Any]], daily: list[dict[str, Any]] | None) -> int:
+    cands = [str(r.get("date") or "")[:7] for r in (daily or ()) if r.get("date")]
+    cands.extend(str(m.get("month") or "")[:7] for m in months if m.get("month"))
+    latest = max((c for c in cands if len(c) == 7 and c[5:7].isdigit()), default="")
+    if latest:
+        mon = int(latest[5:7])
+        if 1 <= mon <= 12:
+            return mon
+    return dt.date.today().month
+
+
+def _anchor_csg_tariff(
+    base: Tariff | None,
+    ladder: Any,
+    *,
+    is_summer: bool,
+) -> Tariff | None:
+    if not isinstance(ladder, dict):
+        return base
+    raw_p = ladder.get("tariff")
+    if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)) or float(raw_p) <= 0:
+        return base
+    live_p = round(float(raw_p), 4)
+    raw_t = ladder.get("tier")
+    tier = int(raw_t) if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t in (1, 2, 3) else None
+    step_off = (0.0, 0.05, 0.30)[tier - 1] if tier is not None else 0.0
+    p1 = round(live_p - step_off, 4)
+    if p1 <= 0.05:
+        return flat_tariff(live_p, "南方电网实时电价") if base is None else base
+    prices = (p1, round(p1 + 0.05, 4), round(p1 + 0.30, 4))
+    if base is not None:
+        return Tariff(
+            base.key,
+            base.name,
+            base.tier_limits,
+            prices,
+            dict(base.adjust),
+            "南方电网实时阶梯电价",
+            annual=base.annual,
+        )
+    if tier is None:
+        return flat_tariff(live_p, "南方电网实时电价")
+    return Tariff(
+        key="csg_live_ladder",
+        name="南方电网居民阶梯(实时)",
+        tier_limits=(260.0, 600.0) if is_summer else (200.0, 400.0),
+        tier_prices=prices,
+        adjust={},
+        source="南方电网实时阶梯电价",
+    )
+
+
 def select_tariff(
     meta: dict[str, Any],
     months: list[dict[str, Any]],
@@ -269,15 +341,24 @@ def select_tariff(
     province = str(meta.get("province") or "")
     sort_code = str(meta.get("sort_code") or "")
     org_name = str(meta.get("org_name") or "")
+    ladder = meta.get("csg_ladder")
     if province.startswith("35"):
         return FUJIAN_EV_TOU if sort_code == "02" else FUJIAN_RESIDENT_TOU
-    if province.startswith(("csg_03", "csg_09")):
-        mnum = dt.date.today().month
-        if months:
-            latest = max((str(m.get("month") or "") for m in months), default="")
-            if len(latest) >= 2 and latest[-2:].isdigit() and 1 <= int(latest[-2:]) <= 12:
-                mnum = int(latest[-2:])
-        return GD_RESIDENT_SUMMER if 5 <= mnum <= 10 else GD_RESIDENT_WINTER
+    if province.startswith(("csg_09",)) or "深圳" in org_name:
+        mnum = _latest_month_num(months, daily)
+        is_summer = 5 <= mnum <= 10
+        preset = SZ_RESIDENT_SUMMER if is_summer else SZ_RESIDENT_WINTER
+        return _anchor_csg_tariff(preset, ladder, is_summer=is_summer) or preset
+    if province.startswith("csg_03"):
+        mnum = _latest_month_num(months, daily)
+        is_summer = 5 <= mnum <= 10
+        preset = GD_RESIDENT_SUMMER if is_summer else GD_RESIDENT_WINTER
+        return _anchor_csg_tariff(preset, ladder, is_summer=is_summer) or preset
+    if province.startswith("csg_") or "南方电网" in org_name:
+        mnum = _latest_month_num(months, daily)
+        anchored = _anchor_csg_tariff(None, ladder, is_summer=(5 <= mnum <= 10))
+        if anchored is not None:
+            return anchored
     for prefix, preset in _PROVINCE_TARIFFS.items():
         if province.startswith(prefix):
             return preset
@@ -518,6 +599,46 @@ def fit_peak_valley(
     )
 
 
+def fit_base_offset(
+    tariff: Tariff,
+    daily_by_month: dict[str, list[dict[str, Any]]],
+    bills: dict[str, dict[str, Any]],
+    months: list[str],
+) -> Tariff | None:
+    """Adjust tiered base prices by uniform per-kWh residual for non-TOU tariffs."""
+    if not months or not tariff.tier_prices:
+        return None
+    sum_diff = 0.0
+    sum_kwh = 0.0
+    for month in months:
+        rows = daily_by_month[month]
+        kwh = float(bills[month]["total_usage"])
+        if kwh <= 0:
+            continue
+        _, scaled = _scale_month_rows(rows, kwh)
+        base_kwh = _year_base_kwh(tariff, month, daily_by_month, bills)
+        est = sum(d["cost"] for d in estimate_month(tariff, scaled, base_kwh=base_kwh))
+        sum_diff += float(bills[month]["total_charge"]) - est
+        sum_kwh += kwh
+    if sum_kwh <= 0:
+        return None
+    delta = round(sum_diff / sum_kwh, 4)
+    if abs(delta) < 0.0001 or abs(delta) > 0.5:
+        return None
+    new_prices = tuple(round(p + delta, 4) for p in tariff.tier_prices)
+    if any(p <= 0.05 for p in new_prices):
+        return None
+    return Tariff(
+        tariff.key,
+        tariff.name,
+        tariff.tier_limits,
+        new_prices,
+        dict(tariff.adjust),
+        f"按 {months[0]}~{months[-1]} 账单校准",
+        annual=tariff.annual,
+    )
+
+
 def calibrate(
     tariff: Tariff,
     daily: list[dict[str, Any]],
@@ -534,13 +655,23 @@ def calibrate(
     worst = max(abs(v) for v in res.values())
     report.update({"residuals": res, "max_residual": worst})
     if worst > 2.0 and tariff.key != "flat":
+        best_tariff, best_res, best_worst = tariff, res, worst
         fitted = fit_peak_valley(tariff, by_month, bills, good)
         if fitted is not None:
             res2 = residuals(fitted, by_month, bills, good)
             worst2 = max(abs(v) for v in res2.values())
-            if worst2 < worst:
-                report.update({"residuals": res2, "max_residual": worst2, "source": fitted.source})
-                return fitted, report
+            if worst2 < best_worst:
+                best_tariff, best_res, best_worst = fitted, res2, worst2
+        if best_worst > 2.0 and not any(best_tariff.adjust.values()):
+            fitted_off = fit_base_offset(best_tariff, by_month, bills, good)
+            if fitted_off is not None:
+                res3 = residuals(fitted_off, by_month, bills, good)
+                worst3 = max(abs(v) for v in res3.values())
+                if worst3 < best_worst:
+                    best_tariff, best_res, best_worst = fitted_off, res3, worst3
+        if best_tariff is not tariff:
+            report.update({"residuals": best_res, "max_residual": best_worst, "source": best_tariff.source})
+            return best_tariff, report
     return tariff, report
 
 
@@ -582,9 +713,15 @@ def daily_costs(
         est = estimate_month(tariff, rows, base_kwh=_year_base_kwh(tariff, month, by_month, bills))
         total = sum(d["cost"] for d in est)
         if charge is None:
-            for d in est:
-                c = round(d["cost"], 4)
-                out.append({"date": d["date"], "cost": c, "estimated": True, "periods": _periods_to(d["periods"], c)})
+            sorted_rows = sorted(rows, key=lambda r: r["date"])
+            for r, d in zip(sorted_rows, est, strict=True):
+                raw_c = r.get("charge")
+                if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) and float(raw_c) >= 0:
+                    c = round(float(raw_c), 4)
+                    out.append({"date": d["date"], "cost": c, "estimated": False, "periods": _periods_to(d["periods"], c)})
+                else:
+                    c = round(d["cost"], 4)
+                    out.append({"date": d["date"], "cost": c, "estimated": True, "periods": _periods_to(d["periods"], c)})
             continue
         if total > 0:
             factor = charge / total
@@ -606,21 +743,52 @@ def month_status(
     daily: list[dict[str, Any]],
     today: dt.date | None = None,
     months: list[dict[str, Any]] | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     today = today or dt.date.today()
     month = today.strftime("%Y-%m")
     by_month = group_by_month(daily)
     rows = by_month.get(month) or []
+    sorted_rows = sorted(rows, key=lambda r: r["date"])
     bills = {m["month"]: m for m in (months or ()) if m.get("month")}
     base_kwh = _year_base_kwh(tariff, month, by_month, bills)
-    est = estimate_month(tariff, rows, base_kwh=base_kwh)
+    est = estimate_month(tariff, sorted_rows, base_kwh=base_kwh)
     usage = sum(d["usage"] for d in est)
-    cost = sum(d["cost"] for d in est)
+    row_costs = [
+        float(r["charge"])
+        if isinstance(r.get("charge"), (int, float)) and not isinstance(r.get("charge"), bool) and float(r["charge"]) >= 0
+        else d["cost"]
+        for r, d in zip(sorted_rows, est, strict=True)
+    ]
+    cost = sum(row_costs)
     cum_usage = base_kwh + usage
-    period_usage = {p: sum(float(r.get(PERIOD_FIELDS[p]) or 0.0) for r in rows) for p in PERIODS}
+    period_usage = {p: sum(float(r.get(PERIOD_FIELDS[p]) or 0.0) for r in sorted_rows) for p in PERIODS}
     period_cost = {p: sum(d["periods"].get(p, 0.0) for d in est) for p in PERIODS}
     tier = tariff.tier_of(cum_usage)
     limit = tariff.tier_limits[tier] if tier < len(tariff.tier_limits) else None
+    to_next_tier = round(limit - cum_usage, 2) if limit is not None else None
+    price_periods = ("peak", "flat", "valley", "tip") if tariff.adjust else ("flat",)
+    prices = {PERIOD_NAMES[p]: tariff.price(tier, p) for p in price_periods}
+
+    ladder = meta.get("csg_ladder") if isinstance(meta, dict) else None
+    if isinstance(ladder, dict) and (not ladder.get("month") or str(ladder.get("month")) == month):
+        raw_tc = ladder.get("total_cost")
+        if isinstance(raw_tc, (int, float)) and not isinstance(raw_tc, bool) and float(raw_tc) >= 0:
+            cost = float(raw_tc)
+        raw_tier = ladder.get("tier")
+        if isinstance(raw_tier, int) and not isinstance(raw_tier, bool) and raw_tier in (1, 2, 3):
+            tier = raw_tier - 1
+            limit = tariff.tier_limits[tier] if tier < len(tariff.tier_limits) else None
+            prices = {PERIOD_NAMES[p]: tariff.price(tier, p) for p in price_periods}
+            to_next_tier = round(limit - cum_usage, 2) if limit is not None else None
+        raw_rem = ladder.get("remaining_kwh")
+        if isinstance(raw_rem, (int, float)) and not isinstance(raw_rem, bool) and float(raw_rem) >= 0:
+            to_next_tier = round(float(raw_rem), 2)
+        raw_tf = ladder.get("tariff")
+        if isinstance(raw_tf, (int, float)) and not isinstance(raw_tf, bool) and float(raw_tf) > 0:
+            if not tariff.adjust:
+                prices[PERIOD_NAMES["flat"]] = round(float(raw_tf), 4)
+
     days_in_month = calendar.monthrange(today.year, today.month)[1]
     last_date = est[-1]["date"] if est else None
     try:
@@ -628,8 +796,8 @@ def month_status(
     except ValueError:
         days_covered = 0
     projected_usage = usage / days_covered * days_in_month if days_covered else 0.0
-    if rows and usage > 0:
-        share = {p: sum(float(r.get(PERIOD_FIELDS[p]) or 0.0) for r in rows) / usage for p in PERIODS}
+    if sorted_rows and usage > 0:
+        share = {p: sum(float(r.get(PERIOD_FIELDS[p]) or 0.0) for r in sorted_rows) / usage for p in PERIODS}
     else:
         share = dict.fromkeys(PERIODS, 0.0)
     projected_cost = (
@@ -637,22 +805,21 @@ def month_status(
         + sum(projected_usage * share[p] * tariff.adj(p) for p in PERIODS)
         + projected_usage * max(0.0, 1.0 - sum(share.values())) * tariff.adj("flat")
     )
-    price_periods = ("peak", "flat", "valley", "tip") if tariff.adjust else ("flat",)
     return {
         "month": month,
         "usage": round(usage, 2),
         "cost": round(cost, 2),
         "avg_price": round(cost / usage, 4) if usage else None,
         "tier": tier,
-        "tier_name": TIER_NAMES[tier] if tariff.tier_limits else "不分档",
+        "tier_name": TIER_NAMES[tier] if tariff.tier_limits or (isinstance(ladder, dict) and ladder.get("tier") in (1, 2, 3)) else "不分档",
         "tier_limit": limit,
-        "to_next_tier": round(limit - cum_usage, 2) if limit is not None else None,
+        "to_next_tier": to_next_tier,
         "annual_tier": tariff.annual,
         "year_usage": round(cum_usage, 2) if tariff.annual else None,
         "days_covered": days_covered,
         "projected_usage": round(projected_usage, 1),
         "projected_cost": round(projected_cost, 2),
-        "prices": {PERIOD_NAMES[p]: tariff.price(tier, p) for p in price_periods},
+        "prices": prices,
         "period_usage": {k: round(v, 2) for k, v in period_usage.items()},
         "period_cost": {k: round(v, 2) for k, v in period_cost.items()},
         "tariff": tariff.name,

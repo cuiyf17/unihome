@@ -54,6 +54,7 @@ PROPS: dict[str, tuple[int, int]] = {
     "pm10": (2, 11),
     "battery": (3, 1),
     "voltage": (3, 2),
+    "battery_low": (3, 3),
     "door_open": (4, 1),
     "motion": (4, 2),
     "moisture_leak": (4, 3),
@@ -81,6 +82,8 @@ PROPS: dict[str, tuple[int, int]] = {
     "no_one_minutes": (5, 10),
     "has_someone_minutes": (5, 11),
     "occupancy_close_range_mask": (5, 12),
+    "lock_position": (5, 13),
+    "lock_error": (5, 14),
 }
 
 EVENTS: dict[str, tuple[int, int]] = {
@@ -102,6 +105,71 @@ FINGERPRINT_RESULTS = {
     4: "insufficient_area", 5: "skin_too_dry", 6: "skin_too_wet",
 }
 DOOR_ALERTS = {3: "knock", 4: "pry", 5: "stuck"}
+_MIOT_TS_MIN = 1_500_000_000
+_MIOT_TS_MAX = 2_500_000_000
+_MIOT_LOCK_POSITIONS = {1: "indoor", 2: "outdoor", 3: "unknown"}
+_MIOT_LOCK_STD_ACTIONS = {
+    1: "lock", 2: "unlock", 3: "lock_outside", 4: "lock_inside",
+    5: "release_lock_inside", 6: "child_lock_on", 7: "child_lock_off",
+    8: "away_mode_on", 9: "away_mode_off", 10: "add_key",
+    11: "delete_key", 12: "add_key", 13: "delete_key", 14: "cancel_share",
+}
+_MIOT_LOCK_V2_ACTIONS = {
+    1: "lock", 2: "unlock", 3: "lock_inside", 4: "release_lock_inside",
+    5: "child_lock_on", 6: "child_lock_off", 7: "away_mode_on",
+    8: "away_mode_off", 9: "close_door", 10: "child_and_inside_lock_on",
+    11: "child_and_inside_lock_off",
+}
+_MIOT_LOCK_4CS_ACTIONS = {2: "unlock", 7: "away_mode_on", 8: "away_mode_off"}
+_MIOT_LOCK_STD_METHODS = {
+    1: "mobile", 2: "fingerprint", 3: "password", 4: "nfc", 5: "face",
+    6: "finger_vein", 7: "palm_print", 8: "key", 9: "one_time_password",
+    10: "periodic_password", 11: "homekit", 12: "coerce",
+    13: "two_step_verification", 14: "turntable", 15: "manual", 16: "auto", 20: "member",
+}
+_MIOT_LOCK_V2_METHODS = {
+    1: "mobile", 2: "fingerprint", 3: "password", 4: "nfc", 5: "key",
+    6: "one_time_password", 7: "periodic_password", 8: "coerce",
+    9: "button_unlock_inside", 11: "face", 12: "palm_print", 13: "remote",
+}
+_MIOT_LOCK_4CS_METHODS = {
+    1: "mobile", 2: "fingerprint", 3: "password", 4: "nfc",
+    7: "one_time_password", 8: "periodic_password", 9: "coerce",
+    11: "manual", 15: "remote", 16: "wechat", 18: "temp_passcode",
+}
+_MIOT_LOCK_STD_ERRORS = {
+    1: "frequent_unlock_failed", 2: "frequent_password_failed", 3: "frequent_fingerprint_failed",
+    4: "frequent_nfc_failed", 5: "frequent_face_failed", 6: "frequent_palmprint_failed",
+    7: "frequent_finger_vein_failed", 8: "frequent_key_failed", 9: "lock_damaged",
+    10: "lock_failed", 11: "unlock_inside_after_away", 12: "lock_reset",
+    13: "keyhole_foreign_object", 14: "key_not_removed", 15: "fingerprint_sensor_error",
+    16: "mechanical_failure", 17: "lock_sensor_failure", 18: "battery_overheat",
+    19: "battery_low", 20: "battery_depleted", 21: "camera_battery_low",
+    22: "camera_battery_depleted", 23: "door_left_open", 24: "door_ajar", 25: "door_forced_open",
+    26: "small_battery_depleted", 27: "small_battery_depleted_large_low",
+    28: "large_battery_depleted", 29: "large_battery_depleted_small_low",
+    30: "large_battery_removed", 31: "large_battery_installed",
+    32: "small_battery_removed", 33: "small_battery_installed",
+    34: "battery_low_cat_eye_suspended", 35: "ultrasonic_sensitivity_decreased",
+}
+_MIOT_LOCK_V2_ERRORS = {
+    1: "frequent_unlock_failed", 2: "lock_damaged", 3: "lock_reset",
+    4: "battery_low", 5: "battery_depleted", 6: "unlock_inside_after_away",
+    7: "door_ajar", 9: "door_left_open", 10: "door_closed_after_ajar",
+    11: "door_not_closed", 12: "unlock_exception", 13: "battery_overheat",
+    14: "camera_battery_low", 15: "camera_battery_depleted", 16: "lithium_battery_overheat",
+    19: "lithium_battery_removed", 20: "aa_battery_removed",
+    21: "lithium_battery_installed", 22: "aa_battery_installed", 23: "lithium_battery_temp_normal",
+}
+_MIOT_LOCK_OMS_ERRORS = {
+    **_MIOT_LOCK_STD_ERRORS,
+    23: "door_ajar", 24: "door_left_open", 25: "unlock_inside_after_away",
+}
+_ES5B_CUSTOM_EVENTS = {
+    0: "device_reset", 1: "off_light_leave", 2: "off_light_leave_exit",
+    3: "off_light_sleep", 4: "off_light_sleep_exit", 5: "radar_noise_minor",
+    6: "radar_noise_critical", 7: "radar_noise_normal", 8: "radar_noise_error",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +229,7 @@ _BOOL_KEYS: dict[int, str] = {
 _BOOL_READINGS: dict[str, tuple[Reading, Reading]] = {
     k: (Reading(k, False, "prop"), Reading(k, True, "prop"))
     for k in (
-        "switch", "moisture_leak", "smoke", "gas", "bright", "motion",
+        "battery_low", "switch", "moisture_leak", "smoke", "gas", "bright", "motion",
         "occupancy_close_range", "door_open", "door_left_open", "door_stuck",
         "tamper", "knock", "locked", "armed",
     )
@@ -169,6 +237,7 @@ _BOOL_READINGS: dict[str, tuple[Reading, Reading]] = {
 _BOOL_READINGS_BY_EID: dict[int, tuple[Reading, Reading]] = {
     eid: _BOOL_READINGS[key] for eid, key in _BOOL_KEYS.items()
 }
+_R_BAT_LOW_F, _R_BAT_LOW_T = _BOOL_READINGS["battery_low"]
 _R_SWITCH_F, _R_SWITCH_T = _BOOL_READINGS["switch"]
 _R_MOTION_F, _R_MOTION_T = _BOOL_READINGS["motion"]
 _R_DOOR_OPEN_F, _R_DOOR_OPEN_T = _BOOL_READINGS["door_open"]
@@ -340,22 +409,40 @@ def _dec_motion_off(eid: int, d: bytes, n: int) -> list[Reading]:
     return [_R_MOTION_F]
 
 
+def _unpack_uint_le_strict(d: bytes, n: int) -> int | None:
+    if n == 4:
+        return _U32_LE.unpack_from(d, 0)[0]
+    if n == 2:
+        return _U16_LE.unpack_from(d, 0)[0]
+    if n == 1:
+        return d[0]
+    return None
+
+
 def _dec_no_one_min(eid: int, d: bytes, n: int) -> list[Reading]:
-    if n < 1:
+    mins = _unpack_uint_le_strict(d, n)
+    if mins is None or mins > 100_000:
         return []
-    mins = d[0]
     if mins > 0:
         return [Reading("no_one_minutes", mins, "prop"), _R_MOTION_F]
     return [Reading("no_one_minutes", 0, "prop")]
 
 
 def _dec_has_someone_min(eid: int, d: bytes, n: int) -> list[Reading]:
-    if n < 1:
+    mins = _unpack_uint_le_strict(d, n)
+    if mins is None or mins > 100_000:
         return []
-    mins = d[0]
     if mins > 0:
         return [Reading("has_someone_minutes", mins, "prop"), _R_MOTION_T]
     return [Reading("has_someone_minutes", 0, "prop")]
+
+
+def _dec_no_motion_minutes(eid: int, d: bytes, n: int) -> list[Reading]:
+    """Decode `0x4835` (2.p.1053 custom-no-motion-time in minutes, Linptech HS1BB2)."""
+    mins = _unpack_uint_le_strict(d, n)
+    if mins is None or mins > 100_000:
+        return []
+    return [Reading("no_motion_seconds", mins * 60, "prop"), _R_MOTION_F if mins > 0 else _R_MOTION_T]
 
 
 def _dec_occ_close_5412(eid: int, d: bytes, n: int) -> list[Reading]:
@@ -538,6 +625,232 @@ def _dec_button_nibble(eid: int, d: bytes, n: int) -> list[Reading]:
     ]
 
 
+def _dec_battery_low(eid: int, d: bytes, n: int) -> list[Reading]:
+    del eid, d, n
+    return [_R_BAT_LOW_T]
+
+
+def _dec_device_reset(eid: int, d: bytes, n: int) -> list[Reading]:
+    del eid, d, n
+    return [Reading("action", {"action": "device_reset"}, "event")]
+
+
+def _dec_es5b_custom_event(eid: int, d: bytes, n: int) -> list[Reading]:
+    del eid
+    if n < 1:
+        return []
+    code = d[0]
+    return [Reading("action", {"action": _ES5B_CUSTOM_EVENTS.get(code, f"custom_event_{code}")}, "event")]
+
+
+def _dec_miot_doorbell(eid: int, d: bytes, n: int) -> list[Reading]:
+    del eid, d, n
+    return [Reading("action", {"action": "doorbell"}, "event")]
+
+
+def _is_xiaomi_v2_lock_model(model: str) -> bool:
+    m = model.strip().lower()
+    return m.startswith("xiaomi.lock.") and not m.startswith("xiaomi.lock.4cs")
+
+
+def _is_loock_lock_model(model: str) -> bool:
+    return model.strip().lower().startswith("loock.lock.")
+
+
+def _emit_miot_lock_readings(
+    action: int,
+    method: int,
+    position: int,
+    op_id: int,
+    ts: int,
+    *,
+    schema: str,
+) -> list[Reading]:
+    pos_name = _MIOT_LOCK_POSITIONS.get(position)
+    if schema == "v2":
+        act_tbl, method_tbl = _MIOT_LOCK_V2_ACTIONS, _MIOT_LOCK_V2_METHODS
+        lock_actions, away_pair = (1, 3), (7, 8)
+    elif schema == "4cs":
+        act_tbl, method_tbl = _MIOT_LOCK_4CS_ACTIONS, _MIOT_LOCK_4CS_METHODS
+        lock_actions, away_pair = (1, 3, 4), (7, 8)
+    else:
+        act_tbl, method_tbl = _MIOT_LOCK_STD_ACTIONS, _MIOT_LOCK_STD_METHODS
+        lock_actions, away_pair = (1, 3, 4), (8, 9)
+
+    act_name = act_tbl.get(action)
+    if action == 2:
+        if pos_name == "outdoor":
+            act_name = "unlock_outside"
+        elif pos_name == "indoor":
+            act_name = "unlock_inside"
+    method_name = method_tbl.get(method)
+
+    ev_args: dict[str, Any] = {
+        "action": act_name if act_name is not None else str(action),
+        "method": method_name if method_name is not None else f"method_{method}",
+        "key_id": _key_id_from_int(op_id),
+        "device_time": ts,
+    }
+    if pos_name is not None:
+        ev_args["position"] = pos_name
+    out: list[Reading] = [Reading("lock", ev_args, "event")]
+    if pos_name is not None:
+        out.append(Reading("lock_position", pos_name, "prop"))
+    if action == 2:
+        out.append(_R_LOCKED_F)
+    elif action in lock_actions:
+        out.append(_R_LOCKED_T)
+    if action == away_pair[0]:
+        out.append(_R_ARMED_T)
+    elif action == away_pair[1]:
+        out.append(_R_ARMED_F)
+    return out
+
+
+def _dec_miot_lock_event(eid: int, d: bytes, n: int, *, model: str = "") -> list[Reading]:
+    del eid
+    if n < 9:
+        return []
+    m_low = model.strip().lower()
+    schema_b = "4cs" if m_low.startswith("xiaomi.lock.4cs") else "std"
+    act_b = _MIOT_LOCK_4CS_ACTIONS if schema_b == "4cs" else _MIOT_LOCK_STD_ACTIONS
+    method_b = _MIOT_LOCK_4CS_METHODS if schema_b == "4cs" else _MIOT_LOCK_STD_METHODS
+
+    cand_a = (_U32_LE.unpack_from(d, 2)[0], d[6], d[7], d[8], _U16_LE.unpack_from(d, 0)[0], "std", _MIOT_LOCK_STD_ACTIONS, _MIOT_LOCK_STD_METHODS)
+    cand_c = (_U32_LE.unpack_from(d, 3)[0], d[8], d[0], d[7], _U16_LE.unpack_from(d, 1)[0], "v2", _MIOT_LOCK_V2_ACTIONS, _MIOT_LOCK_V2_METHODS)
+    cand_b = (_U32_LE.unpack_from(d, 5)[0], d[2], d[1], d[0], _U16_LE.unpack_from(d, 3)[0], schema_b, act_b, method_b)
+
+    if _is_xiaomi_v2_lock_model(m_low):
+        ordered = (cand_c, cand_a, cand_b)
+    elif _is_loock_lock_model(m_low) or m_low.startswith("xiaomi.lock.4cs"):
+        ordered = (cand_b, cand_a, cand_c)
+    else:
+        ordered = (cand_a, cand_c, cand_b)
+
+    scored = [
+        (
+            _MIOT_TS_MIN <= ts <= _MIOT_TS_MAX,
+            action in act_tbl and method in method_tbl and pos in _MIOT_LOCK_POSITIONS,
+            action,
+            method,
+            pos,
+            op_id,
+            ts,
+            schema,
+        )
+        for ts, action, method, pos, op_id, schema, act_tbl, method_tbl in ordered
+    ]
+    for need_ts, need_enums in ((True, True), (True, False), (False, True)):
+        for ts_ok, enums_ok, action, method, pos, op_id, ts, schema in scored:
+            if (not need_ts or ts_ok) and (not need_enums or enums_ok):
+                return _emit_miot_lock_readings(action, method, pos, op_id, ts, schema=schema)
+    return []
+
+
+def _dec_miot_lock_event_3(eid: int, d: bytes, n: int, *, model: str = "") -> list[Reading]:
+    if n < 9:
+        return []
+    ts_d = _U32_LE.unpack_from(d, 5)[0]
+    if (
+        _MIOT_TS_MIN <= ts_d <= _MIOT_TS_MAX
+        and d[2] in _MIOT_LOCK_STD_METHODS
+        and d[3] in _MIOT_LOCK_STD_ACTIONS
+        and d[4] in _MIOT_LOCK_POSITIONS
+    ):
+        op_id = _U16_LE.unpack_from(d, 0)[0]
+        return _emit_miot_lock_readings(d[3], d[2], d[4], op_id, ts_d, schema="std")
+    return _dec_miot_lock_event(eid, d, n, model=model)
+
+
+def _dec_miot_lock_exception(
+    eid: int,
+    d: bytes,
+    n: int,
+    *,
+    model: str = "",
+    is_service_3: bool = False,
+) -> list[Reading]:
+    del eid
+    if n < 5:
+        return []
+    ts_after = _U32_LE.unpack_from(d, 1)[0]
+    ts_before = _U32_LE.unpack_from(d, 0)[0]
+    is_v2 = (not is_service_3) and _is_xiaomi_v2_lock_model(model)
+
+    if _MIOT_TS_MIN <= ts_after <= _MIOT_TS_MAX:
+        err_id, layout = d[0], "bi"
+    elif _MIOT_TS_MIN <= ts_before <= _MIOT_TS_MAX:
+        err_id, layout = d[4], "ib"
+    else:
+        cand_table = _MIOT_LOCK_V2_ERRORS if is_v2 else _MIOT_LOCK_STD_ERRORS
+        prefer_bi = is_v2 or is_service_3
+        bi_ok = d[0] in cand_table
+        ib_ok = d[4] in _MIOT_LOCK_STD_ERRORS
+        if prefer_bi and bi_ok:
+            err_id, layout = d[0], "bi"
+        elif ib_ok and not bi_ok:
+            err_id, layout = d[4], "ib"
+        elif bi_ok and not ib_ok:
+            err_id, layout = d[0], "bi"
+        elif ib_ok:
+            err_id, layout = d[4], "ib"
+        else:
+            return []
+
+    if is_service_3:
+        err_table = _MIOT_LOCK_OMS_ERRORS
+        tamper_ids, bat_ids, left_open_ids, ajar_ids, closed_ajar_ids = (9,), (19, 20), (24,), (23,), ()
+    elif layout == "bi" and is_v2:
+        err_table = _MIOT_LOCK_V2_ERRORS
+        tamper_ids, bat_ids, left_open_ids, ajar_ids, closed_ajar_ids = (2,), (4, 5, 14, 15), (9,), (7, 11), (10,)
+    else:
+        err_table = _MIOT_LOCK_STD_ERRORS
+        tamper_ids = (9, 25)
+        bat_ids = (19, 20, 21, 22, 26, 27, 28, 29, 34)
+        left_open_ids, ajar_ids, closed_ajar_ids = (23,), (24,), ()
+
+    err_name = err_table.get(err_id, f"error_{err_id}")
+    out: list[Reading] = [
+        Reading("lock_error", err_name, "prop"),
+        Reading("action", {"action": err_name}, "event"),
+    ]
+    if err_id in tamper_ids:
+        out.append(_R_TAMPER_T)
+    elif err_id in bat_ids:
+        out.append(_R_BAT_LOW_T)
+    elif err_id in left_open_ids:
+        out.extend((_R_DOOR_OPEN_T, _R_DOOR_LEFT_T))
+    elif err_id in ajar_ids:
+        out.extend((_R_DOOR_OPEN_T, _R_DOOR_STUCK_T))
+    elif err_id in closed_ajar_ids:
+        out.extend((_R_DOOR_OPEN_F, _R_DOOR_STUCK_F))
+    return out
+
+
+def _dec_miot_lock_exception_3(eid: int, d: bytes, n: int, *, model: str = "") -> list[Reading]:
+    return _dec_miot_lock_exception(eid, d, n, model=model, is_service_3=True)
+
+
+def _dec_miot_door_state(eid: int, d: bytes, n: int, *, model: str = "") -> list[Reading]:
+    del eid
+    if n < 1:
+        return []
+    code = d[0]
+    loock = _is_loock_lock_model(model)
+    v2 = _is_xiaomi_v2_lock_model(model)
+    if code in (1, 16, 17, 24, 28, 33, 49) or (code == 20 and loock):
+        return [_R_DOOR_OPEN_F, _R_LOCKED_T, _R_DOOR_LEFT_F, _R_DOOR_STUCK_F]
+    if code in (2, 18, 32, 34, 40, 44, 50) or (code == 36 and loock):
+        return [_R_DOOR_OPEN_T, _R_LOCKED_F, _R_DOOR_LEFT_F, _R_DOOR_STUCK_F]
+    if code in (19, 35, 51) or (code == 3 and v2):
+        return [_R_DOOR_OPEN_F, _R_DOOR_LEFT_F, _R_DOOR_STUCK_F]
+    if code in (5, 21, 37, 48, 53, 56, 60) or (code == 3 and not v2) or (code == 52 and loock):
+        return [_R_DOOR_OPEN_T, _R_DOOR_LEFT_T]
+    if code in (4, 6, 20, 22, 36, 38, 52, 54, 64, 68, 72, 76):
+        return [_R_DOOR_OPEN_T, _R_DOOR_STUCK_T]
+    return []
+
+
 _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x0003: _dec_motion_on,
     0x0006: _dec_fingerprint,
@@ -569,6 +882,7 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x4804: _dec_door_4804,
     0x480C: _dec_door_480c,
     0x4818: _dec_no_motion_4818,
+    0x4835: _dec_no_motion_minutes,
     0x484E: _dec_radar_484e,
     0x484F: _dec_no_one_min,
     0x4850: _dec_has_someone_min,
@@ -580,6 +894,7 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x4A0E: _dec_button_nibble,
     0x4A0F: _dec_door_4a0f,
     0x4A1A: _dec_door_4a1a,
+    0x4A1C: _dec_device_reset,
     0x4C02: _dec_humi_flex,
     0x4C03: _dec_battery,
     0x4C1D: _dec_co2,
@@ -591,17 +906,41 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x4E16: _dec_motion_4e16,
     0x4E17: _dec_motion_4e17,
     0x5003: _dec_battery,
+    0x5403: _dec_battery,
+    0x5803: _dec_battery,
+    0x5C03: _dec_battery,
+    0x6003: _dec_battery,
+    0x5201: _dec_battery_low,
+    0x5601: _dec_battery_low,
+    0x5A01: _dec_battery_low,
+    0x5E01: _dec_battery_low,
     0x5412: _dec_occ_close_5412,
+    0x5606: _dec_miot_doorbell,
+    0x5A06: _dec_miot_doorbell,
+    0x5E06: _dec_miot_doorbell,
     0x560C: _dec_button_nibble,
     0x560D: _dec_button_nibble,
     0x560E: _dec_button_nibble,
+    0x5661: _dec_es5b_custom_event,
     **dict.fromkeys(_BOOL_KEYS, _dec_bool),
     **dict.fromkeys(_FLOAT_SPECS, _dec_float_range),
 }
 
+_MODEL_DECODERS: dict[int, Callable[..., list[Reading]]] = {
+    0x4A14: _dec_miot_lock_event,
+    0x4E14: _dec_miot_lock_event_3,
+    0x4A07: _dec_miot_lock_exception,
+    0x4E07: _dec_miot_lock_exception_3,
+    0x4C15: _dec_miot_door_state,
+    0x5015: _dec_miot_door_state,
+}
 
-def decode_object(eid: int, d: bytes) -> list[Reading]:
+
+def decode_object(eid: int, d: bytes, *, model: str = "") -> list[Reading]:
     """Decode one MiBeacon object. Unknown ids and malformed lengths return ``[]``."""
+    mfn = _MODEL_DECODERS.get(eid)
+    if mfn is not None:
+        return mfn(eid, d, len(d), model=model)
     fn = _DECODERS.get(eid)
     return fn(eid, d, len(d)) if fn is not None else []
 
