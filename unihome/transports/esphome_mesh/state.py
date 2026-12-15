@@ -22,6 +22,32 @@ STARTUP_SEQ_STRIDE = 64
 SEQ_PERSIST_STEP = 32
 SEQ_BLOCK_RESERVE = 4096
 _MAX_STATE_BYTES = 256 * 1024
+_META_DEBOUNCE_S = 60.0
+
+
+def _seeds_within_epsilon(
+    cur: dict[str, dict[str, float]],
+    prev: dict[str, dict[str, float]] | None,
+) -> bool:
+    if prev is None or cur.keys() != prev.keys():
+        return False
+    for pid, metrics in cur.items():
+        old = prev.get(pid)
+        if old is None or metrics.keys() != old.keys():
+            return False
+        rtt_cur = float(metrics.get("rtt_ms", 0.0))
+        rtt_old = float(old.get("rtt_ms", 0.0))
+        if abs(rtt_cur - rtt_old) > max(15.0, rtt_old * 0.25):
+            return False
+        rssi_cur = float(metrics.get("ema_rssi", 0.0))
+        rssi_old = float(old.get("ema_rssi", 0.0))
+        if abs(rssi_cur - rssi_old) > 4.0:
+            return False
+        sr_cur = float(metrics.get("success_rate", 0.0))
+        sr_old = float(old.get("success_rate", 0.0))
+        if abs(sr_cur - sr_old) > 0.05:
+            return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,31 +221,44 @@ def _read_json_capped(path: Path) -> dict[str, Any] | None:
 
 
 class MeshStateStore:
-    """Thread-safe persistent Mesh state with ``0x7E88`` RPL isolation and ``+64`` startup stride."""
+    """Thread-safe persistent Mesh state with split critical SEQ/IV journal and coalesced metadata."""
 
     __slots__ = (
         "_addr_cache",
-        "_dirty",
         "_io_lock",
-        "_last_raw",
+        "_last_meta_raw",
+        "_last_seq_raw",
         "_loaded",
         "_lock",
+        "_meta_debounce_s",
+        "_meta_dirty",
+        "_meta_gen",
+        "_meta_save_handle",
+        "_meta_save_task",
+        "_meta_unfsynced",
         "_persisted_iv",
+        "_persisted_meta_gen",
         "_persisted_seq",
+        "_persisted_seq_gen",
         "_reserved_seq",
         "_rev",
         "_save_debounce_s",
         "_save_handle",
         "_save_task",
+        "_seq_dirty",
+        "_seq_gen",
+        "_seq_unfsynced",
+        "_target_reserved_seq",
         "_tid",
-        "_unfsynced",
         "app_key",
         "devices",
         "iv_index",
         "iv_update_in_progress",
+        "meta_path",
         "net_key",
         "path",
         "proxy_health_seeds",
+        "runtime_stats",
         "seq",
         "unicast_address",
     )
@@ -237,6 +276,11 @@ class MeshStateStore:
         auto_load: bool = True,
     ) -> None:
         self.path = Path(path) if path is not None else None
+        self.meta_path = (
+            self.path.with_name(f"{self.path.stem}.meta{self.path.suffix}")
+            if self.path is not None
+            else None
+        )
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
         self.net_key = bytes(net_key)
@@ -247,21 +291,61 @@ class MeshStateStore:
         self.seq = max(1, int(seq) & 0xFFFFFF)
         self.devices: dict[str, MeshDeviceSpec] = dict(devices or {})
         self.proxy_health_seeds: dict[str, dict[str, float]] = {}
+        self.runtime_stats: dict[str, Any] = {}
         self._addr_cache: dict[int, tuple[MeshDeviceSpec, int]] = {}
         self._tid = 1
         self._rev = 0
         self._loaded = False
         self._persisted_seq = self.seq
         self._reserved_seq = self.seq
+        self._target_reserved_seq = self.seq
         self._persisted_iv = self.iv_index
-        self._dirty = False
-        self._last_raw: bytes | None = None
-        self._unfsynced = False
+        self._seq_gen = 0
+        self._persisted_seq_gen = 0
+        self._meta_gen = 1 if self.devices else 0
+        self._persisted_meta_gen = 0
+        self._seq_dirty = False
+        self._meta_dirty = bool(self.devices)
+        self._last_seq_raw: bytes | None = None
+        self._last_meta_raw: bytes | None = None
+        self._seq_unfsynced = False
+        self._meta_unfsynced = False
         self._save_debounce_s = 10.0
+        self._meta_debounce_s = _META_DEBOUNCE_S
         self._save_handle: asyncio.TimerHandle | None = None
         self._save_task: asyncio.Task[None] | None = None
-        if auto_load and self.path is not None and self.path.exists():
+        self._meta_save_handle: asyncio.TimerHandle | None = None
+        self._meta_save_task: asyncio.Task[None] | None = None
+        if auto_load and self.path is not None and (
+            self.path.exists() or (self.meta_path is not None and self.meta_path.exists())
+        ):
             self.load()
+
+    @property
+    def _dirty(self) -> bool:
+        return self._seq_dirty or self._meta_dirty
+
+    @_dirty.setter
+    def _dirty(self, value: bool) -> None:
+        flag = bool(value)
+        self._seq_dirty = flag
+        self._meta_dirty = flag
+
+    @property
+    def _unfsynced(self) -> bool:
+        return self._seq_unfsynced
+
+    @_unfsynced.setter
+    def _unfsynced(self, value: bool) -> None:
+        self._seq_unfsynced = bool(value)
+
+    @property
+    def _last_raw(self) -> bytes | None:
+        return self._last_seq_raw
+
+    @_last_raw.setter
+    def _last_raw(self, value: bytes | None) -> None:
+        self._last_seq_raw = value
 
     @property
     def keys_ready(self) -> bool:
@@ -307,9 +391,11 @@ class MeshStateStore:
                     chosen = 0x7EFE
             self.unicast_address = chosen
             self.seq = 1
-            self._dirty = True
+            self._target_reserved_seq = 1
+            self._seq_gen += 1
+            self._seq_dirty = True
             if persist:
-                self.save()
+                self.save_seq(fsync=True)
             return chosen
 
     def apply_startup_stride(self, stride: int = STARTUP_SEQ_STRIDE, *, persist: bool = True) -> int:
@@ -320,13 +406,15 @@ class MeshStateStore:
             step = max(1, int(stride))
             bumped = min(0xFFFFFF, self.seq + step)
             self.seq = bumped
-            self._dirty = True
+            self._target_reserved_seq = max(self._target_reserved_seq, bumped)
+            self._seq_gen += 1
+            self._seq_dirty = True
             if persist:
-                self.save()
+                self.save_seq(fsync=True)
             return bumped
 
     def next_seq(self, count: int = 1) -> int:
-        """Allocate *count* contiguous 24-bit SEQ numbers and persist periodically."""
+        """Allocate *count* contiguous 24-bit SEQ numbers and persist without premature watermark mutation."""
         with self._lock:
             n = max(1, int(count))
             val = self.seq & 0xFFFFFF
@@ -335,9 +423,14 @@ class MeshStateStore:
             if val + n > 0xFFFFFF:
                 raise RuntimeError("SIG Mesh SEQ exhausted on current IV Index; trigger IV Update")
             self.seq = val + n
+            self._seq_gen += 1
+            self._seq_dirty = True
             iv_changed = self.iv_index != self._persisted_iv
             if self.seq > self._reserved_seq or iv_changed:
-                self._reserved_seq = min(0xFFFFFF, self.seq + SEQ_BLOCK_RESERVE)
+                self._target_reserved_seq = max(
+                    self._target_reserved_seq,
+                    min(0xFFFFFF, self.seq + SEQ_BLOCK_RESERVE),
+                )
                 self._schedule_urgent_save()
             elif self.seq > self._persisted_seq and (self.seq - self._persisted_seq) >= SEQ_PERSIST_STEP:
                 self._schedule_debounced_save()
@@ -360,16 +453,61 @@ class MeshStateStore:
                 self.iv_update_in_progress = iv_update
                 if not iv_update:
                     self.seq = 1
+                    self._target_reserved_seq = 1
                 changed = True
             elif self.iv_update_in_progress and not iv_update:
                 self.iv_update_in_progress = False
                 self.seq = 1
+                self._target_reserved_seq = 1
                 changed = True
             if changed:
+                self._seq_gen += 1
+                self._seq_dirty = True
                 if persist:
                     self._schedule_urgent_save()
-                else:
-                    self._dirty = True
+
+    def update_proxy_health_seeds(
+        self,
+        seeds: dict[str, dict[str, float]],
+        *,
+        schedule: bool = True,
+    ) -> bool:
+        """Store volatile proxy RTT/RSSI/success seeds in the metadata journal only."""
+        cleaned = {
+            str(k): {
+                str(mk): float(mv)
+                for mk, mv in v.items()
+                if mk in ("rtt_ms", "ema_rssi", "success_rate")
+                and isinstance(mv, (int, float))
+                and not isinstance(mv, bool)
+            }
+            for k, v in seeds.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, dict)
+        }
+        with self._lock:
+            if not cleaned and not self.proxy_health_seeds:
+                return False
+            if self.proxy_health_seeds and _seeds_within_epsilon(cleaned, self.proxy_health_seeds):
+                return False
+            self.proxy_health_seeds = cleaned
+            self._meta_gen += 1
+            self._meta_dirty = True
+            if schedule:
+                self._schedule_meta_debounced_save()
+            return True
+
+    def update_runtime_stats(self, stats: dict[str, Any], *, schedule: bool = True) -> bool:
+        """Store volatile runtime stats in the metadata journal only (never triggers SEQ fsync)."""
+        cleaned = dict(stats)
+        with self._lock:
+            if cleaned == self.runtime_stats:
+                return False
+            self.runtime_stats = cleaned
+            self._meta_gen += 1
+            self._meta_dirty = True
+            if schedule:
+                self._schedule_meta_debounced_save()
+            return True
 
     def record_learned_rule(self, did: str, rule: MeshRule, *, learned_proto: str = "") -> None:
         with self._lock:
@@ -383,7 +521,9 @@ class MeshStateStore:
                 dev.learned_proto = learned_proto
                 changed = True
             if changed:
-                self._schedule_debounced_save()
+                self._meta_gen += 1
+                self._meta_dirty = True
+                self._schedule_meta_debounced_save()
 
     def register_device(self, spec: MeshDeviceSpec) -> None:
         with self._lock:
@@ -391,9 +531,13 @@ class MeshStateStore:
                 with contextlib.suppress(ValueError):
                     spec.mac = normalize_mac(spec.mac)
             normalize_single_light_sig_rules(spec)
+            prev = self.devices.get(spec.did)
             self.devices[spec.did] = spec
             self._addr_cache.clear()
             self._rev += 1
+            if prev != spec:
+                self._meta_gen += 1
+                self._meta_dirty = True
 
     def device_by_address(self, addr: int) -> tuple[MeshDeviceSpec, int] | None:
         with self._lock:
@@ -416,13 +560,29 @@ class MeshStateStore:
                         return res
             return None
 
-    def _build_payload_locked(self) -> dict[str, Any]:
-        persisted_seq = max(self.seq, self._reserved_seq)
+    def _build_seq_snapshot_locked(self) -> tuple[dict[str, Any], int, int, int]:
+        """Build critical SEQ/IV JSON payload without mutating confirmed persisted watermarks."""
+        snap_gen = self._seq_gen
+        snap_iv = self.iv_index
+        # When IV index changed relative to confirmed persisted IV, don't let stale old-IV _reserved_seq
+        # inflate seq on the new IV index.
+        if snap_iv != self._persisted_iv:
+            snap_seq = max(self.seq, self._target_reserved_seq)
+        else:
+            snap_seq = max(self.seq, self._reserved_seq, self._target_reserved_seq)
         payload = {
-            "iv_index": self.iv_index,
+            "schema": 2,
+            "iv_index": snap_iv,
             "iv_update_in_progress": self.iv_update_in_progress,
             "unicast_address": self.unicast_address,
-            "seq": persisted_seq,
+            "seq": snap_seq,
+        }
+        return payload, snap_gen, snap_seq, snap_iv
+
+    def _build_meta_snapshot_locked(self) -> tuple[dict[str, Any], int]:
+        """Build volatile metadata/rules/proxy-seeds payload without mutating dirty flags."""
+        snap_gen = self._meta_gen
+        payload: dict[str, Any] = {
             "devices": [
                 {
                     "did": d.did,
@@ -447,41 +607,103 @@ class MeshStateStore:
                 }
                 for d in self.devices.values()
             ],
-            "proxy_health_seeds": self.proxy_health_seeds,
+            "proxy_health_seeds": {str(k): dict(v) for k, v in self.proxy_health_seeds.items()},
         }
-        self._persisted_seq = persisted_seq
-        self._reserved_seq = max(self._reserved_seq, persisted_seq)
-        self._persisted_iv = self.iv_index
-        self._dirty = False
-        return payload
+        if self.runtime_stats:
+            payload["runtime_stats"] = dict(self.runtime_stats)
+        return payload, snap_gen
 
-    def save(self, *, fsync: bool = True) -> None:
+    def _has_pending_seq_write_locked(self, *, fsync: bool) -> bool:
+        if self.path is None:
+            return False
+        if not os.path.lexists(self.path):
+            return True
+        if self._seq_dirty:
+            return True
+        if self.seq > self._persisted_seq or self.seq > self._reserved_seq:
+            return True
+        if self._target_reserved_seq > self._persisted_seq:
+            return True
+        if self.iv_index != self._persisted_iv:
+            return True
+        return bool(fsync and self._seq_unfsynced)
+
+    def save_seq(self, *, fsync: bool = True) -> None:
+        """Atomically persist critical SEQ/IV/unicast state; watermarks update only after write succeeds."""
         if self.path is None:
             return
         with self._lock:
             if not self._loaded and os.path.lexists(self.path):
                 _LOG.warning("Refusing to overwrite unloaded mesh state file: %s", self.path)
                 return
-            payload = self._build_payload_locked()
+            payload, snap_gen, snap_seq, snap_iv = self._build_seq_snapshot_locked()
         raw = _serialize_payload(payload)
         with self._io_lock:
             if not self._loaded and os.path.lexists(self.path):
                 return
-            if raw == self._last_raw and not (fsync and self._unfsynced):
-                return
-            _atomic_write_bytes(self.path, raw, mode=0o600, fsync=fsync)
-            self._last_raw = raw
-            self._unfsynced = not fsync
+            if not (raw == self._last_seq_raw and not (fsync and self._seq_unfsynced)):
+                _atomic_write_bytes(self.path, raw, mode=0o600, fsync=fsync)
+                self._last_seq_raw = raw
+                self._seq_unfsynced = not fsync
             self._loaded = True
+        with self._lock:
+            iv_rolled = snap_iv != self._persisted_iv
+            self._persisted_seq = snap_seq
+            self._reserved_seq = snap_seq if iv_rolled else max(self._reserved_seq, snap_seq)
+            self._target_reserved_seq = snap_seq if iv_rolled else max(self._target_reserved_seq, snap_seq)
+            self._persisted_iv = snap_iv
+            self._persisted_seq_gen = max(self._persisted_seq_gen, snap_gen)
+            if (
+                self._seq_gen == snap_gen
+                and self.seq <= self._persisted_seq
+                and self.iv_index == self._persisted_iv
+            ):
+                self._seq_dirty = False
+
+    def save_meta(self, *, fsync: bool = False) -> None:
+        """Atomically persist volatile device rules, proxy seeds, and stats without fsync wear."""
+        if self.meta_path is None:
+            return
+        with self._lock:
+            if not self._loaded and self.path is not None and os.path.lexists(self.path):
+                return
+            payload, snap_gen = self._build_meta_snapshot_locked()
+        raw = _serialize_payload(payload)
+        with self._io_lock:
+            if not self._loaded and self.path is not None and os.path.lexists(self.path):
+                return
+            if not (raw == self._last_meta_raw and not (fsync and self._meta_unfsynced)):
+                _atomic_write_bytes(self.meta_path, raw, mode=0o600, fsync=fsync)
+                self._last_meta_raw = raw
+                self._meta_unfsynced = not fsync
+        with self._lock:
+            self._persisted_meta_gen = max(self._persisted_meta_gen, snap_gen)
+            if self._meta_gen == snap_gen:
+                self._meta_dirty = False
+
+    def save(self, *, fsync: bool = True) -> None:
+        """Persist dirty critical SEQ state and/or dirty volatile metadata."""
+        if self.path is None:
+            return
+        with self._lock:
+            if not self._loaded and os.path.lexists(self.path):
+                _LOG.warning("Refusing to overwrite unloaded mesh state file: %s", self.path)
+                return
+            need_seq = self._has_pending_seq_write_locked(fsync=fsync)
+            need_meta = self._meta_dirty and self.meta_path is not None
+        if need_seq or not need_meta:
+            self.save_seq(fsync=fsync)
+        if need_meta:
+            self.save_meta(fsync=False)
 
     def _schedule_debounced_save(self) -> None:
         if self.path is None:
             return
         with self._lock:
-            self._dirty = True
+            self._seq_dirty = True
             loop = _running_loop()
             if loop is None:
-                self.save(fsync=False)
+                self.save_seq(fsync=False)
                 return
             if self._save_handle is not None and not self._save_handle.cancelled():
                 return
@@ -491,25 +713,51 @@ class MeshStateStore:
         if self.path is None:
             return
         with self._lock:
-            self._dirty = True
+            self._seq_dirty = True
             if self._save_handle is not None:
                 self._save_handle.cancel()
                 self._save_handle = None
             loop = _running_loop()
             if loop is None:
-                self.save(fsync=True)
+                self.save_seq(fsync=True)
                 return
             self._start_bg_save(loop, fsync=True)
 
+    def _schedule_meta_debounced_save(self) -> None:
+        if self.meta_path is None:
+            return
+        with self._lock:
+            self._meta_dirty = True
+            loop = _running_loop()
+            if loop is None:
+                self.save_meta(fsync=False)
+                return
+            if self._meta_save_handle is not None and not self._meta_save_handle.cancelled():
+                return
+            self._meta_save_handle = loop.call_later(self._meta_debounce_s, self._on_meta_save_timer)
+
     def _on_save_timer(self) -> None:
         self._save_handle = None
-        if not self._dirty or self.path is None:
+        if self.path is None:
+            return
+        with self._lock:
+            if not self._has_pending_seq_write_locked(fsync=False):
+                return
+        loop = _running_loop()
+        if loop is None:
+            self.save_seq(fsync=False)
+            return
+        self._start_bg_save(loop, fsync=False)
+
+    def _on_meta_save_timer(self) -> None:
+        self._meta_save_handle = None
+        if not self._meta_dirty or self.meta_path is None:
             return
         loop = _running_loop()
         if loop is None:
-            self.save(fsync=False)
+            self.save_meta(fsync=False)
             return
-        self._start_bg_save(loop, fsync=False)
+        self._start_bg_meta_save(loop)
 
     def _start_bg_save(self, loop: asyncio.AbstractEventLoop, *, fsync: bool) -> None:
         prev = self._save_task
@@ -518,7 +766,10 @@ class MeshStateStore:
             if prev is not None and not prev.done():
                 with contextlib.suppress(BaseException):
                     await prev
-            await asyncio.to_thread(self.save, fsync=fsync)
+            try:
+                await asyncio.to_thread(self.save_seq, fsync=fsync)
+            except OSError as exc:
+                _LOG.warning("mesh SEQ persist deferred after I/O error: %s", exc)
 
         task = loop.create_task(_run(), name="mesh-state-save")
         self._save_task = task
@@ -532,35 +783,76 @@ class MeshStateStore:
 
         task.add_done_callback(_done)
 
+    def _start_bg_meta_save(self, loop: asyncio.AbstractEventLoop) -> None:
+        prev = self._meta_save_task
+
+        async def _run() -> None:
+            if prev is not None and not prev.done():
+                with contextlib.suppress(BaseException):
+                    await prev
+            try:
+                await asyncio.to_thread(self.save_meta, fsync=False)
+            except OSError as exc:
+                _LOG.debug("mesh metadata persist deferred after I/O error: %s", exc)
+
+        task = loop.create_task(_run(), name="mesh-meta-save")
+        self._meta_save_task = task
+
+        def _done(t: asyncio.Task[None]) -> None:
+            if self._meta_save_task is t:
+                self._meta_save_task = None
+            if not t.cancelled():
+                with contextlib.suppress(BaseException):
+                    t.exception()
+
+        task.add_done_callback(_done)
+
     async def flush(self, *, fsync: bool = True) -> None:
-        """Cancel pending debounced save and flush state off the event loop."""
+        """Cancel pending debounced saves and flush critical SEQ + volatile metadata off the event loop."""
         handle = self._save_handle
         self._save_handle = None
         if handle is not None:
             handle.cancel()
+        mhandle = self._meta_save_handle
+        self._meta_save_handle = None
+        if mhandle is not None:
+            mhandle.cancel()
         prev = self._save_task
         if prev is not None and not prev.done():
             with contextlib.suppress(BaseException):
                 await prev
-        if self.path is not None and (self._dirty or (fsync and self._unfsynced)):
-            await asyncio.to_thread(self.save, fsync=fsync)
+        mprev = self._meta_save_task
+        if mprev is not None and not mprev.done():
+            with contextlib.suppress(BaseException):
+                await mprev
+        with self._lock:
+            need_seq = self._has_pending_seq_write_locked(fsync=fsync)
+            need_meta = bool(self.meta_path is not None and self._meta_dirty)
+        if need_seq:
+            await asyncio.to_thread(self.save_seq, fsync=fsync)
+        if need_meta:
+            await asyncio.to_thread(self.save_meta, fsync=False)
 
     def load(self) -> None:
         if self.path is None:
             return
         doc = _read_json_capped(self.path)
-        if doc is None:
+        meta_doc = _read_json_capped(self.meta_path) if self.meta_path is not None else None
+        if doc is None and meta_doc is None:
             return
         with self._lock:
-            if isinstance(doc.get("iv_index"), int):
-                self.iv_index = max(0, int(doc["iv_index"])) & 0xFFFFFFFF
-            if isinstance(doc.get("iv_update_in_progress"), bool):
-                self.iv_update_in_progress = bool(doc["iv_update_in_progress"])
-            if isinstance(doc.get("unicast_address"), int) and 1 <= int(doc["unicast_address"]) <= 0x7FFF:
-                self.unicast_address = int(doc["unicast_address"])
-            if isinstance(doc.get("seq"), int):
-                self.seq = max(1, int(doc["seq"]) & 0xFFFFFF)
-            raw_seeds = doc.get("proxy_health_seeds")
+            if doc is not None:
+                if isinstance(doc.get("iv_index"), int):
+                    self.iv_index = max(0, int(doc["iv_index"])) & 0xFFFFFFFF
+                if isinstance(doc.get("iv_update_in_progress"), bool):
+                    self.iv_update_in_progress = bool(doc["iv_update_in_progress"])
+                if isinstance(doc.get("unicast_address"), int) and 1 <= int(doc["unicast_address"]) <= 0x7FFF:
+                    self.unicast_address = int(doc["unicast_address"])
+                if isinstance(doc.get("seq"), int):
+                    self.seq = max(1, int(doc["seq"]) & 0xFFFFFF)
+            # Load volatile metadata from split meta file first; fall back to legacy single-file fields.
+            src_meta = meta_doc if meta_doc is not None else (doc or {})
+            raw_seeds = src_meta.get("proxy_health_seeds")
             if isinstance(raw_seeds, dict):
                 self.proxy_health_seeds = {
                     str(k): {
@@ -573,7 +865,10 @@ class MeshStateStore:
                     for k, v in raw_seeds.items()
                     if isinstance(k, str) and k.strip() and isinstance(v, dict)
                 }
-            for item in doc.get("devices") or ():
+            raw_stats = src_meta.get("runtime_stats")
+            if isinstance(raw_stats, dict):
+                self.runtime_stats = dict(raw_stats)
+            for item in src_meta.get("devices") or ():
                 if not isinstance(item, dict) or not item.get("did"):
                     continue
                 did = str(item["did"])
@@ -618,7 +913,15 @@ class MeshStateStore:
             self._loaded = True
             self._persisted_seq = self.seq
             self._reserved_seq = self.seq
+            self._target_reserved_seq = self.seq
             self._persisted_iv = self.iv_index
-            self._dirty = False
-            self._unfsynced = False
-            self._last_raw = _serialize_payload(self._build_payload_locked())
+            self._seq_dirty = False
+            self._meta_dirty = False
+            self._seq_unfsynced = False
+            self._meta_unfsynced = False
+            if doc is not None:
+                seq_payload, _, _, _ = self._build_seq_snapshot_locked()
+                self._last_seq_raw = _serialize_payload(seq_payload)
+            if meta_doc is not None:
+                meta_payload, _ = self._build_meta_snapshot_locked()
+                self._last_meta_raw = _serialize_payload(meta_payload)

@@ -965,3 +965,114 @@ async def test_light_turn_on_orders_on_before_brightness_and_ct():
     role_calls.clear()
     await ent.async_turn_on()
     assert role_calls[0] == {"on": True}
+
+
+async def test_light_group_four_plane_preserves_capabilities_across_config_update_and_failover():
+    """Config updates while a member is offline keep surviving learned caps and drop removed members cleanly."""
+    from homeassistant.components.light import ColorMode
+
+    state_map = {
+        "light.rgb": SimpleNamespace(
+            entity_id="light.rgb",
+            state="on",
+            attributes={
+                "friendly_name": "客厅灯带",
+                "supported_color_modes": ["rgb", "color_temp"],
+                "min_color_temp_kelvin": 2000,
+                "max_color_temp_kelvin": 6500,
+                "effect_list": ["Strobe", "Relax"],
+                "supported_features": 32,
+            },
+        ),
+        "light.cct": SimpleNamespace(
+            entity_id="light.cct",
+            state="on",
+            attributes={
+                "friendly_name": "主灯",
+                "supported_color_modes": ["color_temp"],
+                "min_color_temp_kelvin": 2700,
+                "max_color_temp_kelvin": 5700,
+                "supported_features": 32,
+            },
+        ),
+    }
+
+    async def _async_call(domain, service, data, **_kw):
+        calls.append((domain, service, dict(data)))
+
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    hass = SimpleNamespace(
+        states=SimpleNamespace(get=lambda eid: state_map.get(eid)),
+        services=SimpleNamespace(async_call=_async_call),
+        loop=None,
+    )
+    ent = UniHomeLightGroupEntity(
+        SimpleNamespace(),
+        "g_caps",
+        {
+            "id": "g_caps",
+            "name": "客厅灯组",
+            "room": "客厅",
+            "entities": ["light.rgb", "light.cct"],
+            "member_dids": ["d_rgb", "d_cct"],
+            "sync_on_off": False,
+        },
+    )
+    ent.hass = hass  # type: ignore[assignment]
+    ent.async_write_ha_state = lambda *_, **__: None  # type: ignore[method-assign]
+
+    assert ColorMode.RGB in ent.supported_color_modes
+    assert ColorMode.COLOR_TEMP in ent.supported_color_modes
+    assert ent.min_color_temp_kelvin == 2000
+    assert ent.max_color_temp_kelvin == 6500
+    assert ent.effect_list == ["Strobe", "Relax"]
+
+    # Both go unavailable with empty attributes (e.g. primary/backup gateway switch), and group config updates
+    state_map["light.rgb"] = SimpleNamespace(entity_id="light.rgb", state="unavailable", attributes={})
+    state_map["light.cct"] = SimpleNamespace(entity_id="light.cct", state="unavailable", attributes={})
+    ent.update_group_config(
+        {
+            "id": "g_caps",
+            "name": "客厅主灯组",
+            "room": "客厅",
+            "entities": ["light.rgb", "light.cct", "switch.aux"],
+            "member_dids": ["d_rgb", "d_cct", "d_aux"],
+            "sync_on_off": True,
+        }
+    )
+
+    assert ColorMode.RGB in ent.supported_color_modes
+    assert ColorMode.COLOR_TEMP in ent.supported_color_modes
+    assert ent.min_color_temp_kelvin == 2000
+    assert ent.max_color_temp_kelvin == 6500
+    assert ent.effect_list == ["Strobe", "Relax"]
+
+    rec_rgb = ent._members.member("light.rgb")
+    assert rec_rgb is not None
+    assert rec_rgb.identity.did == "d_rgb"
+    assert rec_rgb.identity.name == "客厅灯带"
+    assert rec_rgb.availability.available is False
+    assert rec_rgb.control.sync_participant is True
+
+    # Turn-on while live attrs are still sparse uses learned per-member capabilities without dropping RGB/Effect
+    await ent.async_turn_on(rgb_color=(10, 20, 30), effect="Strobe")
+    light_calls = [c for c in calls if c[0] == "light"]
+    assert len(light_calls) >= 1
+    assert any(c[2].get("rgb_color") == (10, 20, 30) and c[2].get("effect") == "Strobe" for c in light_calls)
+
+    # Removing light.rgb drops RGB and Strobe cleanly while surviving offline light.cct retains COLOR_TEMP & bounds
+    ent.update_group_config(
+        {
+            "id": "g_caps",
+            "name": "客厅主灯组",
+            "room": "客厅",
+            "entities": ["light.cct", "switch.aux"],
+            "member_dids": ["d_cct", "d_aux"],
+            "sync_on_off": True,
+        }
+    )
+    assert ent.supported_color_modes == {ColorMode.COLOR_TEMP}
+    assert ent.min_color_temp_kelvin == 2700
+    assert ent.max_color_temp_kelvin == 5700
+    assert ent.effect_list is None
+

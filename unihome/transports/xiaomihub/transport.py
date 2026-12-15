@@ -152,6 +152,29 @@ class XiaomiHubTransport(Transport):
     def supports_push(self) -> bool:
         return True
 
+    def is_local_mips_push(self, did: str) -> bool:
+        return False
+
+    def has_pushed_key(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        max_age_s: float | None = None,
+    ) -> bool:
+        if not self.can_reach(did):
+            return False
+        node = self._nodes.get(P.nid_for_did(did))
+        if node is None:
+            return False
+        hit = node.last.get((siid, piid))
+        if hit is None:
+            return False
+        if max_age_s is not None and (time.monotonic() - float(hit[1])) > float(max_age_s):
+            return False
+        return True
+
     async def start(self) -> None:
         if self._tasks or not self.cfg.enabled:
             return

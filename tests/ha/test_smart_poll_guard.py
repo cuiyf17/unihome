@@ -291,3 +291,115 @@ async def test_esphome_mesh_without_verified_push_does_not_blackhole_polling():
         assert refreshed == []
     finally:
         await mesh_tr.stop()
+
+
+async def test_mips_local_push_only_catches_up_stale_recovery_and_unconfirmed_writes(
+    hass, spec_loader, monkeypatch
+):
+    from unihome.core import bus as busmod
+    from unihome.core.hub import Hub
+    from unihome.core.types import DeviceInfo, PropKey, PropValue
+    from unihome.transports.central_mips.transport import CentralMipsConfig, CentralMipsTransport
+
+    from .conftest import Harness
+
+    h = Harness(hass, spec_loader)
+    dev = DeviceInfo(
+        did="m1",
+        model="fake.light.v1",
+        name="Study Light",
+        urn="urn:miot-spec-v2:device:light:0000A001:fake-v1:1",
+        online=True,
+        extra={"specV2Access": True, "pushAvailable": True},
+    )
+    h.add(TransportKind.XIAOMIHUB, [])
+    h.probe_open.add(("127.0.0.1", 1883))
+    entry = await h.setup()
+    rt = entry.runtime_data
+    cm = CentralMipsTransport(rt.bus, CentralMipsConfig(host="127.0.0.1", port=18883))
+    hub: Hub = rt.hub
+
+    cm.health.connected = True
+    cm.state = "connected"
+
+    async def _noop_disc() -> None:
+        return None
+
+    cm._mqtt = SimpleNamespace(connected=True, disconnect=_noop_disc)
+    cm._devices["m1"] = dev
+    cm._subscribed.add("m1")
+    rt.stack.transports.append(cm)
+    rt.stack.router.add_transport(cm)
+    hub.merge_devices(TransportKind.CENTRAL_MIPS, [dev], origin=cm)
+    await hub.ensure_spec("m1")
+    await hass.async_block_till_done()
+    hub.clear_recovery_needed("m1")
+
+    get_calls: list[list[PropKey]] = []
+    refresh_calls: list[str] = []
+
+    async def spy_get_props(keys, *, max_age=None):
+        kl = list(keys)
+        get_calls.append(kl)
+        return [PropValue(key=k, value=True if k.piid == 1 else 50, code=0, source=TransportKind.CENTRAL_MIPS) for k in kl]
+
+    async def spy_refresh(did: str, **_kw):
+        refresh_calls.append(did)
+        return []
+
+    monkeypatch.setattr(hub, "get_props", spy_get_props)
+    monkeypatch.setattr(hub, "refresh", spy_refresh)
+
+    spec = hub.spec_for("m1")
+    assert spec is not None
+    rkeys = rt._active_refresh_keys(
+        "m1",
+        [PropKey("m1", p.siid, p.piid) for p in spec.iter_props() if p.readable],
+    )
+    assert rkeys
+    now = time.monotonic()
+    for k in rkeys:
+        rt.bus.publish(busmod.PROP, PropValue(key=k, value=True if k.piid == 1 else 50, code=0, ts=now, source=TransportKind.CENTRAL_MIPS))
+
+    # 1. All keys fresh via MIPS push -> ZERO active reads!
+    rt._poll_interval = 60
+    assert await rt.async_poll_once() == 0
+    assert refresh_calls == []
+    assert get_calls == []
+
+    # 2. Only ONE key stale/expired -> reads ONLY that expired key!
+    stale_key = rkeys[0]
+    hub._state[stale_key] = PropValue(key=stale_key, value=False, code=0, ts=now - 700.0, source=TransportKind.CENTRAL_MIPS)
+    assert await rt.async_poll_once() == 0
+    assert refresh_calls == []
+    assert get_calls == [[stale_key]]
+
+    # 3. Offline -> online recovery triggers one-shot recovery catch-up, then settles to 0 reads!
+    get_calls.clear()
+    rt.bus.publish(busmod.AVAILABILITY, busmod.AvailEvent("m1", False, TransportKind.CENTRAL_MIPS, origin=cm))
+    rt.bus.publish(busmod.AVAILABILITY, busmod.AvailEvent("m1", True, TransportKind.CENTRAL_MIPS, origin=cm))
+    assert hub.needs_recovery_read("m1") is True
+    assert await rt.async_poll_once() == 0
+    assert len(get_calls) == 1 and set(get_calls[0]) == set(rkeys)
+    assert hub.needs_recovery_read("m1") is False
+
+    # Immediately re-polling performs ZERO reads now that recovery cleared
+    get_calls.clear()
+    for k in rkeys:
+        hub._state[k] = PropValue(key=k, value=True if k.piid == 1 else 50, code=0, ts=time.monotonic(), source=TransportKind.CENTRAL_MIPS)
+    assert await rt.async_poll_once() == 0
+    assert get_calls == []
+
+    # 4. Control write without confirming push past grace triggers targeted single-key verification;
+    # a push arriving before grace cancels the catch-up read!
+    wk = rkeys[0]
+    hub._unconfirmed_writes[wk] = (time.monotonic() - 5.0, True)
+    assert await rt.async_poll_once() == 0
+    assert get_calls == [[wk]]
+
+    get_calls.clear()
+    hub._unconfirmed_writes[wk] = (time.monotonic() - 5.0, False)
+    rt.bus.publish(busmod.PROP, PropValue(key=wk, value=False, code=0, ts=time.monotonic(), source=TransportKind.CENTRAL_MIPS))
+    assert wk not in hub._unconfirmed_writes
+    assert await rt.async_poll_once() == 0
+    assert get_calls == []

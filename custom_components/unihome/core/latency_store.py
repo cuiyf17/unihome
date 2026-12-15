@@ -15,6 +15,7 @@ STORE_VERSION = 1
 STORE_KEY = f"{DOMAIN}.latency_seeds"
 _CACHE_KEY = f"{DOMAIN}._latency_store_cache"
 DEFAULT_SEED_TTL_S = 7 * 86400.0
+_LAST_SAVE_MONO: dict[int, float] = {}
 
 
 def _valid_ms(ms_val: Any) -> float | None:
@@ -320,8 +321,13 @@ async def async_save_seeds(
     *,
     include_op_seeds: bool = False,
     saved_at: float | None = None,
+    min_interval_s: float = 0.0,
 ) -> int:
     """Export measured router p50 latencies and persist non-empty seeds to HA storage."""
+    if min_interval_s > 0.0 and hass is not None:
+        last_ts = _LAST_SAVE_MONO.get(id(hass))
+        if last_ts is not None and (time.monotonic() - last_ts) < float(min_interval_s):
+            return 0
     export_fn = getattr(router, "export_latency_seeds", None)
     if not callable(export_fn):
         return 0
@@ -369,6 +375,10 @@ async def async_save_seeds(
     except Exception as err:
         _LOG.debug("latency seed save failed: %s", type(err).__name__)
         return 0
+    if hass is not None:
+        if len(_LAST_SAVE_MONO) > 128:
+            _LAST_SAVE_MONO.clear()
+        _LAST_SAVE_MONO[id(hass)] = time.monotonic()
     if cache is not None:
         cache[1] = {str(d): dict(p) for d, p in seeds_dict.items() if isinstance(p, Mapping)}
         cache[2] = (

@@ -825,8 +825,7 @@ class EspHomeMeshTransport(Transport):
         await self.pool.stop()
         seeds = self.pool.export_health_seeds()
         if seeds and not proxy_seeds_within_epsilon(seeds, self.state.proxy_health_seeds):
-            self.state.proxy_health_seeds = seeds
-            self.state._dirty = True
+            self.state.update_proxy_health_seeds(seeds, schedule=False)
         await self.state.flush(fsync=True)
         self.health.connected = False
         self.health.state = "idle"

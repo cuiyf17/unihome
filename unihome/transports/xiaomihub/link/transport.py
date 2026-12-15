@@ -90,6 +90,7 @@ class LinkedXiaomiHubTransport(Transport):
         self._last_error = ""
         self._switches = 0
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
 
     def pop_op_rtt_ms(self, did: str) -> float | None:
         """Return and clear the latest wire RTT (ms) measured for *did*."""
@@ -104,6 +105,37 @@ class LinkedXiaomiHubTransport(Transport):
     @property
     def supports_push(self) -> bool:
         return True
+
+    def is_local_mips_push(self, did: str) -> bool:
+        """True when the local link (or MQTT bridge fallback) is actively pushing for *did*."""
+        if not self.can_reach(did):
+            return False
+        if self._link() is not None:
+            real = self._resolve(did)
+            dev = self._devs.get(real) if real is not None else None
+            return dev is not None and dev.extra.get("writable") is not False
+        fb = self._fb_connected()
+        return bool(fb and fb.is_local_mips_push(did))
+
+    def has_pushed_key(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        max_age_s: float | None = None,
+    ) -> bool:
+        """True when a local link push or snapshot recently populated ``(did, siid, piid)``."""
+        if not self.can_reach(did):
+            return False
+        real = self._resolve(did) or did
+        kmap = self._pushed_keys.get(real)
+        if kmap:
+            ts = kmap.get((siid, piid))
+            if ts is not None and (max_age_s is None or (time.monotonic() - ts) <= float(max_age_s)):
+                return True
+        fb = self._fb_connected()
+        return bool(fb and fb.has_pushed_key(did, siid, piid, max_age_s=max_age_s))
 
     async def start(self) -> None:
         if self._tasks or not self.cfg.enabled:
@@ -155,6 +187,7 @@ class LinkedXiaomiHubTransport(Transport):
         self._online.clear()
         self._known_dids.clear()
         self._did_by_nid.clear()
+        self._pushed_keys.clear()
         self._active = None
         self._last_op_rtt_ms.clear()
         self.health.connected = False
@@ -462,9 +495,16 @@ class LinkedXiaomiHubTransport(Transport):
         if self._cache:
             for k in [k for k in self._cache if k[0] not in devs]:
                 del self._cache[k]
+        if self._pushed_keys:
+            for dk in [dk for dk in self._pushed_keys if dk not in devs]:
+                del self._pushed_keys[dk]
 
     def _cache_set(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
         self._cache[(did, siid, piid)] = (val, now)
+        kmap = self._pushed_keys.setdefault(did, {})
+        if len(kmap) >= 128 and (siid, piid) not in kmap:
+            kmap.pop(next(iter(kmap)), None)
+        kmap[(siid, piid)] = now
         if len(self._cache) > 65536:
             for old_k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][1])[:32768]:
                 self._cache.pop(old_k, None)

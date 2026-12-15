@@ -15,9 +15,7 @@ Algorithms follow the public Bluetooth Mesh Profile 1.0.1 specification.
 from __future__ import annotations
 
 import asyncio
-import colorsys
 import hmac
-import math
 import struct
 import threading
 import time
@@ -27,6 +25,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from . import protocol_core as _pc
 from .mibeacon import _get_aes_alg
 
 if TYPE_CHECKING:
@@ -162,56 +161,47 @@ def _ecb_encryptor(key: bytes) -> Any:
     return enc
 
 
-def aes_ecb(key: bytes, block: bytes) -> bytes:
-    if len(block) == 16:
-        return _ecb_encryptor(key).update(block)
-    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+def _ecb_encryptor(key: bytes) -> Any:
+    return _pc._ecb_encryptor(key)
 
-    e = Cipher(_get_aes_alg(key), modes.ECB()).encryptor()
-    return e.update(block) + e.finalize()
+
+def aes_ecb(key: bytes, block: bytes) -> bytes:
+    return _pc.aes_ecb(key, block)
 
 
 def aes_cmac(key: bytes, msg: bytes, *, _aes_alg: Any = None) -> bytes:
-    from cryptography.hazmat.primitives.cmac import CMAC
-
-    c = CMAC(_aes_alg if _aes_alg is not None else _get_aes_alg(key))
-    c.update(msg)
-    return c.finalize()
+    return _pc.aes_cmac(key, msg, _aes_alg=_aes_alg)
 
 
 def s1(m: bytes) -> bytes:
-    return aes_cmac(b"\x00" * 16, m)
+    return _pc.s1(m)
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
-    return aes_cmac(aes_cmac(salt, n), p)
+    return _pc.k1(n, salt, p)
 
 
 def k2(net_key: bytes, p: bytes = b"\x00") -> tuple[int, bytes, bytes]:
     """Return ``(nid, encryption_key, privacy_key)``."""
-    t = aes_cmac(s1(b"smk2"), net_key)
-    t1 = aes_cmac(t, p + b"\x01")
-    t2 = aes_cmac(t, t1 + p + b"\x02")
-    t3 = aes_cmac(t, t2 + p + b"\x03")
-    return t1[15] & 0x7F, t2, t3
+    return _pc.k2(net_key, p)
 
 
 def k3(net_key: bytes) -> bytes:
     """8 byte Network ID."""
-    return aes_cmac(aes_cmac(s1(b"smk3"), net_key), b"id64\x01")[8:]
+    return _pc.k3(net_key)
 
 
 def k4(app_key: bytes) -> int:
     """6 bit AID."""
-    return aes_cmac(aes_cmac(s1(b"smk4"), app_key), b"id6\x01")[15] & 0x3F
+    return _pc.k4(app_key)
 
 
 def beacon_key(net_key: bytes) -> bytes:
-    return k1(net_key, s1(b"nkbk"), b"id128\x01")
+    return _pc.derive_beacon_key(net_key)
 
 
 def identity_key(net_key: bytes) -> bytes:
-    return k1(net_key, s1(b"nkik"), b"id128\x01")
+    return _pc.derive_identity_key(net_key)
 
 
 def match_proxy_adv_addr(
@@ -275,17 +265,13 @@ def verify_secure_beacon(
     bkey: bytes,
 ) -> dict[str, Any] | None:
     """Check a Secure Network Beacon (type 1) and return flags and IV index."""
-    if len(beacon) < 22 or beacon[0] != 0x01 or len(bkey) != 16:
-        return None
-    if beacon[2:10] != network_id:
-        return None
-    res = _verify_secure_beacon_cached(bytes(beacon[:22]), bytes(bkey))
+    res = _pc.verify_secure_network_beacon(beacon, network_id, bkey)
     if res is None:
         return None
     return {
-        "key_refresh": res[0],
-        "iv_update": res[1],
-        "iv_index": res[2],
+        "key_refresh": res["key_refresh"],
+        "iv_update": res["iv_update"],
+        "iv_index": res["iv_index"],
     }
 
 
@@ -579,57 +565,17 @@ def build_access_pdus(
 
 def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
     """Split a GATT Proxy PDU into SAR chunks sized for ``0x2ADD`` writes (20B at MTU 23)."""
-    max_chunk = max(4, int(mtu) - 3)
-    body_max = max_chunk - 1
-    mtype = msg_type & 0x3F
-    if len(payload) <= body_max:
-        return [bytes([mtype]) + payload]
-    chunks: list[bytes] = []
-    pos = 0
-    total = len(payload)
-    while pos < total:
-        end = min(total, pos + body_max)
-        if pos == 0:
-            sar = 0b01
-        elif end >= total:
-            sar = 0b11
-        else:
-            sar = 0b10
-        chunks.append(bytes([(sar << 6) | mtype]) + payload[pos:end])
-        pos = end
-    return chunks
+    return _pc.sar_encode(msg_type, payload, mtu=mtu)
 
 
 def is_group_address(addr: int) -> bool:
     """Return True if *addr* is a SIG Mesh group multicast address (``0xC000..0xFEFF``)."""
-    try:
-        val = int(addr)
-    except (TypeError, ValueError):
-        return False
-    return MESH_GROUP_ADDR_MIN <= val <= MESH_GROUP_ADDR_MAX
+    return _pc.is_group_address(addr)
 
 
 def parse_mesh_address(raw: object, *, allow_group: bool = False) -> int:
     """Parse a Mesh unicast (``0x0001..0x7FFF``) or group (``0xC000..0xFEFF``) address; return ``0`` if invalid."""
-    if raw is None or isinstance(raw, bool):
-        return 0
-    if isinstance(raw, int):
-        val = raw
-    elif isinstance(raw, str):
-        s = raw.strip().lower()
-        if not s:
-            return 0
-        try:
-            val = int(s, 16) if (s.startswith("0x") or any(ch in s for ch in "abcdef")) else int(s, 10)
-        except ValueError:
-            return 0
-    else:
-        return 0
-    if 1 <= val <= 0x7FFF:
-        return val
-    if allow_group and is_group_address(val):
-        return val
-    return 0
+    return _pc.parse_mesh_address(raw, allow_group=allow_group)
 
 
 def _build_proxy_set_filter_net_pdu(
@@ -717,7 +663,7 @@ def build_segment_ack_pdu(
 
 def encode_miot_get(siid: int, piid: int) -> bytes:
     """Encode a Xiaomi vendor model ``0xC1038F`` MIoT Get Property payload."""
-    return OP_MIOT_GET + bytes([siid & 0xFF, piid & 0xFF])
+    return _pc.encode_miot_get_property(siid, piid)
 
 
 def encode_miot_set(
@@ -730,67 +676,46 @@ def encode_miot_set(
     miot_type: int | None = None,
 ) -> bytes:
     """Encode a Xiaomi vendor model ``0xC3038F``/``0xC4038F`` MIoT Set Property payload."""
-    op = OP_MIOT_SET if ack else OP_MIOT_SET_UNACK
-    if miot_type is not None:
-        val4 = value.ljust(4, b"\x00") if len(value) < 4 else value
-        t = 0 if tid is None else (tid & 0xFF)
-        return op + bytes([siid & 0xFF, piid & 0xFF]) + val4 + bytes([t, miot_type & 0x03])
-    tail = bytes([tid & 0xFF]) if tid is not None else b""
-    return op + bytes([siid & 0xFF, piid & 0xFF]) + value + tail
+    return _pc.encode_miot_set_property(
+        siid,
+        piid,
+        value,
+        ack=ack,
+        tid=tid,
+        miot_type=miot_type,
+        pad_to_4=(miot_type is not None),
+        omit_tail_when_no_tid=False,
+    )
 
 
 def rgb_to_hsl16(r: int, g: int, b: int) -> tuple[int, int, int]:
     """Convert 8-bit ``(r, g, b)`` into SIG Mesh ``(hue16, sat16, light16)``."""
-    rr = max(0, min(255, int(r))) / 255.0
-    gg = max(0, min(255, int(g))) / 255.0
-    bb = max(0, min(255, int(b))) / 255.0
-    h, lv, s = colorsys.rgb_to_hls(rr, gg, bb)
-    return (
-        round(h * 65536.0) & 0xFFFF,
-        max(0, min(65535, round(s * 65535.0))),
-        max(0, min(65535, round(lv * 65535.0))),
-    )
+    return _pc.rgb_to_hsl16(r, g, b)
 
 
 def hsl16_to_rgb(hue16: int, sat16: int, light16: int) -> tuple[int, int, int]:
     """Convert SIG Mesh ``(hue16, sat16, light16)`` into 8-bit ``(r, g, b)``."""
-    h = (int(hue16) & 0xFFFF) / 65536.0
-    s = max(0, min(65535, int(sat16))) / 65535.0
-    lv = max(0, min(65535, int(light16))) / 65535.0
-    r, g, b = colorsys.hls_to_rgb(h, lv, s)
-    return (
-        max(0, min(255, round(r * 255.0))),
-        max(0, min(255, round(g * 255.0))),
-        max(0, min(255, round(b * 255.0))),
-    )
+    return _pc.hsl16_to_rgb(hue16, sat16, light16)
 
 
 def rgb24_to_hsl16(rgb24: int) -> tuple[int, int, int]:
     """Convert packed 24-bit ``0xRRGGBB`` into SIG Mesh ``(hue16, sat16, light16)``."""
-    v = int(rgb24) & 0xFFFFFF
-    return rgb_to_hsl16((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+    return _pc.rgb24_to_hsl16(rgb24)
 
 
 def hsl16_to_rgb24(hue16: int, sat16: int, light16: int) -> int:
     """Convert SIG Mesh ``(hue16, sat16, light16)`` into packed 24-bit ``0xRRGGBB``."""
-    r, g, b = hsl16_to_rgb(hue16, sat16, light16)
-    return (r << 16) | (g << 8) | b
+    return _pc.hsl16_to_rgb24(hue16, sat16, light16)
 
 
 def encode_hsl_set(lightness: int, hue: int, saturation: int, tid: int, *, ack: bool = True) -> bytes:
     """Encode SIG Mesh ``Light HSL Set`` (``0x8276``) or ``Light HSL Set Unacknowledged`` (``0x8277``)."""
-    op = OP_LIGHT_HSL_SET if ack else OP_LIGHT_HSL_SET_UNACK
-    return op + _3HB_LE.pack(
-        max(0, min(65535, int(lightness))),
-        int(hue) & 0xFFFF,
-        max(0, min(65535, int(saturation))),
-        tid & 0xFF,
-    )
+    return _pc.encode_hsl_set(lightness, hue, saturation, tid, ack=ack)
 
 
 def encode_miot_action(siid: int, aiid: int, tid: int, in_bytes: bytes = b"") -> bytes:
     """Encode a Xiaomi vendor model ``0xCA038F`` MIoT Action payload."""
-    return OP_MIOT_ACTION + bytes([siid & 0xFF, aiid & 0xFF]) + in_bytes + bytes([tid & 0xFF])
+    return _pc.encode_miot_action(siid, aiid, tid, in_bytes, tid_after=True)
 
 
 @dataclass(slots=True)
@@ -926,129 +851,27 @@ def mesh_values_match(
     piid: int = 0,
 ) -> bool:
     """Return True when a reported Mesh property state satisfies a target write."""
-    if reported is None:
-        return False
-    if isinstance(target, bool):
-        if isinstance(reported, bool):
-            return reported is target
-        if isinstance(reported, (int, float)) and not isinstance(reported, bool) and reported in (0, 1):
-            return bool(reported) is target
-        return False
-    if isinstance(target, (int, float)) and not isinstance(target, bool):
-        if isinstance(reported, bool) or not isinstance(reported, (int, float)):
-            return False
-        tf = float(target)
-        rf = float(reported)
-        if not (math.isfinite(tf) and math.isfinite(rf)):
-            return False
-        if rf == tf:
-            return True
-        if category in ("light", "dimmer", "cct_light", "rgb_light"):
-            if piid == 2:
-                return abs(rf - tf) <= max(2.0, abs(tf) * 0.02)
-            if piid == 3:
-                return abs(rf - tf) <= 50.0
-            if piid == 4:
-                ti = int(tf) & 0xFFFFFF
-                ri = int(rf) & 0xFFFFFF
-                return max(
-                    abs(((ri >> 16) & 0xFF) - ((ti >> 16) & 0xFF)),
-                    abs(((ri >> 8) & 0xFF) - ((ti >> 8) & 0xFF)),
-                    abs((ri & 0xFF) - (ti & 0xFF)),
-                ) <= 8
-        if isinstance(target, float) or isinstance(reported, float):
-            return abs(rf - tf) <= 0.1
-        return False
-    return reported == target
+    return _pc.mesh_values_match(reported, target, category=category, piid=piid)
 
 
 # ---- MIoT wire values -------------------------------------------------------
 
-_FMT = {
-    "bool": "<?", "uint8": "<B", "int8": "<b", "uint16": "<H", "int16": "<h",
-    "uint32": "<I", "int32": "<i", "float": "<f",
-}
-_FMT_STRUCTS: dict[str, struct.Struct] = {k: struct.Struct(v) for k, v in _FMT.items()}
-
-
 def decode_miot_value(fmt: str, raw: bytes, *, miot_type: int | None = None) -> Any:
     """Decode little endian MIoT value bytes. Unknown ``fmt`` falls back on ``miot_type`` or length."""
-    f = (fmt or "").lower()
-    if not raw:
-        return None
-    if not f and miot_type is not None:
-        if miot_type == MIOT_TYPE_BOOL:
-            f = "bool"
-        elif miot_type == MIOT_TYPE_FLOAT:
-            f = "float"
-        elif miot_type == MIOT_TYPE_STRING:
-            f = "string"
-        elif miot_type == MIOT_TYPE_NUMBER and len(raw) >= 4:
-            f = "uint32"
-    st = _FMT_STRUCTS.get(f)
-    if st is not None:
-        if len(raw) < st.size:
-            return None
-        v = st.unpack_from(raw, 0)[0]
-        return (round(v, 4) if math.isfinite(v) else None) if f == "float" else v
-    if f == "string":
-        return raw.decode("utf-8", "replace").rstrip("\x00")
-    if len(raw) == 1:
-        return raw[0]
-    if len(raw) == 2:
-        return _U16_LE.unpack_from(raw, 0)[0]
-    if len(raw) == 4:
-        return _U32_LE.unpack_from(raw, 0)[0]
-    return raw.hex()
+    return _pc.decode_miot_value(fmt, raw, miot_type=miot_type, strict_len=True)
 
 
 def encode_miot_value(fmt: str, value: Any) -> bytes:
-    f = fmt.lower()
-    if f == "string":
-        return str(value).encode()[:64]
-    return _FMT_STRUCTS[f].pack(value)
+    out = _pc.encode_miot_value(fmt, value, strict=True)
+    assert out is not None
+    return out
 
 
 def encode_miot_typed_value(fmt: str, value: Any) -> tuple[bytes, int]:
     """Encode a MIoT value into ``(4B+ LE bytes, miot_type)`` for ``miot_payload_t``."""
-    f = (fmt or "").strip().lower()
-    if not f:
-        if isinstance(value, bool):
-            f = "bool"
-        elif isinstance(value, int):
-            f = "int32" if value < 0 else "uint32"
-        elif isinstance(value, float):
-            f = "float"
-        else:
-            f = "string"
-    if f == "bool":
-        if isinstance(value, str):
-            bval = value.strip().lower() in ("1", "true", "on", "yes")
-        else:
-            bval = bool(value)
-        return (b"\x01\x00\x00\x00" if bval else b"\x00\x00\x00\x00"), MIOT_TYPE_BOOL
-    if f == "uint8":
-        return _U32_LE.pack(max(0, min(255, int(value)))), MIOT_TYPE_NUMBER
-    if f == "int8":
-        return _FMT_STRUCTS["int32"].pack(max(-128, min(127, int(value)))), MIOT_TYPE_NUMBER
-    if f == "uint16":
-        return _U32_LE.pack(max(0, min(65535, int(value)))), MIOT_TYPE_NUMBER
-    if f == "int16":
-        return _FMT_STRUCTS["int32"].pack(max(-32768, min(32767, int(value)))), MIOT_TYPE_NUMBER
-    if f == "uint32":
-        return _U32_LE.pack(max(0, min(0xFFFFFFFF, int(value)))), MIOT_TYPE_NUMBER
-    if f == "int32":
-        return _FMT_STRUCTS["int32"].pack(max(-0x80000000, min(0x7FFFFFFF, int(value)))), MIOT_TYPE_NUMBER
-    if f == "float":
-        fv = float(value)
-        if not math.isfinite(fv):
-            raise ValueError(f"non-finite float value: {value!r}")
-        return _FMT_STRUCTS["float"].pack(fv), MIOT_TYPE_FLOAT
-    if f == "hex":
-        raw = bytes(value)[:64] if isinstance(value, (bytes, bytearray)) else bytes.fromhex(str(value).strip())[:64]
-        return (raw.ljust(4, b"\x00") if len(raw) < 4 else raw), MIOT_TYPE_STRING
-    raw = str(value).encode("utf-8")[:64]
-    return (raw.ljust(4, b"\x00") if len(raw) < 4 else raw), MIOT_TYPE_STRING
+    out = _pc.encode_miot_typed_value(fmt, value, strict_float=True)
+    assert out is not None
+    return out
 
 
 # ---- in-flight TX correlator ------------------------------------------------

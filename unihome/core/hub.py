@@ -19,13 +19,19 @@ import re
 import sys
 import time
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Set as AbstractSet
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
 from unihome.core import bus as topics
 from unihome.core.bus import EventBus
+from unihome.core.device_state import (
+    DeviceAvailability,
+    DeviceCapabilities,
+    DeviceControlAuthority,
+    DeviceIdentity,
+)
 from unihome.core.spec import _PLACEHOLDER_SPEC_PREFIXES, INT_FORMATS, DeviceSpec, SpecError, SpecLoader
 from unihome.core.types import (
     DEFAULT_PRIORITY,
@@ -191,7 +197,26 @@ class DeviceRecord:
     field_rank: dict[str, int] = field(default_factory=dict)
     availability: dict[Any, bool] = field(default_factory=dict)
     last_seen: float = field(default_factory=time.monotonic)
+    identity: DeviceIdentity = field(init=False)
+    capabilities: DeviceCapabilities = field(default_factory=DeviceCapabilities)
+    availability_state: DeviceAvailability = field(init=False)
+    control: DeviceControlAuthority = field(init=False)
     _sources_frozen: frozenset[TransportKind] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.identity = DeviceIdentity(
+            did=self.info.did,
+            name=self.info.name or "",
+            model=self.info.model or "",
+            urn=self.info.urn or "",
+            mac=self.info.mac or "",
+        )
+        self.availability_state = DeviceAvailability(
+            by_source=self.availability,
+            online=self.info.online,
+            last_seen=self.last_seen,
+        )
+        self.control = DeviceControlAuthority(transport_rank=self.field_rank)
 
 
 def _rank(source: TransportKind | None) -> int:
@@ -222,6 +247,8 @@ class Hub:
         self._did_values: dict[str, dict[tuple[int, int], Any]] = {}
         self._write_ts: dict[PropKey, float] = {}
         self._push_ts: dict[PropKey, float] = {}
+        self._unconfirmed_writes: dict[PropKey, tuple[float, Any]] = {}
+        self._recovery_dirty: dict[str, float] = {}
         self._spec_tasks: dict[str, asyncio.Future] = {}
         self._dev_specs: dict[str, DeviceSpec] = {}
         self._virtual_index: dict[int, tuple[DeviceSpec, dict[int, tuple[int, int, Any]]]] = {}
@@ -301,6 +328,17 @@ class Hub:
         r = self._devices.get(did)
         return r.info if r else None
 
+    def device_record(self, did: str) -> DeviceRecord | None:
+        return self._devices.get(did)
+
+    def device_capabilities(self, did: str) -> DeviceCapabilities | None:
+        r = self._devices.get(did)
+        return r.capabilities if r else None
+
+    def control_authority(self, did: str) -> DeviceControlAuthority | None:
+        r = self._devices.get(did)
+        return r.control if r else None
+
     def sources(self, did: str) -> set[TransportKind]:
         r = self._devices.get(did)
         return set(r.sources) if r else set()
@@ -340,12 +378,11 @@ class Hub:
     def _merge_one_rec(
         self, source: TransportKind | None, new: DeviceInfo, *, origin: Any = None, now: float
     ) -> tuple[bool, bool, DeviceInfo]:
-        rank = _rank(source)
         did = new.did
         rec = self._devices.get(did)
+        writable_flag = new.extra.get("writable") if (new.extra and "writable" in new.extra) else None
         if rec is None:
-            model = sys.intern(new.model) if type(new.model) is str and new.model else new.model
-            info = DeviceInfo(did=did, model=model)
+            info = DeviceInfo(did=did, model="")
             rec = DeviceRecord(info=info, last_seen=now)
             self._devices[did] = rec
             self._devices_view = None
@@ -353,114 +390,64 @@ class Hub:
             if source is not None:
                 rec.sources.add(source)
                 rec._sources_frozen = None
-            fr = rec.field_rank
-            if new.ip:
-                info.ip = new.ip
-                fr["ip"] = rank
-            if new.token:
-                info.token = new.token
-                fr["token"] = rank
-            if new.parent_did:
-                info.parent_did = new.parent_did
-                fr["parent_did"] = rank
-            if new.name:
-                info.name = new.name
-            if new.urn:
-                info.urn = sys.intern(new.urn) if type(new.urn) is str else new.urn
-            if new.mac:
-                info.mac = new.mac
-            if new.protocol:
-                proto = new.protocol
-                info.protocol = sys.intern(proto) if type(proto) is str else proto
+            rec.availability_state.touch(source, now)
+            rec.control.merge_transport_fields(info, new, source)
+            rec.identity.merge(
+                info,
+                new,
+                source,
+                is_placeholder_model_fn=is_placeholder_model,
+                is_placeholder_name_fn=is_placeholder_name,
+            )
+            rec.capabilities.merge(info, new, source)
             if new.extra:
-                extra_urn = new.extra.get("urn")
-                if not info.urn and isinstance(extra_urn, str) and extra_urn.strip():
-                    info.urn = sys.intern(extra_urn.strip())
                 info_extra = info.extra
                 for k, v in new.extra.items():
-                    if v is not None:
+                    if k not in ("room", "home_id") and v is not None:
                         info_extra[k] = v
             if new.online is not None:
                 self._set_avail(rec, source, new.online, origin=origin)
+            rec.control.update_source(source, writable=writable_flag, availability=rec.availability)
             return True, True, info
 
         is_new, changed = False, False
         info = rec.info
         rec.last_seen = now
+        rec.availability_state.touch(source, now)
         if source is not None and source not in rec.sources:
             rec.sources.add(source)
             rec._sources_frozen = None
 
-        fr = rec.field_rank
-        v_ip = new.ip
-        if v_ip:
-            cur_rank = fr.get("ip")
-            if info.ip is None or cur_rank is None or rank <= cur_rank:
-                if info.ip != v_ip:
-                    info.ip = v_ip
-                    changed = True
-                fr["ip"] = rank
-        v_tok = new.token
-        if v_tok:
-            cur_rank = fr.get("token")
-            if info.token is None or cur_rank is None or rank <= cur_rank:
-                if info.token != v_tok:
-                    info.token = v_tok
-                    changed = True
-                fr["token"] = rank
-        v_par = new.parent_did
-        if v_par:
-            cur_rank = fr.get("parent_did")
-            if info.parent_did is None or cur_rank is None or rank <= cur_rank:
-                if info.parent_did != v_par:
-                    info.parent_did = v_par
-                    self._children_idx = None
-                    changed = True
-                fr["parent_did"] = rank
+        t_changed, parent_changed = rec.control.merge_transport_fields(info, new, source)
+        changed |= t_changed
+        if parent_changed:
+            self._children_idx = None
 
-        v_model = new.model
-        if v_model and info.model != v_model and not (
-            is_placeholder_model(v_model) and info.model and not is_placeholder_model(info.model)
-        ):
-            info.model = sys.intern(v_model) if type(v_model) is str else v_model
-            changed = True
-        v_name = new.name
-        if v_name and info.name != v_name and not (
-            is_placeholder_name(v_name, did=did, model=v_model)
-            and info.name
-            and not is_placeholder_name(info.name, did=did, model=info.model)
-        ):
-            info.name = v_name
-            changed = True
-        v_urn = new.urn
-        if v_urn and info.urn != v_urn:
-            if info.urn:
-                self._dev_specs.pop(did, None)
-            info.urn = sys.intern(v_urn) if type(v_urn) is str else v_urn
-            changed = True
-        v_mac = new.mac
-        if v_mac and info.mac != v_mac:
-            info.mac = v_mac
-            changed = True
-        v_proto = new.protocol
-        if v_proto and info.protocol != v_proto:
-            info.protocol = sys.intern(v_proto) if type(v_proto) is str else v_proto
-            changed = True
+        id_changed, urn_replaced = rec.identity.merge(
+            info,
+            new,
+            source,
+            is_placeholder_model_fn=is_placeholder_model,
+            is_placeholder_name_fn=is_placeholder_name,
+        )
+        changed |= id_changed
+        if urn_replaced:
+            self._dev_specs.pop(did, None)
+            rec.capabilities.spec_loaded = False
+
+        changed |= rec.capabilities.merge(info, new, source)
 
         if new.extra:
-            extra_urn = new.extra.get("urn")
-            if not info.urn and isinstance(extra_urn, str) and extra_urn.strip():
-                info.urn = sys.intern(extra_urn.strip())
-                changed = True
             info_extra = info.extra
             for k, v in new.extra.items():
-                if k == "room" and not v and info_extra.get("room"):
+                if k in ("room", "home_id"):
                     continue
                 if info_extra.get(k) != v:
                     info_extra[k] = v
                     changed = True
         if new.online is not None:
             changed |= self._set_avail(rec, source, new.online, origin=origin)
+        rec.control.update_source(source, writable=writable_flag, availability=rec.availability)
         return is_new, changed, info
 
     def _set_avail(
@@ -511,9 +498,17 @@ class Hub:
                         mark(rec.info.did, emit=False)
             else:
                 merged = any(avail.values())
+        now = time.monotonic()
+        rec.availability_state.touch(source, now)
         if rec.info.online != merged:
+            prev_online = rec.info.online
             rec.info.online = merged
+            rec.availability_state.set_merged_online(merged, now)
+            rec.control.recompute_roles(avail)
+            if prev_online is False and merged is True:
+                self._recovery_dirty[rec.info.did] = now
             return True
+        rec.control.recompute_roles(avail)
         return False
 
     # ------------------------------------------------------------ bus input
@@ -538,6 +533,7 @@ class Hub:
         if pv.code != 0:
             return
         key = pv.key
+        self._unconfirmed_writes.pop(key, None)
         if self._bridging and key in self._bridging:
             self._store(pv)
             return
@@ -743,6 +739,11 @@ class Hub:
         state[key] = pv
         if is_push:
             self._push_ts[key] = ts
+            self._unconfirmed_writes.pop(key, None)
+        elif kind == "read":
+            uw = self._unconfirmed_writes.get(key)
+            if uw is not None and (read_t0 is None or read_t0 >= uw[0]):
+                self._unconfirmed_writes.pop(key, None)
         did_values = self._did_values
         dmap = did_values.get(did)
         if dmap is None:
@@ -796,6 +797,11 @@ class Hub:
         self.spec_errors.pop(did, None)
         if not info.urn:
             info.urn = sys.intern(spec.type) if type(spec.type) is str else spec.type
+        if (rec := self._devices.get(did)) is not None:
+            rec.identity.seed_urn_from_spec(info.urn or "")
+            rec.capabilities.spec_loaded = True
+            if info.urn and not rec.capabilities.urn:
+                rec.capabilities.urn = info.urn
         self._dev_specs[did] = spec
         self._replay_virtual_props(did)
         self._emit_spec(did, spec)
@@ -803,6 +809,8 @@ class Hub:
 
     def set_spec(self, did: str, spec: DeviceSpec) -> None:
         self._dev_specs[did] = spec
+        if (rec := self._devices.get(did)) is not None:
+            rec.capabilities.spec_loaded = True
         self.spec_errors.pop(did, None)
         self._replay_virtual_props(did)
         self._emit_spec(did, spec)
@@ -918,9 +926,11 @@ class Hub:
             if r.code == 0:
                 self._write_ts[rk] = now
                 val = r.value if r.value is not None else sent[rk].value
+                self._unconfirmed_writes[rk] = (now, val)
                 self._store(PropValue(key=rk, value=val, source=r.source, ts=now), kind="write")
             elif r.code == 1:
                 self._write_ts[rk] = now
+                self._unconfirmed_writes[rk] = (now, sent[rk].value)
                 p_ts = self._push_ts.get(rk)
                 if p_ts is None or p_ts < t0:
                     self._store(
@@ -928,6 +938,84 @@ class Hub:
                         kind="write",
                     )
         return res
+
+    # ------------------------------------------------- push catch-up state
+
+    def mark_recovery_needed(self, did: str) -> None:
+        """Mark *did* for a targeted catch-up read after disconnect/offline recovery."""
+        if did:
+            self._recovery_dirty[did] = time.monotonic()
+
+    def needs_recovery_read(self, did: str) -> bool:
+        return did in self._recovery_dirty
+
+    def clear_recovery_needed(self, did: str) -> None:
+        self._recovery_dirty.pop(did, None)
+
+    def unconfirmed_write_keys(
+        self,
+        did: str,
+        *,
+        grace_s: float = 3.0,
+        max_age_s: float = 300.0,
+        now: float | None = None,
+    ) -> list[PropKey]:
+        """Return write keys on *did* that have not received a confirming push or read yet."""
+        if not self._unconfirmed_writes:
+            return []
+        cur_now = time.monotonic() if now is None else float(now)
+        out: list[PropKey] = []
+        expired: list[PropKey] = []
+        for k, (wts, _val) in self._unconfirmed_writes.items():
+            if k.did != did:
+                continue
+            age = cur_now - wts
+            if age > max_age_s:
+                expired.append(k)
+            elif age >= grace_s:
+                out.append(k)
+        for k in expired:
+            self._unconfirmed_writes.pop(k, None)
+        return out
+
+    def select_catchup_keys(
+        self,
+        did: str,
+        keys: Sequence[PropKey],
+        *,
+        stale_after_s: float,
+        write_confirm_grace_s: float = 3.0,
+        now: float | None = None,
+    ) -> tuple[list[PropKey], str]:
+        """Return ``(keys_to_read, reason)`` for a push-covered device needing selective catch-up.
+
+        Only properties that are recovered from offline/disconnect (``"recovery"``),
+        unconfirmed after a control write (``"unconfirmed_write"``), or missing/stale
+        beyond ``stale_after_s`` (``"stale"``) are selected.
+        """
+        key_list = list(keys)
+        if not key_list:
+            return [], ""
+        if did in self._recovery_dirty:
+            return key_list, "recovery"
+        cur_now = time.monotonic() if now is None else float(now)
+        unconfirmed = set(
+            self.unconfirmed_write_keys(did, grace_s=write_confirm_grace_s, now=cur_now)
+        )
+        need: list[PropKey] = []
+        saw_unconfirmed = False
+        state = self._state
+        for k in key_list:
+            if k in unconfirmed:
+                need.append(k)
+                saw_unconfirmed = True
+                continue
+            pv = state.get(k)
+            if pv is None or (cur_now - float(pv.ts)) >= stale_after_s:
+                need.append(k)
+        if not need:
+            return [], ""
+        return need, ("unconfirmed_write" if saw_unconfirmed else "stale")
 
     async def set(self, did: str, siid: int, piid: int, value: Any, *, clamp: bool = False) -> None:
         res = await self.set_props(did, {(siid, piid): value}, clamp=clamp)

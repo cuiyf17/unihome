@@ -5,6 +5,22 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.4.9] - 2026-12-15
+
+### Added
+
+- **Shared Protocol Core & Golden Vectors (`unihome/ble/protocol_core.py`)**: Extracted byte-identical SIG Mesh KDF/SAR/address/MIoT/HSL and MiBeacon primitives shared across UniHome, ESPHome Xiaomi Mesh, and XiaomiHub with cross-repo `xiaomi_protocol_vectors.json` parity tests.
+- **Four-Plane Device & Light-Group State Architecture**: Added `unihome/core/device_state.py` (`DeviceIdentity`, `DeviceCapabilities`, `DeviceAvailability`, `DeviceControlAuthority`) and `custom_components/unihome/core/light_group_state.py` (`GroupMemberStore`) so mesh joins, group config edits while offline, and primary/backup transport failovers never overwrite identity, downgrade capabilities, or revoke control authority.
+
+### Changed
+
+- **Flash-Wear Reduction (`MeshStateStore` & `LatencyStore`)**: Split critical SEQ/IV journal writes (`mesh.json`) from 60s-coalesced non-fsynced proxy health seeds, RSSI/RTT stats, learned rules, and runtime telemetry (`mesh.meta.json`); added optional `min_interval_s` write throttling to `LatencyStore.async_save_seeds`.
+- **Local MIPS Catch-Up Polling (`Hub.select_catchup_keys`)**: Devices backed by local XiaomiHub Link / Central MIPS property pushes now skip redundant full-device catch-up polls and selectively poll only stale, post-offline recovery, or write-unconfirmed properties.
+
+### Fixed
+
+- **Mesh SEQ Persistence Write-Barrier**: Fixed `MeshStateStore` advancing `_reserved_seq` / `_persisted_seq` / `_persisted_iv` in memory when an atomic `fsync=True` disk write failed, and ensured `flush()` / `next_seq()` reliably retries unpersisted watermarks on recovery.
+
 ## [0.4.8] - 2026-12-15
 
 ### Added

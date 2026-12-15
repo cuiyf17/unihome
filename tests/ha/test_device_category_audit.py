@@ -434,6 +434,8 @@ async def test_mqtt_immediate_session_close_and_mesh_state_store_reserve(tmp_pat
     assert store._loaded is False
     seq0 = store.next_seq(1)
     assert seq0 == 1
+    assert store._target_reserved_seq == store.seq + SEQ_BLOCK_RESERVE
+    await store.flush(fsync=True)
     assert store._reserved_seq == store.seq + SEQ_BLOCK_RESERVE
 
     # Verify MqttClient._serve exits immediately when session disconnects before await lost.

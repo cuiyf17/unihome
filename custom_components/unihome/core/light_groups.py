@@ -27,6 +27,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 
 from .._util import get_device_by_did, iter_device_entries, iter_entity_entries
 from ..const import DOMAIN
+from .light_group_state import GroupMemberStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -248,6 +249,19 @@ def _member_mode_strs(attrs: Mapping[str, Any]) -> set[str]:
     return {str(m).strip().lower() for m in raw if m}
 
 
+def _mode_strs_to_color_modes(ms: set[str]) -> set[ColorMode]:
+    modes: set[ColorMode] = set()
+    if ms & _COLOR_CAPABLE_MODES:
+        modes.add(ColorMode.RGB)
+    if "color_temp" in ms:
+        modes.add(ColorMode.COLOR_TEMP)
+    if "brightness" in ms:
+        modes.add(ColorMode.BRIGHTNESS)
+    if "onoff" in ms:
+        modes.add(ColorMode.ONOFF)
+    return modes
+
+
 def _filter_color_modes(modes: set[ColorMode]) -> set[ColorMode]:
     if not modes:
         return {ColorMode.ONOFF}
@@ -312,6 +326,7 @@ class UniHomeLightGroupEntity(LightEntity):
         "_last_member_edge_on",
         "_last_written_edge",
         "_member_dids",
+        "_members",
         "_own_sync_ctx_ids",
         "_pending_sync_eids",
         "_split_since",
@@ -378,6 +393,14 @@ class UniHomeLightGroupEntity(LightEntity):
         self._cap_min_k: int | None = None
         self._cap_max_k: int | None = None
         self._cap_effects: list[str] = []
+        self._members = GroupMemberStore()
+        self._members.sync_members(
+            self._entity_ids,
+            self._member_dids,
+            hide_members=self._hide_members,
+            sync_on_off=self._sync_on_off,
+            room=str(cfg.get("room") or ""),
+        )
 
     @property
     def unique_id(self) -> str:
@@ -425,10 +448,14 @@ class UniHomeLightGroupEntity(LightEntity):
         self._group_cmd_until = 0.0
         self._last_member_edge_on = None
         self._consensus_on = None
-        self._cap_modes = set()
-        self._cap_min_k = None
-        self._cap_max_k = None
-        self._cap_effects = []
+        self._members.sync_members(
+            self._entity_ids,
+            self._member_dids,
+            hide_members=self._hide_members,
+            sync_on_off=self._sync_on_off,
+            room=str(cfg.get("room") or ""),
+        )
+        self._sync_legacy_cap_views()
         if old_eids != self._entity_ids:
             self._flex_skew_s = 0.0
             self._flex_clean_syncs = 0
@@ -1075,40 +1102,54 @@ class UniHomeLightGroupEntity(LightEntity):
                 vals.append(v)
         return vals
 
+    def _sync_legacy_cap_views(self) -> None:
+        self._cap_modes = self._members.aggregate_color_modes()
+        self._cap_min_k = self._members.aggregate_min_k()
+        self._cap_max_k = self._members.aggregate_max_k()
+        self._cap_effects = self._members.aggregate_effects()
+
+    def _observe_member_states(self, m_states: list[tuple[str, Any]]) -> None:
+        now = time.monotonic()
+        for eid, st in m_states:
+            attrs = getattr(st, "attributes", None) or {}
+            is_light = eid.startswith("light.")
+            ms = _member_mode_strs(attrs) if is_light else set()
+            cmodes = _mode_strs_to_color_modes(ms) if ms else set()
+            lo_k = _safe_int_attr(attrs, "min_color_temp_kelvin") if is_light else None
+            hi_k = _safe_int_attr(attrs, "max_color_temp_kelvin") if is_light else None
+            raw_fx = attrs.get("effect_list") if is_light else None
+            effects = (
+                [str(fx).strip() for fx in raw_fx if str(fx or "").strip()]
+                if isinstance(raw_fx, (list, tuple))
+                else ()
+            )
+            sf = int(attrs.get("supported_features") or 0) if is_light else 0
+            self._members.observe_state(
+                eid,
+                st,
+                mode_strs=ms,
+                color_modes=cmodes,
+                min_k=lo_k,
+                max_k=hi_k,
+                effects=effects,
+                supported_features=sf,
+                now=now,
+            )
+        self._sync_legacy_cap_views()
+
     @property
     def supported_color_modes(self) -> set[ColorMode]:
-        modes: set[ColorMode] = set()
-        for eid, st in self._member_states():
-            if not eid.startswith("light."):
-                continue
-            attrs = getattr(st, "attributes", None) or {}
-            ms = _member_mode_strs(attrs)
-            if ms & _COLOR_CAPABLE_MODES:
-                modes.add(ColorMode.RGB)
-            if "color_temp" in ms:
-                modes.add(ColorMode.COLOR_TEMP)
-            if "brightness" in ms:
-                modes.add(ColorMode.BRIGHTNESS)
-            if "onoff" in ms:
-                modes.add(ColorMode.ONOFF)
-        if modes:
-            self._cap_modes |= modes
+        self._observe_member_states(self._member_states())
         return _filter_color_modes(set(self._cap_modes))
 
     @property
     def min_color_temp_kelvin(self) -> int:
-        lo_vals = self._member_int_attrs("min_color_temp_kelvin")
-        if lo_vals:
-            cur_min = min(lo_vals)
-            self._cap_min_k = cur_min if self._cap_min_k is None else min(self._cap_min_k, cur_min)
+        self._observe_member_states(self._member_states())
         return self._cap_min_k if self._cap_min_k is not None else 2700
 
     @property
     def max_color_temp_kelvin(self) -> int:
-        hi_vals = self._member_int_attrs("max_color_temp_kelvin")
-        if hi_vals:
-            cur_max = max(hi_vals)
-            self._cap_max_k = cur_max if self._cap_max_k is None else max(self._cap_max_k, cur_max)
+        self._observe_member_states(self._member_states())
         return self._cap_max_k if self._cap_max_k is not None else 6500
 
     @property
@@ -1153,17 +1194,7 @@ class UniHomeLightGroupEntity(LightEntity):
 
     @property
     def effect_list(self) -> list[str] | None:
-        seen_set = set(self._cap_effects)
-        for eid, st in self._member_states():
-            if not eid.startswith("light."):
-                continue
-            effects = (getattr(st, "attributes", None) or {}).get("effect_list")
-            if isinstance(effects, (list, tuple)):
-                for fx in effects:
-                    fx_s = str(fx or "").strip()
-                    if fx_s and fx_s not in seen_set:
-                        seen_set.add(fx_s)
-                        self._cap_effects.append(fx_s)
+        self._observe_member_states(self._member_states())
         return list(self._cap_effects) if self._cap_effects else None
 
     @property
@@ -1212,6 +1243,8 @@ class UniHomeLightGroupEntity(LightEntity):
         tasks: list[Any] = []
         sw_eids = [e for e in self._entity_ids if e.startswith("switch.")]
         if sw_eids:
+            for se in sw_eids:
+                self._members.mark_command(se)
             tasks.append(
                 hass.services.async_call("switch", "turn_on", {"entity_id": sw_eids}, blocking=True, context=ctx)
             )
@@ -1222,24 +1255,38 @@ class UniHomeLightGroupEntity(LightEntity):
                 continue
             st = states.get(le) if states is not None else None
             attrs = getattr(st, "attributes", None) or {}
+            learned = self._members.member_caps(le)
             ms = _member_mode_strs(attrs)
+            if not ms and learned is not None and learned.raw_mode_strs:
+                ms = set(learned.raw_mode_strs)
             sf = int(attrs.get("supported_features") or 0)
+            if sf <= 0 and learned is not None and learned.supported_features > 0:
+                sf = learned.supported_features
             params: dict[str, Any] = {}
             if attr_t in kwargs and (sf & int(LightEntityFeature.TRANSITION)):
                 params[attr_t] = kwargs[attr_t]
             if ATTR_BRIGHTNESS in kwargs and (not ms or (ms & _BRIGHT_CAPABLE_MODES)):
                 params[ATTR_BRIGHTNESS] = kwargs[ATTR_BRIGHTNESS]
             if ATTR_COLOR_TEMP_KELVIN in kwargs and (not ms or "color_temp" in ms):
-                lo_k = _safe_int_attr(attrs, "min_color_temp_kelvin") or 2000
-                hi_k = _safe_int_attr(attrs, "max_color_temp_kelvin") or 6500
+                lo_k = (
+                    _safe_int_attr(attrs, "min_color_temp_kelvin")
+                    or (learned.min_color_temp_kelvin if learned is not None else None)
+                    or 2000
+                )
+                hi_k = (
+                    _safe_int_attr(attrs, "max_color_temp_kelvin")
+                    or (learned.max_color_temp_kelvin if learned is not None else None)
+                    or 6500
+                )
                 req_k = round(float(kwargs[ATTR_COLOR_TEMP_KELVIN]))
                 params[ATTR_COLOR_TEMP_KELVIN] = max(lo_k, min(hi_k, req_k))
             if ATTR_RGB_COLOR in kwargs and (ms & _COLOR_CAPABLE_MODES):
                 params[ATTR_RGB_COLOR] = tuple(kwargs[ATTR_RGB_COLOR])
             if ATTR_EFFECT in kwargs:
-                fx_list = attrs.get("effect_list") or ()
+                fx_list = attrs.get("effect_list") or (learned.effect_list if learned is not None else ()) or ()
                 if kwargs[ATTR_EFFECT] in fx_list:
                     params[ATTR_EFFECT] = kwargs[ATTR_EFFECT]
+            self._members.mark_command(le)
             bkey = tuple(sorted(params.items()))
             bucket = buckets.get(bkey)
             if bucket is None:

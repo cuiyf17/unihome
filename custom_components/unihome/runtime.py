@@ -679,6 +679,7 @@ class UniHomeRuntime:
     _STOP_TIMEOUT_S: float = 5.0
     _poll_backoff: dict[str, tuple[int, float]] | None = None
     _unpushed_poll_at: dict[str, float] | None = None
+    _catchup_poll_at: dict[str, float] | None = None
     _pending_props: dict[str, Any] | None = None
     _prop_notify_scheduled: bool = False
     _reg_idx_src: Any = None
@@ -1654,15 +1655,40 @@ class UniHomeRuntime:
         meter_dids: list[str] = []
         meter_srcs: dict[str, set[str]] = {}
         unpushed_dids: list[str] = []
+        local_mips_push_dids: list[str] = []
+
+        def _has_local_mips_push(tdid: str, tsrcs: set[str]) -> bool:
+            for t in wide_push:
+                fn = getattr(t, "is_local_mips_push", None)
+                if callable(fn) and _push_active(t, tdid):
+                    with contextlib.suppress(Exception):
+                        if fn(tdid):
+                            return True
+            for sk in tsrcs & per_device.keys():
+                for t in per_device[sk]:
+                    fn = getattr(t, "is_local_mips_push", None)
+                    if callable(fn) and _push_active(t, tdid):
+                        with contextlib.suppress(Exception):
+                            if fn(tdid):
+                                return True
+            return False
+
         devices_map = self.hub.devices
         for did in list(devices_map):
             raw_srcs = get_sources(did)
             if not raw_srcs or did in self.excluded:
                 continue
             srcs = {sa.kind_str(s) for s in raw_srcs}
-            if _wide_push_covers(did, srcs):
-                continue      # transport-wide push covers every prop of the device
             info = devices_map.get(did) if isinstance(devices_map, Mapping) else (hub_dev(did) if callable(hub_dev) else None)
+            if _wide_push_covers(did, srcs):
+                if (
+                    not _is_sleepy_or_passive_device(self.hub, did, info)
+                    and _has_local_mips_push(did, srcs)
+                ):
+                    backoff = poll_backoff.get(did)
+                    if backoff is None or now >= backoff[1]:
+                        local_mips_push_dids.append(did)
+                continue      # transport-wide push covers every prop of the device
             if _is_sleepy_or_passive_device(self.hub, did, info):
                 continue
             backoff = poll_backoff.get(did)
@@ -1706,6 +1732,8 @@ class UniHomeRuntime:
                     meter_srcs[did] = srcs
                     if ("cloud_http" in srcs or "cloud_mqtt" in srcs or _has_active_mesh_reader(did)) and _is_push_only_local(did):
                         unpushed_dids.append(did)
+                if not backed_off and _has_local_mips_push(did, srcs):
+                    local_mips_push_dids.append(did)
                 continue
             if backed_off:
                 continue
@@ -1782,7 +1810,60 @@ class UniHomeRuntime:
                 if missing_keys:
                     unpushed_jobs.append((did, missing_keys))
 
-        if not eligible and not meter_jobs and not unpushed_jobs:
+        catchup_at = getattr(self, "_catchup_poll_at", None)
+        if catchup_at is None:
+            catchup_at = self._catchup_poll_at = {}
+        catchup_jobs: list[tuple[str, list[Any]]] = []
+        select_catchup = getattr(self.hub, "select_catchup_keys", None)
+        if (
+            local_mips_push_dids
+            and callable(select_catchup)
+            and callable(getattr(self.hub, "spec_for", None))
+            and callable(getattr(self.hub, "get_props", None))
+        ):
+            from unihome.core.types import PropKey
+
+            spec_for_cu = self.hub.spec_for
+            active_keys_cu = getattr(self, "_active_refresh_keys", None)
+            meter_key_cu = {
+                did: {(k.siid, k.piid) for k in mkeys}
+                for did, mkeys in meter_jobs
+            }
+            unpushed_key_cu = {
+                did: {(k.siid, k.piid) for k in ukeys}
+                for did, ukeys in unpushed_jobs
+            }
+            stale_ttl_s = max(poll_fresh_s * 6.0, 600.0)
+            for did in local_mips_push_dids:
+                spec = spec_for_cu(did)
+                if spec is None:
+                    continue
+                already = set(meter_key_cu.get(did, ())) | set(unpushed_key_cu.get(did, ()))
+                rkeys = [
+                    PropKey(did, p.siid, p.piid)
+                    for p in spec.iter_props()
+                    if p.readable and (p.siid, p.piid) not in already
+                ]
+                if callable(active_keys_cu) and rkeys:
+                    filtered = active_keys_cu(did, rkeys)
+                    if filtered:
+                        rkeys = filtered
+                if not rkeys:
+                    continue
+                need_keys, reason = select_catchup(
+                    did,
+                    rkeys,
+                    stale_after_s=stale_ttl_s,
+                    write_confirm_grace_s=3.0,
+                    now=now,
+                )
+                if not need_keys:
+                    continue
+                if reason == "stale" and (now - float(catchup_at.get(did, 0.0) or 0.0)) < poll_fresh_s * 0.85:
+                    continue
+                catchup_jobs.append((did, need_keys))
+
+        if not eligible and not meter_jobs and not unpushed_jobs and not catchup_jobs:
             return 0
 
         def _is_cloud_routed(did: str, srcs: set[str]) -> bool:
@@ -1937,9 +2018,23 @@ class UniHomeRuntime:
             meter_at[did] = time.monotonic()
             return _run_poll_op(lambda: self.hub.get_props(keys), "meter read", 0, did)
 
+        def _catchup_one(did: str, keys: list[Any]) -> Any:
+            catchup_at[did] = time.monotonic()
+
+            async def _do_catchup() -> Any:
+                res = await self.hub.get_props(keys)
+                if res and any(getattr(pv, "code", -1) == 0 for pv in res):
+                    clear_rec = getattr(self.hub, "clear_recovery_needed", None)
+                    if callable(clear_rec):
+                        clear_rec(did)
+                return res
+
+            return _run_poll_op(_do_catchup, "catch-up read", 0, did)
+
         ops = [
             *(_poll_one(did) for did in non_batched_eligible),
             *(_meter_one(did, keys) for did, keys in non_batched_meter_jobs),
+            *(_catchup_one(did, keys) for did, keys in catchup_jobs),
         ]
         if all_cloud_keys:
             ops.append(_run_cloud_batch())
@@ -2055,6 +2150,9 @@ class UniHomeRuntime:
         unpushed_at = getattr(self, "_unpushed_poll_at", None)
         if unpushed_at is not None:
             unpushed_at.clear()
+        catchup_at = getattr(self, "_catchup_poll_at", None)
+        if catchup_at is not None:
+            catchup_at.clear()
         self._dirty.clear()
         state_only = getattr(self, "_dirty_state_only", None)
         if state_only is not None:
@@ -3635,6 +3733,9 @@ class UniHomeRuntime:
         unpushed_at = getattr(self, "_unpushed_poll_at", None)
         if unpushed_at is not None:
             unpushed_at.pop(did, None)
+        catchup_at = getattr(self, "_catchup_poll_at", None)
+        if catchup_at is not None:
+            catchup_at.pop(did, None)
         er_handles = getattr(self, "_enable_refresh_handles", None)
         if er_handles is not None:
             handle = er_handles.pop(did, None)

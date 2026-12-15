@@ -223,6 +223,7 @@ class CentralMipsTransport(Transport):
         self._deferred_devices: tuple[dict[str, DeviceInfo], dict[str, DeviceInfo]] | None = None
         self._devices: dict[str, DeviceInfo] = {}
         self._subscribed: set[str] = set()
+        self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
         self._excluded: set[str] = set()
         self._devlist_known = False
         self._refresh_task: asyncio.Task | None = None
@@ -853,6 +854,7 @@ class CentralMipsTransport(Transport):
                 fut.set_exception(AmbiguousTransportError(f"central_mips: {reason}"))
         self._pending.clear()
         self._subscribed.clear()
+        self._pushed_keys.clear()
         self._deferred_devices = None
         self._last_op_rtt_ms.clear()
         self._rtt_spike_pending = False
@@ -1087,6 +1089,7 @@ class CentralMipsTransport(Transport):
         self._devlist_known = True
         for did in old.keys() - self._devices.keys():
             self._last_op_rtt_ms.pop(did, None)
+            self._pushed_keys.pop(did, None)
             lock = self._did_locks.get(did)
             if lock is not None and not lock.locked():
                 self._did_locks.pop(did, None)
@@ -1164,6 +1167,31 @@ class CentralMipsTransport(Transport):
             return False
         dev = self._devices.get(did)
         return dev is not None and dev.online is not False
+
+    def is_local_mips_push(self, did: str) -> bool:
+        """True when *did* is actively covered by local MIPS push on this central hub."""
+        return self.has_push(did)
+
+    def has_pushed_key(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        max_age_s: float | None = None,
+    ) -> bool:
+        """Return True if a live MIPS property push for ``(did, siid, piid)`` was observed."""
+        if not self.has_push(did):
+            return False
+        kmap = self._pushed_keys.get(did)
+        if not kmap:
+            return False
+        ts = kmap.get((siid, piid))
+        if ts is None:
+            return False
+        if max_age_s is not None and (time.monotonic() - ts) > float(max_age_s):
+            return False
+        return True
 
     def can_reach(self, did: str) -> bool:
         if not self.connected or did in self._excluded:
@@ -1352,6 +1380,10 @@ class CentralMipsTransport(Transport):
                 raw_code = n.body.get("code")
                 if is_strict_int(raw_code) and raw_code != 0:
                     continue
+                kmap = self._pushed_keys.setdefault(n.did, {})
+                if len(kmap) >= 128 and (n.siid, n.iid) not in kmap:
+                    kmap.pop(next(iter(kmap)), None)
+                kmap[(n.siid, n.iid)] = time.monotonic()
                 self.bus.publish(B.PROP, PropValue(key=PropKey(n.did, n.siid, n.iid),
                                                    value=n.body["value"], source=self.kind))
             else:

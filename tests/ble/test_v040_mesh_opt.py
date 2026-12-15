@@ -844,3 +844,104 @@ def test_mesh_decoder_ingest_beacon_clears_net_dedup_on_iv_bump(monkeypatch) -> 
     assert info is not None and dec.iv_index == 6
     assert not dec._raw_pdu_dedup
     assert not dec._net_dedup
+
+
+@pytest.mark.asyncio
+async def test_seq_write_failure_does_not_advance_watermark_and_flush_retries(tmp_path, monkeypatch) -> None:
+    import unihome.transports.esphome_mesh.state as st_mod
+
+    state_file = tmp_path / "mesh_state.json"
+    seed = MeshStateStore(state_file, net_key=NET_KEY, app_key=APP_KEY, seq=100)
+    seed.save(fsync=True)
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 100
+
+    store = MeshStateStore(state_file, net_key=NET_KEY, app_key=APP_KEY)
+    assert store.seq == 100
+    assert store._persisted_seq == 100
+    assert store._reserved_seq == 100
+
+    fail_write = [True]
+    orig_write = st_mod._atomic_write_bytes
+
+    def _flaky_write(path, raw, *, mode=0o600, fsync=True):
+        if fail_write[0] and path == state_file:
+            raise OSError("simulated disk full")
+        return orig_write(path, raw, mode=mode, fsync=fsync)
+
+    monkeypatch.setattr(st_mod, "_atomic_write_bytes", _flaky_write)
+
+    issued = store.next_seq(1)
+    assert issued == 100
+    assert store.seq == 101
+    await asyncio.sleep(0.05)
+
+    # Critical assertion: disk still holds 100, and memory MUST NOT believe 4197 is saved
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 100
+    assert store._persisted_seq == 100
+    assert store._reserved_seq == 100
+    assert store._seq_dirty is True
+
+    # Immediate flush() after first failure must retry and persist 4197
+    fail_write[0] = False
+    await store.flush(fsync=True)
+
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 4197
+    assert store._persisted_seq == 4197
+    assert store._reserved_seq == 4197
+    assert store._seq_dirty is False
+
+    # Even if another allocation fails before recovery, watermarks remain 4197 until write succeeds
+    fail_write[0] = True
+    assert store.next_seq(4100) == 101
+    await asyncio.sleep(0.05)
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 4197
+    assert store._reserved_seq == 4197
+    assert store._seq_dirty is True
+    fail_write[0] = False
+    await store.flush(fsync=True)
+    assert json.loads(state_file.read_text(encoding="utf-8"))["seq"] == 4201 + 4096
+    assert store._seq_dirty is False
+
+
+@pytest.mark.asyncio
+async def test_meta_and_seq_files_are_separated_to_reduce_disk_wear(tmp_path, monkeypatch) -> None:
+    import unihome.transports.esphome_mesh.state as st_mod
+    from unihome.transports.esphome_mesh.state import MeshDeviceSpec, MeshRule
+
+    state_file = tmp_path / "mesh_state.json"
+    store = MeshStateStore(
+        state_file,
+        net_key=NET_KEY,
+        app_key=APP_KEY,
+        seq=500,
+        devices={"d1": MeshDeviceSpec(did="d1", mac=MAC1, pri_address=0x0010)},
+    )
+    await store.flush(fsync=True)
+    assert state_file.exists()
+    assert store.meta_path is not None and store.meta_path.exists()
+
+    writes: list[tuple[str, bool]] = []
+    orig_write = st_mod._atomic_write_bytes
+
+    def _rec_write(path, raw, *, mode=0o600, fsync=True):
+        writes.append((path.name, bool(fsync)))
+        return orig_write(path, raw, mode=mode, fsync=fsync)
+
+    monkeypatch.setattr(st_mod, "_atomic_write_bytes", _rec_write)
+
+    # Updating proxy health seeds, runtime stats, and learned rules only writes .meta.json (fsync=False)
+    assert store.update_proxy_health_seeds({"p1": {"rtt_ms": 12.5, "ema_rssi": -55.0, "success_rate": 0.99}}, schedule=False)
+    assert store.update_runtime_stats({"tx_ok": 42}, schedule=False)
+    store.record_learned_rule("d1", MeshRule(siid=2, piid=1, fmt="bool", notify="C5"))
+    # Jitter within epsilon is ignored cleanly
+    assert store.update_proxy_health_seeds({"p1": {"rtt_ms": 13.0, "ema_rssi": -55.5, "success_rate": 0.99}}, schedule=False) is False
+    await store.flush(fsync=True)
+
+    assert writes
+    assert all(name == store.meta_path.name and fsync is False for name, fsync in writes)
+
+    reloaded = MeshStateStore(state_file, net_key=NET_KEY, app_key=APP_KEY)
+    assert reloaded.seq == 500
+    assert reloaded.proxy_health_seeds["p1"]["rtt_ms"] == 12.5
+    assert reloaded.runtime_stats == {"tx_ok": 42}
+    assert (2, 1) in reloaded.devices["d1"].learned_rules
