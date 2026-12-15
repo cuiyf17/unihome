@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Hoparlör: MiNA TTS ile konuş",
+      "description": "Metni doğrudan Xiaomi MiNA text_to_speech ile seslendirir (oh2p gibi modellerde sesi açmadan çalışır).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "Hoparlör MIoT cihaz kimliği"
+        },
+        "text": {
+          "name": "Metin",
+          "description": "Seslendirilecek metin (1..500 karakter)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Ağ geçidi: eşle, kaldır, yeniden başlat",
       "description": "Root erişimli Xiaomi/Aqara ağ geçidini kontrol eder. Varsayılan olarak deneme çalışması yapar ve gönderilecekleri gösterir; gerçekten göndermek için deneme çalışmasını kapatın ve onay alanına eylem adını yazın (yeniden başlatma için root onay kelimesi de gerekir).",

@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Caixa de som: falar via MiNA TTS",
+      "description": "Fala texto diretamente via Xiaomi MiNA text_to_speech (funciona em modelos como oh2p sem desativar o mudo).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "ID MIoT da caixa de som"
+        },
+        "text": {
+          "name": "Texto",
+          "description": "Texto para falar (1..500 caracteres)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Gateway: parear, remover, reiniciar",
       "description": "Controle de gateway Xiaomi/Aqara com root. Executa em simulação por padrão e mostra o que seria enviado; para enviar de verdade, desative a simulação e digite o nome da ação em confirmar (reiniciar também exige a palavra de confirmação root).",

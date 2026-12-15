@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Altoparlante: parla con MiNA TTS",
+      "description": "Pronuncia il testo direttamente tramite Xiaomi MiNA text_to_speech (funziona su modelli come oh2p senza riattivare audio).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "ID dispositivo MIoT altoparlante"
+        },
+        "text": {
+          "name": "Testo",
+          "description": "Testo da pronunciare (1..500 caratteri)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Gateway: abbina, rimuovi, riavvia",
       "description": "Controlla un gateway Xiaomi/Aqara con root. Di default esegue una simulazione; per inviare davvero disattiva la simulazione e digita il nome dell'azione in conferma (il riavvio richiede anche la parola di conferma root).",

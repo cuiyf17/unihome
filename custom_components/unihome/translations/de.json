@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Lautsprecher: MiNA TTS sprechen",
+      "description": "Spricht Text direkt über Xiaomi MiNA text_to_speech (funktioniert auf Modellen wie oh2p ohne Stummschaltung aufzuheben).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "MIoT-Geräte-ID des Lautsprechers"
+        },
+        "text": {
+          "name": "Text",
+          "description": "Zu sprechender Text (1..500 Zeichen)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Gateway: Koppeln, entfernen, neu starten",
       "description": "Steuert ein gerootetes Xiaomi-/Aqara-Gateway. Standardmäßig wird nur ein Probelauf zurückgegeben; zum tatsächlichen Ausführen Probelauf deaktivieren und den Aktionsnamen bei Bestätigung eingeben (Neustart erfordert zusätzlich das Root-Bestätigungswort).",

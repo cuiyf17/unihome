@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Enceinte : synthèse MiNA TTS",
+      "description": "Lit un texte directement via Xiaomi MiNA text_to_speech (fonctionne sur des modèles comme oh2p sans réactiver le son).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "Identifiant MIoT de l enceinte"
+        },
+        "text": {
+          "name": "Texte",
+          "description": "Texte à lire (1..500 caractères)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Passerelle : appairer, retirer, redémarrer",
       "description": "Contrôle une passerelle Xiaomi/Aqara rootée. Simulation activée par défaut ; pour exécuter réellement, désactivez la simulation et saisissez le nom de l'action dans confirmer (le redémarrage demande aussi le mot de confirmation root).",

@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Altavoz: hablar con MiNA TTS",
+      "description": "Reproduce texto directamente mediante Xiaomi MiNA text_to_speech (funciona en modelos como oh2p sin quitar el silencio).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "ID MIoT del altavoz"
+        },
+        "text": {
+          "name": "Texto",
+          "description": "Texto a reproducir (1..500 caracteres)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Pasarela: emparejar, quitar, reiniciar",
       "description": "Controla una pasarela Xiaomi/Aqara con acceso root. Se ejecuta en modo simulación por defecto; para enviarlo de verdad, desactiva la simulación y escribe el nombre de la acción en confirmación (reiniciar requiere además la palabra de confirmación root).",

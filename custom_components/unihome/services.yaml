@@ -155,6 +155,18 @@ intelligent_speaker:
       selector:
         boolean:
 
+xiaoai_speak:
+  fields:
+    did:
+      required: true
+      selector:
+        text:
+    text:
+      required: true
+      example: "欢迎回家"
+      selector:
+        text:
+
 gateway_control:
   fields:
     action:

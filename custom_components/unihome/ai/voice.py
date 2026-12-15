@@ -46,6 +46,7 @@ from unihome.ai.voice import (
 from unihome.core.types import is_write_ok
 
 from .._util import now_local
+from ..bridges.xiaoai import async_try_mina_tts, prefers_mina_tts
 from ..const import DOMAIN
 
 _LOG = logging.getLogger(__name__)
@@ -299,16 +300,30 @@ class AiVoice:
         from ..services import speaker_call
 
         hub, rt = self.mgr.hub, self.mgr.rt
-        if hub.device(t.id) is None:
+        dev_info = hub.device(t.id)
+        if dev_info is None:
             raise SpeakError("not_found")
+        model = str(getattr(dev_info, "model", "") or "")
+        if prefers_mina_tts(model):
+            if await async_try_mina_tts(self.hass, rt, t.id, text) is not None:
+                return "mina-tts"
         await hub.ensure_spec(t.id)
         try:
             siid, aiid, params = speaker_call(hub.spec_for(t.id), text, "play", False)
         except HomeAssistantError:
+            if await async_try_mina_tts(self.hass, rt, t.id, text) is not None:
+                return "mina-tts"
             raise SpeakError("no_text_action") from None
-        res = await rt.async_action(t.id, siid, aiid, tuple(params))
+        try:
+            res = await rt.async_action(t.id, siid, aiid, tuple(params))
+        except Exception:
+            if await async_try_mina_tts(self.hass, rt, t.id, text) is not None:
+                return "mina-tts"
+            raise
         code = res.get("code", 0) if isinstance(res, dict) else 0
         if not is_write_ok(code):
+            if await async_try_mina_tts(self.hass, rt, t.id, text) is not None:
+                return "mina-tts"
             raise SpeakError("device_refused")
         return "play-text"
 

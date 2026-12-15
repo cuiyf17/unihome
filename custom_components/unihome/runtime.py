@@ -235,6 +235,15 @@ def _infer_device_category(model: str, urn: str, ent_rows: Sequence[Mapping[str,
         or any(e.get("platform") == "vacuum" for e in active_main)
     ):
         return "vacuum"
+    if (
+        ":bath-heater:" in u_low
+        or ":ptc-bath-heater:" in u_low
+        or ".bhf_light." in m_low
+        or ".bath_heater." in m_low
+        or "bath-heater" in m_low
+        or "bath_heater" in m_low
+    ):
+        return "climate"
     prim_plat = primary.get("platform") if primary else None
     if prim_plat in _MAJOR_PLATFORMS:
         return str(prim_plat)

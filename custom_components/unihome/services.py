@@ -26,6 +26,7 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from ._util import now_local
 from .core import stack_adapter as sa
 from .entity import effective_platform
+from .bridges.xiaoai import async_speak_via_mina, async_try_mina_tts, prefers_mina_tts
 from .const import (
     CLOUD_API_ALLOW,
     SERVICE_AI_COMMAND,
@@ -43,6 +44,7 @@ from .const import (
     SERVICE_REQUEST_API,
     SERVICE_SEND_COMMAND,
     SERVICE_SET_PROPERTY,
+    SERVICE_XIAOAI_SPEAK,
     SERVICES,
 )
 from .core.redact import mask_middle
@@ -66,6 +68,7 @@ SCHEMAS: dict[str, vol.Schema] = {
     SERVICE_INTELLIGENT_SPEAKER: vol.Schema({_DID: str, vol.Optional("text", default=""): str,
                                              vol.Optional("mode", default="play"): vol.In(("play", "execute", "wake_up")),
                                              vol.Optional("silent", default=False): bool}),
+    SERVICE_XIAOAI_SPEAK: vol.Schema({_DID: str, vol.Required("text"): str}),
     SERVICE_GATEWAY_CONTROL: vol.Schema({
         vol.Required("action"): vol.In(("pair", "pair_stop", "force_pair", "parent_scan", "remove", "reboot")),
         vol.Optional("gateway"): str, vol.Optional("device"): str,
@@ -465,10 +468,71 @@ async def _intelligent_speaker(hass: HomeAssistant, call: ServiceCall) -> dict[s
     if mode != "wake_up" and (not text or len(text) > MAX_SPEAKER_TEXT):
         raise HomeAssistantError(f"text must be 1..{MAX_SPEAKER_TEXT} characters")
     await _authorize_device_call(hass, rt, call, did, mode="control")
+    info = rt.hub.device(did)
+    model = str(getattr(info, "model", "") or "")
+    if mode == "play" and prefers_mina_tts(model):
+        dev = await async_try_mina_tts(hass, rt, did, text)
+        if dev is not None:
+            return {
+                "did": did,
+                "mode": mode,
+                "method": "mina_tts",
+                "device_id": dev.device_id,
+                "result": {"code": 0},
+            }
     await rt.hub.ensure_spec(did)
     siid, aiid, params = speaker_call(rt.hub.spec_for(did), text, mode, call.data.get("silent") is True)
-    res = await rt.async_action(did, siid, aiid, tuple(params))
+    try:
+        res = await rt.async_action(did, siid, aiid, tuple(params))
+    except Exception:
+        if mode == "play":
+            dev = await async_try_mina_tts(hass, rt, did, text)
+            if dev is not None:
+                return {
+                    "did": did,
+                    "mode": mode,
+                    "method": "mina_tts",
+                    "device_id": dev.device_id,
+                    "result": {"code": 0},
+                }
+        raise
+    if (
+        mode == "play"
+        and isinstance(res, dict)
+        and (isinstance(res.get("code", 0), bool) or res.get("code", 0) != 0)
+    ):
+        dev = await async_try_mina_tts(hass, rt, did, text)
+        if dev is not None:
+            return {
+                "did": did,
+                "mode": mode,
+                "method": "mina_tts",
+                "device_id": dev.device_id,
+                "result": {"code": 0},
+            }
     return {"did": did, "siid": siid, "aiid": aiid, "mode": mode, "result": _jsonable(res)}
+
+
+async def _xiaoai_speak(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    rt = get_runtime(hass)
+    did = _device(rt, call.data)
+    text = str(call.data.get("text") or "").strip()
+    if not text or len(text) > MAX_SPEAKER_TEXT:
+        raise HomeAssistantError(f"text must be 1..{MAX_SPEAKER_TEXT} characters")
+    await _authorize_device_call(hass, rt, call, did, mode="control")
+    try:
+        dev = await async_speak_via_mina(hass, rt, did, text)
+    except HomeAssistantError:
+        raise
+    except Exception as e:
+        raise HomeAssistantError(f"UniHome: XiaoAI MiNA TTS failed ({type(e).__name__})") from e
+    return {
+        "did": did,
+        "device_id": dev.device_id,
+        "hardware": dev.hardware,
+        "method": "mina_tts",
+        "ok": True,
+    }
 
 
 def _gateway_transport(rt: Any, gateway: str | None) -> Any:
@@ -714,6 +778,7 @@ HANDLERS = {
     SERVICE_RENEW_DEVICES: (_renew_devices, SupportsResponse.OPTIONAL),
     SERVICE_REFRESH_SPEC: (_refresh_spec, SupportsResponse.OPTIONAL),
     SERVICE_INTELLIGENT_SPEAKER: (_intelligent_speaker, SupportsResponse.OPTIONAL),
+    SERVICE_XIAOAI_SPEAK: (_xiaoai_speak, SupportsResponse.OPTIONAL),
     SERVICE_GATEWAY_CONTROL: (_gateway_control, SupportsResponse.OPTIONAL),
     SERVICE_MIGRATE_TAKEOVER: (_migrate_takeover, SupportsResponse.OPTIONAL),
     SERVICE_MIGRATE_RESTORE: (_migrate_restore, SupportsResponse.OPTIONAL),

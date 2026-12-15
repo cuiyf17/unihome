@@ -121,8 +121,8 @@ def test_manifest_and_strings():
         assert set(doc["services"]) == {"send_command", "call_action", "set_property",
                                         "get_property", "request_api", "get_token", "get_bindkey",
                                         "renew_devices", "refresh_spec", "intelligent_speaker",
-                                        "gateway_control", "migrate_takeover", "migrate_restore",
-                                        "ai_command"}
+                                        "xiaoai_speak", "gateway_control", "migrate_takeover",
+                                        "migrate_restore", "ai_command"}
         assert "user" in doc["config"]["step"]
 
 

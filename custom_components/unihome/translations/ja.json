@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "スピーカー：MiNA TTS 読み上げ",
+      "description": "Xiaomi MiNA text_to_speech を使って直接テキストを読み上げます（oh2p 等でミュート解除なしに動作します）。",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "スピーカーの MIoT デバイス ID"
+        },
+        "text": {
+          "name": "テキスト",
+          "description": "読み上げるテキスト（1..500 文字）"
+        }
+      }
+    },
     "gateway_control": {
       "name": "ゲートウェイ：ペアリング・削除・再起動",
       "description": "root 済み Xiaomi/Aqara ゲートウェイを操作します。既定ではドライランとして実行予定を返します。実際に送信するにはドライランをオフにし、確認欄にアクション名を入力してください（再起動には root 確認語も必要です）。",

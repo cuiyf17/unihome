@@ -1568,13 +1568,30 @@ class LightGroupManager:
             )
             if not is_unihome_dev or not callable(entries_for_dev):
                 continue
+            dev_model = str(getattr(dev, "model", "") or "").lower()
+            if any(k in dev_model for k in (".bhf_light.", "bath-heater", "bath_heater")):
+                continue
             dev_ents = list(entries_for_dev(ereg, dev_id, include_disabled_entities=True))
             ctrl_eids = [
                 str(getattr(e, "entity_id", "") or "")
                 for e in dev_ents
                 if getattr(e, "disabled_by", None) is None
                 and getattr(e, "entity_category", None) is None
-                and str(getattr(e, "entity_id", "") or "").split(".", 1)[0] in ("light", "switch")
+                and str(getattr(e, "entity_id", "") or "").split(".", 1)[0]
+                in (
+                    "light",
+                    "switch",
+                    "climate",
+                    "fan",
+                    "cover",
+                    "humidifier",
+                    "water_heater",
+                    "vacuum",
+                    "lock",
+                    "media_player",
+                    "valve",
+                    "alarm_control_panel",
+                )
             ]
             if ctrl_eids and all(ce in direct_eids for ce in ctrl_eids):
                 for e in dev_ents:

@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "音箱：MiNA TTS 播报",
+      "description": "直接通过小米 MiNA 云端 text_to_speech 让小爱音箱播报文字（适用于 oh2p 等 MIoT play-text 返回 code=0 但不发声的机型，且无需解除静音）。",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "音箱 MIoT 设备 ID"
+        },
+        "text": {
+          "name": "文字",
+          "description": "要播报的文字（1..500 字）"
+        }
+      }
+    },
     "gateway_control": {
       "name": "网关：配对、移除、重启",
       "description": "控制已 root 的小米/Aqara 网关。默认只演练，返回将要发送的内容；要真正执行，关闭演练并在确认里输入动作名（重启还需要 root 确认词）。",

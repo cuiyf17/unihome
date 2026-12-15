@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Luidspreker: MiNA TTS spreken",
+      "description": "Spreekt tekst direct uit via Xiaomi MiNA text_to_speech (werkt op modellen zoals oh2p zonder dempen op te heffen).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "MIoT-apparaat-id van de luidspreker"
+        },
+        "text": {
+          "name": "Tekst",
+          "description": "Uit te spreken tekst (1..500 tekens)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Gateway: koppelen, verwijderen, herstarten",
       "description": "Bedient een geroote Xiaomi/Aqara-gateway. Draait standaard als proefrun en toont wat er verzonden zou worden; schakel proefrun uit en typ de actienaam bij bevestigen om echt te verzenden (herstarten vereist ook het root-bevestigingswoord).",

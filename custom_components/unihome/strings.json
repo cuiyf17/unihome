@@ -240,6 +240,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Speaker: MiNA TTS speak",
+      "description": "Speak text directly through Xiaomi MiNA cloud text_to_speech (works on models like oh2p whose MIoT play-text returns code 0 silently, without unmuting).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "Speaker MIoT device id"
+        },
+        "text": {
+          "name": "Text",
+          "description": "Text to speak (1..500 characters)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Gateway: pair, remove, reboot",
       "description": "Rooted Xiaomi/Aqara gateway control. Runs as a dry run by default and returns what would be sent; to really send it, set dry run off and type the action name in confirm (reboot also needs the root confirm word).",
