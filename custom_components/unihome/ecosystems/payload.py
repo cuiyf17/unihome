@@ -450,6 +450,7 @@ def build_ecosystems_payload(
     versions: dict[str, Any] | None = None,
     built_platforms: Iterable[Mapping[str, Any]] | None = None,
     haier_account: dict[str, Any] | None = None,
+    panasonic_account: dict[str, Any] | None = None,
     matter_bridge: dict[str, Any] | None = None,
     runtime: Any = None,
 ) -> dict[str, Any]:
@@ -632,6 +633,7 @@ def build_ecosystems_payload(
         "haier_lan": haier_lan,
         "lan_brands": lan_brands,
         "haier_account": dict(haier_account or {"logged_in": False}),
+        "panasonic_account": dict(panasonic_account or {"logged_in": False}),
         "matter_bridge": dict(matter_bridge or {"enabled": False}),
         "bridges_summary": _safe_bridges_summary(hass, matter_bridge=matter_bridge),
         "mesh_pool": _mesh_pool_status(hass, runtime=runtime),

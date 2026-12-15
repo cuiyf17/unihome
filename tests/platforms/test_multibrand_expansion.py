@@ -38,9 +38,9 @@ def test_registry_has_14_builtin_platforms() -> None:
     reg = default_registry()
     names = set(reg.names())
     assert not reg.errors
-    assert {"tplink", "shelly", "yeelight", "wiz", "hue"}.issubset(names)
-    assert len(names) == 14
-    assert {"tplink", "shelly", "yeelight", "wiz", "hue"}.issubset(set(LAN_BRANDS))
+    assert {"tplink", "shelly", "yeelight", "wiz", "hue", "panasonic"}.issubset(names)
+    assert len(names) == 15
+    assert {"tplink", "shelly", "yeelight", "wiz", "hue", "panasonic"}.issubset(set(LAN_BRANDS))
     assert set(LAN_BRANDS).issubset(set(ALL_ECOSYSTEM_BRANDS))
 
 
@@ -94,6 +94,7 @@ async def test_scan_lan_brands_normalizes_five_new_brands() -> None:
         "broadlink": _none,
         "tuya": _none,
         "homeconnect": _none,
+        "panasonic": _none,
         "aqara": _none,
         "tplink": lambda: asyncio.sleep(0, result=[
             TpLinkDiscoveryInfo(host="10.0.0.31", port=9999, device_id="TP1", mac="AA:BB:CC:00:00:01", model="HS110", name="Plug 1", protocol="kasa")

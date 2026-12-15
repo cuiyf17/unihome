@@ -230,6 +230,7 @@ class Providers:
     root_ca_paths: tuple[str, ...] = ()  # local files that may hold the Mijia Root CA
     haier_key: Any | None = None         # (device_id) -> (key, version) | None | key str
     haier_cloud: Any | None = None       # async () -> (HaierCloudClient, HaierCredentials) | None
+    panasonic_cloud: Any | None = None   # async () -> (PanasonicChinaSession, device_tokens) | None
 
     @classmethod
     def from_account(cls, account: Any, **kw: Any) -> Providers:

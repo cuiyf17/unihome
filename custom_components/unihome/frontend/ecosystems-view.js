@@ -152,6 +152,13 @@ const L = {
     haier_edit: "编辑",
     haier_del: "删除",
     haier_ok: "探测成功",
+    pana_cloud_title: "松下智能家电（中国大陆云端 app.psmartcloud.com，单会话复用）",
+    pana_user: "松下账号（手机号 / 用户名）",
+    pana_pass: "密码（仅认证并存于 HA Store，不写入配置项）",
+    pana_login: "登录并同步设备",
+    pana_sync: "同步绑定设备",
+    pana_logout: "退出登录",
+    pana_devices_lbl: "已同步中国云端设备",
     tab_lan_brands: "多品牌直连",
     lan_title: "多品牌局域网直连中心 (零云端 / 零三方依赖)",
     lan_hint: "内置格力、美的(含VRF线控)、大金、奥克斯/博联、涂鸦、博西家电、TP-Link、Shelly、Yeelight、WiZ 与 Philips Hue 局域网协议栈；支持主动扫描、免密设备一键直连、Hue 按键配对与 HA 密钥导入。",
@@ -606,6 +613,13 @@ const L = {
     haier_edit: "Edit",
     haier_del: "Delete",
     haier_ok: "Reachable",
+    pana_cloud_title: "Panasonic Smart China Cloud (app.psmartcloud.com, single-session)",
+    pana_user: "Account (phone / username)",
+    pana_pass: "Password (stored in HA Store only)",
+    pana_login: "Sign in & Sync",
+    pana_sync: "Sync Devices",
+    pana_logout: "Sign out",
+    pana_devices_lbl: "Synced China Cloud Devices",
     tab_lan_brands: "Multi-Brand LAN",
     lan_title: "Multi-Brand LAN Direct Hub (Zero Cloud / Zero 3P Libs)",
     lan_hint: "Built-in local protocols for Gree, Midea (incl. VRF), Daikin, AUX/Broadlink, Tuya, Home Connect, TP-Link, Shelly, Yeelight, WiZ & Philips Hue; supports active LAN scan, 1-click zero-key connect, Hue link-button pair & HA credential import.",
@@ -1738,10 +1752,11 @@ const LAN_BRAND_META = {
   yeelight: { zh: "Yeelight Wi-Fi (TCP 55443)", en: "Yeelight Wi-Fi (TCP 55443)", port: 55443 },
   wiz: { zh: "WiZ 智能照明 (UDP 38899)", en: "WiZ Lighting (UDP 38899)", port: 38899 },
   hue: { zh: "Philips Hue Bridge (CLIP v2)", en: "Philips Hue Bridge (CLIP v2)", port: 443 },
+  panasonic: { zh: "松下本地 (ECHONET / TaiSEIA)", en: "Panasonic Local (ECHONET / TaiSEIA)", port: 3610 },
 };
 const LAN_BRAND_ORDER = [
   "gree", "midea", "daikin", "broadlink", "tuya", "homeconnect",
-  "tplink", "shelly", "yeelight", "wiz", "hue",
+  "tplink", "shelly", "yeelight", "wiz", "hue", "panasonic",
 ];
 
 function renderLanBrandsCard(data, hd, busy, s, esc, icon, isZh) {
@@ -1839,6 +1854,7 @@ function renderLanBrandsCard(data, hd, busy, s, esc, icon, isZh) {
           ${lbFields.map(([l, k, v, o]) => bf(esc, l, k, v, o)).join("")}
         </div>
         ${curBrand === "homeconnect" ? `<p class="muted" style="margin:0 0 10px;font-size:12px">${esc(isZh ? "提示：首次授权登录或导入 .zip 配置文件可在下方「大家电生态 → 博西家电本地直连」完成，已导入设备统一在此管理。" : "Tip: Complete OAuth authorization or .zip profile import under Appliances → Home Connect LAN; configured devices are managed here.")}</p>` : ""}
+        ${curBrand === "panasonic" ? `<p class="muted" style="margin:0 0 10px;font-size:12px">${esc(isZh ? "提示：境外松下直接局域网免密发现/探测（ECHONET Lite UDP 3610 / 台湾 TaiSEIA TCP 57223）；中国大陆型号请使用下方「大家电生态 → 松下智能家电（中国大陆云端）」登录。" : "Tip: Overseas Panasonic uses zero-key LAN discovery/probe (ECHONET Lite UDP 3610 / TaiSEIA TCP 57223); Mainland China models sign in under Appliances → Panasonic Smart China Cloud.")}</p>` : ""}
         ${probeRes ? bannerHtml(icon, probeRes.ok ? "ok" : "err", `<b>${esc(probeRes.ok ? s.lan_probe_ok : s.probe_fail)}</b> (${esc(probeRes.brand || curBrand)})`, { style: "margin:0 0 10px", cls: probeRes.ok ? "" : "eco-err-msg" }) : ""}
         <div class="card-foot">
           ${curBrand === "hue" ? eb("lan_hue_pair", esc(s.lan_hue_pair), { cls: "pri", ic: icon("key-variant", 15), dis: lbBusy || !lbHost }) : ""}
@@ -1847,6 +1863,31 @@ function renderLanBrandsCard(data, hd, busy, s, esc, icon, isZh) {
           ${eb("lan_new", esc(s.lan_new))}
         </div>`, { bind: "lazy.ecosystems.lb_open", open: draftOr(hd, "lb_open", !!lbHost) })}
   </article>`;
+}
+
+function renderPanasonicChinaSection(data, hd, busy, s, esc, icon, isZh) {
+  const acct = data.panasonic_account || {};
+  const loggedIn = !!acct.logged_in;
+  const pBusy = busy && busy.has("panasonic_cloud");
+  const cloudDevs = Array.isArray(acct.cloud_devices) ? acct.cloud_devices : [];
+  const formBody = `<div class="form-grid mb10">
+      ${bf(esc, s.pana_user, "pana_user", hd.pana_user || "", { ph: "138..." })}
+      ${bf(esc, s.pana_pass, "pana_pass", hd.pana_pass || "", { type: "password", attrs: 'autocomplete="new-password"' })}
+    </div>
+    <div class="acts mb8">
+      ${eb("panasonic_login", esc(s.pana_login), { cls: "pri", ic: pBusy ? icon("refresh", 14, "spin") : icon("check", 15), dis: pBusy })}
+      ${loggedIn ? eb("panasonic_sync", esc(s.pana_sync), { ic: icon("refresh", 14, pBusy ? "spin" : ""), dis: pBusy }) : ""}
+      ${loggedIn ? eb("panasonic_logout", esc(s.pana_logout), { cls: "danger-ghost", dis: pBusy }) : ""}
+      ${eb("eco_tab", esc(isZh ? "境外本地直连 (ECHONET / TaiSEIA)" : "Overseas Local LAN (ECHONET / TaiSEIA)"), { ic: icon("lan-connect", 14), attrs: 'data-tab="lan_brands"' })}
+    </div>
+    ${cloudDevs.length ? `<div class="sub-card mt6"><div class="sub-card-body"><b style="font-size:12.5px">${esc(s.pana_devices_lbl)} (${cloudDevs.length})</b>${cloudDevs.map((dv) => `<div class="row"><div class="name"><b>${esc(dv.name || dv.device_id)}</b><small><span class="pill">${esc(dv.subtype || dv.category || "cloud")}</span> <code>${esc(dv.device_id || "")}</code></small></div></div>`).join("")}</div></div>` : ""}`;
+  return `<div class="mt12">${detailsBox(
+    "eco-details",
+    "lazy.ecosystems.pana_cloud_open",
+    hd.pana_cloud_open !== undefined ? !!hd.pana_cloud_open : (loggedIn || !!hd.pana_user || !!cloudDevs.length),
+    `${icon("cloud-check-outline", 16)}<span>${esc(s.pana_cloud_title)}</span><span class="sp"></span>${dotPill(esc(loggedIn ? (acct.account_hint || s.haier_logged_in) : s.haier_logged_out), loggedIn ? "ok" : "")}${icon("chevron-down", 16, "chev")}`,
+    formBody,
+  )}</div>`;
 }
 
 function renderHaierSection(data, hd, haierProbe, busy, s, esc, icon) {
@@ -3362,6 +3403,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
   ${appSourcesRow}
   ${renderHaCards(data.appliances || [], s.no_appliances, "home-automation", s, { esc, icon, isZh })}
   ${hcLanSec}
+  ${renderPanasonicChinaSection(data, hd, busy, s, esc, icon, isZh)}
   ${renderHaierSection(data, hd, haierProbe, busy, s, esc, icon)}
 </article>`;
   })() : "";
@@ -4788,6 +4830,19 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   }
 
   // Haier cloud account & discovery actions
+  if (fn === "panasonic_login" || fn === "panasonic_sync" || fn === "panasonic_logout") {
+    return busyCall(panel, "panasonic_cloud", async () => {
+      const act = fn === "panasonic_login" ? "panasonic_cloud_login" : (fn === "panasonic_sync" ? "panasonic_cloud_sync" : "panasonic_cloud_logout");
+      const cfg = fn === "panasonic_login" ? { username: String(d.pana_user || "").trim(), password: String(d.pana_pass || "") } : {};
+      const r = await ecoWs("lan_brands", act, { brand: "panasonic", config: cfg });
+      if (r) {
+        if (r.panasonic_account) eco.panasonic_account = r.panasonic_account;
+        if (r.lan_brands) eco.lan_brands = r.lan_brands;
+        if (fn !== "panasonic_sync") delete d.pana_pass;
+        panel._toast(panel.t.saved);
+      }
+    });
+  }
   if (fn === "haier_pick_disc") {
     d.h_host = ds.host || "";
     d.h_port = ds.port || 56800;

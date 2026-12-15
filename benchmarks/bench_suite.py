@@ -37,6 +37,7 @@ _BRAND_MODULES = frozenset({
     "yeelight",
     "wiz",
     "hue",
+    "panasonic",
 })
 
 _SAMPLE_MODELS = (

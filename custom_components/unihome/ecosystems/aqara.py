@@ -165,6 +165,7 @@ def platform_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "yeelight",
         "wiz",
         "hue",
+        "panasonic",
     ):
         brand_opt = options.get(brand)
         if brand in out or not isinstance(brand_opt, Mapping) or brand_opt.get("enabled") is False:
@@ -189,6 +190,8 @@ def platform_options(options: Mapping[str, Any]) -> dict[str, Any]:
             from unihome.platforms.yeelight import entry_platform_options as _entry_opts
         elif brand == "wiz":
             from unihome.platforms.wiz import entry_platform_options as _entry_opts
+        elif brand == "panasonic":
+            from unihome.platforms.panasonic import entry_platform_options as _entry_opts
         else:
             from unihome.platforms.hue import entry_platform_options as _entry_opts
         res = _entry_opts(options)

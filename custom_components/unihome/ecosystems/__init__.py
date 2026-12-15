@@ -561,6 +561,7 @@ async def async_build_ecosystems_payload(
     """Non-blocking wrapper that scans YAML files off the event loop."""
     _ensure("is_esphome_enabled", "build_ecosystems_payload", "get_esphome_versions")
     haier_account: dict[str, Any] = {"logged_in": False}
+    panasonic_account: dict[str, Any] = {"logged_in": False}
     matter_bridge: dict[str, Any] = {"enabled": False}
     if hass is not None:
         if entry is None and runtime is not None:
@@ -593,6 +594,14 @@ async def async_build_ecosystems_payload(
             or "_haier_account" in dom_map
             or "haier_cloud_client" in dom_map
         )
+        pana_opt = opts_map.get("panasonic") if isinstance(opts_map.get("panasonic"), Mapping) else {}
+        need_panasonic = entry is not None and (
+            bool(pana_opt.get("cloud_devices"))
+            or bool(pana_opt.get("enabled"))
+            or "_panasonic_managers" in dom_map
+            or "_panasonic_account" in dom_map
+            or "panasonic_cloud_session" in dom_map
+        )
         need_matter = (
             bool(opts_map.get("matter_bridge"))
             or bool(matter_opt.get("enabled"))
@@ -609,6 +618,11 @@ async def async_build_ecosystems_payload(
 
                 coros.append(haier_manager(hass, entry).async_status())
                 tags.append("haier")
+            if need_panasonic:
+                from .panasonic_cloud import panasonic_manager
+
+                coros.append(panasonic_manager(hass, entry).async_status())
+                tags.append("panasonic")
             if need_matter:
                 from .matter_bridge import matter_bridge_manager
 
@@ -619,6 +633,8 @@ async def async_build_ecosystems_payload(
                 for tag, val in zip(tags, res_list, strict=True):
                     if tag == "haier":
                         haier_account = val
+                    elif tag == "panasonic":
+                        panasonic_account = val
                     else:
                         matter_bridge = val
         except Exception:
@@ -640,6 +656,7 @@ async def async_build_ecosystems_payload(
         versions=versions,
         built_platforms=built_platforms,
         haier_account=haier_account,
+        panasonic_account=panasonic_account,
         matter_bridge=matter_bridge,
         runtime=runtime,
     )

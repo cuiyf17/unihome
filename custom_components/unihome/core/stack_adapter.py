@@ -480,6 +480,10 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         )
         haier = options.get("haier")
         haier_on = isinstance(haier, Mapping) and (bool(haier.get("enabled")) or bool(haier.get("devices")))
+        pana = options.get("panasonic")
+        pana_on = isinstance(pana, Mapping) and (
+            bool(pana.get("enabled")) or bool(pana.get("devices")) or bool(pana.get("cloud_devices"))
+        )
         zh = options.get("zhonghong")
         zh_on = isinstance(zh, Mapping) and bool(zh.get("enabled") or zh.get("host"))
         sgcc = options.get("sgcc")
@@ -506,6 +510,8 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
             core_mods.append("unihome.ble.router_ssh_proxy")
         if haier_on:
             core_mods.append("unihome.platforms.haier")
+        if pana_on:
+            core_mods.append("unihome.platforms.panasonic")
         if mb_on:
             core_mods.append("unihome.platforms.matter_bridge")
         if sgcc_on:
@@ -719,12 +725,15 @@ def make_providers(*, account: Any, options: Mapping[str, Any], spec_loader: Any
 
     haier_getter = None
     haier_cloud_ctx = None
+    pana_cloud_ctx = None
     if hass is not None and entry is not None:
         from ..ecosystems.haier_cloud import haier_manager
+        from ..ecosystems.panasonic_cloud import panasonic_manager
 
         mgr = haier_manager(hass, entry)
         haier_getter = mgr.async_refresh_local_key
         haier_cloud_ctx = mgr.async_cloud_context
+        pana_cloud_ctx = panasonic_manager(hass, entry).async_cloud_session
 
     return Providers(
         tokens=account,
@@ -740,6 +749,7 @@ def make_providers(*, account: Any, options: Mapping[str, Any], spec_loader: Any
         aqara_cloud_api=aqara_cloud,
         haier_key=haier_getter,
         haier_cloud=haier_cloud_ctx,
+        panasonic_cloud=pana_cloud_ctx,
     )
 
 
