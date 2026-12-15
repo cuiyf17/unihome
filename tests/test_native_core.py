@@ -10,6 +10,9 @@ import random
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 STUBS = Path(__file__).resolve().parent / "ha" / "stubs"
 if str(STUBS) not in sys.path:
@@ -199,3 +202,34 @@ def test_1000_round_randomized_native_roundtrips() -> None:
             nid, enc_k, priv_k = protocol_core.k2(tok)
             assert 0 <= nid <= 127 and len(enc_k) == 16 and len(priv_k) == 16
             assert hashlib.sha256  # keep lint happy
+
+
+def test_jsonwire_orjson_preserves_ensure_ascii_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With ``orjson`` present, non-ASCII payloads still escape cleanly unless ``ensure_ascii=False``."""
+    import json
+    from types import SimpleNamespace
+
+    from unihome.net import jsonwire
+
+    calls: list[int] = []
+
+    def _stub_dumps(obj: Any, *, option: int = 0) -> bytes:
+        calls.append(option)
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, sort_keys=bool(option & 1)).encode("utf-8")
+
+    monkeypatch.setattr(jsonwire, "_orjson", SimpleNamespace(dumps=_stub_dumps, OPT_SORT_KEYS=1))
+
+    # Default (ensure_ascii=True): non-ASCII must escape to \uXXXX, matching stdlib json.
+    assert jsonwire.dumps_compact([1, "é"]) == '[1,"\\u00e9"]'
+    assert jsonwire.dumps_bytes({"é": "中"}) == b'{"\\u00e9":"\\u4e2d"}'
+    assert jsonwire.dumps_bytes({"b": 1, "a": "é"}, sort_keys=True) == b'{"a":"\\u00e9","b":1}'
+    assert jsonwire.dumps_compact({"é": 1}, allow_nan=False) == '{"\\u00e9":1}'
+
+    # Explicit ensure_ascii=False uses orjson UTF-8 output directly.
+    assert jsonwire.dumps_compact([1, "é"], ensure_ascii=False) == '[1,"é"]'
+    assert jsonwire.dumps_bytes({"é": "中"}, ensure_ascii=False) == '{"é":"中"}'.encode()
+
+    # Pure ASCII takes the zero-escape orjson fast path directly.
+    before = len(calls)
+    assert jsonwire.dumps_bytes({"b": 2, "a": 1}, sort_keys=True) == b'{"a":1,"b":2}'
+    assert len(calls) == before + 1
