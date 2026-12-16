@@ -108,7 +108,13 @@ async def test_smartcore_gemini_conversation_agent_registered_when_enabled(hass,
     assert agent._attr_translation_key == "smartcore_gemini"
 
     rt.smartcore.sync_all_to_switchboard("ha")
-    await rt.smartcore.gemini.async_sync_graph()
+    sync_rep = await rt.smartcore.gemini.async_sync_graph()
+    assert sync_rep["synced_devices"] >= 1
+    assert sync_rep["compression_pct"] > 0.0
+    assert sync_rep["token_estimate_compact"] > 0
+    gem_st = rt.smartcore.gemini.status()
+    assert gem_st["metrics"]["last_compression_pct"] > 0.0
+    assert gem_st["metrics"]["graph_devices"] >= 1
 
     from homeassistant.components.conversation import ConversationInput
 

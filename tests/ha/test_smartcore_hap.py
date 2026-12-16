@@ -29,7 +29,11 @@ async def test_smartcore_hap_takeover_and_rollback(hass, harness, tmp_path: Path
                         "title": "HASS Bridge:0",
                         "disabled_by": None,
                         "data": {"mode": "bridge", "port": 0},
-                        "options": {},
+                        "options": {
+                            "filter": {
+                                "include_entities": ["light.d1", "light.bedroom"],
+                            }
+                        },
                     }
                 ]
             },
@@ -51,7 +55,7 @@ async def test_smartcore_hap_takeover_and_rollback(hass, harness, tmp_path: Path
             "private_key": br_sk_hex,
             "public_key": br_pk_hex,
             "paired_clients": {"11111111-2222-3333-4444-555555555555": cl_pk_hex},
-            "client_properties": {"11111111-2222-3333-4444-555555555555": 1},
+            "client_properties": {"11111111-2222-3333-4444-555555555555": {"permissions": 1}},
         },
     )
     _write_json(
@@ -152,6 +156,29 @@ def test_hap_150_accessories_update_and_qr_fast() -> None:
         # Zero drift AID lookup
         aid0 = srv.aid_for_entity("light.bench_0")
         assert aid0 is not None and aid0 >= 2
+        # Unbridged OmniSwitchboard delta must not leak into explicit HAP roster
+        sb.update_state_json(
+            json.dumps(
+                {
+                    "entity_id": "light.unbridged_leak_check",
+                    "did": "leak1",
+                    "name": "Leak",
+                    "room": "Hall",
+                    "domain": "light",
+                    "aliases": [],
+                    "state": "on",
+                    "attributes": {},
+                    "ranges": None,
+                    "fast_path": False,
+                    "updated_at_ms": 2000,
+                    "revision": 2,
+                }
+            ),
+            "ha",
+        )
+        time.sleep(0.05)
+        assert srv.metrics()["accessory_count"] == 151
+        assert srv.aid_for_entity("light.unbridged_leak_check") is None
     finally:
         srv.stop()
         sb.shutdown()

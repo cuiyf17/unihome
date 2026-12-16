@@ -508,6 +508,7 @@ def check_matter_port_conflict(
     *,
     installations: Iterable[Mapping[str, Any]] | None = None,
     probe_sockets: bool = True,
+    ignore_pid: int | None = None,
 ) -> dict[str, Any]:
     """Detect whether UDP ``port`` (5540) or legacy HAMH HTTP ``http_port`` (8482) is active."""
     inst_list = list(installations) if installations is not None else []
@@ -555,8 +556,17 @@ def check_matter_port_conflict(
         stop_cmd = f"kill {pid}"
 
     conflict = bool(ipv4_busy or ipv6_busy)
-    msg = ""
-    if conflict or http_alive:
+    owned_by_smartcore = bool(
+        conflict and ignore_pid is not None and pid is not None and pid == ignore_pid
+    )
+    if owned_by_smartcore:
+        conflict = False
+        ipv4_busy = False
+        ipv6_busy = False
+        process_name = "unihome-smartcore-matter"
+        stop_cmd = ""
+        msg = f"SmartCore Matter Bridge is actively listening on UDP :{port}."
+    elif conflict or http_alive:
         holder = f"{process_name or 'process'} (PID {pid})" if pid else (process_name or "another Matter Hub process")
         if conflict:
             msg = (
@@ -573,6 +583,7 @@ def check_matter_port_conflict(
 
     return {
         "conflict": conflict,
+        "owned_by_smartcore": owned_by_smartcore,
         "port": int(port),
         "ipv4_busy": ipv4_busy,
         "ipv6_busy": ipv6_busy,

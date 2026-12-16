@@ -42,6 +42,7 @@ class SmartCoreGeminiManager:
     __slots__ = (
         "_config",
         "_engine",
+        "_last_sync_report",
         "_loaded",
         "_resolved_exposed",
         "_running",
@@ -57,6 +58,7 @@ class SmartCoreGeminiManager:
         self._store: Store[dict[str, Any]] = Store(hass, _STORE_VERSION, _STORE_KEY, private=True)
         self._config: dict[str, Any] = _default_gemini_cfg()
         self._engine: Any = None
+        self._last_sync_report: dict[str, Any] = {}
         self._running = False
         self._loaded = False
         self._resolved_exposed: list[str] | None = None
@@ -192,19 +194,35 @@ class SmartCoreGeminiManager:
         eng = await run_blocking(self.hass, self._ensure_engine)
         eng.update_config_json(json.dumps(self._config))
         count = await run_blocking(self.hass, eng.sync_graph)
+        max_chars = int(self._config.get("max_context_chars") or 24000)
         rep = dict(
             await run_blocking(
                 self.hass,
                 eng.compile_compact_context,
-                int(self._config.get("max_context_chars") or 24000),
+                max_chars,
                 effective_exposed,
             )
         )
+        if count > 0 and int(rep.get("entity_count") or 0) == 0 and effective_exposed is not None:
+            rep = dict(
+                await run_blocking(
+                    self.hass,
+                    eng.compile_compact_context,
+                    max_chars,
+                    None,
+                )
+            )
+        self._last_sync_report = {
+            "compression_pct": float(rep.get("compression_pct") or 0.0),
+            "token_estimate_compact": int(rep.get("token_estimate_compact") or 0),
+            "token_estimate_verbose_baseline": int(rep.get("token_estimate_verbose_baseline") or 0),
+            "entity_count": int(rep.get("entity_count") or 0),
+        }
         return {
             "synced_devices": count,
-            "compression_pct": rep.get("compression_pct", 0.0),
-            "token_estimate_compact": rep.get("token_estimate_compact", 0),
-            "token_estimate_verbose_baseline": rep.get("token_estimate_verbose_baseline", 0),
+            "compression_pct": self._last_sync_report["compression_pct"],
+            "token_estimate_compact": self._last_sync_report["token_estimate_compact"],
+            "token_estimate_verbose_baseline": self._last_sync_report["token_estimate_verbose_baseline"],
         }
 
     async def async_process_command(
@@ -235,6 +253,11 @@ class SmartCoreGeminiManager:
 
     def status(self) -> dict[str, Any]:
         metrics = dict(self._engine.metrics()) if self._engine is not None else {}
+        if self._last_sync_report:
+            if not metrics.get("last_compression_pct"):
+                metrics["last_compression_pct"] = self._last_sync_report.get("compression_pct", 0.0)
+            if not metrics.get("graph_devices"):
+                metrics["graph_devices"] = self._last_sync_report.get("entity_count", 0)
         exposed = (
             self._config.get("exposed_entities")
             if self._config.get("exposed_entities") is not None

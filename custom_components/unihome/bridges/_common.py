@@ -1,6 +1,7 @@
 """Shared file-I/O helpers for SmartCore bridge storage and migration."""
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -66,4 +67,18 @@ def atomic_write_json(
         raise
 
 
-__all__ = ["atomic_write_json", "read_json_file"]
+async def async_get_ha_zeroconf(hass: Any) -> Any:
+    """Return Home Assistant's shared ``HaAsyncZeroconf`` across sync/async HA APIs."""
+    from homeassistant.components import zeroconf as ha_zc
+
+    async_inst = getattr(ha_zc, "async_get_async_instance", None)
+    if callable(async_inst):
+        return await async_inst(hass)
+    sync_or_async = getattr(ha_zc, "async_get_async_zeroconf", None)
+    if callable(sync_or_async):
+        res = sync_or_async(hass)
+        return (await res) if inspect.isawaitable(res) else res
+    return None
+
+
+__all__ = ["async_get_ha_zeroconf", "atomic_write_json", "read_json_file"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import socket
+from typing import Any
 
 from tests.ha.conftest import harness, hass, light_info, plug_info  # noqa: F401
 from unihome.core.types import TransportKind
@@ -158,4 +159,122 @@ async def test_smartcore_matter_discriminator_zero_and_curator_adapter(
     assert full_snap is not None
     rb = await async_rollback_matter(harness.hass, full_snap, entry=entry)
     assert rb["ok"] is True
+    await rt.smartcore.async_stop()
+
+
+async def test_smartcore_matter_mdns_13_txt_and_subtypes(hass, harness, tmp_path: Path, monkeypatch) -> None:
+    """Verify Matter 1.3 TXT fields (DT=14, PH=33, SII, SAI) and commissionable subtype records."""
+    import sys
+    from types import ModuleType
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+    mgr = rt.smartcore.matter
+    await mgr._async_load_store()
+
+    registered: list[Any] = []
+    unregistered: list[Any] = []
+
+    class _FakeServiceInfo:
+        def __init__(self, stype: str, name: str, *, port: int, properties: dict, server: str, parsed_addresses: list) -> None:
+            self.type = stype
+            self.name = name
+            self.port = port
+            self.properties = properties
+            self.server = server
+            self.parsed_addresses = parsed_addresses
+
+    class _FakeAzc:
+        async def async_register_service(self, info: Any) -> None:
+            registered.append(info)
+
+        async def async_unregister_service(self, info: Any) -> None:
+            unregistered.append(info)
+
+    fake_zc = ModuleType("homeassistant.components.zeroconf")
+    fake_zc.AsyncServiceInfo = _FakeServiceInfo  # type: ignore[attr-defined]
+
+    async def _get_azc(_hass: Any) -> _FakeAzc:
+        return _FakeAzc()
+
+    fake_zc.async_get_async_zeroconf = _get_azc  # type: ignore[attr-defined]
+    fake_net = ModuleType("homeassistant.components.network")
+
+    async def _get_addrs(_hass: Any) -> list[str]:
+        return ["192.168.1.10", "fe80::1", "2409:8a00::1"]
+
+    fake_net.async_get_announce_addresses = _get_addrs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "homeassistant.components.zeroconf", fake_zc)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.network", fake_net)
+
+    await mgr._async_advertise_mdns(5540, {"discriminator": 3521, "window_open": True})
+    assert [r.type for r in registered] == ["_matterc._udp.local."]
+    assert registered[0].name == "FFF180000DC1._matterc._udp.local."
+    txt = registered[0].properties
+    assert txt["DT"] == "14"
+    assert txt["PH"] == "33"
+    assert txt["D"] == "3521"
+    assert txt["CM"] == "1"
+    assert txt["SII"] == "500"
+    assert txt["SAI"] == "300"
+    assert registered[0].parsed_addresses == ["192.168.1.10", "fe80::1"]
+
+    await mgr._async_unregister_mdns()
+    assert len(unregistered) == 1
+    await rt.smartcore.async_stop()
+
+
+async def test_smartcore_matter_check_port_ignores_own_running_socket(hass, harness, tmp_path: Path) -> None:
+    """Running SmartCore Matter must report owned_by_smartcore=True and conflict=False on its own port."""
+    harness.hass.config.config_dir = str(tmp_path)
+    if getattr(harness.hass, "states", None) is None:
+        harness.hass.states = _FakeStates()
+    harness.hass.states.async_set("light.hall", "on", {"friendly_name": "Hall"})
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    started = await rt.smartcore.matter.async_start({"listen_port": 0})
+    assert started["ok"] is True
+    bound_port = int(started["port"])
+    probe = await rt.smartcore.matter.async_check_port(port=bound_port)
+    assert probe["conflict"] is False
+    assert probe.get("owned_by_smartcore") is True
+    assert probe["port"] == bound_port
+
+    # Explicit filter with 0 matches still locks explicit_device_set so OmniSwitchboard deltas do not leak
+    await rt.smartcore.matter.async_update_filter({"domains": ["cover"]})
+    assert rt.smartcore.matter.status()["metrics"]["bridged_devices"] == 0
+    rt.smartcore.switchboard.update_state_json(
+        json.dumps(
+            {
+                "entity_id": "light.unbridged_delta",
+                "did": "u1",
+                "name": "Unbridged",
+                "room": "Hall",
+                "domain": "light",
+                "aliases": [],
+                "state": "on",
+                "attributes": {},
+                "ranges": {},
+                "fast_path": False,
+                "updated_at_ms": 1,
+                "revision": 1,
+            }
+        ),
+        "ha",
+    )
+    import asyncio as _asyncio
+
+    await _asyncio.sleep(0.05)
+    assert rt.smartcore.matter.status()["metrics"]["bridged_devices"] == 0
+
+    # New entity added to HA matching filter refreshes cleanly via async_refresh_devices
+    harness.hass.states.async_set("cover.curtain_1", "closed", {"friendly_name": "Curtain"})
+    assert await rt.smartcore.matter.async_refresh_devices() == 1
+    assert rt.smartcore.matter.status()["metrics"]["bridged_devices"] == 1
     await rt.smartcore.async_stop()

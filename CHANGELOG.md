@@ -7,9 +7,16 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
 ### Added
 
-- **Zero-Tokio `smarthome-core@a58049d` Wave 4 Accelerators**:
+- **SmartCore Omni-Gateway (`smartcore-omni`, `smartcore-hap`, `smartcore-matter`, `smartcore-gemini` via `elvin-li/smarthome-core@8a2c5ad`)**:
+  - **Native Rust HomeKit Bridge (`smartcore-hap`)**: Pure-Rust HAP R2 accessory server (`SRP-6a`, `Ed25519`, `X25519`, ChaCha20-Poly1305 AEAD, TLV8, `EVENT/1.0` 20ms batching) with deterministic `aid`/`iid` persistence and one-click zero-re-pairing takeover/rollback from Home Assistant `homekit` or Homebridge `persist/` storage using dynamic `hass.config.path(".storage", ...)` resolution.
+  - **Native Rust Matter 1.3 Dynamic Bridge (`smartcore-matter`)**: Pure-Rust Matter Aggregator (`0x000E`) + Bridged Node (`0x0013`) engine on dual-stack UDP `:5540` with SPAKE2+ `PASE` / Sigma `CASE` / AES-128-CCM / Multi-Admin (up to 5 Fabrics) / QR SVG + 11-digit manual code / `MT:` Base38 setup payload, Matter 1.3 `_matterc._udp.local.` subtypes (`_L<disc>._sub`, `_S<short>._sub`, `_CM._sub`, `DT=14`, `PH=33`), and built-in **`home-assistant-matter-hub` (HAMH) storage scanner & migrator** + UDP `:5540` conflict guard.
+  - **Native Rust Gemini Home Semantic Hub (`smartcore-gemini`)**: Zero-GIL compact home state graph (`88.34%` context compression in benchmark), `< 1ms` local deterministic fast-intent bypass (`216.6 µs` avg), native `rustls` Gemini tool-calling client, and `SmartCore Gemini Home` Home Assistant `conversation` entity across all 13 locales.
+  - **Unified `OmniSwitchboard` & Modular Cargo Feature Pruning**: Cross-ecosystem loop suppression (`origin_source_tag`), `SO_REUSEPORT` mDNS coexistence, per-module Cargo feature gating in `rust/unihome_core` (shrinking `darwin_arm64.abi3.so` by `9%` to `3.89 MiB`), and SmartCore Console management tab (`smartcore-view.js`).
+- **Zero-Tokio `smarthome-core` Wave 4 Accelerators**:
   - `parse_ble_ad_ltv`, `parse_hci_le_adv_reports`, and `HciTapDecoder` (`mesh-core/hci-tap`) wired into `unihome/ble/ad.py` and `unihome/ble/router_ssh_proxy.py`.
   - `MeshPduCodec` (`mesh-core/mesh-pdu`) with pre-expanded hardware AES ciphers wired into `MeshDecoder`, `encrypt_network_pdu`, `decrypt_network_pdu`, `encrypt_access`, and `decrypt_access`.
   - `link_encode_frame` and `LinkFrameDecoder` (`protocols-core/wire-link`) wired into `unihome/transports/xiaomihub/link/codec.py`.
@@ -18,14 +25,15 @@ that matches the tag as the GitHub release notes.
 
 ### Fixed & Improved
 
+- **`090615.aircondition.*` VRF Sequential Mode Switch & Commit Flush (Hassbian `#342`)**: Write `on` and `mode` in separate single-property writes for `090615.aircondition.*` (or `mode_commit_temp` customizes) and perform a best-effort follow-up `target_temperature` commit write when switching modes cleanly without duplicating writes inside `async_set_temperature`.
 - **P0 Shutdown, Frontend & BLE Mesh Lifecycle**:
   - Registered `EVENT_HOMEASSISTANT_STOP` runtime shutdown in `__init__.py` and serialized idempotent `UniHomeRuntime.async_stop()` cancelling background tasks immediately after `supervisor.stop()`.
   - Cancelled in-flight cloud `inflight_inc` & `_bindkey` tasks on close/cancellation and bounded `Router.stop()` pending flush wait with guaranteed transport stops.
   - Constructed `stack.ble` before `stack._build_all()` and added `set_adapter()` on `EspHomeMeshTransport` & `EspHomeProxyPool` cleanly unsubscribing prior adapter listeners.
-  - Fixed `unihome-panel.js` entity cache/diff/hass guards, `view-utils.js` `RTCPeerConnection` error handling, and `customizes-view.js` JSON object validation.
+  - Fixed `unihome-panel.js` entity cache/diff/hass guards, `smartcore-view.js` SVG `<img src="data:image/svg+xml...">` rendering, ShadowRoot `<dialog>` handling, WAI-ARIA `tablist` navigation, `view-utils.js` `RTCPeerConnection` error handling, and `customizes-view.js` JSON object validation.
 - **P1 Event-Loop Hygiene, Trigger Gating & Protocol Throughput**:
-  - Offloaded peer CA checks, platform import materialization, and `integration_version()` off the event loop; eliminated sync `lexists`/`exists` checks in `esphome_mesh` flush & `go2rtc`; set `_loaded = True` on missing mesh sequence file; checked entry match in `panasonic_manager()` and cleaned manager buckets on unload.
-  - Gated `async_dispatcher_send` push signals on active device triggers (`_trigger_dids`), bounded `mesh_self_heal._last_beacon_ts` & `last_seen`, added `hub.forget_device()`, and switched Tuya/TP-Link/Haier/Yeelight/Aqara/Hue codecs to `unihome.net.jsonwire`.
+  - Offloaded peer CA checks, storage file I/O (`bridges/_common.py`), platform import materialization, and `integration_version()` off the event loop; eliminated sync `lexists`/`exists` checks in `esphome_mesh` flush & `go2rtc`; set `_loaded = True` on missing mesh sequence file; checked entry match in `panasonic_manager()` and cleaned manager buckets on unload.
+  - Gated `async_dispatcher_send` push signals on active device triggers (`_trigger_dids`), bounded `mesh_self_heal._last_beacon_ts` & `last_seen`, added `hub.forget_device()`, redacted SmartCore pairing QR/setup codes & local paths in `diagnostics.py`, and switched Tuya/TP-Link/Haier/Yeelight/Aqara/Hue codecs to `unihome.net.jsonwire`.
 
 ## [0.5.2] - 2026-12-16
 

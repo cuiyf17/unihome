@@ -541,10 +541,31 @@ function makeHarness({ showModalSupported = true, confirmResult = false, lang = 
   assert.equal(panel._s.lazyDraft.smartcore.g_key, undefined);
   assert.equal(panel._s.lazyDraft.smartcore.g_show_key, undefined);
 
-  // Error toast when WS returns { ok: false, error }
-  panel._hass.connection.sendMessagePromise = async () => ({ ok: false, error: "bad_gateway" });
+  // Running Matter suppresses self-conflict error alert, shows active banner & compact imported HAMH row
+  panel._s.lazyDraft.smartcore.status = {
+    runtime_running: true,
+    hap: { running: true, bridge_name: "HASS Bridge:21064", port: 21064, takeover_entry_id: "hk1", backups: { hk1: { source: "homeassistant_homekit" } }, metrics: { paired_clients_count: 3, accessory_count: 47 } },
+    matter: { running: true, listen_port: 5540, node_label: "Zhonghong AC", imported_from_hamh: { bridge_id: "b1" }, fabrics: [], pairing: { manual_code: "34970112332", qr_code: "MT:TEST", qr_svg: '<?xml version="1.0" standalone="yes"?><svg xmlns="http://www.w3.org/2000/svg"></svg>' }, metrics: { bridged_devices: 6 } },
+    legacy_hap: { homeassistant_homekit: [{ entry_id: "hk1", title: "HASS Bridge:21064", port: 21064, paired_count: 3, aid_count: 479, source: "homeassistant_homekit", disabled_by: "user" }], homebridge: [] },
+    hamh_installs: [{ storage_path: "/tmp/hamh", bridges: [{ id: "b1", name: "Zhonghong AC", device_count: 6, port: 5540 }] }],
+    port_conflict: { conflict: true, owned_by_smartcore: true, port: 5540, message: "should be hidden while running" },
+  };
+  await panel._act("lazy", { dataset: { mod: "smartcore", fn: "sc_tab", tab: "matter" } });
+  const matRunHtml = SC.renderSmartCoreCard({ busy: panel._busy, esc: P.esc, icon: P.icon, lang: "zh-Hans", panel });
+  assert.match(matRunHtml, /Rust Matter 1\.3 网桥运行中/);
+  assert.match(matRunHtml, /6 桥接设备/);
+  assert.match(matRunHtml, /<img src="data:image\/svg\+xml/i);
+  assert.match(matRunHtml, /已导入 HAMH 规则/);
+  assert.doesNotMatch(matRunHtml, /端口 UDP :5540 占用冲突/);
+  await panel._act("lazy", { dataset: { mod: "smartcore", fn: "sc_tab", tab: "hap" } });
+  const hapRunHtml = SC.renderSmartCoreCard({ busy: panel._busy, esc: P.esc, icon: P.icon, lang: "zh-Hans", panel });
+  assert.match(hapRunHtml, /Rust HomeKit 原生桥运行中/);
+  assert.match(hapRunHtml, /已接管/);
+
+  // Error toast when WS returns { ok: false, error, detail }
+  panel._hass.connection.sendMessagePromise = async () => ({ ok: false, error: "bad_gateway", detail: "boom" });
   await panel._act("lazy", { dataset: { mod: "smartcore", fn: "sc_hap_create" } });
-  assert.equal(panel._s.toast, "bad_gateway");
+  assert.equal(panel._s.toast, "bad_gateway: boom");
 
   // Submit listener prevents non-dialog form submission
   let normalPrevented = false;

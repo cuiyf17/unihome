@@ -171,3 +171,49 @@ async def test_writes_to_missing_roles_are_dropped():
 
 async def test_setup_entry_registers_factory():
     assert await registered_factory(climate_mod) == {"platform": "climate", "factory": UniHomeClimate}
+
+
+async def test_090615_vrf_mode_switch_sequential_and_commit_temp():
+    from types import SimpleNamespace
+
+    ent, rt = ac()
+    ent.info = SimpleNamespace(did="9001", model="090615.aircondition.ktp", name="Thing")
+    # Already ON at 25°C -> switching mode sends MODE then TARGET sequentially
+    rt.values[ON] = True
+    rt.values[MODE] = 1
+    rt.values[TARGET] = 25.0
+    await ent.async_set_hvac_mode(M.HEAT)
+    assert rt.writes == [{MODE: 2}, {TARGET: 25.0}]
+
+    # When OFF -> sends ON, MODE, TARGET in separate single-property writes
+    rt.writes.clear()
+    rt.values[ON] = False
+    rt.values[TARGET] = 24.0
+    await ent.async_set_hvac_mode(M.COOL)
+    assert rt.writes == [{ON: True}, {MODE: 1}, {TARGET: 24.0}]
+
+    # async_set_temperature with hvac_mode avoids writing target_temperature twice
+    rt.writes.clear()
+    rt.values[ON] = True
+    await ent.async_set_temperature(temperature=26.0, hvac_mode=M.HEAT)
+    assert rt.writes == [{MODE: 2}, {TARGET: 26.0}]
+
+    # Best-effort commit_temp does not fail mode switch if target_temperature write raises
+    rt.writes.clear()
+    orig_set = rt.async_set
+
+    async def fail_temp(did, values):
+        if TARGET in values:
+            raise RuntimeError("unsupported in fan mode")
+        await orig_set(did, values)
+
+    rt.async_set = fail_temp
+    await ent.async_set_hvac_mode(M.FAN_ONLY)
+    assert rt.writes == [{MODE: 4}]
+
+    # Opt-in desc_opts={"mode_commit_temp": True} works on custom models
+    ent2, rt2 = ac(mode_commit_temp=True)
+    rt2.values[ON] = True
+    rt2.values[TARGET] = 23.0
+    await ent2.async_set_hvac_mode(M.DRY)
+    assert rt2.writes == [{MODE: 3}, {TARGET: 23.0}]

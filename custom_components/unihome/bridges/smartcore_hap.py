@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
+import fnmatch
 import json
 import logging
 from pathlib import Path
@@ -19,7 +20,7 @@ from homeassistant.helpers.storage import Store
 
 from .._util import run_blocking
 from ..native import get_native_core
-from ._common import atomic_write_json, read_json_file
+from ._common import async_get_ha_zeroconf, atomic_write_json, read_json_file
 from .hap_storage import parse_ha_homekit_storage, parse_homebridge_persist, resolve_storage_dir
 
 _LOG = logging.getLogger(__name__)
@@ -52,6 +53,66 @@ def _random_pincode() -> str:
 def _random_setup_id() -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(4))
+
+
+def _parse_client_permission(val: Any) -> int:
+    """Normalize HA ``client_properties`` entries (`int` or ``{\"permissions\": int}``)."""
+    if isinstance(val, Mapping):
+        val = val.get("permissions", 1)
+    if isinstance(val, bool):
+        return int(val)
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _lower_set(vals: Any) -> frozenset[str]:
+    if not isinstance(vals, Iterable) or isinstance(vals, (str, bytes, Mapping)):
+        return frozenset()
+    return frozenset(str(x).strip().lower() for x in vals if str(x).strip())
+
+
+def _lower_globs(vals: Any) -> tuple[str, ...]:
+    if not isinstance(vals, Iterable) or isinstance(vals, (str, bytes, Mapping)):
+        return ()
+    return tuple(str(x).strip().lower() for x in vals if str(x).strip())
+
+
+def _filter_hap_snapshots(snaps: list[dict[str, Any]], flt: Any) -> list[dict[str, Any]]:
+    """Apply an imported HA HomeKit filter (include/exclude domains, entities, globs)."""
+    if not isinstance(flt, Mapping) or not flt:
+        return snaps
+    inc_entities = _lower_set(flt.get("include_entities"))
+    inc_domains = _lower_set(flt.get("include_domains"))
+    inc_globs = _lower_globs(flt.get("include_entity_globs"))
+    exc_entities = _lower_set(flt.get("exclude_entities"))
+    exc_domains = _lower_set(flt.get("exclude_domains"))
+    exc_globs = _lower_globs(flt.get("exclude_entity_globs"))
+    has_inc = bool(inc_entities or inc_domains or inc_globs)
+    if not (has_inc or exc_entities or exc_domains or exc_globs):
+        return snaps
+
+    out: list[dict[str, Any]] = []
+    for snap in snaps:
+        eid = str(snap.get("entity_id") or "").strip().lower()
+        if not eid:
+            continue
+        dom = str(snap.get("domain") or eid.partition(".")[0]).strip().lower()
+        if (
+            eid in exc_entities
+            or dom in exc_domains
+            or any(fnmatch.fnmatchcase(eid, g) for g in exc_globs)
+        ):
+            continue
+        if has_inc and not (
+            eid in inc_entities
+            or dom in inc_domains
+            or any(fnmatch.fnmatchcase(eid, g) for g in inc_globs)
+        ):
+            continue
+        out.append(snap)
+    return out
 
 
 class SmartCoreHapManager:
@@ -178,20 +239,7 @@ class SmartCoreHapManager:
             "mac": target.get("mac"),
         }
 
-        # Disable HA official homekit config entry cleanly so it releases its TCP port
-        disabled_ha_entry = False
-        if source == "homeassistant_homekit" and getattr(self.hass, "config_entries", None) is not None:
-            ce = self.hass.config_entries
-            with suppress(Exception):
-                from homeassistant.config_entries import ConfigEntryDisabler
-
-                await ce.async_set_disabled_by(tid, ConfigEntryDisabler.USER)
-                disabled_ha_entry = True
-
-        bind_port = int(port_override if port_override is not None else target.get("port") or 21063)
-        if port_override is None and bind_port > 0:
-            await self._wait_port_free(bind_port, timeout_s=2.5)
-
+        raw_client_props = target.get("client_properties") or target.get("paired_clients_permission") or {}
         import_state = {
             "mac": target.get("mac") or "02:00:00:00:00:01",
             "config_version": int(target.get("config_version") or 1),
@@ -199,8 +247,12 @@ class SmartCoreHapManager:
             "public_key_hex": target.get("public_key") or "",
             "paired_clients": target.get("paired_clients") or {},
             "client_properties": {
-                str(k): int(v) for k, v in (target.get("client_properties") or {}).items()
-            },
+                str(k): _parse_client_permission(v)
+                for k, v in raw_client_props.items()
+                if str(k).strip()
+            }
+            if isinstance(raw_client_props, Mapping)
+            else {},
             "setup_id": target.get("setup_id") or _random_setup_id(),
             "pincode": target.get("pincode") or _random_pincode(),
             "aid_allocations": {
@@ -212,6 +264,9 @@ class SmartCoreHapManager:
                 if isinstance(imap, Mapping)
             },
         }
+        bind_port = int(
+            port_override if port_override is not None else target.get("port") or 21063
+        )
         hap_cfg = {
             "bridge_name": str(target.get("title") or "UniHome SmartCore Bridge"),
             "bind_ip": "0.0.0.0",
@@ -222,10 +277,27 @@ class SmartCoreHapManager:
             "category": 2,
             "config_version": import_state["config_version"],
             "import_state": import_state,
+            "filter": dict(target.get("filter") or {}) if isinstance(target.get("filter"), Mapping) else {},
+            "takeover_entry_id": tid,
         }
+
+        disabled_ha_entry = False
         try:
+            # Disable HA official homekit config entry cleanly so it releases its TCP port
+            if source == "homeassistant_homekit" and getattr(self.hass, "config_entries", None) is not None:
+                ce = self.hass.config_entries
+                with suppress(Exception):
+                    from homeassistant.config_entries import ConfigEntryDisabler
+
+                    await ce.async_set_disabled_by(tid, ConfigEntryDisabler.USER)
+                    disabled_ha_entry = True
+
+            if port_override is None and hap_cfg["port"] > 0:
+                await self._wait_port_free(int(hap_cfg["port"]), timeout_s=3.5)
+
             start_res = await self.async_start(hap_cfg)
         except Exception as err:
+            _LOG.warning("SmartCore HAP takeover failed for %s: %s: %s", tid, type(err).__name__, err)
             if disabled_ha_entry:
                 with suppress(Exception):
                     await self.hass.config_entries.async_set_disabled_by(tid, None)
@@ -367,6 +439,25 @@ class SmartCoreHapManager:
             )
         return res
 
+    async def async_refresh_devices(self) -> int:
+        """Re-apply active HAP filter against current HA states when running."""
+        srv = self._server
+        if srv is None or not self._running:
+            return 0
+        prev_cv = srv.metrics().get("config_version")
+        active = self._config.get("active")
+        flt = active.get("filter") if isinstance(active, Mapping) else None
+        snaps = _filter_hap_snapshots(self.omni.build_entity_snapshots(), flt)
+        await run_blocking(
+            self.hass,
+            srv.update_devices_json,
+            json.dumps(snaps, allow_nan=False),
+        )
+        new_cv = srv.metrics().get("config_version")
+        if new_cv != prev_cv and self._server is srv and self._running:
+            await self._async_advertise_mdns(srv, int(self._bridge_meta.get("port") or 0))
+        return len(snaps)
+
     async def async_ensure_started(self) -> dict[str, Any]:
         await self._async_load_store()
         if self._running:
@@ -381,9 +472,8 @@ class SmartCoreHapManager:
         nat = self.omni._native or get_native_core()
         self.omni.ensure_active()
         srv = await run_blocking(self.hass, nat.HapBridgeServer, json.dumps(dict(config)), self.omni.switchboard)
-        snaps = self.omni.build_entity_snapshots()
-        if snaps:
-            await run_blocking(self.hass, srv.update_devices_json, json.dumps(snaps, allow_nan=False))
+        snaps = _filter_hap_snapshots(self.omni.build_entity_snapshots(), config.get("filter"))
+        await run_blocking(self.hass, srv.update_devices_json, json.dumps(snaps, allow_nan=False))
         bound_port = await run_blocking(self.hass, srv.start)
         self._server = srv
         self._running = True
@@ -391,6 +481,7 @@ class SmartCoreHapManager:
             "bridge_name": config.get("bridge_name", "UniHome SmartCore Bridge"),
             "port": bound_port,
             "mac": config.get("mac", ""),
+            "takeover_entry_id": str(config.get("takeover_entry_id") or ""),
             "setup_uri": srv.setup_uri(),
             "setup_qr_svg": srv.setup_qr_svg(),
         }
@@ -398,12 +489,12 @@ class SmartCoreHapManager:
         return {"ok": True, "port": bound_port, **self.status()}
 
     async def _async_advertise_mdns(self, srv: Any, port: int) -> None:
-        with suppress(Exception):
+        try:
             rec = json.loads(srv.mdns_record_json(port))
             self.omni.mdns.set_records_json(json.dumps([rec]))
-            from homeassistant.components.zeroconf import AsyncServiceInfo, async_get_async_zeroconf
+            from homeassistant.components.zeroconf import AsyncServiceInfo
 
-            azc = await async_get_async_zeroconf(self.hass)
+            azc = await async_get_ha_zeroconf(self.hass)
             if azc is not None and port > 0:
                 parsed_addresses: list[str] = []
                 with suppress(Exception):
@@ -428,6 +519,10 @@ class SmartCoreHapManager:
                         await prev_azc.async_unregister_service(prev_info)
                 await azc.async_register_service(info)
                 self._mdns_handle = (azc, info)
+        except ImportError:
+            pass
+        except Exception as err:
+            _LOG.warning("SmartCore HAP mDNS advertise failed: %s", err)
 
     def update_camera_snapshot(self, entity_id: str, jpeg_bytes: bytes) -> None:
         if self._server is not None and jpeg_bytes:
@@ -460,6 +555,7 @@ class SmartCoreHapManager:
             "running": self._running,
             "bridge_name": self._bridge_meta.get("bridge_name") or (self._config.get("active") or {}).get("bridge_name", ""),
             "port": self._bridge_meta.get("port") or (self._config.get("active") or {}).get("port", 0),
+            "takeover_entry_id": self._bridge_meta.get("takeover_entry_id") or (self._config.get("active") or {}).get("takeover_entry_id", ""),
             "backups": {
                 k: {bk: bv for bk, bv in v.items() if bk != "backup_dir"}
                 for k, v in (self._config.get("backups") or {}).items()

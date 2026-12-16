@@ -6,6 +6,7 @@ from contextlib import suppress
 import ipaddress
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,9 @@ from homeassistant.helpers.storage import Store
 
 from .._util import run_blocking
 from ..native import get_native_core
+from ._common import async_get_ha_zeroconf
 from .hamh_migrator import (
+    _probe_tcp_listening,
     check_matter_port_conflict,
     compile_hamh_filter,
     scan_hamh_installations,
@@ -75,7 +78,7 @@ class SmartCoreMatterManager:
     __slots__ = (
         "_config",
         "_last_port_conflict",
-        "_mdns_handle",
+        "_mdns_handles",
         "_pairing_cache",
         "_running",
         "_server",
@@ -90,7 +93,7 @@ class SmartCoreMatterManager:
         self._store: Store[dict[str, Any]] = Store(hass, _STORE_VERSION, _STORE_KEY, private=True)
         self._config: dict[str, Any] = {}
         self._server: Any = None
-        self._mdns_handle: Any = None
+        self._mdns_handles: list[tuple[Any, Any]] = []
         self._running = False
         self._last_port_conflict: dict[str, Any] | None = None
         self._pairing_cache: dict[tuple[int, int, int, int], dict[str, Any]] = {}
@@ -129,6 +132,31 @@ class SmartCoreMatterManager:
         await self._async_load_store()
         raw_port = port if port is not None else self._config.get("listen_port")
         target_port = int(5540 if raw_port is None else raw_port)
+        if self._running and self._server is not None and target_port > 0:
+            cur_bound = 0
+            with suppress(Exception):
+                raw_cur = self._server.metrics().get("listen_port")
+                cur_bound = int(self._config.get("listen_port") if raw_cur is None else raw_cur)
+            if cur_bound == target_port:
+                http_alive = await run_blocking(self.hass, _probe_tcp_listening, int(http_port))
+                res = {
+                    "conflict": False,
+                    "owned_by_smartcore": True,
+                    "port": target_port,
+                    "ipv4_busy": False,
+                    "ipv6_busy": False,
+                    "http_port": int(http_port),
+                    "http_port_alive": http_alive,
+                    "pid": os.getpid(),
+                    "process_name": "unihome-smartcore-matter",
+                    "launchd_label": "",
+                    "user": "",
+                    "stop_command": "",
+                    "message": f"SmartCore Matter Bridge is running on UDP :{target_port}.",
+                }
+                self._last_port_conflict = res
+                return res
+
         cfg_dir = resolve_storage_dir(self.hass).parent
 
         def _probe() -> dict[str, Any]:
@@ -205,6 +233,12 @@ class SmartCoreMatterManager:
             installations=installs,
         )
         matched = self.filter_snapshots(self.omni.build_entity_snapshots())
+        if self._server is not None and self._running:
+            await run_blocking(
+                self.hass,
+                self._server.set_devices_json,
+                json.dumps(matched, allow_nan=False),
+            )
         return {
             "ok": True,
             "imported_bridge": self._config["imported_from_hamh"],
@@ -228,6 +262,18 @@ class SmartCoreMatterManager:
             snaps = self.filter_snapshots(self.omni.build_entity_snapshots())
             self._server.set_devices_json(json.dumps(snaps, allow_nan=False))
         return {"ok": True, "filter": self._config["filter"]}
+
+    async def async_refresh_devices(self) -> int:
+        """Re-apply Matter device filter against current HA states when running."""
+        if self._server is None or not self._running:
+            return 0
+        filtered = self.filter_snapshots(self.omni.build_entity_snapshots())
+        await run_blocking(
+            self.hass,
+            self._server.set_devices_json,
+            json.dumps(filtered, allow_nan=False),
+        )
+        return len(filtered)
 
     async def async_ensure_started(self) -> dict[str, Any]:
         await self._async_load_store()
@@ -312,8 +358,7 @@ class SmartCoreMatterManager:
             filtered = [s for s in all_snaps if matcher(s)]
         else:
             filtered = all_snaps
-        if filtered:
-            await run_blocking(self.hass, srv.set_devices_json, json.dumps(filtered, allow_nan=False))
+        await run_blocking(self.hass, srv.set_devices_json, json.dumps(filtered, allow_nan=False))
         bound_port = await run_blocking(self.hass, srv.start)
 
         # Commit config changes only after srv.start() succeeds.
@@ -353,17 +398,19 @@ class SmartCoreMatterManager:
         return out
 
     async def _async_unregister_mdns(self) -> None:
-        if self._mdns_handle is not None:
-            azc, info = self._mdns_handle
-            self._mdns_handle = None
+        if not self._mdns_handles:
+            return
+        handles = list(self._mdns_handles)
+        self._mdns_handles.clear()
+        for azc, info in handles:
             with suppress(Exception):
                 await azc.async_unregister_service(info)
 
     async def _async_advertise_mdns(self, port: int, pairing: Mapping[str, Any]) -> None:
-        with suppress(Exception):
-            from homeassistant.components.zeroconf import AsyncServiceInfo, async_get_async_zeroconf
+        try:
+            from homeassistant.components.zeroconf import AsyncServiceInfo
 
-            azc = await async_get_async_zeroconf(self.hass)
+            azc = await async_get_ha_zeroconf(self.hass)
             if azc is None or port <= 0:
                 return
             await self._async_unregister_mdns()
@@ -376,6 +423,7 @@ class SmartCoreMatterManager:
                 raw_disc = self._config.get("discriminator")
             disc = int(3840 if raw_disc is None else raw_disc)
             inst_id = f"{vid:04X}{pid:04X}{disc:04X}".upper()
+            window_open = bool(pairing.get("window_open"))
             parsed_addresses: list[str] = []
             with suppress(Exception):
                 from homeassistant.components.network import async_get_announce_addresses
@@ -383,21 +431,32 @@ class SmartCoreMatterManager:
                 parsed_addresses = self._filter_announce_addresses(
                     await async_get_announce_addresses(self.hass) or ()
                 )
-            info = AsyncServiceInfo(
+            txt = {
+                "VP": f"{vid}+{pid}",
+                "D": str(disc),
+                "CM": "1" if window_open else "0",
+                "DT": "14",
+                "DN": str(self._config.get("node_label") or "UniHome"),
+                "PH": "33",
+                "SII": "500",
+                "SAI": "300",
+            }
+            svc_name = f"{inst_id}._matterc._udp.local."
+            host_name = f"{inst_id.lower()}.local."
+            primary = AsyncServiceInfo(
                 "_matterc._udp.local.",
-                f"{inst_id}._matterc._udp.local.",
+                svc_name,
                 port=port,
-                properties={
-                    "VP": f"{vid}+{pid}",
-                    "D": str(disc),
-                    "CM": "1" if pairing.get("window_open") else "0",
-                    "DN": str(self._config.get("node_label") or "UniHome"),
-                },
-                server=f"{inst_id.lower()}.local.",
+                properties=txt,
+                server=host_name,
                 parsed_addresses=parsed_addresses,
             )
-            await azc.async_register_service(info)
-            self._mdns_handle = (azc, info)
+            await azc.async_register_service(primary)
+            self._mdns_handles.append((azc, primary))
+        except ImportError:
+            pass
+        except Exception as err:
+            _LOG.warning("SmartCore Matter mDNS advertise failed: %s", err)
 
     async def async_open_commissioning_window(
         self,

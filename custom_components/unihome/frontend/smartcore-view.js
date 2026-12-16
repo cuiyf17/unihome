@@ -65,7 +65,12 @@ function _isZh(panel, lang) {
 }
 
 function _safeSvgImg(rawSvg, alt, esc) {
-  const s = typeof rawSvg === "string" ? rawSvg.trim() : "";
+  let s = typeof rawSvg === "string" ? rawSvg.trim() : "";
+  if (s.startsWith("<?xml")) {
+    const end = s.indexOf("?>");
+    if (end < 0) return "";
+    s = s.slice(end + 2).trimStart();
+  }
   if (!s.startsWith("<svg")) return "";
   return `<img src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(s)}" alt="${esc(alt)}" class="sc-qr-img">`;
 }
@@ -163,14 +168,24 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
     const hbItems = (legacyHap && legacyHap.homebridge) || [];
     const allLegacy = [...haItems, ...hbItems];
     const hasBackups = Object.keys(hap.backups || {}).length > 0;
+    const hapActiveHtml = hap.running
+      ? `<div class="sc-alert ok" role="status"><b>${isZh ? "Rust HomeKit 原生桥运行中" : "Rust HomeKit Bridge Running"}: ${esc(hap.bridge_name || "SmartCore HAP")}</b>
+        <div class="sc-hint">:${esc(hap.port || 0)} · ${esc(hap.metrics?.paired_clients_count || 0)} ${isZh ? "已配对端" : "paired"} · ${esc(hap.metrics?.accessory_count || 0)} ${isZh ? "配件" : "accessories"}</div></div>`
+      : "";
     const legacyHtml = allLegacy.length
       ? allLegacy
-          .map(
-            (b) => `<div class="row"><div class="name"><b>${esc(b.title || b.entry_id)}</b>
+          .map((b) => {
+            const isTaken =
+              (hap.running && hap.takeover_entry_id === b.entry_id) ||
+              (b.disabled_by === "user" && Boolean(hap.backups && hap.backups[b.entry_id]));
+            const actBtn = isTaken
+              ? `<span class="pill ok">${isZh ? "已接管" : "Taken Over"}</span>`
+              : `<button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_takeover_confirm" data-eid="${esc(b.entry_id)}" data-src="${esc(b.source)}" ${scBusy ? "disabled" : ""}>${isZh ? "一键无损夺舍" : "Lossless Takeover"}</button>`;
+            return `<div class="row"><div class="name"><b>${esc(b.title || b.entry_id)}</b>
             <span class="pill">${esc(b.source === "homebridge" ? "Homebridge" : "HA HomeKit")}</span>
             <small><code>${esc(b.mac || "")}</code> · :${esc(b.port)} · ${esc(b.paired_count || 0)} ${isZh ? "已配对端" : "paired"} · ${esc(b.aid_count || 0)} ${isZh ? "配件" : "AIDs"}</small></div>
-            <button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_takeover_confirm" data-eid="${esc(b.entry_id)}" data-src="${esc(b.source)}" ${scBusy ? "disabled" : ""}>${isZh ? "一键无损夺舍" : "Lossless Takeover"}</button></div>`,
-          )
+            ${actBtn}</div>`;
+          })
           .join("")
       : `<p class="muted sc-empty-hint">${isZh ? "点击“扫描存量桥接”检查本地 HA HomeKit 或 Homebridge 存档。" : "Click Scan Legacy Bridges to detect HA HomeKit or Homebridge persist/ state."}</p>`;
 
@@ -180,6 +195,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       : "";
 
     return `
+      ${hapActiveHtml}
       <div class="acts mb8">
         <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_scan" ${scBusy ? "disabled" : ""}>${_icon("magnify", 14)}${isZh ? "扫描存量桥接" : "Scan Legacy Bridges"}</button>
         <button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_create" ${scBusy ? "disabled" : ""}>${_icon("plus", 14)}${isZh ? "新建分桥" : "Create Bridge"}</button>
@@ -194,14 +210,19 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
   const renderMatterPanel = () => {
     const manualPath = d.hamh_path ?? "";
     const portVal = d.m_port ?? matter.listen_port ?? 5540;
+    const importedId = matter.imported_from_hamh?.bridge_id || "";
     const hamhHtml = hamhList.length
       ? hamhList
           .map((inst) =>
             (inst.bridges || [])
-              .map(
-                (b) => `<div class="sc-alert ok"><b>${isZh ? "发现旧版 home-assistant-matter-hub" : "Detected Legacy HAMH"}: ${esc(b.name)}</b>
-                <div class="sc-hint">${esc(inst.launchd_label || inst.storage_path)} · ${esc(b.device_count || 0)} ${isZh ? "设备" : "devices"} · ${isZh ? "端口" : "port"} ${esc(b.port)}</div>
-                <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_import_hamh" data-bid="${esc(b.id)}" data-path="${esc(inst.storage_path)}" ${scBusy ? "disabled" : ""}>${isZh ? "一键导入 HAMH 过滤规则与名称" : "Import HAMH Rules"}</button></div></div>`,
+              .map((b) =>
+                importedId === b.id
+                  ? `<div class="row"><div class="name"><b>${isZh ? "已导入 HAMH 规则" : "Imported HAMH"}: ${esc(b.name)}</b>
+                    <small>${esc(inst.storage_path)} · ${esc(b.device_count || 0)} ${isZh ? "设备" : "devices"}</small></div>
+                    <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_import_hamh" data-bid="${esc(b.id)}" data-path="${esc(inst.storage_path)}" ${scBusy ? "disabled" : ""}>${isZh ? "重新导入" : "Re-import"}</button></div>`
+                  : `<div class="sc-alert ok"><b>${isZh ? "发现旧版 home-assistant-matter-hub" : "Detected Legacy HAMH"}: ${esc(b.name)}</b>
+                    <div class="sc-hint">${esc(inst.launchd_label || inst.storage_path)} · ${esc(b.device_count || 0)} ${isZh ? "设备" : "devices"} · ${esc(b.port)} ${isZh ? "端口" : "port"}</div>
+                    <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_import_hamh" data-bid="${esc(b.id)}" data-path="${esc(inst.storage_path)}" ${scBusy ? "disabled" : ""}>${isZh ? "一键导入 HAMH 过滤规则与名称" : "Import HAMH Rules"}</button></div></div>`,
               )
               .join(""),
           )
@@ -209,7 +230,8 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       : "";
 
     let conflictHtml = "";
-    if (portConflict?.conflict) {
+    const hasConflict = Boolean(portConflict?.conflict) && !matter.running && !portConflict?.owned_by_smartcore;
+    if (hasConflict) {
       conflictHtml = `<div class="sc-alert err" role="alert"><b>${isZh ? "端口 UDP :5540 占用冲突" : "UDP :5540 Port Conflict"}</b>
         <div>${esc(portConflict.message || "")}</div>
         ${portConflict.stop_command ? `<div class="mt8"><code>${esc(portConflict.stop_command)}</code> <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_copy_stop" data-cmd="${esc(portConflict.stop_command)}">${isZh ? "复制停用命令" : "Copy Stop Command"}</button></div>` : ""}
@@ -217,10 +239,17 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
     } else if (portConflict?.http_port_alive) {
       conflictHtml = `<div class="sc-alert warn" role="status"><b>${isZh ? "检测到旧版 HTTP 管理端口仍在运行" : "Legacy HTTP Port Alive"}</b>
         <div>${esc(portConflict.message || (isZh ? "UDP :5540 当前空闲，但旧版 HAMH/Matterbridge HTTP 服务仍在运行。" : "UDP :5540 is free, though a legacy HAMH/Matterbridge HTTP service is still active."))}</div></div>`;
-    } else if (portConflict && portConflict.conflict === false) {
+    } else if (portConflict && portConflict.conflict === false && !matter.running) {
       const checkedPort = portConflict.port || portVal || 5540;
       conflictHtml = `<div class="sc-alert ok" role="status">${esc(portConflict.message || (isZh ? `UDP :${checkedPort} 空闲可用` : `UDP :${checkedPort} is free and ready`))}</div>`;
     }
+
+    const fabrics = Array.isArray(matter.fabrics) ? matter.fabrics : [];
+    const bridgedCount = Math.max(0, Number(matter.metrics?.bridged_devices || 0));
+    const matterActiveHtml = matter.running
+      ? `<div class="sc-alert ok" role="status"><b>${isZh ? "Rust Matter 1.3 网桥运行中" : "Rust Matter 1.3 Bridge Running"}: ${esc(matter.node_label || "UniHome")}</b>
+        <div class="sc-hint">UDP :${esc(matter.listen_port || portVal)} · ${esc(bridgedCount)} ${isZh ? "桥接设备" : "bridged"} · ${esc(fabrics.length)} Fabrics</div></div>`
+      : "";
 
     const pairing = matter.pairing || {};
     const matterQrImg = _safeSvgImg(pairing.qr_svg, isZh ? "Matter 配网二维码" : "Matter Commissioning QR Code", esc);
@@ -231,7 +260,6 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
         <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_ecm" ${scBusy ? "disabled" : ""}>${isZh ? "开启多生态增配窗口 (ECM)" : "Open Multi-Admin Window"}</button></div></div></div>`
       : "";
 
-    const fabrics = Array.isArray(matter.fabrics) ? matter.fabrics : [];
     const fabricsHtml = fabrics.length
       ? `<div class="mt8"><b>${isZh ? "已绑定生态 Fabrics" : "Bound Fabrics"} (${fabrics.length})</b>${fabrics
           .map(
@@ -242,8 +270,10 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       : "";
 
     return `
-      ${hamhHtml}
+      ${matterActiveHtml}
+      ${pairingHtml}
       ${conflictHtml}
+      ${hamhHtml}
       <form class="sc-form" id="sc-matter-form">
         <div class="form-grid">
           <div class="sc-field"><label for="sc-mat-port">${isZh ? "Matter UDP 端口" : "Matter UDP Port"}</label><input id="sc-mat-port" name="listen_port" type="text" inputmode="numeric" data-bind="lazy.smartcore.m_port" value="${esc(portVal)}" aria-describedby="sc-mat-port-h"><span id="sc-mat-port-h" class="sc-hint">${isZh ? "标准 Matter 端口 5540（IPv4/IPv6 双栈）" : "Standard Matter UDP port 5540"}</span></div>
@@ -257,7 +287,6 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
             : `<button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_start" ${scBusy ? "disabled" : ""}>${isZh ? "启动 Rust Matter 网桥" : "Start Matter Bridge"}</button>`}
         </div>
       </form>
-      ${pairingHtml}
       ${fabricsHtml}
     `;
   };
@@ -378,7 +407,7 @@ export async function handleAction({ fn, ds, panel, WS }) {
   const toastErr = (msg) => panel?._toast?.(msg || (isZh ? "操作失败" : "Action failed"));
   const checkRes = (res) => {
     if (res && res.ok === false) {
-      toastErr(res.error || res.message);
+      toastErr(res.detail ? `${res.error || "error"}: ${res.detail}` : (res.error || res.message));
       return false;
     }
     return true;

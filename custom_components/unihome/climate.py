@@ -1,6 +1,7 @@
 """Climate platform: air conditioners, heaters, thermostats."""
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable
 from typing import Any, ClassVar
@@ -27,6 +28,7 @@ _KEYWORDS: tuple[tuple[tuple[str, ...], HVACMode], ...] = (
 )
 SWING_ON, SWING_OFF = "on", "off"
 _OFF_RE = re.compile(r"^(?:off|idle|stop|power ?off|shut ?down|关闭|关机|关|待机|空闲|停止)$")
+_LOG = logging.getLogger(__name__)
 
 
 def hvac_for(description: str) -> HVACMode | None:
@@ -371,22 +373,49 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
     async def async_turn_off(self) -> None:
         await self.async_set_hvac_mode(HVACMode.OFF)
 
-    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+    def _needs_mode_commit_temp(self) -> bool:
+        if bool(self.desc_opts.get("mode_commit_temp")):
+            return True
+        model = str(getattr(self.info, "model", "") or "").strip().lower()
+        return model.startswith("090615.aircondition.")
+
+    async def _async_set_hvac_mode(self, hvac_mode: HVACMode, *, commit_temp: bool = True) -> None:
         if hvac_mode == HVACMode.OFF:
             if self.has("on"):
                 await self.async_set_roles({"on": False})
             elif HVACMode.OFF in self._mode_map:
                 await self.async_set_roles({"mode": self._mode_map[HVACMode.OFF]})
             return
+        if self._needs_mode_commit_temp():
+            if self.has("on") and safe_bool(self.pv("on")) is not True:
+                await self.async_set_roles({"on": True})
+            if hvac_mode in self._mode_map:
+                await self.async_set_roles({"mode": self._mode_map[hvac_mode]})
+            if commit_temp and self.has("target_temperature"):
+                cur_temp = self.native_target_temperature
+                if cur_temp is not None:
+                    try:
+                        await self.async_set_roles({"target_temperature": cur_temp})
+                    except Exception as err:
+                        _LOG.debug(
+                            "%s follow-up target_temperature commit after mode=%s failed: %s",
+                            self.did,
+                            hvac_mode,
+                            err,
+                        )
+            return
         values: dict[str, Any] = {"on": True} if self.has("on") else {}
         if hvac_mode in self._mode_map:
             values["mode"] = self._mode_map[hvac_mode]
         await self.async_set_roles(values)
 
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        await self._async_set_hvac_mode(hvac_mode, commit_temp=True)
+
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if ATTR_TEMPERATURE in kwargs:
             if kwargs.get("hvac_mode"):
-                await self.async_set_hvac_mode(kwargs["hvac_mode"])
+                await self._async_set_hvac_mode(kwargs["hvac_mode"], commit_temp=False)
             await self.async_set_roles({"target_temperature": kwargs[ATTR_TEMPERATURE]})
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:

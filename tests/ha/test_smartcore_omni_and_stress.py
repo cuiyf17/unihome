@@ -352,3 +352,30 @@ async def test_omni_zero_disk_io_nan_safety_and_options_restart(
     assert rt.smartcore._stopped is False
     assert rt.smartcore.matter.status()["running"] is True
     await rt.smartcore.async_stop()
+
+
+async def test_smartcore_homeassistant_started_refreshes_filtered_bridges(harness, tmp_path: Path) -> None:
+    """When SmartCore starts during early boot, homeassistant_started refreshes HAP and Matter filters."""
+    harness.hass.config.config_dir = str(tmp_path)
+    if getattr(harness.hass, "states", None) is None:
+        harness.hass.states = _FakeStates()
+    harness.hass.is_running = False
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    await rt.smartcore.matter.async_start(
+        {"listen_port": 0, "filter": {"domains": ["cover"]}}
+    )
+    assert rt.smartcore.matter.status()["metrics"]["bridged_devices"] == 0
+
+    rt.smartcore.start_enabled()
+    harness.hass.states.async_set("cover.late_curtain", "open", {"friendly_name": "Late Curtain"})
+    harness.hass.states.async_set("light.unmatched_lamp", "on", {"friendly_name": "Lamp"})
+    await rt.smartcore._async_post_ha_start_refresh()
+
+    assert rt.smartcore.matter.status()["metrics"]["bridged_devices"] == 1
+    assert rt.smartcore.matter._server.endpoint_id_for("cover.late_curtain") is not None
+    assert rt.smartcore.matter._server.endpoint_id_for("light.unmatched_lamp") is None
+    await rt.smartcore.async_stop()

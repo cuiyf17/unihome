@@ -45,9 +45,10 @@ class SmartCoreOmniManager:
         "_drain_task",
         "_entity_meta",
         "_gemini",
+        "_ha_started_unsub",
         "_ha_unsub",
         "_hap",
-        "_internal_opt_update",
+        "_internal_opt_snapshot",
         "_matter",
         "_mdns",
         "_native",
@@ -70,11 +71,12 @@ class SmartCoreOmniManager:
         self._gemini: Any = None
         self._drain_task: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._ha_started_unsub: Any = None
         self._ha_unsub: Any = None
         self._bus_unsubs: list[Any] = []
         self._self_ctx: dict[str, float] = {}
         self._entity_meta: dict[str, dict[str, Any]] = {}
-        self._internal_opt_update = False
+        self._internal_opt_snapshot: str | None = None
         self._started = False
         self._stopped = False
 
@@ -323,6 +325,27 @@ class SmartCoreOmniManager:
             self._spawn_bg(self.matter.async_ensure_started())
         if gem_en:
             self._spawn_bg(self.gemini.async_start())
+        if not getattr(self.hass, "is_running", True) and self._ha_started_unsub is None:
+            ha_bus = getattr(self.hass, "bus", None)
+            listen_once = getattr(ha_bus, "async_listen_once", None)
+            if callable(listen_once):
+                self._ha_started_unsub = listen_once("homeassistant_started", self._on_ha_started)
+
+    @callback
+    def _on_ha_started(self, _event: Any = None) -> None:
+        self._ha_started_unsub = None
+        if self._stopped:
+            return
+        self._spawn_bg(self._async_post_ha_start_refresh())
+
+    async def _async_post_ha_start_refresh(self) -> None:
+        if self._stopped:
+            return
+        self.sync_all_to_switchboard("ha")
+        if self._hap is not None and self._hap._running:
+            await self._hap.async_refresh_devices()
+        if self._matter is not None and self._matter._running:
+            await self._matter.async_refresh_devices()
 
     def update_module_options(self, section: str, patch: Mapping[str, Any]) -> None:
         """Persist a SmartCore section into ``entry.options['smartcore']`` without triggering reload loops."""
@@ -330,18 +353,19 @@ class SmartCoreOmniManager:
         sec = dict(sc.get(section) or {})
         sec.update(patch)
         sc[section] = sec
-        self._internal_opt_update = True
-        try:
-            with suppress(Exception):
-                update_entry_options(self.hass, self.rt.entry, smartcore=sc)
-        finally:
-            self._internal_opt_update = False
+        self._internal_opt_snapshot = json.dumps(sc, sort_keys=True, default=str)
+        with suppress(Exception):
+            update_entry_options(self.hass, self.rt.entry, smartcore=sc)
 
     async def async_apply_options(self) -> None:
         """Apply live ``entry.options['smartcore']`` enable/disable and config transitions."""
-        if self._internal_opt_update:
-            return
         opts = self.smartcore_options()
+        if self._internal_opt_snapshot is not None:
+            prev_sig = self._internal_opt_snapshot
+            self._internal_opt_snapshot = None
+            cur_sig = json.dumps(opts, sort_keys=True, default=str)
+            if cur_sig == prev_sig:
+                return
         hap_opt = opts.get("hap") if isinstance(opts.get("hap"), Mapping) else {}
         mat_opt = opts.get("matter") if isinstance(opts.get("matter"), Mapping) else {}
         gem_opt = opts.get("gemini") if isinstance(opts.get("gemini"), Mapping) else {}
@@ -717,6 +741,10 @@ class SmartCoreOmniManager:
             return
         self._stopped = True
         self._started = False
+        if self._ha_started_unsub is not None:
+            with suppress(Exception):
+                self._ha_started_unsub()
+            self._ha_started_unsub = None
         if self._ha_unsub is not None:
             with suppress(Exception):
                 self._ha_unsub()
