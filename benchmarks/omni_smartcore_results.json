@@ -1,0 +1,20 @@
+{
+  "core_version": "0.1.0+adc1d622a0b3",
+  "hap_150_devices_register_ms": 2.132,
+  "matter_150_devices_register_ms": 15.396,
+  "matter_pairing_qr_ms": 0.427,
+  "matter_qr_code": "MT:Y.K90AFN00KA0648G00",
+  "omni_150_dispatch_ms": 1.289,
+  "gemini_compact_compression_pct": 88.56,
+  "gemini_compact_tokens": 2313,
+  "gemini_verbose_tokens": 20213,
+  "gemini_fast_intent_us": 175.4,
+  "gemini_fast_intent_hit": true,
+  "dual_hap_matter_ports": {
+    "hap": 63622,
+    "matter": 65349
+  },
+  "rss_before_mb": 17.58,
+  "rss_after_mb": 27.16,
+  "rss_delta_mb": 9.58
+}

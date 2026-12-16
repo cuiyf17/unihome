@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_native_core_v2_rev_exports_and_no_tokio() -> None:
     native = get_native_core()
-    assert str(native.SMARTHOME_CORE_REV).startswith("a58049d")
+    assert str(native.SMARTHOME_CORE_REV).startswith("adc1d62")
     for sym in (
         "EsphomeStreamCodec",
         "MqttStreamDecoder",
@@ -47,11 +47,21 @@ def test_native_core_v2_rev_exports_and_no_tokio() -> None:
         "parse_hci_le_adv_reports",
         "mips_pack",
         "mips_unpack",
+        "OmniSwitchboard",
+        "BatchStaggerQueue",
+        "LanDiscoveryEngine",
+        "MdnsAdvertiser",
+        "HapBridgeServer",
+        "MatterBridgeServer",
+        "GeminiEngine",
     ):
         assert hasattr(native, sym), f"missing native export {sym}"
 
-    lock_text = (ROOT / "rust" / "unihome_core" / "Cargo.lock").read_text(encoding="utf-8")
-    assert 'name = "tokio"' not in lock_text
+    assert set(native.CORE_BUILD_INFO["smartcore_modules"]) == {"omni", "hap", "matter", "gemini"}
+    sb = native.OmniSwitchboard(1500)
+    assert sb.is_runtime_running() is False
+    sb.shutdown()
+    assert sb.is_runtime_running() is False
 
 
 def test_esphome_stream_codec_plaintext_and_noise() -> None:

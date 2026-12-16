@@ -17,7 +17,7 @@ BRAND = CC / "brand"
 HERE = Path(__file__).resolve().parent
 
 PANEL_FILES = ["unihome-panel.js", "i18n.js", "mdi-icons.js"]
-LAZY_FILES = ["view-utils.js", "device-view.js", "ecosystems-view.js", "energy-view.js", "customizes-view.js", "migration-view.js",
+LAZY_FILES = ["view-utils.js", "device-view.js", "ecosystems-view.js", "smartcore-view.js", "energy-view.js", "customizes-view.js", "migration-view.js",
               "root-view.js", "ai-view.js", "ai-i18n.js"]
 # zh and en are inside i18n.js / ai-i18n.js; every other UI language is fetched when it is chosen (perf4)
 LANG_FILES = [f"i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
@@ -51,6 +51,7 @@ WS_COMMANDS = {
     "unihome/ai_voice_get", "unihome/ai_voice_set", "unihome/ai_voice_test", "unihome/ai_pipeline_create",  # R12 voice2
     "unihome/ai_voice_audit", "unihome/ai_voice_fix", "unihome/ai_shortcut_recipes",
     "unihome/xiaoai_status", "unihome/xiaoai_speakers", "unihome/xiaoai_settings_set", "unihome/xiaoai_speaker_set",
+    "unihome/smartcore_status", "unihome/smartcore_hap_action", "unihome/smartcore_matter_action", "unihome/smartcore_gemini_action",
 }
 
 
