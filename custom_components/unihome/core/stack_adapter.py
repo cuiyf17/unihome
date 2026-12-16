@@ -814,9 +814,15 @@ def health_rows(stack: Any) -> list[dict[str, Any]]:
         if h is None:
             continue
         k = kind_str(getattr(t, "kind", getattr(h, "kind", "?")))
+        rtt_ms = getattr(h, "rtt_ms_ewma", None)
+        if rtt_ms is None:
+            pool = getattr(t, "pool", None)
+            best_fn = getattr(pool, "best_proxy_rtt_ms", None)
+            if callable(best_fn):
+                rtt_ms = best_fn()
         item = {
             "connected": bool(getattr(h, "connected", False)),
-            "rtt_ms": getattr(h, "rtt_ms_ewma", None),
+            "rtt_ms": rtt_ms,
             "errors": int(getattr(h, "errors", 0) or 0),
             "last_error": str(getattr(h, "last_error", "") or "")[:200],
             "last_error_type": str(getattr(h, "last_error_type", "") or "")[:80],

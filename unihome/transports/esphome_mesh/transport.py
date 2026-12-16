@@ -1276,8 +1276,9 @@ class EspHomeMeshTransport(Transport):
                         vtask.add_done_callback(self._cmd_verify_tasks.discard)
                         item["handoff"] = True
 
-                rtt_ms = ((item["reply_ts"] or time.monotonic()) - t0) * 1000.0
-                self._record_rtt(rtt_ms, update_state=True)
+                if code == 0:
+                    rtt_ms = ((item["reply_ts"] or time.monotonic()) - t0) * 1000.0
+                    self._record_rtt(rtt_ms, update_state=True)
                 out.append(PropValue(key=pv.key, value=pv.value, code=code, source=self.kind))
             return out
         finally:
@@ -1325,8 +1326,9 @@ class EspHomeMeshTransport(Transport):
             self._record_ack_rtt(dev.did, (time.monotonic() - t0) * 1000.0, bearer=bearer)
         except TimeoutError:
             code = 1
-        rtt_ms = (time.monotonic() - t0) * 1000.0
-        self._record_rtt(rtt_ms, update_state=True)
+        if code == 0:
+            rtt_ms = (time.monotonic() - t0) * 1000.0
+            self._record_rtt(rtt_ms, update_state=True)
         return {
             "code": code,
             "did": call.did,

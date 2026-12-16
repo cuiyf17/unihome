@@ -7,12 +7,6 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
-## [0.6.2] - 2026-12-16
-
-### Fixed
-
-- **Router WAN Platform Setup Arguments**: Fixed `RouterWanSensor` and `RouterWanBinarySensor` instantiation arguments in `sensor.py` (`_post_setup_sensors`) and `binary_sensor.py` (`_post_setup_router_wan`) when `router_wan.enabled` is `True`.
-
 ## [0.6.1] - 2026-12-16
 
 ### Added
@@ -25,10 +19,13 @@ that matches the tag as the GitHub release notes.
   - **MiWiFi / UPnP IGD WAN Monitor (`protocols-core/upnp-igd`)**: Added `RouterWanCoordinator` (`router_wan`) and `unihome/router_wan_adopt` entity adoption to replace HA `upnp` / `ssdp` for router WAN status and external IP.
   - **Media-Core Video Convergence (`media-core`)**: Moved RTSP request/response auth, Aqara G2H patch verification, WebRTC ICE/SDP filtering, and camera X25519 key agreement into Rust.
 
-### Fixed
+### Fixed & Improved
 
 - **`090615.aircondition.*` HVAC Mode Switch `AttributeError` (`UniHomeEntity.info`, Hassbian `#345`)**: Exposed zero-slot `@property def info` on `UniHomeEntity` so `UniHomeClimate._needs_mode_commit_temp` resolves model metadata cleanly.
 - **Linptech `linp.sensor_occupy` Local Push Freeze & `-93` Duration Collision (Hassbian `#345`)**: Added cross-transport `PropDiffCache` invalidation across gateway MQTT, BLE Mesh, and cloud HTTP, bypassed push dedup for presence entities, and relocated BLE virtual property `siid=90` IDs from `10..14` to `20..24` so gateway RSSI no longer collides with `no-one-duration`.
+- **ESPHome BLE Mesh RTT Accuracy**: Stopped recording asynchronous unconfirmed `set_props` / `call_action` `ack_timeout_s` waits (`3005 ms`) into `health.rtt_ms_ewma`, added `best_proxy_rtt_ms()` on `EspHomeProxyPool` delegating live proxy TCP ping RTT from `SharedProxyAdapter`, and used it as fallback in `health_rows`.
+- **Cloud HTTP Concurrent Batch Polling & Per-Request RTT**: Parallelized multi-chunk `CloudApi.prop_get()` batches (concurrency 4), moved `CloudHttpTransport._timed()` measurement inside the semaphore lock, and reported per-HTTP-request RTT from `CloudApi._call_with_refresh` instead of multi-chunk wall-clock totals.
+- **Router WAN Platform Setup Arguments**: Fixed `RouterWanSensor` and `RouterWanBinarySensor` instantiation arguments in `sensor.py` and `binary_sensor.py` when `router_wan.enabled` is `True`.
 - **Home Connect `DoorState` Polarity**: Corrected `DOOR_OPEN` state mapping for Home Connect dishwashers.
 
 ## [0.6.0] - 2026-12-16

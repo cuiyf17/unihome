@@ -57,6 +57,13 @@ class CloudHttpTransport(Transport):
             reg(self._devices.values())
             self._models_registered = True
         self._excluded: set[str] = set()
+        self._http_rtt_samples: int = 0
+        if isinstance(api, CloudApi):
+            api.on_http_rtt = self._on_http_rtt
+
+    def _on_http_rtt(self, rtt_ms: float) -> None:
+        self._http_rtt_samples += 1
+        self._record_rtt(rtt_ms, alpha=_EWMA, clock=self._clock, update_state=True)
 
     async def start(self) -> None:
         self._stopping = False
@@ -125,32 +132,43 @@ class CloudHttpTransport(Transport):
             self.health.state = "error"
 
     async def _timed(self, coro: Awaitable[T], what: str = "request") -> T:
-        t0 = self._clock()
-        try:
-            async with self._sem:
+        before = self._http_rtt_samples
+        async with self._sem:
+            t0 = self._clock()
+            try:
                 res = await coro
-        except asyncio.CancelledError:
-            raise
-        except DeviceOffline:
-            # The cloud answered that the device is offline, so the transport path stays healthy.
+            except asyncio.CancelledError:
+                raise
+            except DeviceOffline:
+                # The cloud answered that the device is offline, so the transport path stays healthy.
+                self._clear_outage(what)
+                now = self._clock()
+                if self._http_rtt_samples == before:
+                    self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
+                else:
+                    self.health.connected = True
+                    self.health.state = "connected"
+                    self.health.last_ok = now
+                raise
+            except TransportError as e:
+                self._record_call_failure(what, e, e)
+                raise
+            except Exception as e:  # unexpected: surface as TransportError for failover
+                self._record_call_failure(what, e, type(e).__name__)
+                raise TransportError(f"cloud request failed: {type(e).__name__}") from e
             self._clear_outage(what)
             now = self._clock()
-            self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
-            raise
-        except TransportError as e:
-            self._record_call_failure(what, e, e)
-            raise
-        except Exception as e:  # unexpected: surface as TransportError for failover
-            self._record_call_failure(what, e, type(e).__name__)
-            raise TransportError(f"cloud request failed: {type(e).__name__}") from e
-        self._clear_outage(what)
-        now = self._clock()
-        # last_error stays: with 70 devices polled, the next call succeeds a moment after a
-        # failure and would erase the reason before anyone saw it. A new error replaces it.
-        self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
-        if now - t0 >= SLOW_S:
-            warn_path(self.health, "slow", "SlowCall", f"{what} took {now - t0:.1f} s")
-        return res
+            # last_error stays: with 70 devices polled, the next call succeeds a moment after a
+            # failure and would erase the reason before anyone saw it. A new error replaces it.
+            if self._http_rtt_samples == before:
+                self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
+            else:
+                self.health.connected = True
+                self.health.state = "connected"
+                self.health.last_ok = now
+            if now - t0 >= SLOW_S:
+                warn_path(self.health, "slow", "SlowCall", f"{what} took {now - t0:.1f} s")
+            return res
 
     def set_excluded(self, excluded: Iterable[str]) -> None:
         """Skip excluded DIDs in reachability checks."""

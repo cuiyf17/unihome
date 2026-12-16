@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import contextlib
 import logging
 import math
 import re
@@ -23,6 +24,7 @@ _LOG = logging.getLogger(__name__)
 # MIoT code used when the cloud answers but leaves a requested prop out.
 CODE_NO_RESULT = -1
 _PERMANENT_PROP_ERRORS = frozenset({-4004, -4005})
+_PROP_GET_CHUNK_CONCURRENCY = 4
 # MIoT spec profile suffix for BLE Mesh devices (e.g. :0000C801, :0000C802).
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
@@ -305,6 +307,7 @@ class CloudApi(abc.ABC):
     path_prop_set: str
     path_action: str
     max_batch: int = 100
+    on_http_rtt: Callable[[float], None] | None = None
 
     def register_device_models(self, devices: Iterable[DeviceInfo]) -> None:
         """Cache ``did -> model`` so ``prop_get`` scopes model-specific workarounds cleanly."""
@@ -335,12 +338,18 @@ class CloudApi(abc.ABC):
 
         try:
             tok = await get_token()
+            t0 = time.monotonic()
             status, body = await post(tok)
             if status != 200:
                 next_tok = await refresh_token(tok)
+                t0 = time.monotonic()
                 status, body = await post(next_tok)
                 if status != 200:
                     raise AuthError(f"{path}: {rejected_msg}", status=status)
+            cb = getattr(self, "on_http_rtt", None)
+            if callable(cb):
+                with contextlib.suppress(Exception):
+                    cb((time.monotonic() - t0) * 1000.0)
         except asyncio.CancelledError:
             raise
         except aiohttp.ClientError as e:
@@ -400,9 +409,12 @@ class CloudApi(abc.ABC):
                 query_keys.append(k)
         by_key: dict[tuple[str, int, int], tuple[Any, int, float | None]] = {}
         offline_by_key: dict[tuple[str, int, int], int] = {}
-        for i in range(0, len(query_keys), self.max_batch):
-            chunk = query_keys[i:i + self.max_batch]
+
+        async def _fetch_chunk(
+            chunk: list[PropKey],
+        ) -> tuple[dict[tuple[str, int, int], tuple[Any, int, float | None]], dict[tuple[str, int, int], int]]:
             params = [{"did": k.did, "siid": k.siid, "piid": k.piid} for k in chunk]
+            local_offline: dict[tuple[str, int, int], int] = {}
             try:
                 res = _result(
                     await self._call(self.path_prop_get, {"datasource": datasource, "params": params}),
@@ -413,8 +425,8 @@ class CloudApi(abc.ABC):
             except DeviceOffline as e:
                 # the cloud reached us and says the device is offline: a per-prop answer
                 for k in chunk:
-                    offline_by_key[(k.did, k.siid, k.piid)] = e.code or CODE_NO_RESULT
-                continue
+                    local_offline[(k.did, k.siid, k.piid)] = e.code or CODE_NO_RESULT
+                return {}, local_offline
             chunk_by_key = self._parse_prop_rows(res)
             retry_keys = (
                 []
@@ -453,6 +465,26 @@ class CloudApi(abc.ABC):
                         prev = chunk_by_key.get(key_tuple)
                         if got2 is not None and (prev is None or (prev[1] != 0 and got2[1] == 0)):
                             chunk_by_key[key_tuple] = got2
+            return chunk_by_key, local_offline
+
+        chunks = [query_keys[i:i + self.max_batch] for i in range(0, len(query_keys), self.max_batch)]
+        if len(chunks) == 1:
+            chunk_results = [await _fetch_chunk(chunks[0])]
+        elif chunks:
+            sem = asyncio.Semaphore(_PROP_GET_CHUNK_CONCURRENCY)
+
+            async def _run_chunk(
+                ch: list[PropKey],
+            ) -> tuple[dict[tuple[str, int, int], tuple[Any, int, float | None]], dict[tuple[str, int, int], int]]:
+                async with sem:
+                    return await _fetch_chunk(ch)
+
+            chunk_results = list(await asyncio.gather(*(_run_chunk(ch) for ch in chunks)))
+        else:
+            chunk_results = []
+
+        for chunk_by_key, local_offline in chunk_results:
+            offline_by_key.update(local_offline)
             for kt, got in chunk_by_key.items():
                 if got[1] in _PERMANENT_PROP_ERRORS and len(non_readable) < 4096:
                     non_readable[kt] = got[1]

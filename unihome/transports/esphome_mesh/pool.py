@@ -441,8 +441,8 @@ class SharedProxyAdapter:
         "_mgr",
         "_notify_unsubs",
         "_on_gatt_notify",
+        "_rtt_ms",
         "name",
-        "rtt_ms",
     )
 
     def __init__(self, manager: Any, node_id: str, on_gatt_notify: Callable[[str, int, int, bytes], None]) -> None:
@@ -451,7 +451,17 @@ class SharedProxyAdapter:
         self._on_gatt_notify = on_gatt_notify
         self._notify_unsubs: dict[tuple[int, int], Callable[[], Any]] = {}
         self._conn_unsubs: dict[int, Callable[[], Any]] = {}
-        self.rtt_ms: float | None = None
+        self._rtt_ms: float | None = None
+
+    @property
+    def rtt_ms(self) -> float | None:
+        client = self._client
+        live = _finite_float(getattr(client, "rtt_ms", None)) if client is not None else None
+        return live if live is not None else self._rtt_ms
+
+    @rtt_ms.setter
+    def rtt_ms(self, value: float | None) -> None:
+        self._rtt_ms = _finite_float(value) if value is not None else None
 
     @property
     def _client(self) -> Any | None:
@@ -1512,6 +1522,17 @@ class EspHomeProxyPool:
             k for k, c in self._clients.items()
             if getattr(c, "connected", False) and getattr(c, "supports_adv_tx", False)
         ]
+
+    def best_proxy_rtt_ms(self) -> float | None:
+        """Return lowest finite proxy TCP RTT (ms) across connected proxies, if available."""
+        best: float | None = None
+        for cl in self._clients.values():
+            if not getattr(cl, "connected", False):
+                continue
+            rtt = _finite_float(getattr(cl, "rtt_ms", None))
+            if rtt is not None and (best is None or rtt < best):
+                best = rtt
+        return best
 
     def _build_proxy_row(self, key: str, *, cfg: ProxyConfig | None, assigned: int) -> dict[str, Any]:
         client = self._clients.get(key)
