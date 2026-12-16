@@ -82,6 +82,7 @@ class MeshDeviceSpec:
     dev_key: bytes | None = field(default=None, repr=False)
     learned_rules: dict[tuple[int, int], MeshRule] = field(default_factory=dict)
     formats: dict[tuple[int, int], str] = field(default_factory=dict)
+    prop_ranges: dict[tuple[int, int], tuple[float, float]] = field(default_factory=dict)
 
 
 _SINGLE_LIGHT_CATEGORIES = frozenset({"light", "dimmer", "cct_light", "rgb_light"})
@@ -685,6 +686,21 @@ class MeshStateStore:
             dev = self.devices.get(did)
             if dev is None:
                 return
+            if rule.notify.upper() == "824E" and (rule.siid, rule.piid) == (2, 2) and rule.fmt == "uint8":
+                rng = dev.prop_ranges.get((2, 2))
+                is_raw16 = (
+                    rng[1] >= 65535.0
+                    if rng is not None and rng[1] > rng[0]
+                    else dev.formats.get((2, 2)) == "uint16"
+                )
+                if is_raw16:
+                    rule = MeshRule(
+                        siid=rule.siid,
+                        piid=rule.piid,
+                        fmt="uint16",
+                        index=rule.index,
+                        notify=rule.notify,
+                    )
             changed = dev.learned_rules.get((rule.siid, rule.piid)) != rule
             dev.learned_rules[(rule.siid, rule.piid)] = rule
             dev.formats[(rule.siid, rule.piid)] = rule.fmt

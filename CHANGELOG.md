@@ -7,6 +7,16 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-17
+
+### Fixed
+
+- **SIG Mesh `1..65535` Lightness Scaling (`yeelink.light.mbulb3`)**:
+  - Added unified `sig_lightness_scale` / `sig_lightness_to_miot` / `miot_to_sig_lightness` helpers in [unihome/ble/mesh.py](unihome/ble/mesh.py) and propagated `prop_ranges` through [unihome/stack.py](unihome/stack.py), [unihome/ble/adapter.py](unihome/ble/adapter.py), [unihome/transports/esphome_mesh/state.py](unihome/transports/esphome_mesh/state.py), and [unihome/transports/esphome_mesh/transport.py](unihome/transports/esphome_mesh/transport.py).
+  - Prevented SIG `0x824E`/`0x8260`/`0x8278` lightness RX/TX paths from forcing `0..100` percentage scaling or downgrading learned `(2, 2)` rules to `uint8` on `1..65535` `uint16` bulbs, fixing brightness dropping to `1%` and low-brightness writes (`1..100`) being mis-scaled, while self-healing previously persisted `uint8` `824E` rules on spec sync.
+- **Restored Useful Sensor `device_class` & `state_class`**:
+  - Restored `device_class="battery"` + `state_class="measurement"` for `ble-battery-level`, `state_class="measurement"` for water purifier TDS (`tds-in`, `tds-out`, `tds`) and `filter-life-level`, and `temperature` / `volume_storage` + `state_class="measurement"` for Haier heat-pump water heater sensors (`ambient-temp`, `tank-temp`, `coil-temp`, `odd-hot-water`), while continuing to exclude internal chip/MCU temperatures and fault/status/duration sensors from long-term statistics.
+
 ## [0.6.2] - 2026-12-16
 
 ### Added

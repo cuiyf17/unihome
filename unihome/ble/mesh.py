@@ -20,7 +20,7 @@ import logging
 import struct
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -861,6 +861,60 @@ def decode_access(src: int, dst: int, access: bytes) -> MeshMessage | None:
             )
         return MeshMessage(src, dst, "sig", {"opcode": op.hex(), "params": p.hex()})
     return MeshMessage(src, dst, "sig", {"opcode": f"{b0:02x}", "params": access[1:].hex()})
+
+
+def sig_lightness_scale(
+    formats: Mapping[tuple[int, int], str] | None,
+    prop_ranges: Mapping[tuple[int, int], tuple[float, float]] | None = None,
+    key: tuple[int, int] = (2, 2),
+) -> tuple[float, float]:
+    """Return the MIoT `(lo, hi)` scale for a SIG Light Lightness property."""
+    if prop_ranges and key in prop_ranges:
+        rng = prop_ranges[key]
+        lo, hi = float(rng[0]), float(rng[1])
+        if hi > lo:
+            return (lo, hi)
+    if formats and formats.get(key) == "uint16":
+        return (1.0, 65535.0)
+    return (1.0, 100.0)
+
+
+def sig_lightness_uses_raw_u16(
+    formats: Mapping[tuple[int, int], str] | None,
+    prop_ranges: Mapping[tuple[int, int], tuple[float, float]] | None = None,
+    key: tuple[int, int] = (2, 2),
+) -> bool:
+    """True when the MIoT spec uses raw 1..65535 lightness rather than 1..100%."""
+    return sig_lightness_scale(formats, prop_ranges, key)[1] >= 65535.0
+
+
+def sig_lightness_to_miot(
+    lightness_u16: int,
+    formats: Mapping[tuple[int, int], str] | None,
+    prop_ranges: Mapping[tuple[int, int], tuple[float, float]] | None = None,
+    key: tuple[int, int] = (2, 2),
+) -> int:
+    """Convert raw SIG Mesh Lightness (`0..65535`) to the device's MIoT scale."""
+    v = max(0, min(65535, int(lightness_u16)))
+    _lo, hi = sig_lightness_scale(formats, prop_ranges, key)
+    if hi >= 65535.0:
+        return v
+    return round(v * hi / 65535.0)
+
+
+def miot_to_sig_lightness(
+    raw_bri: int,
+    formats: Mapping[tuple[int, int], str] | None,
+    prop_ranges: Mapping[tuple[int, int], tuple[float, float]] | None = None,
+    key: tuple[int, int] = (2, 2),
+) -> int:
+    """Convert a device MIoT brightness value to raw SIG Mesh Lightness (`0..65535`)."""
+    val = int(raw_bri)
+    _lo, hi = sig_lightness_scale(formats, prop_ranges, key)
+    if hi >= 65535.0:
+        return max(0, min(65535, val))
+    clamped = max(0, min(round(hi), val))
+    return 0 if clamped == 0 else max(1, min(65535, round(clamped * 65535.0 / hi)))
 
 
 def mesh_values_match(

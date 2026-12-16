@@ -162,6 +162,60 @@ def test_sensor_class_unit_check():
     assert sensor_class("unknown-thing", "%") is None
 
 
+def test_restored_measurement_sensors_and_diagnostic_guards():
+    from unihome.core.spec import parse_spec
+    from unihome.platforms.haier.profiles import LHPA200_PROFILE, profile_spec_doc
+
+    s = dev(
+        svc(
+            3,
+            "battery",
+            [prop(1, "ble-battery-level", "uint8", unit="percentage", rng=(0, 100, 1))],
+        ),
+        svc(
+            4,
+            "tds-sensor",
+            [
+                prop(1, "tds-in", "uint16", rng=(0, 1000, 1)),
+                prop(2, "tds-out", "uint16", rng=(0, 1000, 1)),
+            ],
+        ),
+        svc(
+            8,
+            "filter",
+            [prop(1, "filter-life-level", "uint8", unit="percentage", rng=(0, 100, 1))],
+        ),
+        svc(
+            9,
+            "telemetry",
+            [
+                prop(1, "temperature", "float", unit="celsius", rng=(-40, 125, 0.1), desc="MCU Chip Temp"),
+                prop(2, "left-time", "uint16", unit="minutes", rng=(0, 600, 1)),
+                prop(3, "fault", "uint8", rng=(0, 255, 1)),
+            ],
+        ),
+    )
+    ents = keyed(build_entities(s))
+    assert ents["sensor_3_1"].device_class == "battery"
+    assert ents["sensor_3_1"].options["state_class"] == "measurement"
+    assert ents["sensor_4_1"].options["state_class"] == "measurement"
+    assert ents["sensor_4_2"].options["state_class"] == "measurement"
+    assert ents["sensor_8_1"].options["state_class"] == "measurement"
+    assert "state_class" not in ents["sensor_9_1"].options  # MCU internal temp stays unrecorded
+    assert "state_class" not in ents["sensor_9_2"].options  # countdown left-time has no state_class
+    assert "state_class" not in ents["sensor_9_3"].options  # numeric fault code has no state_class
+
+    haier_ents = keyed(build_entities(parse_spec(profile_spec_doc(LHPA200_PROFILE))))
+    assert haier_ents["sensor_2_5"].device_class == "temperature"
+    assert haier_ents["sensor_2_5"].options["state_class"] == "measurement"
+    assert haier_ents["sensor_2_6"].device_class == "temperature"
+    assert haier_ents["sensor_2_6"].options["state_class"] == "measurement"
+    assert haier_ents["sensor_2_7"].device_class == "temperature"
+    assert haier_ents["sensor_2_7"].options["state_class"] == "measurement"
+    assert haier_ents["sensor_2_13"].device_class == "volume_storage"
+    assert haier_ents["sensor_2_13"].options["state_class"] == "measurement"
+
+
 # ---------------------------------------------------------------- vendor elements
 
 def test_vendor_elements_start_disabled():

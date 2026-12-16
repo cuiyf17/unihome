@@ -161,6 +161,7 @@ class MeshNode:
     ele_num: int = 1
     category: str = ""
     mac: str = ""
+    prop_ranges: dict[tuple[int, int], tuple[float, float]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1512,17 +1513,20 @@ class BleAdapter:
         if m.kind == "onoff":
             return self._publish_prop(node.did, 2 + elem_idx, 1, d["on"], src)
         if m.kind == "lightness":
-            return self._publish_prop(node.did, 2, 2, round(d["lightness"] * 100 / 65535), src)
+            bri = meshmod.sig_lightness_to_miot(d["lightness"], node.formats, node.prop_ranges, (2, 2))
+            return self._publish_prop(node.did, 2, 2, bri, src)
         if m.kind == "ctl":
+            bri = meshmod.sig_lightness_to_miot(d["lightness"], node.formats, node.prop_ranges, (2, 2))
             return (
-                self._publish_prop(node.did, 2, 2, round(d["lightness"] * 100 / 65535), src)
+                self._publish_prop(node.did, 2, 2, bri, src)
                 + self._publish_prop(node.did, 2, 3, d["temperature"], src)
             )
         if m.kind == "ctl_temp":
             return self._publish_prop(node.did, 2, 3, d["temperature"], src)
         if m.kind == "light_hsl":
+            bri = meshmod.sig_lightness_to_miot(d["lightness"], node.formats, node.prop_ranges, (2, 2))
             return (
-                self._publish_prop(node.did, 2, 2, round(d["lightness"] * 100 / 65535), src)
+                self._publish_prop(node.did, 2, 2, bri, src)
                 + self._publish_prop(node.did, 2, 4, d["rgb"], src)
             )
         return 0

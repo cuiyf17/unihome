@@ -507,29 +507,20 @@ def _dedup_service_records(records: Iterable[ServiceRecord]) -> list[ServiceReco
     )
 
 
-def _format_map_from_spec(spec: Any) -> dict[tuple[int, int], str]:
-    formats: dict[tuple[int, int], str] = {}
+def _iter_spec_props_with_siid(spec: Any):
+    """Yield `(siid, prop)` pairs from any supported Spec shape."""
     iter_props = getattr(spec, "iter_props", None)
     if callable(iter_props):
         for prop in iter_props():
             siid = getattr(prop, "siid", None)
-            piid = getattr(prop, "piid", None)
-            if piid is None:
-                piid = getattr(prop, "iid", None)
-            fmt = getattr(prop, "format", None)
-            if siid is not None and piid is not None and fmt:
-                formats[(int(siid), int(piid))] = str(fmt)
-        return formats
+            if siid is not None:
+                yield int(siid), prop
+        return
     iter_properties = getattr(spec, "iter_properties", None)
     if callable(iter_properties):
         for siid, prop in iter_properties():
-            piid = getattr(prop, "iid", None)
-            if piid is None:
-                piid = getattr(prop, "piid", None)
-            fmt = getattr(prop, "format", None)
-            if piid is not None and fmt:
-                formats[(int(siid), int(piid))] = str(fmt)
-        return formats
+            yield int(siid), prop
+        return
     raw_svcs = getattr(spec, "services", None)
     svcs = raw_svcs.values() if isinstance(raw_svcs, Mapping) else (raw_svcs or ())
     for svc in svcs:
@@ -541,13 +532,72 @@ def _format_map_from_spec(spec: Any) -> dict[tuple[int, int], str]:
         raw_props = getattr(svc, "properties", None)
         props = raw_props.values() if isinstance(raw_props, Mapping) else (raw_props or ())
         for prop in props:
-            piid = getattr(prop, "piid", None)
-            if piid is None:
-                piid = getattr(prop, "iid", None)
-            fmt = getattr(prop, "format", None)
-            if piid is not None and fmt:
-                formats[(int(siid), int(piid))] = str(fmt)
+            yield int(siid), prop
+
+
+def _format_map_from_spec(spec: Any) -> dict[tuple[int, int], str]:
+    formats: dict[tuple[int, int], str] = {}
+    for siid, prop in _iter_spec_props_with_siid(spec):
+        piid = getattr(prop, "piid", None)
+        if piid is None:
+            piid = getattr(prop, "iid", None)
+        fmt = getattr(prop, "format", None)
+        if piid is not None and fmt:
+            formats[(siid, int(piid))] = str(fmt)
     return formats
+
+
+def _range_map_from_spec(spec: Any) -> dict[tuple[int, int], tuple[float, float]]:
+    ranges: dict[tuple[int, int], tuple[float, float]] = {}
+    for siid, prop in _iter_spec_props_with_siid(spec):
+        piid = getattr(prop, "piid", None)
+        if piid is None:
+            piid = getattr(prop, "iid", None)
+        vr = getattr(prop, "value_range", None)
+        if piid is None or vr is None:
+            continue
+        if isinstance(vr, (tuple, list)) and len(vr) >= 2:
+            lo, hi = float(vr[0]), float(vr[1])
+        else:
+            lo_raw = getattr(vr, "min", None)
+            hi_raw = getattr(vr, "max", None)
+            if lo_raw is None or hi_raw is None:
+                continue
+            lo, hi = float(lo_raw), float(hi_raw)
+        if hi > lo:
+            ranges[(siid, int(piid))] = (lo, hi)
+    return ranges
+
+
+def _apply_spec_to_mesh_device(
+    state: Any,
+    mdev: Any,
+    mnode_map: Any,
+    formats: dict[tuple[int, int], str],
+    ranges: dict[tuple[int, int], tuple[float, float]],
+) -> None:
+    """Propagate spec formats and ranges onto Mesh state and heal stale `uint8` 824E rules."""
+    if formats:
+        mdev.formats.update(formats)
+    if ranges:
+        mdev.prop_ranges.update(ranges)
+    if isinstance(mnode_map, dict) and mdev.pri_address in mnode_map:
+        mnode = mnode_map[mdev.pri_address]
+        if formats:
+            mnode.formats.update(formats)
+        if ranges:
+            mnode.prop_ranges.update(ranges)
+    r_bri = mdev.learned_rules.get((2, 2))
+    if r_bri is not None and r_bri.notify.upper() == "824E" and r_bri.fmt == "uint8":
+        from unihome.ble.mesh import sig_lightness_uses_raw_u16
+
+        if sig_lightness_uses_raw_u16(mdev.formats, mdev.prop_ranges, (2, 2)):
+            from unihome.transports.esphome_mesh.state import MeshRule
+
+            state.record_learned_rule(
+                mdev.did,
+                MeshRule(siid=2, piid=2, fmt="uint16", index=r_bri.index, notify=r_bri.notify),
+            )
 
 
 class Stack:
@@ -577,7 +627,8 @@ class Stack:
         """Backfill resolved MIoT URNs onto seeded ``gateway_root`` devices and populate Mesh formats."""
         urn = getattr(spec, "type", "")
         formats = _format_map_from_spec(spec)
-        if not urn and not formats:
+        ranges = _range_map_from_spec(spec)
+        if not urn and not formats and not ranges:
             return
         for t in self.transports:
             if t.kind is TransportKind.GATEWAY_ROOT and urn:
@@ -585,17 +636,20 @@ class Stack:
                 dev = bridge.devices.get(did) if bridge is not None else None
                 if dev is not None and not dev.urn:
                     dev.urn = urn
-            elif t.kind is TransportKind.ESPHOME_MESH and formats:
+            elif t.kind is TransportKind.ESPHOME_MESH and (formats or ranges):
                 state = getattr(t, "state", None)
                 mdev = state.devices.get(did) if state is not None else None
                 if mdev is not None:
-                    mdev.formats.update(formats)
-                    mnode = getattr(self.ble, "_mesh_nodes", None)
-                    if isinstance(mnode, dict) and mdev.pri_address in mnode:
-                        mnode[mdev.pri_address].formats.update(formats)
+                    _apply_spec_to_mesh_device(
+                        state,
+                        mdev,
+                        getattr(self.ble, "_mesh_nodes", None),
+                        formats,
+                        ranges,
+                    )
 
     def _backfill_esphome_mesh_formats(self, t: Any) -> None:
-        """Populate ``formats`` on ``ESPHOME_MESH`` state and BLE nodes from already-resolved hub specs."""
+        """Populate ``formats`` and ranges on ``ESPHOME_MESH`` state and BLE nodes from resolved hub specs."""
         spec_for = getattr(self.hub, "spec_for", None)
         if not callable(spec_for):
             return
@@ -609,11 +663,10 @@ class Stack:
             if spec is None:
                 continue
             formats = _format_map_from_spec(spec)
-            if not formats:
+            ranges = _range_map_from_spec(spec)
+            if not formats and not ranges:
                 continue
-            mdev.formats.update(formats)
-            if isinstance(mnode, dict) and mdev.pri_address in mnode:
-                mnode[mdev.pri_address].formats.update(formats)
+            _apply_spec_to_mesh_device(state, mdev, mnode, formats, ranges)
 
     # -- detection --------------------------------------------------------
     async def _probe(self, host: str, port: int) -> bool:

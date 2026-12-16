@@ -456,6 +456,15 @@ _SENSOR_CLASS: dict[str, str] = {
     "indoor-temperature": "temperature",
     "outdoor-temperature": "temperature",
     "water-temperature": "temperature",
+    "ambient-temp": "temperature",
+    "ambient-temperature": "temperature",
+    "environment-temperature": "temperature",
+    "tank-temp": "temperature",
+    "tank-temperature": "temperature",
+    "coil-temp": "temperature",
+    "coil-temperature": "temperature",
+    "inlet-temperature": "temperature",
+    "outlet-temperature": "temperature",
     "relative-humidity": "humidity",
     "humidity": "humidity",
     "pm1": "pm1",
@@ -470,6 +479,7 @@ _SENSOR_CLASS: dict[str, str] = {
     "tvoc-density": "volatile_organic_compounds",
     "hcho-density": "volatile_organic_compounds",
     "battery-level": "battery",
+    "ble-battery-level": "battery",
     "illumination": "illuminance",
     "electric-power": "power",
     "power": "power",
@@ -482,6 +492,9 @@ _SENSOR_CLASS: dict[str, str] = {
     "rssi": "signal_strength",
     "noise-decibel": "sound_pressure",
     "water-flow": "volume_flow_rate",
+    "odd-hot-water": "volume_storage",
+    "remaining-hot-water": "volume_storage",
+    "hot-water-volume": "volume_storage",
     "program-finish-time": "timestamp",
 }
 
@@ -505,6 +518,7 @@ _CLASS_UNITS: dict[str, frozenset[str]] = {
     "signal_strength": frozenset({"dB", "dBm"}),
     "sound_pressure": frozenset({"dB"}),
     "volume_flow_rate": frozenset({"L/min", "m³/h"}),
+    "volume_storage": frozenset({"L", "mL", "m³", "gal", "fl. oz.", "ft³", "CCF", "MCF"}),
 }
 
 # unit HA needs for a class when the spec has none (power-consumption without a unit is kWh)
@@ -529,7 +543,9 @@ _MEASUREMENT_DEVICE_CLASSES = frozenset({
     "pressure",
     "sound_pressure",
     "volume_flow_rate",
+    "volume_storage",
 })
+_MEASUREMENT_PROP_NAMES = frozenset({"tds-in", "tds-out", "tds", "filter-life-level"})
 _INTERNAL_TEMP_RE = re.compile(r"\b(?:chip|mcu|pcb|cpu|soc|board|driver)\b|芯片|主板|驱动板", re.I)
 
 # counters that only go up
@@ -1233,9 +1249,15 @@ class _Builder:
                 if p.name in _TOTAL_INCREASING or ent.device_class in ("energy", "water", "gas"):
                     ent.options["state_class"] = "total_increasing"
                 elif (
-                    ent.device_class in _MEASUREMENT_DEVICE_CLASSES
-                    and not (default_cat == "diagnostic" and ent.device_class not in ("voltage", "current"))
-                    and not _INTERNAL_TEMP_RE.search(f"{p_norm} {p.description or ''}")
+                    (
+                        ent.device_class in _MEASUREMENT_DEVICE_CLASSES
+                        and not (
+                            default_cat == "diagnostic"
+                            and ent.device_class not in ("voltage", "current", "battery", "temperature")
+                        )
+                        and not _INTERNAL_TEMP_RE.search(f"{p_norm} {p.description or ''}")
+                    )
+                    or p_norm in _MEASUREMENT_PROP_NAMES
                 ):
                     ent.options["state_class"] = "measurement"
                 step = p.value_range.step if p.value_range else None
