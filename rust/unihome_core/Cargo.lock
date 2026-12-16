@@ -76,7 +76,7 @@ dependencies = [
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7#c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=d78bd7acd895c7996c8e3f9ea00183e9b526cf22#d78bd7acd895c7996c8e3f9ea00183e9b526cf22"
 dependencies = [
  "anyhow",
  "flate2",
@@ -172,7 +172,7 @@ dependencies = [
 [[package]]
 name = "energy-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7#c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=d78bd7acd895c7996c8e3f9ea00183e9b526cf22#d78bd7acd895c7996c8e3f9ea00183e9b526cf22"
 dependencies = [
  "anyhow",
  "base64",
@@ -290,7 +290,7 @@ dependencies = [
 [[package]]
 name = "media-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7#c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=d78bd7acd895c7996c8e3f9ea00183e9b526cf22#d78bd7acd895c7996c8e3f9ea00183e9b526cf22"
 dependencies = [
  "aes",
  "base64",
@@ -316,7 +316,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7#c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=d78bd7acd895c7996c8e3f9ea00183e9b526cf22#d78bd7acd895c7996c8e3f9ea00183e9b526cf22"
 dependencies = [
  "aes",
  "anyhow",
@@ -373,7 +373,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7#c46cd54beb3689b4987f6e2ab79dfd4eaa9c10a7"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=d78bd7acd895c7996c8e3f9ea00183e9b526cf22#d78bd7acd895c7996c8e3f9ea00183e9b526cf22"
 dependencies = [
  "aes",
  "aes-gcm",

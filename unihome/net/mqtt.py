@@ -956,6 +956,7 @@ class MqttSession:
                     self.last_rx = loop.time()
                     if self._ping_sent is not None and ping_sent is not None:
                         self._ping_busy += max(0.0, read_start - max(proc_start, self._ping_sent))
+                    proc_start = self.last_rx
                     try:
                         frames = decoder.feed_bytes(chunk, version, True)
                     except ValueError as err:
@@ -975,8 +976,9 @@ class MqttSession:
                             )
                             await self._handle_rx_publish(msg)
                         else:
+                            if kind == PINGRESP and self._ping_sent is not None:
+                                self._ping_busy += max(0.0, loop.time() - max(proc_start, self._ping_sent))
                             await self._handle_rx_control(loop, kind, kind | flags, body)
-                    proc_start = loop.time()
             else:
                 while not self._closed:
                     ping_sent = self._ping_sent

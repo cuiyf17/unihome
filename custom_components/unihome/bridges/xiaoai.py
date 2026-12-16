@@ -447,7 +447,12 @@ class XiaoAiManager:
                 ]:
                     self._last_tts.pop(expired_k, None)
         hub = getattr(self.rt, "hub", None)
-        info = hub.device(did) if hub is not None and did else None
+        dev_fn = getattr(hub, "device", None) if hub is not None else None
+        if callable(dev_fn) and did:
+            info = dev_fn(did)
+        else:
+            devs = getattr(hub, "devices", None) if hub is not None else None
+            info = devs.get(did) if isinstance(devs, Mapping) and did else None
         model = getattr(info, "model", "") if info is not None else ""
         if not prefers_mina_tts(model, getattr(dev, "hardware", "")) and hub is not None and did in (getattr(hub, "devices", None) or {}):
             try:

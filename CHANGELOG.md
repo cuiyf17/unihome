@@ -15,7 +15,7 @@ that matches the tag as the GitHub release notes.
 ### Fixed & Improved
 
 - **Bath-Heater `climate` Classification & Light-Group Protection (`#113`)**: Classified bath-heater devices (`raile.bhf_light.sdjyby`, `bath-heater`, `bhf_light`) as `climate` across backend & UI and protected them from light-group member hiding.
-- **`smarthome-core@c46cd54` Audit Hardening**: Added idempotent `BleMeshEngine.register_mibeacon_key`, incremental `BleAdapter` key sync/unregister, unified `CatalogEngine` entry+block memory budget & lock-free scan, and O(N) runtime routing.
+- **`smarthome-core@d78bd7a` Audit Hardening**: Added idempotent `BleMeshEngine.register_mibeacon_key`, incremental `BleAdapter` key sync/unregister, unified `CatalogEngine` entry+block memory budget & lock-free scan, and O(N) runtime routing.
 
 ## [0.5.1] - 2026-12-15
 
