@@ -27,6 +27,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from unihome.core.spec_store import is_rodata_available
 from unihome.net.jsonwire import loads as _json_loads
 
 DATA = Path(__file__).resolve().parent / "data" / "xg3_devices.json.gz"
@@ -569,12 +570,7 @@ _CATALOG: Catalog | None = None
 def _use_rodata() -> bool:
     if DATA != _DEFAULT_DATA or _CATALOG is not None:
         return False
-    try:
-        from unihome.core.spec_store import get_spec_store
-
-        return bool(get_spec_store().available)
-    except Exception:
-        return False
+    return is_rodata_available()
 
 
 def _freeze_rodata_map(v: Any) -> Mapping[str, Any]:

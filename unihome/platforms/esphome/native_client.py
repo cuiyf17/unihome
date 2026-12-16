@@ -15,10 +15,8 @@ import time
 from typing import Any
 
 from unihome.core.native import get_native_core
-from unihome.net.engine import configure_tcp_socket
 from unihome.transports.esphome_mesh.api import (
     _BLE_SUB_RAW_PAYLOAD,
-    _ESPHOME_STREAM_CODEC_CLS,
     MSG_BLE_CONN_FREE_SUB_REQ,
     MSG_BLE_SUB_ADV_REQ,
     MSG_CONNECT_REQ,
@@ -26,8 +24,6 @@ from unihome.transports.esphome_mesh.api import (
     MSG_DEVICE_INFO_REQ,
     MSG_DEVICE_INFO_RESP,
     MSG_EXECUTE_SERVICE_REQ,
-    MSG_HELLO_REQ,
-    MSG_HELLO_RESP,
     MSG_LIST_ENTITIES_DONE,
     MSG_LIST_ENTITIES_REQ,
     MSG_LIST_ENTITIES_SERVICE_RESP,
@@ -623,104 +619,84 @@ class EspHomeNativeClient(EspHomeProxyClient):
         return self._writer if self._connected else None
 
     async def connect(self, timeout: float = 10.0, *, login: bool = True) -> EspHomeDeviceInfo:
-        self._closing = False
-        self._peer_disconnecting = False
-        self._disconnect_fired = False
-        self._ble_connected_addrs.clear()
-        self._entities.clear()
-        self.services.clear()
-        self._states_subscribed = False
-        self._ble_adv_subscribed = False
-        self._conn_free_subscribed = False
-        self.connections_free = 0
-        self.connections_limit = 0
-        self.connections_reported = False
-        self.server_keepalive_interval = 0
-        self.scanner_state = None
-        self.scanner_mode = None
-        self.scanner_configured_mode = None
-        self.subscription_confirmed = False
-        self.subscription_conflict = False
-        self.last_ble_error = 0
-        try:
-            self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=timeout,
-            )
-            configure_tcp_socket(self._writer)
-            self._rx_queue.clear()
-            self._enc_cs = None
-            self._dec_cs = None
-            self._codec = _ESPHOME_STREAM_CODEC_CLS(bool(self.noise_psk))
-            if self.noise_psk:
-                await asyncio.wait_for(self._noise_handshake(), timeout=timeout)
+        async with self._connect_lock:
+            if (
+                self._writer is not None
+                or self._connected
+                or self._rx_task is not None
+                or self._ping_task is not None
+            ):
+                await self._close_impl()
+            self._session_gen += 1
+            gen = self._session_gen
+            self._reset_conn_fields()
+            self._entities.clear()
+            self.services.clear()
+            self._states_subscribed = False
+            self._ble_adv_subscribed = False
+            self._conn_free_subscribed = False
+            try:
+                hello_pb = _ENCODE_HELLO(self.client_info, 1, 10)
+                hello_resp = await self._open_and_hello(hello_pb, timeout=timeout, gen=gen)
+                hello = _DECODE_HELLO(hello_resp)
+                api_maj = int(hello.get("api_version_major", 1))
+                api_min = int(hello.get("api_version_minor", 10))
+                server_name = str(hello.get("name") or self.name)
+                for fnum, wtype, val in pb_iter_views(hello_resp):
+                    if fnum == 5 and wtype == 0:
+                        self.server_keepalive_interval = int(val)  # type: ignore[arg-type]
+                self._api_major = api_maj
+                self._api_minor = api_min
 
-            self._connected = True
-            self._rx_task = asyncio.create_task(self._rx_loop(), name=f"esphome-rx-{self.name}")
+                authed = False
+                if login and (bool(self.password) or (api_maj, api_min) < (1, 10)):
+                    await self._authenticate(timeout=min(timeout, 5.0))
+                    authed = True
 
-            hello_pb = _ENCODE_HELLO(self.client_info, 1, 10)
-            t0 = time.monotonic()
-            hello_resp = await self._request_one(MSG_HELLO_REQ, hello_pb, MSG_HELLO_RESP, timeout=timeout)
-            self._record_rtt((time.monotonic() - t0) * 1000.0)
-            hello = _DECODE_HELLO(hello_resp)
-            api_maj = int(hello.get("api_version_major", 1))
-            api_min = int(hello.get("api_version_minor", 10))
-            server_name = str(hello.get("name") or self.name)
-            for fnum, wtype, val in pb_iter_views(hello_resp):
-                if fnum == 5 and wtype == 0:
-                    self.server_keepalive_interval = int(val)  # type: ignore[arg-type]
-            self._api_major = api_maj
-            self._api_minor = api_min
+                info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
+                dinfo = _DECODE_DEVICE_INFO(info_raw, api_maj, api_min)
+                if login and not authed and bool(dinfo.get("uses_password")):
+                    await self._authenticate(timeout=min(timeout, 5.0))
 
-            authed = False
-            if login and (bool(self.password) or (api_maj, api_min) < (1, 10)):
-                await self._authenticate(timeout=min(timeout, 5.0))
-                authed = True
-
-            info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
-            dinfo = _DECODE_DEVICE_INFO(info_raw, api_maj, api_min)
-            if login and not authed and bool(dinfo.get("uses_password")):
-                await self._authenticate(timeout=min(timeout, 5.0))
-
-            dev_name = str(dinfo.get("name") or server_name or self.name)
-            self.name = dev_name
-            self.device_info_obj = EspHomeDeviceInfo(
-                uses_password=bool(dinfo.get("uses_password", False)),
-                name=dev_name,
-                friendly_name=str(dinfo.get("friendly_name") or dev_name),
-                mac_address=str(dinfo.get("mac_address") or ""),
-                esphome_version=str(dinfo.get("esphome_version") or ""),
-                compilation_time=str(dinfo.get("compilation_time") or ""),
-                model=str(dinfo.get("model") or ""),
-                has_deep_sleep=bool(dinfo.get("has_deep_sleep", False)),
-                project_name=str(dinfo.get("project_name") or ""),
-                project_version=str(dinfo.get("project_version") or ""),
-                webserver_port=int(dinfo.get("webserver_port") or 0),
-                legacy_bluetooth_proxy_version=int(dinfo.get("legacy_bluetooth_proxy_version") or 0),
-                manufacturer=str(dinfo.get("manufacturer") or ""),
-                legacy_voice_assistant_version=int(dinfo.get("legacy_voice_assistant_version") or 0),
-                bluetooth_proxy_feature_flags=int(
-                    dinfo.get("bluetooth_proxy_feature_flags_compat")
-                    or dinfo.get("bluetooth_proxy_feature_flags")
-                    or 0
-                ),
-                suggested_area=str(dinfo.get("suggested_area") or ""),
-                voice_assistant_feature_flags=int(dinfo.get("voice_assistant_feature_flags") or 0),
-                bluetooth_mac_address=str(dinfo.get("bluetooth_mac_address") or ""),
-                api_encryption_supported=bool(dinfo.get("api_encryption_supported", False)),
-                api_version_major=api_maj,
-                api_version_minor=api_min,
-            )
-            self._ping_task = asyncio.create_task(self._ping_loop(), name=f"esphome-ping-{self.name}")
-            self.last_error = ""
-            return self.device_info_obj
-        except Exception as exc:
-            self.last_error = str(exc)
-            await self.close()
-            raise EspHomeApiError(f"{self.name}: {exc}") from exc
-        except BaseException:
-            await self.close()
-            raise
+                dev_name = str(dinfo.get("name") or server_name or self.name)
+                self.name = dev_name
+                self.device_info_obj = EspHomeDeviceInfo(
+                    uses_password=bool(dinfo.get("uses_password", False)),
+                    name=dev_name,
+                    friendly_name=str(dinfo.get("friendly_name") or dev_name),
+                    mac_address=str(dinfo.get("mac_address") or ""),
+                    esphome_version=str(dinfo.get("esphome_version") or ""),
+                    compilation_time=str(dinfo.get("compilation_time") or ""),
+                    model=str(dinfo.get("model") or ""),
+                    has_deep_sleep=bool(dinfo.get("has_deep_sleep", False)),
+                    project_name=str(dinfo.get("project_name") or ""),
+                    project_version=str(dinfo.get("project_version") or ""),
+                    webserver_port=int(dinfo.get("webserver_port") or 0),
+                    legacy_bluetooth_proxy_version=int(dinfo.get("legacy_bluetooth_proxy_version") or 0),
+                    manufacturer=str(dinfo.get("manufacturer") or ""),
+                    legacy_voice_assistant_version=int(dinfo.get("legacy_voice_assistant_version") or 0),
+                    bluetooth_proxy_feature_flags=int(
+                        dinfo.get("bluetooth_proxy_feature_flags_compat")
+                        or dinfo.get("bluetooth_proxy_feature_flags")
+                        or 0
+                    ),
+                    suggested_area=str(dinfo.get("suggested_area") or ""),
+                    voice_assistant_feature_flags=int(dinfo.get("voice_assistant_feature_flags") or 0),
+                    bluetooth_mac_address=str(dinfo.get("bluetooth_mac_address") or ""),
+                    api_encryption_supported=bool(dinfo.get("api_encryption_supported", False)),
+                    api_version_major=api_maj,
+                    api_version_minor=api_min,
+                )
+                self._ping_task = asyncio.create_task(self._ping_loop(gen), name=f"esphome-ping-{self.name}")
+                self.last_error = ""
+                return self.device_info_obj
+            except Exception as exc:
+                self.last_error = str(exc)
+                await self._close_impl()
+                raise EspHomeApiError(f"{self.name}: {exc}") from exc
+            except BaseException:
+                await self._close_impl()
+                raise
 
     async def _authenticate(self, *, timeout: float = 5.0) -> None:
         auth_req = _ENCODE_AUTH(self.password)

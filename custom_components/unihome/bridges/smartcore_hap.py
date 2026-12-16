@@ -20,7 +20,7 @@ from homeassistant.helpers.storage import Store
 
 from .._util import run_blocking
 from ..native import get_native_core
-from ._common import async_get_ha_zeroconf, atomic_write_json, read_json_file
+from ._common import async_register_mdns_service, atomic_write_json, read_json_file
 from .hap_storage import parse_ha_homekit_storage, parse_homebridge_persist, resolve_storage_dir
 
 _LOG = logging.getLogger(__name__)
@@ -121,10 +121,12 @@ class SmartCoreHapManager:
     __slots__ = (
         "_bridge_meta",
         "_config",
+        "_last_saved_json",
         "_mdns_handle",
         "_running",
         "_server",
         "_store",
+        "_trimmed_import_state",
         "hass",
         "omni",
     )
@@ -138,19 +140,43 @@ class SmartCoreHapManager:
         self._mdns_handle: Any = None
         self._running = False
         self._bridge_meta: dict[str, Any] = {}
+        self._last_saved_json: str | None = None
+        self._trimmed_import_state = False
 
-    async def _async_load_store(self) -> dict[str, Any]:
-        if self._config:
+    async def _async_load_store(self, *, need_import_state: bool = False) -> dict[str, Any]:
+        if self._config and not (need_import_state and self._trimmed_import_state):
             return self._config
         loaded = await self._store.async_load()
         if isinstance(loaded, dict):
             self._config = loaded
+            self._last_saved_json = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         else:
             self._config = {"enabled": False, "bridges": {}, "backups": {}}
+            self._last_saved_json = None
+        self._trimmed_import_state = False
         return self._config
 
+    def _release_heavy_ram(self) -> None:
+        active = self._config.get("active")
+        if isinstance(active, dict) and "import_state" in active:
+            self._config["active"] = {k: v for k, v in active.items() if k != "import_state"}
+            self._trimmed_import_state = True
+        self._bridge_meta.pop("setup_qr_svg", None)
+
     async def _async_save_store(self) -> None:
-        await self._store.async_save(self._config)
+        to_save = self._config
+        if self._trimmed_import_state and isinstance(self._config.get("active"), Mapping):
+            disk = await self._store.async_load()
+            if isinstance(disk, Mapping) and isinstance(disk.get("active"), Mapping) and "import_state" in disk["active"]:
+                to_save = dict(self._config)
+                active_copy = dict(self._config["active"])
+                active_copy["import_state"] = disk["active"]["import_state"]
+                to_save["active"] = active_copy
+        serialized = json.dumps(to_save, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if serialized == self._last_saved_json:
+            return
+        await self._store.async_save(to_save)
+        self._last_saved_json = serialized
 
     async def async_scan_legacy(self, homebridge_dir: str | None = None) -> dict[str, Any]:
         def _scan() -> dict[str, Any]:
@@ -208,10 +234,10 @@ class SmartCoreHapManager:
             return {"ok": False, "error": "no_legacy_bridge_found"}
 
         tid = str(target["entry_id"])
-        storage_dir = resolve_storage_dir(self.hass)
-        backup_dir = storage_dir / "unihome_hap_backups" / tid
 
         def _backup_files() -> str:
+            storage_dir = resolve_storage_dir(self.hass)
+            backup_dir = storage_dir / "unihome_hap_backups" / tid
             backup_dir.mkdir(parents=True, exist_ok=True)
             if source == "homeassistant_homekit":
                 for suf in ("state", "aids", "iids"):
@@ -324,7 +350,9 @@ class SmartCoreHapManager:
 
         self._config["enabled"] = True
         self._config["active"] = hap_cfg
+        self._trimmed_import_state = False
         await self._async_save_store()
+        self._release_heavy_ram()
 
         self.omni.update_module_options(
             "hap",
@@ -354,7 +382,7 @@ class SmartCoreHapManager:
         if not tid or not isinstance(binfo, Mapping):
             return {"ok": False, "error": "no_backup_found", "running": self._running}
         bdir_str = str(binfo.get("backup_dir") or "")
-        if not bdir_str or not Path(bdir_str).is_dir():
+        if not bdir_str or not await run_blocking(self.hass, lambda: Path(bdir_str).is_dir()):
             return {"ok": False, "error": "backup_dir_missing", "running": self._running}
         source = str(binfo.get("source") or "homeassistant_homekit")
 
@@ -362,12 +390,11 @@ class SmartCoreHapManager:
         exported_raw = ""
         if self._server is not None:
             with suppress(Exception):
-                exported_raw = self._server.export_state_json()
+                exported_raw = await run_blocking(self.hass, self._server.export_state_json)
         await self.async_stop()
 
-        storage_dir = resolve_storage_dir(self.hass)
-
         def _restore_files() -> None:
+            storage_dir = resolve_storage_dir(self.hass)
             bdir = Path(bdir_str)
             if source == "homeassistant_homekit":
                 for suf in ("state", "aids", "iids"):
@@ -439,7 +466,28 @@ class SmartCoreHapManager:
             )
         return res
 
-    async def async_refresh_devices(self) -> int:
+    async def _async_sync_srv_devices(
+        self,
+        srv: Any,
+        flt: Any,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> int:
+        base_snaps = self.omni.build_entity_snapshots() if snapshots is None else snapshots
+        snaps = _filter_hap_snapshots(base_snaps, flt)
+        if hasattr(srv, "sync_from_switchboard"):
+            if snapshots is None and snaps:
+                self.omni._push_snapshots_to_switchboard(self.omni.switchboard, snaps, "ha")
+            eids = [str(s["entity_id"]) for s in snaps if s.get("entity_id")] if flt else None
+            await run_blocking(self.hass, srv.sync_from_switchboard, eids)
+            return len(snaps)
+        await run_blocking(self.hass, srv.update_devices_json, json.dumps(snaps, allow_nan=False))
+        return len(snaps)
+
+    async def async_refresh_devices(
+        self,
+        *,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> int:
         """Re-apply active HAP filter against current HA states when running."""
         srv = self._server
         if srv is None or not self._running:
@@ -447,33 +495,36 @@ class SmartCoreHapManager:
         prev_cv = srv.metrics().get("config_version")
         active = self._config.get("active")
         flt = active.get("filter") if isinstance(active, Mapping) else None
-        snaps = _filter_hap_snapshots(self.omni.build_entity_snapshots(), flt)
-        await run_blocking(
-            self.hass,
-            srv.update_devices_json,
-            json.dumps(snaps, allow_nan=False),
-        )
+        count = await self._async_sync_srv_devices(srv, flt, snapshots)
         new_cv = srv.metrics().get("config_version")
         if new_cv != prev_cv and self._server is srv and self._running:
             await self._async_advertise_mdns(srv, int(self._bridge_meta.get("port") or 0))
-        return len(snaps)
+        return count
 
-    async def async_ensure_started(self) -> dict[str, Any]:
-        await self._async_load_store()
+    async def async_ensure_started(
+        self,
+        *,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        await self._async_load_store(need_import_state=True)
         if self._running:
             return {"ok": True, "already_running": True, **self.status()}
         cfg = self._config.get("active")
         if not isinstance(cfg, Mapping):
             return await self.async_create_bridge()
-        return await self.async_start(dict(cfg))
+        return await self.async_start(dict(cfg), snapshots=snapshots)
 
-    async def async_start(self, config: Mapping[str, Any]) -> dict[str, Any]:
+    async def async_start(
+        self,
+        config: Mapping[str, Any],
+        *,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         await self.async_stop()
         nat = self.omni._native or get_native_core()
         self.omni.ensure_active()
         srv = await run_blocking(self.hass, nat.HapBridgeServer, json.dumps(dict(config)), self.omni.switchboard)
-        snaps = _filter_hap_snapshots(self.omni.build_entity_snapshots(), config.get("filter"))
-        await run_blocking(self.hass, srv.update_devices_json, json.dumps(snaps, allow_nan=False))
+        await self._async_sync_srv_devices(srv, config.get("filter"), snapshots)
         bound_port = await run_blocking(self.hass, srv.start)
         self._server = srv
         self._running = True
@@ -483,8 +534,8 @@ class SmartCoreHapManager:
             "mac": config.get("mac", ""),
             "takeover_entry_id": str(config.get("takeover_entry_id") or ""),
             "setup_uri": srv.setup_uri(),
-            "setup_qr_svg": srv.setup_qr_svg(),
         }
+        self._release_heavy_ram()
         await self._async_advertise_mdns(srv, bound_port)
         return {"ok": True, "port": bound_port, **self.status()}
 
@@ -492,33 +543,16 @@ class SmartCoreHapManager:
         try:
             rec = json.loads(srv.mdns_record_json(port))
             self.omni.mdns.set_records_json(json.dumps([rec]))
-            from homeassistant.components.zeroconf import AsyncServiceInfo
-
-            azc = await async_get_ha_zeroconf(self.hass)
-            if azc is not None and port > 0:
-                parsed_addresses: list[str] = []
-                with suppress(Exception):
-                    from homeassistant.components.network import async_get_announce_addresses
-
-                    parsed_addresses = [
-                        str(a) for a in (await async_get_announce_addresses(self.hass) or ()) if a
-                    ]
-                props = {str(k): str(v) for k, v in rec.get("txt") or ()}
-                info = AsyncServiceInfo(
-                    "_hap._tcp.local.",
-                    f"{rec['instance_name']}._hap._tcp.local.",
-                    port=port,
-                    properties=props,
-                    server=f"{rec['host_name']}.local.",
-                    parsed_addresses=parsed_addresses,
-                )
-                if self._mdns_handle is not None:
-                    prev_azc, prev_info = self._mdns_handle
-                    self._mdns_handle = None
-                    with suppress(Exception):
-                        await prev_azc.async_unregister_service(prev_info)
-                await azc.async_register_service(info)
-                self._mdns_handle = (azc, info)
+            handle = await async_register_mdns_service(
+                self.hass,
+                service_type="_hap._tcp.local.",
+                service_name=f"{rec['instance_name']}._hap._tcp.local.",
+                port=port,
+                properties={str(k): str(v) for k, v in rec.get("txt") or ()},
+                server=f"{rec['host_name']}.local.",
+                prev_handle=self._mdns_handle,
+            )
+            self._mdns_handle = handle
         except ImportError:
             pass
         except Exception as err:
@@ -565,7 +599,11 @@ class SmartCoreHapManager:
         }
         if include_qr:
             out["setup_uri"] = self._bridge_meta.get("setup_uri", "")
-            out["setup_qr_svg"] = self._bridge_meta.get("setup_qr_svg", "")
+            qr_svg = self._bridge_meta.get("setup_qr_svg", "")
+            if not qr_svg and self._server is not None:
+                with suppress(Exception):
+                    qr_svg = str(self._server.setup_qr_svg() or "")
+            out["setup_qr_svg"] = qr_svg
         return out
 
 

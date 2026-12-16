@@ -1,5 +1,5 @@
 // Lazy-loaded State Grid (95598), CSG, and Energy integration view.
-import { busyCall, ensureStyle, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, swRow } from "./view-utils.js";
+import { busyCall, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, swRow, useCss } from "./view-utils.js";
 
 const L = {
   zh: {
@@ -60,6 +60,8 @@ const L = {
     projected: "预计整月",
     tier: "当前阶梯",
     last_day: "最近日用电",
+    last_day_cost: "昨日电费",
+    est_badge: "预计",
     budget: "今日登录额度",
     last_sync: "上次同步",
     no_accts: "暂无已同步户号。配置账号密码或完成南网登录后点击「立即同步」，数据将直接写入 HA 能源面板。",
@@ -133,6 +135,8 @@ const L = {
     projected: "Projected",
     tier: "Current tier",
     last_day: "Latest day",
+    last_day_cost: "Yesterday's cost",
+    est_badge: "est.",
     budget: "Daily login budget",
     last_sync: "Last sync",
     no_accts: "No synced utility accounts yet. Configure State Grid or log in to Southern Grid and click Sync now.",
@@ -242,6 +246,7 @@ export function fmtTier(v, isZh) {
 const SGCC_SENSORS = [
   ["balance", /(?:^|_)(?:electricity_)?balance(?:$|_)/, "balance"],
   ["last_day_usage", /(?:^|_)last_day_usage(?:$|_)/, "last_day"],
+  ["last_day_cost", /(?:^|_)last_day_cost(?:$|_)/, "last_day_cost"],
   ["month_usage", /(?:^|_)(?:month|monthly)_usage(?:$|_)/, "month_kwh"],
   ["month_cost", /(?:^|_)(?:month|monthly)_cost(?:$|_)/, "month_cost"],
   ["month_estimate", /(?:^|_)(?:month_estimate|estimated_monthly_bill)(?:$|_)/, "projected"],
@@ -273,21 +278,34 @@ const SGCC_TARIFFS = [
   ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
 ];
 
-const _candCache = new WeakMap();
+let _lastCand = null;
 
-function getSensorCandidates(haStates, isZh) {
+function getSensorCandidates(haStates) {
   if (!haStates || typeof haStates !== "object") return [];
-  const hit = _candCache.get(haStates);
-  if (hit && hit.isZh === isZh) return hit.list;
+  if (_lastCand) {
+    let n = 0;
+    let same = true;
+    for (const k in haStates) {
+      if (!k.startsWith("sensor.")) continue;
+      n += 1;
+      if (_lastCand.map.get(k) !== haStates[k]) {
+        same = false;
+        break;
+      }
+    }
+    if (same && n === _lastCand.map.size) return _lastCand.list;
+  }
+  const map = new Map();
   const list = Object.keys(haStates)
     .filter((k) => k.startsWith("sensor."))
     .sort()
     .map((eid) => {
       const st = haStates[eid];
+      map.set(eid, st);
       const fn = String(st?.attributes?.friendly_name || "");
       return { eid, body: eid.slice(7).toLowerCase(), hay: `${eid} ${fn}`.toLowerCase(), fnLow: fn.toLowerCase(), st };
     });
-  _candCache.set(haStates, { isZh, list });
+  _lastCand = { map, list };
   return list;
 }
 
@@ -361,6 +379,10 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
         }).join("")}</div>`
         : "";
       const tierTxt = fmtTier(m.tier_name, isZh);
+      const lastDayCostNum = a.last_day_cost != null ? Number(a.last_day_cost) : NaN;
+      const lastDayCostTxt = Number.isFinite(lastDayCostNum)
+        ? ` · ¥${esc(lastDayCostNum.toFixed(2))}${a.last_day_cost_estimated ? ` <span class="pill" style="font-size:10.5px;padding:0 6px">${esc(s.est_badge)}</span>` : ""}`
+        : "";
       const priceEntries = m.prices && typeof m.prices === "object" ? Object.entries(m.prices) : [];
       const priceHtml = priceEntries.length
         ? `<div class="kv-rows"><div class="kv"><span>${esc(s.tou_prices)}</span><span>${esc(tierTxt)}</span></div></div><div class="eng-tou-grid">${priceEntries.map(([k, v]) => `<span class="eng-tou-item"><span>${esc(k)}</span><b class="num">¥${esc(v)}</b></span>`).join("")}</div>`
@@ -372,7 +394,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
           <div class="eng-kpi"><small>${esc(s.month_cost)}</small><b class="num">¥${esc(m.cost ?? "–")}</b></div>
         </div>
         <div class="kv-rows">
-          <div class="kv"><span>${esc(s.last_day)}</span><span class="num">${esc(a.last_day_usage ?? "–")} kWh (${esc(a.last_day_date || "–")})</span></div>
+          <div class="kv"><span>${esc(s.last_day)}</span><span class="num">${esc(a.last_day_usage ?? "–")} kWh${lastDayCostTxt} (${esc(a.last_day_date || "–")})</span></div>
           <div class="kv"><span>${esc(s.projected)}</span><span class="num">${esc(m.projected_usage ?? "–")} kWh · ¥${esc(m.projected_cost ?? "–")}</span></div>
           ${m.year_usage != null ? `<div class="kv"><span>${esc(s.year_kwh)}</span><span class="num">${esc(m.year_usage)} kWh</span></div>` : ""}
         </div>
@@ -406,10 +428,9 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
       : rawErr;
   const errCls = budMatch && acctsList.length ? "warn" : "err";
   const hasFormDraft = Object.keys(d).some((k) => k !== "cfg_open" && !k.startsWith("acct_open_"));
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-energy-css", ENG_CSS);
+  const cssHtml = useCss(panel, "data-uh-energy-css", ENG_CSS);
   const cfgOpen = d.cfg_open !== undefined ? !!d.cfg_open : (!acctsList.length || !!(csgQr && csgQr.qr_url) || hasFormDraft || isAuthErr);
-  return `${sr ? "" : `<style>${ENG_CSS}</style>`}<div class="eng-page">
+  return `${cssHtml}<div class="eng-page">
 <article class="card" style="margin-bottom:16px">
   <h2>${icon("flash", 20)}<span>${esc(s.title)}</span><span class="sp"></span>
     <span class="acts">

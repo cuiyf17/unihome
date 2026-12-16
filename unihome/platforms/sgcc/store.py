@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import secrets
-import stat
 import threading
 from pathlib import Path
 from typing import Any
 
-from unihome.core._io import _close_quietly, _matches_existing_nofollow, atomic_write_json as _atomic_write_json
+from unihome.core._io import atomic_write_bytes, atomic_write_json as _atomic_write_json
 
 
 def atomic_write_json(
@@ -26,61 +23,7 @@ def atomic_write_json(
 
 def _atomic_write_bytes(path: Path, raw: bytes, *, mode: int = 0o600) -> None:
     """Atomically write pre-serialized *raw* bytes to *path* with 0o600 permissions."""
-    target = Path(path)
-    try:
-        st = os.lstat(target)
-    except FileNotFoundError:
-        st = None
-    if st is not None and stat.S_ISLNK(st.st_mode):
-        raise OSError(f"refusing to overwrite symlink: {target}")
-    if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(raw):
-        if _matches_existing_nofollow(target, raw, mode=mode, fsync=True):
-            return
-    if st is None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    fd: int | None = None
-    tmp = ""
-    for _ in range(16):
-        cand = str(target.parent / f".{target.name}-{secrets.token_hex(6)}.tmp")
-        try:
-            fd = os.open(cand, flags, mode)
-            tmp = cand
-            break
-        except FileExistsError:
-            continue
-    if fd is None:
-        raise FileExistsError(f"could not allocate unique temp file for {target}")
-    try:
-        os.fchmod(fd, mode)
-        mv = memoryview(raw)
-        try:
-            written = 0
-            total = len(raw)
-            while written < total:
-                n = os.write(fd, mv[written:])
-                if n <= 0:
-                    raise OSError(f"short write on {tmp}")
-                written += n
-        finally:
-            mv.release()
-        os.fsync(fd)
-        _close_quietly(fd)
-        fd = None
-        os.replace(tmp, target)
-    except BaseException:
-        _close_quietly(fd)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(Path(path), raw, mode=mode, fsync=True)
 
 
 class SgccStore:

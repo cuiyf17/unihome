@@ -58,11 +58,12 @@ async def _json_body(r: Any, what: str) -> Any:
 class _SessionOwner:
     #: ``kind`` of the stored token this client owns; :meth:`_load` ignores any other kind.
     _TOKEN_KIND = ""
-    __slots__ = ("_own", "_session")
+    __slots__ = ("_close_task", "_own", "_session")
 
     def __init__(self, session: aiohttp.ClientSession | None) -> None:
         self._session = session
         self._own = session is None
+        self._close_task: asyncio.Task[None] | None = None
 
     async def _load(self) -> None:
         """Read the stored token once (needs ``store``, ``_token`` and ``_loaded``)."""
@@ -86,9 +87,21 @@ class _SessionOwner:
         return self._session
 
     async def close_session(self) -> None:
-        if self._own and self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None if self._own else self._session
+        if not self._own:
+            return
+        sess = self._session
+        task = getattr(self, "_close_task", None)
+        if sess is not None:
+            self._session = None
+            if task is None or task.done():
+                task = asyncio.ensure_future(sess.close())
+                self._close_task = task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            finally:
+                if task.done() and getattr(self, "_close_task", None) is task:
+                    self._close_task = None
 
 
 class OAuthClient(_SessionOwner):

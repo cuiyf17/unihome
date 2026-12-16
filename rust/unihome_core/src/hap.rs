@@ -8,6 +8,7 @@ use smartcore_hap::{
 use smartcore_omni::DeviceStateSnapshot;
 
 use crate::omni::OmniSwitchboard;
+use crate::py_util::dict_set;
 
 #[pyclass]
 pub struct HapBridgeServer {
@@ -18,13 +19,23 @@ pub struct HapBridgeServer {
 impl HapBridgeServer {
     #[new]
     pub fn new(py: Python<'_>, config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
-        let cfg: HapServerConfig = serde_json::from_str(config_json)
-            .map_err(|e| PyValueError::new_err(format!("invalid HAP config JSON: {e}")))?;
         let sb_inner = switchboard.inner.clone();
         let sb_rt = switchboard.runtime.clone();
+        enum InitErr {
+            InvalidJson(String),
+            Bridge(String),
+        }
         let inner = py
-            .allow_threads(|| InnerHapServer::new(cfg, sb_rt, sb_inner))
-            .map_err(|e| PyRuntimeError::new_err(format!("HAP bridge init failed: {e}")))?;
+            .allow_threads(|| -> Result<InnerHapServer, InitErr> {
+                let cfg: HapServerConfig = serde_json::from_str(config_json)
+                    .map_err(|e| InitErr::InvalidJson(format!("invalid HAP config JSON: {e}")))?;
+                InnerHapServer::new(cfg, sb_rt, sb_inner)
+                    .map_err(|e| InitErr::Bridge(format!("HAP bridge init failed: {e}")))
+            })
+            .map_err(|e| match e {
+                InitErr::InvalidJson(msg) => PyValueError::new_err(msg),
+                InitErr::Bridge(msg) => PyRuntimeError::new_err(msg),
+            })?;
         Ok(Self { inner })
     }
 
@@ -38,10 +49,18 @@ impl HapBridgeServer {
     }
 
     pub fn update_devices_json(&self, py: Python<'_>, devices_json: &str) -> PyResult<()> {
-        let devices: Vec<DeviceStateSnapshot> = serde_json::from_str(devices_json)
-            .map_err(|e| PyValueError::new_err(format!("invalid devices JSON: {e}")))?;
-        py.allow_threads(|| self.inner.update_devices(devices));
-        Ok(())
+        py.allow_threads(|| -> Result<(), String> {
+            let devices: Vec<DeviceStateSnapshot> = serde_json::from_str(devices_json)
+                .map_err(|e| format!("invalid devices JSON: {e}"))?;
+            self.inner.update_devices(devices);
+            Ok(())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (entity_ids=None))]
+    pub fn sync_from_switchboard(&self, py: Python<'_>, entity_ids: Option<Vec<String>>) -> usize {
+        py.allow_threads(|| self.inner.sync_from_switchboard(entity_ids.as_deref()))
     }
 
     pub fn set_camera_snapshot(&self, py: Python<'_>, entity_id: &str, jpeg_bytes: &[u8]) {
@@ -82,20 +101,20 @@ impl HapBridgeServer {
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = py.allow_threads(|| self.inner.metrics());
         let d = PyDict::new_bound(py);
-        d.set_item("active_sessions", m.active_sessions)?;
-        d.set_item("encrypted_sessions", m.encrypted_sessions)?;
-        d.set_item("paired_clients_count", m.paired_clients_count)?;
-        d.set_item("accessory_count", m.accessory_count)?;
-        d.set_item("config_version", m.config_version)?;
-        d.set_item("http_requests", m.http_requests)?;
-        d.set_item("accessories_requests", m.accessories_requests)?;
-        d.set_item("characteristic_gets", m.characteristic_gets)?;
-        d.set_item("characteristic_puts", m.characteristic_puts)?;
-        d.set_item("coalesced_commands", m.coalesced_commands)?;
-        d.set_item("events_sent", m.events_sent)?;
-        d.set_item("pair_setups_completed", m.pair_setups_completed)?;
-        d.set_item("pair_verifies_completed", m.pair_verifies_completed)?;
-        d.set_item("resource_requests", m.resource_requests)?;
+        dict_set!(py, d, "active_sessions", m.active_sessions);
+        dict_set!(py, d, "encrypted_sessions", m.encrypted_sessions);
+        dict_set!(py, d, "paired_clients_count", m.paired_clients_count);
+        dict_set!(py, d, "accessory_count", m.accessory_count);
+        dict_set!(py, d, "config_version", m.config_version);
+        dict_set!(py, d, "http_requests", m.http_requests);
+        dict_set!(py, d, "accessories_requests", m.accessories_requests);
+        dict_set!(py, d, "characteristic_gets", m.characteristic_gets);
+        dict_set!(py, d, "characteristic_puts", m.characteristic_puts);
+        dict_set!(py, d, "coalesced_commands", m.coalesced_commands);
+        dict_set!(py, d, "events_sent", m.events_sent);
+        dict_set!(py, d, "pair_setups_completed", m.pair_setups_completed);
+        dict_set!(py, d, "pair_verifies_completed", m.pair_verifies_completed);
+        dict_set!(py, d, "resource_requests", m.resource_requests);
         Ok(d)
     }
 }
@@ -103,13 +122,16 @@ impl HapBridgeServer {
 #[pyfunction]
 #[pyo3(signature = (raw_state_json, raw_aids_json=None, raw_iids_json=None))]
 pub fn hap_parse_storage_py(
+    py: Python<'_>,
     raw_state_json: &str,
     raw_aids_json: Option<&str>,
     raw_iids_json: Option<&str>,
 ) -> PyResult<String> {
-    let imp = parse_hap_storage_json(raw_state_json, raw_aids_json, raw_iids_json)
-        .map_err(|e| PyValueError::new_err(format!("parse HAP storage failed: {e}")))?;
-    serde_json::to_string(&imp).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    py.allow_threads(|| {
+        let imp = parse_hap_storage_json(raw_state_json, raw_aids_json, raw_iids_json)
+            .map_err(|e| PyValueError::new_err(format!("parse HAP storage failed: {e}")))?;
+        serde_json::to_string(&imp).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
 }
 
 #[pyfunction]

@@ -15,6 +15,7 @@ from .engine import (
     curate_entities,
     is_blocked_by_registry,
 )
+from .mapping_rules import apply_user_overrides as _apply_user_overrides
 from .room_mapping import build_room_mapping_with_prefs
 from .store import CuratorStore
 
@@ -419,36 +420,6 @@ async def async_plan_homekit(
         "prefs": prefs,
         "snapshots": snapshots,
     }
-
-
-def _apply_user_overrides(
-    base_eids: list[str],
-    records: Mapping[str, EntityRecord],
-    overrides: Mapping[str, Any] | None,
-) -> tuple[list[str], list[dict[str, str]]]:
-    """Merge per-entity user overrides while strictly blocking disabled/hidden/config/diagnostic."""
-    selected = set(base_eids)
-    rejected: list[dict[str, str]] = []
-    if not isinstance(overrides, Mapping):
-        return sorted(selected), rejected
-    for eid, raw_val in overrides.items():
-        seid = str(eid or "").strip()
-        if not seid:
-            continue
-        want = bool(raw_val.get("include") if isinstance(raw_val, Mapping) else raw_val)
-        if not want:
-            selected.discard(seid)
-            continue
-        rec = records.get(seid)
-        if rec is None:
-            rejected.append({"entity_id": seid, "reason": "unknown_entity"})
-            continue
-        blk = is_blocked_by_registry(rec)
-        if blk is not None:
-            rejected.append({"entity_id": seid, "reason": blk})
-            continue
-        selected.add(seid)
-    return sorted(selected), rejected
 
 
 async def async_apply_homekit(

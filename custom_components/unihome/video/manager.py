@@ -24,6 +24,7 @@ from .._util import (
 )
 from ..const import DOMAIN
 from ..core.redact import MASK
+from ._still_cache import StillImageCache
 from .g2h import (
     _RAW_G2H_NAME_RE,
     async_enable_g2h_ram_rtsp,
@@ -267,10 +268,15 @@ class VideoManager:
         self._g2h_rtsp_ready_until: dict[str, float] = {}
         self._g2h_activate_locks: dict[str, asyncio.Lock] = {}
         self._aqara_pro_urls_cache: OrderedDict[tuple[str, str], tuple[float, list[str]]] = OrderedDict()
-        self._direct_still_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
-        self._direct_still_cache_bytes: int = 0
-        self._direct_still_inflight: dict[str, asyncio.Task[bytes | None]] = {}
-        self._direct_still_gen: dict[str, int] = {}
+        self._direct_still = StillImageCache(
+            ttl_s=_DIRECT_STILL_TTL_S,
+            neg_ttl_s=_DIRECT_STILL_NEG_TTL_S,
+            max_entries=_DIRECT_STILL_MAX_ENTRIES,
+            max_bytes=lambda: _DIRECT_STILL_MAX_BYTES,
+        )
+        self._direct_still_cache = self._direct_still.cache
+        self._direct_still_inflight = self._direct_still.inflight
+        self._direct_still_gen = self._direct_still.gen
         self._direct_still_source_sigs: dict[str, tuple[Any, ...]] = {
             sid: self._direct_source_still_sig(row) for sid, row in cfg["sources"].items()
         }
@@ -294,6 +300,14 @@ class VideoManager:
         self._initial_scan_handle: asyncio.TimerHandle | None = None
         self._initial_scan_task: asyncio.Task[None] | None = None
         self._preload_task: asyncio.Task[None] | None = None
+
+    @property
+    def _direct_still_cache_bytes(self) -> int:
+        return self._direct_still.total_bytes
+
+    @_direct_still_cache_bytes.setter
+    def _direct_still_cache_bytes(self, value: int) -> None:
+        self._direct_still.total_bytes = max(0, int(value))
 
     @staticmethod
     def _direct_source_still_sig(row: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -387,8 +401,8 @@ class VideoManager:
                 if not task.done():
                     task.cancel()
                 tasks_to_await.append(task)
+        tasks_to_await.extend(self._direct_still.drain_tasks())
         for task in (
-            *self._direct_still_inflight.values(),
             *self._port_recheck_tasks.values(),
             *self._host_probe_inflight.values(),
             *self._g2h_auto_heal_tasks.values(),
@@ -396,7 +410,6 @@ class VideoManager:
             if not task.done():
                 task.cancel()
             tasks_to_await.append(task)
-        self._direct_still_inflight.clear()
         self._port_recheck_tasks.clear()
         self._port_recheck_inflight.clear()
         self._host_probe_inflight.clear()
@@ -1602,46 +1615,21 @@ class VideoManager:
         return await self.xiaomi.async_get_cloud_event_still(did, model)
 
     def _drop_direct_still(self, source_id: str) -> None:
-        popped = self._direct_still_cache.pop(source_id, None)
-        if popped is not None and popped[0] is not None:
-            self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(popped[0]))
+        self._direct_still.drop(source_id)
 
     def _clear_direct_still_cache(self) -> None:
-        self._direct_still_cache.clear()
-        self._direct_still_cache_bytes = 0
+        self._direct_still.clear_entries()
 
     def _invalidate_direct_still(self, source_id: str, *, cancel_inflight: bool = True) -> None:
         if not source_id:
             return
-        self._direct_still_gen[source_id] = self._direct_still_gen.get(source_id, 0) + 1
-        self._drop_direct_still(source_id)
-        task = self._direct_still_inflight.pop(source_id, None)
-        if cancel_inflight and task is not None and not task.done():
-            task.cancel()
+        self._direct_still.invalidate(source_id, cancel_inflight=cancel_inflight)
 
     def _prune_direct_still_cache(self, now: float) -> None:
-        for k, (data, ts) in list(self._direct_still_cache.items()):
-            ttl = _DIRECT_STILL_TTL_S if data is not None else _DIRECT_STILL_NEG_TTL_S
-            if (now - ts) >= ttl:
-                self._direct_still_cache.pop(k, None)
-                if data is not None:
-                    self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(data))
+        self._direct_still.prune(now)
 
     def _cache_direct_still(self, source_id: str, data: bytes | None, now: float) -> None:
-        self._prune_direct_still_cache(now)
-        self._drop_direct_still(source_id)
-        if data is not None and (len(data) <= 0 or len(data) > _DIRECT_STILL_MAX_BYTES):
-            return
-        data_len = len(data) if data is not None else 0
-        while self._direct_still_cache and (
-            len(self._direct_still_cache) >= _DIRECT_STILL_MAX_ENTRIES
-            or (data_len > 0 and self._direct_still_cache_bytes + data_len > _DIRECT_STILL_MAX_BYTES)
-        ):
-            _, (evicted, _) = self._direct_still_cache.popitem(last=False)
-            if evicted is not None:
-                self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(evicted))
-        self._direct_still_cache[source_id] = (data, now)
-        self._direct_still_cache_bytes += data_len
+        self._direct_still.put(source_id, data, now, reject_empty=True)
 
     def _direct_still_result_valid(
         self,
@@ -1652,7 +1640,7 @@ class VideoManager:
     ) -> bool:
         if self._is_stopped(stop_epoch):
             return False
-        if gen is not None and self._direct_still_gen.get(source_id, 0) != gen:
+        if not self._direct_still.is_gen_current(source_id, gen):
             return False
         return source_id in self.enabled_direct_sources()
 
@@ -1748,29 +1736,18 @@ class VideoManager:
         row = self.enabled_direct_sources().get(source_id)
         if not row:
             return None
-        now = time.monotonic()
-        self._prune_direct_still_cache(now)
-        cached = self._direct_still_cache.get(source_id)
-        if cached is not None:
-            self._direct_still_cache.move_to_end(source_id)
-            return cached[0]
+        hit, cached_val = self._direct_still.get(source_id, time.monotonic())
+        if hit:
+            return cached_val
         inflight = self._direct_still_inflight.get(source_id)
         if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
         stop_epoch = self._stop_epoch
-        gen = self._direct_still_gen.get(source_id, 0)
+        gen = self._direct_still.current_gen(source_id)
         task = asyncio.create_task(
             self._async_fetch_direct_still(source_id, row, stop_epoch=stop_epoch, gen=gen)
         )
-        self._direct_still_inflight[source_id] = task
-
-        def _cleanup_inflight(done_task: asyncio.Task[bytes | None]) -> None:
-            if self._direct_still_inflight.get(source_id) is done_task:
-                self._direct_still_inflight.pop(source_id, None)
-            if not done_task.cancelled():
-                done_task.exception()
-
-        task.add_done_callback(_cleanup_inflight)
+        self._direct_still.track_task(source_id, task)
         return await asyncio.shield(task)
 
     def _iter_camera_states(self) -> list[Any]:

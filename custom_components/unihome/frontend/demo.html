@@ -587,6 +587,29 @@ const HANDLERS = {
     adopted: [],
     count: 0,
   }),
+  "unihome/system_optimizer_scan": () => ({
+    ok: true,
+    env: { kind: "native", allocator: "malloc", python_malloc: "malloc" },
+    memory: { rss_mb: 280.0 },
+    registry: { deleted_entities_total: 0, deleted_entities_orphan: 0, deleted_devices_orphan: 0 },
+    redundant_entries: [],
+    idle_entries: [],
+    protected_entries: [],
+    disabled_entries: [],
+    guides: [],
+  }),
+  "unihome/system_optimizer_apply": () => ({
+    ok: true,
+    trim_memory: { freed_mb: 12.0, allocator_info: { allocator: "malloc", purged: true } },
+    purge_deleted_registry: { purged_entities: 0, purged_devices: 0 },
+  }),
+  "unihome/system_optimizer_config": (m) => ({
+    ok: true,
+    system_optimizer: {
+      auto_trim_enabled: m.auto_trim_enabled !== false,
+      trim_interval_hours: Number(m.trim_interval_hours || 6),
+    },
+  }),
   "unihome/sgcc_status": () => ({
     enabled: true,
     provider: "sgcc",

@@ -57,6 +57,14 @@ _SGCC_METRICS: tuple[SensorEntityDescription, ...] = (
         icon="mdi:flash",
     ),
     SensorEntityDescription(
+        key="last_day_cost",
+        translation_key="sgcc_last_day_cost",
+        native_unit_of_measurement="CNY",
+        device_class=coerce_device_class(SensorDeviceClass, "monetary"),
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:cash-clock",
+    ),
+    SensorEntityDescription(
         key="month_usage",
         translation_key="sgcc_month_usage",
         native_unit_of_measurement="kWh",
@@ -94,12 +102,13 @@ class UniHomeSgccSensor(SensorEntity):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _unrecorded_attributes = frozenset({
+    _unrecorded_attributes = getattr(SensorEntity, "_unrecorded_attributes", frozenset()) | frozenset({
         "annual_tier",
         "as_of",
         "avg_price",
         "days_covered",
         "history_owe",
+        "last_day_cost_estimated",
         "last_day_date",
         "month",
         "monthly_history",
@@ -119,6 +128,7 @@ class UniHomeSgccSensor(SensorEntity):
         "tier",
         "tier_limit",
         "to_next_tier",
+        "year_usage",
         *(en for _, en in _PRICE_BREAKDOWN_KEYS),
     })
 
@@ -175,6 +185,8 @@ class UniHomeSgccSensor(SensorEntity):
             return rec.get("balance")
         if self._metric == "last_day_usage":
             return rec.get("last_day_usage")
+        if self._metric == "last_day_cost":
+            return rec.get("last_day_cost")
         if self._metric == "month_usage":
             return month.get("usage")
         if self._metric == "month_cost":
@@ -209,6 +221,17 @@ class UniHomeSgccSensor(SensorEntity):
         if self._metric == "last_day_usage":
             date = rec.get("last_day_date")
             return {"last_day_date": date} if date is not None else None
+        if self._metric == "last_day_cost":
+            attrs = {
+                k: v
+                for k, v in {
+                    "last_day_date": rec.get("last_day_date"),
+                    "last_day_usage": rec.get("last_day_usage"),
+                    "last_day_cost_estimated": rec.get("last_day_cost_estimated"),
+                }.items()
+                if v is not None
+            }
+            return attrs or None
         history = list(rec.get("monthly_history") or ())
         if self._metric == "month_usage":
             attrs = {

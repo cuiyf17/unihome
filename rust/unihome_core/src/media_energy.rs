@@ -1,6 +1,8 @@
+use crate::py_util::{dict_set, maybe_allow_threads};
 use energy_core::{
     sm3_digest as rust_sm3_digest, sm3_hex as rust_sm3_hex, sm4_decrypt_b64 as rust_sm4_decrypt_b64,
-    sm4_encrypt_b64 as rust_sm4_encrypt_b64,
+    sm4_ecb_decrypt_b64 as rust_sm4_ecb_decrypt_b64,
+    sm4_ecb_encrypt_b64 as rust_sm4_ecb_encrypt_b64, sm4_encrypt_b64 as rust_sm4_encrypt_b64,
 };
 use media_core::annexb::scan_annexb_ranges;
 use media_core::{
@@ -20,8 +22,6 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-const GIL_RELEASE_MIN_BYTES: usize = 4096;
-
 #[pyclass]
 pub struct AnnexBFramer {
     inner: InnerAnnexBFramer,
@@ -38,11 +38,7 @@ impl AnnexBFramer {
     }
 
     pub fn push<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let items = if chunk.len() >= GIL_RELEASE_MIN_BYTES {
-            py.allow_threads(|| self.inner.push(chunk))
-        } else {
-            self.inner.push(chunk)
-        };
+        let items = maybe_allow_threads!(py, chunk.len(), self.inner.push(chunk));
         let out = PyList::empty_bound(py);
         for n in items {
             out.append(PyBytes::new_bound(py, &n))?;
@@ -66,11 +62,7 @@ impl AnnexBFramer {
 
 #[pyfunction]
 pub fn split_annexb_nalus<'py>(py: Python<'py>, stream: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let ranges = if stream.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| scan_annexb_ranges(stream))
-    } else {
-        scan_annexb_ranges(stream)
-    };
+    let ranges = maybe_allow_threads!(py, stream.len(), scan_annexb_ranges(stream));
     let out = PyList::empty_bound(py);
     for (s, e) in ranges {
         out.append(PyBytes::new_bound(py, &stream[s..e]))?;
@@ -90,11 +82,11 @@ pub fn packetize_h264_rtp<'py>(
     ssrc: u32,
     marker_end: bool,
 ) -> PyResult<(Bound<'py, PyList>, u16)> {
-    let (pkts, next_seq) = if nalu.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| rust_packetize_rtp(nalu, mtu, payload_type, seq_start, timestamp, ssrc, marker_end))
-    } else {
+    let (pkts, next_seq) = maybe_allow_threads!(
+        py,
+        nalu.len(),
         rust_packetize_rtp(nalu, mtu, payload_type, seq_start, timestamp, ssrc, marker_end)
-    };
+    );
     let out = PyList::empty_bound(py);
     for p in pkts {
         out.append(PyBytes::new_bound(py, &p))?;
@@ -109,11 +101,7 @@ pub fn decrypt_smartcamera_image<'py>(
     ssecurity_b64: &str,
     iv: &[u8],
 ) -> Option<Bound<'py, PyBytes>> {
-    let res = if enc_bytes.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| rust_decrypt_img(enc_bytes, ssecurity_b64, iv))
-    } else {
-        rust_decrypt_img(enc_bytes, ssecurity_b64, iv)
-    };
+    let res = maybe_allow_threads!(py, enc_bytes.len(), rust_decrypt_img(enc_bytes, ssecurity_b64, iv));
     res.map(|b| PyBytes::new_bound(py, &b))
 }
 
@@ -129,22 +117,26 @@ pub fn sm3_hex(data: &[u8]) -> String {
 
 #[pyfunction]
 pub fn sm4_encrypt_b64(py: Python<'_>, plain: &str, key: &str) -> PyResult<String> {
-    if plain.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| rust_sm4_encrypt_b64(plain, key))
-    } else {
-        rust_sm4_encrypt_b64(plain, key)
-    }
-    .map_err(|e| PyValueError::new_err(e.to_string()))
+    maybe_allow_threads!(py, plain.len(), rust_sm4_encrypt_b64(plain, key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
 pub fn sm4_decrypt_b64(py: Python<'_>, blob: &str, key: &str) -> PyResult<String> {
-    if blob.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| rust_sm4_decrypt_b64(blob, key))
-    } else {
-        rust_sm4_decrypt_b64(blob, key)
-    }
-    .map_err(|e| PyValueError::new_err(e.to_string()))
+    maybe_allow_threads!(py, blob.len(), rust_sm4_decrypt_b64(blob, key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn sm4_ecb_encrypt_b64(py: Python<'_>, plain: &str, key: &str) -> PyResult<String> {
+    maybe_allow_threads!(py, plain.len(), rust_sm4_ecb_encrypt_b64(plain, key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+pub fn sm4_ecb_decrypt_b64(py: Python<'_>, blob: &str, key: &str) -> PyResult<String> {
+    maybe_allow_threads!(py, blob.len(), rust_sm4_ecb_decrypt_b64(blob, key))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
@@ -167,25 +159,16 @@ pub fn rtsp_parse_response<'py>(
     py: Python<'py>,
     raw: &[u8],
 ) -> PyResult<Bound<'py, PyDict>> {
-    let resp = maybe_allow_threads(py, raw.len(), || rust_rtsp_parse(raw));
+    let resp = maybe_allow_threads!(py, raw.len(), rust_rtsp_parse(raw));
     let d = PyDict::new_bound(py);
-    d.set_item("status_code", resp.status_code)?;
+    dict_set!(py, d, "status_code", resp.status_code);
     let hdrs = PyList::empty_bound(py);
     for (k, v) in resp.headers {
         hdrs.append((k, v))?;
     }
-    d.set_item("headers", hdrs)?;
-    d.set_item("body", resp.body)?;
+    dict_set!(py, d, "headers", hdrs);
+    dict_set!(py, d, "body", resp.body);
     Ok(d)
-}
-
-#[inline]
-fn maybe_allow_threads<T: Send>(py: Python<'_>, len: usize, f: impl FnOnce() -> T + Send) -> T {
-    if len >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(f)
-    } else {
-        f()
-    }
 }
 
 #[pyfunction]
@@ -227,14 +210,14 @@ pub fn g2h_find_patch_offsets<'py>(
     py: Python<'py>,
     data: &[u8],
 ) -> PyResult<Bound<'py, PyDict>> {
-    let res = maybe_allow_threads(py, data.len(), || rust_find_g2h_offsets(data))
+    let res = maybe_allow_threads!(py, data.len(), rust_find_g2h_offsets(data))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let d = PyDict::new_bound(py);
-    d.set_item("md5", res.md5)?;
-    d.set_item("task_offset", res.task_offset)?;
-    d.set_item("irled_offset", res.irled_offset)?;
-    d.set_item("task_patched", res.task_patched)?;
-    d.set_item("irled_patched", res.irled_patched)?;
+    dict_set!(py, d, "md5", res.md5);
+    dict_set!(py, d, "task_offset", res.task_offset);
+    dict_set!(py, d, "irled_offset", res.irled_offset);
+    dict_set!(py, d, "task_patched", res.task_patched);
+    dict_set!(py, d, "irled_patched", res.irled_patched);
     Ok(d)
 }
 
@@ -243,13 +226,13 @@ fn patch_result_to_dict<'py>(
     res: media_core::G2hPatchResult,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new_bound(py);
-    d.set_item("original_md5", res.original_md5)?;
-    d.set_item("patched_md5", res.patched_md5)?;
-    d.set_item("task_offset", res.task_offset)?;
-    d.set_item("irled_offset", res.irled_offset)?;
-    d.set_item("task_already_patched", res.task_already_patched)?;
-    d.set_item("irled_already_patched", res.irled_already_patched)?;
-    d.set_item("patched_binary", PyBytes::new_bound(py, &res.patched_binary))?;
+    dict_set!(py, d, "original_md5", res.original_md5);
+    dict_set!(py, d, "patched_md5", res.patched_md5);
+    dict_set!(py, d, "task_offset", res.task_offset);
+    dict_set!(py, d, "irled_offset", res.irled_offset);
+    dict_set!(py, d, "task_already_patched", res.task_already_patched);
+    dict_set!(py, d, "irled_already_patched", res.irled_already_patched);
+    dict_set!(py, d, "patched_binary", PyBytes::new_bound(py, &res.patched_binary));
     Ok(d)
 }
 
@@ -258,7 +241,7 @@ pub fn g2h_patch_camera_binary<'py>(
     py: Python<'py>,
     data: &[u8],
 ) -> PyResult<Bound<'py, PyDict>> {
-    let res = maybe_allow_threads(py, data.len(), || rust_patch_g2h_bin(data))
+    let res = maybe_allow_threads!(py, data.len(), rust_patch_g2h_bin(data))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     patch_result_to_dict(py, res)
 }
@@ -268,7 +251,7 @@ pub fn g2h_patch_camera_gz<'py>(
     py: Python<'py>,
     gz_data: &[u8],
 ) -> PyResult<Bound<'py, PyDict>> {
-    let res = maybe_allow_threads(py, gz_data.len(), || rust_patch_g2h_gz(gz_data))
+    let res = maybe_allow_threads!(py, gz_data.len(), rust_patch_g2h_gz(gz_data))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     patch_result_to_dict(py, res)
 }
@@ -317,11 +300,11 @@ pub fn webrtc_analyze_sdp<'py>(
         None => (a.need_h264_fallback, a.need_opus_fallback),
     };
     let d = PyDict::new_bound(py);
-    d.set_item("wants_video", a.wants_video)?;
-    d.set_item("wants_audio", a.wants_audio)?;
-    d.set_item("codecs", a.codecs)?;
-    d.set_item("need_h264_fallback", need_h264)?;
-    d.set_item("need_opus_fallback", need_opus)?;
+    dict_set!(py, d, "wants_video", a.wants_video);
+    dict_set!(py, d, "wants_audio", a.wants_audio);
+    dict_set!(py, d, "codecs", a.codecs);
+    dict_set!(py, d, "need_h264_fallback", need_h264);
+    dict_set!(py, d, "need_opus_fallback", need_opus);
     Ok(d)
 }
 
@@ -329,10 +312,10 @@ pub fn webrtc_analyze_sdp<'py>(
 pub fn xiaomi_x25519_keypair<'py>(
     py: Python<'py>,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-    let (priv_k, pub_k) = rust_x25519_kp().map_err(PyValueError::new_err)?;
+    let (pub_k, priv_k) = rust_x25519_kp().map_err(PyValueError::new_err)?;
     Ok((
-        PyBytes::new_bound(py, &priv_k),
         PyBytes::new_bound(py, &pub_k),
+        PyBytes::new_bound(py, &priv_k),
     ))
 }
 
@@ -372,6 +355,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sm3_hex, m)?)?;
     m.add_function(wrap_pyfunction!(sm4_encrypt_b64, m)?)?;
     m.add_function(wrap_pyfunction!(sm4_decrypt_b64, m)?)?;
+    m.add_function(wrap_pyfunction!(sm4_ecb_encrypt_b64, m)?)?;
+    m.add_function(wrap_pyfunction!(sm4_ecb_decrypt_b64, m)?)?;
     m.add_function(wrap_pyfunction!(rtsp_build_request, m)?)?;
     m.add_function(wrap_pyfunction!(rtsp_parse_response, m)?)?;
     m.add_function(wrap_pyfunction!(rtsp_build_auth_header, m)?)?;

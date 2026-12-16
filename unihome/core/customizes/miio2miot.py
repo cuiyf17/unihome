@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from unihome.core.customizes.spec_patch import is_finite_number as _finite_num
+from unihome.core.spec_store import is_rodata_available
 
 DATA = Path(__file__).parent / "data" / "miio2miot.json"
 _DEFAULT_DATA = DATA
@@ -303,6 +304,7 @@ def _use_rodata() -> bool:
         DATA == _DEFAULT_DATA
         and _data is _ORIG_DATA_FN
         and _data_cached.cache_info().currsize == 0
+        and is_rodata_available()
     )
 
 

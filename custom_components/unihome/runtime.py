@@ -367,24 +367,98 @@ class LogBuffer(logging.Handler):
 
     def __init__(self, size: int = LOG_BUFFER) -> None:
         super().__init__(logging.DEBUG)
-        self.records: collections.deque[dict[str, Any]] = collections.deque(maxlen=size)
+        self._rows: collections.deque[tuple[float, str, str, str]] = collections.deque(maxlen=size)
         self.listeners: list[Callable[[dict[str, Any]], None]] = []
+
+    @property
+    def records(self) -> list[dict[str, Any]]:
+        """Materialize log row dicts on demand from compact 4-tuples."""
+        return [
+            {"ts": ts, "level": lvl, "logger": log, "msg": msg}
+            for ts, lvl, log, msg in self._rows
+        ]
+
+    def clear(self) -> None:
+        self._rows.clear()
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = scrub(record.getMessage())
         except Exception:
             msg = "(unformattable log record)"
-        row = {"ts": record.created, "level": record.levelname.upper(), "logger": record.name, "msg": msg[:500]}
-        self.records.append(row)
+        tup = (record.created, record.levelname.upper(), record.name, msg[:500])
+        self._rows.append(tup)
         if self.listeners:
+            row = {"ts": tup[0], "level": tup[1], "logger": tup[2], "msg": tup[3]}
             for cb in tuple(self.listeners):
                 with contextlib.suppress(Exception):
                     cb(row)
 
 
+def _gc_and_trim_os_allocator() -> dict[str, Any]:
+    """Run full GC and ask the C allocator to release free pages off the event loop."""
+    gc.collect()
+    import ctypes
+    import os
+    import sys
+
+    proc = None
+    with contextlib.suppress(Exception):
+        proc = ctypes.CDLL(None)
+
+    if proc is not None:
+        mallctl = getattr(proc, "mallctl", None)
+        if mallctl is not None:
+            with contextlib.suppress(Exception):
+                mallctl.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                mallctl.restype = ctypes.c_int
+                r1 = mallctl(b"arena.4096.purge", None, None, None, 0)
+                r2 = mallctl(b"arena.4096.decay", None, None, None, 0)
+                return {"allocator": "jemalloc", "purged": bool(r1 == 0 or r2 == 0)}
+
+        malloc_trim = getattr(proc, "malloc_trim", None)
+        if malloc_trim is not None:
+            with contextlib.suppress(Exception):
+                malloc_trim.argtypes = [ctypes.c_size_t]
+                malloc_trim.restype = ctypes.c_int
+                return {"allocator": "glibc", "purged": bool(malloc_trim(0))}
+
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            libc = ctypes.CDLL("libc.so.6")
+            malloc_trim = getattr(libc, "malloc_trim", None)
+            if malloc_trim is not None:
+                malloc_trim.argtypes = [ctypes.c_size_t]
+                malloc_trim.restype = ctypes.c_int
+                return {"allocator": "glibc", "purged": bool(malloc_trim(0))}
+        is_musl = os.path.exists("/etc/alpine-release") or any(Path("/lib").glob("ld-musl-*"))
+        return {"allocator": "musl" if is_musl else "unknown", "purged": False}
+
+    if sys.platform == "darwin":
+        fn = getattr(proc, "malloc_zone_pressure_relief", None) if proc is not None else None
+        if fn is None:
+            with contextlib.suppress(Exception):
+                libc = ctypes.CDLL("libc.dylib")
+                fn = getattr(libc, "malloc_zone_pressure_relief", None)
+        if fn is not None:
+            with contextlib.suppress(Exception):
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                fn.restype = ctypes.c_size_t
+                fn(None, 0)
+                return {"allocator": "darwin", "purged": True}
+        return {"allocator": "darwin", "purged": False}
+
+    return {"allocator": "unknown", "purged": False}
+
+
 def _trim_all_caches(loader: Any) -> None:
-    """Release transient spec/miio2miot/derived customizes caches.
+    """Release transient spec/miio2miot/derived customizes and label caches.
 
     Keep shipped customizes and the XG3 converter catalog warm so event-loop
     callbacks (BLE advertisement decoding, supervisor tick, and poll loop)
@@ -410,6 +484,14 @@ def _trim_all_caches(loader: Any) -> None:
         from unihome.core import spec_store
 
         spec_store.clear_cache()
+    except Exception:
+        pass
+    try:
+        from . import entity as _ent_mod
+
+        clear_labels = getattr(_ent_mod._cached_label_bundle, "cache_clear", None)
+        if callable(clear_labels):
+            clear_labels()
     except Exception:
         pass
 
@@ -545,7 +627,14 @@ class UniHomeRuntime:
         self.excluded: set[str] = set()          # dids dropped by the import filters
         self.started = time.time()
         self._listeners: dict[str, tuple[DeviceCb, ...]] = {}
-        self._trigger_dids: dict[str, int] = {}
+        dom_data = getattr(hass, "data", None)
+        if isinstance(dom_data, dict):
+            eid_key = str(getattr(entry, "entry_id", "") or "_default")
+            self._trigger_dids: dict[str, int] = (
+                dom_data.setdefault(DOMAIN, {}).setdefault("_trigger_dids", {}).setdefault(eid_key, {})
+            )
+        else:
+            self._trigger_dids = {}
         self._ent_listeners: dict[str, list[Any]] = {}
         self._ent_prop_idx: dict[str, tuple[dict[tuple[int, int], tuple[Any, ...]], tuple[Any, ...]]] = {}
         self._enable_refresh_handles: dict[str, asyncio.TimerHandle] = {}
@@ -616,9 +705,13 @@ class UniHomeRuntime:
             if self.mesh_pool is not None and callable(getattr(self.mesh_pool, "set_excluded_sources", None)):
                 self.mesh_pool.set_excluded_sources(rble.proxy_ids())
         self._sgcc: Any = _SGCC_UNSET
+        self.sgcc_bridge: Any = None
         self._video: Any = _VIDEO_UNSET
         self._router_wan: Any = None
+        self._router_wan_lock = asyncio.Lock()
+        self._deferred_add_task: asyncio.Task[Any] | None = None
         self._post_trim_handle: asyncio.TimerHandle | None = None
+        self._auto_trim_handle: asyncio.TimerHandle | None = None
         from .core.light_groups import LightGroupManager
 
         self.light_groups = LightGroupManager(hass, entry, self)
@@ -716,6 +809,14 @@ class UniHomeRuntime:
 
             mgr = VideoManager(self.hass, self.entry, self)
             self._video = mgr
+            pending_cam = getattr(self, "_pending_camera_adder", None)
+            if callable(pending_cam):
+                self._pending_camera_adder = None
+                mgr.attach_camera_platform(pending_cam)
+            pending_sw = getattr(self, "_pending_switch_adder", None)
+            if callable(pending_sw):
+                self._pending_switch_adder = None
+                mgr.attach_switch_platform(pending_sw)
         return mgr
 
     @video.setter
@@ -734,9 +835,15 @@ class UniHomeRuntime:
     async def async_ensure_router_wan(self) -> Any:
         """Create and initially refresh the RouterWanCoordinator on demand."""
         coord = getattr(self, "_router_wan", None)
-        if coord is None:
-            if getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
-                return None
+        if coord is not None or getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return coord
+        lock = getattr(self, "_router_wan_lock", None)
+        if lock is None:
+            lock = self._router_wan_lock = asyncio.Lock()
+        async with lock:
+            coord = getattr(self, "_router_wan", None)
+            if coord is not None or getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+                return coord
             from .ecosystems.router_wan import RouterWanCoordinator
 
             coord = RouterWanCoordinator(self.hass, self.entry)
@@ -745,10 +852,26 @@ class UniHomeRuntime:
                 await coord.async_config_entry_first_refresh()
             except Exception as err:
                 _LOG.debug("router_wan initial refresh deferred: %s", err)
-        return coord
+            return coord
+
+    def _spawn_gc_trim(self) -> None:
+        hass = getattr(self, "hass", None)
+        exec_job = getattr(hass, "async_add_executor_job", None) if hass is not None else None
+        if callable(exec_job):
+            res = exec_job(_gc_and_trim_os_allocator)
+            if asyncio.iscoroutine(res):
+                self._spawn(res, name="unihome_gc_trim")
+            elif isinstance(res, asyncio.Future) or (
+                hasattr(res, "add_done_callback") and inspect.isawaitable(res)
+            ):
+                self._tasks.add(res)
+                res.add_done_callback(self._tasks.discard)
 
     def schedule_post_setup_trim(self, delay_s: float = 5.0) -> None:
         """Debounced one-shot trim releasing transient catalog/AST caches after setup."""
+        def_task = getattr(self, "_deferred_add_task", None)
+        if def_task is not None and not def_task.done():
+            return
         handle = getattr(self, "_post_trim_handle", None)
         if handle is not None:
             handle.cancel()
@@ -763,9 +886,77 @@ class UniHomeRuntime:
             if getattr(self, "_stopped", False):
                 return
             _trim_all_caches(getattr(getattr(self, "stack", None), "spec_loader", None))
-            gc.collect()
+            self._spawn_gc_trim()
 
         self._post_trim_handle = loop.call_later(max(0.1, float(delay_s)), _run_trim)
+
+    def trim_runtime_caches(self) -> None:
+        """Trim transient integration, spec, and manager caches on the event loop."""
+        _trim_all_caches(getattr(getattr(self, "stack", None), "spec_loader", None))
+        specs = getattr(getattr(self, "hub", None), "specs", None)
+        trim_specs = getattr(specs, "trim_caches", None)
+        if callable(trim_specs):
+            with contextlib.suppress(Exception):
+                trim_specs()
+        mgr = getattr(self, "manager", None)
+        trim_mgr = getattr(mgr, "trim_caches", None)
+        if callable(trim_mgr):
+            with contextlib.suppress(Exception):
+                trim_mgr(panel_active=bool(getattr(self, "_panel_subs", None)))
+
+    async def async_trim_memory(self) -> dict[str, Any]:
+        """Release transient caches and purge free pages in the OS allocator."""
+        self.trim_runtime_caches()
+        hass = getattr(self, "hass", None)
+        if hass is not None:
+            res = await _util.run_blocking(hass, _gc_and_trim_os_allocator)
+        else:
+            res = await asyncio.to_thread(_gc_and_trim_os_allocator)
+        return dict(res) if isinstance(res, Mapping) else {"allocator": "unknown", "purged": False}
+
+    def _cancel_auto_trim_handle(self) -> None:
+        old_handle, self._auto_trim_handle = getattr(self, "_auto_trim_handle", None), None
+        if old_handle is not None:
+            old_handle.cancel()
+
+    def _on_auto_trim_timer(self) -> None:
+        self._auto_trim_handle = None
+        if getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return
+        opt = self.option("system_optimizer")
+        cfg = opt if isinstance(opt, Mapping) else {}
+        if not bool(cfg.get("auto_trim_enabled", True)):
+            return
+        self.reconfigure_auto_trim()
+        self._spawn(
+            self.async_trim_memory(),
+            background=True,
+            name="unihome_auto_trim",
+        )
+
+    def reconfigure_auto_trim(self) -> None:
+        """Start, stop, or reschedule the periodic background memory trim timer."""
+        self._cancel_auto_trim_handle()
+        if getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return
+        opt = self.option("system_optimizer")
+        cfg = opt if isinstance(opt, Mapping) else {}
+        if not bool(cfg.get("auto_trim_enabled", True)):
+            return
+        try:
+            hours = float(cfg.get("trim_interval_hours", 6))
+        except (TypeError, ValueError):
+            hours = 6.0
+        if not math.isfinite(hours) or hours <= 0:
+            hours = 6.0
+        interval_s = max(60.0, min(hours, 168.0) * 3600.0)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if getattr(loop, "is_closed", lambda: False)():
+            return
+        self._auto_trim_handle = loop.call_later(interval_s, self._on_auto_trim_timer)
 
     @property
     def esphome(self) -> Any:
@@ -941,6 +1132,7 @@ class UniHomeRuntime:
             self._spawn(self._async_start_esphome())
         if getattr(self, "_router_ble", None) is not None or self.option("ble_ssh_proxies"):
             self._spawn(self.router_ble.start())
+        self.reconfigure_auto_trim()
 
     def _start_seed_load(self) -> None:
         if getattr(self, "_stopped", False) or getattr(self, "_seeds_loaded", False):
@@ -2340,6 +2532,7 @@ class UniHomeRuntime:
             poll_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await poll_task
+        self._cancel_auto_trim_handle()
         self._poll_backoff.clear()
         fast_bo = getattr(self, "_fast_occ_backoff", None)
         if fast_bo is not None:
@@ -2392,6 +2585,10 @@ class UniHomeRuntime:
         if trim_h is not None:
             trim_h.cancel()
             self._post_trim_handle = None
+        def_task = getattr(self, "_deferred_add_task", None)
+        self._deferred_add_task = None
+        if def_task is not None and not def_task.done():
+            def_task.cancel()
         healer = getattr(self, "_mesh_self_healer", None)
         if healer is not None and callable(getattr(healer, "async_close", None)):
             await _bounded_stop("mesh self healer", healer.async_close, min(3.0, stop_timeout))
@@ -2425,6 +2622,10 @@ class UniHomeRuntime:
                 with contextlib.suppress(Exception):
                     set_ble_cb(None)
             await _bounded_stop("esphome manager", esp.async_close)
+        sgcc_bridge, self.sgcc_bridge = getattr(self, "sgcc_bridge", None), None
+        if sgcc_bridge is not None and callable(getattr(sgcc_bridge, "close", None)):
+            with contextlib.suppress(Exception):
+                sgcc_bridge.close()
         if self.attached_sgcc is not None:
             await _bounded_stop("sgcc hub", self.attached_sgcc.async_close)
         if getattr(self, "_router_ble", None) is not None:
@@ -2444,10 +2645,20 @@ class UniHomeRuntime:
         last_seen = getattr(self, "last_seen", None)
         if last_seen is not None:
             last_seen.clear()
-        for cache_attr in ("_dev_reg_sig", "_active_product_names", "_known_catalog_models", "_ble_checked_unknown_macs"):
+        for cache_attr in (
+            "_dev_reg_sig",
+            "_active_product_names",
+            "_known_catalog_models",
+            "_ble_checked_unknown_macs",
+            "_bridged_ha_cache",
+            "latency_history",
+        ):
             cache_obj = getattr(self, cache_attr, None)
             if cache_obj is not None:
                 cache_obj.clear()
+        self._ext_reg_idx = None
+        self._ext_reg_idx_fp = None
+        _trim_all_caches(getattr(getattr(self, "stack", None), "spec_loader", None))
         router = getattr(getattr(self, "stack", None), "router", None)
         if router is not None and getattr(self, "hass", None) is not None:
             await _bounded_stop("latency seed save", lambda: async_save_seeds(self.hass, router), min(3.0, stop_timeout))
@@ -2511,7 +2722,7 @@ class UniHomeRuntime:
             return
         router = getattr(getattr(self, "stack", None), "router", None)
         if router is not None and getattr(self, "hass", None) is not None:
-            self._spawn(async_save_seeds(self.hass, router))
+            self._spawn(async_save_seeds(self.hass, router, min_interval_s=1800.0))
         loader = getattr(getattr(self, "hub", None), "specs", None)
         trim = getattr(loader, "trim_caches", None)
         if callable(trim):
@@ -2611,10 +2822,13 @@ class UniHomeRuntime:
             if getattr(self, "entry", None) is not None and self.option("auto_enable_switch_flex_mode", False):
                 self.schedule_switch_flex_mode()
             self._schedule_memory_trim()
+            self.schedule_post_setup_trim(delay_s=1.0)
         except asyncio.CancelledError:
             raise
         except Exception:
             _LOG.debug("deferred batch device add stopped early", exc_info=True)
+        finally:
+            self._deferred_add_task = None
 
     async def async_add_all(self, *, background_threshold: int = 0) -> int:
         await self._async_ensure_seeds()
@@ -2637,9 +2851,10 @@ class UniHomeRuntime:
             rest_batch = included_dids[first_count:]
             n = await self._async_add_dids_paced(first_batch, batch_size=24, concurrency=6, pause_s=0.04)
             if rest_batch and not getattr(self, "_stopped", False):
-                self._spawn(self._async_finish_deferred_add(rest_batch))
+                self._deferred_add_task = self._spawn(self._async_finish_deferred_add(rest_batch))
             else:
                 self._schedule_memory_trim()
+                self.schedule_post_setup_trim(delay_s=1.0)
             return n
         pause_s = 0.04 if len(included_dids) > 32 else 0.0
         n = await self._async_add_dids_paced(included_dids, batch_size=24, concurrency=6, pause_s=pause_s)
@@ -4899,7 +5114,7 @@ class UniHomeRuntime:
             if ble is not None:
                 ble_src = getattr(self.stack, "ble_source", None)
                 ble_frames = int((getattr(ble, "stats", None) or {}).get("frames", 0) or 0)
-                esp_mgr = getattr(self, "esphome", None)
+                esp_mgr = getattr(self, "_esphome", None)
                 esp_ble = bool(
                     esp_mgr is not None
                     and self.is_esphome_enabled()
@@ -5322,6 +5537,10 @@ class UniHomeRuntime:
         did = self._resolve_did_for_reg_entry(reg_entry)
         if not did or did in self.excluded:
             return
+        mgr = getattr(self, "manager", None)
+        inv_did = getattr(mgr, "invalidate_did_reg_cache", None)
+        if callable(inv_did):
+            inv_did(did)
         loop = getattr(getattr(self, "hass", None), "loop", None)
         if getattr(self, "_panel_subs", None) and loop is not None:
             state_only = getattr(self, "_dirty_state_only", None)
@@ -5350,6 +5569,10 @@ class UniHomeRuntime:
         self._ext_reg_gen = int(getattr(self, "_ext_reg_gen", 0)) + 1
         self._ext_reg_idx = None
         self._ext_reg_idx_fp = None
+        mgr = getattr(self, "manager", None)
+        inv = getattr(mgr, "invalidate_reg_cache", None)
+        if callable(inv):
+            inv()
 
     def _reg_lookups(self) -> tuple[Any, Any]:
         try:
@@ -6265,7 +6488,7 @@ class UniHomeRuntime:
         return None if pv is None else pv.value
 
     def available(self, did: str) -> bool:
-        healer = getattr(self, "mesh_self_healer", None)
+        healer = getattr(self, "_mesh_self_healer", None)
         if healer is not None and healer.is_pending_reset_did(did):
             return False
         info = self.hub.device(did)

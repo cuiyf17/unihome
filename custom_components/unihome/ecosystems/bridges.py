@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import logging
 from typing import Any
 
-from .._util import enum_str, iter_device_entries, iter_entity_entries
+from .._util import enum_str, iter_device_entries, iter_entity_entries, safe_int as _safe_int
 from .matter_bridge import (
     _area_name_map,
     matter_bridge_manager,
@@ -74,15 +74,6 @@ def _decode_pincode(raw: Any) -> str:
     if isinstance(raw, (bytes, bytearray)):
         return bytes(raw).decode("utf-8", errors="replace").strip()
     return str(raw or "").strip()
-
-
-def _safe_int(val: Any, default: int) -> int:
-    if isinstance(val, bool):
-        return default
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return default
 
 
 def _entry_loaded(entry: Any) -> bool:

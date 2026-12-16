@@ -10,6 +10,8 @@ from unihome.platforms._lan_common import (
     RO,
     RW,
     climate_spec_doc,
+    make_prefixed_did,
+    parse_prefixed_did,
     props_map_to_values,
     spec_prop,
 )
@@ -326,18 +328,12 @@ def spec_for_model(model: str | None) -> tuple[str, dict[str, Any]]:
 
 def make_did(device_id: str) -> str:
     """Build a canonical UniHome ``tuya:<device_id>`` identifier."""
-    text = str(device_id).strip()
-    if text.startswith(DID_PREFIX):
-        return text
-    return f"{DID_PREFIX}{text}"
+    return make_prefixed_did(DID_PREFIX, device_id)
 
 
 def parse_did(did: str) -> str | None:
     """Extract the raw Tuya ``device_id`` from ``tuya:<device_id>`` or return None."""
-    if isinstance(did, str) and did.startswith(DID_PREFIX):
-        rest = did[len(DID_PREFIX) :].strip()
-        return rest or None
-    return None
+    return parse_prefixed_did(DID_PREFIX, did)
 
 
 def device_info(

@@ -1,5 +1,5 @@
 // Lazy-loaded device control and settings dialog view.
-import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openMoreInfo, opt, pickLocale, rangeSlider, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
+import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openMoreInfo, opt, pickLocale, rangeSlider, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
 
 export { fmtBytes, fmtScaledValUnit, fmtUnit, fmtUptime };
 
@@ -1999,15 +1999,7 @@ export function isTempHumidityDevice(dev, sensEnts, isAqDev, hasControls) {
 }
 
 function _fmtHtRelTime(tsMs, isZh) {
-  if (!tsMs || !Number.isFinite(tsMs)) return "";
-  const sec = Math.max(0, Math.round((Date.now() - tsMs) / 1000));
-  if (sec < 60) return isZh ? "刚刚更新" : "Just now";
-  const mins = Math.round(sec / 60);
-  if (mins < 60) return isZh ? `${mins} 分钟前` : `${mins}m ago`;
-  const hrs = Math.round(mins / 60);
-  if (hrs < 48) return isZh ? `${hrs} 小时前` : `${hrs}h ago`;
-  const days = Math.round(hrs / 24);
-  return isZh ? `${days} 天前` : `${days}d ago`;
+  return fmtRelTime(tsMs, isZh, "刚刚更新");
 }
 
 function _fmtHtTick(ms, range) {

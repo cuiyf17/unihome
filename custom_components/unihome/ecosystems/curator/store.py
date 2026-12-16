@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 import copy
+import json
 import logging
 import time
 from typing import Any
@@ -79,18 +80,32 @@ class CuratorStore:
         self._store = Store(hass, STORE_VERSION, STORE_KEY, private=True)
         self._lock = asyncio.Lock()
         self._data: dict[str, Any] | None = None
+        self._last_saved_json: str | None = None
+
+    @staticmethod
+    def _serialize(data: Mapping[str, Any]) -> str:
+        return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+    async def _async_ensure_loaded_locked(self) -> dict[str, Any]:
+        if self._data is None:
+            raw = await self._store.async_load()
+            self._data = _normalize_store_data(raw)
+            if raw is not None:
+                self._last_saved_json = self._serialize(self._data)
+        return self._data
 
     async def async_load(self) -> dict[str, Any]:
         async with self._lock:
-            if self._data is not None:
-                return copy.deepcopy(self._data)
-            raw = await self._store.async_load()
-            self._data = _normalize_store_data(raw)
-            return copy.deepcopy(self._data)
+            return copy.deepcopy(await self._async_ensure_loaded_locked())
 
     async def _async_save_locked(self) -> None:
-        if self._data is not None:
-            await self._store.async_save(self._data)
+        if self._data is None:
+            return
+        serialized = self._serialize(self._data)
+        if serialized == self._last_saved_json:
+            return
+        await self._store.async_save(self._data)
+        self._last_saved_json = serialized
 
     async def async_get_room_mapping(self) -> dict[str, dict[str, str]]:
         data = await self.async_load()

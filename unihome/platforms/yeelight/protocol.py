@@ -14,6 +14,7 @@ from unihome.platforms._lan_common import (
     SimpleDatagramProtocol,
     build_discovery_targets,
     norm_mac_compact,
+    opt_int,
 )
 
 DEFAULT_PORT = 55443
@@ -66,15 +67,7 @@ class YeelightDiscoveryInfo:
 
 
 def _opt_int(raw: str | None) -> int | None:
-    if raw is None:
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    try:
-        return int(text)
-    except ValueError:
-        return None
+    return opt_int(raw.strip() if isinstance(raw, str) else raw, allow_bool=False, round_float=False)
 
 
 def _parse_location(location: str) -> tuple[str, int | None]:

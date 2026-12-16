@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import struct
 import time
 from collections import deque
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import protocol_core as _pc
 
+_LOG = logging.getLogger(__name__)
 _MESH_PDU_CODEC = getattr(_pc._NATIVE, "MeshPduCodec", None)
 
 if TYPE_CHECKING:
@@ -1195,6 +1197,18 @@ class MeshDecoder:
             self._net_dedup.pop(next(iter(self._net_dedup)))
         self._net_dedup[key] = None
 
+    def _safe_next_seq(self) -> int | None:
+        cb = self._next_seq_cb
+        if cb is None:
+            return None
+        from unihome.transports.esphome_mesh.state import MeshSeqUnavailableError
+
+        try:
+            return cb()
+        except MeshSeqUnavailableError as exc:
+            _LOG.debug("mesh RX ACK skipped (SEQ unavailable): %s", exc)
+            return None
+
     def _prune_stale_segments(self, now: float) -> None:
         if not self._segs:
             return
@@ -1214,22 +1228,24 @@ class MeshDecoder:
                 and self._next_seq_cb is not None
             ):
                 seg.partial_ack_sent = True
-                mask = sum(1 << i for i in seg.parts)
-                ack_pdu = build_segment_ack_pdu(
-                    net_key=self.net_key,
-                    iv_index=self.iv_index,
-                    seq=self._next_seq_cb(),
-                    src=self.own_address,
-                    dst=seg.src,
-                    seq_zero=seg.seq_auth & 0x1FFF,
-                    block_ack=mask,
-                    _k2=self._net_k2,
-                    _priv_enc=self._priv_enc,
-                    _net_ccm=self._net_ccm,
-                    _pdu_codec=self._pdu_codec,
-                )
-                if ack_pdu:
-                    self._pending_seg_acks.append(ack_pdu)
+                seq = self._safe_next_seq()
+                if seq is not None:
+                    mask = sum(1 << i for i in seg.parts)
+                    ack_pdu = build_segment_ack_pdu(
+                        net_key=self.net_key,
+                        iv_index=self.iv_index,
+                        seq=seq,
+                        src=self.own_address,
+                        dst=seg.src,
+                        seq_zero=seg.seq_auth & 0x1FFF,
+                        block_ack=mask,
+                        _k2=self._net_k2,
+                        _priv_enc=self._priv_enc,
+                        _net_ccm=self._net_ccm,
+                        _pdu_codec=self._pdu_codec,
+                    )
+                    if ack_pdu:
+                        self._pending_seg_acks.append(ack_pdu)
         for k in expired:
             del self._segs[k]
 
@@ -1416,22 +1432,24 @@ class MeshDecoder:
                 and 1 <= s.src <= 0x7FFF
                 and self._next_seq_cb is not None
             ):
-                block_ack = (1 << (s.seg_n + 1)) - 1
-                ack_pdu = build_segment_ack_pdu(
-                    net_key=self.net_key,
-                    iv_index=self.iv_index,
-                    seq=self._next_seq_cb(),
-                    src=self.own_address,
-                    dst=s.src,
-                    seq_zero=s.seq_auth & 0x1FFF,
-                    block_ack=block_ack,
-                    _k2=self._net_k2,
-                    _priv_enc=self._priv_enc,
-                    _net_ccm=self._net_ccm,
-                    _pdu_codec=self._pdu_codec,
-                )
-                if ack_pdu:
-                    self._pending_seg_acks.append(ack_pdu)
+                seq = self._safe_next_seq()
+                if seq is not None:
+                    block_ack = (1 << (s.seg_n + 1)) - 1
+                    ack_pdu = build_segment_ack_pdu(
+                        net_key=self.net_key,
+                        iv_index=self.iv_index,
+                        seq=seq,
+                        src=self.own_address,
+                        dst=s.src,
+                        seq_zero=s.seq_auth & 0x1FFF,
+                        block_ack=block_ack,
+                        _k2=self._net_k2,
+                        _priv_enc=self._priv_enc,
+                        _net_ccm=self._net_ccm,
+                        _pdu_codec=self._pdu_codec,
+                    )
+                    if ack_pdu:
+                        self._pending_seg_acks.append(ack_pdu)
         return msgs
 
     def _should_ack_indications(self) -> bool:
@@ -1501,11 +1519,11 @@ class MeshDecoder:
             if len(self._recent_ind_acks) >= _IND_ACK_CACHE_MAX:
                 self._recent_ind_acks.pop(next(iter(self._recent_ind_acks)))
             self._recent_ind_acks[ind_key] = (raw_params, now)
-            ack_access = OP_MIOT_INDICATION_ACK + raw_params
-            ack_pdus, _ = self.build_access_pdus(
-                src, ack_access, seq=self._next_seq_cb(), iv_index=iv
-            )
-            self._pending_seg_acks.extend(ack_pdus)
+            seq = self._safe_next_seq()
+            if seq is not None:
+                ack_access = OP_MIOT_INDICATION_ACK + raw_params
+                ack_pdus, _ = self.build_access_pdus(src, ack_access, seq=seq, iv_index=iv)
+                self._pending_seg_acks.extend(ack_pdus)
         return [m]
 
 

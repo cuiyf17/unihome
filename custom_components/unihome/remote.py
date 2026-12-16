@@ -151,7 +151,7 @@ class UniHomeRemote(UniHomeEntity, RemoteEntity):
 
     __slots__ = ("_poll_interval", "_store")
     _attr_supported_features = RemoteEntityFeature.LEARN_COMMAND | RemoteEntityFeature.DELETE_COMMAND
-    _unrecorded_attributes = frozenset({"stored_devices", "stored_commands"})
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({"stored_devices", "stored_commands"})
 
     def __init__(self, rt: Any, info: Any, desc: Any, use_device_name: bool = False) -> None:
         super().__init__(rt, info, desc, use_device_name)

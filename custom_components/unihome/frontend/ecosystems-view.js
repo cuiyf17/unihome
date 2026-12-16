@@ -9,7 +9,6 @@ import {
   detailsCss,
   dotPill,
   draftOr,
-  ensureStyle,
   esc as _esc,
   fieldHtml,
   fmtFloat,
@@ -18,6 +17,7 @@ import {
   fmtScaledValUnit,
   fmtUnit,
   fmtUptime,
+  handleRouterBleAction,
   hasValState,
   isZhLang,
   lazyDraft,
@@ -26,11 +26,13 @@ import {
   openMoreInfo,
   opt,
   pickLocale,
+  safeSvgImg,
   startHaWebRtc,
   stopAllHaWebRtc,
   stopHaWebRtc,
   swRow,
   syncHaWebRtcVideo,
+  useCss,
 } from "./view-utils.js";
 
 const MB_DOMAINS = [
@@ -1049,7 +1051,7 @@ const ECO_CSS = `
 .cam-stream-id{display:block;min-inline-size:0;font-size:11.5px;color:var(--uh-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mb-qr{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:12px;border-radius:12px;background:color-mix(in oklab,var(--uh-s2) 38%,var(--uh-s1));border:1px solid var(--uh-div)}
 .mb-qr-svg{width:136px;height:136px;padding:6px;border-radius:10px;background:#fff;border:1px solid var(--uh-div);flex:none;display:flex;align-items:center;justify-content:center}
-.mb-qr-svg svg{width:100%;height:100%;display:block}
+.mb-qr-svg img,.mb-qr-svg svg{width:100%;height:100%;display:block}
 .eco-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:12px}
 .eco-strip-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--uh-s2);border:1px solid var(--uh-div);font-size:12.5px;min-inline-size:0}
 .eco-meter{height:6px;border-radius:999px;background:var(--uh-s2);overflow:hidden;border:1px solid var(--uh-div);margin:6px 0}
@@ -1533,7 +1535,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
       (isG2h || isPro) ? esc(isZh ? "Apple HomeKit 共存" : "HomeKit Safe") : "",
     ]);
 
-    if (isPlaying) syncHaWebRtcVideo(`eco:${activeEid}`, true);
+    if (isPlaying) syncHaWebRtcVideo(`eco:${activeEid}`);
     const rtcBadge = rtcSt === "live" ? "" : (rtcSt === "error" ? (rtcErr || "Error") : (isZh ? "WebRTC 连接中…" : "Connecting WebRTC…"));
     const liveBox = isPlaying
       ? `<div style="position:relative;border-radius:12px;overflow:hidden;border:1px solid var(--uh-div);background:#0b1220;aspect-ratio:16/9;margin:8px 0">
@@ -3014,10 +3016,10 @@ function renderBridgeCard(data, d, busy, s, esc, icon, tab) {
   const liveQrRaw = String(liveComm.qr_svg || (quickRes && quickRes.qr_svg) || "");
   const liveManual = String(liveComm.manual_code_formatted || (quickRes && quickRes.manual_code_formatted) || "");
   const livePayload = String(liveComm.qr_payload || liveComm.qrPairingCode || "");
-  const hasLiveQr = liveQrRaw.trim().startsWith("<svg") || !!liveManual;
+  const liveQrImg = safeSvgImg(liveQrRaw, s.mb_pair_title, esc, "");
+  const hasLiveQr = !!liveQrImg || !!liveManual;
   const staticQrRaw = String(pairing.qr_svg || "");
-  const activeQrRaw = hasLiveQr ? liveQrRaw : staticQrRaw;
-  const safeQrSvg = activeQrRaw.trim().startsWith("<svg") ? activeQrRaw : "";
+  const activeQrImg = hasLiveQr ? liveQrImg : safeSvgImg(staticQrRaw, s.mb_pair_title, esc, "");
   const activeManual = hasLiveQr ? liveManual : String(pairing.manual_code_formatted || "");
   const activePayload = hasLiveQr ? livePayload : String(pairing.qr_payload || "");
 
@@ -3034,8 +3036,8 @@ function renderBridgeCard(data, d, busy, s, esc, icon, tab) {
     ].map(([lbl, ok, txt]) => `<div class="eco-strip-item"><span>${esc(lbl)}</span><span class="pill ${ok ? "ok" : ""}">${esc(txt)}</span></div>`).join("")}
   </div>`;
 
-  const qrBox = (activePayload || activeManual || safeQrSvg) ? `<div class="mb-qr my10">
-    ${safeQrSvg ? `<div class="mb-qr-svg">${safeQrSvg}</div>` : ""}
+  const qrBox = (activePayload || activeManual || activeQrImg) ? `<div class="mb-qr my10">
+    ${activeQrImg ? `<div class="mb-qr-svg">${activeQrImg}</div>` : ""}
     <div class="kv-rows" style="flex:1;min-inline-size:200px">
       <div class="kv"><span>${esc(s.mb_pair_title)}</span><span class="pill ${hasLiveQr ? "ok" : ""}">${esc(hasLiveQr ? s.br_live_qr : s.br_preview_qr)}</span></div>
       ${activeManual ? `<div class="kv"><span>${esc(s.mb_manual_code)}</span><span><code class="num" style="font-size:15px;font-weight:700">${esc(activeManual)}</code></span></div>` : ""}
@@ -3165,8 +3167,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
   if (!data) {
     return loadingMarkup(icon, s.loading, esc);
   }
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-ecosystems-css", ECO_CSS);
+  const cssHtml = useCss(panel, "data-uh-ecosystems-css", ECO_CSS);
   const hd = draft || {};
   const counts = data.counts || {};
   const protos = data.protocols || {};
@@ -3427,7 +3428,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
 
   const bridgeCard = show("bridge") ? `${renderSmartCoreCard({ busy, esc, icon, lang, panel })}${renderBridgeCard(data, hd, busy, s, esc, icon, tab)}` : "";
 
-  return `${sr ? "" : `<style>${ECO_CSS}</style>`}<div class="eco-page">${bannerHtml(icon, "", esc(s.zero_banner), { size: undefined })}
+  return `${cssHtml}<div class="eco-page">${bannerHtml(icon, "", esc(s.zero_banner), { size: undefined })}
 <div class="chips rooms">${tabBtn("", s.tab_all, null)}${tabBtn("lan_brands", s.tab_lan_brands, counts.lan_brands || 0)}${hasProtos ? tabBtn("protocols", s.tab_protocols, protoTotal) : ""}${tabBtn("esphome", s.tab_esphome, counts.esphome || 0)}${tabBtn("appliances", s.tab_appliances, counts.appliances || 0)}${tabBtn("cameras", s.tab_cameras, Math.max(counts.cameras || 0, unifiedCams.length))}${tabBtn("bridge", s.tab_bridge, null)}</div>
 ${lanBrandsCard}
 ${protoCards}
@@ -3607,17 +3608,31 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   };
   const startXmQrPoll = () => {
     stopXmQrPoll();
+    const maxDeadline = Date.now() + 600_000;
+    let deadline = Math.min(maxDeadline, Date.now() + Math.max(30, Number(d.xm_expires_in) || 240) * 1000);
+    let errCount = 0;
     panel._xmQrTimer = setInterval(async () => {
-      if (!panel.isConnected || !d.xm_login_id || panel._xmQrPolling) {
-        if (!d.xm_login_id || !panel.isConnected) stopXmQrPoll();
+      if (panel.isConnected === false || !d.xm_login_id || panel._xmQrPolling) {
+        if (!d.xm_login_id || panel.isConnected === false) stopXmQrPoll();
+        return;
+      }
+      if (Date.now() > deadline) {
+        stopXmQrPoll();
+        delete d.xm_qr_img; delete d.xm_login_id; delete d.xm_login_url; delete d.xm_expires_in;
+        d.xm_qr_err = panel._zh ? "二维码已过期，请重新生成" : "QR code expired";
+        panel._render(1);
         return;
       }
       panel._xmQrPolling = true;
       try {
         const pr = await ecoWs("video", "xm_qr_poll", { config: { login_id: d.xm_login_id } });
+        errCount = 0;
         if (pr && pr.video) eco.video = pr.video;
         if (pr && pr.status === "pending") {
-          if (pr.expires_in) d.xm_expires_in = pr.expires_in;
+          if (pr.expires_in) {
+            d.xm_expires_in = pr.expires_in;
+            deadline = Math.min(maxDeadline, Date.now() + Math.max(10, Number(pr.expires_in)) * 1000);
+          }
           panel._render(1);
         } else if (pr && pr.status === "confirmed") {
           stopXmQrPoll();
@@ -3630,8 +3645,14 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           d.xm_qr_err = pr.error || (panel._zh ? "二维码已过期，请重新生成" : "QR code expired");
           panel._render(1);
         }
-      } catch {
-        // Retry on next tick unless session expires
+      } catch (err) {
+        errCount += 1;
+        if (errCount >= 5) {
+          stopXmQrPoll();
+          delete d.xm_qr_img; delete d.xm_login_id; delete d.xm_login_url; delete d.xm_expires_in;
+          d.xm_qr_err = (err && err.message) || (panel._zh ? "扫码轮询多次失败，请重新生成" : "QR poll failed repeatedly, please retry");
+          panel._render(1);
+        }
       } finally {
         panel._xmQrPolling = false;
       }
@@ -4538,54 +4559,15 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   }
 
   if (fn.startsWith("rb_")) {
-    return busyCall(panel, "mesh_pool", async () => {
-      const applyRows = (r) => {
-        if (r && Array.isArray(r.router_ble_proxies)) {
-          d.router_ble_proxies = r.router_ble_proxies;
-          if (eco.mesh_pool) eco.mesh_pool.router_ble_proxies = r.router_ble_proxies;
-          s.routerBleProxies = r.router_ble_proxies;
-          (s.status ||= {}).router_ble_proxies = r.router_ble_proxies;
-        }
-      };
-      if (fn === "rb_probe" || fn === "rb_test") {
-        const host = fn === "rb_test" ? String(ds.host || "") : String(d.rb_host || "").trim();
-        if (!host) return;
-        const port = parseInt(fn === "rb_test" ? (ds.port || 22) : (d.rb_port ?? 22), 10) || 22;
-        const payload = {
-          host,
-          port,
-          user: fn === "rb_test" ? String(ds.user || "root") : String(d.rb_user || "root").trim(),
-        };
-        if (fn === "rb_test" && ds.pid) payload.proxy_id = ds.pid;
-        if (fn === "rb_probe" && d.rb_pass) payload.password = String(d.rb_pass);
-        d.rb_probe_res = await espWs("probe_router_ble", payload);
-      } else if (fn === "rb_save") {
-        const host = String(d.rb_host || "").trim();
-        if (!host) return;
-        const port = parseInt(d.rb_port !== undefined ? d.rb_port : 22, 10) || 22;
-        const payload = {
-          host,
-          port,
-          user: String(d.rb_user || "root").trim() || "root",
-          enabled: true,
-          control_enabled: true,
-        };
-        if (d.rb_pass) payload.password = String(d.rb_pass);
-        if (String(d.rb_name || "").trim()) payload.name = String(d.rb_name).trim();
-        if (String(d.rb_room || "").trim()) payload.room = String(d.rb_room).trim();
-        const r = await espWs("save_router_ble", payload);
-        applyRows(r);
-        d.rb_host = ""; d.rb_pass = ""; d.rb_name = ""; d.rb_room = ""; d.rb_probe_res = null;
-        panel._toast(panel.t.saved);
-      } else if (fn === "rb_remove") {
-        const r = await espWs("remove_router_ble", { proxy_id: ds.pid || "", host: ds.host || "" });
-        applyRows(r);
-        panel._toast(panel.t.saved);
-      } else if (fn === "rb_restore") {
-        const r = await espWs("restore_router_ble", { proxy_id: ds.pid || "", host: ds.host || "" });
-        applyRows(r);
-        panel._toast(locStr.mp_action_ok);
-      }
+    return handleRouterBleAction({
+      fn,
+      ds,
+      panel,
+      WS,
+      draft: d,
+      mod: "ecosystems",
+      busyKey: "mesh_pool",
+      onRestoreToast: () => locStr.mp_action_ok,
     });
   }
 
@@ -4883,7 +4865,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           }
         }
         if (r.sync_error) {
-          panel._toast(`${s.haier_login_sync_warn}: ${r.sync_error}`);
+          panel._toast(`${locStr.haier_login_sync_warn}: ${r.sync_error}`);
         } else if (act !== "discover") {
           panel._toast(panel.t.saved);
         }

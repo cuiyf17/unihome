@@ -83,13 +83,23 @@ class PathStats:
     outcomes_window: int = 32
     # Sorted copy of lat_ms, rebuilt on the first read after a new sample.
     _sorted: list | None = field(default=None, repr=False, compare=False)
+    _native_table: Any = field(default=None, repr=False, compare=False)
+    _native_key: tuple[str, str, int] | None = field(default=None, repr=False, compare=False)
+
+    def _is_native(self) -> bool:
+        return self._native_table is not None and self._native_key is not None and self.window >= 64
+
+    def _native_quantiles(self) -> tuple[int, int, int, int, float] | None:
+        if not self._is_native():
+            return None
+        return self._native_table.quantiles(*self._native_key)
 
     def __post_init__(self) -> None:
         self.window = max(0, int(self.window))
         self.fast_window = max(0, int(self.fast_window))
         self.half_life_s = max(0.1, float(self.half_life_s))
         self.outcomes_window = max(0, int(self.outcomes_window))
-        self.lat_ms = Window(self.window)
+        self.lat_ms = _EMPTY_WINDOW if self._is_native() else Window(self.window)
 
     @property
     def fast_ms(self) -> Window:
@@ -99,11 +109,17 @@ class PathStats:
     def outcomes(self) -> Window:
         return self._outcomes if self._outcomes is not None else _EMPTY_WINDOW
 
-    def add_latency(self, ms: float, now: float | None = None) -> None:
+    def add_latency(
+        self, ms: float, now: float | None = None, *, _record_native: bool = True
+    ) -> None:
         if not math.isfinite(ms):
             return
         v = 0.0 if ms < 0.0 else ms
-        if self.window > 0:
+        if self._is_native():
+            if _record_native:
+                rtt_us = min(0xFFFFFFFF, int(v * 1000.0))
+                self._native_table.record(*self._native_key, rtt_us, True)
+        elif self.window > 0:
             lat = self.lat_ms
             srt = self._sorted
             if srt is not None:
@@ -160,6 +176,10 @@ class PathStats:
         self._ewma_ts = 0.0
         self._sorted = None
         self.gen += 1
+        if self._native_key is not None:
+            path, scope, op = self._native_key
+            base_scope = scope.partition("\x00")[0]
+            self._native_key = (path, f"{base_scope}\x00{self.gen}", op)
 
     def _percentile(self, q: float) -> float | None:
         lat = self.lat_ms
@@ -184,9 +204,15 @@ class PathStats:
 
     @property
     def samples(self) -> int:
+        if self._is_native():
+            q = self._native_table.quantiles(*self._native_key)
+            return int(q[3]) if q is not None else 0
         return len(self.lat_ms)
 
     def p50(self) -> float | None:
+        if self._is_native():
+            q = self._native_table.quantiles(*self._native_key)
+            return None if q is None or q[3] == 0 else q[0] / 1000.0
         lat = self.lat_ms
         n = len(lat)
         if n == 0:
@@ -205,9 +231,15 @@ class PathStats:
         return s[(len(s) - 1) >> 1]
 
     def p95(self) -> float | None:
+        if self._is_native():
+            q = self._native_table.quantiles(*self._native_key)
+            return None if q is None or q[3] == 0 else q[1] / 1000.0
         return self._percentile(0.95)
 
     def p99(self) -> float | None:
+        if self._is_native():
+            q = self._native_table.quantiles(*self._native_key)
+            return None if q is None or q[3] == 0 else q[2] / 1000.0
         return self._percentile(0.99)
 
     def fast_p50(self) -> float | None:

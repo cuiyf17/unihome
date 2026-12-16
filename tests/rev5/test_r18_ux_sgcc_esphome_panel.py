@@ -86,7 +86,7 @@ async def test_sgcc_sensors_expose_all_six_metrics_and_refresh_on_sync(hass, tmp
     bridge = await async_setup_sgcc_sensors(hass, entry, _add)
     assert bridge is not None and added == []
 
-    # After syncing an account, all 6 regular HA sensor entities are registered dynamically.
+    # After syncing an account, all 7 regular HA sensor entities are registered dynamically.
     res = await hub.async_sync(force=True)
     assert res["accounts"] == 1
     await hass.async_block_till_done()
@@ -95,6 +95,7 @@ async def test_sgcc_sensors_expose_all_six_metrics_and_refresh_on_sync(hass, tmp
     assert set(by_uid) == {
         "sgcc_1234567890_balance",
         "sgcc_1234567890_last_day_usage",
+        "sgcc_1234567890_last_day_cost",
         "sgcc_1234567890_month_usage",
         "sgcc_1234567890_month_cost",
         "sgcc_1234567890_month_estimate",
@@ -113,19 +114,17 @@ async def test_sgcc_sensors_expose_all_six_metrics_and_refresh_on_sync(hass, tmp
     acct_summary = hub.status_payload()["accounts"][0]
     assert "uid" not in acct_summary
     assert acct_summary["tag"].endswith("7890")
-    assert len(written) == 6
+    assert len(written) == 7
     await hub.async_close()
 
 
 def test_esphome_bridge_skips_active_official_entry_unless_disabled() -> None:
     try:
         from aioesphomeapi.model import SensorInfo
-    except ImportError:
-        SensorInfo = type("SensorInfo", (), {})  # fallback stub if aioesphomeapi unavailable
 
-    info = SensorInfo()
-    info.key = 1
-    info.name = "Power"
+        info = SensorInfo(key=1, name="Power")
+    except ImportError:
+        info = SimpleNamespace(key=1, name="Power")
 
     official_entries: dict[str, Any] = {
         "esp_e1": SimpleNamespace(entry_id="esp_e1", domain="esphome", disabled_by=None, source="user")

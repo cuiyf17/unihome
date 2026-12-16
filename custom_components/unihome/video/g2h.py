@@ -22,19 +22,11 @@ from .._util import (
     norm_mac_colon as _norm_mac_colon,
     run_blocking,
 )
+from ..native import try_native_core as _native_core
 from .xiaomi import is_battery_p2p_model
 from unihome.net.engine import safe_close_writer, tcp_probe
 
 _LOG = logging.getLogger(__name__)
-
-
-def _native_core() -> Any | None:
-    try:
-        from ..native import get_native_core
-
-        return get_native_core()
-    except Exception:
-        return None
 
 _G2H_MODELS = frozenset({"lumi.camera.gwagl02", "lumi.camera.gwag03", "znsxj12lm"})
 _G2H_PRO_MODELS = frozenset({"lumi.camera.agl001", "lumi.camera.gwpagl01", "znsxj15lm", "lumi.camera.g3", "znsxj13lm"})

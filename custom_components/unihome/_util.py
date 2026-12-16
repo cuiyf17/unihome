@@ -6,6 +6,7 @@ import contextlib
 import datetime as dt
 import functools
 import inspect
+from pathlib import Path
 import re
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
@@ -30,6 +31,46 @@ def norm_mac_hex(raw: Any) -> str:
     """Return 12-char lowercase hex MAC if valid, else ``""``."""
     h = _HEX_RE.sub("", str(raw or "").lower())
     return h if len(h) == 12 else ""
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    """Parse *val* as int, returning *default* for booleans, None, or invalid inputs."""
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def ha_config_dir(hass_or_dir: Any) -> Path | None:
+    """Resolve the Home Assistant config directory ``Path`` from *hass* or a path, or ``None``."""
+    if isinstance(hass_or_dir, (str, Path)):
+        return Path(hass_or_dir)
+    cfg = getattr(hass_or_dir, "config", None)
+    if cfg is not None:
+        path_fn = getattr(cfg, "path", None)
+        if callable(path_fn):
+            with contextlib.suppress(Exception):
+                raw = path_fn()
+                if raw:
+                    return Path(raw)
+        cfg_dir = getattr(cfg, "config_dir", None)
+        if isinstance(cfg_dir, (str, Path)) and str(cfg_dir).strip():
+            return Path(cfg_dir)
+    return None
+
+
+def attached_sub(obj: Any, private_attr: str, public_attr: str | None = None) -> Any | None:
+    """Return an already-instantiated subsystem without triggering a lazy ``@property``."""
+    if obj is None:
+        return None
+    sub = getattr(obj, private_attr, None)
+    if sub is not None:
+        return sub
+    if public_attr and not isinstance(getattr(type(obj), public_attr, None), property):
+        return getattr(obj, public_attr, None)
+    return None
 
 
 def valid_port(val: Any, default: int) -> int:

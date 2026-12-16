@@ -50,11 +50,12 @@ SERVICE_GATEWAY_CONTROL = "gateway_control"
 SERVICE_MIGRATE_TAKEOVER = "migrate_takeover"
 SERVICE_MIGRATE_RESTORE = "migrate_restore"
 SERVICE_AI_COMMAND = "ai_command"
+SERVICE_OPTIMIZE_MEMORY = "optimize_memory"
 SERVICES = (SERVICE_SEND_COMMAND, SERVICE_CALL_ACTION, SERVICE_SET_PROPERTY,
             SERVICE_GET_PROPERTY, SERVICE_REQUEST_API, SERVICE_GET_TOKEN, SERVICE_GET_BINDKEY,
             SERVICE_RENEW_DEVICES, SERVICE_REFRESH_SPEC, SERVICE_INTELLIGENT_SPEAKER,
             SERVICE_XIAOAI_SPEAK, SERVICE_GATEWAY_CONTROL, SERVICE_MIGRATE_TAKEOVER,
-            SERVICE_MIGRATE_RESTORE, SERVICE_AI_COMMAND)
+            SERVICE_MIGRATE_RESTORE, SERVICE_AI_COMMAND, SERVICE_OPTIMIZE_MEMORY)
 
 # request_api: only these Xiaomi cloud API paths (exact) or prefixes (ending in "/")
 CLOUD_API_ALLOW: tuple[str, ...] = (
@@ -202,7 +203,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     },
     "platforms": {},                            # raw build_stack platform options (plugins)
     "smartcore": {},                            # SmartCore HAP / Matter / Gemini options
-    "router_wan": {"enabled": False, "host": "", "scan_interval_s": 30},
+    "router_wan": {"enabled": False, "host": "", "scan_interval_s": 60},
     # AI control (unihome/ai): off by default; endpoint empty = browse loopback only for one;
     # "allowed" = device ids the user allowed for AI (default none); api_key is a secret.
     "ai": {
@@ -222,6 +223,10 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     },
     "ai_rules": [],                             # approved/pending local rules, see ai/rules.py
     "panel": {"hidden_tabs": []},               # optional top nav tabs hidden in UI
+    "system_optimizer": {
+        "auto_trim_enabled": True,
+        "trim_interval_hours": 6,
+    },
 }
 
 # changing only these keys does not rebuild the stack (applied live)
@@ -230,7 +235,7 @@ LIVE_KEYS = frozenset({
     "pins", "device_homes", "light_groups", "ha_entity_cards", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
     "ai", "ai_rules", "panel", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
     "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video", "smartcore",
-    "router_wan", "auto_import_xh", "central_hosts",
+    "router_wan", "auto_import_xh", "central_hosts", "system_optimizer",
 })
 SECRET_SETTING_KEYS = ("ble_bindkeys", "aqara_lan_password", "central_ssh_password", "sgcc_password", "haier_key",
                        "ai_api_key")

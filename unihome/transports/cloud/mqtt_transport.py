@@ -20,7 +20,12 @@ from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
 from unihome.net.engine import cancel_tasks, finish_cleanup, record_connected
 from unihome.net.jsonwire import loads
-from unihome.transports._common import coerce_int, is_presence_model, normalize_excluded, parse_devices_bus_payload
+from unihome.transports._common import (
+    coerce_int,
+    normalize_excluded,
+    parse_devices_bus_payload,
+    should_emit_prop,
+)
 from unihome.transports.base import NotSupported, Transport, TransportError
 from unihome.transports.cloud.api import AuthError, is_ghost_cloud_did
 from unihome.transports.cloud.mqtt_client import MqttClient
@@ -107,6 +112,7 @@ class CloudMqttTransport(Transport):
         self._excluded: set[str] = set()
         self._unsub_devices: Callable[[], None] | None = None
         self._unsub_prop: Callable[[], None] | None = self.bus.subscribe(topics.PROP, self._on_bus_prop)
+        self._watch_lock = asyncio.Lock()
         self._watch_tasks: set[asyncio.Task[Any]] = set()
         self._start_task: asyncio.Task[None] | None = None
         self._need_default_ssl = ssl_context is None and self.endpoints.mqtt_tls
@@ -372,16 +378,17 @@ class CloudMqttTransport(Transport):
     async def set_excluded(self, excluded: Iterable[str]) -> None:
         """Unsubscribe excluded DIDs and re-watch any newly included DIDs."""
         self._excluded = normalize_excluded(excluded)
-        to_unwatch = [d for d in self._watched if d in self._excluded]
-        if to_unwatch:
-            self._pending_watch.difference_update(to_unwatch)
-            self._watched.difference_update(to_unwatch)
-            topics_to_unsub = [t for d in to_unwatch for t in device_topics(d)]
-            await self._unsubscribe_topics(topics_to_unsub)
-        add_back = sorted(
-            d for d in self._known_dids
-            if d not in self._excluded and d not in self._watched and d not in self._pending_watch
-        )
+        async with self._watch_lock:
+            to_unwatch = [d for d in self._watched if d in self._excluded]
+            if to_unwatch:
+                self._pending_watch.difference_update(to_unwatch)
+                self._watched.difference_update(to_unwatch)
+                topics_to_unsub = [t for d in to_unwatch for t in device_topics(d)]
+                await self._unsubscribe_topics(topics_to_unsub)
+            add_back = sorted(
+                d for d in self._known_dids
+                if d not in self._excluded and d not in self._watched and d not in self._pending_watch
+            )
         if add_back:
             await self.watch(add_back)
 
@@ -401,49 +408,96 @@ class CloudMqttTransport(Transport):
             except Exception as exc:
                 _LOG.debug("cloud mqtt: unsubscribe failed (%s)", type(exc).__name__)
 
+    def _drop_client_subs(self, topic_list: list[str]) -> None:
+        subs = getattr(self.client, "_subs", None)
+        if isinstance(subs, dict):
+            for t in topic_list:
+                subs.pop(t, None)
+
     async def watch(self, dids: Iterable[str]) -> None:
         raw_dids = [did for did in dids if _is_cloud_watchable_did(did)]
         self._known_dids.update(raw_dids)
-        did_list = [did for did in raw_dids if did not in self._excluded]
-        if not did_list:
-            return
-        batch_dids: list[str] = []
-        new_subs: dict[str, int] = {}
-        add_sub = getattr(self.client, "add_subscription", None)
         try:
-            for did in did_list:
-                if did in self._watched:
-                    continue
+            async with self._watch_lock:
+                did_list = [
+                    did
+                    for did in dict.fromkeys(raw_dids)
+                    if did in self._known_dids and did not in self._excluded and did not in self._watched
+                ]
+                if not did_list:
+                    return
+                batch_dids: list[str] = []
+                new_subs: dict[str, int] = {}
+                add_sub = getattr(self.client, "add_subscription", None)
                 if callable(add_sub):
-                    batch_dids.append(did)
-                    for t in device_topics(did):
-                        new_subs[t] = 1
-                        add_sub(t, qos=1)
+                    for did in did_list:
+                        batch_dids.append(did)
+                        for t in device_topics(did):
+                            new_subs[t] = 1
+                            add_sub(t, qos=1)
+                    if batch_dids and new_subs:
+                        if self.client.connected:
+                            try:
+                                codes = await self.client.subscribe_many(new_subs)
+                            except Exception as exc:
+                                self._drop_client_subs(list(new_subs))
+                                _LOG.debug(
+                                    "cloud mqtt: batch subscribe deferred to reconnect (%s)",
+                                    type(exc).__name__,
+                                )
+                            else:
+                                refused: set[str] = set()
+                                if isinstance(codes, (list, tuple)) and len(codes) == len(new_subs):
+                                    for t, code in zip(new_subs, codes, strict=False):
+                                        if code == 0x80:
+                                            refused.add(t)
+                                if refused:
+                                    self._drop_client_subs(list(refused))
+                                accepted = [
+                                    d
+                                    for d in batch_dids
+                                    if d in self._known_dids
+                                    and d not in self._excluded
+                                    and not any(t in refused for t in device_topics(d))
+                                ]
+                                self._watched.update(accepted)
+                                dropped = [
+                                    d
+                                    for d in batch_dids
+                                    if d not in self._known_dids or d in self._excluded
+                                ]
+                                if dropped:
+                                    await self._unsubscribe_topics(
+                                        [t for d in dropped for t in device_topics(d)]
+                                    )
+                        else:
+                            self._watched.update(
+                                d for d in batch_dids if d in self._known_dids and d not in self._excluded
+                            )
                 else:
-                    for t in device_topics(did):
-                        await self.client.subscribe(t, qos=1)
-                    self._watched.add(did)
-            if batch_dids and new_subs and callable(add_sub):
-                if self.client.connected:
-                    try:
-                        await self.client.subscribe_many(new_subs)
-                    except Exception as exc:
-                        _LOG.debug("cloud mqtt: batch subscribe deferred to reconnect (%s)", type(exc).__name__)
-                    else:
-                        self._watched.update(batch_dids)
-                else:
-                    self._watched.update(batch_dids)
+                    for did in did_list:
+                        if did not in self._known_dids or did in self._excluded:
+                            continue
+                        for t in device_topics(did):
+                            await self.client.subscribe(t, qos=1)
+                        if did in self._known_dids and did not in self._excluded:
+                            self._watched.add(did)
+                        else:
+                            await self._unsubscribe_topics(device_topics(did))
         finally:
-            self._pending_watch.difference_update(did_list)
+            self._pending_watch.difference_update(raw_dids)
 
     async def unwatch(self, did: str) -> None:
         self._known_dids.discard(did)
         self._pending_watch.discard(did)
         self._pushed_dids.discard(did)
         self._pushed_keys.pop(did, None)
-        if did in self._watched:
-            self._watched.discard(did)
-            await self._unsubscribe_topics(device_topics(did))
+        async with self._watch_lock:
+            if did in self._watched:
+                self._watched.discard(did)
+                await self._unsubscribe_topics(device_topics(did))
+            else:
+                self._drop_client_subs(device_topics(did))
 
     @property
     def watched(self) -> frozenset[str]:
@@ -528,10 +582,14 @@ class CloudMqttTransport(Transport):
         if siid is not None and piid is not None and params is not None and not isinstance(params, (dict, list)):
             if did not in self._excluded:
                 self._record_pushed(did, siid, piid)
-                if (
-                    not is_presence_model(self._device_models.get(did))
-                    and isinstance(params, (bool, int, float, str))
-                    and not self._prop_diff.check_and_update_py(did, siid, piid, params)
+                if not should_emit_prop(
+                    self._prop_diff,
+                    did,
+                    siid,
+                    piid,
+                    params,
+                    model=self._device_models.get(did),
+                    allow_none=False,
                 ):
                     return
                 self.bus.publish(topics.PROP, PropValue(PropKey(did, siid, piid), params, source=self.kind))
@@ -549,10 +607,14 @@ class CloudMqttTransport(Transport):
             item_did, item_siid, item_piid = target
             self._record_pushed(item_did, item_siid, item_piid)
             val = item["value"]
-            if (
-                not is_presence_model(self._device_models.get(item_did))
-                and (isinstance(val, (bool, int, float, str)) or val is None)
-                and not self._prop_diff.check_and_update_py(item_did, item_siid, item_piid, val)
+            if not should_emit_prop(
+                self._prop_diff,
+                item_did,
+                item_siid,
+                item_piid,
+                val,
+                model=self._device_models.get(item_did),
+                allow_none=True,
             ):
                 continue
             self.bus.publish(topics.PROP, PropValue(

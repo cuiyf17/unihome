@@ -25,7 +25,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields
 from typing import Any, Protocol
@@ -222,6 +222,10 @@ class BleAdapter:
         "_devs",
         "_devs_u64",
         "_extract_fe95_fn",
+        "_cached_mesh_macs",
+        "_cached_mesh_nodes_len",
+        "_cached_mesh_nodes_obj",
+        "_cached_tracked_macs_u64",
         "_fast_ingest_fn",
         "_ingest_and_check_new_fn",
         "_inv_dev_fn",
@@ -241,6 +245,7 @@ class BleAdapter:
         "_registered_seen",
         "_rust_engine",
         "_seed_v4_fn",
+        "_set_tracked_macs_fn",
         "_unknown_seen",
         "_unpin_dev_fn",
         "_unprov_seen_ts",
@@ -259,11 +264,11 @@ class BleAdapter:
         self.bus = bus
         self.keys: KeyProvider = key_provider if key_provider is not None else CachedKeyProvider()
         self.settings = settings or BleSettings()
-        self._devs: dict[str, _Dev] = {}
+        self._devs: OrderedDict[str, _Dev] = OrderedDict()
         self._devs_u64: dict[int, _Dev] = {}
         self._by_did: set[str] = set()
         self._by_hub_node: dict[str, str] = {}
-        self._proxy_obs: dict[str, dict[str, ProxyObs]] = {}
+        self._proxy_obs: OrderedDict[str, OrderedDict[str, ProxyObs]] = OrderedDict()
         native = get_native_core()
         eng = native.BleMeshEngine(2048)
         self._rust_engine = eng
@@ -278,15 +283,20 @@ class BleAdapter:
         self._inv_dev_fn = fn if callable(fn := getattr(eng, "invalidate_device", None)) else None
         self._clear_keys_fn = fn if callable(fn := getattr(eng, "clear_mibeacon_keys", None)) else None
         self._seed_v4_fn = fn if callable(fn := getattr(eng, "seed_mibeacon_v4_state", None)) else None
+        self._set_tracked_macs_fn = fn if callable(fn := getattr(eng, "set_tracked_macs", None)) else None
         self._registered_keys: dict[int, tuple[bytes, int]] = {}
         self._proxy_id_map: dict[str, int] = {}
         self._proxy_id_rev: list[str] = [""]
-        self._unknown_seen: dict[str, _UnknownRec] = {}
-        self._registered_seen: dict[str, float] = {}
-        self._unprov_seen_ts: dict[str, float] = {}
+        self._unknown_seen: OrderedDict[str, _UnknownRec] = OrderedDict()
+        self._registered_seen: OrderedDict[str, float] = OrderedDict()
+        self._unprov_seen_ts: OrderedDict[str, float] = OrderedDict()
         self._mesh: meshmod.MeshDecoder | None = None
         self._mesh_nodes: dict[int, MeshNode] = {}
         self._mesh_elem_idx: dict[int, int] = {}
+        self._cached_mesh_macs: frozenset[str] = frozenset()
+        self._cached_mesh_nodes_len: int = 0
+        self._cached_mesh_nodes_obj: dict[int, MeshNode] | None = None
+        self._cached_tracked_macs_u64: frozenset[int] = frozenset()
         self._mesh_listeners: list[Callable[[meshmod.MeshMessage, str], None]] = []
         self._mesh_nodes_listeners: list[Callable[[frozenset[str]], None]] = []
         self._adv_listeners: list[tuple[Callable[[Advertisement], None], bool]] = []
@@ -311,6 +321,7 @@ class BleAdapter:
     ) -> _Dev | None:
         dev = self._devs.get(mac)
         if dev is not None:
+            self._devs.move_to_end(mac)
             return dev
         info = self.keys.lookup(mac)
         if info is None:
@@ -344,7 +355,7 @@ class BleAdapter:
             mac=mac, did=info.did or f"ble_{mac.replace(':', '').lower()}", model=info.model,
             name=info.name, key=info.bindkey, hub_did=info.hub_did,
             recent=deque(maxlen=win),
-            proxy_obs=dict(self._proxy_obs.pop(mac, {})),
+            proxy_obs=OrderedDict(self._proxy_obs.pop(mac, ())),
         )
         mac_u64 = int(mac.replace(":", ""), 16)
         self._devs[mac] = dev
@@ -366,6 +377,7 @@ class BleAdapter:
                     self._unreg_key_fn(mac_u64)
             if info.did and self._pin_dev_fn is not None:
                 self._pin_dev_fn(mac_u64)
+        self._sync_tracked_macs()
         return dev
 
     def _refresh_dev_from_keys(
@@ -424,8 +436,8 @@ class BleAdapter:
         for mac, dev in self._devs.items():
             if dev.proxy_obs:
                 if mac not in self._proxy_obs and len(self._proxy_obs) >= _MAX_DEVS:
-                    self._proxy_obs.pop(next(iter(self._proxy_obs)))
-                self._proxy_obs[mac] = dict(dev.proxy_obs)
+                    self._proxy_obs.popitem(last=False)
+                self._proxy_obs[mac] = OrderedDict(dev.proxy_obs)
         self._devs.clear()
         self._devs_u64.clear()
         self._by_did.clear()
@@ -433,14 +445,14 @@ class BleAdapter:
         self._registered_keys.clear()
         if self._clear_keys_fn is not None:
             self._clear_keys_fn()
+        self._sync_tracked_macs()
 
     def add_mesh_listener(self, cb: Callable[[meshmod.MeshMessage, str], None]) -> Callable[[], None]:
         """Register callback invoked for each decoded :class:`MeshMessage` with ``source_node``."""
         self._mesh_listeners.append(cb)
         return lambda: self._mesh_listeners.remove(cb) if cb in self._mesh_listeners else None
 
-    def mesh_macs(self) -> frozenset[str]:
-        """Return normalized uppercase MAC addresses for all registered Mesh nodes."""
+    def _compute_mesh_macs(self) -> frozenset[str]:
         macs: set[str] = set()
         for node in self._mesh_nodes.values():
             raw = getattr(node, "mac", "")
@@ -448,7 +460,32 @@ class BleAdapter:
                 nmac = try_normalize_mac(raw)
                 if nmac:
                     macs.add(nmac.upper())
-        return frozenset(macs)
+        self._cached_mesh_macs = frozenset(macs)
+        self._cached_mesh_nodes_obj = self._mesh_nodes
+        self._cached_mesh_nodes_len = len(self._mesh_nodes)
+        return self._cached_mesh_macs
+
+    def _sync_tracked_macs(self) -> None:
+        mesh_u64 = {int(m.replace(":", ""), 16) for m in self._cached_mesh_macs}
+        tracked = frozenset(self._devs_u64) | mesh_u64
+        if tracked == self._cached_tracked_macs_u64:
+            return
+        self._cached_tracked_macs_u64 = tracked
+        if self._set_tracked_macs_fn is not None:
+            self._set_tracked_macs_fn(tracked)
+
+    def tracked_macs_u64(self) -> frozenset[int]:
+        """Return cached tracked BLE + Mesh MAC integers."""
+        return self._cached_tracked_macs_u64
+
+    def mesh_macs(self) -> frozenset[str]:
+        """Return normalized uppercase MAC addresses for all registered Mesh nodes."""
+        if (
+            self._cached_mesh_nodes_obj is self._mesh_nodes
+            and len(self._mesh_nodes) == self._cached_mesh_nodes_len
+        ):
+            return self._cached_mesh_macs
+        return self._compute_mesh_macs()
 
     def add_mesh_nodes_listener(self, cb: Callable[[frozenset[str]], None]) -> Callable[[], None]:
         """Register callback invoked with normalized Mesh MACs whenever ``set_mesh`` runs."""
@@ -493,17 +530,19 @@ class BleAdapter:
             table = self._proxy_obs.get(key)
             if table is None:
                 if len(self._proxy_obs) >= _MAX_DEVS:
-                    self._proxy_obs.pop(next(iter(self._proxy_obs)))
-                table = {}
+                    self._proxy_obs.popitem(last=False)
+                table = OrderedDict()
                 self._proxy_obs[key] = table
             else:
-                del self._proxy_obs[key]
-                self._proxy_obs[key] = table
+                self._proxy_obs.move_to_end(key)
         obs = table.get(source_node)
         if obs is None:
             if len(table) >= _MAX_PROXIES_PER_DEV:
-                oldest = min(table.items(), key=lambda kv: kv[1].last_seen)[0]
-                del table[oldest]
+                if isinstance(table, OrderedDict):
+                    table.popitem(last=False)
+                else:
+                    oldest = min(table.items(), key=lambda kv: kv[1].last_seen)[0]
+                    del table[oldest]
             table[source_node] = ProxyObs(
                 rssi_ewma=float(rval),
                 last_rssi=rval,
@@ -513,6 +552,8 @@ class BleAdapter:
                 dedup_wins=1 if won_dedup else 0,
             )
             return
+        if isinstance(table, OrderedDict):
+            table.move_to_end(source_node)
         obs.rssi_ewma = (1.0 - _RSSI_EWMA_ALPHA) * obs.rssi_ewma + _RSSI_EWMA_ALPHA * float(rval)
         obs.last_rssi = rval
         if ttl > obs.ttl:
@@ -608,15 +649,14 @@ class BleAdapter:
         if source_node:
             self._record_proxy_obs(mac, source_node, rssi, now=now)
         if unprovisioned:
-            if len(self._unprov_seen_ts) >= _MAX_UNKNOWN_SEEN and mac not in self._unprov_seen_ts:
-                oldest_m = min(self._unprov_seen_ts, key=self._unprov_seen_ts.__getitem__)
-                self._unprov_seen_ts.pop(oldest_m, None)
+            self._unprov_seen_ts.pop(mac, None)
+            if len(self._unprov_seen_ts) >= _MAX_UNKNOWN_SEEN:
+                self._unprov_seen_ts.popitem(last=False)
             self._unprov_seen_ts[mac] = now
         rec = self._unknown_seen.get(mac)
         if rec is None:
             if len(self._unknown_seen) >= _MAX_UNKNOWN_SEEN:
-                oldest = min(self._unknown_seen.items(), key=lambda kv: kv[1].last_seen)[0]
-                self._unknown_seen.pop(oldest, None)
+                self._unknown_seen.popitem(last=False)
             rec = _UnknownRec(
                 mac=mac,
                 pdid=int(pdid or 0),
@@ -631,6 +671,7 @@ class BleAdapter:
             )
             self._unknown_seen[mac] = rec
         else:
+            self._unknown_seen.move_to_end(mac)
             rec.pdid = int(pdid or rec.pdid or 0)
             rec.is_mesh = bool(is_mesh) or rec.is_mesh
             rec.unprovisioned = bool(unprovisioned)
@@ -725,9 +766,9 @@ class BleAdapter:
         nmac = try_normalize_mac(mac) if mac else ""
         if not nmac:
             return
-        if len(self._registered_seen) >= _MAX_DEVS and nmac not in self._registered_seen:
-            oldest_m = min(self._registered_seen, key=self._registered_seen.__getitem__)
-            self._registered_seen.pop(oldest_m, None)
+        self._registered_seen.pop(nmac, None)
+        if len(self._registered_seen) >= _MAX_DEVS:
+            self._registered_seen.popitem(last=False)
         self._registered_seen[nmac] = now
         rec = self._unknown_seen.get(nmac)
         if rec is not None and rec.unprovisioned:
@@ -1365,8 +1406,9 @@ class BleAdapter:
                     elem_idx_map[addr] = idx
         self._mesh_nodes = elem_nodes
         self._mesh_elem_idx = elem_idx_map
+        macs = self._compute_mesh_macs()
+        self._sync_tracked_macs()
         if self._mesh_nodes_listeners:
-            macs = self.mesh_macs()
             for cb in tuple(self._mesh_nodes_listeners):
                 try:
                     cb(macs)

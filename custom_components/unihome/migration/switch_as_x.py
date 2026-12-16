@@ -14,6 +14,7 @@ import uuid
 from .._util import (
     enum_str,
     get_entity_entry,
+    ha_config_dir,
     iter_entity_entries,
     maybe_await,
     run_blocking,
@@ -29,14 +30,9 @@ _CORE_STORAGE_FILES = ("core.config_entries", "core.entity_registry")
 
 
 def _config_dir_of(hass: Any) -> Path:
-    cfg = getattr(hass, "config", None)
-    if cfg is not None:
-        path_fn = getattr(cfg, "path", None)
-        if callable(path_fn):
-            return Path(path_fn())
-        cfg_dir = getattr(cfg, "config_dir", None)
-        if cfg_dir:
-            return Path(cfg_dir)
+    resolved = ha_config_dir(hass)
+    if resolved is not None:
+        return resolved
     raise RuntimeError("Unable to determine Home Assistant config directory")
 
 
@@ -601,6 +597,7 @@ async def async_migrate_switch_as_x(
     affected_dids: set[str] = set()
     cur_display = disp.stored(getattr(uh_entry, "options", None))
     applied_switch_to_light: dict[str, str] = {}
+    winner_entries_to_remove: list[str] = []
 
     for w in winners:
         sax_entry_id = w["sax_entry_id"]
@@ -644,7 +641,7 @@ async def async_migrate_switch_as_x(
             new_device_id=device_id,
         )
         ent_reg.async_update_entity_options(sax_light_eid, "switch_as_x", None)
-        await _async_remove_sax_entry(cfg_entries, sax_entry_id)
+        winner_entries_to_remove.append(sax_entry_id)
 
         body: dict[str, Any] = {"expose_as_light": True}
         if w.get("invert"):
@@ -662,6 +659,23 @@ async def async_migrate_switch_as_x(
                 "invert": bool(w.get("invert")),
             }
         )
+
+    opt_updates: dict[str, Any] = {}
+    if migrated:
+        opt_updates["display"] = cur_display
+    raw_lg = (getattr(uh_entry, "options", None) or {}).get("light_groups")
+    new_lg, applied_lg_rewrites = _rewrite_light_groups(raw_lg, applied_switch_to_light)
+    if applied_lg_rewrites:
+        opt_updates["light_groups"] = new_lg
+    rt = getattr(uh_entry, "runtime_data", None)
+    if opt_updates:
+        if rt is not None and migrated and isinstance(getattr(rt, "applied_options", None), dict):
+            # Coalesce display rebuild into the explicit per-DID _rebuild_entities loop below.
+            rt.applied_options = {**rt.applied_options, "display": dict(cur_display)}
+        update_entry_options(hass, uh_entry, **opt_updates)
+
+    for sax_entry_id in winner_entries_to_remove:
+        await _async_remove_sax_entry(cfg_entries, sax_entry_id)
 
     for loser in losers:
         loser_id = loser["sax_entry_id"]
@@ -685,17 +699,6 @@ async def async_migrate_switch_as_x(
             }
         )
 
-    opt_updates: dict[str, Any] = {}
-    if migrated:
-        opt_updates["display"] = cur_display
-    raw_lg = (getattr(uh_entry, "options", None) or {}).get("light_groups")
-    new_lg, applied_lg_rewrites = _rewrite_light_groups(raw_lg, applied_switch_to_light)
-    if applied_lg_rewrites:
-        opt_updates["light_groups"] = new_lg
-    if opt_updates:
-        update_entry_options(hass, uh_entry, **opt_updates)
-
-    rt = getattr(uh_entry, "runtime_data", None)
     rebuilt_dids: list[str] = []
     if rt is not None and affected_dids:
         rebuild_fn = getattr(rt, "_rebuild_entities", None)

@@ -406,6 +406,16 @@
           "description": "透過指定或就近的音箱朗讀回覆結果"
         }
       }
+    },
+    "optimize_memory": {
+      "name": "系統記憶體與註冊表瘦身",
+      "description": "僅管理員：清理 UniHome 暫存快取、通知系統記憶體配置器（jemalloc/glibc/darwin）釋放空閒頁，並依需求清理孤立的已刪除實體與裝置殘留。",
+      "fields": {
+        "purge_deleted_registry": {
+          "name": "清理孤立的已刪除實體/裝置",
+          "description": "安全移除無活躍歸屬的 deleted_entities 與 deleted_devices 殘留記錄，保留正常實體歷史。"
+        }
+      }
     }
   },
   "exceptions": {
@@ -460,6 +470,9 @@
       },
       "sgcc_last_day_usage": {
         "name": "昨日用電量"
+      },
+      "sgcc_last_day_cost": {
+        "name": "昨日電費"
       },
       "sgcc_month_usage": {
         "name": "本月用電量"

@@ -445,9 +445,15 @@ class UniHomeDirectCamera(Camera):
 async def _async_setup_direct_cameras(hass: Any, entry: Any, async_add_entities: Any) -> None:
     """Attach the dynamic local RTSP/G2H camera platform adder to ``rt.video``."""
     rt = getattr(entry, "runtime_data", None)
-    video = getattr(rt, "video", None) if rt is not None else None
+    if rt is None:
+        return
+    video = getattr(rt, "attached_video", None)
+    if video is None and not isinstance(getattr(type(rt), "video", None), property):
+        video = getattr(rt, "video", None)
     if video is not None:
         video.attach_camera_platform(async_add_entities)
+    else:
+        rt._pending_camera_adder = async_add_entities
 
 
 async_setup_entry = make_platform_setup(

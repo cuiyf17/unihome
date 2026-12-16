@@ -25,7 +25,7 @@ import time
 from typing import Any
 
 from unihome.net.backoff import Backoff, after_session, stable_after
-from unihome.net.engine import cancel_task, configure_tcp_socket, finish_cleanup, safe_close_writer
+from unihome.net.engine import cancel_task, cancel_tasks, configure_tcp_socket, finish_cleanup, safe_close_writer
 
 from . import protocol as P
 
@@ -468,8 +468,7 @@ class ZhongHongClient(_ZhongHongBaseClient):
                     raise exc
             raise ConnectionError("zhonghong session ended")
         finally:
-            await cancel_task(reader_task)
-            await cancel_task(probe_task)
+            await cancel_tasks((reader_task, probe_task))
 
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:
         decoder = self.decoder

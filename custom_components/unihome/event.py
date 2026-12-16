@@ -185,7 +185,7 @@ def event_attributes(ev: Any, spec: Any = None) -> dict[str, Any]:
 class UniHomeEvent(UniHomeEntity, EventEntity):
     __slots__ = ("_event_refs",)
 
-    _unrecorded_attributes = frozenset({
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({
         "received_at",
         "arguments",
         "source",

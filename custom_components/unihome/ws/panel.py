@@ -353,14 +353,15 @@ def ws_display_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> 
     key = key.removesuffix(disp.TEXT_SUFFIX) if isinstance(key, str) else key
     # In "text" mode only the text twin (key + "_text") carries the binary entity's options.
     text_key = f"{key}{disp.TEXT_SUFFIX}"
-    desc = (
-        next(
-            (d for d in rt.manager.descs.get(did, ()) if d.key in (key, text_key)),
-            None,
+    if isinstance(did, str):
+        find_fn = getattr(rt.manager, "find_desc", None)
+        desc = (
+            find_fn(did, (key, text_key))
+            if callable(find_fn)
+            else next((d for d in rt.manager.descs.get(did, ()) if d.key in (key, text_key)), None)
         )
-        if isinstance(did, str)
-        else None
-    )
+    else:
+        desc = None
     if desc is None:
         connection.send_error(msg["id"], "not_found", "unknown entity")
         return

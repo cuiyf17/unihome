@@ -9,19 +9,20 @@ use smartcore_matter::{
 use smartcore_omni::DeviceStateSnapshot;
 
 use crate::omni::OmniSwitchboard;
+use crate::py_util::dict_set;
 
 fn pairing_to_dict<'py>(py: Python<'py>, b: &PairingBundle) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new_bound(py);
-    d.set_item("qr_code", &b.qr_code)?;
-    d.set_item("qr_svg", &b.qr_svg)?;
-    d.set_item("manual_code", &b.manual_code)?;
-    d.set_item("manual_code_21", &b.manual_code_21)?;
-    d.set_item("discriminator", b.discriminator)?;
-    d.set_item("passcode", b.passcode)?;
-    d.set_item("vendor_id", b.vendor_id)?;
-    d.set_item("product_id", b.product_id)?;
-    d.set_item("window_open", b.window_open)?;
-    d.set_item("window_expires_epoch_ms", b.window_expires_epoch_ms)?;
+    dict_set!(py, d, "qr_code", &b.qr_code);
+    dict_set!(py, d, "qr_svg", &b.qr_svg);
+    dict_set!(py, d, "manual_code", &b.manual_code);
+    dict_set!(py, d, "manual_code_21", &b.manual_code_21);
+    dict_set!(py, d, "discriminator", b.discriminator);
+    dict_set!(py, d, "passcode", b.passcode);
+    dict_set!(py, d, "vendor_id", b.vendor_id);
+    dict_set!(py, d, "product_id", b.product_id);
+    dict_set!(py, d, "window_open", b.window_open);
+    dict_set!(py, d, "window_expires_epoch_ms", b.window_expires_epoch_ms);
     Ok(d)
 }
 
@@ -34,13 +35,23 @@ pub struct MatterBridgeServer {
 impl MatterBridgeServer {
     #[new]
     pub fn new(py: Python<'_>, config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
-        let cfg: MatterBridgeConfig = serde_json::from_str(config_json)
-            .map_err(|e| PyValueError::new_err(format!("invalid Matter config JSON: {e}")))?;
         let sb_inner = switchboard.inner.clone();
         let sb_rt = switchboard.runtime.clone();
+        enum InitErr {
+            InvalidJson(String),
+            Bridge(String),
+        }
         let inner = py
-            .allow_threads(|| InnerMatterServer::new(cfg, sb_inner, sb_rt))
-            .map_err(|e| PyRuntimeError::new_err(format!("Matter bridge init failed: {e}")))?;
+            .allow_threads(|| -> Result<InnerMatterServer, InitErr> {
+                let cfg: MatterBridgeConfig = serde_json::from_str(config_json)
+                    .map_err(|e| InitErr::InvalidJson(format!("invalid Matter config JSON: {e}")))?;
+                InnerMatterServer::new(cfg, sb_inner, sb_rt)
+                    .map_err(|e| InitErr::Bridge(format!("Matter bridge init failed: {e}")))
+            })
+            .map_err(|e| match e {
+                InitErr::InvalidJson(msg) => PyValueError::new_err(msg),
+                InitErr::Bridge(msg) => PyRuntimeError::new_err(msg),
+            })?;
         Ok(Self { inner })
     }
 
@@ -54,10 +65,18 @@ impl MatterBridgeServer {
     }
 
     pub fn set_devices_json(&self, py: Python<'_>, devices_json: &str) -> PyResult<()> {
-        let devices: Vec<DeviceStateSnapshot> = serde_json::from_str(devices_json)
-            .map_err(|e| PyValueError::new_err(format!("invalid devices JSON: {e}")))?;
-        py.allow_threads(|| self.inner.set_devices(devices));
-        Ok(())
+        py.allow_threads(|| -> Result<(), String> {
+            let devices: Vec<DeviceStateSnapshot> = serde_json::from_str(devices_json)
+                .map_err(|e| format!("invalid devices JSON: {e}"))?;
+            self.inner.set_devices(devices);
+            Ok(())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (entity_ids=None))]
+    pub fn sync_from_switchboard(&self, py: Python<'_>, entity_ids: Option<Vec<String>>) -> usize {
+        py.allow_threads(|| self.inner.sync_from_switchboard(entity_ids.as_deref()))
     }
 
     #[pyo3(signature = (timeout_secs=300, passcode=20202021, discriminator=3840))]
@@ -83,12 +102,12 @@ impl MatterBridgeServer {
         let rows = PyList::empty_bound(py);
         for f in fabrics {
             let d = PyDict::new_bound(py);
-            d.set_item("fabric_index", f.fabric_index)?;
-            d.set_item("fabric_id", format!("0x{:016X}", f.fabric_id))?;
-            d.set_item("node_id", format!("0x{:016X}", f.node_id))?;
-            d.set_item("vendor_id", f.vendor_id)?;
-            d.set_item("label", &f.label)?;
-            d.set_item("compressed_fabric_id", &f.compressed_fabric_id_hex)?;
+            dict_set!(py, d, "fabric_index", f.fabric_index);
+            dict_set!(py, d, "fabric_id", format!("0x{:016X}", f.fabric_id));
+            dict_set!(py, d, "node_id", format!("0x{:016X}", f.node_id));
+            dict_set!(py, d, "vendor_id", f.vendor_id);
+            dict_set!(py, d, "label", &f.label);
+            dict_set!(py, d, "compressed_fabric_id", &f.compressed_fabric_id_hex);
             rows.append(d)?;
         }
         Ok(rows)
@@ -111,19 +130,19 @@ impl MatterBridgeServer {
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = py.allow_threads(|| self.inner.metrics());
         let d = PyDict::new_bound(py);
-        d.set_item("running", m.running)?;
-        d.set_item("listen_port", m.listen_port)?;
-        d.set_item("bridged_devices", m.bridged_devices)?;
-        d.set_item("commissioned_fabrics", m.commissioned_fabrics)?;
-        d.set_item("active_sessions", m.active_sessions)?;
-        d.set_item("active_subscriptions", m.active_subscriptions)?;
-        d.set_item("commissioning_window_open", m.commissioning_window_open)?;
-        d.set_item("rx_packets", m.rx_packets)?;
-        d.set_item("tx_packets", m.tx_packets)?;
-        d.set_item("commands_dispatched", m.commands_dispatched)?;
-        d.set_item("deltas_pushed", m.deltas_pushed)?;
-        d.set_item("mrp_retransmits", m.mrp_retransmits)?;
-        d.set_item("mrp_acks_sent", m.mrp_acks_sent)?;
+        dict_set!(py, d, "running", m.running);
+        dict_set!(py, d, "listen_port", m.listen_port);
+        dict_set!(py, d, "bridged_devices", m.bridged_devices);
+        dict_set!(py, d, "commissioned_fabrics", m.commissioned_fabrics);
+        dict_set!(py, d, "active_sessions", m.active_sessions);
+        dict_set!(py, d, "active_subscriptions", m.active_subscriptions);
+        dict_set!(py, d, "commissioning_window_open", m.commissioning_window_open);
+        dict_set!(py, d, "rx_packets", m.rx_packets);
+        dict_set!(py, d, "tx_packets", m.tx_packets);
+        dict_set!(py, d, "commands_dispatched", m.commands_dispatched);
+        dict_set!(py, d, "deltas_pushed", m.deltas_pushed);
+        dict_set!(py, d, "mrp_retransmits", m.mrp_retransmits);
+        dict_set!(py, d, "mrp_acks_sent", m.mrp_acks_sent);
         Ok(d)
     }
 }
@@ -146,13 +165,13 @@ pub fn matter_generate_pairing_py<'py>(
         })
         .map_err(PyValueError::new_err)?;
     let d = PyDict::new_bound(py);
-    d.set_item("qr_code", qr)?;
-    d.set_item("qr_svg", svg)?;
-    d.set_item("manual_code", manual)?;
-    d.set_item("discriminator", discriminator)?;
-    d.set_item("passcode", passcode)?;
-    d.set_item("vendor_id", vendor_id)?;
-    d.set_item("product_id", product_id)?;
+    dict_set!(py, d, "qr_code", qr);
+    dict_set!(py, d, "qr_svg", svg);
+    dict_set!(py, d, "manual_code", manual);
+    dict_set!(py, d, "discriminator", discriminator);
+    dict_set!(py, d, "passcode", passcode);
+    dict_set!(py, d, "vendor_id", vendor_id);
+    dict_set!(py, d, "product_id", product_id);
     Ok(d)
 }
 
@@ -161,22 +180,22 @@ pub fn matter_generate_pairing_py<'py>(
 pub fn matter_check_udp_port_py<'py>(py: Python<'py>, port: u16) -> PyResult<Bound<'py, PyDict>> {
     let st = py.allow_threads(|| check_udp_port(port));
     let d = PyDict::new_bound(py);
-    d.set_item("port", port)?;
+    dict_set!(py, d, "port", port);
     match st {
         PortStatus::Available => {
-            d.set_item("status", "available")?;
-            d.set_item("conflict", false)?;
-            d.set_item("message", format!("UDP :{port} is available"))?;
+            dict_set!(py, d, "status", "available");
+            dict_set!(py, d, "conflict", false);
+            dict_set!(py, d, "message", format!("UDP :{port} is available"));
         }
         PortStatus::InUse { detail } => {
-            d.set_item("status", "in_use")?;
-            d.set_item("conflict", true)?;
-            d.set_item("message", detail)?;
+            dict_set!(py, d, "status", "in_use");
+            dict_set!(py, d, "conflict", true);
+            dict_set!(py, d, "message", detail);
         }
         PortStatus::Error { detail } => {
-            d.set_item("status", "error")?;
-            d.set_item("conflict", true)?;
-            d.set_item("message", detail)?;
+            dict_set!(py, d, "status", "error");
+            dict_set!(py, d, "conflict", true);
+            dict_set!(py, d, "message", detail);
         }
     }
     Ok(d)

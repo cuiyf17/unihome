@@ -406,6 +406,16 @@
           "description": "通过指定或就近音箱播报执行结果"
         }
       }
+    },
+    "optimize_memory": {
+      "name": "系统内存与注册表瘦身",
+      "description": "仅管理员：清理 UniHome 瞬时缓存、通知系统内存分配器（jemalloc/glibc/darwin）释放空闲页，并按需清理孤立的已删除实体与设备残留。",
+      "fields": {
+        "purge_deleted_registry": {
+          "name": "清理孤立的已删除实体/设备",
+          "description": "安全移除无活跃归属的 deleted_entities 与 deleted_devices 残留记录，保留正常实体历史。"
+        }
+      }
     }
   },
   "exceptions": {
@@ -460,6 +470,9 @@
       },
       "sgcc_last_day_usage": {
         "name": "昨日用电量"
+      },
+      "sgcc_last_day_cost": {
+        "name": "昨日电费"
       },
       "sgcc_month_usage": {
         "name": "本月用电量"

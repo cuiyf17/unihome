@@ -12,6 +12,7 @@ from unihome.platforms._lan_common import (
     climate_spec_doc,
     coerce_bool,
     make_lazy_spec_getattr,
+    make_mac_or_raw_did,
     norm_mac_colon,
     norm_mac_compact,
     spec_prop,
@@ -245,10 +246,12 @@ def make_did(identifier: str) -> str:
     raw = str(identifier or "").strip()
     if raw.startswith(DID_PREFIX):
         return raw
-    if "." in raw or ":" in raw and len(norm_mac_compact(raw)) != 12:
+    if "." in raw or (":" in raw and len(norm_mac_compact(raw)) != 12):
         return f"{DID_PREFIX}{raw}"
     compact = norm_mac_compact(raw)
-    return f"{DID_PREFIX}{compact or raw}"
+    if compact:
+        return f"{DID_PREFIX}{compact}"
+    return make_mac_or_raw_did(DID_PREFIX, raw)
 
 
 def device_info(

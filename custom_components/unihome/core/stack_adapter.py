@@ -729,11 +729,14 @@ def make_providers(*, account: Any, options: Mapping[str, Any], spec_loader: Any
             model = str(value.get("model") or "").strip()
             title = str(value.get("title") or model).strip()
             attrs = value.get("attrs") or ()
-            if model and attrs and hasattr(hass, "async_create_task"):
-                hass.async_create_task(haier_manager(hass, entry).async_save_digital_model(model, title, attrs))
-            if value.get("schema_changed") and rt is not None and hasattr(hass, "async_create_task"):
+            spawn_fn = getattr(rt, "_spawn", None)
+            if not callable(spawn_fn):
+                spawn_fn = getattr(hass, "async_create_task", None)
+            if model and attrs and callable(spawn_fn):
+                spawn_fn(haier_manager(hass, entry).async_save_digital_model(model, title, attrs))
+            if value.get("schema_changed") and rt is not None and callable(spawn_fn):
                 did = str(value.get("did") or "").strip()
-                hass.async_create_task(
+                spawn_fn(
                     async_apply_live_haier_profile(
                         rt,
                         model,

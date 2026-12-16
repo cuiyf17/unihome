@@ -222,12 +222,50 @@ async def tcp_probe(host: str, port: int, *, timeout: float = 0.5) -> float | No
 
 async def cancel_task(task: asyncio.Task[Any] | None) -> None:
     """Cancel *task* if active and await its clean termination."""
-    if task is None:
+    if task is None or task is asyncio.current_task():
         return
     if not task.done():
         task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    try:
         await task
+    except asyncio.CancelledError:
+        cur = asyncio.current_task()
+        if cur is not None and cur.cancelling():
+            raise
+    except Exception:
+        pass
+
+
+def spawn_bg_task(
+    tasks: set[asyncio.Task[Any]],
+    coro: Any,
+    *,
+    name: str = "",
+    log: Any = None,
+    label: str = "",
+) -> asyncio.Task[Any] | None:
+    """Schedule *coro* on the running loop, track it in *tasks*, and retrieve any exception."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return None
+    task = loop.create_task(coro, name=name or None)
+    tasks.add(task)
+
+    def _done(t: asyncio.Task[Any]) -> None:
+        tasks.discard(t)
+        if not t.cancelled():
+            try:
+                exc = t.exception()
+            except BaseException:
+                return
+            if exc is not None and log is not None:
+                log.debug("%s failed: %s", label or name or "bg_task", exc)
+
+    task.add_done_callback(_done)
+    return task
 
 
 async def cancel_tasks(
@@ -421,9 +459,8 @@ class ReconnectingRunner:
                 raise
             except Exception as exc:
                 if self._on_error is not None:
-                    res = self._on_error(exc)
-                    if asyncio.iscoroutine(res):
-                        await res
+                    with contextlib.suppress(Exception):
+                        await maybe_await(self._on_error(exc))
             if self._stopped:
                 break
             await asyncio.sleep(self._backoff.next())

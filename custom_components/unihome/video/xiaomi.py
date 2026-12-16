@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 import contextlib
 from dataclasses import dataclass
@@ -16,6 +15,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 from .._util import close_obj as _close_obj
 from ..core.cloud import StoreTokenStore, make_qr_fetcher
+from ._still_cache import StillImageCache
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.api import AuthError, CloudError, TwoFactorRequired
 from unihome.transports.cloud.legacy import LegacyApi, LegacyAuth, _strip
@@ -241,16 +241,30 @@ class XiaomiVideoAuth:
         self._api: LegacyApi | None = None
         self._loaded = False
         self._no_dedicated_token = False
+        self._api_lock: asyncio.Lock | None = None
         self._session_seq = 0
         self._qr_sessions: dict[str, Any] = {}
         self._2fa_sessions: dict[str, _TwoFactorFlow] = {}
-        self._still_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
-        self._still_cache_bytes = 0
-        self._still_inflight: dict[str, asyncio.Task[bytes | None]] = {}
-        self._still_gen: dict[str, int] = {}
+        self._still = StillImageCache(
+            ttl_s=_EVENT_STILL_TTL_S,
+            neg_ttl_s=_EVENT_STILL_NEG_TTL_S,
+            max_entries=_EVENT_STILL_MAX_ENTRIES,
+            max_bytes=_EVENT_STILL_MAX_BYTES,
+        )
+        self._still_cache = self._still.cache
+        self._still_inflight = self._still.inflight
+        self._still_gen = self._still.gen
         self._wake_tasks: set[asyncio.Task[Any]] = set()
         self._wake_retry_interval_s = 1.0
         self._post_wake_settle_s = 0.8
+
+    @property
+    def _still_cache_bytes(self) -> int:
+        return self._still.total_bytes
+
+    @_still_cache_bytes.setter
+    def _still_cache_bytes(self, value: int) -> None:
+        self._still.total_bytes = max(0, int(value))
 
     async def async_preload(self) -> None:
         """Warm dedicated video token store from disk so readiness checks avoid disk I/O later."""
@@ -275,28 +289,35 @@ class XiaomiVideoAuth:
             return self._api
         if self._no_dedicated_token:
             return None
-        store = self._ensure_store()
-        if store is None:
-            return None
-        if not self._loaded:
-            self._loaded = True
-            saved = await store.load()
-            if (
-                not isinstance(saved, Mapping)
-                or saved.get("kind") != LegacyAuth._TOKEN_KIND
-                or not saved.get("ssecurity")
-                or not saved.get("service_token")
-            ):
-                self._no_dedicated_token = True
+        if self._api_lock is None:
+            self._api_lock = asyncio.Lock()
+        async with self._api_lock:
+            if self._api is not None:
+                return self._api
+            if self._no_dedicated_token:
                 return None
-            auth = LegacyAuth(self._endpoints(), store)
-            auth._token = dict(saved)
-            auth._loaded = True
-            self._auth = auth
-            self._api = LegacyApi(auth)
-            return self._api
-        self._no_dedicated_token = True
-        return None
+            store = self._ensure_store()
+            if store is None:
+                return None
+            if not self._loaded:
+                self._loaded = True
+                saved = await store.load()
+                if (
+                    not isinstance(saved, Mapping)
+                    or saved.get("kind") != LegacyAuth._TOKEN_KIND
+                    or not saved.get("ssecurity")
+                    or not saved.get("service_token")
+                ):
+                    self._no_dedicated_token = True
+                    return None
+                auth = LegacyAuth(self._endpoints(), store)
+                auth._token = dict(saved)
+                auth._loaded = True
+                self._auth = auth
+                self._api = LegacyApi(auth)
+                return self._api
+            self._no_dedicated_token = True
+            return None
 
     async def async_get_api(self) -> LegacyApi | None:
         """Return active RC4 ``LegacyApi`` from main runtime account or dedicated video store."""
@@ -661,16 +682,14 @@ class XiaomiVideoAuth:
         return {"ok": True, "status": "confirmed", **(await self.async_status())}
 
     async def _cancel_and_await_background_tasks(self) -> None:
-        pending: list[asyncio.Task[Any]] = []
-        for task in (*self._still_inflight.values(), *self._wake_tasks):
+        pending: list[asyncio.Task[Any]] = list(self._still.drain_tasks())
+        for task in self._wake_tasks:
             if not task.done():
                 task.cancel()
             pending.append(task)
-        self._still_inflight.clear()
         self._wake_tasks.clear()
-        self._still_cache.clear()
-        self._still_cache_bytes = 0
-        self._still_gen.clear()
+        self._still.clear_entries()
+        self._still.gen.clear()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
@@ -702,30 +721,10 @@ class XiaomiVideoAuth:
         self._no_dedicated_token = False
 
     def _prune_still_cache(self, now: float) -> None:
-        for did, (val, ts) in list(self._still_cache.items()):
-            ttl = _EVENT_STILL_TTL_S if val is not None else _EVENT_STILL_NEG_TTL_S
-            if (now - ts) >= ttl:
-                self._still_cache.pop(did, None)
-                if val is not None:
-                    self._still_cache_bytes = max(0, self._still_cache_bytes - len(val))
+        self._still.prune(now)
 
     def _cache_still(self, did: str, data: bytes | None, now: float) -> None:
-        self._prune_still_cache(now)
-        prev = self._still_cache.pop(did, None)
-        if prev is not None and prev[0] is not None:
-            self._still_cache_bytes = max(0, self._still_cache_bytes - len(prev[0]))
-        if data is not None and len(data) > _EVENT_STILL_MAX_BYTES:
-            return
-        data_len = len(data) if data is not None else 0
-        while self._still_cache and (
-            len(self._still_cache) >= _EVENT_STILL_MAX_ENTRIES
-            or (data_len > 0 and self._still_cache_bytes + data_len > _EVENT_STILL_MAX_BYTES)
-        ):
-            _, (evicted, _) = self._still_cache.popitem(last=False)
-            if evicted is not None:
-                self._still_cache_bytes = max(0, self._still_cache_bytes - len(evicted))
-        self._still_cache[did] = (data, now)
-        self._still_cache_bytes += data_len
+        self._still.put(did, data, now)
 
     def _cache_still_if_current(
         self,
@@ -734,23 +733,15 @@ class XiaomiVideoAuth:
         now: float,
         gen: int | None,
     ) -> None:
-        if gen is not None and self._still_gen.get(did, 0) != gen:
+        if not self._still.is_gen_current(did, gen):
             return
-        self._cache_still(did, data, now)
+        self._still.put(did, data, now)
 
     def invalidate_still(self, did: str) -> None:
-        self._still_gen[did] = self._still_gen.get(did, 0) + 1
-        popped = self._still_cache.pop(did, None)
-        if popped is not None and popped[0] is not None:
-            self._still_cache_bytes = max(0, self._still_cache_bytes - len(popped[0]))
-        self._still_inflight.pop(did, None)
+        self._still.invalidate(did, cancel_inflight=False)
 
     def clear_still_cache(self) -> None:
-        for did in set(self._still_gen) | set(self._still_cache) | set(self._still_inflight):
-            self._still_gen[did] = self._still_gen.get(did, 0) + 1
-        self._still_cache.clear()
-        self._still_cache_bytes = 0
-        self._still_inflight.clear()
+        self._still.clear()
 
     async def _post_plain(
         self,
@@ -943,23 +934,16 @@ class XiaomiVideoAuth:
         if force:
             self.invalidate_still(did_s)
         else:
-            now = time.monotonic()
-            self._prune_still_cache(now)
-            cached = self._still_cache.get(did_s)
-            if cached is not None:
-                self._still_cache.move_to_end(did_s)
-                return cached[0]
+            hit, cached_val = self._still.get(did_s, time.monotonic())
+            if hit:
+                return cached_val
         inflight = self._still_inflight.get(did_s)
         if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
-        gen = self._still_gen.get(did_s, 0)
+        gen = self._still.current_gen(did_s)
         task = asyncio.create_task(self._async_fetch_cloud_event_still(did_s, model, gen=gen))
-        self._still_inflight[did_s] = task
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if self._still_inflight.get(did_s) is task:
-                self._still_inflight.pop(did_s, None)
+        self._still.track_task(did_s, task)
+        return await asyncio.shield(task)
 
     async def _async_fetch_cloud_event_still(
         self,

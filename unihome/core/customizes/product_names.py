@@ -14,6 +14,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from unihome.core.spec_store import is_rodata_available
+
 _LOG = logging.getLogger(__name__)
 
 PRODUCT_NAMES_FILE = Path(__file__).with_name("data") / "product_names.json.gz"
@@ -151,6 +153,7 @@ def _use_rodata_product_names() -> bool:
     return (
         PRODUCT_NAMES_FILE == _DEFAULT_PRODUCT_NAMES_FILE
         and _load_product_names_cached.cache_info().currsize == 0
+        and is_rodata_available()
     )
 
 

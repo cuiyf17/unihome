@@ -39,7 +39,14 @@ from unihome.net.backoff import Backoff, after_session, extended_delay, stable_a
 from unihome.net.engine import cancel_tasks
 from unihome.net.jsonwire import dumps_bytes, loads_object
 from unihome.net.mqtt import MqttError
-from unihome.transports._common import is_presence_model, is_strict_int, mark_connected, mark_error, normalize_excluded
+from unihome.transports._common import (
+    is_sleepy_mesh_model,
+    is_strict_int,
+    mark_connected,
+    mark_error,
+    normalize_excluded,
+    should_emit_prop,
+)
 from unihome.transports.base import (
     AmbiguousTransportError,
     NotSupported,
@@ -81,34 +88,6 @@ _MAINS_MESH_SENSOR_MODELS = frozenset({
     "090615.sensor_occupy.xw",
     "rhj.sensor_occupy.l730a",
 })
-_MAINS_MESH_MODEL_TOKENS = (
-    "light",
-    "bulb",
-    "lamp",
-    "ceiling",
-    "curtain",
-    "cover",
-    "blind",
-    "aircondition",
-    "thermostat",
-    "heater",
-    "climate",
-    "plug",
-    "outlet",
-    "relay",
-    "switch",
-)
-_SLEEPY_MESH_MODEL_TOKENS = (
-    ".remote.",
-    ".button.",
-    ".knob.",
-    ".sensor",
-    ".magnet.",
-    ".motion.",
-    ".lock.",
-    "wireless_switch",
-    "door_lock",
-)
 _GROUP_FALLBACK_CODES = frozenset({
     CODE_MESH_OFFLINE,
     -704030013,
@@ -1164,10 +1143,14 @@ class MqttBridge:
             dedup_scalar
             and from_push
             and pv.code == 0
-            and not is_presence_model(dev.model if dev is not None else None)
-            and (isinstance(pv.value, (bool, int, float, str)) or pv.value is None)
-            and not self._prop_diff.check_and_update_py(
-                pv.key.did, pv.key.siid, pv.key.piid, pv.value
+            and not should_emit_prop(
+                self._prop_diff,
+                pv.key.did,
+                pv.key.siid,
+                pv.key.piid,
+                pv.value,
+                model=dev.model if dev is not None else None,
+                allow_none=True,
             )
         ):
             return
@@ -1290,9 +1273,11 @@ class GatewayRootTransport(Transport):
                 if self._ping_cb_count == before:
                     self._on_ping_rtt(rtt2)
 
-    async def ping(self, timeout: float = 5.0) -> float:
-        """Measure MQTT broker link RTT via PINGREQ/PINGRESP."""
+    async def ping(self, did: str | None = None, *, timeout: float = 5.0) -> float:
+        """Measure MQTT broker link RTT via PINGREQ/PINGRESP (optionally verifying *did* reachability)."""
         self._require_connected()
+        if did is not None and not self.can_reach(did):
+            raise NotSupported(f"gateway_root cannot reach {did}")
         fn = getattr(getattr(self.bridge, "client", None), "ping", None)
         if callable(fn):
             before = self._ping_cb_count
@@ -1837,12 +1822,7 @@ class GatewayRootTransport(Transport):
         extra = getattr(dev, "extra", None)
         if isinstance(extra, Mapping) and (extra.get("sleepy") or extra.get("battery_powered") or extra.get("passive")):
             return False
-        m = (dev.model or "").strip().lower()
-        if m in _MAINS_MESH_SENSOR_MODELS:
-            return True
-        if m and any(tok in m for tok in _SLEEPY_MESH_MODEL_TOKENS) and not any(tok in m for tok in _MAINS_MESH_MODEL_TOKENS):
-            return False
-        return True
+        return not is_sleepy_mesh_model(dev.model)
 
     def _is_push_only_read(self, did: str) -> bool:
         return (

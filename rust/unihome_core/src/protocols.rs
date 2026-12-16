@@ -1,4 +1,5 @@
-use mesh_core::crypto::rc4_drop as rust_rc4_drop;
+use crate::py_util::{dict_set, maybe_allow_threads, GIL_RELEASE_MIN_BYTES};
+use mesh_core::crypto::{rc4_drop as rust_rc4_drop, Rc4Keystream};
 use protocols_core::upnp_igd::{
     discover_igd_ssdp as rust_discover_igd_ssdp,
     fetch_igd_description as rust_fetch_igd_description,
@@ -11,19 +12,7 @@ use protocols_core::{
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
-
-const GIL_RELEASE_MIN_BYTES: usize = 4096;
-
-macro_rules! maybe_allow_threads {
-    ($py:expr, $len:expr, $body:expr) => {
-        if $len >= GIL_RELEASE_MIN_BYTES {
-            $py.allow_threads(|| $body)
-        } else {
-            $body
-        }
-    };
-}
+use pyo3::types::{PyBytes, PyDict, PyList};
 
 #[pyclass]
 pub struct MiioCrypto {
@@ -49,9 +38,16 @@ impl MiioCrypto {
         Ok(PyBytes::new_bound(py, &out))
     }
 
-    pub fn pack<'py>(&self, py: Python<'py>, did: u64, stamp: u32, plaintext: &[u8]) -> Bound<'py, PyBytes> {
-        let out = maybe_allow_threads!(py, plaintext.len(), self.inner.pack(did, stamp, plaintext));
-        PyBytes::new_bound(py, &out)
+    pub fn pack<'py>(
+        &self,
+        py: Python<'py>,
+        did: u64,
+        stamp: u32,
+        plaintext: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let out = maybe_allow_threads!(py, plaintext.len(), self.inner.pack(did, stamp, plaintext))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &out))
     }
 
     pub fn unpack<'py>(&self, py: Python<'py>, frame: &[u8]) -> PyResult<(u64, u32, Bound<'py, PyBytes>)> {
@@ -63,57 +59,131 @@ impl MiioCrypto {
 
 #[pyclass]
 pub struct Rc4Cipher {
-    s: [u8; 256],
-    i: u8,
-    j: u8,
+    key: Vec<u8>,
+    offset: usize,
+    ks: Rc4Keystream,
 }
 
 #[pymethods]
 impl Rc4Cipher {
     #[new]
     pub fn new(key: &[u8]) -> PyResult<Self> {
-        if key.is_empty() {
-            return Err(PyValueError::new_err("empty RC4 key"));
-        }
-        let mut s = [0u8; 256];
-        for (idx, slot) in s.iter_mut().enumerate() {
-            *slot = idx as u8;
-        }
-        let mut j: u8 = 0;
-        for idx in 0..256 {
-            j = j.wrapping_add(s[idx]).wrapping_add(key[idx % key.len()]);
-            s.swap(idx, j as usize);
-        }
-        Ok(Self { s, i: 0, j: 0 })
+        let ks = Rc4Keystream::new(key, 0)
+            .ok_or_else(|| PyValueError::new_err("empty RC4 key"))?;
+        Ok(Self {
+            key: key.to_vec(),
+            offset: 0,
+            ks,
+        })
     }
 
-    pub fn drop(&mut self, n: usize) {
-        for _ in 0..n {
-            self.i = self.i.wrapping_add(1);
-            self.j = self.j.wrapping_add(self.s[self.i as usize]);
-            self.s.swap(self.i as usize, self.j as usize);
+    pub fn drop(&mut self, py: Python<'_>, n: usize) -> PyResult<()> {
+        if n == 0 {
+            return Ok(());
         }
+        let next_off = self
+            .offset
+            .checked_add(n)
+            .ok_or_else(|| PyValueError::new_err("RC4 keystream offset overflow"))?;
+        let key = &self.key;
+        let ks = maybe_allow_threads!(py, n, Rc4Keystream::new(key, next_off))
+            .ok_or_else(|| PyValueError::new_err("empty RC4 key"))?;
+        self.offset = next_off;
+        self.ks = ks;
+        Ok(())
     }
 
-    pub fn crypt<'py>(&mut self, py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
-        let mut s = self.s;
-        let mut i = self.i;
-        let mut j = self.j;
-        let (out, next_s, next_i, next_j) = maybe_allow_threads!(py, data.len(), {
-            let mut out = Vec::with_capacity(data.len());
-            for &b in data {
-                i = i.wrapping_add(1);
-                j = j.wrapping_add(s[i as usize]);
-                s.swap(i as usize, j as usize);
-                let k = s[(s[i as usize].wrapping_add(s[j as usize])) as usize];
-                out.push(b ^ k);
-            }
-            (out, s, i, j)
+    pub fn crypt<'py>(&mut self, py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let next_off = self
+            .offset
+            .checked_add(data.len())
+            .ok_or_else(|| PyValueError::new_err("RC4 keystream offset overflow"))?;
+        let ks_cur = self.ks;
+        let key = &self.key;
+        let (out, next_ks) = maybe_allow_threads!(py, data.len(), {
+            let out = ks_cur.apply(data);
+            let next_ks = Rc4Keystream::new(key, next_off);
+            (out, next_ks)
         });
-        self.s = next_s;
-        self.i = next_i;
-        self.j = next_j;
-        PyBytes::new_bound(py, &out)
+        let next_ks = next_ks.ok_or_else(|| PyValueError::new_err("empty RC4 key"))?;
+        self.offset = next_off;
+        self.ks = next_ks;
+        Ok(PyBytes::new_bound(py, &out))
+    }
+}
+
+#[pyclass(name = "TuyaStreamCodec")]
+pub struct PyTuyaStreamCodec {
+    inner: tuya::TuyaStreamCodec,
+}
+
+#[pymethods]
+impl PyTuyaStreamCodec {
+    #[new]
+    #[pyo3(signature = (max_frame = 65536))]
+    pub fn new(max_frame: usize) -> Self {
+        Self {
+            inner: tuya::TuyaStreamCodec::new(max_frame),
+        }
+    }
+
+    pub fn feed_bytes<'py>(
+        &mut self,
+        py: Python<'py>,
+        chunk: &[u8],
+    ) -> PyResult<Bound<'py, PyList>> {
+        let frames = maybe_allow_threads!(py, chunk.len(), self.inner.feed_bytes(chunk))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let out = PyList::empty_bound(py);
+        for f in frames {
+            out.append((f.prefix, f.seqno, f.cmd, PyBytes::new_bound(py, &f.raw)))?;
+        }
+        Ok(out)
+    }
+
+    #[staticmethod]
+    pub fn build_55aa_crc<'py>(
+        py: Python<'py>,
+        seqno: u32,
+        cmd: u32,
+        body: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let out = tuya::TuyaStreamCodec::build_55aa_crc(seqno, cmd, body)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &out))
+    }
+
+    #[staticmethod]
+    pub fn build_55aa_hmac<'py>(
+        py: Python<'py>,
+        seqno: u32,
+        cmd: u32,
+        body: &[u8],
+        hmac_key: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let out = tuya::TuyaStreamCodec::build_55aa_hmac(seqno, cmd, body, hmac_key)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &out))
+    }
+
+    #[staticmethod]
+    pub fn build_6699_gcm<'py>(
+        py: Python<'py>,
+        seqno: u32,
+        cmd: u32,
+        iv12: &[u8],
+        plain_body: &[u8],
+        session_key: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let iv: &[u8; 12] = iv12
+            .try_into()
+            .map_err(|_| PyValueError::new_err("iv12 must be 12 bytes"))?;
+        let key: &[u8; 16] = session_key
+            .try_into()
+            .map_err(|_| PyValueError::new_err("session_key must be 16 bytes"))?;
+        let out = tuya::TuyaStreamCodec::build_6699_gcm(seqno, cmd, iv, plain_body, key)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new_bound(py, &out))
     }
 }
 
@@ -590,13 +660,13 @@ pub fn upnp_igd_fetch_description<'py>(
         .allow_threads(|| rust_fetch_igd_description(location_url, timeout_ms))
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     let d = PyDict::new_bound(py);
-    d.set_item("friendly_name", desc.friendly_name)?;
-    d.set_item("manufacturer", desc.manufacturer)?;
-    d.set_item("model_name", desc.model_name)?;
-    d.set_item("udn", desc.udn)?;
-    d.set_item("wan_conn_service_type", desc.wan_conn_service_type)?;
-    d.set_item("wan_conn_control_url", desc.wan_conn_control_url)?;
-    d.set_item("wan_cfg_control_url", desc.wan_cfg_control_url)?;
+    dict_set!(py, d, "friendly_name", desc.friendly_name);
+    dict_set!(py, d, "manufacturer", desc.manufacturer);
+    dict_set!(py, d, "model_name", desc.model_name);
+    dict_set!(py, d, "udn", desc.udn);
+    dict_set!(py, d, "wan_conn_service_type", desc.wan_conn_service_type);
+    dict_set!(py, d, "wan_conn_control_url", desc.wan_conn_control_url);
+    dict_set!(py, d, "wan_cfg_control_url", desc.wan_cfg_control_url);
     Ok(d)
 }
 
@@ -620,14 +690,14 @@ pub fn upnp_igd_poll_status<'py>(
         })
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     let d = PyDict::new_bound(py);
-    d.set_item("connected", st.connected)?;
-    d.set_item("connection_status", st.connection_status)?;
-    d.set_item("last_connection_error", st.last_connection_error)?;
-    d.set_item("uptime_s", st.uptime_s)?;
-    d.set_item("external_ip", st.external_ip)?;
-    d.set_item("physical_link_status", st.physical_link_status)?;
-    d.set_item("bytes_received", st.bytes_received)?;
-    d.set_item("bytes_sent", st.bytes_sent)?;
+    dict_set!(py, d, "connected", st.connected);
+    dict_set!(py, d, "connection_status", st.connection_status);
+    dict_set!(py, d, "last_connection_error", st.last_connection_error);
+    dict_set!(py, d, "uptime_s", st.uptime_s);
+    dict_set!(py, d, "external_ip", st.external_ip);
+    dict_set!(py, d, "physical_link_status", st.physical_link_status);
+    dict_set!(py, d, "bytes_received", st.bytes_received);
+    dict_set!(py, d, "bytes_sent", st.bytes_sent);
     Ok(d)
 }
 
@@ -641,6 +711,7 @@ pub fn miwifi_fetch_init_info(py: Python<'_>, host: &str, timeout_ms: u64) -> Py
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MiioCrypto>()?;
     m.add_class::<Rc4Cipher>()?;
+    m.add_class::<PyTuyaStreamCodec>()?;
     m.add_function(wrap_pyfunction!(rc4_drop, m)?)?;
     m.add_function(wrap_pyfunction!(rc4_sign_nonce, m)?)?;
     m.add_function(wrap_pyfunction!(rc4_signature, m)?)?;

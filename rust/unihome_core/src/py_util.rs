@@ -1,0 +1,178 @@
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString, PyTuple};
+use serde_json::{Map, Number, Value};
+
+pub const GIL_RELEASE_MIN_BYTES: usize = 4096;
+
+macro_rules! maybe_allow_threads {
+    ($py:expr, $len:expr, $body:expr) => {
+        if $len >= $crate::py_util::GIL_RELEASE_MIN_BYTES {
+            $py.allow_threads(|| $body)
+        } else {
+            $body
+        }
+    };
+}
+
+macro_rules! dict_set {
+    ($py:expr, $dict:expr, $key:literal, $val:expr) => {
+        $dict.set_item(::pyo3::intern!($py, $key), $val)?
+    };
+}
+
+macro_rules! dict_get_opt {
+    ($py:expr, $dict:expr, $key:literal) => {
+        $crate::py_util::opt_item($dict, ::pyo3::intern!($py, $key))?
+    };
+}
+
+pub(crate) use dict_get_opt;
+pub(crate) use dict_set;
+pub(crate) use maybe_allow_threads;
+
+#[inline]
+pub fn opt_item<'py, T: FromPyObject<'py>>(
+    d: &Bound<'py, PyDict>,
+    key: &Bound<'py, PyString>,
+) -> PyResult<Option<T>> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => Ok(Some(v.extract::<T>()?)),
+        _ => Ok(None),
+    }
+}
+
+pub fn serde_val_to_py(py: Python<'_>, val: &Value) -> PyResult<PyObject> {
+    Ok(match val {
+        Value::Null => py.None(),
+        Value::Bool(b) => b.into_py(py),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.into_py(py)
+            } else if let Some(u) = n.as_u64() {
+                u.into_py(py)
+            } else if let Some(f) = n.as_f64() {
+                f.into_py(py)
+            } else {
+                py.None()
+            }
+        }
+        Value::String(s) => s.into_py(py),
+        Value::Array(arr) => {
+            let lst = PyList::empty_bound(py);
+            for item in arr {
+                lst.append(serde_val_to_py(py, item)?)?;
+            }
+            lst.into_py(py)
+        }
+        Value::Object(map) => serde_map_to_py_dict(py, map)?.into_py(py),
+    })
+}
+
+pub fn serde_map_to_py_dict<'py>(
+    py: Python<'py>,
+    map: &Map<String, Value>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    for (k, v) in map {
+        d.set_item(k, serde_val_to_py(py, v)?)?;
+    }
+    Ok(d)
+}
+
+#[allow(dead_code)]
+pub fn py_any_to_serde_val(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
+    if depth > 64 {
+        return Err(PyValueError::new_err("Python value nested too deeply"));
+    }
+    if obj.is_none() {
+        return Ok(Value::Null);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(Value::Bool(obj.extract::<bool>()?));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        if let Ok(iv) = obj.extract::<i64>() {
+            return Ok(Value::Number(Number::from(iv)));
+        }
+        if let Ok(uv) = obj.extract::<u64>() {
+            return Ok(Value::Number(Number::from(uv)));
+        }
+        let s = obj.str()?.to_str()?.to_owned();
+        return Ok(Value::String(s));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        let fv = obj.extract::<f64>()?;
+        return match Number::from_f64(fv) {
+            Some(n) => Ok(Value::Number(n)),
+            None => Err(PyValueError::new_err("non-finite float is not valid JSON")),
+        };
+    }
+    if obj.is_instance_of::<PyString>() {
+        let s = obj.downcast::<PyString>()?.to_str()?.to_owned();
+        return Ok(Value::String(s));
+    }
+    if obj.is_instance_of::<PyDict>() {
+        let dct = obj.downcast::<PyDict>()?;
+        return Ok(Value::Object(py_dict_to_serde_map(dct, depth + 1)?));
+    }
+    if obj.is_instance_of::<PyList>() {
+        let lst = obj.downcast::<PyList>()?;
+        let mut out = Vec::with_capacity(lst.len());
+        for item in lst.iter() {
+            out.push(py_any_to_serde_val(&item, depth + 1)?);
+        }
+        return Ok(Value::Array(out));
+    }
+    if obj.is_instance_of::<PyTuple>() {
+        let tup = obj.downcast::<PyTuple>()?;
+        let mut out = Vec::with_capacity(tup.len());
+        for item in tup.iter() {
+            out.push(py_any_to_serde_val(&item, depth + 1)?);
+        }
+        return Ok(Value::Array(out));
+    }
+    if let Ok(mapping) = obj.downcast::<PyMapping>() {
+        let items = mapping.items()?;
+        let mut out = Map::with_capacity(items.len()?);
+        for item in items.iter()? {
+            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
+            let ks = if k.is_instance_of::<PyString>() {
+                k.downcast::<PyString>()?.to_str()?.to_owned()
+            } else {
+                k.str()?.to_str()?.to_owned()
+            };
+            out.insert(ks, py_any_to_serde_val(&v, depth + 1)?);
+        }
+        return Ok(Value::Object(out));
+    }
+    if let Ok(seq) = obj.downcast::<PySequence>() {
+        if let Ok(len) = seq.len() {
+            let mut out = Vec::with_capacity(len);
+            for idx in 0..len {
+                let item = seq.get_item(idx)?;
+                out.push(py_any_to_serde_val(&item, depth + 1)?);
+            }
+            return Ok(Value::Array(out));
+        }
+    }
+    let s = obj.str()?.to_str()?.to_owned();
+    Ok(Value::String(s))
+}
+
+#[allow(dead_code)]
+pub fn py_dict_to_serde_map(dct: &Bound<'_, PyDict>, depth: usize) -> PyResult<Map<String, Value>> {
+    if depth > 64 {
+        return Err(PyValueError::new_err("Python dict nested too deeply"));
+    }
+    let mut out = Map::with_capacity(dct.len());
+    for (k, v) in dct.iter() {
+        let ks = if k.is_instance_of::<PyString>() {
+            k.downcast::<PyString>()?.to_str()?.to_owned()
+        } else {
+            k.str()?.to_str()?.to_owned()
+        };
+        out.insert(ks, py_any_to_serde_val(&v, depth + 1)?);
+    }
+    Ok(out)
+}

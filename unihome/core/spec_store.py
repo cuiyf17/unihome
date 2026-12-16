@@ -227,6 +227,14 @@ def get_spec_store() -> SpecStore:
     return _DEFAULT_STORE
 
 
+def is_rodata_available() -> bool:
+    """Return True when the native ``.rodata`` ``UHCB`` catalog archive is loaded."""
+    try:
+        return bool(get_spec_store().available)
+    except Exception:
+        return False
+
+
 def clear_cache() -> None:
     """Clear the Rust-side 32-entry LRU decompressed cache."""
     if _DEFAULT_STORE is not None:
@@ -245,5 +253,6 @@ __all__ = [
     "clear_cache",
     "get_catalog_engine",
     "get_spec_store",
+    "is_rodata_available",
     "trim_caches",
 ]

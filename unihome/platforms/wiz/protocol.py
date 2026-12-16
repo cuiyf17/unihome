@@ -13,6 +13,7 @@ from unihome.platforms._lan_common import (
     SimpleDatagramProtocol,
     build_discovery_targets,
     norm_mac_compact,
+    opt_int,
 )
 
 DEFAULT_PORT = 38899
@@ -46,12 +47,7 @@ _DiscoveryProtocol = SimpleDatagramProtocol
 
 
 def _opt_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    return opt_int(value, allow_bool=False, round_float=False)
 
 
 def build_request(

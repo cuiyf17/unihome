@@ -10,7 +10,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from .._util import norm_mac_colon
+from .._util import ha_config_dir, norm_mac_colon, safe_int as _safe_int
 from ._common import read_json_file
 
 _DEFAULT_HOMEBRIDGE_PERSIST = Path.home() / ".homebridge" / "persist"
@@ -20,14 +20,9 @@ def resolve_config_dir(hass: Any = None, config_dir: str | Path | None = None) -
     """Resolve Home Assistant configuration directory dynamically."""
     if config_dir is not None:
         return Path(config_dir).expanduser().resolve()
-    cfg = getattr(hass, "config", None)
-    path_fn = getattr(cfg, "path", None)
-    if callable(path_fn):
-        with suppress(Exception):
-            return Path(path_fn()).expanduser().resolve()
-    cfg_dir = getattr(cfg, "config_dir", None)
-    if isinstance(cfg_dir, (str, Path)) and str(cfg_dir).strip():
-        return Path(cfg_dir).expanduser().resolve()
+    resolved = ha_config_dir(hass)
+    if resolved is not None:
+        return resolved.expanduser().resolve()
     return (Path.home() / ".homeassistant").resolve()
 
 
@@ -40,15 +35,6 @@ def resolve_storage_dir(hass: Any = None, config_dir: str | Path | None = None) 
             with suppress(Exception):
                 return Path(path_fn(".storage")).expanduser().resolve()
     return resolve_config_dir(hass, config_dir) / ".storage"
-
-
-def _safe_int(val: Any, default: int) -> int:
-    if isinstance(val, bool):
-        return default
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return default
 
 
 def _strip_ha_storage_wrapper(raw: Mapping[str, Any]) -> dict[str, Any]:

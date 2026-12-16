@@ -1,3 +1,4 @@
+use crate::py_util::{dict_set, maybe_allow_threads};
 use mesh_core::crypto::{
     aes128_ccm_decrypt, aes128_ccm_encrypt, aes128_cmac, aes128_ecb_encrypt,
     aes128_ecb_encrypt_raw, ccm_keystream_xor, derive_beacon_key, derive_identity_key, mesh_k1,
@@ -9,10 +10,12 @@ use mesh_core::esphome::{
 };
 use mesh_core::hci_tap::{
     parse_ble_ad_ltv as rust_parse_ble_ad_ltv,
+    parse_hci_le_adv_reports as rust_parse_hci_le_adv_reports,
     HciTapDecoder as InnerHciTapDecoder, ParsedHciAdv,
 };
+use mesh_core::macos_ble::MacosBleScanner as InnerMacosBleScanner;
 use mesh_core::mesh_pdu::{
-    decrypt_access_payload_with_cipher as rust_decrypt_access_with_cipher,
+    build_device_nonce, decrypt_access_payload_with_cipher as rust_decrypt_access_with_cipher,
     decrypt_network_pdu as rust_decrypt_network_pdu,
     encrypt_access_payload_with_cipher as rust_encrypt_access_with_cipher,
     encrypt_network_pdu as rust_encrypt_network_pdu, MeshKeySet,
@@ -24,15 +27,16 @@ use mesh_core::mibeacon::{
     parse_mibeacon_objects as rust_parse_objs, parse_mibeacon_objects_ref, parse_mibeacon_ref,
     u64_to_mac_le,
 };
-use mesh_core::macos_ble::MacosBleScanner as InnerMacosBleScanner;
 use mesh_core::BleMeshEngine as InnerBleEngine;
+use mesh_proto::runtime_core::{
+    MeshRuntimeCore as InnerMeshRuntimeCore, MutationValue, NativeMutation,
+};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, VecDeque};
 
-const GIL_RELEASE_MIN_BYTES: usize = 4096;
 const REBOOT_SILENCE_MS: u64 = 600_000;
 const U32_HALF: u32 = 0x7FFF_FFFF;
 
@@ -155,6 +159,8 @@ impl CachedBleKey {
 pub struct BleMeshEngine {
     inner: InnerBleEngine,
     mibeacon_keys: FxHashMap<u64, CachedBleKey>,
+    tracked_set: FxHashSet<u64>,
+    tracked_enabled: bool,
 }
 
 #[pymethods]
@@ -165,7 +171,78 @@ impl BleMeshEngine {
         Self {
             inner: InnerBleEngine::new(capacity),
             mibeacon_keys: FxHashMap::default(),
+            tracked_set: FxHashSet::default(),
+            tracked_enabled: false,
         }
+    }
+
+    pub fn set_tracked_macs(&mut self, macs: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.tracked_set.clear();
+        if let Ok(len) = macs.len() {
+            self.tracked_set.reserve(len);
+        }
+        for item in macs.iter()? {
+            let m = item?.extract::<u64>()?;
+            if m != 0 {
+                self.tracked_set.insert(m);
+            }
+        }
+        self.tracked_enabled = true;
+        Ok(())
+    }
+
+    pub fn add_tracked_mac(&mut self, mac: u64) {
+        self.tracked_enabled = true;
+        if mac != 0 {
+            self.tracked_set.insert(mac);
+        }
+    }
+
+    pub fn remove_tracked_mac(&mut self, mac: u64) -> bool {
+        self.tracked_set.remove(&mac)
+    }
+
+    pub fn clear_tracked_macs(&mut self) {
+        self.tracked_set.clear();
+        self.tracked_enabled = false;
+    }
+
+    pub fn tracked_macs_len(&self) -> usize {
+        self.tracked_set.len()
+    }
+
+    #[pyo3(signature = (payload, relevant_only = false))]
+    pub fn decode_esphome_raw_advs<'py>(
+        &self,
+        py: Python<'py>,
+        payload: &[u8],
+        relevant_only: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty_bound(py);
+        if !self.tracked_enabled || self.tracked_set.is_empty() {
+            return decode_esphome_advs_into_list(py, payload, relevant_only, None, &out).map(|_| out);
+        }
+        let tracked = &self.tracked_set;
+        let kept = maybe_allow_threads!(py, payload.len(), {
+            let mut items = Vec::new();
+            for_each_esphome_raw_adv(payload, false, |adv| {
+                let keep = tracked.contains(&adv.address)
+                    || (!relevant_only || (!adv.data.is_empty() && rust_has_rel(adv.data)));
+                if keep {
+                    items.push(adv);
+                }
+            });
+            items
+        });
+        for adv in kept {
+            out.append((
+                adv.address,
+                adv.rssi,
+                adv.address_type,
+                PyBytes::new_bound(py, adv.data),
+            ))?;
+        }
+        Ok(out)
     }
 
     pub fn pin_device(&mut self, mac: u64) {
@@ -380,36 +457,38 @@ impl BleMeshEngine {
         ciphertext: &[u8],
         tag: &[u8],
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let out = if ciphertext.len() >= GIL_RELEASE_MIN_BYTES {
-            py.allow_threads(|| self.inner.decrypt_mibeacon_v4(key, nonce, aad, ciphertext, tag))
-        } else {
+        let out = maybe_allow_threads!(
+            py,
+            ciphertext.len(),
             self.inner.decrypt_mibeacon_v4(key, nonce, aad, ciphertext, tag)
-        };
+        );
         Ok(out.map(|b| PyBytes::new_bound(py, &b)))
     }
 
     pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = self.inner.stats();
         let d = PyDict::new_bound(py);
-        d.set_item("total_packets", st.total_packets)?;
-        d.set_item("duplicate_packets", st.duplicate_packets)?;
-        d.set_item("unique_packets", st.unique_packets)?;
-        d.set_item("tracked_devices", st.tracked_devices)?;
-        d.set_item("capacity", st.capacity)?;
-        d.set_item("pinned_devices", st.pinned_devices)?;
-        d.set_item("evicted_devices", st.evicted_devices)?;
+        dict_set!(py, d, "total_packets", st.total_packets);
+        dict_set!(py, d, "duplicate_packets", st.duplicate_packets);
+        dict_set!(py, d, "unique_packets", st.unique_packets);
+        dict_set!(py, d, "tracked_devices", st.tracked_devices);
+        dict_set!(py, d, "capacity", st.capacity);
+        dict_set!(py, d, "pinned_devices", st.pinned_devices);
+        dict_set!(py, d, "evicted_devices", st.evicted_devices);
         let rate = if st.total_packets > 0 {
             ((st.duplicate_packets as f64) * 1000.0 / (st.total_packets as f64)).round() / 10.0
         } else {
             0.0
         };
-        d.set_item("duplicate_intercept_rate_pct", rate)?;
+        dict_set!(py, d, "duplicate_intercept_rate_pct", rate);
         Ok(d)
     }
 
     pub fn reset(&mut self) {
         self.inner.reset();
         self.mibeacon_keys.clear();
+        self.tracked_set.clear();
+        self.tracked_enabled = false;
     }
 }
 
@@ -444,19 +523,13 @@ pub fn parse_and_decrypt_mibeacon<'py>(
     bindkey: &[u8],
     fallback_mac: Option<&str>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let (frame, plain, cnt) = if raw.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| -> Result<_, String> {
-            let f = parse_mibeacon(raw, fallback_mac).map_err(|e| e.to_string())?;
-            let (p, c) = decrypt_mibeacon_frame(&f, bindkey).map_err(|e| e.to_string())?;
-            Ok((f, p, c))
-        })
-    } else {
+    let (frame, plain, cnt) = maybe_allow_threads!(py, raw.len(), {
         (|| -> Result<_, String> {
             let f = parse_mibeacon(raw, fallback_mac).map_err(|e| e.to_string())?;
             let (p, c) = decrypt_mibeacon_frame(&f, bindkey).map_err(|e| e.to_string())?;
             Ok((f, p, c))
         })()
-    }
+    })
     .map_err(PyValueError::new_err)?;
     let elems: [PyObject; 14] = [
         frame.version.into_py(py),
@@ -492,11 +565,7 @@ pub fn decrypt_mibeacon_v2_ctr<'py>(
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
     let n13: &[u8; 13] = nonce13.try_into().unwrap();
-    let plain = if data.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| ccm_keystream_xor(key16, n13, data))
-    } else {
-        ccm_keystream_xor(key16, n13, data)
-    };
+    let plain = maybe_allow_threads!(py, data.len(), ccm_keystream_xor(key16, n13, data));
     Ok(PyBytes::new_bound(py, &plain))
 }
 
@@ -520,16 +589,132 @@ pub fn has_relevant_ble_ad(raw: &[u8]) -> bool {
     rust_has_rel(raw)
 }
 
-fn extract_tracked_u64s(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+enum TrackedFilter {
+    Small(Vec<u64>),
+    Set(FxHashSet<u64>),
+}
+
+impl TrackedFilter {
+    #[inline]
+    fn contains(&self, addr: u64) -> bool {
+        match self {
+            Self::Small(v) => v.contains(&addr),
+            Self::Set(s) => s.contains(&addr),
+        }
+    }
+}
+
+fn extract_tracked_filter(obj: &Bound<'_, PyAny>) -> PyResult<Option<TrackedFilter>> {
+    let hint = obj.len().unwrap_or(0);
+    if hint > 16 {
+        let mut set = FxHashSet::with_capacity_and_hasher(hint, Default::default());
+        for item in obj.iter()? {
+            set.insert(item?.extract::<u64>()?);
+        }
+        return Ok(if set.is_empty() { None } else { Some(TrackedFilter::Set(set)) });
+    }
     if let Ok(v) = obj.extract::<Vec<u64>>() {
-        return Ok(v);
+        return Ok(if v.is_empty() {
+            None
+        } else if v.len() > 16 {
+            Some(TrackedFilter::Set(v.into_iter().collect()))
+        } else {
+            Some(TrackedFilter::Small(v))
+        });
     }
-    let iter = obj.iter()?;
-    let mut out = Vec::with_capacity(obj.len().unwrap_or(0));
-    for item in iter {
-        out.push(item?.extract::<u64>()?);
+    let mut vec = Vec::with_capacity(hint);
+    for item in obj.iter()? {
+        vec.push(item?.extract::<u64>()?);
     }
-    Ok(out)
+    Ok(if vec.is_empty() {
+        None
+    } else if vec.len() > 16 {
+        Some(TrackedFilter::Set(vec.into_iter().collect()))
+    } else {
+        Some(TrackedFilter::Small(vec))
+    })
+}
+
+fn decode_esphome_advs_into_list<'py>(
+    py: Python<'py>,
+    payload: &[u8],
+    relevant_only: bool,
+    tracked: Option<&TrackedFilter>,
+    out: &Bound<'py, PyList>,
+) -> PyResult<()> {
+    match tracked {
+        None => {
+            if payload.len() >= crate::py_util::GIL_RELEASE_MIN_BYTES {
+                let items = py.allow_threads(|| decode_esphome_raw_advs_ref(payload, relevant_only));
+                for adv in items {
+                    out.append((
+                        adv.address,
+                        adv.rssi,
+                        adv.address_type,
+                        PyBytes::new_bound(py, adv.data),
+                    ))?;
+                }
+            } else {
+                let mut err: PyResult<()> = Ok(());
+                for_each_esphome_raw_adv(payload, relevant_only, |adv| {
+                    if err.is_ok() {
+                        if let Err(e) = out.append((
+                            adv.address,
+                            adv.rssi,
+                            adv.address_type,
+                            PyBytes::new_bound(py, adv.data),
+                        )) {
+                            err = Err(e);
+                        }
+                    }
+                });
+                err?;
+            }
+        }
+        Some(filter) => {
+            if payload.len() >= crate::py_util::GIL_RELEASE_MIN_BYTES {
+                let items = py.allow_threads(|| {
+                    let mut kept = Vec::new();
+                    for_each_esphome_raw_adv(payload, false, |adv| {
+                        let keep = filter.contains(adv.address)
+                            || (!relevant_only || (!adv.data.is_empty() && rust_has_rel(adv.data)));
+                        if keep {
+                            kept.push(adv);
+                        }
+                    });
+                    kept
+                });
+                for adv in items {
+                    out.append((
+                        adv.address,
+                        adv.rssi,
+                        adv.address_type,
+                        PyBytes::new_bound(py, adv.data),
+                    ))?;
+                }
+            } else {
+                let mut err: PyResult<()> = Ok(());
+                for_each_esphome_raw_adv(payload, false, |adv| {
+                    if err.is_ok() {
+                        let keep = filter.contains(adv.address)
+                            || (!relevant_only || (!adv.data.is_empty() && rust_has_rel(adv.data)));
+                        if keep {
+                            if let Err(e) = out.append((
+                                adv.address,
+                                adv.rssi,
+                                adv.address_type,
+                                PyBytes::new_bound(py, adv.data),
+                            )) {
+                                err = Err(e);
+                            }
+                        }
+                    }
+                });
+                err?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[pyfunction]
@@ -541,79 +726,11 @@ pub fn decode_esphome_raw_advs<'py>(
     tracked_u64s: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyList>> {
     let out = PyList::empty_bound(py);
-    let tracked_vec = match tracked_u64s {
-        Some(obj) if !obj.is_none() => extract_tracked_u64s(&obj)?,
-        _ => Vec::new(),
+    let tracked = match tracked_u64s {
+        Some(obj) if !obj.is_none() => extract_tracked_filter(&obj)?,
+        _ => None,
     };
-    if tracked_vec.is_empty() {
-        if payload.len() >= GIL_RELEASE_MIN_BYTES {
-            let items = py.allow_threads(|| decode_esphome_raw_advs_ref(payload, relevant_only));
-            for adv in items {
-                out.append((adv.address, adv.rssi, adv.address_type, PyBytes::new_bound(py, adv.data)))?;
-            }
-        } else {
-            let mut err: PyResult<()> = Ok(());
-            for_each_esphome_raw_adv(payload, relevant_only, |adv| {
-                if err.is_ok() {
-                    if let Err(e) = out.append((
-                        adv.address,
-                        adv.rssi,
-                        adv.address_type,
-                        PyBytes::new_bound(py, adv.data),
-                    )) {
-                        err = Err(e);
-                    }
-                }
-            });
-            err?;
-        }
-        return Ok(out);
-    }
-
-    let tracked_set: Option<FxHashSet<u64>> = (tracked_vec.len() > 16)
-        .then(|| tracked_vec.iter().copied().collect());
-    let is_tracked = |addr: u64| -> bool {
-        if let Some(ref set) = tracked_set {
-            set.contains(&addr)
-        } else {
-            tracked_vec.contains(&addr)
-        }
-    };
-    if payload.len() >= GIL_RELEASE_MIN_BYTES {
-        let items = py.allow_threads(|| {
-            let mut kept = Vec::new();
-            for_each_esphome_raw_adv(payload, false, |adv| {
-                let keep = is_tracked(adv.address)
-                    || (!relevant_only || (!adv.data.is_empty() && rust_has_rel(adv.data)));
-                if keep {
-                    kept.push(adv);
-                }
-            });
-            kept
-        });
-        for adv in items {
-            out.append((adv.address, adv.rssi, adv.address_type, PyBytes::new_bound(py, adv.data)))?;
-        }
-    } else {
-        let mut err: PyResult<()> = Ok(());
-        for_each_esphome_raw_adv(payload, false, |adv| {
-            if err.is_ok() {
-                let keep = is_tracked(adv.address)
-                    || (!relevant_only || (!adv.data.is_empty() && rust_has_rel(adv.data)));
-                if keep {
-                    if let Err(e) = out.append((
-                        adv.address,
-                        adv.rssi,
-                        adv.address_type,
-                        PyBytes::new_bound(py, adv.data),
-                    )) {
-                        err = Err(e);
-                    }
-                }
-            }
-        });
-        err?;
-    }
+    decode_esphome_advs_into_list(py, payload, relevant_only, tracked.as_ref(), &out)?;
     Ok(out)
 }
 
@@ -628,12 +745,8 @@ pub fn aes_ecb<'py>(py: Python<'py>, key: &[u8], data: &[u8]) -> PyResult<Bound<
         let out = aes128_ecb_encrypt(key16, b16);
         return Ok(PyBytes::new_bound(py, &out));
     }
-    let out = if data.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| aes128_ecb_encrypt_raw(key16, data))
-    } else {
-        aes128_ecb_encrypt_raw(key16, data)
-    }
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let out = maybe_allow_threads!(py, data.len(), aes128_ecb_encrypt_raw(key16, data))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new_bound(py, &out))
 }
 
@@ -643,11 +756,7 @@ pub fn aes_cmac<'py>(py: Python<'py>, key: &[u8], msg: &[u8]) -> PyResult<Bound<
         return Err(PyValueError::new_err("AES-CMAC key must be 16 bytes"));
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
-    let tag = if msg.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| aes128_cmac(key16, msg))
-    } else {
-        aes128_cmac(key16, msg)
-    };
+    let tag = maybe_allow_threads!(py, msg.len(), aes128_cmac(key16, msg));
     Ok(PyBytes::new_bound(py, &tag))
 }
 
@@ -665,11 +774,11 @@ pub fn aes_ccm_encrypt<'py>(
         return Err(PyValueError::new_err("AES key must be 16 bytes"));
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
-    let (ct, tag) = if plaintext.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| aes128_ccm_encrypt(key16, nonce, aad, plaintext, tag_len))
-    } else {
+    let (ct, tag) = maybe_allow_threads!(
+        py,
+        plaintext.len(),
         aes128_ccm_encrypt(key16, nonce, aad, plaintext, tag_len)
-    }
+    )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok((PyBytes::new_bound(py, &ct), PyBytes::new_bound(py, &tag)))
 }
@@ -687,11 +796,11 @@ pub fn aes_ccm_decrypt<'py>(
         return Err(PyValueError::new_err("AES key must be 16 bytes"));
     }
     let key16: &[u8; 16] = key.try_into().unwrap();
-    let pt = if ciphertext.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| aes128_ccm_decrypt(key16, nonce, aad, ciphertext, tag))
-    } else {
+    let pt = maybe_allow_threads!(
+        py,
+        ciphertext.len(),
         aes128_ccm_decrypt(key16, nonce, aad, ciphertext, tag)
-    }
+    )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new_bound(py, &pt))
 }
@@ -810,7 +919,7 @@ fn format_mac_upper(mac: &[u8; 6]) -> String {
         buf[i * 3] = HEX[(b >> 4) as usize];
         buf[i * 3 + 1] = HEX[(b & 0x0F) as usize];
     }
-    String::from_utf8(buf.to_vec()).unwrap()
+    std::str::from_utf8(&buf).unwrap().to_owned()
 }
 
 #[inline]
@@ -870,7 +979,7 @@ fn parsed_hci_adv_to_py<'py>(
     Ok((
         format_mac_upper(&adv.mac),
         adv.rssi as i16,
-        adv.adv_type & 1,
+        adv.addr_type & 1,
         name,
         svc,
         mfr,
@@ -921,101 +1030,6 @@ pub fn parse_ble_ad_ltv<'py>(
     Ok((name, svc, mfr, mesh_msgs, mesh_bcns, parsed.service_uuids_16))
 }
 
-#[inline]
-fn reverse_mac6_le(src: &[u8]) -> [u8; 6] {
-    [src[5], src[4], src[3], src[2], src[1], src[0]]
-}
-
-fn push_bt5_adv(
-    mac_le: &[u8],
-    rssi: i8,
-    addr_type: u8,
-    raw_ad: &[u8],
-    filter_relevant: bool,
-    out: &mut Vec<ParsedHciAdv>,
-) {
-    if raw_ad.is_empty() || rssi == 127 {
-        return;
-    }
-    if filter_relevant && !rust_has_rel(raw_ad) {
-        return;
-    }
-    let parsed = rust_parse_ble_ad_ltv(raw_ad);
-    out.push(ParsedHciAdv {
-        mac: reverse_mac6_le(mac_le),
-        rssi,
-        adv_type: addr_type & 1,
-        local_name: parsed.local_name,
-        service_data_16: parsed.service_data_16,
-        manufacturer_data: parsed.manufacturer_data,
-        service_uuids_16: parsed.service_uuids_16,
-        mesh_pb_adv: parsed.mesh_pb_adv,
-        mesh_message: parsed.mesh_message,
-        mesh_beacon: parsed.mesh_beacon,
-    });
-}
-
-fn rust_parse_hci_advs_bt5_into(
-    payload: &[u8],
-    filter_relevant: bool,
-    out: &mut Vec<ParsedHciAdv>,
-) {
-    if payload.len() < 2 {
-        return;
-    }
-    let subevent = payload[0];
-    let num_reports = payload[1] as usize;
-    if num_reports == 0 {
-        return;
-    }
-    let mut off = 2usize;
-    match subevent {
-        0x02 => {
-            for _ in 0..num_reports {
-                if off + 10 > payload.len() {
-                    break;
-                }
-                let addr_type = payload[off + 1];
-                let mac_le = &payload[off + 2..off + 8];
-                let data_len = payload[off + 8] as usize;
-                let end = off + 10 + data_len;
-                if end > payload.len() {
-                    break;
-                }
-                let raw_ad = &payload[off + 9..off + 9 + data_len];
-                let rssi = payload[off + 9 + data_len] as i8;
-                push_bt5_adv(mac_le, rssi, addr_type, raw_ad, filter_relevant, out);
-                off = end;
-            }
-        }
-        0x0D => {
-            for _ in 0..num_reports {
-                if off + 24 > payload.len() {
-                    break;
-                }
-                let addr_type = payload[off + 2];
-                let mac_le = &payload[off + 3..off + 9];
-                let rssi = payload[off + 13] as i8;
-                let data_len = payload[off + 23] as usize;
-                let end = off + 24 + data_len;
-                if end > payload.len() {
-                    break;
-                }
-                let raw_ad = &payload[off + 24..end];
-                push_bt5_adv(mac_le, rssi, addr_type, raw_ad, filter_relevant, out);
-                off = end;
-            }
-        }
-        _ => {}
-    }
-}
-
-fn rust_parse_hci_advs_bt5(payload: &[u8], filter_relevant: bool) -> Vec<ParsedHciAdv> {
-    let mut out = Vec::new();
-    rust_parse_hci_advs_bt5_into(payload, filter_relevant, &mut out);
-    out
-}
-
 #[pyfunction]
 #[pyo3(signature = (payload, filter_relevant = true))]
 pub fn parse_hci_le_adv_reports<'py>(
@@ -1023,11 +1037,11 @@ pub fn parse_hci_le_adv_reports<'py>(
     payload: &[u8],
     filter_relevant: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let items = if payload.len() >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(|| rust_parse_hci_advs_bt5(payload, filter_relevant))
-    } else {
-        rust_parse_hci_advs_bt5(payload, filter_relevant)
-    };
+    let items = maybe_allow_threads!(
+        py,
+        payload.len(),
+        rust_parse_hci_le_adv_reports(payload, filter_relevant)
+    );
     let out = PyList::empty_bound(py);
     for adv in items {
         if adv.rssi == 127 || adv_is_empty(&adv) {
@@ -1053,7 +1067,7 @@ impl PyHciTapDecoder {
     }
 
     pub fn feed<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let frames = maybe_allow_threads_ble(py, chunk.len(), || self.inner.feed(chunk));
+        let frames = maybe_allow_threads!(py, chunk.len(), self.inner.feed(chunk));
         let out = PyList::empty_bound(py);
         for f in frames {
             out.append(PyBytes::new_bound(py, &f))?;
@@ -1068,13 +1082,11 @@ impl PyHciTapDecoder {
         chunk: &[u8],
         filter_relevant: bool,
     ) -> PyResult<Bound<'py, PyList>> {
-        let advs = maybe_allow_threads_ble(py, chunk.len(), || {
-            let mut out = Vec::new();
-            for frame in self.inner.feed(chunk) {
-                rust_parse_hci_advs_bt5_into(&frame, filter_relevant, &mut out);
-            }
-            out
-        });
+        let advs = maybe_allow_threads!(
+            py,
+            chunk.len(),
+            self.inner.feed_adv_reports(chunk, filter_relevant)
+        );
         let out = PyList::empty_bound(py);
         for adv in advs {
             if adv.rssi == 127 || adv_is_empty(&adv) {
@@ -1094,46 +1106,28 @@ impl PyHciTapDecoder {
         proxy_id: u16,
         filter_relevant: bool,
     ) -> PyResult<Bound<'py, PyList>> {
-        let mut advs = Vec::new();
-        for frame in self.inner.feed(chunk) {
-            rust_parse_hci_advs_bt5_into(&frame, filter_relevant, &mut advs);
-        }
+        let advs = py.allow_threads(|| {
+            let advs = self.inner.feed_adv_reports(chunk, filter_relevant);
+            if proxy_id != 0 {
+                for adv in &advs {
+                    if adv.rssi != 127 && !adv_is_empty(adv) {
+                        engine
+                            .inner
+                            .observe_rssi(proxy_id, mac6_to_u64(&adv.mac), adv.rssi as i16);
+                    }
+                }
+            }
+            advs
+        });
         let out = PyList::empty_bound(py);
         for adv in advs {
             if adv.rssi == 127 || adv_is_empty(&adv) {
                 continue;
             }
-            if proxy_id != 0 {
-                engine
-                    .inner
-                    .observe_rssi(proxy_id, mac6_to_u64(&adv.mac), adv.rssi as i16);
-            }
             out.append(parsed_hci_adv_to_py(py, &adv)?)?;
         }
         Ok(out)
     }
-}
-
-#[inline]
-fn maybe_allow_threads_ble<T: Send>(py: Python<'_>, len: usize, f: impl FnOnce() -> T + Send) -> T {
-    if len >= GIL_RELEASE_MIN_BYTES {
-        py.allow_threads(f)
-    } else {
-        f()
-    }
-}
-
-fn build_device_nonce(aszmic: u8, seq: u32, src: u16, dst: u16, iv_index: u32) -> [u8; 13] {
-    let mut n = [0u8; 13];
-    n[0] = 0x02;
-    n[1] = (aszmic & 1) << 7;
-    n[2] = ((seq >> 16) & 0xFF) as u8;
-    n[3] = ((seq >> 8) & 0xFF) as u8;
-    n[4] = (seq & 0xFF) as u8;
-    n[5..7].copy_from_slice(&src.to_be_bytes());
-    n[7..9].copy_from_slice(&dst.to_be_bytes());
-    n[9..13].copy_from_slice(&iv_index.to_be_bytes());
-    n
 }
 
 #[pyclass(name = "MeshPduCodec")]
@@ -1386,13 +1380,13 @@ impl MacosBleScanner {
     pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let st = py.allow_threads(|| self.inner.stats());
         let d = PyDict::new_bound(py);
-        d.set_item("state", st.state)?;
-        d.set_item("scanning", st.scanning)?;
-        d.set_item("callbacks_total", st.callbacks_total)?;
-        d.set_item("matched_total", st.matched_total)?;
-        d.set_item("dropped_filter", st.dropped_filter)?;
-        d.set_item("dropped_overflow", st.dropped_overflow)?;
-        d.set_item("corr_cache_len", st.corr_cache_len)?;
+        dict_set!(py, d, "state", st.state);
+        dict_set!(py, d, "scanning", st.scanning);
+        dict_set!(py, d, "callbacks_total", st.callbacks_total);
+        dict_set!(py, d, "matched_total", st.matched_total);
+        dict_set!(py, d, "dropped_filter", st.dropped_filter);
+        dict_set!(py, d, "dropped_overflow", st.dropped_overflow);
+        dict_set!(py, d, "corr_cache_len", st.corr_cache_len);
         Ok(d)
     }
 
@@ -1428,10 +1422,345 @@ impl MacosBleScanner {
     }
 }
 
+fn mutation_value_to_py(py: Python<'_>, val: &MutationValue) -> PyResult<PyObject> {
+    Ok(match val {
+        MutationValue::Bool(b) => b.into_py(py),
+        MutationValue::UInt(u) => u.into_py(py),
+        MutationValue::Int(i) => i.into_py(py),
+        MutationValue::Float(f) => f.into_py(py),
+        MutationValue::Str(s) => s.as_ref().into_py(py),
+        MutationValue::Bytes(bs) => PyBytes::new_bound(py, bs).into_py(py),
+        MutationValue::SigLight {
+            lightness,
+            temp_k,
+            hue,
+            sat,
+            rgb24,
+            level,
+            on,
+        } => {
+            let d = PyDict::new_bound(py);
+            dict_set!(py, d, "lightness", *lightness);
+            dict_set!(py, d, "temp_k", *temp_k);
+            dict_set!(py, d, "hue", *hue);
+            dict_set!(py, d, "sat", *sat);
+            dict_set!(py, d, "rgb24", *rgb24);
+            dict_set!(py, d, "level", *level);
+            dict_set!(py, d, "on", *on);
+            d.into_py(py)
+        }
+        MutationValue::AccessMessage(msg) => {
+            let d = PyDict::new_bound(py);
+            dict_set!(py, d, "kind", &msg.kind);
+            dict_set!(py, d, "notify", &msg.notify);
+            dict_set!(py, d, "src", msg.src);
+            dict_set!(py, d, "dst", msg.dst);
+            dict_set!(py, d, "siid", msg.siid);
+            dict_set!(py, d, "piid", msg.piid);
+            dict_set!(py, d, "aiid", msg.aiid);
+            dict_set!(py, d, "eiid", msg.eiid);
+            dict_set!(py, d, "tid", msg.tid);
+            dict_set!(py, d, "miot_type", msg.miot_type);
+            dict_set!(py, d, "indication", msg.indication);
+            dict_set!(py, d, "opcode", &msg.opcode);
+            dict_set!(py, d, "data_hex", &msg.data_hex);
+            dict_set!(py, d, "present_onoff", msg.present_onoff);
+            dict_set!(py, d, "target_onoff", msg.target_onoff);
+            dict_set!(py, d, "present_level", msg.present_level);
+            dict_set!(py, d, "present_lightness", msg.present_lightness);
+            dict_set!(py, d, "target_lightness", msg.target_lightness);
+            dict_set!(py, d, "present_temperature", msg.present_temperature);
+            dict_set!(py, d, "target_temperature", msg.target_temperature);
+            dict_set!(py, d, "present_hue", msg.present_hue);
+            dict_set!(py, d, "present_saturation", msg.present_saturation);
+            dict_set!(py, d, "rgb24", msg.rgb24);
+            d.into_py(py)
+        }
+    })
+}
+
+fn mutations_to_py_list<'py>(
+    py: Python<'py>,
+    items: &[NativeMutation],
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty_bound(py);
+    for m in items {
+        let d = PyDict::new_bound(py);
+        dict_set!(py, d, "source", m.source);
+        dict_set!(py, d, "did", m.did.as_ref());
+        dict_set!(py, d, "mac", m.mac.as_ref());
+        dict_set!(py, d, "kind", m.kind.as_ref());
+        dict_set!(py, d, "siid", m.siid);
+        dict_set!(py, d, "piid", m.piid);
+        dict_set!(py, d, "eiid", m.eiid);
+        dict_set!(py, d, "key", m.key.as_ref());
+        dict_set!(py, d, "value", mutation_value_to_py(py, &m.value)?);
+        dict_set!(py, d, "component", m.component);
+        dict_set!(py, d, "rssi", m.rssi);
+        dict_set!(py, d, "proxy_id", m.proxy_id.as_ref());
+        dict_set!(py, d, "nearest_proxy", m.nearest_proxy.as_deref());
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyclass(name = "MeshRuntimeCore")]
+pub struct PyMeshRuntimeCore {
+    inner: InnerMeshRuntimeCore,
+}
+
+#[pymethods]
+impl PyMeshRuntimeCore {
+    #[new]
+    #[pyo3(signature = (dedup_capacity = 2048))]
+    pub fn new(dedup_capacity: usize) -> Self {
+        Self {
+            inner: InnerMeshRuntimeCore::new(dedup_capacity),
+        }
+    }
+
+    pub fn last_ingest_status(&self) -> u8 {
+        self.inner.last_ingest_status()
+    }
+
+    pub fn network_generation(&self) -> u64 {
+        self.inner.network_generation()
+    }
+
+    pub fn set_tracked_macs(&mut self, macs: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut buf = Vec::with_capacity(macs.len().unwrap_or(0));
+        for item in macs.iter()? {
+            buf.push(item?.extract::<u64>()?);
+        }
+        self.inner.set_tracked_macs(&buf);
+        Ok(())
+    }
+
+    pub fn add_tracked_mac(&mut self, mac: u64) {
+        self.inner.add_tracked_mac(mac);
+    }
+
+    pub fn remove_tracked_mac(&mut self, mac: u64) -> bool {
+        self.inner.remove_tracked_mac(mac)
+    }
+
+    pub fn clear_tracked_macs(&mut self) {
+        self.inner.clear_tracked_macs();
+    }
+
+    pub fn tracked_macs_len(&self) -> usize {
+        self.inner.tracked_macs_len()
+    }
+
+    pub fn is_tracked_mac(&self, mac: u64) -> bool {
+        self.inner.is_tracked_mac(mac)
+    }
+
+    #[pyo3(signature = (net_key, app_key, iv_index, unicast_address, seq, committed_watermark = None))]
+    pub fn configure(
+        &mut self,
+        net_key: &[u8],
+        app_key: &[u8],
+        iv_index: u32,
+        unicast_address: u16,
+        seq: u32,
+        committed_watermark: Option<u32>,
+    ) -> PyResult<()> {
+        self.inner
+            .configure(
+                net_key,
+                app_key,
+                iv_index,
+                unicast_address,
+                seq,
+                committed_watermark,
+            )
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn reserve_seq_block(&self, block_size: u32) -> (u32, u32) {
+        self.inner.reserve_seq_block(block_size)
+    }
+
+    pub fn commit_seq_watermark(&mut self, persisted_ceiling: u32) -> PyResult<u32> {
+        self.inner
+            .commit_seq_watermark(persisted_ceiling)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (persisted_ceiling, expected_gen = None))]
+    pub fn commit_seq_watermark_if_gen(
+        &mut self,
+        persisted_ceiling: u32,
+        expected_gen: Option<u64>,
+    ) -> PyResult<u32> {
+        self.inner
+            .commit_seq_watermark_if_gen(persisted_ceiling, expected_gen)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (did, pri_address, mac, dev_key = None, rules = None))]
+    pub fn register_mesh_device(
+        &mut self,
+        did: &str,
+        pri_address: u16,
+        mac: &str,
+        dev_key: Option<&[u8]>,
+        rules: Option<Vec<(u8, u8, String, String)>>,
+    ) {
+        self.inner
+            .register_mesh_device(did, pri_address, mac, dev_key, rules);
+    }
+
+    pub fn unregister_mesh_device(&mut self, did: &str) -> bool {
+        self.inner.unregister_mesh_device(did)
+    }
+
+    pub fn register_mibeacon_key(&mut self, mac: &str, bindkey: &[u8], model: &str) -> PyResult<()> {
+        self.inner
+            .register_mibeacon_key(mac, bindkey, model)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn unregister_mibeacon_key(&mut self, mac: &str) -> bool {
+        self.inner.unregister_mibeacon_key(mac)
+    }
+
+    pub fn set_proxy_gatt_state(&mut self, proxy_id: &str, gatt_online: bool, adv_tx_capable: bool) {
+        self.inner
+            .set_proxy_gatt_state(proxy_id, gatt_online, adv_tx_capable);
+    }
+
+    #[pyo3(signature = (proxy_id, online, gatt_online, adv_tx_capable = None))]
+    pub fn set_proxy_state(
+        &mut self,
+        proxy_id: &str,
+        online: bool,
+        gatt_online: bool,
+        adv_tx_capable: Option<bool>,
+    ) {
+        self.inner
+            .set_proxy_state(proxy_id, online, gatt_online, adv_tx_capable);
+    }
+
+    pub fn remove_proxy(&mut self, proxy_id: &str) -> bool {
+        self.inner.remove_proxy(proxy_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_ble_adv<'py>(
+        &mut self,
+        py: Python<'py>,
+        proxy_name: &str,
+        mac_u64: u64,
+        rssi: i16,
+        service_uuid: u16,
+        raw_payload: &[u8],
+        now_ms: u64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let muts = maybe_allow_threads!(
+            py,
+            raw_payload.len(),
+            self.inner
+                .ingest_ble_adv_inner(proxy_name, mac_u64, rssi, service_uuid, raw_payload, now_ms)
+        );
+        mutations_to_py_list(py, &muts)
+    }
+
+    pub fn ingest_raw_ad<'py>(
+        &mut self,
+        py: Python<'py>,
+        proxy_name: &str,
+        mac_u64: u64,
+        rssi: i16,
+        raw_ad: &[u8],
+        now_ms: u64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let muts = maybe_allow_threads!(
+            py,
+            raw_ad.len(),
+            self.inner
+                .ingest_raw_ad(proxy_name, mac_u64, rssi, raw_ad, now_ms)
+        );
+        mutations_to_py_list(py, &muts)
+    }
+
+    pub fn ingest_esphome_raw_advs<'py>(
+        &mut self,
+        py: Python<'py>,
+        proxy_name: &str,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let muts = maybe_allow_threads!(
+            py,
+            payload.len(),
+            self.inner
+                .ingest_esphome_raw_advs(proxy_name, payload, now_ms)
+        );
+        mutations_to_py_list(py, &muts)
+    }
+
+    #[pyo3(signature = (mac_or_did, current_proxy = None, hysteresis_db = 5))]
+    pub fn resolve_nearest_proxy(
+        &self,
+        mac_or_did: &str,
+        current_proxy: Option<&str>,
+        hysteresis_db: i16,
+    ) -> Option<String> {
+        self.inner
+            .resolve_nearest_proxy(mac_or_did, current_proxy, hysteresis_db)
+    }
+
+    pub fn proxy_rssi_map<'py>(
+        &self,
+        py: Python<'py>,
+        mac_or_did: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let map = self.inner.proxy_rssi_map(mac_or_did);
+        let d = PyDict::new_bound(py);
+        for (k, v) in map {
+            d.set_item(k, v)?;
+        }
+        Ok(d)
+    }
+
+    pub fn diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let diag = self.inner.diagnostics();
+        let d = PyDict::new_bound(py);
+        dict_set!(py, d, "total_adv_in", diag.total_adv_in);
+        dict_set!(py, d, "ble_engine_total", diag.ble_engine_total);
+        dict_set!(py, d, "ble_engine_duplicates", diag.ble_engine_duplicates);
+        dict_set!(py, d, "ble_engine_unique", diag.ble_engine_unique);
+        dict_set!(py, d, "foreign_nid_drops", diag.foreign_nid_drops);
+        dict_set!(py, d, "dirty_filtered", diag.dirty_filtered);
+        dict_set!(py, d, "mesh_ok", diag.mesh_ok);
+        dict_set!(py, d, "sar_reassembled", diag.sar_reassembled);
+        dict_set!(py, d, "sar_active_sessions", diag.sar_active_sessions);
+        dict_set!(py, d, "mibeacon_ok", diag.mibeacon_ok);
+        dict_set!(py, d, "unique_events", diag.unique_events);
+        dict_set!(py, d, "emitted_total", diag.emitted_total);
+        dict_set!(py, d, "tracked_devices", diag.tracked_devices);
+        dict_set!(py, d, "registered_mesh_devices", diag.registered_mesh_devices);
+        dict_set!(
+            py,
+            d,
+            "registered_mibeacon_devices",
+            diag.registered_mibeacon_devices
+        );
+        dict_set!(py, d, "seq_current", diag.seq_current);
+        dict_set!(py, d, "seq_watermark", diag.seq_watermark);
+        dict_set!(py, d, "network_generation", diag.network_generation);
+        dict_set!(py, d, "coalesce_queue_len", diag.coalesce_queue_len);
+        Ok(d)
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BleMeshEngine>()?;
     m.add_class::<PyHciTapDecoder>()?;
     m.add_class::<PyMeshPduCodec>()?;
+    m.add_class::<PyMeshRuntimeCore>()?;
     m.add_class::<MacosBleScanner>()?;
     m.add_function(wrap_pyfunction!(has_macos_ble, m)?)?;
     m.add_function(wrap_pyfunction!(extract_fe95_dedup_fields, m)?)?;

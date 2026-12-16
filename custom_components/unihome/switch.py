@@ -64,6 +64,7 @@ class UniHomeG2hIrSwitch(SwitchEntity):
         self._cfg: dict[str, Any] = dict(cfg)
         self._disabled = False
         self._is_on: bool | None = None
+        self._sync_task: Any = None
         self._attr_unique_id = f"unihome_video_ir_{source_id}"
         lang = str(getattr(rt, "language", "zh") or "zh").lower()
         self._attr_name = "红外夜视补光" if lang.startswith("zh") else "IR Night Vision LED"
@@ -119,7 +120,17 @@ class UniHomeG2hIrSwitch(SwitchEntity):
                 return
         spawn = getattr(getattr(self, "hass", None), "async_create_task", None)
         if callable(spawn):
-            spawn(self.async_sync_state())
+            task = spawn(self.async_sync_state())
+            self._sync_task = task
+            if task is not None and hasattr(task, "add_done_callback"):
+                task.add_done_callback(lambda t: setattr(self, "_sync_task", None) if self._sync_task is t else None)
+
+    async def async_will_remove_from_hass(self) -> None:
+        task = getattr(self, "_sync_task", None)
+        self._sync_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        await super().async_will_remove_from_hass()
 
     async def async_sync_state(self) -> None:
         video = getattr(self.rt, "video", None)
@@ -145,9 +156,15 @@ class UniHomeG2hIrSwitch(SwitchEntity):
 async def _async_setup_video_switches(hass: Any, entry: Any, async_add_entities: Any) -> None:
     """Attach the dynamic G2H IR night-vision switch adder to ``rt.video``."""
     rt = getattr(entry, "runtime_data", None)
-    video = getattr(rt, "video", None) if rt is not None else None
+    if rt is None:
+        return
+    video = getattr(rt, "attached_video", None)
+    if video is None and not isinstance(getattr(type(rt), "video", None), property):
+        video = getattr(rt, "video", None)
     if video is not None:
         video.attach_switch_platform(async_add_entities)
+    else:
+        rt._pending_switch_adder = async_add_entities
 
 
 async_setup_entry = make_platform_setup(

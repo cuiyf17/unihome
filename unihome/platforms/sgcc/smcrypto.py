@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import secrets
 
@@ -306,8 +307,39 @@ def _app_sm4_key(key: str) -> bytes:
     return raw[:16]
 
 
+def sm4_ecb_encrypt_b64(plain: str, key: str) -> str:
+    """Encrypt UTF-8 *plain* with SM4-ECB + PKCS7 and encode as base64 (Rust-accelerated)."""
+    fn = getattr(get_native_core(), "sm4_ecb_encrypt_b64", None)
+    if callable(fn):
+        return fn(str(plain), str(key))
+    raw_hex = sm4_ecb_encrypt_hex(str(plain), str(key))
+    return base64.b64encode(bytes.fromhex(raw_hex)).decode("ascii")
+
+
+def sm4_ecb_decrypt_b64(blob: str, key: str) -> str:
+    """Decrypt base64 SM4-ECB + PKCS7 payload (Rust-accelerated with Python fallback)."""
+    fn = getattr(get_native_core(), "sm4_ecb_decrypt_b64", None)
+    if callable(fn):
+        return fn(str(blob), str(key))
+    ct = base64.b64decode(str(blob).strip())
+    return sm4_ecb_decrypt_hex(ct.hex(), str(key)).decode("utf-8")
+
+
 def sm4_ecb_encrypt_hex(plain: str | bytes, key: str) -> str:
     """Encrypt *plain* with SM4-ECB + PKCS7 and return lowercase hex (native App envelope)."""
+    text_plain: str | None = None
+    if isinstance(plain, str):
+        text_plain = plain
+    else:
+        try:
+            text_plain = bytes(plain).decode("utf-8")
+        except UnicodeDecodeError:
+            text_plain = None
+    if text_plain is not None:
+        fn = getattr(get_native_core(), "sm4_ecb_encrypt_b64", None)
+        if callable(fn):
+            return base64.b64decode(fn(text_plain, str(key))).hex()
+
     from cryptography.hazmat.primitives import padding
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -320,12 +352,20 @@ def sm4_ecb_encrypt_hex(plain: str | bytes, key: str) -> str:
 
 def sm4_ecb_decrypt_hex(cipher_hex: str, key: str) -> bytes:
     """Decrypt lowercase/uppercase hex SM4-ECB + PKCS7 payload (native App envelope)."""
-    from cryptography.hazmat.primitives import padding
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
     ct = bytes.fromhex((cipher_hex or "").strip())
     if not ct or len(ct) % 16 != 0:
         raise ValueError(f"invalid SM4-ECB ciphertext length: {len(ct)}")
+    fn = getattr(get_native_core(), "sm4_ecb_decrypt_b64", None)
+    if callable(fn):
+        try:
+            return fn(base64.b64encode(ct).decode("ascii"), str(key)).encode("utf-8")
+        except ValueError:
+            # Fall back to raw-byte decrypt when payload is non-UTF-8 binary, or propagate real error
+            pass
+
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
     dec = Cipher(algorithms.SM4(_app_sm4_key(key)), modes.ECB()).decryptor()
     padded = dec.update(ct) + dec.finalize()
     unpadder = padding.PKCS7(128).unpadder()

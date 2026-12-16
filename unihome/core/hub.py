@@ -19,7 +19,7 @@ import re
 import sys
 import time
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
@@ -225,6 +225,72 @@ def _rank(source: TransportKind | None) -> int:
     return DEFAULT_PRIORITY.get(source, _UNRANKED) if source is not None else _UNRANKED
 
 
+def _unpack_prop_key(key: object) -> tuple[str, int, int] | None:
+    if isinstance(key, PropKey):
+        return (key.did, key.siid, key.piid)
+    if isinstance(key, tuple) and len(key) == 3:
+        return (str(key[0]), int(key[1]), int(key[2]))
+    return None
+
+
+class _HubStateView(MutableMapping[PropKey, PropValue]):
+    """Zero-overhead MutableMapping adapter exposing ``Hub._did_values`` as ``Hub._state``."""
+
+    __slots__ = ("_did_values",)
+
+    def __init__(self, did_values: dict[str, dict[tuple[int, int], PropValue]]) -> None:
+        self._did_values = did_values
+
+    def __getitem__(self, key: PropKey | tuple[str, int, int]) -> PropValue:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            raise KeyError(key)
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        if dmap is None:
+            raise KeyError(key)
+        return dmap[(siid, piid)]
+
+    def __setitem__(self, key: PropKey | tuple[str, int, int], value: PropValue) -> None:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            raise TypeError(f"expected PropKey or (did, siid, piid) tuple, got {type(key).__name__}")
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        if dmap is None:
+            self._did_values[did] = {(siid, piid): value}
+        else:
+            dmap[(siid, piid)] = value
+
+    def __delitem__(self, key: PropKey | tuple[str, int, int]) -> None:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            raise KeyError(key)
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        if dmap is None:
+            raise KeyError(key)
+        del dmap[(siid, piid)]
+        if not dmap:
+            self._did_values.pop(did, None)
+
+    def __iter__(self) -> Iterator[PropKey]:
+        for did, dmap in list(self._did_values.items()):
+            for siid, piid in list(dmap):
+                yield PropKey(did, siid, piid)
+
+    def __len__(self) -> int:
+        return sum(len(dmap) for dmap in self._did_values.values())
+
+    def __contains__(self, key: object) -> bool:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            return False
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        return dmap is not None and (siid, piid) in dmap
+
+
 class Hub:
     """Merges discovery from all transports and fronts control calls."""
 
@@ -245,10 +311,8 @@ class Hub:
         self._devices: dict[str, DeviceRecord] = {}
         self._devices_view: Mapping[str, DeviceInfo] | None = None
         self._children_idx: dict[str, list[DeviceInfo]] | None = None
-        self._state: dict[PropKey, PropValue] = {}
-        self._did_values: dict[str, dict[tuple[int, int], Any]] = {}
+        self._did_values: dict[str, dict[tuple[int, int], PropValue]] = {}
         self._write_ts: dict[PropKey, float] = {}
-        self._push_ts: dict[PropKey, float] = {}
         self._unconfirmed_writes: dict[PropKey, tuple[float, Any]] = {}
         self._recovery_dirty: dict[str, float] = {}
         self._spec_tasks: dict[str, asyncio.Future] = {}
@@ -261,6 +325,14 @@ class Hub:
         self._spec_listeners: tuple[Callable[[str, DeviceSpec], None], ...] = ()
         self._unsubs: list[Callable[[], None]] = []
         self._avail_origins: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+        self._all_origins: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+        self._origin_tokens: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+        self._known_origin_tokens: set[int] = set()
+        self._next_origin_token: int = 0
+
+    @property
+    def _state(self) -> MutableMapping[PropKey, PropValue]:
+        return _HubStateView(self._did_values)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -293,7 +365,7 @@ class Hub:
         t = self._spec_tasks.pop(did, None)
         if t is not None and not t.done():
             t.cancel()
-        for store_map in (self._state, self._write_ts, self._push_ts, self._unconfirmed_writes):
+        for store_map in (self._write_ts, self._unconfirmed_writes):
             for k in [k for k in store_map if k.did == did]:
                 store_map.pop(k, None)
         self._bridging = {k for k in self._bridging if k.did != did}
@@ -471,6 +543,24 @@ class Hub:
         rec.control.update_source(source, writable=writable_flag, availability=rec.availability)
         return is_new, changed, info
 
+    def _origin_key(self, source: TransportKind | None, origin: Any) -> Any:
+        if origin is None:
+            return source
+        try:
+            oid = self._origin_tokens.get(origin)
+            if oid is None:
+                self._next_origin_token += 1
+                oid = self._next_origin_token
+                self._origin_tokens[origin] = oid
+            self._all_origins[oid] = origin
+            self._known_origin_tokens.add(oid)
+        except TypeError:
+            oid = id(origin)
+        if callable(getattr(origin, "is_device_confirmed_online", None)):
+            with contextlib.suppress(TypeError):
+                self._avail_origins[oid] = origin
+        return (source, oid)
+
     def _set_avail(
         self,
         rec: DeviceRecord,
@@ -479,13 +569,24 @@ class Hub:
         *,
         origin: Any = None,
     ) -> bool:
-        key: Any = (source, id(origin)) if origin is not None else source
-        if origin is not None and callable(getattr(origin, "is_device_confirmed_online", None)):
-            with contextlib.suppress(TypeError):
-                self._avail_origins[id(origin)] = origin
+        key: Any = self._origin_key(source, origin)
         online = bool(online)
         avail = rec.availability
         cleared = avail.pop(None, None) is not None if source is not None else False
+        if self._known_origin_tokens:
+            stale = [
+                k
+                for k in avail
+                if isinstance(k, tuple)
+                and k[1] in self._known_origin_tokens
+                and (
+                    k[1] not in self._all_origins
+                    or getattr(self._all_origins[k[1]], "_stopped", False) is True
+                )
+            ]
+            for sk in stale:
+                avail.pop(sk, None)
+                cleared = True
         if (
             not cleared
             and avail.get(key) is online
@@ -596,8 +697,10 @@ class Hub:
                 if spec is not None and spec.prop(siid, key.piid) is None:
                     self._store(pv, _spec=None)
                     return
-        state = self._state
-        cur = state.get(key)
+        did_values = self._did_values
+        dmap = did_values.get(did)
+        sp_key = (siid, key.piid)
+        cur = dmap.get(sp_key) if dmap is not None else None
         ts = pv.ts
         if cur is not None and cur.ts > ts:
             return
@@ -606,19 +709,11 @@ class Hub:
         if dev_specs:
             spec = dev_specs.get(did)
             if spec is not None:
-                pv, val = _decode_pv_with_spec(spec, key, pv, val)
-        state[key] = pv
-        self._push_ts[key] = ts
-        did_values = self._did_values
-        dmap = did_values.get(did)
+                pv, _ = _decode_pv_with_spec(spec, key, pv, val)
         if dmap is None:
-            did_values[did] = {(siid, key.piid): val}
-        elif cur is None:
-            dmap[(siid, key.piid)] = val
+            did_values[did] = {sp_key: pv}
         else:
-            cur_val = cur.value
-            if type(val) is not type(cur_val) or val != cur_val:
-                dmap[(siid, key.piid)] = val
+            dmap[sp_key] = pv
 
     def _virtual_target(self, spec: DeviceSpec, vpiid: int) -> tuple[int, int, Any] | None:
         sid = id(spec)
@@ -696,7 +791,7 @@ class Hub:
                 if vpiid is not None:
                     vkeys.append((PropKey(did, s, p), vpiid))
         for vk, vpiid in sorted(vkeys, key=lambda item: (item[0].siid, item[0].piid)):
-            pv = self._state.get(vk)
+            pv = dmap.get((vk.siid, vk.piid))
             if pv is None or pv.code != 0:
                 continue
             if vk.siid != _VIRTUAL_SENSOR_SIID:
@@ -706,11 +801,9 @@ class Hub:
                 if hit is None:
                     if spec is not None and spec.prop(vk.siid, vk.piid) is None:
                         continue
-                    self._state.pop(vk, None)
                     dmap.pop((vk.siid, vk.piid), None)
                     continue
                 if (hit[0], hit[1]) != (vk.siid, vk.piid):
-                    self._state.pop(vk, None)
                     dmap.pop((vk.siid, vk.piid), None)
                 else:
                     continue
@@ -737,54 +830,55 @@ class Hub:
         if pv.code != 0:
             return False
         key = pv.key
+        did = key.did
+        sp_key = (key.siid, key.piid)
+        did_values = self._did_values
+        dmap = did_values.get(did)
+        cur = dmap.get(sp_key) if dmap is not None else None
         is_push = kind == "push"
         if not is_push and kind == "read":
-            if read_t0 is not None and self._push_ts:
-                p_ts = self._push_ts.get(key)
-                if p_ts is not None and p_ts >= read_t0:
-                    return False
+            if read_t0 is not None and cur is not None and cur.ts >= read_t0:
+                return False
             if self._write_ts:
                 self._prune_write_ts(time.monotonic())
                 if key in self._write_ts:
                     return False
-        state = self._state
-        cur = state.get(key)
         ts = pv.ts
         if cur is not None and cur.ts > ts:
             return False  # out of order: keep the newer value
         val = pv.value
-        did = key.did
         spec = (self._dev_specs.get(did) if self._dev_specs else None) if _spec is _UNSET else _spec
         if spec is not None:
-            pv, val = _decode_pv_with_spec(spec, key, pv, val)
-        state[key] = pv
+            pv, _ = _decode_pv_with_spec(spec, key, pv, val)
+        if dmap is None:
+            did_values[did] = {sp_key: pv}
+        else:
+            dmap[sp_key] = pv
         if is_push:
-            self._push_ts[key] = ts
             self._unconfirmed_writes.pop(key, None)
         elif kind == "read":
             uw = self._unconfirmed_writes.get(key)
             if uw is not None and (read_t0 is None or read_t0 >= uw[0]):
                 self._unconfirmed_writes.pop(key, None)
-        did_values = self._did_values
-        dmap = did_values.get(did)
-        if dmap is None:
-            did_values[did] = {(key.siid, key.piid): val}
-        elif cur is None or type(val) is not type(cur.value) or val != cur.value:
-            dmap[(key.siid, key.piid)] = val
         return True
 
     # ---------------------------------------------------------------- state
 
+    def _get_pv(self, key: PropKey) -> PropValue | None:
+        dmap = self._did_values.get(key.did)
+        return dmap.get((key.siid, key.piid)) if dmap is not None else None
+
     def cached(self, key: PropKey) -> PropValue | None:
-        return self._state.get(key)
+        return self._get_pv(key)
 
     def cached_value(self, did: str, siid: int, piid: int) -> Any:
         dmap = self._did_values.get(did)
-        return None if dmap is None else dmap.get((siid, piid))
+        pv = dmap.get((siid, piid)) if dmap is not None else None
+        return pv.value if pv is not None else None
 
     def state(self, did: str) -> dict[tuple[int, int], Any]:
         dmap = self._did_values.get(did)
-        return dict(dmap) if dmap else {}
+        return {k: pv.value for k, pv in dmap.items()} if dmap else {}
 
     # ----------------------------------------------------------------- spec
 
@@ -879,7 +973,7 @@ class Hub:
             now = time.monotonic()
             need = []
             for k in keys:
-                cur = self._state.get(k)
+                cur = self._get_pv(k)
                 if cur is not None and now - cur.ts <= max_age:
                     result[k] = cur
                 else:
@@ -901,7 +995,7 @@ class Hub:
             read_t0 = time.monotonic()
             for pv in await self.router.get_props(need):
                 self._store(pv, kind="read", read_t0=read_t0)
-                result[pv.key] = self._state.get(pv.key, pv) if pv.code == 0 else pv
+                result[pv.key] = (self._get_pv(pv.key) or pv) if pv.code == 0 else pv
         return [result.get(k) or PropValue(key=k, value=None, code=-1) for k in keys]
 
     async def get(self, did: str, siid: int, piid: int, *, max_age: float | None = None) -> Any:
@@ -956,8 +1050,8 @@ class Hub:
             elif r.code == 1:
                 self._write_ts[rk] = now
                 self._unconfirmed_writes[rk] = (now, sent[rk].value)
-                p_ts = self._push_ts.get(rk)
-                if p_ts is None or p_ts < t0:
+                cur = self._get_pv(rk)
+                if cur is None or cur.ts < t0:
                     self._store(
                         PropValue(key=rk, value=sent[rk].value, source=r.source, ts=now),
                         kind="write",
@@ -1029,13 +1123,14 @@ class Hub:
         )
         need: list[PropKey] = []
         saw_unconfirmed = False
-        state = self._state
+        did_values = self._did_values
         for k in key_list:
             if k in unconfirmed:
                 need.append(k)
                 saw_unconfirmed = True
                 continue
-            pv = state.get(k)
+            dmap = did_values.get(k.did)
+            pv = dmap.get((k.siid, k.piid)) if dmap is not None else None
             if pv is None or (cur_now - float(pv.ts)) >= stale_after_s:
                 need.append(k)
         if not need:

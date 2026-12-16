@@ -64,7 +64,7 @@ def activity_word(description: str) -> str | None:
 class UniHomeVacuum(UniHomeEntity, StateVacuumEntity):
     __slots__ = ("_status_writable",)
 
-    _unrecorded_attributes = frozenset({"battery_level"})
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({"battery_level"})
 
     fan_speed = role_describe_prop("fan_level")
     async_set_fan_speed = lookup_role_method("fan_level", "fan_speed")

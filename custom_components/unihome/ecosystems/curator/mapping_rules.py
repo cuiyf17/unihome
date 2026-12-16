@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import re
 from typing import TYPE_CHECKING, Any
 
 from unihome.platforms.matter_bridge import EntitySnapshot, map_entity_to_matter
+
+from ..._util import safe_int as _safe_int
 
 if TYPE_CHECKING:
     from .engine import EntityRecord
@@ -270,15 +272,6 @@ def _merged_attrs(rec: EntityRecord) -> dict[str, Any]:
     if rec.attributes:
         merged.update(rec.attributes)
     return merged
-
-
-def _safe_int(val: Any, default: int = 0) -> int:
-    if isinstance(val, bool) or val is None:
-        return default
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return default
 
 
 def _text_blob(rec: EntityRecord) -> str:
@@ -853,3 +846,35 @@ def resolve_ecosystem_mapping(
     if tkey == "matter_bridge":
         return resolve_matter_mapping(rec)
     return resolve_homekit_mapping(rec, cluster_members)
+
+
+def apply_user_overrides(
+    base_eids: Iterable[str],
+    records: Mapping[str, EntityRecord],
+    overrides: Mapping[str, Any] | None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Merge per-entity user overrides while rejecting unknown or registry-blocked entities."""
+    selected = set(base_eids)
+    rejected: list[dict[str, str]] = []
+    if not isinstance(overrides, Mapping):
+        return sorted(selected), rejected
+    from .engine import is_blocked_by_registry
+
+    for eid, raw_val in overrides.items():
+        seid = str(eid or "").strip()
+        if not seid:
+            continue
+        want = bool(raw_val.get("include") if isinstance(raw_val, Mapping) else raw_val)
+        if not want:
+            selected.discard(seid)
+            continue
+        rec = records.get(seid)
+        if rec is None:
+            rejected.append({"entity_id": seid, "reason": "unknown_entity"})
+            continue
+        blk = is_blocked_by_registry(rec)
+        if blk is not None:
+            rejected.append({"entity_id": seid, "reason": blk})
+            continue
+        selected.add(seid)
+    return sorted(selected), rejected

@@ -14,6 +14,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Any
 
 from unihome.core.native import get_native_core
 
@@ -247,7 +248,12 @@ def _parse_raw_adv(
     )
 
 
-def _uuid_to_u16(text: str) -> int | None:
+def uuid_to_u16(text: Any) -> int | None:
+    """Convert a 16-bit/128-bit Bluetooth UUID string or integer to uint16."""
+    if isinstance(text, int) and not isinstance(text, bool):
+        return text if 0 <= text <= 0xFFFF else None
+    if not isinstance(text, str):
+        text = str(text)
     hit = _KNOWN_UUID_STR_TO_16.get(text)
     if hit is not None:
         return hit
@@ -255,11 +261,17 @@ def _uuid_to_u16(text: str) -> int | None:
     hit = _KNOWN_UUID_STR_TO_16.get(t)
     if hit is not None:
         return hit
-    if len(t) == 4:
-        return int(t, 16)
-    if len(t) == 36 and t.startswith("0000") and t.endswith("-0000-1000-8000-00805f9b34fb"):
-        return int(t[4:8], 16)
+    try:
+        if len(t) == 4:
+            return int(t, 16)
+        if len(t) == 36 and t.startswith("0000") and t.endswith("-0000-1000-8000-00805f9b34fb"):
+            return int(t[4:8], 16)
+    except ValueError:
+        return None
     return None
+
+
+_uuid_to_u16 = uuid_to_u16
 
 
 def _parse_legacy_adv(

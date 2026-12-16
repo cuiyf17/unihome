@@ -122,7 +122,7 @@ def test_manifest_and_strings():
                                         "get_property", "request_api", "get_token", "get_bindkey",
                                         "renew_devices", "refresh_spec", "intelligent_speaker",
                                         "xiaoai_speak", "gateway_control", "migrate_takeover",
-                                        "migrate_restore", "ai_command"}
+                                        "migrate_restore", "ai_command", "optimize_memory"}
         assert "user" in doc["config"]["step"]
 
 

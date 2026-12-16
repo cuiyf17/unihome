@@ -49,11 +49,25 @@ from unihome.transports.central_mips.ssh_bridge import (
     needs_legacy_rsa,
 )
 
-try:
-    from bleak import BleakClient, BleakScanner
-except Exception:  # pragma: no cover - optional fallback transport
-    BleakClient = None  # type: ignore[assignment,misc]
-    BleakScanner = None  # type: ignore[assignment,misc]
+_UNSET = object()
+BleakClient: Any = _UNSET
+BleakScanner: Any = _UNSET
+
+
+def _ensure_bleak() -> tuple[Any, Any]:
+    """Import bleak lazily so module import does not pull CoreBluetooth/bleak eagerly."""
+    global BleakClient, BleakScanner
+    if BleakClient is _UNSET or BleakScanner is _UNSET:
+        try:
+            from bleak import BleakClient as _BleakClient, BleakScanner as _BleakScanner
+        except Exception:  # pragma: no cover - optional fallback transport
+            _BleakClient = None
+            _BleakScanner = None
+        if BleakClient is _UNSET:
+            BleakClient = _BleakClient
+        if BleakScanner is _UNSET:
+            BleakScanner = _BleakScanner
+    return BleakClient, BleakScanner
 
 _LOG = logging.getLogger(__name__)
 
@@ -832,7 +846,10 @@ class BleakGattSession:
         return False
 
     async def _resolve_target(self) -> Any:
-        if sys.platform != "darwin" or BleakScanner is None:
+        if sys.platform != "darwin":
+            return self.mac
+        _, scanner_cls = _ensure_bleak()
+        if scanner_cls is None:
             return self.mac
         mac_rev = bytes.fromhex(self.mac.replace(":", ""))[::-1]
         done = asyncio.Event()
@@ -844,12 +861,12 @@ class BleakGattSession:
                 done.set()
 
         try:
-            scanner = BleakScanner(detection_callback=_on_detect)
+            scanner = scanner_cls(detection_callback=_on_detect)
             async with scanner:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(done.wait(), timeout=self._scan_timeout)
         except TypeError:
-            discovered = await BleakScanner.discover(timeout=self._scan_timeout, return_adv=True)
+            discovered = await scanner_cls.discover(timeout=self._scan_timeout, return_adv=True)
             for dev, adv in discovered.values():
                 if self._adv_matches_target(dev, adv, mac_rev):
                     found[0] = dev
@@ -871,18 +888,19 @@ class BleakGattSession:
         return default
 
     async def connect(self, *, timeout: float = 15.0) -> int:
-        if BleakClient is None:
+        client_cls, _ = _ensure_bleak()
+        if client_cls is None:
             raise RuntimeError("bleak is unavailable")
         target = await self._resolve_target()
         self._on_disconnect = None
         try:
-            client = BleakClient(
+            client = client_cls(
                 target,
                 timeout=timeout,
                 disconnected_callback=lambda _c: callable(self._on_disconnect) and self._on_disconnect(),
             )
         except TypeError:
-            client = BleakClient(target, timeout=timeout)
+            client = client_cls(target, timeout=timeout)
         await client.connect()
         self._client = client
         self.mtu = max(23, int(getattr(client, "mtu_size", 23) or 23))

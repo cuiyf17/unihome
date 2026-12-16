@@ -1,7 +1,7 @@
 // AI control view: command preview, execution, confirmations, audit undo, rules, steward, and device permissions.
 // Talks to ws/ai.py commands via the panel WS map.
 import { AI_STR, ensureAiLang, resolveAiLangCode } from "./ai-i18n.js";
-import { bannerHtml, busyCall, copyText, detailsBox, detailsCss, draftOr, ensureStyle, esc as _esc, fieldHtml, fmtTs, isZhLang, lazyDraft, loadingMarkup, opt, pickLocale, swRow } from "./view-utils.js";
+import { bannerHtml, busyCall, copyText, detailsBox, detailsCss, draftOr, esc as _esc, fieldHtml, fmtTs, isZhLang, lazyDraft, loadingMarkup, opt, pickLocale, swRow, useCss } from "./view-utils.js";
 
 export const RISKS = ["lock", "opener", "valve", "heater", "cooking", "alarm", "camera"];
 const OPS = { eq: "=", ne: "≠", gt: ">", ge: "≥", lt: "<", le: "≤" };
@@ -243,8 +243,7 @@ export function render({ data, busy, esc = _esc, icon, draft, lang, rooms, panel
   const s = aiStrings(lang);
   const isZh = isZhLang(lang);
   if (!data || !data.st) return loadingMarkup(icon, s.loading, esc);
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-ai-css", AI_CSS);
+  const cssHtml = useCss(panel, "data-uh-ai-css", AI_CSS);
   const st = data.st, d = draft || {}, b = busy || new Set();
   const resolvedLang = resolveAiLangCode(lang);
   let rec = _AI_TAB_CACHE.get(data);
@@ -418,7 +417,7 @@ ${swRow(`data-ch="lazy" data-mod="ai" data-fn="allow" data-did="${esc(x.did)}"${
     `<div class="ai-tabpanel" role="tabpanel" data-tab="rules"${aiTab !== "rules" ? " hidden" : ""}>${rulesInner}</div>`,
     `<div class="ai-tabpanel" role="tabpanel" data-tab="perms"${aiTab !== "perms" ? " hidden" : ""}>${permsInner}</div>`,
   ].join("");
-  return `${sr ? "" : `<style>${AI_CSS}</style>`}<div class="ai-page">${offBanner}${subTabs}${tabPanels}</div>`;
+  return `${cssHtml}<div class="ai-page">${offBanner}${subTabs}${tabPanels}</div>`;
 }
 
 function errCode(e) {

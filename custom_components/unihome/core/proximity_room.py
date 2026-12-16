@@ -306,7 +306,7 @@ def _esphome_proxy_room(rt: Any, proxy_key: str, dev_reg: Any, area_reg: Any) ->
     """Find HA area assigned to ESPHome or SSH router BLE proxy node *proxy_key*."""
     if not proxy_key or proxy_key == "local":
         return ""
-    rble = getattr(rt, "router_ble", None)
+    rble = _util.attached_sub(rt, "_router_ble", "router_ble")
     short_rble = proxy_key[11:] if proxy_key.startswith("router_ble:") else ""
     if rble is not None:
         for cand_pid in (proxy_key, short_rble) if short_rble else (proxy_key,):
@@ -324,7 +324,7 @@ def _esphome_proxy_room(rt: Any, proxy_key: str, dev_reg: Any, area_reg: Any) ->
         rhost = ""
     if dev_reg is None or area_reg is None:
         return ""
-    esp = getattr(rt, "esphome", None)
+    esp = _util.attached_sub(rt, "_esphome", "esphome")
     key_mac = _util.norm_mac_colon(proxy_key)
     want_macs: set[str] = {key_mac} if key_mac else set()
     want_hosts: set[str] = {rhost.lower()} if rhost else set()
@@ -625,7 +625,7 @@ def _esphome_node_aliases(rt: Any, node_id: str) -> tuple[set[str], list[str]]:
     macs: list[str] = []
     if nk := _norm_proxy_key(node_id):
         aliases.add(nk)
-    esp = getattr(rt, "esphome", None)
+    esp = _util.attached_sub(rt, "_esphome", "esphome")
     if esp is None:
         return aliases, macs
     rt_node = (getattr(esp, "_nodes", None) or {}).get(node_id)
@@ -675,7 +675,7 @@ def resolve_esphome_proxy_room(
     adapters = _iter_adapters(rt)
     cutoff = time.monotonic() - max_age_s
     cands_by_mac = _index_pool_candidates(getattr(rt, "mesh_pool", None), cutoff)
-    rble = getattr(rt, "router_ble", None)
+    rble = _util.attached_sub(rt, "_router_ble", "router_ble")
     rble_ids = (
         rble.proxy_ids()
         if rble is not None and callable(getattr(rble, "proxy_ids", None))

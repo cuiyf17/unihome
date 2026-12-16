@@ -97,11 +97,13 @@ class CloudHttpTransport(Transport):
 
     async def stop(self) -> None:
         self._stopping = True
-        await cancel_task(self._retry_task)
-        self._retry_task = None
-        await self.api.close()
-        self.health.connected = False
-        self.health.state = "idle"
+        try:
+            await cancel_task(self._retry_task)
+        finally:
+            self._retry_task = None
+            await asyncio.shield(self.api.close())
+            self.health.connected = False
+            self.health.state = "idle"
 
     def _log_outage(self, what: str, exc: BaseException) -> None:
         reason = short_reason(f"{type(exc).__name__}: {exc}")
@@ -131,51 +133,61 @@ class CloudHttpTransport(Transport):
         if self.health.state != "error":
             self.health.state = "error"
 
-    async def _timed(self, coro: Awaitable[T], what: str = "request") -> T:
+    async def _timed(
+        self,
+        target: Callable[[], Awaitable[T]] | Awaitable[T],
+        what: str = "request",
+    ) -> T:
         before = self._http_rtt_samples
-        async with self._sem:
-            t0 = self._clock()
-            try:
-                res = await coro
-            except asyncio.CancelledError:
-                raise
-            except DeviceOffline:
-                # The cloud answered that the device is offline, so the transport path stays healthy.
+        try:
+            async with self._sem:
+                coro = target() if callable(target) else target
+                t0 = self._clock()
+                try:
+                    res = await coro
+                except asyncio.CancelledError:
+                    raise
+                except DeviceOffline:
+                    # The cloud answered that the device is offline, so the transport path stays healthy.
+                    self._clear_outage(what)
+                    now = self._clock()
+                    if self._http_rtt_samples == before:
+                        self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
+                    else:
+                        self.health.connected = True
+                        self.health.state = "connected"
+                        self.health.last_ok = now
+                    raise
+                except TransportError as e:
+                    self._record_call_failure(what, e, e)
+                    raise
+                except Exception as e:  # unexpected: surface as TransportError for failover
+                    self._record_call_failure(what, e, type(e).__name__)
+                    raise TransportError(f"cloud request failed: {type(e).__name__}") from e
                 self._clear_outage(what)
                 now = self._clock()
+                # last_error stays: with 70 devices polled, the next call succeeds a moment after a
+                # failure and would erase the reason before anyone saw it. A new error replaces it.
                 if self._http_rtt_samples == before:
                     self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
                 else:
                     self.health.connected = True
                     self.health.state = "connected"
                     self.health.last_ok = now
-                raise
-            except TransportError as e:
-                self._record_call_failure(what, e, e)
-                raise
-            except Exception as e:  # unexpected: surface as TransportError for failover
-                self._record_call_failure(what, e, type(e).__name__)
-                raise TransportError(f"cloud request failed: {type(e).__name__}") from e
-            self._clear_outage(what)
-            now = self._clock()
-            # last_error stays: with 70 devices polled, the next call succeeds a moment after a
-            # failure and would erase the reason before anyone saw it. A new error replaces it.
-            if self._http_rtt_samples == before:
-                self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
-            else:
-                self.health.connected = True
-                self.health.state = "connected"
-                self.health.last_ok = now
-            if now - t0 >= SLOW_S:
-                warn_path(self.health, "slow", "SlowCall", f"{what} took {now - t0:.1f} s")
-            return res
+                if now - t0 >= SLOW_S:
+                    warn_path(self.health, "slow", "SlowCall", f"{what} took {now - t0:.1f} s")
+                return res
+        except BaseException:
+            if not callable(target) and asyncio.iscoroutine(target):
+                target.close()
+            raise
 
     def set_excluded(self, excluded: Iterable[str]) -> None:
         """Skip excluded DIDs in reachability checks."""
         self._excluded = normalize_excluded(excluded)
 
     async def list_devices(self) -> list[DeviceInfo]:
-        devs = await self._timed(self.api.device_list(), "device list")
+        devs = await self._timed(lambda: self.api.device_list(), "device list")
         self._devices = {d.did: d for d in devs}
         reg = getattr(self.api, "register_device_models", None)
         if callable(reg):
@@ -207,14 +219,18 @@ class CloudHttpTransport(Transport):
             if callable(reg):
                 reg(self._devices.values())
             self._models_registered = True
-        return await self._timed(self.api.prop_get(keys, self.kind), f"read of {len(keys)} props")
+        return await self._timed(
+            lambda: self.api.prop_get(keys, self.kind), f"read of {len(keys)} props"
+        )
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
         if not isinstance(values, (list, tuple)):
             values = list(values)
         if not values:
             return []
-        return await self._timed(self.api.prop_set(values, self.kind), f"write of {len(values)} props")
+        return await self._timed(
+            lambda: self.api.prop_set(values, self.kind), f"write of {len(values)} props"
+        )
 
     async def call_action(self, call: ActionCall) -> dict[str, Any]:
-        return await self._timed(self.api.action(call), "action")
+        return await self._timed(lambda: self.api.action(call), "action")

@@ -16,6 +16,7 @@ from typing import Any
 from unihome.core.bus import AVAILABILITY, DEVICES, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.core.values import safe_bool
+from unihome.net.engine import spawn_bg_task
 from unihome.platforms._lan_common import norm_mac_compact
 from unihome.transports.base import NotSupported, Transport, TransportError
 
@@ -605,16 +606,8 @@ class HaierLanTransport(Transport):
             if publish:
                 self._publish_attr(dev, sib.key, sval)
 
-    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
-        self._bg_tasks.discard(task)
-        if not task.cancelled():
-            with contextlib.suppress(BaseException):
-                task.exception()
-
     def _spawn_bg_task(self, coro: Any) -> None:
-        task = asyncio.create_task(coro)
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._on_bg_task_done)
+        spawn_bg_task(self._bg_tasks, coro)
 
     def _publish_and_sync_prop(
         self, dev: _HaierDev, key: PropKey, attr_name: str, val: Any

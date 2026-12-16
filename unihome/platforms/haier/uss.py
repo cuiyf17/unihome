@@ -23,7 +23,7 @@ import zlib
 
 from unihome.core.native import get_native_core
 from unihome.net.engine import configure_tcp_socket
-from unihome.platforms._lan_common import norm_mac_compact
+from unihome.platforms._lan_common import norm_mac_compact, opt_int
 from unihome.transports.base import NotSupported
 
 from .protocol import HaierProtocolError
@@ -112,12 +112,7 @@ _GATEWAY_AUTH_BLOCK = (
 
 
 def _opt_int(val: object) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        return int(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+    return opt_int(val, allow_bool=False, round_float=False)
 
 # Trust anchor for Haier's China uSDK MQTT gateway (gw.haier.net).
 _CHINA_GW_CA_PEM = """-----BEGIN CERTIFICATE-----

@@ -472,6 +472,22 @@ class SharedProxyAdapter:
         return self._client is not None
 
     @property
+    def ble_connected_addrs(self) -> frozenset[int] | None:
+        client = self._client
+        if client is None:
+            return frozenset()
+        addrs = getattr(client, "ble_connected_addrs", None)
+        if isinstance(addrs, (set, frozenset)):
+            return frozenset(addrs)
+        if self._conn_unsubs:
+            return frozenset(self._conn_unsubs)
+        return None
+
+    def _ensure_gatt_notify(self, client: Any) -> None:
+        if hasattr(client, "_on_gatt_notify") and getattr(client, "_on_gatt_notify", None) is None:
+            client._on_gatt_notify = self._on_gatt_notify
+
+    @property
     def connections_free(self) -> int:
         fn = getattr(self._mgr, "ble_connections_free", None)
         if callable(fn):
@@ -539,6 +555,7 @@ class SharedProxyAdapter:
         if client is None:
             raise EspHomeApiError(f"shared client disconnected: {self.name}")
         if callable(getattr(client, "ble_connect", None)):
+            self._ensure_gatt_notify(client)
             return int(await client.ble_connect(address, address_type=address_type, use_cache=use_cache, timeout=timeout))
         conn_fn = getattr(client, "bluetooth_device_connect", None)
         if not callable(conn_fn):
@@ -549,6 +566,7 @@ class SharedProxyAdapter:
             if not fut.done():
                 fut.set_result((bool(connected), int(mtu or 23), int(error or 0)))
             elif not connected:
+                self._conn_unsubs.pop(address, None)
                 self._on_gatt_notify(self.name, address, 0, b"")
 
         ff_fn = getattr(self._mgr, "ble_feature_flags", None)
@@ -628,6 +646,7 @@ class SharedProxyAdapter:
         if client is None:
             raise EspHomeApiError(f"shared client disconnected: {self.name}")
         if callable(getattr(client, "ble_start_notify", None)):
+            self._ensure_gatt_notify(client)
             await client.ble_start_notify(address, handle, enable=enable, timeout=timeout)
             return
         if not enable:

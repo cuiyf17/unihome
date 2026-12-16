@@ -672,15 +672,6 @@ class CloudAccountManager:
         """Flush any deferred room-override snapshot save immediately."""
         if self._logged_out_marker or self._closed:
             return
-        was_delay_armed = self._delay_save_armed
-        was_dirty = self._dirty_snapshot
-        if not (
-            self._coalesced_save_task is not None
-            or was_delay_armed
-            or was_dirty
-            or (self._saved_sig is None and bool(self.data))
-        ):
-            return
         if (
             self._confirmed_sig is not None
             and _snapshot_sig(self.data) == self._confirmed_sig
@@ -688,6 +679,14 @@ class CloudAccountManager:
             self._cancel_pending_save()
             self._saved_sig = self._confirmed_sig
             self._dirty_snapshot = False
+            return
+        was_delay_armed = self._delay_save_armed
+        was_dirty = self._dirty_snapshot
+        if not (
+            self._coalesced_save_task is not None
+            or was_delay_armed
+            or was_dirty
+        ):
             return
         await self._async_save_snapshot(force=was_delay_armed and self._confirmed_sig is None)
 

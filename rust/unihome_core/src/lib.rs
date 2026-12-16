@@ -16,6 +16,7 @@ mod omni;
 #[cfg(feature = "smartcore-omni")]
 use tracing as _;
 mod protocols;
+mod py_util;
 mod stream_codecs;
 
 #[pymodule]
@@ -27,10 +28,10 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SMARTHOME_CORE_REV", core_rev)?;
     m.add("SMARTHOME_CORE_VERSION", format!("{pkg_ver}+{core_rev}"))?;
     let build_info = PyDict::new_bound(m.py());
-    build_info.set_item("core_rev", core_rev)?;
-    build_info.set_item("bridge_api_version", mesh_core::BRIDGE_API_VERSION)?;
-    build_info.set_item("catalog_format", "uhcb-v2")?;
-    build_info.set_item("target", env!("UNIHOME_BUILD_TARGET"))?;
+    py_util::dict_set!(m.py(), build_info, "core_rev", core_rev);
+    py_util::dict_set!(m.py(), build_info, "bridge_api_version", mesh_core::BRIDGE_API_VERSION);
+    py_util::dict_set!(m.py(), build_info, "catalog_format", "uhcb-v2");
+    py_util::dict_set!(m.py(), build_info, "target", env!("UNIHOME_BUILD_TARGET"));
     #[allow(unused_mut)]
     let mut sc_mods: Vec<&'static str> = Vec::new();
     #[cfg(feature = "smartcore-omni")]
@@ -53,7 +54,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         sc_mods.push("gemini");
         gemini::register(m)?;
     }
-    build_info.set_item("smartcore_modules", PyList::new_bound(m.py(), sc_mods))?;
+    py_util::dict_set!(m.py(), build_info, "smartcore_modules", PyList::new_bound(m.py(), sc_mods));
     m.add("CORE_BUILD_INFO", build_info)?;
     catalog::register(m)?;
     ble::register(m)?;

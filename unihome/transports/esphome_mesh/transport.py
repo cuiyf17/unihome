@@ -21,7 +21,7 @@ from unihome.core.types import (
     PropValue,
     TransportKind,
 )
-from unihome.transports._common import mark_connected, mark_error
+from unihome.transports._common import is_sleepy_mesh_model, mark_connected, mark_error
 from unihome.transports.base import DeviceOffline, NotSupported, Transport, TransportError
 
 from .pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, proxy_seeds_within_epsilon
@@ -236,17 +236,7 @@ def _infer_mesh_category(model: str, current: str = "") -> str:
 
 def _is_sleepy_mesh_device(dev: MeshDeviceSpec) -> bool:
     """Return True for passive/battery BLE Mesh categories without mains actuators."""
-    m_exact = (dev.model or "").strip().lower()
-    if m_exact in _MAINS_MESH_SENSOR_MODELS:
-        return False
-    cat = (dev.category or "").strip().lower()
-    if cat in _SLEEPY_MESH_CATEGORIES:
-        return True
-    if cat in ("", "switch") and dev.model:
-        m = dev.model.strip().lower()
-        if not any(tok in m for tok in _MAINS_MODEL_TOKENS) and any(tok in m for tok in _SLEEPY_MODEL_TOKENS):
-            return True
-    return False
+    return is_sleepy_mesh_model(dev.model, dev.category)
 
 
 class _PendingMeshVerify:
@@ -336,6 +326,7 @@ class EspHomeMeshTransport(Transport):
         self._cached_props: collections.OrderedDict[tuple[str, int, int], Any] = collections.OrderedDict()
         self.avg_ack_ms: float | None = None
         self._write_locks: dict[str, asyncio.Lock] = {}
+        self._seq_alloc_lock = asyncio.Lock()
         self._stopped = False
         self.decoder: meshmod.MeshDecoder | None = None
         self.correlator = meshmod.TxCorrelator()
@@ -675,8 +666,7 @@ class EspHomeMeshTransport(Transport):
                     dst, access, _notify = _encode_set_access(
                         dev, pending.siid, pending.piid, pending.target, self.state.next_tid()
                     )
-                    await self._async_prepare_seq(2)
-                    pdus = self._build_pdus(dst, access)
+                    pdus = await self._prepare_and_build_pdus(dst, access, count=2)
                     if not pdus:
                         break
                     retry_bearer = ""
@@ -717,8 +707,7 @@ class EspHomeMeshTransport(Transport):
                 if dev is None or dev.pri_address <= 0 or meshmod.is_group_address(dev.pri_address):
                     return
                 dst, access = _encode_get_access(dev, pending.siid, pending.piid)
-                await self._async_prepare_seq(2)
-                get_pdus = self._build_pdus(dst, access)
+                get_pdus = await self._prepare_and_build_pdus(dst, access, count=2)
                 if get_pdus:
                     pending.received_any = False
                     q_ok, _q_bearer, _q_detail = await self._dispatch_pool_pdus(
@@ -899,6 +888,11 @@ class EspHomeMeshTransport(Transport):
             and did not in self._reset_dids
         )
 
+    async def _prepare_and_build_pdus(self, dst: int, access: bytes, *, count: int = 2) -> list[bytes]:
+        async with self._seq_alloc_lock:
+            await self._async_prepare_seq(count)
+            return self._build_pdus(dst, access)
+
     async def _async_prepare_seq(self, count: int = 1) -> None:
         if self.state.has_reserved_seq(count):
             return
@@ -972,14 +966,14 @@ class EspHomeMeshTransport(Transport):
         if not active_items:
             return [r for r in results if r is not None]
 
-        await self._async_prepare_seq(max(1, len(active_items) * 2))
+        async with self._seq_alloc_lock:
+            await self._async_prepare_seq(max(1, len(active_items) * 2))
 
         async def _fetch_one(
             k: PropKey, dev: MeshDeviceSpec, *, mark_unreachable: bool = True
         ) -> PropValue:
             dst, access = _encode_get_access(dev, k.siid, k.piid)
-            await self._async_prepare_seq(2)
-            pdus = self._build_pdus(dst, access)
+            pdus = await self._prepare_and_build_pdus(dst, access, count=2)
             fut = self.correlator.register(dst, k.siid, k.piid)
             t0 = time.monotonic()
             try:
@@ -1142,35 +1136,35 @@ class EspHomeMeshTransport(Transport):
         if not values_list:
             return []
 
-        await self._async_prepare_seq(max(1, len(values_list) * 4))
-
         prepared: list[dict[str, Any]] = []
-        for pv in values_list:
-            dev = self._require_device(pv.key.did)
-            if dev.did in self._reset_dids:
-                raise DeviceOffline(f"mesh device reset: {dev.did}", code=-704083036)
-            is_grp = meshmod.is_group_address(dev.pri_address)
-            dst, access, _notify = _encode_set_access(
-                dev, pv.key.siid, pv.key.piid, pv.value, self.state.next_tid()
-            )
-            await self._async_prepare_seq(4)
-            pdus = self._build_pdus(dst, access)
-            prepared.append(
-                {
-                    "pv": pv,
-                    "dev": dev,
-                    "is_grp": is_grp,
-                    "dst": dst,
-                    "pdus": pdus,
-                    "fut": None,
-                    "vkey": (dev.did, pv.key.siid, pv.key.piid),
-                    "pending": None,
-                    "handoff": False,
-                    "t0": 0.0,
-                    "reply_ts": 0.0,
-                    "bearer": "",
-                }
-            )
+        async with self._seq_alloc_lock:
+            await self._async_prepare_seq(max(1, len(values_list) * 4))
+            for pv in values_list:
+                dev = self._require_device(pv.key.did)
+                if dev.did in self._reset_dids:
+                    raise DeviceOffline(f"mesh device reset: {dev.did}", code=-704083036)
+                is_grp = meshmod.is_group_address(dev.pri_address)
+                dst, access, _notify = _encode_set_access(
+                    dev, pv.key.siid, pv.key.piid, pv.value, self.state.next_tid()
+                )
+                await self._async_prepare_seq(4)
+                pdus = self._build_pdus(dst, access)
+                prepared.append(
+                    {
+                        "pv": pv,
+                        "dev": dev,
+                        "is_grp": is_grp,
+                        "dst": dst,
+                        "pdus": pdus,
+                        "fut": None,
+                        "vkey": (dev.did, pv.key.siid, pv.key.piid),
+                        "pending": None,
+                        "handoff": False,
+                        "t0": 0.0,
+                        "reply_ts": 0.0,
+                        "bearer": "",
+                    }
+                )
 
         unicast_items = [item for item in prepared if not item["is_grp"]]
         for item in unicast_items:
@@ -1307,25 +1301,27 @@ class EspHomeMeshTransport(Transport):
                 parts.append(meshmod.encode_miot_value("string", param))
         in_bytes = b"".join(parts)
         access = meshmod.encode_miot_action(call.siid, call.aiid, self.state.next_tid(), in_bytes)
-        await self._async_prepare_seq(4)
-        pdus = self._build_pdus(dev.pri_address, access)
+        pdus = await self._prepare_and_build_pdus(dev.pri_address, access, count=4)
         fut = self.correlator.register(dev.pri_address, call.siid, call.aiid)
         t0 = time.monotonic()
-        ok, bearer, detail = await self._dispatch_pool_pdus(pdus, target_did=dev.did, target_mac=dev.mac)
-        if not ok:
-            fut.cancel()
-            mark_error(self, detail)
-            raise TransportError(detail)
         ack_data: dict[str, Any] = {}
         code = 1
         try:
-            reply = await asyncio.wait_for(fut, timeout=self.ack_timeout_s)
-            ack_data = dict(reply.data)
-            code = 0
-            self._mark_device_heard(dev.did)
-            self._record_ack_rtt(dev.did, (time.monotonic() - t0) * 1000.0, bearer=bearer)
-        except TimeoutError:
-            code = 1
+            ok, bearer, detail = await self._dispatch_pool_pdus(pdus, target_did=dev.did, target_mac=dev.mac)
+            if not ok:
+                mark_error(self, detail)
+                raise TransportError(detail)
+            try:
+                reply = await asyncio.wait_for(fut, timeout=self.ack_timeout_s)
+                ack_data = dict(reply.data)
+                code = 0
+                self._mark_device_heard(dev.did)
+                self._record_ack_rtt(dev.did, (time.monotonic() - t0) * 1000.0, bearer=bearer)
+            except TimeoutError:
+                code = 1
+        finally:
+            if not fut.done():
+                fut.cancel()
         if code == 0:
             rtt_ms = (time.monotonic() - t0) * 1000.0
             self._record_rtt(rtt_ms, update_state=True)
@@ -1345,10 +1341,12 @@ class EspHomeMeshTransport(Transport):
             return float(self.health.rtt_ms_ewma or 0.0)
         if not self.pool.has_connected_proxy:
             raise TransportError("no connected ESPHome proxy")
-        t0 = time.monotonic()
-        await asyncio.sleep(0)
-        rtt_ms = (time.monotonic() - t0) * 1000.0
-        return self._record_rtt(rtt_ms, update_state=True)
+        best = self.pool.best_proxy_rtt_ms()
+        if best is not None:
+            return self._record_rtt(best, update_state=True)
+        if self.health.rtt_ms_ewma is not None:
+            return float(self.health.rtt_ms_ewma)
+        return 0.0
 
     def rotate_src_addr(self) -> dict[str, Any]:
         """Rotate controller source unicast address for RPL isolation and rebuild decoder."""

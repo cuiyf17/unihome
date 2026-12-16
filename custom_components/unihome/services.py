@@ -26,7 +26,6 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from ._util import now_local
 from .core import stack_adapter as sa
 from .entity import effective_platform
-from .bridges.xiaoai import async_speak_via_mina, async_try_mina_tts, prefers_mina_tts
 from .const import (
     CLOUD_API_ALLOW,
     SERVICE_AI_COMMAND,
@@ -39,6 +38,7 @@ from .const import (
     SERVICE_INTELLIGENT_SPEAKER,
     SERVICE_MIGRATE_RESTORE,
     SERVICE_MIGRATE_TAKEOVER,
+    SERVICE_OPTIMIZE_MEMORY,
     SERVICE_REFRESH_SPEC,
     SERVICE_RENEW_DEVICES,
     SERVICE_REQUEST_API,
@@ -91,6 +91,9 @@ SCHEMAS: dict[str, vol.Schema] = {
         vol.Optional("speaker"): str,
         vol.Optional("area"): str,
         vol.Optional("speak"): bool,
+    }),
+    SERVICE_OPTIMIZE_MEMORY: vol.Schema({
+        vol.Optional("purge_deleted_registry", default=False): bool,
     }),
 }
 MAX_AI_TEXT = 500
@@ -468,6 +471,8 @@ async def _intelligent_speaker(hass: HomeAssistant, call: ServiceCall) -> dict[s
     if mode != "wake_up" and (not text or len(text) > MAX_SPEAKER_TEXT):
         raise HomeAssistantError(f"text must be 1..{MAX_SPEAKER_TEXT} characters")
     await _authorize_device_call(hass, rt, call, did, mode="control")
+    from .bridges.xiaoai import async_try_mina_tts, prefers_mina_tts
+
     info = rt.hub.device(did)
     model = str(getattr(info, "model", "") or "")
     if mode == "play" and prefers_mina_tts(model):
@@ -520,6 +525,8 @@ async def _xiaoai_speak(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
     if not text or len(text) > MAX_SPEAKER_TEXT:
         raise HomeAssistantError(f"text must be 1..{MAX_SPEAKER_TEXT} characters")
     await _authorize_device_call(hass, rt, call, did, mode="control")
+    from .bridges.xiaoai import async_speak_via_mina
+
     try:
         dev = await async_speak_via_mina(hass, rt, did, text)
     except HomeAssistantError:
@@ -767,6 +774,22 @@ async def _ai_command(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
     return _jsonable(res)
 
 
+async def _optimize_memory(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    await _require_admin(hass, call)
+    rt = get_runtime(hass)
+    from .ecosystems.system_optimizer import async_apply_ha_optimization
+
+    res = await async_apply_ha_optimization(
+        hass,
+        rt,
+        {
+            "trim_memory": True,
+            "purge_deleted_registry": bool(call.data.get("purge_deleted_registry", False)),
+        },
+    )
+    return _jsonable(res)
+
+
 HANDLERS = {
     SERVICE_SET_PROPERTY: (_set_property, SupportsResponse.OPTIONAL),
     SERVICE_GET_PROPERTY: (_get_property, SupportsResponse.ONLY),
@@ -783,13 +806,14 @@ HANDLERS = {
     SERVICE_MIGRATE_TAKEOVER: (_migrate_takeover, SupportsResponse.OPTIONAL),
     SERVICE_MIGRATE_RESTORE: (_migrate_restore, SupportsResponse.OPTIONAL),
     SERVICE_AI_COMMAND: (_ai_command, SupportsResponse.OPTIONAL),
+    SERVICE_OPTIMIZE_MEMORY: (_optimize_memory, SupportsResponse.OPTIONAL),
 }
 
 
 def async_register_services(hass: HomeAssistant) -> None:
     if hass.services.has_service(DOMAIN, SERVICE_SET_PROPERTY):
         return
-    for name in SERVICES:
+    for name in (*SERVICES, SERVICE_OPTIMIZE_MEMORY):
         func, supports = HANDLERS[name]
 
         async def _handler(call: ServiceCall, _f=func, _name=name) -> Any:
@@ -801,5 +825,5 @@ def async_register_services(hass: HomeAssistant) -> None:
 
 
 def async_unregister_services(hass: HomeAssistant) -> None:
-    for name in SERVICES:
+    for name in (*SERVICES, SERVICE_OPTIMIZE_MEMORY):
         hass.services.async_remove(DOMAIN, name)

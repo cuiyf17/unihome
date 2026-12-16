@@ -1,6 +1,34 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 from homeassistant.components._base import Entity, IntFlag
+
+
+@dataclass(frozen=True)
+class WebRTCAnswer:
+    """Stub HA 2026.9+ WebRTCAnswer message."""
+
+    answer: str
+
+
+@dataclass(frozen=True)
+class WebRTCCandidate:
+    """Stub HA 2026.9+ WebRTCCandidate message."""
+
+    candidate: object
+
+
+@dataclass(frozen=True)
+class WebRTCError:
+    """Stub HA 2026.9+ WebRTCError message."""
+
+    code: str
+    message: str
+
+
+WebRTCSendMessage = Callable[[WebRTCAnswer | WebRTCCandidate | WebRTCError], None]
 
 
 class CameraEntityFeature(IntFlag):

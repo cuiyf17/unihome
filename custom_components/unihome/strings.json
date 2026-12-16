@@ -406,6 +406,16 @@
           "description": "Read the reply aloud on the target or nearest speaker"
         }
       }
+    },
+    "optimize_memory": {
+      "name": "Optimize system memory",
+      "description": "Admins only: trim UniHome transient caches, ask the OS allocator (jemalloc/glibc/darwin) to release free pages, and optionally purge orphaned deleted entity/device registry entries.",
+      "fields": {
+        "purge_deleted_registry": {
+          "name": "Purge orphaned deleted registry entries",
+          "description": "Remove orphaned deleted_entities and deleted_devices tombstones while keeping active integration history."
+        }
+      }
     }
   },
   "exceptions": {
@@ -460,6 +470,9 @@
       },
       "sgcc_last_day_usage": {
         "name": "Last Day Usage"
+      },
+      "sgcc_last_day_cost": {
+        "name": "Yesterday's Electricity Cost"
       },
       "sgcc_month_usage": {
         "name": "Monthly Usage"

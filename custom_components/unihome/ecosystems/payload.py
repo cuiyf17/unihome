@@ -13,6 +13,7 @@ from unihome.platforms.esphome import (
 )
 
 from .._util import (
+    attached_sub,
     device_config_entry_ids,
     iter_device_entries,
     name_variants as _name_variants,
@@ -337,9 +338,9 @@ def _mesh_pool_status(hass: Any, *, runtime: Any = None) -> dict[str, Any]:
                 pass
         opt_fn = getattr(rt, "option", None)
         cand_fn = getattr(rt, "ble_discovered_candidates", None)
-        healer = getattr(rt, "mesh_self_healer", None)
+        healer = attached_sub(rt, "_mesh_self_healer", "mesh_self_healer")
         hist_fn = getattr(healer, "history_list", None) if healer is not None else None
-        rble = getattr(rt, "router_ble", None)
+        rble = attached_sub(rt, "_router_ble", "router_ble")
         rble_rows = list(rble.snapshot() or ()) if rble is not None and callable(getattr(rble, "snapshot", None)) else []
         disc_extra: dict[str, Any] = {
             "auto_discover_join": bool(opt_fn("ble_auto_discover_join", True)) if callable(opt_fn) else True,

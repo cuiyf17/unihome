@@ -84,7 +84,13 @@ def _need_cloud_flow(hass: HomeAssistant, connection: Any, msg: dict) -> tuple[A
     return rt, flow_id
 
 
-def _activate_cloud_after_login(hass: HomeAssistant, rt: Any) -> None:
+def _activate_cloud_after_login(
+    hass: HomeAssistant,
+    rt: Any,
+    *,
+    region: str | None = None,
+    extra_options: Mapping[str, Any] | None = None,
+) -> None:
     """Push cloud status, promote entry to cloud mode with auto fallback, and reload."""
     rt.panel_push("cloud", rt.cloud_payload())
     rt.reload_scheduled = True
@@ -95,9 +101,11 @@ def _activate_cloud_after_login(hass: HomeAssistant, rt: Any) -> None:
 
     cur_opts = dict(getattr(entry, "options", None) or {})
     new_opts = dict(cur_opts)
-    region = (getattr(rt.account, "data", None) or {}).get("region") or rt.pending_region
-    if region:
-        new_opts["cloud_region"] = region
+    eff_region = region or (getattr(rt.account, "data", None) or {}).get("region") or rt.pending_region
+    if eff_region:
+        new_opts["cloud_region"] = eff_region
+    if extra_options:
+        new_opts.update(extra_options)
     transports = cur_opts.get("transports")
     if isinstance(transports, Mapping):
         new_transports = dict(transports)

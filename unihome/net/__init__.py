@@ -15,6 +15,7 @@ from .engine import (
     record_error,
     record_rtt,
     safe_close_writer,
+    spawn_bg_task,
     tcp_probe,
 )
 
@@ -36,6 +37,7 @@ __all__ = [
     "record_error",
     "record_rtt",
     "safe_close_writer",
+    "spawn_bg_task",
     "stable_after",
     "tcp_probe",
 ]

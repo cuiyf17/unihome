@@ -15,7 +15,7 @@ from homeassistant.helpers.storage import Store
 
 from .._util import run_blocking
 from ..native import get_native_core
-from ._common import async_get_ha_zeroconf
+from ._common import async_register_mdns_service
 from .hamh_migrator import (
     _probe_tcp_listening,
     check_matter_port_conflict,
@@ -29,8 +29,9 @@ _STORE_VERSION = 1
 _STORE_KEY = "unihome.smartcore_matter"
 
 
-def _default_matter_cfg(hass: HomeAssistant) -> dict[str, Any]:
-    fabrics_path = resolve_storage_dir(hass) / "unihome_smartcore_matter_fabrics.json"
+def _default_matter_cfg(hass: HomeAssistant, *, storage_dir: Path | None = None) -> dict[str, Any]:
+    resolved_dir = storage_dir if storage_dir is not None else resolve_storage_dir(hass)
+    fabrics_path = resolved_dir / "unihome_smartcore_matter_fabrics.json"
     return {
         "enabled": False,
         "listen_port": 5540,
@@ -78,6 +79,7 @@ class SmartCoreMatterManager:
     __slots__ = (
         "_config",
         "_last_port_conflict",
+        "_last_saved_json",
         "_mdns_handles",
         "_pairing_cache",
         "_running",
@@ -97,29 +99,36 @@ class SmartCoreMatterManager:
         self._running = False
         self._last_port_conflict: dict[str, Any] | None = None
         self._pairing_cache: dict[tuple[int, int, int, int], dict[str, Any]] = {}
+        self._last_saved_json: str | None = None
 
     async def _async_load_store(self) -> dict[str, Any]:
         if self._config:
             return self._config
-        defaults = _default_matter_cfg(self.hass)
+        storage_dir = await run_blocking(self.hass, resolve_storage_dir, self.hass)
+        defaults = _default_matter_cfg(self.hass, storage_dir=storage_dir)
         loaded = await self._store.async_load()
         if isinstance(loaded, dict):
             self._config = {**defaults, **loaded}
             if not self._config.get("storage_path"):
                 self._config["storage_path"] = defaults["storage_path"]
+            self._last_saved_json = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         else:
             self._config = defaults
         return self._config
 
     async def _async_save_store(self) -> None:
+        serialized = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if serialized == self._last_saved_json:
+            return
         await self._store.async_save(self._config)
+        self._last_saved_json = serialized
 
     async def async_scan_hamh(self, extra_paths: Iterable[str] = ()) -> list[dict[str, Any]]:
-        cfg_dir = resolve_storage_dir(self.hass).parent
-        return await run_blocking(
-            self.hass,
-            lambda: scan_hamh_installations(cfg_dir, extra_paths=extra_paths),
-        )
+        def _scan() -> list[dict[str, Any]]:
+            cfg_dir = resolve_storage_dir(self.hass).parent
+            return scan_hamh_installations(cfg_dir, extra_paths=extra_paths)
+
+        return await run_blocking(self.hass, _scan)
 
     async def async_check_port(
         self,
@@ -157,9 +166,8 @@ class SmartCoreMatterManager:
                 self._last_port_conflict = res
                 return res
 
-        cfg_dir = resolve_storage_dir(self.hass).parent
-
         def _probe() -> dict[str, Any]:
+            cfg_dir = resolve_storage_dir(self.hass).parent
             installs = (
                 list(installations)
                 if installations is not None
@@ -182,17 +190,20 @@ class SmartCoreMatterManager:
         """Import bridge name, featureFlags, and filter rules from existing HAMH storage."""
         await self._async_load_store()
         extras = [storage_path] if storage_path.strip() else ()
-        target_storage = Path(storage_path).expanduser().resolve() if storage_path.strip() else None
         installs = await self.async_scan_hamh(extras)
-        ordered_installs = installs
-        if target_storage is not None:
-            matched_installs = [
+
+        def _match_installs() -> list[dict[str, Any]]:
+            if not storage_path.strip():
+                return installs
+            target_storage = Path(storage_path).expanduser().resolve()
+            matched = [
                 inst
                 for inst in installs
                 if inst.get("storage_path") and Path(str(inst["storage_path"])).resolve() == target_storage
             ]
-            if matched_installs:
-                ordered_installs = matched_installs
+            return matched or installs
+
+        ordered_installs = await run_blocking(self.hass, _match_installs)
         selected_inst: dict[str, Any] | None = None
         selected_bridge: dict[str, Any] | None = None
         for inst in ordered_installs:
@@ -254,34 +265,63 @@ class SmartCoreMatterManager:
         matcher = compile_hamh_filter(flt)
         return [s for s in snaps if matcher(s)]
 
+    async def _async_sync_srv_devices(
+        self,
+        srv: Any,
+        flt: Mapping[str, Any] | None,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> int:
+        all_snaps = self.omni.build_entity_snapshots() if snapshots is None else snapshots
+        if flt:
+            matcher = compile_hamh_filter(flt)
+            filtered = [s for s in all_snaps if matcher(s)]
+        else:
+            filtered = all_snaps
+        if hasattr(srv, "sync_from_switchboard"):
+            if snapshots is None and filtered:
+                self.omni._push_snapshots_to_switchboard(self.omni.switchboard, filtered, "ha")
+            eids = [str(s["entity_id"]) for s in filtered if s.get("entity_id")] if flt else None
+            await run_blocking(self.hass, srv.sync_from_switchboard, eids)
+            return len(filtered)
+        await run_blocking(self.hass, srv.set_devices_json, json.dumps(filtered, allow_nan=False))
+        return len(filtered)
+
     async def async_update_filter(self, flt: Mapping[str, Any]) -> dict[str, Any]:
         await self._async_load_store()
         self._config["filter"] = dict(flt)
         await self._async_save_store()
         if self._server is not None:
-            snaps = self.filter_snapshots(self.omni.build_entity_snapshots())
-            self._server.set_devices_json(json.dumps(snaps, allow_nan=False))
+            await self._async_sync_srv_devices(self._server, self._config.get("filter"))
         return {"ok": True, "filter": self._config["filter"]}
 
-    async def async_refresh_devices(self) -> int:
+    async def async_refresh_devices(
+        self,
+        *,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> int:
         """Re-apply Matter device filter against current HA states when running."""
         if self._server is None or not self._running:
             return 0
-        filtered = self.filter_snapshots(self.omni.build_entity_snapshots())
-        await run_blocking(
-            self.hass,
-            self._server.set_devices_json,
-            json.dumps(filtered, allow_nan=False),
+        return await self._async_sync_srv_devices(
+            self._server, self._config.get("filter"), snapshots
         )
-        return len(filtered)
 
-    async def async_ensure_started(self) -> dict[str, Any]:
+    async def async_ensure_started(
+        self,
+        *,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         await self._async_load_store()
         if self._running:
             return {"ok": True, "already_running": True, **self.status()}
-        return await self.async_start()
+        return await self.async_start(snapshots=snapshots)
 
-    async def async_start(self, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    async def async_start(
+        self,
+        overrides: Mapping[str, Any] | None = None,
+        *,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         await self._async_load_store()
         candidate_cfg = dict(self._config)
         if overrides:
@@ -351,14 +391,9 @@ class SmartCoreMatterManager:
             json.dumps(rust_cfg),
             self.omni.switchboard,
         )
-        all_snaps = self.omni.build_entity_snapshots()
-        flt = candidate_cfg.get("filter") or {}
-        if flt:
-            matcher = compile_hamh_filter(flt)
-            filtered = [s for s in all_snaps if matcher(s)]
-        else:
-            filtered = all_snaps
-        await run_blocking(self.hass, srv.set_devices_json, json.dumps(filtered, allow_nan=False))
+        bridged_count = await self._async_sync_srv_devices(
+            srv, candidate_cfg.get("filter"), snapshots
+        )
         bound_port = await run_blocking(self.hass, srv.start)
 
         # Commit config changes only after srv.start() succeeds.
@@ -379,7 +414,7 @@ class SmartCoreMatterManager:
         )
 
         await self._async_advertise_mdns(bound_port, dict(srv.pairing_info()))
-        return {"ok": True, "port": bound_port, "bridged_count": len(filtered), **self.status()}
+        return {"ok": True, "port": bound_port, "bridged_count": bridged_count, **self.status()}
 
     def _filter_announce_addresses(self, raw_addrs: Iterable[Any]) -> list[str]:
         strip_v6 = bool(self._config.get("strip_global_ipv6", True))
@@ -408,11 +443,6 @@ class SmartCoreMatterManager:
 
     async def _async_advertise_mdns(self, port: int, pairing: Mapping[str, Any]) -> None:
         try:
-            from homeassistant.components.zeroconf import AsyncServiceInfo
-
-            azc = await async_get_ha_zeroconf(self.hass)
-            if azc is None or port <= 0:
-                return
             await self._async_unregister_mdns()
             raw_vid = self._config.get("vendor_id")
             vid = int(0xFFF1 if raw_vid is None else raw_vid)
@@ -424,13 +454,6 @@ class SmartCoreMatterManager:
             disc = int(3840 if raw_disc is None else raw_disc)
             inst_id = f"{vid:04X}{pid:04X}{disc:04X}".upper()
             window_open = bool(pairing.get("window_open"))
-            parsed_addresses: list[str] = []
-            with suppress(Exception):
-                from homeassistant.components.network import async_get_announce_addresses
-
-                parsed_addresses = self._filter_announce_addresses(
-                    await async_get_announce_addresses(self.hass) or ()
-                )
             txt = {
                 "VP": f"{vid}+{pid}",
                 "D": str(disc),
@@ -441,18 +464,17 @@ class SmartCoreMatterManager:
                 "SII": "500",
                 "SAI": "300",
             }
-            svc_name = f"{inst_id}._matterc._udp.local."
-            host_name = f"{inst_id.lower()}.local."
-            primary = AsyncServiceInfo(
-                "_matterc._udp.local.",
-                svc_name,
+            handle = await async_register_mdns_service(
+                self.hass,
+                service_type="_matterc._udp.local.",
+                service_name=f"{inst_id}._matterc._udp.local.",
                 port=port,
                 properties=txt,
-                server=host_name,
-                parsed_addresses=parsed_addresses,
+                server=f"{inst_id.lower()}.local.",
+                address_filter=self._filter_announce_addresses,
             )
-            await azc.async_register_service(primary)
-            self._mdns_handles.append((azc, primary))
+            if handle is not None:
+                self._mdns_handles.append(handle)
         except ImportError:
             pass
         except Exception as err:

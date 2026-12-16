@@ -28,7 +28,7 @@ from unihome.core.types import (
 )
 from unihome.net.backoff import Backoff, capped_doubling, extended_delay, stable_after
 from unihome.net.engine import cancel_tasks, chunked, finish_cleanup, record_connected, tcp_probe
-from unihome.transports._common import is_presence_model, is_strict_int, normalize_excluded
+from unihome.transports._common import is_strict_int, normalize_excluded, should_emit_prop
 from unihome.transports.base import AmbiguousTransportError, NotSupported, Transport, TransportError
 
 from . import mdns, protocol as P
@@ -1404,10 +1404,14 @@ class CentralMipsTransport(Transport):
                 kmap[(n.siid, n.iid)] = time.monotonic()
                 val = n.body["value"]
                 dev = self._devices.get(n.did)
-                if (
-                    not is_presence_model(dev.model if dev is not None else None)
-                    and (isinstance(val, (bool, int, float, str)) or val is None)
-                    and not self._prop_diff.check_and_update_py(n.did, n.siid, n.iid, val)
+                if not should_emit_prop(
+                    self._prop_diff,
+                    n.did,
+                    n.siid,
+                    n.iid,
+                    val,
+                    model=dev.model if dev is not None else None,
+                    allow_none=True,
                 ):
                     continue
                 self.bus.publish(B.PROP, PropValue(key=PropKey(n.did, n.siid, n.iid),

@@ -140,17 +140,17 @@ def infer_area_from_text(
     return "", "", ""
 
 
-def _build_switch_as_x_reverse_map(hass: Any) -> dict[str, str]:
-    """Return ``light_entity_id -> source_switch_entity_id`` from switch_as_x entries."""
+def build_switch_as_x_maps(hass: Any) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(light_eid -> source_switch_eid, source_switch_eid -> light_eid)``."""
     ce = getattr(hass, "config_entries", None)
     if ce is None or not hasattr(ce, "async_entries"):
-        return {}
+        return {}, {}
     try:
         sax_entries = list(ce.async_entries("switch_as_x") or ())
     except Exception:
-        return {}
+        return {}, {}
     if not sax_entries:
-        return {}
+        return {}, {}
     try:
         from homeassistant.helpers import entity_registry as er
 
@@ -158,7 +158,6 @@ def _build_switch_as_x_reverse_map(hass: Any) -> dict[str, str]:
     except Exception:
         ent_reg = None
 
-    out: dict[str, str] = {}
     by_ce: dict[str, list[str]] = {}
     if ent_reg is not None:
         for ent in iter_entity_entries(ent_reg):
@@ -167,6 +166,8 @@ def _build_switch_as_x_reverse_map(hass: Any) -> dict[str, str]:
             if ceid and eid and getattr(ent, "platform", None) == "switch_as_x":
                 by_ce.setdefault(ceid, []).append(eid)
 
+    light_to_switch: dict[str, str] = {}
+    switch_to_light: dict[str, str] = {}
     for entry in sax_entries:
         opts = getattr(entry, "options", None)
         if not isinstance(opts, Mapping):
@@ -175,8 +176,14 @@ def _build_switch_as_x_reverse_map(hass: Any) -> dict[str, str]:
         if not src_eid:
             continue
         for light_eid in by_ce.get(str(getattr(entry, "entry_id", "") or ""), ()):
-            out[light_eid] = src_eid
-    return out
+            light_to_switch[light_eid] = src_eid
+            switch_to_light[src_eid] = light_eid
+    return light_to_switch, switch_to_light
+
+
+def _build_switch_as_x_reverse_map(hass: Any) -> dict[str, str]:
+    """Return ``light_entity_id -> source_switch_entity_id`` from switch_as_x entries."""
+    return build_switch_as_x_maps(hass)[0]
 
 
 def _collect_registry_context(hass: Any) -> tuple[dict[str, str], dict[str, Any], list[Any]]:

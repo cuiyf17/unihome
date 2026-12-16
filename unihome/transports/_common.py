@@ -36,6 +36,104 @@ def is_presence_model(model: str | None) -> bool:
     return ".sensor_occupy." in low or ".sensor_motion." in low or ".motion." in low
 
 
+_SLEEPY_MESH_CATEGORIES = frozenset({
+    "button",
+    "remote",
+    "wireless_switch",
+    "knob",
+    "sensor",
+    "binary_sensor",
+    "motion",
+    "motion_sensor",
+    "contact",
+    "door_sensor",
+    "magnet",
+    "water_leak",
+    "smoke",
+    "gas",
+    "temp_humi",
+    "thermometer",
+    "hygrometer",
+    "illuminance",
+    "occupancy",
+    "lock",
+    "door_lock",
+})
+_MAINS_MESH_SENSOR_MODELS = frozenset({
+    "linp.sensor_occupy.hb01",
+    "linp.sensor_occupy.es4b",
+    "yeelink.sensor_occupy.a",
+    "ainice.sensor_occupy.rd",
+    "izq.sensor_occupy.24",
+    "izq.sensor_occupy.24n",
+    "090615.sensor_occupy.mw",
+    "090615.sensor_occupy.xw",
+    "rhj.sensor_occupy.l730a",
+})
+_MAINS_MESH_MODEL_TOKENS = (
+    "light",
+    "bulb",
+    "lamp",
+    "ceiling",
+    "curtain",
+    "cover",
+    "blind",
+    "aircondition",
+    "thermostat",
+    "heater",
+    "climate",
+    "plug",
+    "outlet",
+    "relay",
+)
+_SLEEPY_MESH_MODEL_TOKENS = (
+    ".remote.",
+    ".button.",
+    ".knob.",
+    ".sensor",
+    ".magnet.",
+    ".motion.",
+    ".lock.",
+    "wireless_switch",
+    "door_lock",
+)
+
+
+def is_sleepy_mesh_model(model: str | None, category: str | None = None) -> bool:
+    """Return True for passive/battery BLE Mesh models that lack mains-powered actuators."""
+    m = (model or "").strip().lower()
+    if m in _MAINS_MESH_SENSOR_MODELS:
+        return False
+    cat = (category or "").strip().lower()
+    if cat and cat in _SLEEPY_MESH_CATEGORIES:
+        return True
+    if m and (not cat or cat == "switch"):
+        if (
+            not any(tok in m for tok in _MAINS_MESH_MODEL_TOKENS)
+            and any(tok in m for tok in _SLEEPY_MESH_MODEL_TOKENS)
+        ):
+            return True
+    return False
+
+
+def should_emit_prop(
+    prop_diff: Any,
+    did: str,
+    siid: int,
+    piid: int,
+    value: Any,
+    *,
+    model: str | None = None,
+    allow_none: bool = True,
+) -> bool:
+    """Return True when a scalar property push differs from cached state (or bypasses dedup)."""
+    if prop_diff is None or is_presence_model(model):
+        return True
+    if not (isinstance(value, (bool, int, float, str)) or (allow_none and value is None)):
+        return True
+    return bool(prop_diff.check_and_update_py(did, siid, piid, value))
+
+
 def coerce_int(value: Any, default: int | None = None) -> int | None:
     """Convert *value* to ``int`` safely, rejecting booleans and non-finite floats."""
     if type(value) is int:
@@ -120,6 +218,8 @@ __all__ = [
     "coerce_int",
     "compute_ewma",
     "is_loopback_host",
+    "is_presence_model",
+    "is_sleepy_mesh_model",
     "is_strict_int",
     "is_valid_port",
     "mark_connected",
@@ -127,5 +227,6 @@ __all__ = [
     "normalize_excluded",
     "normalize_ip",
     "parse_devices_bus_payload",
+    "should_emit_prop",
     "validate_host_hint",
 ]

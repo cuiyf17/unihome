@@ -42,6 +42,8 @@ class SmartCoreOmniManager:
     __slots__ = (
         "_bg_tasks",
         "_bus_unsubs",
+        "_drain_pending",
+        "_drain_running",
         "_drain_task",
         "_entity_meta",
         "_gemini",
@@ -56,6 +58,7 @@ class SmartCoreOmniManager:
         "_started",
         "_stopped",
         "_switchboard",
+        "_wakeup_fd",
         "hass",
         "rt",
     )
@@ -70,6 +73,9 @@ class SmartCoreOmniManager:
         self._matter: Any = None
         self._gemini: Any = None
         self._drain_task: asyncio.Task[Any] | None = None
+        self._drain_running = False
+        self._drain_pending = False
+        self._wakeup_fd: int | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._ha_started_unsub: Any = None
         self._ha_unsub: Any = None
@@ -257,8 +263,19 @@ class SmartCoreOmniManager:
     def _unihome_did_map(self) -> dict[str, str]:
         mapping: dict[str, str] = {}
         mgr = getattr(self.rt, "manager", None)
+        if mgr is None:
+            return mapping
+        objs = getattr(mgr, "objects", None)
+        if isinstance(objs, Mapping) and objs:
+            for ent in objs.values():
+                eid = getattr(ent, "entity_id", None)
+                did = getattr(ent, "did", None)
+                if isinstance(eid, str) and eid and did:
+                    mapping[eid] = str(did)
+            if mapping:
+                return mapping
         hub = getattr(self.rt, "hub", None)
-        if mgr is not None and hasattr(mgr, "entity_rows") and hub is not None:
+        if hasattr(mgr, "entity_rows") and hub is not None:
             for did in list(getattr(hub, "devices", {}) or ()):
                 with suppress(Exception):
                     for row in mgr.entity_rows(did):
@@ -267,11 +284,42 @@ class SmartCoreOmniManager:
                             mapping[eid] = str(did)
         return mapping
 
-    def sync_all_to_switchboard(self, origin: str = "ha") -> list[dict[str, Any]]:
-        sb = self._ensure_rust_core()
-        snaps = self.build_entity_snapshots()
+    def _push_snapshots_to_switchboard(
+        self,
+        sb: Any,
+        snaps: list[dict[str, Any]],
+        origin: str,
+    ) -> None:
+        if not snaps:
+            return
+        batch_fn = getattr(sb, "update_states_batch_py", None)
+        if callable(batch_fn):
+            batch_fn(snaps, origin)
+            return
+        one_fn = getattr(sb, "update_state_py", None)
+        if callable(one_fn):
+            for s in snaps:
+                one_fn(s, origin)
+            return
         for s in snaps:
             sb.update_state_json(json.dumps(s, allow_nan=False), origin)
+
+    def _push_snapshot_to_switchboard(self, sb: Any, snap: dict[str, Any], origin: str) -> None:
+        one_fn = getattr(sb, "update_state_py", None)
+        if callable(one_fn):
+            one_fn(snap, origin)
+            return
+        sb.update_state_json(json.dumps(snap, allow_nan=False), origin)
+
+    def sync_all_to_switchboard(
+        self,
+        origin: str = "ha",
+        *,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        sb = self._ensure_rust_core()
+        snaps = self.build_entity_snapshots() if snapshots is None else snapshots
+        self._push_snapshots_to_switchboard(sb, snaps, origin)
         return snaps
 
     # ------------------------------------------------------------ Start / Stop
@@ -295,7 +343,19 @@ class SmartCoreOmniManager:
                 prop_topic, *_ = sa.bus_topics()
                 self._bus_unsubs.append(rt_bus.subscribe(prop_topic, self._on_unihome_prop))
 
-        if self._drain_task is None:
+        if self._wakeup_fd is None and self._drain_task is None:
+            sb = self._ensure_rust_core()
+            fd_fn = getattr(sb, "wakeup_fd", None)
+            loop = getattr(self.hass, "loop", None)
+            add_reader = getattr(loop, "add_reader", None)
+            if callable(fd_fn) and callable(add_reader):
+                with suppress(Exception):
+                    fd = fd_fn()
+                    if isinstance(fd, int) and fd >= 0:
+                        add_reader(fd, self._on_switchboard_wakeup)
+                        self._wakeup_fd = fd
+                        self._on_switchboard_wakeup()
+        if self._wakeup_fd is None and self._drain_task is None:
             coro = self._drain_loop()
             create_bg = getattr(self.hass, "async_create_background_task", None)
             if callable(create_bg):
@@ -318,13 +378,13 @@ class SmartCoreOmniManager:
             return
         self._stopped = False
         self._ensure_listeners()
-        self.sync_all_to_switchboard("ha")
+        snaps = self.sync_all_to_switchboard("ha")
         if hap_en:
-            self._spawn_bg(self.hap.async_ensure_started())
+            self._spawn_bg(self.hap.async_ensure_started(snapshots=snaps))
         if mat_en:
-            self._spawn_bg(self.matter.async_ensure_started())
+            self._spawn_bg(self.matter.async_ensure_started(snapshots=snaps))
         if gem_en:
-            self._spawn_bg(self.gemini.async_start())
+            self._spawn_bg(self.gemini.async_start(sync_snapshots=False))
         if not getattr(self.hass, "is_running", True) and self._ha_started_unsub is None:
             ha_bus = getattr(self.hass, "bus", None)
             listen_once = getattr(ha_bus, "async_listen_once", None)
@@ -341,11 +401,11 @@ class SmartCoreOmniManager:
     async def _async_post_ha_start_refresh(self) -> None:
         if self._stopped:
             return
-        self.sync_all_to_switchboard("ha")
+        snaps = self.sync_all_to_switchboard("ha")
         if self._hap is not None and self._hap._running:
-            await self._hap.async_refresh_devices()
+            await self._hap.async_refresh_devices(snapshots=snaps)
         if self._matter is not None and self._matter._running:
-            await self._matter.async_refresh_devices()
+            await self._matter.async_refresh_devices(snapshots=snaps)
 
     def update_module_options(self, section: str, patch: Mapping[str, Any]) -> None:
         """Persist a SmartCore section into ``entry.options['smartcore']`` without triggering reload loops."""
@@ -443,7 +503,7 @@ class SmartCoreOmniManager:
                 if k in gem_opt and gem_opt[k] is not None:
                     gem_mgr._config[k] = gem_opt[k]
             gem_mgr._config["enabled"] = True
-            await gem_mgr._store.async_save(gem_mgr._config)
+            await gem_mgr._async_save_store()
             if gem_mgr._engine is not None:
                 gem_mgr._engine.update_config_json(json.dumps(gem_mgr._config))
             if not gem_mgr._running:
@@ -453,7 +513,7 @@ class SmartCoreOmniManager:
         elif self._gemini is not None:
             await self._gemini._async_load_store()
             self._gemini._config["enabled"] = False
-            await self._gemini._store.async_save(self._gemini._config)
+            await self._gemini._async_save_store()
             await self._gemini.async_stop()
 
     def _spawn_bg(self, coro: Any) -> None:
@@ -547,27 +607,47 @@ class SmartCoreOmniManager:
             "updated_at_ms": int(time.time() * 1000),
             "revision": 0,
         }
-        self._switchboard.update_state_json(json.dumps(snap, allow_nan=False), "ha")
+        self._push_snapshot_to_switchboard(self._switchboard, snap, "ha")
 
     def _on_unihome_prop(self, msg: Any) -> None:
         if self._stopped or self._switchboard is None:
             return
-        did = str(getattr(msg, "did", None) or (msg.get("did") if isinstance(msg, Mapping) else "") or "")
+        msg_key = getattr(msg, "key", None)
+        did = str(
+            getattr(msg_key, "did", None)
+            or getattr(msg, "did", None)
+            or (msg.get("did") if isinstance(msg, Mapping) else "")
+            or ""
+        )
         if not did:
             return
         mgr = getattr(self.rt, "manager", None)
-        if mgr is None or not hasattr(mgr, "entity_rows"):
+        if mgr is None:
             return
         with suppress(Exception):
-            for row in mgr.entity_rows(did):
-                eid = row.get("entity_id")
-                if not isinstance(eid, str) or not eid:
-                    continue
+            eids: list[str] = []
+            objs = getattr(mgr, "objects", None)
+            if isinstance(objs, Mapping) and objs:
+                for ent in objs.values():
+                    if getattr(ent, "did", None) == did:
+                        eid = getattr(ent, "entity_id", None)
+                        if isinstance(eid, str) and eid:
+                            eids.append(eid)
+            if not eids and hasattr(mgr, "entity_rows"):
+                for row in mgr.entity_rows(did):
+                    eid = row.get("entity_id")
+                    if isinstance(eid, str) and eid:
+                        eids.append(eid)
+            if not eids:
+                return
+            snaps: list[dict[str, Any]] = []
+            now_ms = int(time.time() * 1000)
+            for eid in eids:
                 st = self.hass.states.get(eid)
                 if st is not None:
                     attrs = _json_safe_dict(dict(getattr(st, "attributes", None) or {}))
                     meta = self._entity_meta.get(eid) or {}
-                    snap = {
+                    snaps.append({
                         "entity_id": eid,
                         "did": did,
                         "name": meta.get("name") or str(getattr(st, "name", None) or attrs.get("friendly_name") or eid),
@@ -582,25 +662,57 @@ class SmartCoreOmniManager:
                         "attributes": attrs,
                         "ranges": {},
                         "fast_path": True,
-                        "updated_at_ms": int(time.time() * 1000),
+                        "updated_at_ms": now_ms,
                         "revision": 0,
-                    }
-                    self._switchboard.update_state_json(json.dumps(snap, allow_nan=False), "driver")
+                    })
+            self._push_snapshots_to_switchboard(self._switchboard, snaps, "driver")
+
+    @callback
+    def _on_switchboard_wakeup(self) -> None:
+        if self._stopped or self._switchboard is None:
+            return
+        drain_w = getattr(self._switchboard, "drain_wakeup", None)
+        if callable(drain_w):
+            with suppress(Exception):
+                drain_w()
+        if self._drain_running:
+            self._drain_pending = True
+            return
+        self._spawn_bg(self._drain_until_empty())
+
+    async def _drain_once(self) -> bool:
+        sb = self._switchboard
+        if self._stopped or sb is None:
+            return False
+        cmds: Any = None
+        with suppress(Exception):
+            drain_py = getattr(sb, "drain_driver_commands_py", None)
+            if callable(drain_py):
+                cmds = drain_py(128)
+            else:
+                raw = sb.drain_driver_commands_json(128)
+                if raw and raw != "[]":
+                    cmds = json.loads(raw)
+        if not cmds:
+            return False
+        for cmd in cmds:
+            await self._execute_outbound_command(cmd)
+        return True
+
+    async def _drain_until_empty(self) -> None:
+        self._drain_running = True
+        try:
+            while not self._stopped and self._switchboard is not None:
+                self._drain_pending = False
+                if not await self._drain_once() and not self._drain_pending:
+                    break
+        finally:
+            self._drain_running = False
 
     async def _drain_loop(self) -> None:
         idle_sleep = _DRAIN_INTERVAL_S
         while not self._stopped:
-            had_work = False
-            if self._switchboard is not None:
-                with suppress(Exception):
-                    raw = self._switchboard.drain_driver_commands_json(128)
-                    if raw and raw != "[]":
-                        cmds = json.loads(raw)
-                        if cmds:
-                            had_work = True
-                            for cmd in cmds:
-                                await self._execute_outbound_command(cmd)
-            if had_work:
+            if await self._drain_once():
                 idle_sleep = _DRAIN_INTERVAL_S
             else:
                 await asyncio.sleep(idle_sleep)
@@ -620,17 +732,34 @@ class SmartCoreOmniManager:
         mgr = getattr(self.rt, "manager", None)
         if hub is None or mgr is None or not callable(getattr(hub, "set_props", None)):
             return False
-        try:
-            rows = mgr.entity_rows(did)
-        except Exception:
-            return False
-        matched = next((r for r in rows if r.get("entity_id") == eid), None)
-        if matched is None:
-            return False
-        descs = (getattr(mgr, "descs", None) or {}).get(did, ())
-        desc = next((d for d in descs if getattr(d, "key", None) == matched.get("key")), None)
+        desc: Any = None
+        ent_obj: Any = None
+        objs = getattr(mgr, "objects", None)
+        if isinstance(objs, Mapping) and objs:
+            ent_obj = next(
+                (
+                    e
+                    for e in objs.values()
+                    if getattr(e, "did", None) == did and getattr(e, "entity_id", None) == eid
+                ),
+                None,
+            )
+            if ent_obj is not None:
+                desc = getattr(ent_obj, "desc", None)
+        if desc is None and hasattr(mgr, "entity_rows"):
+            try:
+                rows = mgr.entity_rows(did)
+            except Exception:
+                return False
+            matched = next((r for r in rows if r.get("entity_id") == eid), None)
+            if matched is None:
+                return False
+            descs = (getattr(mgr, "descs", None) or {}).get(did, ())
+            desc = next((d for d in descs if getattr(d, "key", None) == matched.get("key")), None)
         if desc is None:
             return False
+        if ent_obj is None and isinstance(objs, Mapping):
+            ent_obj = objs.get(f"{did}_{getattr(desc, 'key', '')}")
         props = getattr(desc, "props", None) or {}
         svc = service.lower()
         ref: Any = None
@@ -641,7 +770,10 @@ class SmartCoreOmniManager:
             ref = props.get("on")
             if ref is None:
                 return False
-            val = svc == "turn_on"
+            inverted = bool(getattr(ent_obj, "_invert", False)) or bool(
+                (getattr(desc, "options", None) or {}).get("invert", False)
+            )
+            val = (svc == "turn_off") if inverted else (svc == "turn_on")
         elif svc == "set_temperature":
             if "temperature" not in params or len(params) != 1:
                 return False
@@ -753,6 +885,12 @@ class SmartCoreOmniManager:
             with suppress(Exception):
                 u()
         self._bus_unsubs.clear()
+        wfd, self._wakeup_fd = self._wakeup_fd, None
+        if wfd is not None:
+            rem_reader = getattr(getattr(self.hass, "loop", None), "remove_reader", None)
+            if callable(rem_reader):
+                with suppress(Exception):
+                    rem_reader(wfd)
         task, self._drain_task = self._drain_task, None
         if task is not None and not task.done():
             task.cancel()

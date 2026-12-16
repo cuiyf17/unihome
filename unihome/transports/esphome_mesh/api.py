@@ -27,7 +27,13 @@ from unihome.ble.ad import (
     parse_esphome_message,
 )
 from unihome.core.native import get_native_core
-from unihome.net.engine import cancel_tasks, configure_tcp_socket, finish_cleanup, safe_close_writer
+from unihome.net.engine import (
+    cancel_tasks,
+    configure_tcp_socket,
+    finish_cleanup,
+    safe_close_writer,
+    spawn_bg_task,
+)
 
 _LOG = logging.getLogger(__name__)
 _NATIVE = get_native_core()
@@ -528,23 +534,7 @@ def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
 
 # ---- Async ESPHome Native API Client ----------------------------------------
 
-def _spawn_bg_task(tasks: set[asyncio.Task[Any]], coro: Any, *, name: str = "") -> None:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        if asyncio.iscoroutine(coro):
-            coro.close()
-        return
-    task = loop.create_task(coro, name=name or None)
-    tasks.add(task)
-
-    def _done(t: asyncio.Task[Any]) -> None:
-        tasks.discard(t)
-        if not t.cancelled():
-            with contextlib.suppress(BaseException):
-                t.exception()
-
-    task.add_done_callback(_done)
+_spawn_bg_task = spawn_bg_task
 
 
 def _to_i32(val: int) -> int:
@@ -605,6 +595,8 @@ class EspHomeProxyClient:
         self._sub_retry_delays: tuple[float, ...] = _SUBSCRIPTION_RETRY_DELAYS
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._write_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
+        self._session_gen: int = 0
         self._connected = False
         self._closing = False
         self._peer_disconnecting = False
@@ -686,8 +678,7 @@ class EspHomeProxyClient:
             self._fire_disconnect("peer requested disconnect")
             await self.close()
 
-    async def connect(self, timeout: float = 10.0, *, login: bool = True) -> EspHomeDeviceInfo:
-        del login
+    def _reset_conn_fields(self) -> None:
         self._closing = False
         self._peer_disconnecting = False
         self._disconnect_fired = False
@@ -702,77 +693,97 @@ class EspHomeProxyClient:
         self.subscription_confirmed = False
         self.subscription_conflict = False
         self.last_ble_error = 0
-        try:
-            self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port),
-                timeout=timeout,
-            )
-            configure_tcp_socket(self._writer)
-            self._rx_queue.clear()
-            self._enc_cs = None
-            self._dec_cs = None
-            self._codec = _ESPHOME_STREAM_CODEC_CLS(bool(self.noise_psk))
-            if self.noise_psk:
-                await asyncio.wait_for(self._noise_handshake(), timeout=timeout)
 
-            self._connected = True
-            self._rx_task = asyncio.create_task(self._rx_loop(), name=f"esphome-rx-{self.name}")
+    async def _open_and_hello(
+        self, hello_pb: bytes, *, timeout: float, gen: int
+    ) -> bytes:
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port),
+            timeout=timeout,
+        )
+        configure_tcp_socket(self._writer)
+        self._rx_queue.clear()
+        self._enc_cs = None
+        self._dec_cs = None
+        self._codec = _ESPHOME_STREAM_CODEC_CLS(bool(self.noise_psk))
+        if self.noise_psk:
+            await asyncio.wait_for(self._noise_handshake(), timeout=timeout)
 
-            hello_pb = pb_field_str(1, self.client_info) + pb_field_varint(2, 1) + pb_field_varint(3, 10)
-            t0 = time.monotonic()
-            hello_resp = await self._request_one(MSG_HELLO_REQ, hello_pb, MSG_HELLO_RESP, timeout=timeout)
-            self._record_rtt((time.monotonic() - t0) * 1000.0)
-            api_maj, api_min, server_name = 1, 10, self.name
-            for fnum, wtype, val in pb_iter_views(hello_resp):
-                if fnum == 1 and wtype == 0:
-                    api_maj = int(val)  # type: ignore[arg-type]
-                elif fnum == 2 and wtype == 0:
-                    api_min = int(val)  # type: ignore[arg-type]
-                elif fnum == 4 and wtype == 2:
-                    server_name = bytes(val).decode("utf-8", "replace") or server_name  # type: ignore[arg-type]
-                elif fnum == 5 and wtype == 0:
-                    self.server_keepalive_interval = int(val)  # type: ignore[arg-type]
+        self._connected = True
+        self._rx_task = asyncio.create_task(self._rx_loop(gen), name=f"esphome-rx-{self.name}")
 
-            if (api_maj, api_min) < (1, 10):
-                with contextlib.suppress(TimeoutError):
-                    await self._request_one(MSG_CONNECT_REQ, b"", MSG_CONNECT_RESP, timeout=3.0)
+        t0 = time.monotonic()
+        hello_resp = await self._request_one(MSG_HELLO_REQ, hello_pb, MSG_HELLO_RESP, timeout=timeout)
+        self._record_rtt((time.monotonic() - t0) * 1000.0)
+        return hello_resp
 
-            info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
-            name, mac, ver, bt_flags, bt_mac = server_name, "", "", 0, ""
-            for fnum, wtype, val in pb_iter_views(info_raw):
-                if fnum == 2 and wtype == 2:
-                    name = bytes(val).decode("utf-8", "replace") or name  # type: ignore[arg-type]
-                elif fnum == 3 and wtype == 2:
-                    mac = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
-                elif fnum == 4 and wtype == 2:
-                    ver = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
-                elif fnum == 15 and wtype == 0:
-                    bt_flags = int(val)  # type: ignore[arg-type]
-                elif fnum == 18 and wtype == 2:
-                    bt_mac = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
+    async def connect(self, timeout: float = 10.0, *, login: bool = True) -> EspHomeDeviceInfo:
+        del login
+        async with self._connect_lock:
+            if (
+                self._writer is not None
+                or self._connected
+                or self._rx_task is not None
+                or self._ping_task is not None
+            ):
+                await self._close_impl()
+            self._session_gen += 1
+            gen = self._session_gen
+            self._reset_conn_fields()
+            try:
+                hello_pb = pb_field_str(1, self.client_info) + pb_field_varint(2, 1) + pb_field_varint(3, 10)
+                hello_resp = await self._open_and_hello(hello_pb, timeout=timeout, gen=gen)
+                api_maj, api_min, server_name = 1, 10, self.name
+                for fnum, wtype, val in pb_iter_views(hello_resp):
+                    if fnum == 1 and wtype == 0:
+                        api_maj = int(val)  # type: ignore[arg-type]
+                    elif fnum == 2 and wtype == 0:
+                        api_min = int(val)  # type: ignore[arg-type]
+                    elif fnum == 4 and wtype == 2:
+                        server_name = bytes(val).decode("utf-8", "replace") or server_name  # type: ignore[arg-type]
+                    elif fnum == 5 and wtype == 0:
+                        self.server_keepalive_interval = int(val)  # type: ignore[arg-type]
 
-            self.name = name or self.name
-            self.device_info_obj = EspHomeDeviceInfo(
-                name=self.name,
-                friendly_name=self.name,
-                mac_address=mac,
-                esphome_version=ver,
-                bluetooth_proxy_feature_flags=bt_flags,
-                bluetooth_mac_address=bt_mac,
-                api_version_major=api_maj,
-                api_version_minor=api_min,
-            )
-            await self._discover_services(timeout=min(timeout, 5.0))
-            self._ping_task = asyncio.create_task(self._ping_loop(), name=f"esphome-ping-{self.name}")
-            self.last_error = ""
-            return self.device_info_obj
-        except Exception as exc:
-            self.last_error = str(exc)
-            await self.close()
-            raise EspHomeApiError(f"{self.name}: {exc}") from exc
-        except BaseException:
-            await self.close()
-            raise
+                if (api_maj, api_min) < (1, 10):
+                    with contextlib.suppress(TimeoutError):
+                        await self._request_one(MSG_CONNECT_REQ, b"", MSG_CONNECT_RESP, timeout=3.0)
+
+                info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
+                name, mac, ver, bt_flags, bt_mac = server_name, "", "", 0, ""
+                for fnum, wtype, val in pb_iter_views(info_raw):
+                    if fnum == 2 and wtype == 2:
+                        name = bytes(val).decode("utf-8", "replace") or name  # type: ignore[arg-type]
+                    elif fnum == 3 and wtype == 2:
+                        mac = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
+                    elif fnum == 4 and wtype == 2:
+                        ver = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
+                    elif fnum == 15 and wtype == 0:
+                        bt_flags = int(val)  # type: ignore[arg-type]
+                    elif fnum == 18 and wtype == 2:
+                        bt_mac = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
+
+                self.name = name or self.name
+                self.device_info_obj = EspHomeDeviceInfo(
+                    name=self.name,
+                    friendly_name=self.name,
+                    mac_address=mac,
+                    esphome_version=ver,
+                    bluetooth_proxy_feature_flags=bt_flags,
+                    bluetooth_mac_address=bt_mac,
+                    api_version_major=api_maj,
+                    api_version_minor=api_min,
+                )
+                await self._discover_services(timeout=min(timeout, 5.0))
+                self._ping_task = asyncio.create_task(self._ping_loop(gen), name=f"esphome-ping-{self.name}")
+                self.last_error = ""
+                return self.device_info_obj
+            except Exception as exc:
+                self.last_error = str(exc)
+                await self._close_impl()
+                raise EspHomeApiError(f"{self.name}: {exc}") from exc
+            except BaseException:
+                await self._close_impl()
+                raise
 
     async def device_info(self) -> EspHomeDeviceInfo:
         """Compatibility helper matching ``aioesphomeapi.APIClient.device_info``."""
@@ -1296,12 +1307,14 @@ class EspHomeProxyClient:
             return ping_interval, pong_timeout
         return _PING_INTERVAL_S, _PING_TIMEOUT_S
 
-    async def _ping_loop(self) -> None:
+    async def _ping_loop(self, gen: int | None = None) -> None:
+        if gen is None:
+            gen = self._session_gen
         try:
-            while self._connected and not self._closing:
+            while gen == self._session_gen and self._connected and not self._closing:
                 ping_interval, pong_timeout = self._effective_ping_timing()
                 await asyncio.sleep(ping_interval)
-                if not self._connected or self._closing:
+                if gen != self._session_gen or not self._connected or self._closing:
                     break
                 t0 = time.monotonic()
                 await self._request_one(MSG_PING_REQ, b"", MSG_PING_RESP, timeout=pong_timeout)
@@ -1309,16 +1322,20 @@ class EspHomeProxyClient:
         except asyncio.CancelledError:
             return
         except Exception as exc:
+            if gen != self._session_gen:
+                return
             reason = f"ping timeout: {exc}"
             self.last_error = reason
             self._connected = False
             self._fire_disconnect(reason)
             await self.close()
 
-    async def _rx_loop(self) -> None:
+    async def _rx_loop(self, gen: int | None = None) -> None:
+        if gen is None:
+            gen = self._session_gen
         reason = "closed"
         try:
-            while self._rx_queue and self._connected and not self._closing:
+            while gen == self._session_gen and self._rx_queue and self._connected and not self._closing:
                 msg_type, payload = self._rx_queue.popleft()
                 self._dispatch_packet(msg_type, payload)
             reader = self._reader
@@ -1330,7 +1347,7 @@ class EspHomeProxyClient:
                 and self._dec_cs is None
                 and callable(read_fn)
             ):
-                while self._connected and not self._closing:
+                while gen == self._session_gen and self._connected and not self._closing:
                     chunk = await read_fn(65536)
                     if not chunk:
                         raise asyncio.IncompleteReadError(b"", 1)
@@ -1339,30 +1356,32 @@ class EspHomeProxyClient:
                     except ValueError as exc:
                         raise EspHomeApiError(str(exc)) from exc
                     for msg_type, payload in frames:
-                        if not self._connected or self._closing:
+                        if gen != self._session_gen or not self._connected or self._closing:
                             break
                         self._dispatch_packet(msg_type, payload)
             else:
-                while self._connected and not self._closing:
+                while gen == self._session_gen and self._connected and not self._closing:
                     msg_type, payload = await self._read_packet()
                     self._dispatch_packet(msg_type, payload)
         except asyncio.CancelledError:
             return
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
-            self.last_error = reason
+            if gen == self._session_gen:
+                self.last_error = reason
         finally:
-            self._connected = False
-            self._fail_pending(EspHomeApiError(f"disconnected: {reason}"))
-            self._fire_disconnect(reason)
-            self._cancel_subscription_watchdog()
-            if self._ping_task is not None and not self._ping_task.done():
-                self._ping_task.cancel()
-            writer = self._writer
-            if writer is not None and not self._closing and not self._peer_disconnecting:
-                self._writer = None
-                with contextlib.suppress(Exception):
-                    writer.close()
+            if gen == self._session_gen:
+                self._connected = False
+                self._fail_pending(EspHomeApiError(f"disconnected: {reason}"))
+                self._fire_disconnect(reason)
+                self._cancel_subscription_watchdog()
+                if self._ping_task is not None and not self._ping_task.done():
+                    self._ping_task.cancel()
+                writer = self._writer
+                if writer is not None and not self._closing and not self._peer_disconnecting:
+                    self._writer = None
+                    with contextlib.suppress(Exception):
+                        writer.close()
 
     def _emit_adv(self, adv: Advertisement) -> None:
         self.adv_count += 1
@@ -1618,6 +1637,7 @@ class EspHomeProxyClient:
             self._pending_list_services.set_exception(exc)
 
     async def _close_impl(self, *, caller: asyncio.Task[Any] | None = None) -> None:
+        self._session_gen += 1
         self._closing = True
         self._connected = False
         self._ble_connected_addrs.clear()

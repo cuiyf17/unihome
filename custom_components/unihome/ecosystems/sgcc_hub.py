@@ -782,7 +782,7 @@ class SgccHub:
 
     def _build_account_record(self, uid: str, override: str) -> dict[str, Any]:
         from unihome.platforms.sgcc.statistics import cost_statistic_id as _cost_sid, display_tag, usage_statistic_id as _usage_sid
-        from unihome.platforms.sgcc.tariff import month_status, price_table
+        from unihome.platforms.sgcc.tariff import daily_costs, month_status, price_table
 
         snap = self._store.account_snapshot(uid)
         tariff = self._get_calibrated_tariff(uid, snap, override)
@@ -804,6 +804,17 @@ class SgccHub:
             })
         bal = dict(snap["balance"] or {})
         latest_day = snap["daily"][-1] if snap["daily"] else {}
+        latest_date = latest_day.get("date")
+        last_day_cost: float | None = None
+        last_day_cost_estimated: bool | None = None
+        if latest_date:
+            for row in daily_costs(tariff, snap["daily"], snap["months"]):
+                if row.get("date") == latest_date:
+                    cost_val = row.get("cost")
+                    if isinstance(cost_val, (int, float)) and not isinstance(cost_val, bool):
+                        last_day_cost = round(float(cost_val), 2)
+                        last_day_cost_estimated = bool(row.get("estimated", True))
+                    break
         usage_sid_fn = globals().get("usage_statistic_id") or _usage_sid
         cost_sid_fn = globals().get("cost_statistic_id") or _cost_sid
         try:
@@ -833,6 +844,8 @@ class SgccHub:
             "month_estimate": estimate_val,
             "last_day_usage": latest_day.get("total_usage"),
             "last_day_date": latest_day.get("date"),
+            "last_day_cost": last_day_cost,
+            "last_day_cost_estimated": last_day_cost_estimated,
             "month": ms,
             "monthly_history": monthly_history,
             "price_table": price_table(tariff),
@@ -870,6 +883,8 @@ class SgccHub:
                 "month_estimate": rec["raw_month_estimate"],
                 "last_day_usage": rec["last_day_usage"],
                 "last_day_date": rec["last_day_date"],
+                "last_day_cost": rec["last_day_cost"],
+                "last_day_cost_estimated": rec["last_day_cost_estimated"],
                 "month": rec["month"],
                 "monthly_history": rec["monthly_history"],
                 "price_table": rec["price_table"],

@@ -261,7 +261,7 @@ async def test_csg_hub_and_sensors_and_ws_registered(hass, tmp_path) -> None:
     res = await hub.async_sync(force=True)
     await hass.async_block_till_done()
     assert res["accounts"] == 1
-    assert len(added) == 6
+    assert len(added) == 7
     dev_info = added[0].device_info
     assert "Southern Power Grid" in dev_info["name"]
     assert dev_info["manufacturer"] == "China Southern Power Grid (CSG)"

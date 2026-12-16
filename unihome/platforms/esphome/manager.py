@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass, field
 import ipaddress
 import logging
@@ -24,6 +24,7 @@ from unihome.ble.ad import (
     parse_ad_structures,
     parse_relevant_ad_structures,
 )
+from unihome.net.engine import spawn_bg_task
 
 _LOG = logging.getLogger(__name__)
 
@@ -338,16 +339,133 @@ class EspHomeNodeSpec:
     official_active: bool = False
 
 
+def _info_to_meta(ikey: int, info: Any) -> dict[str, Any]:
+    return {
+        "key": ikey,
+        "name": str(getattr(info, "name", "") or ""),
+        "object_id": str(getattr(info, "object_id", "") or ""),
+        "kind": type(info).__name__,
+        "unit": str(getattr(info, "unit_of_measurement", "") or "").strip(),
+        "accuracy_decimals": getattr(info, "accuracy_decimals", None),
+        "entity_category": getattr(info, "entity_category", 0),
+        "device_class": str(getattr(info, "device_class", "") or ""),
+    }
+
+
+def _raw_state_scalar(raw_st: Any) -> Any:
+    return getattr(raw_st, "state", getattr(raw_st, "mode", None))
+
+
+@dataclass(slots=True)
+class _RawStateValue:
+    key: int
+    state: Any
+
+
+class _EntityMetaView(MutableMapping[int, dict[str, Any]]):
+    """On-demand MutableMapping view over ``_NodeRuntime.raw_infos`` (no duplicate dict stored)."""
+
+    __slots__ = ("_rt",)
+
+    def __init__(self, rt: _NodeRuntime) -> None:
+        self._rt = rt
+
+    def __getitem__(self, key: int) -> dict[str, Any]:
+        rt = self._rt
+        if rt._entities_override is not None:
+            return rt._entities_override[key]
+        return _info_to_meta(key, rt.raw_infos[key])
+
+    def __setitem__(self, key: int, value: dict[str, Any]) -> None:
+        rt = self._rt
+        if rt._entities_override is None:
+            rt._entities_override = {k: _info_to_meta(k, info) for k, info in rt.raw_infos.items()}
+        rt._entities_override[key] = value
+        rt._by_name_keys = None
+
+    def __delitem__(self, key: int) -> None:
+        rt = self._rt
+        if rt._entities_override is not None:
+            del rt._entities_override[key]
+        else:
+            del rt.raw_infos[key]
+        rt._by_name_keys = None
+
+    def __iter__(self) -> Iterator[int]:
+        rt = self._rt
+        return iter(rt._entities_override if rt._entities_override is not None else rt.raw_infos)
+
+    def __len__(self) -> int:
+        rt = self._rt
+        return len(rt._entities_override if rt._entities_override is not None else rt.raw_infos)
+
+    def __contains__(self, key: object) -> bool:
+        rt = self._rt
+        return key in (rt._entities_override if rt._entities_override is not None else rt.raw_infos)
+
+    def clear(self) -> None:
+        rt = self._rt
+        if rt._entities_override is not None:
+            rt._entities_override.clear()
+        rt.raw_infos.clear()
+        rt._by_name_keys = None
+
+
+class _NodeStatesView(MutableMapping[int, Any]):
+    """On-demand MutableMapping view over ``_NodeRuntime.raw_states`` (no duplicate dict stored)."""
+
+    __slots__ = ("_rt",)
+
+    def __init__(self, rt: _NodeRuntime) -> None:
+        self._rt = rt
+
+    def __getitem__(self, key: int) -> Any:
+        rt = self._rt
+        if rt._states_override is not None:
+            return rt._states_override[key]
+        return _raw_state_scalar(rt.raw_states[key])
+
+    def __setitem__(self, key: int, value: Any) -> None:
+        rt = self._rt
+        if rt._states_override is not None:
+            rt._states_override[key] = value
+        else:
+            rt.raw_states[key] = _RawStateValue(key=key, state=value)
+
+    def __delitem__(self, key: int) -> None:
+        rt = self._rt
+        if rt._states_override is not None:
+            del rt._states_override[key]
+        else:
+            del rt.raw_states[key]
+
+    def __iter__(self) -> Iterator[int]:
+        rt = self._rt
+        return iter(rt._states_override if rt._states_override is not None else rt.raw_states)
+
+    def __len__(self) -> int:
+        rt = self._rt
+        return len(rt._states_override if rt._states_override is not None else rt.raw_states)
+
+    def __contains__(self, key: object) -> bool:
+        rt = self._rt
+        return key in (rt._states_override if rt._states_override is not None else rt.raw_states)
+
+    def clear(self) -> None:
+        rt = self._rt
+        if rt._states_override is not None:
+            rt._states_override.clear()
+        rt.raw_states.clear()
+
+
 @dataclass(slots=True)
 class _NodeRuntime:
     """Volatile connection state for an ESPHome client."""
 
     spec: EspHomeNodeSpec
     client: Any = None
-    entities: dict[int, dict[str, Any]] = field(default_factory=dict)
     raw_infos: dict[int, Any] = field(default_factory=dict)
     services: dict[str, Any] = field(default_factory=dict)
-    states: dict[int, Any] = field(default_factory=dict)
     raw_states: dict[int, Any] = field(default_factory=dict)
     device_info: dict[str, Any] = field(default_factory=dict)
     connected: bool = False
@@ -363,10 +481,61 @@ class _NodeRuntime:
     adv_rx_window_start: float = 0.0
     adv_rx_per_s: float = 0.0
     supports_mesh_service: bool = False
+    conn_gen: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     connected_event: asyncio.Event = field(default_factory=asyncio.Event)
     _by_name: dict[str, int] = field(default_factory=dict)
     _by_name_keys: set[int] | None = None
+    _entities_override: dict[int, dict[str, Any]] | None = field(default=None, repr=False, compare=False)
+    _states_override: dict[int, Any] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def entities(self) -> MutableMapping[int, dict[str, Any]]:
+        if self._entities_override is not None:
+            return self._entities_override
+        return _EntityMetaView(self)
+
+    @entities.setter
+    def entities(self, value: dict[int, dict[str, Any]]) -> None:
+        self._entities_override = value
+        self._by_name_keys = None
+
+    @property
+    def states(self) -> MutableMapping[int, Any]:
+        if self._states_override is not None:
+            return self._states_override
+        return _NodeStatesView(self)
+
+    @states.setter
+    def states(self, value: dict[int, Any]) -> None:
+        self._states_override = value
+
+    def get_state(self, key: int, default: Any = _UNSET) -> Any:
+        if self._states_override is not None:
+            return self._states_override.get(key, default)
+        raw_st = self.raw_states.get(key)
+        return default if raw_st is None else _raw_state_scalar(raw_st)
+
+    def has_state(self, key: int) -> bool:
+        if self._states_override is not None:
+            return key in self._states_override
+        return key in self.raw_states
+
+    def iter_entity_meta(self) -> list[tuple[int, dict[str, Any]]]:
+        if self._entities_override is not None:
+            return list(self._entities_override.items())
+        return [(k, _info_to_meta(k, info)) for k, info in self.raw_infos.items()]
+
+    def entity_meta(self, key: int) -> dict[str, Any] | None:
+        if self._entities_override is not None:
+            return self._entities_override.get(key)
+        info = self.raw_infos.get(key)
+        return _info_to_meta(key, info) if info is not None else None
+
+    def entity_count(self) -> int:
+        if self._entities_override is not None:
+            return len(self._entities_override)
+        return len(self.raw_infos)
 
 
 class _SimpleReconnectLoop:
@@ -416,8 +585,15 @@ class _SimpleReconnectLoop:
         await asyncio.wait_for(self._client.connect(login=True), timeout=CONNECT_TIMEOUT_S)
         try:
             await self._on_connect()
-            self._runner.reset_backoff()
+            if not bool(getattr(self._client, "connected", True)):
+                return
+            t_up = time.monotonic()
+            stable_after = min(15.0, max(0.2, self._retry_delay_s * 2.0))
+            backoff_reset = False
             while self._runner.running and bool(getattr(self._client, "connected", True)):
+                if not backoff_reset and (time.monotonic() - t_up) >= stable_after:
+                    self._runner.reset_backoff()
+                    backoff_reset = True
                 await asyncio.sleep(self._retry_delay_s)
             if self._runner.running:
                 await self._on_disconnect(False)
@@ -538,23 +714,7 @@ class EspHomeManager:
         return _unsub
 
     def _spawn_bg(self, coro: Any, *, label: str = "esphome_bg") -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            if asyncio.iscoroutine(coro):
-                coro.close()
-            return
-        task = loop.create_task(coro)
-        self._bg_tasks.add(task)
-
-        def _done(t: asyncio.Task[Any]) -> None:
-            self._bg_tasks.discard(t)
-            if not t.cancelled():
-                exc = t.exception()
-                if exc is not None:
-                    _LOG.debug("%s failed: %s", label, exc)
-
-        task.add_done_callback(_done)
+        spawn_bg_task(self._bg_tasks, coro, log=_LOG, label=label)
 
     @staticmethod
     def _clear_unsubs(rt: _NodeRuntime) -> None:
@@ -614,7 +774,9 @@ class EspHomeManager:
                     if endpoint_changed and cur.reconnect_logic is not None:
                         old_rl = cur.reconnect_logic
                         cur.reconnect_logic = None
+                        cur.conn_gen += 1
                         cur.connected = False
+                        cur.connected_event.clear()
                         cur.client = None
                         self._clear_unsubs(cur)
                         self._spawn_bg(old_rl.stop(), label=f"esphome stop {spec.node_id}")
@@ -626,9 +788,11 @@ class EspHomeManager:
             self._clear_unsubs(cur)
             rl = cur.reconnect_logic
             cur.reconnect_logic = None
+            cur.conn_gen += 1
             client = cur.client
             cur.client = None
             cur.connected = False
+            cur.connected_event.clear()
             if rl is not None:
                 self._spawn_bg(rl.stop(), label=f"esphome stop {nid}")
             elif client is not None:
@@ -673,7 +837,7 @@ class EspHomeManager:
             return default if key is not None else MappingProxyType({})
         if key is None:
             return MappingProxyType(rt.states)
-        return rt.states.get(key, default)
+        return rt.get_state(key, default)
 
     def list_services(self, node_id: str) -> dict[str, Any]:
         """Return discovered ESPHome user services keyed by service name."""
@@ -777,7 +941,8 @@ class EspHomeManager:
         rt.adv_rx_count = 0
         rt.adv_rx_per_s = 0.0
         rt.connected_event.set()
-        rt.entities.clear()
+        rt._entities_override = None
+        rt._states_override = None
         rt.raw_infos.clear()
         rt.services.clear()
         for svc in services or ():
@@ -799,25 +964,16 @@ class EspHomeManager:
             ikey = int(key)
             name = str(getattr(info, "name", "") or "")
             rt.raw_infos[ikey] = info
-            rt.entities[ikey] = {
-                "key": ikey,
-                "name": name,
-                "object_id": str(getattr(info, "object_id", "") or ""),
-                "kind": type(info).__name__,
-                "unit": str(getattr(info, "unit_of_measurement", "") or "").strip(),
-                "accuracy_decimals": getattr(info, "accuracy_decimals", None),
-                "entity_category": getattr(info, "entity_category", 0),
-                "device_class": str(getattr(info, "device_class", "") or ""),
-            }
             rt._by_name[name] = ikey
-        rt._by_name_keys = set(rt.entities)
+        rt._by_name_keys = set(rt.raw_infos)
 
         def _on_state(state: Any) -> None:
             key = getattr(state, "key", None)
             if key is not None:
                 ikey = int(key)
                 rt.raw_states[ikey] = state
-                rt.states[ikey] = getattr(state, "state", getattr(state, "mode", None))
+                if rt._states_override is not None:
+                    rt._states_override[ikey] = _raw_state_scalar(state)
                 rt.last_active = time.monotonic()
                 self._emit_state(node_id, ikey, state)
 
@@ -898,18 +1054,9 @@ class EspHomeManager:
             for item in advs:
                 if isinstance(item, Advertisement):
                     if item.source_node != node_id:
-                        item = Advertisement(
-                            mac=item.mac,
-                            rssi=item.rssi,
-                            address_type=item.address_type,
-                            name=item.name,
-                            service_data=item.service_data,
-                            manufacturer_data=item.manufacturer_data,
-                            mesh_messages=item.mesh_messages,
-                            mesh_beacons=item.mesh_beacons,
-                            source_node=node_id,
-                            rx_mono=item.rx_mono or now,
-                        )
+                        item.source_node = node_id
+                    if not item.rx_mono:
+                        item.rx_mono = now
                     rt.adv_rx_count += 1
                     elapsed = now - rt.adv_rx_window_start
                     if elapsed < 0.001:
@@ -1022,8 +1169,13 @@ class EspHomeManager:
         rl_cls = self._resolve_reconnect_logic_cls() if reconnect_cls is _UNSET else reconnect_cls
         client = self._resolve_client(rt.spec)
 
+        rl_holder: list[Any] = [None]
+
         async def _on_connect(_nid: str = node_id, _rt: _NodeRuntime = rt, _cli: Any = client) -> None:
             async with _rt.lock:
+                if rl_holder[0] is not _rt.reconnect_logic:
+                    return
+                _rt.conn_gen += 1
                 try:
                     await self._populate_runtime(_nid, _rt, _cli)
                 except Exception as err:
@@ -1038,13 +1190,19 @@ class EspHomeManager:
             self._emit_node(_nid, True)
 
         async def _on_disconnect(_expected: bool, _nid: str = node_id, _rt: _NodeRuntime = rt) -> None:
+            if rl_holder[0] is not _rt.reconnect_logic:
+                return
             self._clear_unsubs(_rt)
+            _rt.conn_gen += 1
             _rt.connected = False
             _rt.connected_event.clear()
             self._emit_node(_nid, False)
 
         async def _on_connect_error(err: Exception, _nid: str = node_id, _rt: _NodeRuntime = rt) -> None:
+            if rl_holder[0] is not _rt.reconnect_logic:
+                return
             self._clear_unsubs(_rt)
+            _rt.conn_gen += 1
             _rt.last_error = str(err)
             _rt.connected = False
             _rt.connected_event.clear()
@@ -1067,6 +1225,7 @@ class EspHomeManager:
                 on_connect_error=_on_connect_error,
                 retry_delay_s=self._reconnect_retry_s,
             )
+        rl_holder[0] = rl
         rt.client = client
         rt.reconnect_logic = rl
         try:
@@ -1125,7 +1284,8 @@ class EspHomeManager:
                     started = await self.start_persistent()
                     ok = rt.reconnect_logic is not None and node_id in started
                 else:
-                    ok = await self._start_node_persistent(node_id, rt)
+                    async with rt.lock:
+                        ok = await self._start_node_persistent(node_id, rt)
                 if ok:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
@@ -1213,12 +1373,13 @@ class EspHomeManager:
         async with rt.lock:
             rt.last_active = time.monotonic()
             target_key = self._entities_by_name(rt).get(entity_name)
+            entity_items = rt.iter_entity_meta()
             if target_key is None:
                 target_key = next(
-                    (k for k, meta in rt.entities.items() if meta.get("object_id") == entity_name),
+                    (k for k, meta in entity_items if meta.get("object_id") == entity_name),
                     None,
                 )
-            target_meta = rt.entities.get(target_key) if target_key is not None else None
+            target_meta = rt.entity_meta(target_key) if target_key is not None else None
             if not _is_switch_allowed(entity_name, target_meta):
                 raise PermissionError(f"switch_not_allowed:{entity_name}")
             if target_key is None:
@@ -1226,7 +1387,9 @@ class EspHomeManager:
             if rt.client is None or not rt.connected:
                 raise RuntimeError(f"esphome_node_disconnected:{node_id}")
             rt.client.switch_command(target_key, bool(state))
-            rt.states[target_key] = bool(state)
+            rt.raw_states[target_key] = _RawStateValue(key=target_key, state=bool(state))
+            if rt._states_override is not None:
+                rt._states_override[target_key] = bool(state)
             return self.snapshot_node(node_id)
 
     async def execute_service(
@@ -1398,9 +1561,17 @@ class EspHomeManager:
 
     @staticmethod
     def _entities_by_name(rt: _NodeRuntime) -> dict[str, int]:
-        if rt._by_name_keys is None or rt._by_name_keys != rt.entities.keys():
-            rt._by_name = {meta["name"]: key for key, meta in rt.entities.items()}
-            rt._by_name_keys = set(rt.entities)
+        if rt._entities_override is not None:
+            if rt._by_name_keys is None or rt._by_name_keys != rt._entities_override.keys():
+                rt._by_name = {meta["name"]: key for key, meta in rt._entities_override.items()}
+                rt._by_name_keys = set(rt._entities_override)
+            return rt._by_name
+        if rt._by_name_keys is None or rt._by_name_keys != rt.raw_infos.keys():
+            rt._by_name = {
+                str(getattr(info, "name", "") or ""): key
+                for key, info in rt.raw_infos.items()
+            }
+            rt._by_name_keys = set(rt.raw_infos)
         return rt._by_name
 
     def snapshot_node(self, node_id: str) -> dict[str, Any]:
@@ -1409,20 +1580,21 @@ class EspHomeManager:
         metrics: dict[str, Any] = {}
         switches: list[dict[str, Any]] = []
         by_name = self._entities_by_name(rt)
+        entity_items = rt.iter_entity_meta()
 
         for raw_name, metric_key, unit, precision in ESP_FIELDS:
             key = by_name.get(raw_name)
-            if key is None or key not in rt.states:
+            if key is None or not rt.has_state(key):
                 continue
-            val = rt.states[key]
+            val = rt.get_state(key)
             if isinstance(val, (int, float)) and precision >= 0:
                 val = round(float(val), precision) if precision > 0 else round(float(val))
             metrics[metric_key] = {"name": raw_name, "value": val, "unit": unit}
 
         _AQ_TRIGGER_METRICS = ("co2", "pm25", "pm10", "tvoc", "ch2o", "aqi")
         curated_metrics: dict[str, Any] = {}
-        for key, meta in rt.entities.items():
-            if key not in rt.states:
+        for key, meta in entity_items:
+            if not rt.has_state(key):
                 continue
             raw_st = rt.raw_states.get(key)
             if raw_st is not None and bool(getattr(raw_st, "missing_state", False)):
@@ -1433,7 +1605,7 @@ class EspHomeManager:
             metric_key, unit, precision = matched_metric
             if metric_key in metrics or metric_key in curated_metrics:
                 continue
-            val = rt.states[key]
+            val = rt.get_state(key)
             if val is None or (isinstance(val, float) and math.isnan(val)):
                 continue
             if isinstance(val, (int, float)) and precision >= 0:
@@ -1451,23 +1623,23 @@ class EspHomeManager:
             key = by_name.get(sw_name)
             if key is not None:
                 seen_sw_keys.add(key)
-                switches.append({"name": sw_name, "state": bool(rt.states.get(key, False))})
-        for key, meta in rt.entities.items():
+                switches.append({"name": sw_name, "state": bool(rt.get_state(key, False))})
+        for key, meta in entity_items:
             if key in seen_sw_keys:
                 continue
             sw_name = meta.get("name") or meta.get("object_id") or ""
             if sw_name and _is_card_power_switch(sw_name, meta):
                 seen_sw_keys.add(key)
-                switches.append({"name": sw_name, "state": bool(rt.states.get(key, False))})
+                switches.append({"name": sw_name, "state": bool(rt.get_state(key, False))})
 
         ranked_entities: list[tuple[tuple[int, str], dict[str, Any]]] = []
-        for key, meta in rt.entities.items():
-            if key not in rt.states:
+        for key, meta in entity_items:
+            if not rt.has_state(key):
                 continue
             raw_st = rt.raw_states.get(key)
             if raw_st is not None and bool(getattr(raw_st, "missing_state", False)):
                 continue
-            val = rt.states[key]
+            val = rt.get_state(key)
             if val is None or (isinstance(val, float) and math.isnan(val)):
                 continue
             if isinstance(val, bool):
@@ -1511,7 +1683,7 @@ class EspHomeManager:
             "persistent": self._persistent,
             "connected": rt.connected,
             "last_error": rt.last_error,
-            "entity_count": len(rt.entities),
+            "entity_count": rt.entity_count(),
             "services": sorted(rt.services),
             "bluetooth_proxy_feature_flags": int(
                 dinfo.get("bluetooth_proxy_feature_flags") or 0

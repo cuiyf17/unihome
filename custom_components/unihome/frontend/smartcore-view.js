@@ -5,13 +5,14 @@
 import {
   busyCall,
   copyText,
-  ensureStyle,
   esc as _esc,
   isZhLang,
   lazyDraft,
   NO_AUTO,
   opt,
+  safeSvgImg,
   swRow,
+  useCss,
 } from "./view-utils.js";
 
 const SC_TABS = ["hap", "matter", "gemini"];
@@ -64,17 +65,6 @@ function _isZh(panel, lang) {
   return isZhLang(lang || panel?._effLang?.() || panel?.lang || panel?._hass?.locale?.language || panel?._hass?.language);
 }
 
-function _safeSvgImg(rawSvg, alt, esc) {
-  let s = typeof rawSvg === "string" ? rawSvg.trim() : "";
-  if (s.startsWith("<?xml")) {
-    const end = s.indexOf("?>");
-    if (end < 0) return "";
-    s = s.slice(end + 2).trimStart();
-  }
-  if (!s.startsWith("<svg")) return "";
-  return `<img src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(s)}" alt="${esc(alt)}" class="sc-qr-img">`;
-}
-
 function _clampPort(raw, fallback = 5540) {
   const n = parseInt(String(raw ?? "").trim(), 10);
   if (!Number.isFinite(n) || Number.isNaN(n)) return fallback;
@@ -84,15 +74,28 @@ function _clampPort(raw, fallback = 5540) {
 function _maybeAutoLoad(panel, d) {
   if (!panel || typeof panel._ws !== "function") return;
   if (d.status || d._sc_loading || d._sc_loaded) return;
+  if ((d._sc_err_cnt || 0) >= 3 || (d._sc_retry_at && Date.now() < d._sc_retry_at)) return;
   d._sc_loading = true;
   Promise.resolve(panel._ws("unihome/smartcore_status", {}))
     .then((res) => {
-      d._sc_loaded = true;
-      if (res && !d.status) d.status = res;
+      if (res && res.ok === false) {
+        d._sc_err = res.detail ? `${res.error || "error"}: ${res.detail}` : (res.error || res.message || "Error");
+        d._sc_err_cnt = (d._sc_err_cnt || 0) + 1;
+        d._sc_retry_at = Date.now() + 5000;
+      } else {
+        delete d._sc_err;
+        delete d._sc_retry_at;
+        d._sc_err_cnt = 0;
+        d._sc_loaded = true;
+        if (res && !d.status) d.status = res;
+      }
       panel._render?.();
     })
-    .catch(() => {
-      d._sc_loaded = true;
+    .catch((err) => {
+      d._sc_err = err?.message || err?.code || String(err || "Error");
+      d._sc_err_cnt = (d._sc_err_cnt || 0) + 1;
+      d._sc_retry_at = Date.now() + 5000;
+      panel._render?.();
     })
     .finally(() => {
       d._sc_loading = false;
@@ -132,8 +135,7 @@ function _bindTabKeyboard(panel) {
 }
 
 export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-smartcore-css", SC_CSS);
+  const cssHtml = useCss(panel, "data-uh-smartcore-css", SC_CSS);
   _bindTabKeyboard(panel);
   const _icon = typeof icon === "function" ? icon : () => "";
   const d = _draft(panel);
@@ -189,7 +191,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
           .join("")
       : `<p class="muted sc-empty-hint">${isZh ? "点击“扫描存量桥接”检查本地 HA HomeKit 或 Homebridge 存档。" : "Click Scan Legacy Bridges to detect HA HomeKit or Homebridge persist/ state."}</p>`;
 
-    const hapQrImg = _safeSvgImg(hap.setup_qr_svg, isZh ? "HomeKit 配对二维码" : "HomeKit Setup QR Code", esc);
+    const hapQrImg = safeSvgImg(hap.setup_qr_svg, isZh ? "HomeKit 配对二维码" : "HomeKit Setup QR Code", esc);
     const qrBlock = hapQrImg || hap.setup_uri
       ? `<div class="sc-qr mt8">${hapQrImg}<div><b>${esc(hap.bridge_name || "SmartCore HAP")}</b><p class="muted sc-qr-code"><code>${esc(hap.setup_uri || "")}</code></p><small>${isZh ? "端口" : "Port"} ${esc(hap.port || 0)} · ${isZh ? "会话" : "Sessions"} ${esc(hap.metrics?.active_sessions || 0)} · ${isZh ? "15ms 写合并" : "15ms Write Coalescing"}</small></div></div>`
       : "";
@@ -252,7 +254,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       : "";
 
     const pairing = matter.pairing || {};
-    const matterQrImg = _safeSvgImg(pairing.qr_svg, isZh ? "Matter 配网二维码" : "Matter Commissioning QR Code", esc);
+    const matterQrImg = safeSvgImg(pairing.qr_svg, isZh ? "Matter 配网二维码" : "Matter Commissioning QR Code", esc);
     const pairingHtml = matterQrImg || pairing.manual_code || pairing.qr_code
       ? `<div class="sc-qr mt8">${matterQrImg}<div><b>${isZh ? "Matter 1.3 配网码 (Google Home / Apple Home 通用)" : "Matter 1.3 Commissioning"}</b>
         <p class="sc-qr-code"><code>${esc(pairing.manual_code || "")}</code></p>
@@ -323,7 +325,11 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
     ? renderHapPanel()
     : (tab === "matter" ? renderMatterPanel() : renderGeminiPanel());
 
-  return `${sr ? "" : `<style>${SC_CSS}</style>`}
+  const errBanner = !st && d._sc_err
+    ? `<div class="sc-alert err" role="alert"><b>${esc(isZh ? "SmartCore 状态加载失败" : "SmartCore status load failed")}:</b> ${esc(d._sc_err)} <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_refresh" ${scBusy ? "disabled" : ""}>${esc(isZh ? "重试" : "Retry")}</button></div>`
+    : "";
+
+  return `${cssHtml}
 <article class="card sc-card">
   <h2>${_icon("hub", 20)}<span>${esc(t.title)}</span>
     <span class="pill ${st?.runtime_running ? "ok" : ""}">${esc(st?.runtime_running ? (isZh ? "Tokio 运行中" : "Tokio Active") : (isZh ? "按需休眠" : "Lazy Idle"))}</span>
@@ -331,7 +337,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
     <span class="sp"></span>
     <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_refresh" ${scBusy ? "disabled" : ""}>${_icon("refresh", 14, scBusy ? "spin" : "")}${esc(t.refresh)}</button>
   </h2>
-  <p class="muted sc-sub">${esc(t.sub)}</p>
+  <p class="muted sc-sub">${esc(t.sub)}</p>${errBanner}
   <div class="sc-tablist" role="tablist" aria-label="${esc(t.tablist)}">
     ${SC_TABS.map((k) => {
       const active = tab === k;
@@ -421,6 +427,9 @@ export async function handleAction({ fn, ds, panel, WS }) {
       }
     });
   const refresh = async () => {
+    delete d._sc_err;
+    delete d._sc_retry_at;
+    d._sc_err_cnt = 0;
     const res = await panel._ws(wsStatus, {});
     if (checkRes(res) && res) {
       d.status = res;

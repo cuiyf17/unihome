@@ -99,6 +99,7 @@ _ALL_KINDS = tuple(TransportKind)
 _ORDER_OPS = ("read", "write", "action")
 _OP_CODES = {"read": 0, "write": 1, "action": 2, "event": 3}
 _ROUTE_LATENCY_TABLE_CLS = get_native_core().RouteLatencyTable
+_ACTIVE_MESH_KW_CACHE: dict[type, bool] = {}
 _INF = float("inf")
 _UNSET = object()
 
@@ -212,9 +213,11 @@ class TransportRouter:
         self._nop_stats: dict[tuple[str, str], PathStats] = {}        # (name, op)
         self._all_stats_c: dict[tuple[str, str, str], tuple[PathStats, PathStats, PathStats, PathStats]] = {}
         self._latency_table = _ROUTE_LATENCY_TABLE_CLS(4096)
+        self._ps_latency_table = _ROUTE_LATENCY_TABLE_CLS(4096)
         self._reads: dict[tuple[str, tuple[PropKey, ...]], asyncio.Task] = {}
         self._reads_by_did: dict[str, set[tuple[str, tuple[PropKey, ...]]]] = {}
         self._read_waiters: dict[asyncio.Task, int] = {}
+        self._active_reads: set[asyncio.Task] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._open_batch: dict[str, _WriteBatch] = {}   # accepting writes
         self._last_batch: dict[str, _WriteBatch] = {}   # tail of the per-did chain
@@ -365,11 +368,12 @@ class TransportRouter:
         for b in list(self._open_batch.values()):
             self._kick(b)
         pending = [b.done for b in self._last_batch.values() if not b.done.done()]
-        read_tasks = [t for t in self._reads.values() if not t.done()]
+        read_tasks = [t for t in self._active_reads if not t.done()]
         bg_tasks = [t for t in self._bg_tasks if not t.done()]
         self._reads.clear()
         self._reads_by_did.clear()
         self._read_waiters.clear()
+        self._active_reads.clear()
         self._bg_tasks.clear()
         for rt in read_tasks:
             rt.cancel()
@@ -563,6 +567,8 @@ class TransportRouter:
         if len(self._name_stats) > 512:
             for k in [k for k in self._name_stats if k not in active]:
                 del self._name_stats[k]
+                self._latency_table.reset_path(k)
+                self._ps_latency_table.reset_path(k)
                 deleted = True
                 if len(self._name_stats) <= 256:
                     break
@@ -669,7 +675,12 @@ class TransportRouter:
         s = self._path_stats.get(k)
         if s is None:
             s = self._path_stats[k] = PathStats(
-                window=self.config.latency_window, fast_window=0, outcomes_window=0, track_ewma=False
+                window=self.config.latency_window,
+                fast_window=0,
+                outcomes_window=0,
+                track_ewma=False,
+                _native_table=self._ps_latency_table,
+                _native_key=(sn, did, 255),
             )
             self._stats_create_gen += 1
             if "@" in sn:
@@ -683,7 +694,12 @@ class TransportRouter:
         s = self._name_stats.get(n)
         if s is None:
             s = self._name_stats[n] = PathStats(
-                window=self.config.latency_window, fast_window=0, outcomes_window=0, track_ewma=False
+                window=self.config.latency_window,
+                fast_window=0,
+                outcomes_window=0,
+                track_ewma=False,
+                _native_table=self._ps_latency_table,
+                _native_key=(n, "__path__", 255),
             )
             self._stats_create_gen += 1
             self._prune_path_stats()
@@ -694,9 +710,15 @@ class TransportRouter:
         s = self._op_stats.get(k)
         if s is None:
             s = self._op_stats[k] = PathStats(
-                window=self.config.latency_window, fast_window=0, track_ewma=False
+                window=self.config.latency_window,
+                fast_window=0,
+                track_ewma=False,
+                _native_table=self._ps_latency_table,
+                _native_key=(name, did, _OP_CODES.get(op, 0)),
             )
             self._stats_create_gen += 1
+            if "@" in name:
+                self._multi_channels.setdefault(name.partition("@")[0], set()).add(name)
             self._touch_did(did)
         return s
 
@@ -705,7 +727,12 @@ class TransportRouter:
         s = self._nop_stats.get(k)
         if s is None:
             s = self._nop_stats[k] = PathStats(
-                window=self.config.latency_window, fast_window=0, outcomes_window=0, track_ewma=False
+                window=self.config.latency_window,
+                fast_window=0,
+                outcomes_window=0,
+                track_ewma=False,
+                _native_table=self._ps_latency_table,
+                _native_key=(name, "", _OP_CODES.get(op, 0)),
             )
             self._stats_create_gen += 1
             self._prune_path_stats()
@@ -768,16 +795,16 @@ class TransportRouter:
         n = _sname if _sname is not None else self.stats_name(t)
         if op is not None:
             ps = self._op_stats.get((n, did, op))
-            if ps is not None and len(ps.lat_ms) >= ms:
+            if ps is not None and ps.samples >= ms:
                 return (ps.p50() if which == "p50" else self._ps_pct(ps, which)), "device_op"
             ps = self._nop_stats.get((n, op))
-            if ps is not None and len(ps.lat_ms) >= ms:
+            if ps is not None and ps.samples >= ms:
                 return (ps.p50() if which == "p50" else self._ps_pct(ps, which)), "path_op"
         ps = self._path_stats.get((n, did))
-        if ps is not None and len(ps.lat_ms) >= ms:
+        if ps is not None and ps.samples >= ms:
             return (ps.p50() if which == "p50" else self._ps_pct(ps, which)), "device"
         ps = self._name_stats.get(n)
-        if ps is not None and len(ps.lat_ms) >= ms:
+        if ps is not None and ps.samples >= ms:
             return (ps.p50() if which == "p50" else self._ps_pct(ps, which)), "path"
         if which == "p50":
             rtt = self._transport_rtt(t)
@@ -819,22 +846,22 @@ class TransportRouter:
         upper: list[PathStats] = []
         ps = self._op_stats.get((sn, did, op))
         if ps is not None:
-            if len(ps.lat_ms) >= ms:
+            if ps.samples >= ms:
                 return ps.p50(), ps, ()
             upper.append(ps)
         ps = self._nop_stats.get((sn, op))
         if ps is not None:
-            if len(ps.lat_ms) >= ms:
+            if ps.samples >= ms:
                 return ps.p50(), ps, tuple(upper)
             upper.append(ps)
         ps = self._path_stats.get((sn, did))
         if ps is not None:
-            if len(ps.lat_ms) >= ms:
+            if ps.samples >= ms:
                 return ps.p50(), ps, tuple(upper)
             upper.append(ps)
         ps = self._name_stats.get(sn)
         if ps is not None:
-            if len(ps.lat_ms) >= ms:
+            if ps.samples >= ms:
                 return ps.p50(), ps, tuple(upper)
             upper.append(ps)
         rtt = self._transport_rtt(t)
@@ -956,7 +983,7 @@ class TransportRouter:
                                 valid = False
                                 break
                             for ups in ck.upper_ps:
-                                if len(ups.lat_ms) >= min_samples:
+                                if ups.samples >= min_samples:
                                     valid = False
                                     break
                             if not valid:
@@ -967,7 +994,7 @@ class TransportRouter:
                                 if srt is not None and len(srt) == ck.lat_samples:
                                     cur_p50 = srt[ck.lat_p50_idx]
                                 else:
-                                    if len(lps.lat_ms) < min_samples:
+                                    if lps.samples < min_samples:
                                         valid = False
                                         break
                                     cur_p50 = lps.p50()
@@ -1711,7 +1738,7 @@ class TransportRouter:
             return True
         p50, p99 = ps.p50() or 0.0, ps.p99() or 0.0
         # a tail that never outlasts the hedge delay would never fire a hedge either
-        return p99 > c.hedge_tail_ratio * p50 and p99 > self._hedge_delay(t, did, _sname=sname) * 1000.0
+        return p99 > c.hedge_tail_ratio * p50 and p99 >= self._hedge_delay(t, did, _sname=sname) * 1000.0
 
     def _hedge_allowed_for(self, t: Transport, did: str) -> bool:
         return not did.startswith("blt.") and t.kind not in self.config.hedge_disabled_kinds
@@ -1934,19 +1961,19 @@ class TransportRouter:
         s_op.add_outcome(True, now)
         s_nop.ok += 1
         if not is_ram_cache_read:
+            self._record_route_sample(sname, did, op, ms, True)
             s_path.add_latency(ms, now)
             s_name.add_latency(ms, now)
             s_op.add_latency(ms, now)
             s_nop.add_latency(ms, now)
-            self._record_route_sample(sname, did, op, ms, True)
         return res
 
     def _record_route_sample(
-        self, path: str, did: str, op: str, ms: float | None, ok: bool
+        self, path: str, did: str, op: str, ms: float | None, ok: bool, *, model: str = ""
     ) -> None:
         op_code = _OP_CODES.get(op, 0)
         rtt_us = 0 if ms is None or not math.isfinite(ms) else min(0xFFFFFFFF, int(max(0.0, ms) * 1000.0))
-        self._latency_table.record(path, did, op_code, rtt_us, ok)
+        self._latency_table.record_4level(path, did, model, op_code, rtt_us, ok)
         self._latency_table.record(path, "", op_code, rtt_us, ok)
 
     def route_quantiles(
@@ -1959,14 +1986,42 @@ class TransportRouter:
         p50_us, p95_us, p99_us, count, fail_rate = res
         return (p50_us / 1000.0, p95_us / 1000.0, p99_us / 1000.0, count, fail_rate)
 
+    def route_score_4level(
+        self, path: str, did: str = "", model: str = "", op: str = "read"
+    ) -> tuple[float, float, float, int, float] | None:
+        """Return 4-level fallback ``(p50_ms, p95_ms, p99_ms, count, fail_rate)`` from Rust."""
+        res = self._latency_table.score_4level(path, did, model, _OP_CODES.get(op, 0))
+        if res is None:
+            return None
+        p50_us, p95_us, p99_us, count, fail_rate = res
+        return (p50_us / 1000.0, p95_us / 1000.0, p99_us / 1000.0, count, fail_rate)
+
+    def reset_path_latency(self, path: str) -> None:
+        """Reset all latency series for *path* in both Rust and Python metrics."""
+        self._latency_table.reset_path(path)
+        self._ps_latency_table.reset_path(path)
+        for k in [k for k in self._path_stats if k[0] == path]:
+            self._path_stats[k].clear()
+        for k in [k for k in self._op_stats if k[0] == path]:
+            self._op_stats[k].clear()
+        for k in [k for k in self._nop_stats if k[0] == path]:
+            self._nop_stats[k].clear()
+        ps_name = self._name_stats.get(path)
+        if ps_name is not None:
+            ps_name.clear()
+        self._stats_create_gen += 1
+        self._all_stats_c.clear()
+
     def _clear_demotion(self, t: Transport, did: str) -> None:
         """Drop pre-outage failure outcomes once an open/half-open circuit recovers."""
         prefix = self.name_of(t)
-        for (sn, d, _), ps in self._op_stats.items():
-            if d == did and (sn == prefix or sn.startswith(prefix + "@")):
-                ps.outcomes.clear()
-                ps.last_fail = None
-                ps.gen += 1
+        for sn in (prefix, *self._multi_channels.get(prefix, ())):
+            for op in OPS:
+                ps = self._op_stats.get((sn, did, op))
+                if ps is not None:
+                    ps.outcomes.clear()
+                    ps.last_fail = None
+                    ps.gen += 1
         self._bump_did(did)
 
     def _end_name(self, t: Transport, start: str) -> str:
@@ -2420,11 +2475,11 @@ class TransportRouter:
                 s_op.add_outcome(True, now)
                 s_nop.ok += 1
                 if not is_ram_cache:
+                    self._record_route_sample(end_sname, d, "read", did_ms, True)
                     s_path.add_latency(did_ms, now)
                     s_name.add_latency(did_ms, now)
                     s_op.add_latency(did_ms, now)
                     s_nop.add_latency(did_ms, now)
-                    self._record_route_sample(end_sname, d, "read", did_ms, True)
                 if self._guards and d in self._guards:
                     for pv in d_out:
                         if pv.code == 0:
@@ -2511,8 +2566,10 @@ class TransportRouter:
             self._reads[rk] = task
             self._reads_by_did.setdefault(did, set()).add(rk)
             self._read_waiters[task] = 0
+            self._active_reads.add(task)
 
             def _done(t: asyncio.Task, _rk: tuple[str, tuple[PropKey, ...]] = rk, _did: str = did) -> None:
+                self._active_reads.discard(t)
                 if self._reads.get(_rk) is t:
                     del self._reads[_rk]
                     rks = self._reads_by_did.get(_did)
@@ -2553,13 +2610,22 @@ class TransportRouter:
         fn = getattr(tr, "get_props", None)
         if not callable(fn):
             return False
+        cls = type(tr)
+        if fn is getattr(cls, "get_props", None):
+            cached = _ACTIVE_MESH_KW_CACHE.get(cls)
+            if cached is not None:
+                return cached
         try:
             params = inspect.signature(fn).parameters
         except (TypeError, ValueError):
-            return False
-        return "allow_active_mesh" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+            res = False
+        else:
+            res = "allow_active_mesh" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        if fn is getattr(cls, "get_props", None):
+            _ACTIVE_MESH_KW_CACHE[cls] = res
+        return res
 
     async def _read(self, did: str, keys: list[PropKey]) -> list[PropValue]:
         _ERR_NO_VALUE = -4001

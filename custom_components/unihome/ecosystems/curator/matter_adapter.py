@@ -14,7 +14,8 @@ from unihome.platforms.matter_bridge import (
 )
 
 from ..matter_bridge import _collect_ha_entities, matter_bridge_manager
-from .engine import CurateOptions, EntityRecord, curate_entities, is_blocked_by_registry
+from .engine import CurateOptions, EntityRecord, curate_entities
+from .mapping_rules import apply_user_overrides
 from .room_mapping import build_room_mapping_with_prefs
 from .store import CuratorStore
 
@@ -246,26 +247,7 @@ async def async_apply_matter(
     rm_by_id = build_room_mapping_with_prefs(hass, saved_rm, prefs)["by_area_id"]
     records = curate_entities(hass, options, rm_by_id)["records"]
 
-    selected = set(plan["recommended_entity_ids"])
-    rejected: list[dict[str, str]] = []
-    if isinstance(overrides, Mapping):
-        for eid, raw_val in overrides.items():
-            seid = str(eid or "").strip()
-            want = bool(raw_val.get("include") if isinstance(raw_val, Mapping) else raw_val)
-            if not want:
-                selected.discard(seid)
-                continue
-            rec = records.get(seid)
-            if rec is None:
-                rejected.append({"entity_id": seid, "reason": "unknown_entity"})
-                continue
-            blk = is_blocked_by_registry(rec)
-            if blk is not None:
-                rejected.append({"entity_id": seid, "reason": blk})
-                continue
-            selected.add(seid)
-
-    final_eids = sorted(selected)
+    final_eids, rejected = apply_user_overrides(plan["recommended_entity_ids"], records, overrides)
     proposed_filter = dict(plan["proposed_filter"])
     proposed_filter["include_entities"] = final_eids
     current_set = set(plan["current_entity_ids"])

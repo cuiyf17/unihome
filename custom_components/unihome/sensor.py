@@ -118,7 +118,7 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
         "_restored",
     )
 
-    _unrecorded_attributes = frozenset({"full_value"})
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({"full_value"})
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
@@ -173,12 +173,25 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
             return False
         avail = self.available
         nv = self.native_value
-        return (
-            prev[0] == avail
-            and type(prev[1]) is type(nv)
-            and (prev[1] is nv or prev[1] == nv)
-            and not (isinstance(nv, str) and len(nv) == 255 and nv.endswith("..."))
-        )
+        if prev[0] != avail:
+            return False
+        if isinstance(nv, str) and len(nv) == 255 and nv.endswith("..."):
+            return False
+        prev_v = prev[1]
+        if type(prev_v) is type(nv) and (prev_v is nv or prev_v == nv):
+            return True
+        if (
+            not self._enum
+            and self._prec is None
+            and getattr(self, "_attr_state_class", None) == SensorStateClass.MEASUREMENT
+            and isinstance(prev_v, float)
+            and isinstance(nv, float)
+            and math.isfinite(prev_v)
+            and math.isfinite(nv)
+        ):
+            deadband = max(0.01, abs(prev_v) * 0.002)
+            return abs(nv - prev_v) < deadband
+        return False
 
     def _write_or_coalesce(self, kind: str, prev_snap: tuple[Any, ...] | None) -> None:
         if (
@@ -323,8 +336,6 @@ class UniHomeLinkStat(UniHomeEntity, SensorEntity):
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._attr_native_unit_of_measurement = self._UNITS.get(self.stat)
         self._attr_device_class = self._CLASSES.get(self.stat)
-        if self.stat in ("latency", "failed", "rssi"):
-            self._attr_state_class = SensorStateClass.MEASUREMENT
 
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None

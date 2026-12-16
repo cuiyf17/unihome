@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import logging
 import sys
+import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -59,6 +60,7 @@ if cv is None or not hasattr(cv, "config_entry_only_config_schema"):
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOG = logging.getLogger(__name__)
+_PRELOAD_LOCK = threading.Lock()
 
 # hass.data[DOMAIN] keys tests (or other hosts) may set to inject collaborators
 INJECT_STACK_FACTORY = "stack_factory"     # build_stack replacement
@@ -194,38 +196,47 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                     await haier_manager(hass, entry).async_preload_profiles()
 
         async def _preload_event_loop_caches() -> None:
+            inflight = data.get("_preload_task")
+            if isinstance(inflight, asyncio.Task) and not inflight.done():
+                await asyncio.shield(inflight)
+                return
+
             def _warm() -> None:
-                with contextlib.suppress(Exception):
-                    from .runtime import integration_version
+                with _PRELOAD_LOCK:
+                    with contextlib.suppress(Exception):
+                        from .runtime import integration_version
 
-                    integration_version()
-                with contextlib.suppress(Exception):
-                    from unihome.core.spec_store import get_spec_store
+                        integration_version()
+                    with contextlib.suppress(Exception):
+                        from unihome.core.spec_store import get_spec_store
 
-                    store = get_spec_store()
-                    if store.available:
-                        store.stats()
-                with contextlib.suppress(Exception):
-                    from unihome.transports.gateway_root.converters import catalog as xg3_catalog
+                        store = get_spec_store()
+                        if store.available:
+                            store.stats()
+                    with contextlib.suppress(Exception):
+                        from unihome.transports.gateway_root.converters import catalog as xg3_catalog
 
-                    if not xg3_catalog._use_rodata():
-                        xg3_catalog.load()
-                        from unihome.ble import catalog as ble_catalog
+                        if not xg3_catalog._use_rodata():
+                            xg3_catalog.load()
+                            from unihome.ble import catalog as ble_catalog
 
-                        ble_catalog._ble_eid_table()
-                with contextlib.suppress(Exception):
-                    from unihome.core.customizes.store import _use_rodata, load_customizes
+                            ble_catalog._ble_eid_table()
+                    with contextlib.suppress(Exception):
+                        from unihome.core.customizes.store import _use_rodata, load_customizes
 
-                    if not _use_rodata():
-                        load_customizes()
+                        if not _use_rodata():
+                            load_customizes()
 
-            await run_blocking(hass, _warm)
+            task = asyncio.create_task(run_blocking(hass, _warm))
+            data["_preload_task"] = task
+            try:
+                await task
+            finally:
+                if data.get("_preload_task") is task:
+                    data.pop("_preload_task", None)
 
-        spec_loader, _, _ = await asyncio.gather(
-            _load_spec_loader(),
-            _preload_haier(),
-            _preload_event_loop_caches(),
-        )
+        await asyncio.gather(_preload_haier(), _preload_event_loop_caches())
+        spec_loader = await _load_spec_loader()
         try:
             config_dir = getattr(getattr(hass, "config", None), "config_dir", None)
             providers = sa.make_providers(account=account, options=options, spec_loader=spec_loader,
@@ -441,8 +452,8 @@ async def _ensure_smartcore_gemini_agent(hass: HomeAssistant, entry: UniHomeConf
     if ai is not None and getattr(ai, "agent_loaded", False):
         rt._smartcore_agent_loaded = True
         return
-    rt._smartcore_agent_loaded = True
     await hass.config_entries.async_forward_entry_setups(entry, [AI_PLATFORM])
+    rt._smartcore_agent_loaded = True
 
 
 async def _ensure_ai_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: Any) -> None:
@@ -454,25 +465,28 @@ async def _ensure_ai_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: A
     from .conversation import add_missing_conversation_agents
 
     todo: list[str] = []
+    mark_flags: list[str] = []
     if not ai.agent_loaded:
         if add_missing_conversation_agents(hass, entry, add_ai=True) or getattr(
             rt, "_smartcore_agent_loaded", False
         ):
             ai.agent_loaded = True
         else:
-            ai.agent_loaded = True
+            mark_flags.append("agent_loaded")
             todo.append(AI_PLATFORM)
     if ai.stt_cfg.enabled and not ai.stt_loaded:
-        ai.stt_loaded = True
+        mark_flags.append("stt_loaded")
         todo.append(AI_STT_PLATFORM)
     if ai.tts_cfg.enabled and not ai.tts_loaded:
-        ai.tts_loaded = True
+        mark_flags.append("tts_loaded")
         todo.append(AI_TTS_PLATFORM)
     if ai.task_cfg.enabled and not ai.task_loaded:
-        ai.task_loaded = True
+        mark_flags.append("task_loaded")
         todo.append(AI_TASK_PLATFORM)
     if todo:
         await hass.config_entries.async_forward_entry_setups(entry, todo)
+        for flag in mark_flags:
+            setattr(ai, flag, True)
 
 
 def _reload_lock_for(hass: HomeAssistant, _entry_id: str = "") -> asyncio.Lock:
@@ -581,18 +595,21 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
         if _smartcore_gemini_enabled(cur_opts):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
     if cur_opts.get("router_wan") != prev_opts.get("router_wan"):
+        rw_opt = cur_opts.get("router_wan")
+        rw_en = isinstance(rw_opt, Mapping) and bool(rw_opt.get("enabled"))
         rw = getattr(rt, "attached_router_wan", None)
-        if rw is not None:
-            req = getattr(rw, "async_request_refresh", None)
-            if callable(req):
-                await req()
+        if rw is None and rw_en:
+            await rt.async_ensure_router_wan()
+        elif rw is not None:
+            res = rw.apply_options()
+            if res.get("enabled"):
+                req = getattr(rw, "async_request_refresh", None)
+                if callable(req):
+                    await req()
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
     lock = _reload_lock_for(hass, entry.entry_id)
-    if not lock.locked() and _can_apply_options_live(entry):
-        await _apply_live_options(hass, entry)
-        return
     async with lock:
         get_entry = getattr(hass.config_entries, "async_get_entry", None)
         if callable(get_entry) and get_entry(entry.entry_id) is None:
@@ -646,6 +663,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> 
         dom = hass.data.get(DOMAIN)
         if isinstance(dom, dict):
             for bucket in (
+                "_cloud_coords",
                 "_haier_managers",
                 "_haier_account",
                 "_panasonic_managers",

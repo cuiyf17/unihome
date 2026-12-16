@@ -55,7 +55,6 @@ from unihome.platforms.esphome import (
 )
 
 from .. import _util
-from .._platform_helpers import alias_legacy_temperature_props, set_temperature_unit
 from ..const import DOMAIN
 
 _ESP_BACKUP_RE = re.compile(r"^(.+?)_esphome_backup(?:_\d+)?$")
@@ -373,7 +372,7 @@ def _esp_int_eq_prop(code: int, attr: str = "state") -> property:
 class _EspBaseEntity(Entity):
     """Common device/state/suffix-reclaim base for bridged ESPHome entities."""
 
-    __slots__ = ("_bridge", "_mac", "_node_id", "_removed")
+    __slots__ = ("_bridge", "_cached_device_info", "_mac", "_node_id", "_removed")
 
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -383,6 +382,7 @@ class _EspBaseEntity(Entity):
         self._node_id = node_id
         self._mac = mac.upper()
         self._removed: bool = False
+        self._cached_device_info: DeviceInfo | None = None
 
     def _can_write_state(self) -> bool:
         if self._removed or self.hass is None or getattr(self, "enabled", True) is False:
@@ -412,7 +412,9 @@ class _EspBaseEntity(Entity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        return self._bridge.build_device_info(self._node_id, self._mac)
+        if self._cached_device_info is None:
+            self._cached_device_info = self._bridge.build_device_info(self._node_id, self._mac)
+        return self._cached_device_info
 
     async def _reclaim_on_suffix(self, domain: str | None = None) -> None:
         eid = str(getattr(self, "entity_id", "") or "")
@@ -479,11 +481,10 @@ class _UniHomeEspEntity(_EspBaseEntity):
     def notify_state(self) -> None:
         if not self._can_write_state():
             return
-        if not getattr(self, "_attr_force_update", False):
-            snap = (self.available, self._raw_state())
-            if snap == self._last_snap:
-                return
-            self._last_snap = snap
+        snap = (self.available, self._raw_state())
+        if snap == self._last_snap:
+            return
+        self._last_snap = snap
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
@@ -495,7 +496,7 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
     """Bridged ESPHome numeric or text sensor."""
 
     __slots__ = ("_dec", "_coalesce_handle")
-    _unrecorded_attributes = frozenset({"full_value"})
+    _unrecorded_attributes = getattr(SensorEntity, "_unrecorded_attributes", frozenset()) | frozenset({"full_value"})
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
@@ -551,10 +552,6 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
     def notify_state(self) -> None:
         if not self._can_write_state():
             self._cancel_coalesce()
-            return
-        if getattr(self, "_attr_force_update", False):
-            self._cancel_coalesce()
-            self.async_write_ha_state()
             return
         avail = self.available
         val = self.native_value
@@ -649,6 +646,8 @@ class UniHomeEspSwitch(_UniHomeEspEntity, SwitchEntity):
 class UniHomeEspNumber(_UniHomeEspEntity, NumberEntity):
     """Bridged ESPHome number entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_native_min_value = float(getattr(info, "min_value", 0.0) or 0.0)
@@ -681,6 +680,8 @@ class UniHomeEspNumber(_UniHomeEspEntity, NumberEntity):
 class UniHomeEspButton(_UniHomeEspEntity, ButtonEntity):
     """Bridged ESPHome button entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         dc_cls = getattr(ha_button, "ButtonDeviceClass", None)
@@ -697,6 +698,8 @@ class UniHomeEspButton(_UniHomeEspEntity, ButtonEntity):
 class UniHomeEspSelect(_UniHomeEspEntity, SelectEntity):
     """Bridged ESPHome select entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_options = [str(o) for o in (getattr(info, "options", None) or [])]
@@ -712,6 +715,8 @@ class UniHomeEspSelect(_UniHomeEspEntity, SelectEntity):
 
 class UniHomeEspLight(_UniHomeEspEntity, LightEntity):
     """Bridged ESPHome light entity."""
+
+    __slots__ = ()
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
@@ -833,11 +838,13 @@ class UniHomeEspLight(_UniHomeEspEntity, LightEntity):
 class UniHomeEspClimate(_UniHomeEspEntity, ClimateEntity):
     """Bridged ESPHome climate entity (including custom external_components)."""
 
+    __slots__ = ("_builtin_fan_modes", "_builtin_presets")
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         raw_unit = str(getattr(getattr(info, "temperature_unit", None), "name", getattr(info, "temperature_unit", "")) or "")
         unit = UnitOfTemperature.FAHRENHEIT if "FAHRENHEIT" in raw_unit.upper() or raw_unit == "1" else UnitOfTemperature.CELSIUS
-        set_temperature_unit(self, ClimateEntity, unit)
+        self._attr_native_temperature_unit = unit
         _apply_esp_temp_range(
             self,
             info,
@@ -1017,11 +1024,10 @@ class UniHomeEspClimate(_UniHomeEspEntity, ClimateEntity):
         await self.async_set_hvac_mode(HVACMode.OFF)
 
 
-alias_legacy_temperature_props(UniHomeEspClimate, ClimateEntity)
-
-
 class UniHomeEspCover(_UniHomeEspEntity, CoverEntity):
     """Bridged ESPHome cover entity."""
+
+    __slots__ = ()
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
@@ -1072,6 +1078,8 @@ class UniHomeEspCover(_UniHomeEspEntity, CoverEntity):
 
 class UniHomeEspFan(_UniHomeEspEntity, FanEntity):
     """Bridged ESPHome fan entity."""
+
+    __slots__ = ()
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
@@ -1157,6 +1165,8 @@ class UniHomeEspFan(_UniHomeEspEntity, FanEntity):
 class UniHomeEspLock(_UniHomeEspEntity, LockEntity):
     """Bridged ESPHome lock entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_assumed_state = bool(getattr(info, "assumed_state", False))
@@ -1196,6 +1206,8 @@ class UniHomeEspLock(_UniHomeEspEntity, LockEntity):
 class UniHomeEspText(_UniHomeEspEntity, TextEntity):
     """Bridged ESPHome text entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_native_min = max(0, int(getattr(info, "min_length", 0) or 0))
@@ -1221,12 +1233,13 @@ class UniHomeEspText(_UniHomeEspEntity, TextEntity):
 class UniHomeEspWaterHeater(_UniHomeEspEntity, WaterHeaterEntity):
     """Bridged ESPHome water_heater entity."""
 
+    __slots__ = ()
     native_current_temperature = _esp_float_prop("current_temperature")
     native_target_temperature = _esp_float_prop("target_temperature")
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
-        set_temperature_unit(self, WaterHeaterEntity, UnitOfTemperature.CELSIUS)
+        self._attr_native_temperature_unit = UnitOfTemperature.CELSIUS
         _apply_esp_temp_range(
             self,
             info,
@@ -1270,12 +1283,10 @@ class UniHomeEspWaterHeater(_UniHomeEspEntity, WaterHeaterEntity):
         await self._bridge.manager.send_water_heater(self._node_id, self._key, on=False)
 
 
-alias_legacy_temperature_props(UniHomeEspWaterHeater, WaterHeaterEntity)
-
-
 class UniHomeEspUpdate(_EspBaseEntity, UpdateEntity):
     """Firmware OTA update entity for an ESPHome node."""
 
+    __slots__ = ()
     _attr_device_class = UpdateDeviceClass.FIRMWARE
     _attr_name = "Firmware"
     _attr_entity_category = EntityCategory.CONFIG
@@ -1888,6 +1899,8 @@ class EspHomeHaBridge:
         "_reclaim_task",
         "_reclaim_dirty",
         "_handover_tasks",
+        "_bg_tasks",
+        "_device_info_cache",
         "_unsub_state",
         "_unsub_node",
         "_unsub_entry_changed",
@@ -1909,6 +1922,8 @@ class EspHomeHaBridge:
         self._reclaim_dirty: bool = False
         self._startup_reclaimed: bool = False
         self._handover_tasks: dict[str, Any] = {}
+        self._bg_tasks: set[Any] = set()
+        self._device_info_cache: dict[tuple[str, str], DeviceInfo] = {}
         self._unsub_state = self._manager.add_state_listener(self._on_state_frame)
         self._unsub_node = self._manager.add_node_listener(self._on_node_state)
         self._unsub_entry_changed = self._subscribe_entry_changed()
@@ -1979,9 +1994,11 @@ class EspHomeHaBridge:
                     self._cleanup_stale_duplicate_entities(node_id, spec)
                     if self._manager is not None and hasattr(self._manager, "disconnect"):
                         if self.is_node_connected(node_id) or getattr(self._manager, "persistent", False):
-                            _schedule_hass_task(
-                                getattr(self._rt, "hass", None),
-                                lambda nid=node_id: self._manager.disconnect(nid),
+                            self._track_bg_task(
+                                _schedule_hass_task(
+                                    getattr(self._rt, "hass", None),
+                                    lambda nid=node_id: self._manager.disconnect(nid),
+                                )
                             )
         if is_disabled_or_removed and not any_matched:
             self.reclaim_suffixed_entities()
@@ -2012,6 +2029,14 @@ class EspHomeHaBridge:
             add_done(_done)
         return True
 
+    def _track_bg_task(self, task: Any) -> Any:
+        if task is not None:
+            self._bg_tasks.add(task)
+            add_done = getattr(task, "add_done_callback", None)
+            if callable(add_done):
+                add_done(self._bg_tasks.discard)
+        return task
+
     def _maybe_start_persistent(self, node_id: str) -> None:
         hass = getattr(self._rt, "hass", None)
         create_task = getattr(hass, "async_create_task", None) if hass is not None else None
@@ -2022,7 +2047,7 @@ class EspHomeHaBridge:
             and callable(create_task)
             and callable(start_p)
         ):
-            create_task(start_p())
+            self._track_bg_task(create_task(start_p()))
 
     async def _async_disable_handover(self, entry: Any, node_id: str) -> None:
         await asyncio.sleep(0)
@@ -2177,6 +2202,7 @@ class EspHomeHaBridge:
             return False
 
     def build_device_info(self, node_id: str, mac: str) -> DeviceInfo:
+        cache_key = (node_id, mac.upper())
         spec = self._manager.get_spec(node_id)
         dinfo = _mgr_device_info(self._manager, node_id)
         clean_mac = (mac or (spec.mac if spec else "") or str(dinfo.get("mac_address") or "")).strip().upper()
@@ -2185,28 +2211,38 @@ class EspHomeHaBridge:
             or (spec.friendly_name if spec else "")
             or (spec.name if spec else node_id)
         )
+        mfr = str(dinfo.get("manufacturer") or "Espressif / ESPHome")
+        model = str(dinfo.get("model") or (spec.project if spec else "") or "ESPHome Node")
+        bt_mac = str(dinfo.get("bluetooth_mac_address") or "").strip().upper()
+        sw = str(dinfo.get("esphome_version") or "").strip()
+        host_url = f"http://{spec.host}" if spec is not None and spec.host and not is_fake_ip(spec.host) else ""
+        area = str(dinfo["suggested_area"]) if dinfo.get("suggested_area") else ""
+        meta_sig = (clean_mac, name, mfr, model, bt_mac, sw, host_url, area)
+        cached = self._device_info_cache.get(cache_key)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == meta_sig:
+            return cached[1]
         kw: dict[str, Any] = {
             "identifiers": {(DOMAIN, f"esphome:{clean_mac}" if clean_mac else f"esphome:{node_id}")},
             "name": name,
-            "manufacturer": str(dinfo.get("manufacturer") or "Espressif / ESPHome"),
-            "model": str(dinfo.get("model") or (spec.project if spec else "") or "ESPHome Node"),
+            "manufacturer": mfr,
+            "model": model,
         }
         conns: set[tuple[str, str]] = set()
         if len(clean_mac) == 17 and clean_mac.count(":") == 5:
             conns.add(("mac", clean_mac.lower()))
-        bt_mac = str(dinfo.get("bluetooth_mac_address") or "").strip().upper()
         if len(bt_mac) == 17 and bt_mac.count(":") == 5:
             conns.add(("bluetooth", bt_mac.lower()))
         if conns:
             kw["connections"] = conns
-        sw = str(dinfo.get("esphome_version") or "").strip()
         if sw:
             kw["sw_version"] = sw
-        if spec is not None and spec.host and not is_fake_ip(spec.host):
-            kw["configuration_url"] = f"http://{spec.host}"
-        if dinfo.get("suggested_area"):
-            kw["suggested_area"] = str(dinfo["suggested_area"])
-        return DeviceInfo(**kw)
+        if host_url:
+            kw["configuration_url"] = host_url
+        if area:
+            kw["suggested_area"] = area
+        info = DeviceInfo(**kw)
+        self._device_info_cache[cache_key] = (meta_sig, info)
+        return info
 
     async def async_refresh_versions(self, force: bool = False) -> None:
         if hasattr(self._rt, "is_esphome_enabled") and not self._rt.is_esphome_enabled():
@@ -3023,6 +3059,11 @@ class EspHomeHaBridge:
 
     def _on_node_state(self, node_id: str, connected: bool) -> None:
         if connected:
+            for k in [k for k in self._device_info_cache if k[0] == node_id]:
+                self._device_info_cache.pop(k, None)
+            for ent in self._entities_by_node.get(node_id, ()):
+                if hasattr(ent, "_cached_device_info"):
+                    ent._cached_device_info = None
             self.sync_node_entities(node_id)
         for ent in list(self._entities_by_node.get(node_id, ())):
             if hasattr(ent, "notify_state"):
@@ -3385,6 +3426,12 @@ class EspHomeHaBridge:
                 task.cancel()
         if hasattr(self, "_handover_tasks"):
             self._handover_tasks.clear()
+        for task in list(getattr(self, "_bg_tasks", ())):
+            if task is not None and not task.done():
+                task.cancel()
+        if hasattr(self, "_bg_tasks"):
+            self._bg_tasks.clear()
+        self._device_info_cache.clear()
         self._adders.clear()
         self._added_uids.clear()
         self._entities_by_key.clear()

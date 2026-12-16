@@ -602,12 +602,9 @@ _RODATA_SHIPPED: _RodataCustomizes | None = None
 def _use_rodata() -> bool:
     if DATA_FILE != _DEFAULT_DATA_FILE or _shipped_cached.cache_info().currsize > 0:
         return False
-    try:
-        from unihome.core.spec_store import get_spec_store
+    from unihome.core.spec_store import is_rodata_available
 
-        return bool(get_spec_store().available)
-    except Exception:
-        return False
+    return is_rodata_available()
 
 
 def _rodata_shipped() -> _RodataCustomizes:

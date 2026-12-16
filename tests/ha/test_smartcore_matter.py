@@ -201,6 +201,7 @@ async def test_smartcore_matter_mdns_13_txt_and_subtypes(hass, harness, tmp_path
         return _FakeAzc()
 
     fake_zc.async_get_async_zeroconf = _get_azc  # type: ignore[attr-defined]
+    fake_zc.async_get_async_instance = _get_azc  # type: ignore[attr-defined]
     fake_net = ModuleType("homeassistant.components.network")
 
     async def _get_addrs(_hass: Any) -> list[str]:

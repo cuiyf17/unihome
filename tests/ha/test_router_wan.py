@@ -247,7 +247,7 @@ async def test_router_wan_coordinator_executor_poll_and_rediscovery(
 
     entry = _make_entry(options={"router_wan": {"host": "192.168.31.1"}})
     coord = RouterWanCoordinator(hass, entry)
-    assert coord.update_interval == timedelta(seconds=30)
+    assert coord.update_interval == timedelta(seconds=60)
 
     data1 = await coord._async_update_data()
     coord.data = data1

@@ -510,6 +510,28 @@ _CLASS_UNITS: dict[str, frozenset[str]] = {
 # unit HA needs for a class when the spec has none (power-consumption without a unit is kWh)
 _DEFAULT_CLASS_UNIT: dict[str, str] = {"energy": "kWh", "power": "W"}
 
+# Physical measurement device_classes eligible for HA long-term statistics (`state_class="measurement"`).
+_MEASUREMENT_DEVICE_CLASSES = frozenset({
+    "temperature",
+    "humidity",
+    "power",
+    "voltage",
+    "current",
+    "illuminance",
+    "pm1",
+    "pm25",
+    "pm10",
+    "carbon_dioxide",
+    "carbon_monoxide",
+    "volatile_organic_compounds",
+    "volatile_organic_compounds_parts",
+    "battery",
+    "pressure",
+    "sound_pressure",
+    "volume_flow_rate",
+})
+_INTERNAL_TEMP_RE = re.compile(r"\b(?:chip|mcu|pcb|cpu|soc|board|driver)\b|芯片|主板|驱动板", re.I)
+
 # counters that only go up
 _TOTAL_INCREASING = frozenset({"power-consumption", "electric-quantity", "filter-used-time"})
 
@@ -752,16 +774,24 @@ class _Builder:
         "_name_count",
         "entities",
         "hide_non_standard",
+        "model",
         "ov",
         "spec",
         "used_actions",
         "used_props",
     )
 
-    def __init__(self, spec: DeviceSpec, ov: _Merged, hide_non_standard: bool = True) -> None:
+    def __init__(
+        self,
+        spec: DeviceSpec,
+        ov: _Merged,
+        hide_non_standard: bool = True,
+        model: str = "",
+    ) -> None:
         self.spec = spec
         self.ov = ov
         self.hide_non_standard = hide_non_standard
+        self.model = model
         self.used_props: set[tuple[int, int]] = set()
         self.used_actions: set[tuple[int, int]] = set()
         self.entities: list[EntityDesc] = []
@@ -772,8 +802,15 @@ class _Builder:
 
     # -- helpers
 
+    def _is_skipped_service(self, svc: SpecService) -> bool:
+        if svc.name == "virtual-service" and (
+            getattr(self.spec.urn, "name", "") == "gateway" or self.model.startswith("xiaomi.gateway.")
+        ):
+            return False
+        return svc.name in _SKIP_SERVICES
+
     def excluded_service(self, svc: SpecService) -> bool:
-        return svc.name in _SKIP_SERVICES or f"s:{svc.siid}" in self.ov.exclude
+        return self._is_skipped_service(svc) or f"s:{svc.siid}" in self.ov.exclude
 
     def ok_prop(self, p: SpecProperty) -> bool:
         return (p.siid, p.piid) not in self.used_props and f"p:{p.siid}:{p.piid}" not in self.ov.exclude
@@ -793,7 +830,7 @@ class _Builder:
     def _prefixed_item_label(self, svc: SpecService, raw_label: str) -> str:
         """Build a clean display label without redundant camera service or CJK overlap prefixes."""
         label = (raw_label or "").strip()
-        if svc.name in _SKIP_SERVICES or len(self.spec.services) <= 1:
+        if self._is_skipped_service(svc) or len(self.spec.services) <= 1:
             return label
         if (
             svc.name in _CAMERA_COMPACT_SERVICES
@@ -1181,6 +1218,8 @@ class _Builder:
             props={"value": PropRef(p.siid, p.piid)},
             unit=ha_unit(p.unit),
         )
+        p_norm = _norm_dash(p.name)
+        default_cat = _default_entity_category(svc, p, p_norm=p_norm)
         if platform is Platform.SENSOR:
             if p.name in ("download-speed", "upload-speed") and not ent.unit:
                 ent.unit = "B/s"
@@ -1191,8 +1230,14 @@ class _Builder:
             elif p.is_numeric:
                 if ent.unit is None and ent.device_class in _DEFAULT_CLASS_UNIT:
                     ent.unit = _DEFAULT_CLASS_UNIT[ent.device_class]
-                total = p.name in _TOTAL_INCREASING or ent.device_class == "energy"
-                ent.options["state_class"] = "total_increasing" if total else "measurement"
+                if p.name in _TOTAL_INCREASING or ent.device_class in ("energy", "water", "gas"):
+                    ent.options["state_class"] = "total_increasing"
+                elif (
+                    ent.device_class in _MEASUREMENT_DEVICE_CLASSES
+                    and not (default_cat == "diagnostic" and ent.device_class not in ("voltage", "current"))
+                    and not _INTERNAL_TEMP_RE.search(f"{p_norm} {p.description or ''}")
+                ):
+                    ent.options["state_class"] = "measurement"
                 step = p.value_range.step if p.value_range else None
                 raw_step = p.name in _RAW_STEP_SENSORS and step is not None and step >= 1
                 prec = None if raw_step else step_precision(step)
@@ -1248,14 +1293,12 @@ class _Builder:
                 )
             else:
                 ent.options.update(min=r.min, max=r.max, step=r.step or 1)
-        p_norm = _norm_dash(p.name)
         if (
             platform in (Platform.BINARY_SENSOR, Platform.SENSOR)
             and p_norm in _PRIMARY_SENSING_PROPS
             and not self._has_primary
         ):
             ent.primary = True
-        default_cat = _default_entity_category(svc, p, p_norm=p_norm)
         if default_cat is not None:
             ent.options.setdefault("entity_category", default_cat)
         if self.hide_non_standard and not (is_standard(p.urn) and is_standard(svc.urn)):
@@ -1463,14 +1506,15 @@ class _Builder:
         for svc in services:
             if svc.name in _INTERNAL_CAMERA_SERVICES:
                 continue
-            for p in svc.properties.values():
-                if not self.ok_prop(p):
-                    continue
-                if (p.siid, p.piid) in action_inputs and not p.readable:
-                    continue
-                if is_router_dev and p.name in ("connected-device-list", "connect-device-ids", "device-inactive-config"):
-                    continue
-                self.generic_prop(svc, p)
+            if svc.name != "virtual-service":
+                for p in svc.properties.values():
+                    if not self.ok_prop(p):
+                        continue
+                    if (p.siid, p.piid) in action_inputs and not p.readable:
+                        continue
+                    if is_router_dev and p.name in ("connected-device-list", "connect-device-ids", "device-inactive-config"):
+                        continue
+                    self.generic_prop(svc, p)
             svc_low = svc.name.lower()
             is_feeder = dev_is_feeder or "feeder" in svc_low or "pet" in svc_low
             for a in svc.actions.values():
@@ -1676,10 +1720,10 @@ def build_entities(
                         e.disabled = False
                     return _finalize_entities(spec, model, ents)
                 return ents
-        ents = _Builder(spec, _merge(hand), hide_non_standard).build()
+        ents = _Builder(spec, _merge(hand), hide_non_standard, model).build()
         return _finalize_entities(spec, model, ents) if _is_router_device(spec, model) else ents
     ovs = _matching_overrides(model, overrides) if (model and overrides) else []
-    ents = _Builder(spec, _merge(ovs), hide_non_standard).build()
+    ents = _Builder(spec, _merge(ovs), hide_non_standard, model).build()
     return _finalize_entities(spec, model, ents) if _is_router_device(spec, model) else ents
 
 

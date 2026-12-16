@@ -951,10 +951,17 @@ class Supervisor:
 
     def wake(self) -> None:
         """Something changed (a device, its availability, a device list): look again within
-        ``TICK_S``. A no-op while the fast interval runs or before start."""
-        self._quiet = 0
+        ``TICK_S``. A no-op while the fast interval runs, before start, or in calm event-driven
+        mode when transport paths have not changed."""
         h = self._handle
-        if h is None or self._stopped or self._due - self.clock() <= TICK_S:
+        if h is None or self._stopped:
+            return
+        if not self._polled:
+            cur_path_ids = tuple(id(t) for _, t in self.rt._router_transports())
+            if cur_path_ids == self._path_ids:
+                return
+        self._quiet = 0
+        if self._due - self.clock() <= TICK_S:
             return
         h.cancel()
         self._schedule(TICK_S)

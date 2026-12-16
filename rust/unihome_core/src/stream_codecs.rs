@@ -1,3 +1,4 @@
+use crate::py_util::{maybe_allow_threads, serde_val_to_py, GIL_RELEASE_MIN_BYTES};
 use protocols_core::esphome_frame::EsphomeStreamCodec;
 use protocols_core::mips_wire::{pack_mips_message, unpack_mips_message};
 use protocols_core::mqtt_wire::MqttStreamDecoder;
@@ -12,18 +13,6 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
 };
-
-const GIL_RELEASE_MIN_BYTES: usize = 4096;
-
-macro_rules! maybe_allow_threads {
-    ($py:expr, $len:expr, $body:expr) => {
-        if $len >= GIL_RELEASE_MIN_BYTES {
-            $py.allow_threads(|| $body)
-        } else {
-            $body
-        }
-    };
-}
 
 #[pyclass(name = "EsphomeStreamCodec")]
 pub struct PyEsphomeStreamCodec {
@@ -210,6 +199,36 @@ impl PyPropDiffCache {
         Ok((out, total_seen))
     }
 
+    pub fn filter_mqtt_props_bytes<'py>(
+        &mut self,
+        py: Python<'py>,
+        raw: &[u8],
+    ) -> PyResult<Bound<'py, PyList>> {
+        let items = maybe_allow_threads!(py, raw.len(), self.inner.filter_mqtt_props_bytes(raw))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let out = PyList::empty_bound(py);
+        for (did, siid, piid, val) in items {
+            let py_val = serde_val_to_py(py, &val)?;
+            out.append((did, siid, piid, py_val))?;
+        }
+        Ok(out)
+    }
+
+    pub fn filter_mips_props_bytes<'py>(
+        &mut self,
+        py: Python<'py>,
+        raw: &[u8],
+    ) -> PyResult<Bound<'py, PyList>> {
+        let items = maybe_allow_threads!(py, raw.len(), self.inner.filter_mips_props_bytes(raw))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let out = PyList::empty_bound(py);
+        for (did, siid, piid, val) in items {
+            let py_val = serde_val_to_py(py, &val)?;
+            out.append((did, siid, piid, py_val))?;
+        }
+        Ok(out)
+    }
+
     pub fn check_and_update(&mut self, did: &str, siid: i32, piid: i32, val_repr: &str) -> bool {
         self.inner.check_and_update(did, siid, piid, val_repr)
     }
@@ -222,6 +241,7 @@ impl PyPropDiffCache {
         val: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let Some(h) = py_scalar_fnv1a64(val)? else {
+            self.inner.invalidate_key(did, siid, piid);
             return Ok(true);
         };
         Ok(self.inner.check_and_update_hash(did, siid, piid, h))
@@ -265,6 +285,36 @@ impl PyRouteLatencyTable {
 
     pub fn quantiles(&self, path: &str, scope: &str, op: u8) -> Option<(u32, u32, u32, usize, f64)> {
         self.inner.quantiles(path, scope, op)
+    }
+
+    pub fn record_4level(
+        &mut self,
+        path: &str,
+        did: &str,
+        model: &str,
+        op: u8,
+        rtt_us: u32,
+        ok: bool,
+    ) {
+        self.inner.record_4level(path, did, model, op, rtt_us, ok);
+    }
+
+    pub fn score_4level(
+        &self,
+        path: &str,
+        did: &str,
+        model: &str,
+        op: u8,
+    ) -> Option<(u32, u32, u32, usize, f64)> {
+        self.inner.score_4level(path, did, model, op)
+    }
+
+    pub fn reset_path(&mut self, path: &str) {
+        self.inner.reset_path(path);
+    }
+
+    pub fn series_count(&self) -> usize {
+        self.inner.series_count()
     }
 
     pub fn clear(&mut self) {
@@ -469,33 +519,77 @@ impl PyLinkFrameDecoder {
     }
 
     pub fn feed<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        if !chunk.is_empty() {
-            self.buf.extend_from_slice(chunk);
-        }
+        let decoded = py
+            .allow_threads(|| -> Result<Vec<(u8, u64, Option<LinkVal>)>, String> {
+                let max_buf = self.max_rx_cap();
+                if !chunk.is_empty() {
+                    let unread = self.buf.len().saturating_sub(self.pos);
+                    if unread.checked_add(chunk.len()).is_none_or(|t| t > max_buf) {
+                        self.reset();
+                        return Err(format!("link RX buffer exceeds {max_buf} byte limit"));
+                    }
+                    if self.pos > 0 && self.buf.len().saturating_add(chunk.len()) > max_buf {
+                        self.compact_force();
+                    }
+                    self.buf.extend_from_slice(chunk);
+                }
+                let mut frames = Vec::new();
+                while self.pos < self.buf.len() {
+                    match rust_link_try_decode_frame(&self.buf[self.pos..], self.max_frame) {
+                        Ok(Some((ftype, seq, body_opt, consumed))) => {
+                            self.pos += consumed;
+                            frames.push((ftype, seq, body_opt));
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            self.reset();
+                            return Err(e.to_string());
+                        }
+                    }
+                }
+                self.compact();
+                Ok(frames)
+            })
+            .map_err(PyValueError::new_err)?;
         let out = PyList::empty_bound(py);
-        while self.pos < self.buf.len() {
-            match rust_link_try_decode_frame(&self.buf[self.pos..], self.max_frame) {
-                Ok(Some((ftype, seq, body_opt, consumed))) => {
-                    self.pos += consumed;
-                    let py_body = match body_opt {
-                        Some(ref v) => link_val_to_py(py, v)?,
-                        None => py.None(),
-                    };
-                    out.append((ftype, seq, py_body))?;
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    self.compact();
-                    return Err(PyValueError::new_err(e.to_string()));
-                }
-            }
+        for (ftype, seq, body_opt) in decoded {
+            let py_body = match body_opt {
+                Some(ref v) => link_val_to_py(py, v)?,
+                None => py.None(),
+            };
+            out.append((ftype, seq, py_body))?;
         }
-        self.compact();
         Ok(out)
     }
 }
 
 impl PyLinkFrameDecoder {
+    #[inline]
+    fn max_rx_cap(&self) -> usize {
+        self.max_frame.saturating_mul(2).saturating_add(64).max(4096)
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.pos = 0;
+        if self.buf.capacity() > 65_536 {
+            self.buf.shrink_to(16_384);
+        }
+    }
+
+    fn compact_force(&mut self) {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos > 0 {
+            let rem = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
+    }
+
     fn compact(&mut self) {
         if self.pos >= self.buf.len() {
             self.buf.clear();

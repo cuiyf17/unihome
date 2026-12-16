@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from unihome.ble.mibeacon import normalize_mac
-from unihome.core._io import _close_quietly, _matches_existing_nofollow
+from unihome.core._io import atomic_write_bytes
 
 _LOG = logging.getLogger(__name__)
 CONTROLLER_RPL_DEFAULT = 0x7E88
@@ -134,61 +134,7 @@ def _serialize_payload(payload: dict[str, Any]) -> bytes:
     return (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
 
 
-def _atomic_write_bytes(path: Path, raw: bytes, *, mode: int = 0o600, fsync: bool = True) -> None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        st = None
-    if st is not None and stat.S_ISLNK(st.st_mode):
-        raise OSError(f"refusing to overwrite symlink: {path}")
-    if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(raw):
-        if _matches_existing_nofollow(path, raw, mode=mode, fsync=fsync):
-            return
-    if st is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    fd: int | None = None
-    tmp = ""
-    for _ in range(16):
-        cand = str(path.parent / f".{path.name}-{secrets.token_hex(6)}.tmp")
-        try:
-            fd = os.open(cand, flags, mode)
-            tmp = cand
-            break
-        except FileExistsError:
-            continue
-    if fd is None:
-        raise FileExistsError(f"could not allocate unique temp file for {path}")
-    try:
-        with contextlib.suppress(OSError, AttributeError):
-            os.fchmod(fd, mode)
-        mv = memoryview(raw)
-        try:
-            written = 0
-            total = len(raw)
-            while written < total:
-                n = os.write(fd, mv[written:])
-                if n <= 0:
-                    raise OSError(f"short write on {tmp}")
-                written += n
-        finally:
-            mv.release()
-        if fsync:
-            os.fsync(fd)
-        _close_quietly(fd)
-        fd = None
-        os.replace(tmp, path)
-    except BaseException:
-        _close_quietly(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+_atomic_write_bytes = atomic_write_bytes
 
 
 def _read_json_capped_ex(path: Path) -> tuple[str, dict[str, Any] | None, str]:
@@ -282,6 +228,8 @@ class MeshStateStore:
         "_meta_unfsynced",
         "_persisted_iv",
         "_persisted_meta_gen",
+        "_pending_bg_fsync",
+        "_pending_bg_save",
         "_persisted_seq",
         "_persisted_seq_gen",
         "_persisted_unicast",
@@ -369,6 +317,8 @@ class MeshStateStore:
         self._meta_debounce_s = _META_DEBOUNCE_S
         self._save_handle: asyncio.TimerHandle | None = None
         self._save_task: asyncio.Task[None] | None = None
+        self._pending_bg_save = False
+        self._pending_bg_fsync = False
         self._meta_save_handle: asyncio.TimerHandle | None = None
         self._meta_save_task: asyncio.Task[None] | None = None
         if auto_load and self.path is not None and (
@@ -858,17 +808,15 @@ class MeshStateStore:
         """Atomically persist critical SEQ/IV/unicast state; watermarks update only after write succeeds."""
         if self.path is None:
             return
-        with self._lock:
-            if self._seq_corrupted or (not self._loaded and os.path.lexists(self.path)):
-                _LOG.warning("Refusing to overwrite unloaded or corrupted mesh state file: %s", self.path)
-                return
-            if self._last_seq_raw is not None and not self._has_pending_seq_write_locked(fsync=fsync):
-                return
-            payload, snap_gen, snap_seq, snap_iv, snap_unicast = self._build_seq_snapshot_locked()
-        raw = _serialize_payload(payload)
         with self._io_lock:
-            if self._seq_corrupted or (not self._loaded and os.path.lexists(self.path)):
-                return
+            with self._lock:
+                if self._seq_corrupted or (not self._loaded and os.path.lexists(self.path)):
+                    _LOG.warning("Refusing to overwrite unloaded or corrupted mesh state file: %s", self.path)
+                    return
+                if self._last_seq_raw is not None and not self._has_pending_seq_write_locked(fsync=fsync):
+                    return
+                payload, snap_gen, snap_seq, snap_iv, snap_unicast = self._build_seq_snapshot_locked()
+            raw = _serialize_payload(payload)
             if not (raw == self._last_seq_raw and not (fsync and self._seq_unfsynced)):
                 try:
                     _atomic_write_bytes(self.path, raw, mode=0o600, fsync=fsync)
@@ -880,46 +828,44 @@ class MeshStateStore:
                     raise
                 self._last_seq_raw = raw
                 self._seq_unfsynced = not fsync
-            self._loaded = True
-        with self._lock:
-            ctx_changed = snap_iv != self._persisted_iv or snap_unicast != self._persisted_unicast
-            self._persisted_seq = snap_seq
-            self._reserved_seq = snap_seq if ctx_changed else max(self._reserved_seq, snap_seq)
-            self._target_reserved_seq = snap_seq if ctx_changed else max(self._target_reserved_seq, snap_seq)
-            self._persisted_iv = snap_iv
-            self._persisted_unicast = snap_unicast
-            self._persisted_seq_gen = max(self._persisted_seq_gen, snap_gen)
-            self._seq_paused = False
-            self._seq_write_error = ""
-            self._legacy_migrated = False
-            if (
-                self._seq_gen == snap_gen
-                and self.seq <= self._persisted_seq
-                and self.iv_index == self._persisted_iv
-                and self.unicast_address == self._persisted_unicast
-            ):
-                self._seq_dirty = False
+            with self._lock:
+                self._loaded = True
+                ctx_changed = snap_iv != self._persisted_iv or snap_unicast != self._persisted_unicast
+                self._persisted_seq = snap_seq
+                self._reserved_seq = snap_seq if ctx_changed else max(self._reserved_seq, snap_seq)
+                self._target_reserved_seq = snap_seq if ctx_changed else max(self._target_reserved_seq, snap_seq)
+                self._persisted_iv = snap_iv
+                self._persisted_unicast = snap_unicast
+                self._persisted_seq_gen = max(self._persisted_seq_gen, snap_gen)
+                self._seq_paused = False
+                self._seq_write_error = ""
+                self._legacy_migrated = False
+                if (
+                    self._seq_gen == snap_gen
+                    and self.seq <= self._persisted_seq
+                    and self.iv_index == self._persisted_iv
+                    and self.unicast_address == self._persisted_unicast
+                ):
+                    self._seq_dirty = False
 
     def save_meta(self, *, fsync: bool = False) -> None:
         """Atomically persist volatile device rules, proxy seeds, and stats without fsync wear."""
         if self.meta_path is None:
             return
-        with self._lock:
-            if self._seq_corrupted or (not self._loaded and self.path is not None and os.path.lexists(self.path)):
-                return
-            payload, snap_gen = self._build_meta_snapshot_locked()
-        raw = _serialize_payload(payload)
         with self._io_lock:
-            if self._seq_corrupted or (not self._loaded and self.path is not None and os.path.lexists(self.path)):
-                return
+            with self._lock:
+                if self._seq_corrupted or (not self._loaded and self.path is not None and os.path.lexists(self.path)):
+                    return
+                payload, snap_gen = self._build_meta_snapshot_locked()
+            raw = _serialize_payload(payload)
             if not (raw == self._last_meta_raw and not (fsync and self._meta_unfsynced)):
                 _atomic_write_bytes(self.meta_path, raw, mode=0o600, fsync=fsync)
                 self._last_meta_raw = raw
                 self._meta_unfsynced = not fsync
-        with self._lock:
-            self._persisted_meta_gen = max(self._persisted_meta_gen, snap_gen)
-            if self._meta_gen == snap_gen:
-                self._meta_dirty = False
+            with self._lock:
+                self._persisted_meta_gen = max(self._persisted_meta_gen, snap_gen)
+                if self._meta_gen == snap_gen:
+                    self._meta_dirty = False
 
     def save(self, *, fsync: bool = True) -> None:
         """Persist dirty critical SEQ state and/or dirty volatile metadata."""
@@ -939,19 +885,21 @@ class MeshStateStore:
     def _schedule_debounced_save(self) -> None:
         if self.path is None:
             return
+        sync_needed = False
         with self._lock:
             self._seq_dirty = True
             loop = _running_loop()
             if loop is None:
-                self.save_seq(fsync=False)
-                return
-            if self._save_handle is not None and not self._save_handle.cancelled():
-                return
-            self._save_handle = loop.call_later(self._save_debounce_s, self._on_save_timer)
+                sync_needed = True
+            elif self._save_handle is None or self._save_handle.cancelled():
+                self._save_handle = loop.call_later(self._save_debounce_s, self._on_save_timer)
+        if sync_needed:
+            self.save_seq(fsync=False)
 
     def _schedule_urgent_save(self) -> None:
         if self.path is None:
             return
+        sync_needed = False
         with self._lock:
             self._seq_dirty = True
             if self._save_handle is not None:
@@ -959,22 +907,25 @@ class MeshStateStore:
                 self._save_handle = None
             loop = _running_loop()
             if loop is None:
-                self.save_seq(fsync=True)
-                return
-            self._start_bg_save(loop, fsync=True)
+                sync_needed = True
+            else:
+                self._start_bg_save(loop, fsync=True)
+        if sync_needed:
+            self.save_seq(fsync=True)
 
     def _schedule_meta_debounced_save(self) -> None:
         if self.meta_path is None:
             return
+        sync_needed = False
         with self._lock:
             self._meta_dirty = True
             loop = _running_loop()
             if loop is None:
-                self.save_meta(fsync=False)
-                return
-            if self._meta_save_handle is not None and not self._meta_save_handle.cancelled():
-                return
-            self._meta_save_handle = loop.call_later(self._meta_debounce_s, self._on_meta_save_timer)
+                sync_needed = True
+            elif self._meta_save_handle is None or self._meta_save_handle.cancelled():
+                self._meta_save_handle = loop.call_later(self._meta_debounce_s, self._on_meta_save_timer)
+        if sync_needed:
+            self.save_meta(fsync=False)
 
     def _on_save_timer(self) -> None:
         self._save_handle = None
@@ -1000,11 +951,17 @@ class MeshStateStore:
         self._start_bg_meta_save(loop)
 
     def _start_bg_save(self, loop: asyncio.AbstractEventLoop, *, fsync: bool) -> None:
-        if self._seq_corrupted:
-            return
-        prev = self._save_task
-        if prev is not None and not prev.done():
-            return
+        with self._lock:
+            if self._seq_corrupted:
+                return
+            prev = self._save_task
+            if prev is not None and not prev.done():
+                self._pending_bg_save = True
+                if fsync:
+                    self._pending_bg_fsync = True
+                return
+            self._pending_bg_save = False
+            self._pending_bg_fsync = False
 
         async def _run() -> None:
             try:
@@ -1013,14 +970,23 @@ class MeshStateStore:
                 _LOG.warning("mesh SEQ persist deferred after I/O error: %s", exc)
 
         task = loop.create_task(_run(), name="mesh-state-save")
-        self._save_task = task
+        with self._lock:
+            self._save_task = task
 
         def _done(t: asyncio.Task[None]) -> None:
-            if self._save_task is t:
-                self._save_task = None
+            restart_fsync: bool | None = None
+            with self._lock:
+                if self._save_task is t:
+                    self._save_task = None
+                if self._pending_bg_save and not self._seq_corrupted:
+                    self._pending_bg_save = False
+                    restart_fsync = self._pending_bg_fsync
+                    self._pending_bg_fsync = False
             if not t.cancelled():
                 with contextlib.suppress(BaseException):
                     t.exception()
+            if restart_fsync is not None:
+                self._start_bg_save(loop, fsync=restart_fsync)
 
         task.add_done_callback(_done)
 

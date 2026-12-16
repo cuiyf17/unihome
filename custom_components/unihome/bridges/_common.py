@@ -1,7 +1,8 @@
 """Shared file-I/O helpers for SmartCore bridge storage and migration."""
 from __future__ import annotations
 
-import inspect
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -68,17 +69,60 @@ def atomic_write_json(
 
 
 async def async_get_ha_zeroconf(hass: Any) -> Any:
-    """Return Home Assistant's shared ``HaAsyncZeroconf`` across sync/async HA APIs."""
+    """Return Home Assistant's shared ``HaAsyncZeroconf`` instance."""
     from homeassistant.components import zeroconf as ha_zc
 
     async_inst = getattr(ha_zc, "async_get_async_instance", None)
-    if callable(async_inst):
-        return await async_inst(hass)
-    sync_or_async = getattr(ha_zc, "async_get_async_zeroconf", None)
-    if callable(sync_or_async):
-        res = sync_or_async(hass)
-        return (await res) if inspect.isawaitable(res) else res
-    return None
+    return await async_inst(hass) if callable(async_inst) else None
 
 
-__all__ = ["async_get_ha_zeroconf", "atomic_write_json", "read_json_file"]
+async def async_register_mdns_service(
+    hass: Any,
+    *,
+    service_type: str,
+    service_name: str,
+    port: int,
+    properties: Mapping[str, Any],
+    server: str,
+    address_filter: Callable[[Iterable[Any]], list[str]] | None = None,
+    prev_handle: tuple[Any, Any] | None = None,
+) -> tuple[Any, Any] | None:
+    """Register an mDNS service via HA Zeroconf, optionally unregistering *prev_handle* first."""
+    if prev_handle is not None:
+        prev_azc, prev_info = prev_handle
+        with suppress(Exception):
+            await prev_azc.async_unregister_service(prev_info)
+    if port <= 0:
+        return None
+    from homeassistant.components.zeroconf import AsyncServiceInfo
+
+    azc = await async_get_ha_zeroconf(hass)
+    if azc is None:
+        return None
+    parsed_addresses: list[str] = []
+    with suppress(Exception):
+        from homeassistant.components.network import async_get_announce_addresses
+
+        raw_addrs = await async_get_announce_addresses(hass) or ()
+        if callable(address_filter):
+            parsed_addresses = address_filter(raw_addrs)
+        else:
+            parsed_addresses = [str(a) for a in raw_addrs if a]
+    info = AsyncServiceInfo(
+        service_type,
+        service_name,
+        port=port,
+        properties={str(k): str(v) for k, v in properties.items()},
+        server=server,
+        parsed_addresses=parsed_addresses,
+    )
+    await azc.async_register_service(info)
+    return (azc, info)
+
+
+__all__ = [
+    "async_get_ha_zeroconf",
+    "async_register_mdns_service",
+    "atomic_write_json",
+    "read_json_file",
+]

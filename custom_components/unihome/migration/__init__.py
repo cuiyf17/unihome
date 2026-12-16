@@ -22,6 +22,7 @@ from .._util import (
     device_config_entry_ids,
     enum_str,
     get_entity_entry,
+    ha_config_dir,
     iter_area_entries,
     iter_device_entries,
     iter_entity_entries,
@@ -125,14 +126,9 @@ def _plain_json(v: Any) -> Any:
 
 
 def _config_dir_of(hass_or_dir: Any) -> Path:
-    if isinstance(hass_or_dir, (str, Path)):
-        return Path(hass_or_dir)
-    cfg = getattr(hass_or_dir, "config", None)
-    if cfg is not None:
-        if hasattr(cfg, "path"):
-            return Path(cfg.path())
-        if hasattr(cfg, "config_dir"):
-            return Path(cfg.config_dir)
+    resolved = ha_config_dir(hass_or_dir)
+    if resolved is not None:
+        return resolved
     raise _m("MigrationError")("Unable to determine Home Assistant config directory")
 
 

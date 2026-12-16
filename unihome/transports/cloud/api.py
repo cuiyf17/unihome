@@ -347,7 +347,7 @@ class CloudApi(abc.ABC):
                 if status != 200:
                     raise AuthError(f"{path}: {rejected_msg}", status=status)
             cb = getattr(self, "on_http_rtt", None)
-            if callable(cb):
+            if callable(cb) and (not isinstance(body, dict) or body.get("code", 0) in (0, None)):
                 with contextlib.suppress(Exception):
                     cb((time.monotonic() - t0) * 1000.0)
         except asyncio.CancelledError:
@@ -363,6 +363,18 @@ class CloudApi(abc.ABC):
 
     async def close(self) -> None:  # pragma: no cover - default no-op
         return None
+
+    @staticmethod
+    async def _gather_cancel_siblings(coros: Iterable[Awaitable[Any]]) -> list[Any]:
+        tasks = [asyncio.create_task(c) for c in coros]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     @abc.abstractmethod
     async def device_list(self) -> list[DeviceInfo]: ...
@@ -479,7 +491,7 @@ class CloudApi(abc.ABC):
                 async with sem:
                     return await _fetch_chunk(ch)
 
-            chunk_results = list(await asyncio.gather(*(_run_chunk(ch) for ch in chunks)))
+            chunk_results = await self._gather_cancel_siblings(_run_chunk(ch) for ch in chunks)
         else:
             chunk_results = []
 
@@ -752,7 +764,7 @@ class CloudApi(abc.ABC):
                 return [dict(res)] if res else []
             return []
 
-        parts = await asyncio.gather(*(_query_one(d) for d in did_list))
+        parts = await self._gather_cancel_siblings(_query_one(d) for d in did_list)
         return [row for part in parts for row in part]
 
     async def blemesh_query_model(self, pdid_or_model: int | str) -> Any:

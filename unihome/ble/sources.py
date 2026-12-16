@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import logging
 import re
 import struct
@@ -37,6 +38,7 @@ from .ad import (
     SWITCHBOT_UUID16,
     Advertisement,
     mac_from_int,
+    uuid_to_u16,
 )
 from .bthome import BTHOME_UUID128_TO_16
 from .mibeacon import FE95_UUID128, mac_str_from_be, mac_str_from_le, normalize_mac, try_normalize_mac
@@ -245,12 +247,13 @@ def _clear_seen_devices(scanner: Any) -> None:
 
 
 def _service_uuid16(key: Any) -> int | None:
-    if isinstance(key, int) and not isinstance(key, bool):
-        return key if key in _RELEVANT_UUID16 else None
+    u16 = uuid_to_u16(key)
+    if u16 is not None:
+        return u16 if u16 in _RELEVANT_UUID16 else None
     ks = str(key).lower().strip()
     hit = _UUID_STR_TO_16.get(ks)
     if hit is not None:
-        return hit
+        return hit if hit in _RELEVANT_UUID16 else None
     if "fe95" in ks:
         return 0xFE95
     if "00001828-" in ks:
@@ -411,7 +414,20 @@ class NativeMacosBleSource:
         if self.running:
             return
         factory = self._resolve_factory()
-        scanner = await asyncio.to_thread(factory, timeout_ms=self._timeout_ms)
+        init_task = asyncio.create_task(asyncio.to_thread(factory, timeout_ms=self._timeout_ms))
+        try:
+            scanner = await init_task
+        except BaseException:
+            def _stop_abandoned(t: asyncio.Task[Any]) -> None:
+                if t.cancelled():
+                    return
+                with contextlib.suppress(Exception):
+                    abandoned = t.result()
+                    if abandoned is not None:
+                        abandoned.stop()
+
+            init_task.add_done_callback(_stop_abandoned)
+            raise
         try:
             fd = int(scanner.wakeup_fd())
             if fd < 0:
@@ -420,7 +436,7 @@ class NativeMacosBleSource:
             loop.add_reader(fd, self._drain)
         except BaseException:
             with contextlib.suppress(Exception):
-                scanner.stop()
+                await finish_cleanup(asyncio.to_thread(scanner.stop))
             raise
         self._scanner = scanner
         self._loop = loop
@@ -438,9 +454,13 @@ class NativeMacosBleSource:
                 loop.remove_reader(fd)
         if scanner is not None:
             try:
-                res = scanner.stop()
-                if asyncio.iscoroutine(res):
-                    await finish_cleanup(res)
+                stop_fn = scanner.stop
+                if inspect.iscoroutinefunction(stop_fn):
+                    await finish_cleanup(stop_fn())
+                else:
+                    res = await finish_cleanup(asyncio.to_thread(stop_fn))
+                    if asyncio.iscoroutine(res):
+                        await finish_cleanup(res)
             except Exception:
                 _LOG.debug("native macOS BLE scanner stop failed", exc_info=True)
 
@@ -448,12 +468,23 @@ class NativeMacosBleSource:
 class BleakSource:
     """Passive scanner. ``scanner_factory`` lets tests inject a fake instead of ``bleak``."""
 
-    __slots__ = ("_detect_count", "_factory", "_last_err_ts", "_scanner", "_uuid_mac", "_uuid_meta", "adapter", "running")
+    __slots__ = (
+        "_detect_count",
+        "_factory",
+        "_last_err_ts",
+        "_scanner",
+        "_start_lock",
+        "_uuid_mac",
+        "_uuid_meta",
+        "adapter",
+        "running",
+    )
 
     def __init__(self, adapter: BleAdapter, *, scanner_factory: Callable[..., Any] | None = None) -> None:
         self.adapter = adapter
         self._factory = scanner_factory
         self._scanner: Any = None
+        self._start_lock = asyncio.Lock()
         self._uuid_mac: dict[str, str] = {}
         self._uuid_meta: dict[str, tuple[str, int, float]] = {}
         self.running = False
@@ -569,53 +600,56 @@ class BleakSource:
                     _clear_seen_devices(self._scanner)
 
     async def start(self) -> None:
-        if self._factory is None:
-            try:
-                from bleak import BleakScanner
-            except Exception as exc:
-                raise SourceUnavailable("bleak is not installed") from exc
-            self._factory = BleakScanner
-        def _is_passive_scan_error(exc: Exception) -> bool:
-            if isinstance(exc, TypeError):
-                return True
-            msg = str(exc).lower()
-            return "passive" in msg or "or_pattern" in msg or "bluez" in msg
+        async with self._start_lock:
+            if self.running or self._scanner is not None:
+                return
+            if self._factory is None:
+                try:
+                    from bleak import BleakScanner
+                except Exception as exc:
+                    raise SourceUnavailable("bleak is not installed") from exc
+                self._factory = BleakScanner
+            def _is_passive_scan_error(exc: Exception) -> bool:
+                if isinstance(exc, TypeError):
+                    return True
+                msg = str(exc).lower()
+                return "passive" in msg or "or_pattern" in msg or "bluez" in msg
 
-        used_passive = False
-        try:
-            scanner = self._factory(detection_callback=self._on_detect, scanning_mode="passive")
-            used_passive = True
-        except Exception as exc:
-            if _is_passive_scan_error(exc):
-                scanner = self._factory(detection_callback=self._on_detect)
-            else:
-                raise
-        self._scanner = scanner
-        try:
-            _install_macos_autorelease_loop(asyncio.get_running_loop())
+            used_passive = False
             try:
-                async with asyncio.timeout(10.0):
-                    await scanner.start()
+                scanner = self._factory(detection_callback=self._on_detect, scanning_mode="passive")
+                used_passive = True
             except Exception as exc:
-                if used_passive and _is_passive_scan_error(exc):
-                    with contextlib.suppress(BaseException):
-                        await finish_cleanup(scanner.stop())
-                    _clear_seen_devices(scanner)
+                if _is_passive_scan_error(exc):
                     scanner = self._factory(detection_callback=self._on_detect)
-                    self._scanner = scanner
-                    async with asyncio.timeout(10.0):
-                        await scanner.start()
                 else:
                     raise
-            _install_cb_service_data_filter(scanner)
-        except BaseException:
-            self._scanner = None
+            self._scanner = scanner
             try:
-                await finish_cleanup(scanner.stop())
-            finally:
-                _clear_seen_devices(scanner)
-            raise
-        self.running = True
+                _install_macos_autorelease_loop(asyncio.get_running_loop())
+                try:
+                    async with asyncio.timeout(10.0):
+                        await scanner.start()
+                except Exception as exc:
+                    if used_passive and _is_passive_scan_error(exc):
+                        with contextlib.suppress(BaseException):
+                            await finish_cleanup(scanner.stop())
+                        _clear_seen_devices(scanner)
+                        scanner = self._factory(detection_callback=self._on_detect)
+                        self._scanner = scanner
+                        async with asyncio.timeout(10.0):
+                            await scanner.start()
+                    else:
+                        raise
+                _install_cb_service_data_filter(scanner)
+            except BaseException:
+                self._scanner = None
+                try:
+                    await finish_cleanup(scanner.stop())
+                finally:
+                    _clear_seen_devices(scanner)
+                raise
+            self.running = True
 
     async def stop(self) -> None:
         scanner, self._scanner = self._scanner, None

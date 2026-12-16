@@ -1,5 +1,5 @@
-// Lazy-loaded migration and rollback assistant view.
-import { busyCall, ensureStyle, esc as _esc, isZhLang, lazyDraft, pickLocale, swRow } from "./view-utils.js";
+// Lazy-loaded migration and rollback assistant + system optimizer view.
+import { busyCall, copyText, esc as _esc, isZhLang, lazyDraft, pickLocale, swRow, useCss } from "./view-utils.js";
 
 const SOURCES = [
   "xiaomi_home",
@@ -56,6 +56,50 @@ const L = {
     conflicts_title: "命名冲突（第三方实体保持未动）",
     already_migrated: "已完成接管（幂等跳过，无需重复操作）",
     no_scan: "尚未扫描，点击右上角「一键扫描」开始分析。",
+    tab_migrate: "迁移与回滚",
+    tab_optimizer: "系统体检与 HAOS 瘦身",
+    opt_title: "系统内存与 HAOS 运行环境体检",
+    opt_hint: "实时诊断进程内存（RSS / Swap）、Python 与 C 分配器（jemalloc / glibc / darwin）、已加载重型扩展栈、孤立注册表残留与可安全停用的冗余集成。",
+    opt_rescan: "重新体检",
+    opt_trim_btn: "立即释放内存",
+    opt_rss: "进程常驻内存 (RSS)",
+    opt_swap: "交换分区 (Swap)",
+    opt_threads: "活跃线程数",
+    opt_alloc: "内存分配器",
+    opt_heavy: "已加载重型 C 扩展模块",
+    opt_heavy_none: "未检测到常驻重型扩展",
+    opt_freed_msg: "已释放 {freed} MB（{before} → {after} MB · {alloc}）",
+    opt_reg_title: "注册表残留与存储体检",
+    opt_ent_reg_sz: "实体注册表大小",
+    opt_db_sz: "Recorder 数据库",
+    opt_hacs_res: "Lovelace /hacsfiles/ 引用",
+    opt_del_ents: "孤立已删除实体",
+    opt_del_devs: "孤立已删除设备",
+    opt_purge_btn: "清理残留已删除实体/设备",
+    opt_purged_msg: "已清理 {ents} 个孤立实体与 {devs} 个孤立设备",
+    opt_esphome_warn: "检测到已忽略的 ESPHome 条目，但内置 mDNS 发现仍使 aioesphomeapi 常驻内存。建议在 configuration.yaml 中关闭 built-in ESPHome mDNS。",
+    opt_redundant_title: "可由 UniHome 替代的冗余集成",
+    opt_redundant_none: "未发现冗余集成条目。",
+    opt_idle_title: "零引用的闲置可选集成",
+    opt_idle_none: "未发现零引用闲置集成。",
+    opt_disabled_title: "已停用集成（支持一键恢复）",
+    opt_disabled_none: "暂无已停用的外部集成。",
+    opt_protected_title: "受保护的活跃引用集成",
+    opt_disable_btn: "停用",
+    opt_enable_btn: "一键恢复",
+    opt_safe_badge: "依赖核验安全",
+    opt_unsafe_badge: "含活跃实体/引用",
+    opt_auto_title: "后台定时自动释放内存",
+    opt_auto_enable: "启用定期后台自动释放缓存与分配器空闲页",
+    opt_auto_interval: "自动清理周期（小时）",
+    opt_save_cfg: "保存调度设置",
+    opt_guides_title: "定制瘦身与配置优化指南",
+    opt_copy: "复制配置",
+    opt_copied: "已复制配置片段",
+    opt_not_scanned: "点击「重新体检」扫描当前系统内存、注册表和集成依赖。",
+    opt_runtime_haos: "HAOS 系统",
+    opt_runtime_container: "容器环境",
+    opt_runtime_native: "原生环境",
   },
   en: {
     title: "Migration & Rollback Assistant",
@@ -102,6 +146,50 @@ const L = {
     no_scan: "Not scanned yet. Click Scan now to inspect source integrations.",
     dry_badge: "DRY-RUN",
     ent_unit: "entities",
+    tab_migrate: "Migration & Rollback",
+    tab_optimizer: "System Optimizer & HAOS",
+    opt_title: "System Memory & HAOS Health Check",
+    opt_hint: "Inspect live process RAM (RSS / Swap), Python & C allocators (jemalloc / glibc / darwin), loaded heavy C extensions, orphaned registry bloat, and redundant integrations.",
+    opt_rescan: "Rescan",
+    opt_trim_btn: "Release Memory Now",
+    opt_rss: "Process RSS",
+    opt_swap: "Swap Used",
+    opt_threads: "Threads",
+    opt_alloc: "Allocators",
+    opt_heavy: "Loaded Heavy C-Extension Stacks",
+    opt_heavy_none: "None loaded",
+    opt_freed_msg: "Freed {freed} MB ({before} → {after} MB · {alloc})",
+    opt_reg_title: "Orphaned Registry Bloat & Storage",
+    opt_ent_reg_sz: "Entity Registry Size",
+    opt_db_sz: "Recorder DB Size",
+    opt_hacs_res: "Lovelace /hacsfiles/ Refs",
+    opt_del_ents: "Orphaned Deleted Entities",
+    opt_del_devs: "Orphaned Deleted Devices",
+    opt_purge_btn: "Purge Orphaned Registry Entries",
+    opt_purged_msg: "Purged {ents} orphaned entities and {devs} orphaned devices",
+    opt_esphome_warn: "Ignored ESPHome entries detected while aioesphomeapi is still loaded via built-in mDNS discovery. Consider disabling built-in ESPHome mDNS in configuration.yaml.",
+    opt_redundant_title: "Redundant Integrations Superseded by UniHome",
+    opt_redundant_none: "No redundant integrations found.",
+    opt_idle_title: "Idle Optional Integrations (0 Refs)",
+    opt_idle_none: "No idle optional integrations found.",
+    opt_disabled_title: "Disabled Integrations (One-Click Restore)",
+    opt_disabled_none: "No user-disabled integrations.",
+    opt_protected_title: "Protected Referenced Integrations",
+    opt_disable_btn: "Disable",
+    opt_enable_btn: "Re-enable",
+    opt_safe_badge: "Verified Safe",
+    opt_unsafe_badge: "Active Entities/Refs",
+    opt_auto_title: "Periodic Background Auto-Trim",
+    opt_auto_enable: "Periodically trim caches and purge OS allocator pages in background",
+    opt_auto_interval: "Interval (hours)",
+    opt_save_cfg: "Save Schedule",
+    opt_guides_title: "Tailored HAOS & Config Optimization Guides",
+    opt_copy: "Copy",
+    opt_copied: "Snippet copied",
+    opt_not_scanned: "Click Rescan to inspect live memory, orphaned registries, and integration dependencies.",
+    opt_runtime_haos: "HAOS",
+    opt_runtime_container: "Container",
+    opt_runtime_native: "Native",
   },
 };
 
@@ -213,6 +301,9 @@ const MIG_CSS = `
 @media(max-width:600px){.mig-sources{grid-template-columns:minmax(0,1fr)}}
 .mig-page .kv-rows .kv{padding:6px 0;gap:8px}
 .mig-page .kv-rows .kv>span:first-child{white-space:nowrap;flex-shrink:0}
+.opt-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.opt-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.opt-code{margin:8px 0 0;padding:10px 12px;border-radius:10px;background:color-mix(in oklab,var(--uh-s2) 65%,var(--uh-s0));border:1px solid var(--uh-div);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;overflow-x:auto;white-space:pre}
 @media (max-width:640px){.mig-page .gd,.mig-page .form-grid{grid-template-columns:minmax(0,1fr)}.mig-page .card>h2{flex-wrap:wrap;row-gap:6px}.mig-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.mig-page .row{gap:8px}.mig-page .row .acts{justify-content:flex-start}.mig-page .btn{white-space:nowrap}}
 `;
 
@@ -361,13 +452,136 @@ function renderBackups(backups, d, busy, s, icon, esc) {
   </article>`;
 }
 
+function fmtMb(v) {
+  return v != null && Number.isFinite(Number(v)) ? `${Number(v).toFixed(1)} MB` : "–";
+}
+
+function fmtRuntimeKind(kind, s) {
+  if (kind === "haos") return s.opt_runtime_haos;
+  if (kind === "container") return s.opt_runtime_container;
+  return s.opt_runtime_native;
+}
+
+function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
+  const opt = st.optimizer || null;
+  const isBusy = busy && (busy.has("opt_scan") || busy.has("opt_apply") || busy.has("opt_cfg"));
+  const mem = (opt && opt.memory) || {};
+  const storage = (opt && opt.storage) || {};
+  const autoTrim = (opt && opt.auto_trim) || {};
+  const lastTrim = st.last_opt_trim || null;
+  const lastPurge = st.last_opt_purge || null;
+
+  const autoEnabled = d.opt_auto_trim !== undefined ? !!d.opt_auto_trim : (autoTrim.auto_trim_enabled !== false);
+  const intervalH = d.opt_interval_h !== undefined ? Number(d.opt_interval_h) : Number(autoTrim.trim_interval_hours || 6);
+
+  const redundant = (opt && Array.isArray(opt.redundant_entries) && opt.redundant_entries) || [];
+  const idle = (opt && Array.isArray(opt.idle_entries) && opt.idle_entries) || [];
+  const disabled = (opt && Array.isArray(opt.disabled_entries) && opt.disabled_entries) || [];
+  const prot = (opt && Array.isArray(opt.protected_entries) && opt.protected_entries) || [];
+  const guides = (opt && Array.isArray(opt.guides) && opt.guides) || [];
+  const heavy = Array.isArray(mem.heavy_modules) ? mem.heavy_modules : [];
+
+  const orphEnts = Number(storage.deleted_entities_orphan || 0);
+  const totEnts = Number(storage.deleted_entities_total || 0);
+  const orphDevs = Number(storage.deleted_devices_orphan || 0);
+  const totDevs = Number(storage.deleted_devices_total || 0);
+
+  const entryRow = (item, actionFn, btnLabel, badgeCls, badgeText) => `<div class="row">
+    <div class="name">
+      <b>${esc(item.title || item.domain || "")} <code>${esc(item.domain || "")}</code></b>
+      <small>${esc(item.reason || "")}</small>
+    </div>
+    <div class="acts">
+      <span class="pill ${badgeCls}">${esc(badgeText)}</span>
+      <button type="button" class="btn sm${actionFn === "opt_enable" ? " pri" : ""}" data-a="lazy" data-mod="migration" data-fn="${esc(actionFn)}" data-id="${esc(item.entry_id || "")}" ${isBusy ? "disabled" : ""}>${esc(btnLabel)}</button>
+    </div>
+  </div>`;
+
+  return `<article class="card">
+    <h2>${icon("server-network", 20)}<span>${esc(s.opt_title)}</span>
+      ${opt ? `<span class="pill pri">${esc(fmtRuntimeKind(mem.runtime_kind, s))}</span>` : ""}
+      <span class="sp"></span>
+      <span class="acts">
+        <button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_scan" ${isBusy ? "disabled" : ""}>${icon("refresh", 14, busy && busy.has("opt_scan") ? "spin" : "")}${esc(s.opt_rescan)}</button>
+        <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_trim" ${isBusy ? "disabled" : ""}>${icon("flash", 14)}${esc(s.opt_trim_btn)}</button>
+      </span>
+    </h2>
+    <p class="muted">${esc(s.opt_hint)}</p>
+    ${lastTrim ? `<div class="banner">${icon("check", 18)}<div><b>${esc(s.opt_freed_msg.replace("{freed}", String(lastTrim.freed_mb ?? 0)).replace("{before}", String(lastTrim.rss_before_mb ?? "–")).replace("{after}", String(lastTrim.rss_after_mb ?? "–")).replace("{alloc}", String(lastTrim.allocator_info?.allocator || "unknown")))}</b></div></div>` : ""}
+    ${!opt ? `<div class="empty" style="padding:20px 16px"><p>${esc(s.opt_not_scanned)}</p></div>` : `
+      ${opt.esphome_mdns_warning ? `<div class="banner warn">${icon("alert-outline", 18)}<div>${esc(s.opt_esphome_warn)}</div></div>` : ""}
+      <div class="grid g4" style="margin-bottom:14px">
+        ${renderKpi(icon("server-network", 22), "", fmtMb(mem.rss_mb), s.opt_rss, esc)}
+        ${renderKpi(icon("timer-outline", 22), Number(mem.swap_mb || 0) > 0 ? "warn" : "", fmtMb(mem.swap_mb), s.opt_swap, esc)}
+        ${renderKpi(icon("cog-outline", 22), "", mem.threads ?? "–", s.opt_threads, esc)}
+        ${renderKpi(icon("flash", 22), "ok", `${mem.python_alloc || "pymalloc"} / ${mem.c_allocator || "unknown"}`, s.opt_alloc, esc)}
+      </div>
+      <div>
+        <span class="muted" style="font-size:12.5px">${esc(s.opt_heavy)}:</span>
+        <div class="opt-pills">${heavy.length ? heavy.map((m) => `<span class="pill"><code>${esc(m)}</code></span>`).join("") : `<span class="muted">${esc(s.opt_heavy_none)}</span>`}</div>
+      </div>
+    `}
+  </article>
+  ${opt ? `<article class="card">
+    <h2>${icon("delete-outline", 20)}<span>${esc(s.opt_reg_title)}</span><span class="sp"></span>
+      <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_purge" ${isBusy || (orphEnts === 0 && orphDevs === 0) ? "disabled" : ""}>${icon("delete-outline", 14)}${esc(s.opt_purge_btn)}</button>
+    </h2>
+    ${lastPurge ? `<div class="banner">${icon("check", 18)}<div><b>${esc(s.opt_purged_msg.replace("{ents}", String(lastPurge.purged_entities ?? 0)).replace("{devs}", String(lastPurge.purged_devices ?? 0)))}</b></div></div>` : ""}
+    <div class="kv-rows">
+      <div class="kv"><span>${esc(s.opt_del_ents)}</span><span class="num ${orphEnts ? "warn" : "ok"}">${esc(`${orphEnts} / ${totEnts}`)}</span></div>
+      <div class="kv"><span>${esc(s.opt_del_devs)}</span><span class="num ${orphDevs ? "warn" : "ok"}">${esc(`${orphDevs} / ${totDevs}`)}</span></div>
+      <div class="kv"><span>${esc(s.opt_ent_reg_sz)}</span><span class="num">${esc(fmtMb(storage.entity_registry_mb))}</span></div>
+      <div class="kv"><span>${esc(s.opt_db_sz)}</span><span class="num">${esc(fmtMb(storage.recorder_db_mb))}</span></div>
+      <div class="kv"><span>${esc(s.opt_hacs_res)}</span><span class="num">${esc(storage.hacsfiles_count ?? 0)}</span></div>
+    </div>
+  </article>
+  <article class="card">
+    <h2>${icon("devices", 20)}<span>${esc(s.opt_redundant_title)}</span><span class="sp"></span><span class="pill num">${redundant.length}</span></h2>
+    ${redundant.length ? redundant.map((it) => entryRow(it, "opt_disable", s.opt_disable_btn, it.safe ? "ok" : "warn", it.safe ? s.opt_safe_badge : s.opt_unsafe_badge)).join("") : `<div class="empty" style="padding:14px"><p>${esc(s.opt_redundant_none)}</p></div>`}
+  </article>
+  <article class="card">
+    <h2>${icon("information-outline", 20)}<span>${esc(s.opt_idle_title)}</span><span class="sp"></span><span class="pill num">${idle.length}</span></h2>
+    ${idle.length ? idle.map((it) => entryRow(it, "opt_disable", s.opt_disable_btn, "ok", s.opt_safe_badge)).join("") : `<div class="empty" style="padding:14px"><p>${esc(s.opt_idle_none)}</p></div>`}
+  </article>
+  <article class="card">
+    <h2>${icon("undo", 20)}<span>${esc(s.opt_disabled_title)}</span><span class="sp"></span><span class="pill num">${disabled.length}</span></h2>
+    ${disabled.length ? disabled.map((it) => entryRow({ ...it, reason: `${it.entity_count ?? 0} ${s.ent_unit}` }, "opt_enable", s.opt_enable_btn, "warn", "disabled")).join("") : `<div class="empty" style="padding:14px"><p>${esc(s.opt_disabled_none)}</p></div>`}
+    ${prot.length ? `<details class="sub-card" style="margin-top:12px"><summary><span>${esc(s.opt_protected_title)} (${prot.length})</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">${prot.map((p) => `<div class="row"><div class="name"><b>${esc(p.title || p.domain || "")} <code>${esc(p.domain || "")}</code></b><small>${esc(p.reason || "")}</small></div><span class="pill ok num">${esc(p.entity_count ?? 0)}</span></div>`).join("")}</div></details>` : ""}
+  </article>` : ""}
+  <article class="card">
+    <h2>${icon("timer-outline", 20)}<span>${esc(s.opt_auto_title)}</span></h2>
+    <div class="form-grid" style="margin-bottom:12px">
+      ${swRow(`data-bind="lazy.migration.opt_auto_trim"`, autoEnabled, s.opt_auto_enable, esc)}
+      <label class="field"><span>${esc(s.opt_auto_interval)}</span><input type="number" min="1" max="168" data-bind="lazy.migration.opt_interval_h" value="${esc(Number.isFinite(intervalH) && intervalH >= 1 ? intervalH : 6)}"></label>
+    </div>
+    <div class="card-foot">
+      <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_save_cfg" ${isBusy ? "disabled" : ""}>${esc(s.opt_save_cfg)}</button>
+    </div>
+  </article>
+  ${guides.length ? `<article class="card">
+    <h2>${icon("console", 20)}<span>${esc(s.opt_guides_title)}</span></h2>
+    ${guides.map((g, idx) => `<details class="sub-card"${g.applicable ? " open" : ""}><summary><span>${esc((isZh && g.title_zh) || g.title || "")}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">
+      <p class="muted" style="margin:0 0 8px">${esc((isZh && g.description_zh) || g.description || "")}</p>
+      <pre class="opt-code"><code>${esc(g.snippet || "")}</code></pre>
+      <div class="acts" style="margin-top:8px"><button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_copy" data-idx="${idx}">${esc(s.opt_copy)}</button></div>
+    </div></details>`).join("")}
+  </article>` : ""}`;
+}
+
 export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const s = loc(lang);
   const isZh = isZhLang(lang);
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-migration-css", MIG_CSS);
+  const cssHtml = useCss(panel, "data-uh-migration-css", MIG_CSS);
   const st = data || {};
   const d = draft || {};
+  const tab = d.mig_tab === "optimizer" ? "optimizer" : "migrate";
+  const tabChip = (id, lbl) => `<button type="button" role="tab" aria-selected="${tab === id}" class="chip ${tab === id ? "on" : ""}" data-a="lazy" data-mod="migration" data-fn="mig_tab" data-tab="${id}">${esc(lbl)}</button>`;
+  const tabBar = `<div class="opt-tabs" role="tablist">${tabChip("migrate", s.tab_migrate)}${tabChip("optimizer", s.tab_optimizer)}</div>`;
+
+  if (tab === "optimizer") {
+    return `${cssHtml}<div class="mig-page">${tabBar}${renderOptimizerTab(st, d, busy, s, icon, esc, isZh)}</div>`;
+  }
+
   const plan = st.plan || null;
   const counts = (plan && plan.counts) || {};
   const backups = Array.isArray(st.backups) ? st.backups : [];
@@ -385,7 +599,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const refWarn = refState.items.length ? refState.needsManualCount : (counts.references_warn ?? 0);
 
   const pendingMatches = Number(counts.matched_entities || 0);
-  return `${sr ? "" : `<style>${MIG_CSS}</style>`}<div class="mig-page">
+  return `${cssHtml}<div class="mig-page">${tabBar}
 <article class="card">
   <h2>${icon("swap-horizontal", 20)}<span>${esc(s.title)}</span><span class="sp"></span>
     <span class="acts">
@@ -443,6 +657,80 @@ export async function handleAction({ fn, ds, panel, WS }) {
   const s = panel._s;
   const d = lazyDraft(panel, "migration");
   const cur = (s.migration = s.migration || {});
+
+  if (fn === "mig_tab") {
+    const nextTab = ds.tab === "optimizer" ? "optimizer" : "migrate";
+    d.mig_tab = nextTab;
+    if (nextTab === "optimizer" && !cur.optimizer) {
+      return busyCall(panel, "opt_scan", async () => {
+        cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+      });
+    }
+    return panel._render();
+  }
+
+  if (fn === "opt_scan") {
+    return busyCall(panel, "opt_scan", async () => {
+      cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+    });
+  }
+
+  if (fn === "opt_trim") {
+    return busyCall(panel, "opt_apply", async () => {
+      const res = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_APPLY", "unihome/system_optimizer_apply"), { trim_memory: true });
+      cur.last_opt_trim = res?.trim_memory || null;
+      cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+      panel._toast?.(panel.t ? panel.t.saved : "Done");
+    });
+  }
+
+  if (fn === "opt_purge") {
+    return busyCall(panel, "opt_apply", async () => {
+      const res = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_APPLY", "unihome/system_optimizer_apply"), { purge_deleted_registry: true });
+      cur.last_opt_purge = res?.purge_deleted_registry || null;
+      cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+      panel._toast?.(panel.t ? panel.t.saved : "Purged");
+    });
+  }
+
+  if (fn === "opt_disable" || fn === "opt_enable") {
+    const eid = ds.id;
+    if (!eid) return;
+    const key = fn === "opt_disable" ? "disable_entry_ids" : "enable_entry_ids";
+    return busyCall(panel, "opt_apply", async () => {
+      await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_APPLY", "unihome/system_optimizer_apply"), { [key]: [eid] });
+      cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+      panel._toast?.(panel.t ? panel.t.saved : "Saved");
+    });
+  }
+
+  if (fn === "opt_save_cfg") {
+    const auto = d.opt_auto_trim !== undefined ? !!d.opt_auto_trim : (cur.optimizer?.auto_trim?.auto_trim_enabled !== false);
+    const rawH = Number(d.opt_interval_h !== undefined ? d.opt_interval_h : (cur.optimizer?.auto_trim?.trim_interval_hours || 6));
+    const hrs = Number.isFinite(rawH) ? Math.max(1, Math.min(168, Math.round(rawH))) : 6;
+    return busyCall(panel, "opt_cfg", async () => {
+      const res = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_CONFIG", "unihome/system_optimizer_config"), {
+        auto_trim_enabled: auto,
+        trim_interval_hours: hrs,
+      });
+      if (cur.optimizer && res?.system_optimizer) cur.optimizer.auto_trim = res.system_optimizer;
+      d.opt_auto_trim = auto;
+      d.opt_interval_h = hrs;
+      panel._toast?.(panel.t ? panel.t.saved : "Saved");
+    });
+  }
+
+  if (fn === "opt_copy") {
+    const idx = Number(ds.idx);
+    const guides = cur.optimizer?.guides || [];
+    const snip = guides[idx]?.snippet;
+    if (snip) {
+      const locStr = loc(panel._effLang ? panel._effLang() : panel.lang);
+      await copyText(snip, panel, locStr.opt_copied);
+    }
+    return;
+  }
+
   const sources = Array.isArray(d.sources) && d.sources.length ? d.sources : null;
 
   if (fn === "src_all") {

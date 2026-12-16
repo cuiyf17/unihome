@@ -21,58 +21,24 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
-from homeassistant.components import camera as _ha_camera
+from homeassistant.components.camera import (
+    WebRTCAnswer as HAWebRTCAnswer,
+    WebRTCCandidate as HAWebRTCCandidate,
+    WebRTCError,
+    WebRTCSendMessage,
+)
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from webrtc_models import RTCIceCandidateInit
 
 from .._util import run_blocking
+from ..native import try_native_core as _native_core
 from unihome.net.engine import kill_process, read_bounded_response
 
 if TYPE_CHECKING:
     import aiohttp
     from homeassistant.components.camera import Camera
-
-
-@dataclass(frozen=True)
-class _FallbackHAWebRTCAnswer:
-    answer: str
-
-
-_FallbackHAWebRTCAnswer.__name__ = "HAWebRTCAnswer"
-
-
-@dataclass(frozen=True)
-class _FallbackHAWebRTCCandidate:
-    candidate: Any
-
-
-_FallbackHAWebRTCCandidate.__name__ = "HAWebRTCCandidate"
-
-
-@dataclass(frozen=True)
-class _FallbackWebRTCError:
-    code: str
-    message: str
-
-
-_FallbackWebRTCError.__name__ = "WebRTCError"
-
-
-HAWebRTCAnswer = getattr(_ha_camera, "WebRTCAnswer", _FallbackHAWebRTCAnswer)
-HAWebRTCCandidate = getattr(_ha_camera, "WebRTCCandidate", _FallbackHAWebRTCCandidate)
-WebRTCError = getattr(_ha_camera, "WebRTCError", _FallbackWebRTCError)
-WebRTCSendMessage = getattr(_ha_camera, "WebRTCSendMessage", Callable[[Any], None])
-
-
-def _native_core() -> Any | None:
-    try:
-        from ..native import get_native_core
-
-        return get_native_core()
-    except Exception:
-        return None
 
 
 def __getattr__(name: str) -> Any:
@@ -930,6 +896,7 @@ class UniHomeWebRTCProvider:
         self._stream_gen: dict[str, int] = {}
         self._stream_cleaned_gen: dict[str, int] = {}
         self._pending_teardowns: dict[str, int] = {}
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def domain(self) -> str:
@@ -1345,7 +1312,10 @@ class UniHomeWebRTCProvider:
         if sess is not None:
             gen = self._begin_stream_teardown(sess.stream_id)
             spawn = getattr(self._hass, "async_create_task", None) or asyncio.create_task
-            spawn(self._async_teardown_session(sess, stream_gen=gen))
+            task = spawn(self._async_teardown_session(sess, stream_gen=gen))
+            if task is not None and hasattr(task, "add_done_callback"):
+                self._teardown_tasks.add(task)
+                task.add_done_callback(self._teardown_tasks.discard)
             return
         if session_id in self._inflight_sessions:
             self._aborted_sessions.add(session_id)
@@ -1383,12 +1353,17 @@ class UniHomeWebRTCProvider:
         sessions = list(self._sessions.values())
         self._sessions.clear()
         self._opened_streams.clear()
-        if sessions:
-            pairs = [(sess, self._begin_stream_teardown(sess.stream_id)) for sess in sessions]
-            await asyncio.gather(
-                *(self._async_teardown_session(sess, stream_gen=gen) for sess, gen in pairs),
-                return_exceptions=True,
-            )
+        pending_td = [t for t in self._teardown_tasks if not t.done()]
+        self._teardown_tasks.clear()
+        coros = [
+            *(
+                self._async_teardown_session(sess, stream_gen=self._begin_stream_teardown(sess.stream_id))
+                for sess in sessions
+            ),
+            *pending_td,
+        ]
+        if coros:
+            await asyncio.gather(*coros, return_exceptions=True)
 
     async def async_get_image(
         self,

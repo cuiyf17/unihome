@@ -36,7 +36,7 @@ from ..native import get_native_core
 
 _LOG = logging.getLogger(__name__)
 
-DEFAULT_SCAN_INTERVAL = timedelta(seconds=30)
+DEFAULT_SCAN_INTERVAL = timedelta(seconds=60)
 _DISCOVER_TIMEOUT_MS = 1500
 _DESC_TIMEOUT_MS = 3000
 _POLL_TIMEOUT_MS = 3000
@@ -136,25 +136,53 @@ def _parse_miwifi_meta(raw: str) -> dict[str, str]:
 
 
 class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """30-second coordinator polling router UPnP IGD WAN status off the event loop."""
+    """60-second coordinator polling router UPnP IGD WAN status off the event loop."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        opts = getattr(entry, "options", None) or {}
+        rw = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
         super().__init__(
             hass,
             _LOG,
             config_entry=entry,
             name="UniHome Router WAN",
-            update_interval=DEFAULT_SCAN_INTERVAL,
+            update_interval=self._resolve_interval(rw),
         )
         self.entry = entry
         self.host = resolve_router_wan_host(entry)
         self._location_url = _default_location_url(entry, self.host)
         self._description: dict[str, Any] | None = None
-        opts = getattr(entry, "options", None) or {}
-        rw = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
         self._mac = norm_mac_colon(str(rw.get("mac") or ""))
         self._miwifi_checked = False
         self._miwifi_meta: dict[str, str] = {}
+
+    @staticmethod
+    def _resolve_interval(rw: Mapping[str, Any]) -> timedelta:
+        raw_iv = rw.get("scan_interval_s")
+        if raw_iv is not None and not isinstance(raw_iv, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                return timedelta(seconds=max(10, int(raw_iv)))
+        return DEFAULT_SCAN_INTERVAL
+
+    def apply_options(self) -> dict[str, bool]:
+        """Re-apply live ``router_wan`` host, URL, MAC, enabled, and interval changes."""
+        opts = getattr(self.entry, "options", None) or {}
+        rw = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
+        enabled = bool(rw.get("enabled"))
+        new_host = resolve_router_wan_host(self.entry)
+        new_loc = _default_location_url(self.entry, new_host)
+        target_changed = new_host != self.host or new_loc != self._location_url
+        if target_changed:
+            self.host = new_host
+            self._location_url = new_loc
+            self._description = None
+            self._miwifi_checked = False
+            self._miwifi_meta = {}
+        new_mac = norm_mac_colon(str(rw.get("mac") or ""))
+        if new_mac != self._mac:
+            self._mac = new_mac
+        self.update_interval = self._resolve_interval(rw) if enabled else None
+        return {"enabled": enabled, "changed": target_changed}
 
     @property
     def description(self) -> dict[str, Any] | None:
@@ -311,6 +339,10 @@ class RouterWanBinarySensor(_RouterWanBaseEntity, BinarySensorEntity):
     """Diagnostic connectivity binary sensor reflecting WAN link status."""
 
     entity_description = WAN_STATUS_DESCRIPTION
+    _unrecorded_attributes = (
+        getattr(BinarySensorEntity, "_unrecorded_attributes", frozenset())
+        | frozenset({"connection_status", "last_connection_error", "physical_link_status"})
+    )
 
     def __init__(self, coordinator: RouterWanCoordinator) -> None:
         super().__init__(coordinator, WAN_STATUS_DESCRIPTION.key)

@@ -1,5 +1,5 @@
 // Lazy-loaded device catalog and customizes editor (hass-xiaomi-miot compatible).
-import { busyCall, ensureStyle, esc as _esc, isZhLang, lazyDraft, loadingMarkup, NO_AUTO, pickLocale } from "./view-utils.js";
+import { busyCall, esc as _esc, isZhLang, lazyDraft, loadingMarkup, NO_AUTO, pickLocale, useCss } from "./view-utils.js";
 
 const L = {
   zh: {
@@ -149,8 +149,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const s = loc(lang);
   const isZh = isZhLang(lang);
   if (!data) return loadingMarkup(icon, s.loading, esc);
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-customizes-css", CUS_CSS);
+  const cssHtml = useCss(panel, "data-uh-customizes-css", CUS_CSS);
   const d = draft || {};
   const scope = d.scope === "market" ? "market" : "home";
   const q = (d.q || "").trim().toLowerCase();
@@ -190,7 +189,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
     ["switches", s.switches, switchVal, "", ""],
     ["extra", s.extra_json, extraVal, '{"chunk_properties": 1}', " span2"],
   ];
-  return `${sr ? "" : `<style>${CUS_CSS}</style>`}<div class="cus-page cus-grid">
+  return `${cssHtml}<div class="cus-page cus-grid">
 <article class="card">
   <div class="toolbar">
     <div class="seg" role="tablist">

@@ -12,6 +12,7 @@ from unihome.platforms._lan_common import (
     climate_spec_doc,
     coerce_bool,
     make_lazy_spec_getattr,
+    make_mac_or_raw_did,
     norm_mac_colon,
     norm_mac_compact,
     spec_prop,
@@ -230,16 +231,7 @@ __getattr__ = make_lazy_spec_getattr(
 
 def make_did(identifier: str | bytes | bytearray) -> str:
     """Return canonical ``broadlink:<HEX_MAC_OR_HOST>`` device ID."""
-    if isinstance(identifier, (bytes, bytearray)):
-        compact = norm_mac_compact(identifier)
-        return f"{DID_PREFIX}{compact}"
-    raw = str(identifier or "").strip()
-    if raw.startswith(DID_PREFIX):
-        raw = raw[len(DID_PREFIX) :]
-    compact = norm_mac_compact(raw)
-    if len(compact) == 12 and all(c in "0123456789ABCDEF" for c in compact):
-        return f"{DID_PREFIX}{compact}"
-    return f"{DID_PREFIX}{raw}"
+    return make_mac_or_raw_did(DID_PREFIX, identifier)
 
 
 def device_info(

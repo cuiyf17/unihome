@@ -288,3 +288,11 @@ ai_command:
       required: false
       selector:
         boolean:
+
+optimize_memory:
+  fields:
+    purge_deleted_registry:
+      required: false
+      default: false
+      selector:
+        boolean:

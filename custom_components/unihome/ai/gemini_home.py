@@ -42,6 +42,7 @@ class SmartCoreGeminiManager:
     __slots__ = (
         "_config",
         "_engine",
+        "_last_saved_json",
         "_last_sync_report",
         "_loaded",
         "_resolved_exposed",
@@ -63,6 +64,7 @@ class SmartCoreGeminiManager:
         self._loaded = False
         self._resolved_exposed: list[str] | None = None
         self._start_lock: asyncio.Lock | None = None
+        self._last_saved_json: str | None = None
 
     async def _async_load_store(self) -> dict[str, Any]:
         if self._loaded:
@@ -70,8 +72,16 @@ class SmartCoreGeminiManager:
         loaded = await self._store.async_load()
         if isinstance(loaded, dict):
             self._config = {**_default_gemini_cfg(), **loaded}
+            self._last_saved_json = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         self._loaded = True
         return self._config
+
+    async def _async_save_store(self) -> None:
+        serialized = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if serialized == self._last_saved_json:
+            return
+        await self._store.async_save(self._config)
+        self._last_saved_json = serialized
 
     def _ensure_engine(self) -> Any:
         if self._engine is None:
@@ -99,7 +109,7 @@ class SmartCoreGeminiManager:
                 str(patch.get("api_key") or "").strip(),
                 self._config.get("api_key", ""),
             )
-        await self._store.async_save(self._config)
+        await self._async_save_store()
 
         self.omni.update_module_options(
             "gemini",
@@ -123,7 +133,7 @@ class SmartCoreGeminiManager:
             await self.async_stop()
         return self.status()
 
-    async def async_start(self) -> dict[str, Any]:
+    async def async_start(self, *, sync_snapshots: bool = True) -> dict[str, Any]:
         if self._start_lock is None:
             self._start_lock = asyncio.Lock()
         async with self._start_lock:
@@ -131,11 +141,12 @@ class SmartCoreGeminiManager:
             if self._running:
                 return self.status()
             self.omni.ensure_active()
-            self.omni.sync_all_to_switchboard("ha")
+            if sync_snapshots:
+                self.omni.sync_all_to_switchboard("ha")
             eng = await run_blocking(self.hass, self._ensure_engine)
             eng.update_config_json(json.dumps(self._config))
             await run_blocking(self.hass, eng.start)
-            await self.async_sync_graph()
+            await self.async_sync_graph(sync_snapshots=False)
             self._running = True
             return self.status()
 
@@ -165,7 +176,7 @@ class SmartCoreGeminiManager:
             pass
         return exposed, explicit_disabled, saw_er
 
-    async def async_sync_graph(self) -> dict[str, Any]:
+    async def async_sync_graph(self, *, sync_snapshots: bool = True) -> dict[str, Any]:
         await self._async_load_store()
         pinned = self._config.get("exposed_entities")
         if pinned is not None:
@@ -190,7 +201,8 @@ class SmartCoreGeminiManager:
             self._resolved_exposed = merged if merged else None
             effective_exposed = self._resolved_exposed
 
-        self.omni.sync_all_to_switchboard("ha")
+        if sync_snapshots:
+            self.omni.sync_all_to_switchboard("ha")
         eng = await run_blocking(self.hass, self._ensure_engine)
         eng.update_config_json(json.dumps(self._config))
         count = await run_blocking(self.hass, eng.sync_graph)

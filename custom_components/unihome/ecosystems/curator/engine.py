@@ -14,7 +14,12 @@ from .mapping_rules import (
     SAFETY_BINARY_CLASSES_BY_TARGET,
     resolve_ecosystem_mapping,
 )
-from .room_mapping import _EN_ALIAS_TO_CN, bilingual_en_for_cn, resolve_target_room
+from .room_mapping import (
+    _EN_ALIAS_TO_CN,
+    bilingual_en_for_cn,
+    build_switch_as_x_maps,
+    resolve_target_room,
+)
 
 DOMAIN_PRIORITY: dict[str, int] = {
     "climate": 100,
@@ -439,47 +444,6 @@ def generate_voice_aliases(
     return out[:5]
 
 
-def _build_switch_as_x_forward_map(hass: Any) -> tuple[dict[str, str], dict[str, str]]:
-    """Return ``(light_eid -> source_switch_eid, source_switch_eid -> light_eid)``."""
-    ce = getattr(hass, "config_entries", None)
-    if ce is None or not hasattr(ce, "async_entries"):
-        return {}, {}
-    try:
-        sax_entries = list(ce.async_entries("switch_as_x") or ())
-    except Exception:
-        return {}, {}
-    if not sax_entries:
-        return {}, {}
-    try:
-        from homeassistant.helpers import entity_registry as er
-
-        ent_reg = er.async_get(hass)
-    except Exception:
-        ent_reg = None
-
-    by_ce: dict[str, list[str]] = {}
-    if ent_reg is not None:
-        for ent in iter_entity_entries(ent_reg):
-            ceid = str(getattr(ent, "config_entry_id", "") or "")
-            eid = str(getattr(ent, "entity_id", "") or "")
-            if ceid and eid and getattr(ent, "platform", None) == "switch_as_x":
-                by_ce.setdefault(ceid, []).append(eid)
-
-    light_to_switch: dict[str, str] = {}
-    switch_to_light: dict[str, str] = {}
-    for entry in sax_entries:
-        opts = getattr(entry, "options", None)
-        if not isinstance(opts, Mapping):
-            continue
-        src_eid = str(opts.get("entity_id") or "").strip()
-        if not src_eid:
-            continue
-        for light_eid in by_ce.get(str(getattr(entry, "entry_id", "") or ""), ()):
-            light_to_switch[light_eid] = src_eid
-            switch_to_light[src_eid] = light_eid
-    return light_to_switch, switch_to_light
-
-
 def _discover_light_groups(
     hass: Any,
     records_by_eid: Mapping[str, EntityRecord],
@@ -830,7 +794,7 @@ def curate_entities(
 ) -> dict[str, Any]:
     """Run the unified Layer 2 curation engine and return categorized decisions + metadata."""
     records = _collect_entity_records(hass)
-    light_to_switch, switch_to_light = _build_switch_as_x_forward_map(hass)
+    light_to_switch, switch_to_light = build_switch_as_x_maps(hass)
     clusters = _assign_clusters(records, light_to_switch)
     light_groups = _discover_light_groups(hass, records, switch_to_light)
 

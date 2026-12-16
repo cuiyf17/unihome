@@ -16,7 +16,7 @@ from typing import Any, TypeVar
 from unihome.core.bus import AVAILABILITY, DEVICES, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
 from unihome.core.values import safe_bool
-from unihome.net.engine import make_lazy_getattr, record_connected
+from unihome.net.engine import cancel_task, cancel_tasks, make_lazy_getattr, record_connected
 from unihome.transports.base import NotSupported, Transport, TransportError
 
 RW: list[str] = ["read", "write", "notify"]
@@ -111,12 +111,20 @@ def coerce_bool(value: Any, *, strict: bool = False) -> bool:
     return False if isinstance(value, str) else bool(value)
 
 
-def opt_int(raw: Any, default: int | None = None) -> int | None:
-    """Parse optional rounded int from JSON wire value."""
-    if raw is None or raw == "" or isinstance(raw, bool):
-        return int(raw) if isinstance(raw, bool) else default
+def opt_int(
+    raw: Any,
+    default: int | None = None,
+    *,
+    allow_bool: bool = True,
+    round_float: bool = True,
+) -> int | None:
+    """Parse optional int from JSON wire value."""
+    if isinstance(raw, bool):
+        return int(raw) if allow_bool else default
+    if raw is None or raw == "":
+        return default
     try:
-        return round(float(raw))
+        return round(float(raw)) if round_float else int(raw)
     except (TypeError, ValueError):
         return default
 
@@ -317,6 +325,28 @@ def make_prefixed_did(prefix: str, ident: str) -> str:
     pfx = prefix if prefix.endswith(":") else f"{prefix}:"
     clean = str(ident or "").strip()
     return clean if clean.startswith(pfx) else f"{pfx}{clean}"
+
+
+def make_mac_or_raw_did(
+    prefix: str,
+    identifier: str | bytes | bytearray,
+    *,
+    lower_mac: bool = False,
+) -> str:
+    """Build canonical ``<prefix><MAC>`` (if 12 hex chars) or ``<prefix><raw>`` identifier."""
+    pfx = prefix if prefix.endswith(":") else f"{prefix}:"
+    if isinstance(identifier, (bytes, bytearray)):
+        compact = norm_mac_compact(identifier)
+        return f"{pfx}{compact.lower() if lower_mac else compact}"
+    raw = str(identifier or "").strip()
+    if raw.startswith(pfx):
+        raw = raw[len(pfx) :].strip()
+    if "." in raw or (":" in raw and len(norm_mac_compact(raw)) != 12):
+        return f"{pfx}{raw}"
+    compact = norm_mac_compact(raw)
+    if len(compact) == 12 and all(ch in "0123456789ABCDEF" for ch in compact):
+        return f"{pfx}{compact.lower() if lower_mac else compact}"
+    return f"{pfx}{raw}"
 
 
 class BaseLanConverter:
@@ -1545,18 +1575,12 @@ class BaseLanPlatformTransport(Transport):
     async def stop(self) -> None:
         self._started = False
         self._wake_poller()
-        if self._poll_task is not None:
-            self._poll_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._poll_task
-            self._poll_task = None
+        await cancel_task(self._poll_task)
+        self._poll_task = None
         self._wake_poll = None
         tasks = list(self._bg_tasks)
         self._bg_tasks.clear()
-        for t in tasks:
-            t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await cancel_tasks(tasks, exclude_current=False)
         for dev in self._devices.values():
             if dev.timer is not None:
                 dev.timer.cancel()
@@ -1625,6 +1649,10 @@ class BaseLanPlatformTransport(Transport):
             t_wire = self._clock()
             try:
                 per_prop = await self._write_props(dev, group)
+            except asyncio.CancelledError:
+                for pv in group:
+                    dev.pending.pop((pv.key.siid, pv.key.piid), None)
+                raise
             except Exception as exc:
                 self._record_error(exc)
                 for pv in group:
@@ -1660,15 +1688,27 @@ class BaseLanPlatformTransport(Transport):
             did, group = next(iter(by_did.items()))
             await _write_did(did, group)
         elif by_did:
-            await asyncio.gather(
-                *(_write_did(did, group) for did, group in by_did.items()),
+            did_items = list(by_did.items())
+            results = await asyncio.gather(
+                *(_write_did(did, group) for did, group in did_items),
                 return_exceptions=True,
             )
+            for res in results:
+                if isinstance(res, asyncio.CancelledError):
+                    raise res
+            for (did, group), res in zip(did_items, results, strict=True):
+                if isinstance(res, BaseException):
+                    self._record_error(res)
+                    dev = self._devices[did]
+                    for pv in group:
+                        p = (pv.key.siid, pv.key.piid)
+                        dev.pending.pop(p, None)
+                        codes[(did, p[0], p[1])] = CODE_TIMEOUT
         return [
             PropValue(
                 pv.key,
                 pv.value,
-                code=codes.get((pv.key.did, pv.key.siid, pv.key.piid), 0),
+                code=codes.get((pv.key.did, pv.key.siid, pv.key.piid), CODE_TIMEOUT),
                 source=self.kind,
             )
             for pv in items

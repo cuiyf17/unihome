@@ -14,7 +14,7 @@ from typing import Any
 
 import aiohttp
 
-from unihome.net.engine import tcp_probe as _engine_tcp_probe
+from unihome.net.engine import finish_cleanup, tcp_probe as _engine_tcp_probe
 
 from .protocol import (
     DEFAULT_AES_PORT,
@@ -64,6 +64,7 @@ class HomeConnectLanClient:
 
     __slots__ = (
         "_aes",
+        "_closing",
         "_connect_lock",
         "_last_msg_id",
         "_last_rx_mono",
@@ -108,6 +109,7 @@ class HomeConnectLanClient:
         self._send_lock = asyncio.Lock()
         self._ping_lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
+        self._closing = False
         self._ready = False
         self._last_rx_mono: float = 0.0
         self._pong_waiter: asyncio.Future[float] | None = None
@@ -202,6 +204,7 @@ class HomeConnectLanClient:
             if not force and self.connected:
                 return []
             await self.close()
+            self._closing = False
             if not self.config.psk:
                 raise HomeConnectAuthError("Home Connect PSK/key is required for LAN connection")
 
@@ -218,7 +221,11 @@ class HomeConnectLanClient:
 
             url = self._ws_url()
             if self._ws_connect is not None:
-                self._ws = await self._ws_connect(url, ssl=ssl_ctx, autoping=False)
+                try:
+                    self._ws = await self._ws_connect(url, ssl=ssl_ctx, autoping=False)
+                except BaseException:
+                    await finish_cleanup(self.close())
+                    raise
             else:
                 self._session = aiohttp.ClientSession(
                     connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver()),
@@ -230,11 +237,14 @@ class HomeConnectLanClient:
                         timeout=self.config.timeout,
                     )
                 except aiohttp.ClientConnectorSSLError as exc:
-                    await self.close()
+                    await finish_cleanup(self.close())
                     raise HomeConnectAuthError(f"TLS-PSK auth failed on {self.config.host}: {_clean_conn_exc(exc)}") from exc
                 except Exception as exc:
-                    await self.close()
+                    await finish_cleanup(self.close())
                     raise ConnectionError(f"connect failed to {url}: {_clean_conn_exc(exc)}") from exc
+                except BaseException:
+                    await finish_cleanup(self.close())
+                    raise
                 with contextlib.suppress(Exception):
                     sock = self._ws._response.connection.transport.get_extra_info("socket")
                     if sock is not None:
@@ -299,11 +309,12 @@ class HomeConnectLanClient:
                 self._ready = True
                 return all_vals
             except BaseException:
-                await self.close()
+                await finish_cleanup(self.close())
                 raise
 
     async def _recv_loop(self) -> None:
         ws = self._ws
+        cancelled = False
         try:
             while self._ws is ws and self._socket_open:
                 msg = await self._recv_raw_msg(timeout=None)
@@ -336,6 +347,7 @@ class HomeConnectLanClient:
                         if asyncio.iscoroutine(res):
                             await res
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception as exc:
             _LOG.debug("Home Connect receive loop ended (%s): %s", self.config.host, _clean_conn_exc(exc))
@@ -349,14 +361,18 @@ class HomeConnectLanClient:
                     fut.set_exception(ConnectionError("Home Connect WebSocket disconnected"))
             if self._ws is ws or self._ws is None:
                 self._ready = False
-                if self._on_disconnect is not None:
+                if not cancelled and not self._closing and self._on_disconnect is not None:
                     res = self._on_disconnect()
                     if asyncio.iscoroutine(res):
                         with contextlib.suppress(Exception):
                             await res
 
     async def _ping_once(
-        self, ping_fn: Callable[[bytes], Awaitable[Any]], timeout: float
+        self,
+        ping_fn: Callable[[bytes], Awaitable[Any]],
+        timeout: float,
+        *,
+        close_on_timeout: bool = True,
     ) -> float:
         fut = asyncio.get_running_loop().create_future()
         self._pong_waiter = fut
@@ -367,7 +383,8 @@ class HomeConnectLanClient:
             t1 = await asyncio.wait_for(fut, timeout=timeout)
             return max(0.0, (t1 - t0) * 1000.0)
         except (TimeoutError, OSError) as exc:
-            await self.close()
+            if close_on_timeout:
+                await finish_cleanup(self.close())
             raise ConnectionError("Home Connect WebSocket ping timeout") from exc
         finally:
             if self._pong_waiter is fut:
@@ -388,11 +405,11 @@ class HomeConnectLanClient:
             return max(0.0, (time.perf_counter() - t0) * 1000.0)
         async with self._ping_lock:
             idle_s = (time.monotonic() - self._last_rx_mono) if self._last_rx_mono > 0.0 else 999.0
-            rtt1 = await self._ping_once(ping_fn, timeout)
+            rtt1 = await self._ping_once(ping_fn, timeout, close_on_timeout=True)
             if warm_probe and self.connected and (idle_s >= 0.8 or rtt1 >= 40.0):
                 rem = max(0.4, timeout - rtt1 / 1000.0)
                 with contextlib.suppress(Exception):
-                    rtt2 = await self._ping_once(ping_fn, rem)
+                    rtt2 = await self._ping_once(ping_fn, rem, close_on_timeout=False)
                     return min(rtt1, rtt2)
             return rtt1
 
@@ -423,6 +440,7 @@ class HomeConnectLanClient:
         await self.set_value(uid, value)
 
     async def close(self) -> None:
+        self._closing = True
         self._ready = False
         self._last_rx_mono = 0.0
         self._sid = None

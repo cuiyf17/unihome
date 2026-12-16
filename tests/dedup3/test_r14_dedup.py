@@ -93,7 +93,7 @@ async def test_platform_helpers_descriptors_and_methods() -> None:
     assert PH.action_feature_flags(ent, 1, (("play", 2), ("stop", 4))) == 3
 
 
-def test_platform_helpers_linear_scale_and_legacy_temperature_alias() -> None:
+def test_platform_helpers_linear_scale() -> None:
     from custom_components.unihome import _platform_helpers as PH
 
     assert PH.linear_scale(None, 0, 100, 0, 1) is None
@@ -102,27 +102,6 @@ def test_platform_helpers_linear_scale_and_legacy_temperature_alias() -> None:
     assert PH.linear_scale(-10, 0, 100, 0, 1) == 0.0
     assert PH.linear_scale(250, 0, 100, 0, 1) == 1.0
     assert PH.linear_scale(50, 0, 100, 100, 0) == 50.0
-
-    class ModernBase:
-        native_current_temperature = None
-
-    class LegacyBase:
-        pass
-
-    class ModernSub(ModernBase):
-        native_target_temperature = property(lambda self: 22.0)
-        native_current_temperature = property(lambda self: 20.0)
-
-    class LegacySub(LegacyBase):
-        native_target_temperature = property(lambda self: 22.0)
-        native_current_temperature = property(lambda self: 20.0)
-
-    PH.alias_legacy_temperature_props(ModernSub, ModernBase)
-    assert "target_temperature" not in ModernSub.__dict__
-
-    PH.alias_legacy_temperature_props(LegacySub, LegacyBase)
-    inst = LegacySub()
-    assert inst.target_temperature == 22.0 and inst.current_temperature == 20.0
 
 
 @pytest.mark.parametrize(

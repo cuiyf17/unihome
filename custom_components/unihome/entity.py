@@ -52,6 +52,17 @@ _SNAP_BOOL: dict[tuple[bool, bool], tuple[bool, type, bool]] = {
     (False, False): (False, bool, False),
 }
 _EMPTY_MAP: Mapping[Any, Any] = MappingProxyType({})
+_EMPTY_REFS: frozenset[tuple[int, int]] = frozenset()
+_ENTITY_SLOT_DEFAULTS: dict[str, Any] = {
+    "_refs": _EMPTY_REFS,
+    "_sorted_refs": (),
+    "_last_snap": None,
+    "_throttle_numeric": False,
+    "_last_write_ts": None,
+    "_coalesce_handle": None,
+    "_enum_cache": None,
+    "_optimistic": None,
+}
 _BLE_DEDUP_DCS = frozenset({
     "battery",
     "door",
@@ -347,36 +358,8 @@ def _sanitize_desc_names(descs: list[Any], *, is_zh: bool = False) -> list[Any]:
 def _promote_useful_vendor_descs(
     descs: list[Any], *, hide_non_standard: bool, is_router: bool = False
 ) -> list[Any]:
-    """Enable useful vendor entities as hidden-by-default while keeping noise disabled."""
-    if not hide_non_standard or is_router:
-        return descs
-    out: list[Any] = []
-    for d in descs:
-        if not getattr(d, "disabled", False):
-            out.append(d)
-            continue
-        opts = getattr(d, "options", None) or {}
-        platform = kind_str(getattr(d, "platform", ""))
-        txt = f"{getattr(d, 'key', '')} {getattr(d, 'name', '') or ''}"
-        if (
-            opts.get("settings_group") == "noise"
-            or platform not in _PROMOTABLE_PLATFORMS
-            or _PROMOTE_NOISE_RE.search(txt)
-        ):
-            out.append(d)
-            continue
-        nd = copy.copy(d)
-        nopts = dict(opts)
-        nd.disabled = False
-        nopts["hidden_default"] = True
-        if platform in _PROMOTABLE_CONFIG_PLATFORMS:
-            nopts.setdefault("entity_category", "config")
-            nopts.setdefault("settings_group", "feature")
-        else:
-            nopts.setdefault("entity_category", "diagnostic")
-        nd.options = nopts
-        out.append(nd)
-    return out
+    """Retain core-disabled status on vendor aux entities to minimize active Recorder load."""
+    return descs
 
 
 def effective_platform(desc: Any) -> str | None:
@@ -468,19 +451,24 @@ def _apply_split_names(info: Any, descs: list[Any]) -> list[Any]:
 class UniHomeEntity(Entity):
     """One HA entity backed by one core ``EntityDesc``."""
 
-    __slots__ = ("desc", "did", "rt")
+    __slots__ = (
+        "_coalesce_handle",
+        "_enum_cache",
+        "_last_snap",
+        "_last_write_ts",
+        "_optimistic",
+        "_refs",
+        "_sorted_refs",
+        "_throttle_numeric",
+        "desc",
+        "did",
+        "rt",
+    )
 
     _attr_should_poll = False
     _attr_has_entity_name = True
     _attr_entity_registry_enabled_default = True
     _attr_entity_registry_visible_default = True
-    _refs: frozenset[tuple[int, int]] = frozenset()
-    _sorted_refs: tuple[tuple[int, int], ...] = ()
-    _last_snap: tuple[Any, ...] | None = None
-    _throttle_numeric: bool = False
-    _last_write_ts: float | None = None
-    _coalesce_handle: Any = None
-    _enum_cache: tuple[Any, ...] | None = None
     _unrecorded_attributes = frozenset({
         "rssi",
         "ble_rssi",
@@ -499,6 +487,14 @@ class UniHomeEntity(Entity):
         self.rt = rt
         self.did: str = info.did
         self.desc = desc
+        self._refs: frozenset[tuple[int, int]] = _EMPTY_REFS
+        self._sorted_refs: tuple[tuple[int, int], ...] = ()
+        self._last_snap: tuple[Any, ...] | None = None
+        self._throttle_numeric: bool = False
+        self._last_write_ts: float | None = None
+        self._coalesce_handle: Any = None
+        self._enum_cache: tuple[Any, ...] | None = None
+        self._optimistic: dict[tuple[int, int], tuple[Any, object]] | None = None
         self._attr_unique_id = f"{info.did}_{desc.key}"
         self._attr_name = None if use_device_name else desc.name
         mgr = getattr(rt, "manager", None)
@@ -536,6 +532,14 @@ class UniHomeEntity(Entity):
                 if refs:
                     self._refs, self._sorted_refs = _shared_refs(tuple(sorted(refs)))
 
+    def __getattr__(self, name: str) -> Any:
+        if name in _ENTITY_SLOT_DEFAULTS:
+            return _ENTITY_SLOT_DEFAULTS[name]
+        sup_getattr = getattr(super(), "__getattr__", None)
+        if sup_getattr is not None:
+            return sup_getattr(name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     @property
     def info(self) -> Any:
         """Return live core ``DeviceInfo`` for this entity without adding a per-instance slot."""
@@ -548,11 +552,6 @@ class UniHomeEntity(Entity):
     @info.setter
     def info(self, value: Any) -> None:
         self.__dict__["info"] = value
-
-    # Optimistic write feedback: (siid, piid) -> (value shown, owner token) while
-    # a write is in flight. The state shows the new value at once; the write's own result
-    # (and the hub's push echo) then lands in the cache and the overlay entry goes away.
-    _optimistic: dict[tuple[int, int], tuple[Any, object]] | None = None
 
     def _value(self, siid: int, piid: int) -> Any:
         opt = self._optimistic
@@ -821,12 +820,7 @@ class UniHomeEntity(Entity):
         from homeassistant.const import UnitOfTemperature
 
         unit = UnitOfTemperature.FAHRENHEIT if desc.unit == "°F" else UnitOfTemperature.CELSIUS
-        if entity_cls is not None:
-            from ._platform_helpers import set_temperature_unit
-
-            set_temperature_unit(self, entity_cls, unit)
-        else:
-            self._attr_native_temperature_unit = unit
+        self._attr_native_temperature_unit = unit
         tr = self.desc_opts.get("temp_range")
         if tr:
             self._attr_min_temp, self._attr_max_temp = float(tr[0]), float(tr[1])
@@ -1068,6 +1062,10 @@ class EntityManager:
         "_reg_idx_buckets",
         "_reg_idx_len",
         "_reg_idx_del_len",
+        "_disabled_descs_dids",
+        "_did_reg_cache",
+        "_did_reg_cache_sig",
+        "_did_add_locks",
     )
 
     def __init__(self, rt: UniHomeRuntime) -> None:
@@ -1077,7 +1075,7 @@ class EntityManager:
         self._pending: dict[str, list[tuple[Any, Any, bool]]] = {}
         self.known: set[str] = set()
         self.by_device: dict[str, int] = {}
-        self.descs: dict[str, list[Any]] = {}        # did -> descriptions with an entity
+        self.descs: dict[str, list[Any]] = {}        # did -> active descriptions (disabled descs derived lazily)
         self.objects: dict[str, Entity] = {}         # unique id -> entity object
         # did -> the inputs of the last complete build; a repeat call with the same inputs adds nothing
         self._built: dict[str, tuple[Any, ...]] = {}
@@ -1090,14 +1088,28 @@ class EntityManager:
         self._reg_idx_buckets: dict[str, list[Any]] | None = None
         self._reg_idx_len: int = -1
         self._reg_idx_del_len: int = -1
+        self._disabled_descs_dids: set[str] = set()
+        self._did_reg_cache: dict[str, list[Any]] = {}
+        self._did_reg_cache_sig: tuple[int, int, int] | None = None
+        self._did_add_locks: dict[str, asyncio.Lock] = {}
 
-    def trim_caches(self, *, panel_active: bool = False) -> None:
-        """Release transient model templates and idle panel row caches."""
-        self._model_desc_cache.clear()
+    def invalidate_reg_cache(self) -> None:
+        """Clear cached EntityRegistry index and per-DID registry entry lookups."""
         self._reg_idx_reg = None
         self._reg_idx_buckets = None
         self._reg_idx_len = -1
         self._reg_idx_del_len = -1
+        self._did_reg_cache.clear()
+        self._did_reg_cache_sig = None
+
+    def invalidate_did_reg_cache(self, did: str) -> None:
+        """Drop cached EntityRegistry entries for *did*."""
+        self._did_reg_cache.pop(did, None)
+
+    def trim_caches(self, *, panel_active: bool = False) -> None:
+        """Release transient model templates and idle panel row caches."""
+        self._model_desc_cache.clear()
+        self.invalidate_reg_cache()
         if not panel_active:
             self._row_tpl_cache.clear()
             self._shared_row_tpls.clear()
@@ -1126,9 +1138,15 @@ class EntityManager:
     def forget(self, did: str) -> list[Entity]:
         """Drop everything known about ``did``; returns its live entity objects."""
         descs = self.descs.pop(did, [])
+        had_disabled = did in self._disabled_descs_dids
+        self._disabled_descs_dids.discard(did)
         self.by_device.pop(did, None)
         self._built.pop(did, None)
         self._row_tpl_cache.pop(did, None)
+        self._did_reg_cache.pop(did, None)
+        lock = self._did_add_locks.get(did)
+        if lock is not None and not lock.locked():
+            self._did_add_locks.pop(did, None)
         ents = []
         for d in descs:
             uid = f"{did}_{d.key}"
@@ -1136,6 +1154,13 @@ class EntityManager:
             ent = self.objects.pop(uid, None)
             if ent is not None:
                 ents.append(ent)
+        if had_disabled:
+            prefix = f"{did}_"
+            for uid in [u for u in self.known if u.startswith(prefix)]:
+                self.known.discard(uid)
+                ent = self.objects.pop(uid, None)
+                if ent is not None:
+                    ents.append(ent)
         for platform, items in list(self._pending.items()):
             kept = [p for p in items if getattr(p[0][1], "did", None) != did]
             if kept:
@@ -1167,6 +1192,86 @@ class EntityManager:
                 pass
         return eid, disabled
 
+    def _all_descs_for_ui(self, did: str) -> tuple[Any, ...]:
+        """Return active + lazily re-derived disabled ``EntityDesc``s for UI/admin views."""
+        active = list(self.descs.get(did, ()))
+        if did not in self._disabled_descs_dids:
+            return tuple(active)
+        derived: list[Any] = []
+        info = self.rt.hub.device(did)
+        spec = self.rt.hub.spec_for(did)
+        model = str(getattr(info, "model", "") or "") if info is not None else ""
+        is_zh = str(getattr(self.rt, "language", "") or "").lower().startswith("zh")
+        hide_ns = bool(self.rt.option("hide_non_standard", True))
+        overrides = getattr(self.rt.hub, "overrides", None)
+        if info is not None and spec is not None and model:
+            gw_check = getattr(self.rt, "has_gateway_root", None)
+            has_gw = bool(callable(gw_check) and gw_check(did))
+            key = (
+                id(spec),
+                id(overrides),
+                model,
+                str(getattr(info, "protocol", "") or ""),
+                hide_ns,
+                str(getattr(self.rt, "language", "") or ""),
+                has_gw,
+                did.startswith("lumi."),
+                did.startswith("blt."),
+            )
+            hit = self._model_desc_cache.get(key)
+            if hit is not None and hit[0] is spec and hit[1] is overrides:
+                derived = list(hit[2])
+        if not derived and spec is not None:
+            with contextlib.suppress(Exception):
+                from unihome.core.entities import build_entities
+
+                raw = list(build_entities(spec, model, overrides, hide_non_standard=hide_ns))
+                derived = _sanitize_desc_names(raw, is_zh=is_zh)
+        if not derived and info is not None and model:
+            with contextlib.suppress(Exception):
+                proto = str(getattr(info, "protocol", "") or "").lower()
+                if proto == "zigbee" or model.startswith(("lumi.", "aqara.")) or did.startswith("lumi."):
+                    from unihome.transports.gateway_root.converters.zigbee import entities_for as zigbee_entities_for
+
+                    derived = _sanitize_desc_names(list(zigbee_entities_for(model)), is_zh=is_zh)
+                elif proto == "ble" or did.startswith("blt."):
+                    from unihome.ble import catalog as ble_catalog
+
+                    derived = _sanitize_desc_names(list(ble_catalog.ble_entities(model)), is_zh=is_zh)
+        if derived:
+            if info is not None:
+                derived = _apply_split_names(info, derived)
+            derived = list(self.rt.apply_display(did, derived))
+            if self.rt.option("link_stats") and info is not None:
+                derived = [*derived, *link_descs(info)]
+            active_by_key = {getattr(d, "key", None): d for d in active}
+            seen: set[Any] = set()
+            merged: list[Any] = []
+            for d in derived:
+                k = getattr(d, "key", None)
+                seen.add(k)
+                merged.append(active_by_key.get(k, d))
+            for d in active:
+                if getattr(d, "key", None) not in seen:
+                    merged.append(d)
+            return tuple(merged)
+        return tuple(active)
+
+    def find_desc(self, did: str, keys: str | Iterable[str]) -> Any | None:
+        """Find one ``EntityDesc`` for *did* matching any key/unique_id in *keys* (including disabled descs)."""
+        wanted = {keys} if isinstance(keys, str) else set(keys)
+        prefix = f"{did}_"
+        norm = {k[len(prefix):] if isinstance(k, str) and k.startswith(prefix) else k for k in wanted}
+        wanted |= norm
+        for d in self.descs.get(did, ()):
+            if getattr(d, "key", None) in wanted:
+                return d
+        if did in self._disabled_descs_dids:
+            for d in self._all_descs_for_ui(did):
+                if getattr(d, "key", None) in wanted:
+                    return d
+        return None
+
     def entity_rows(self, did: str, *, _ent_reg: Any = None) -> list[dict[str, Any]]:
         """Panel rows: the core description plus HA ``entity_id`` and safe MIoT metadata."""
         reg = _ent_reg
@@ -1189,7 +1294,7 @@ class EntityManager:
         except Exception:
             spec = None
 
-        descs = tuple(self.descs.get(did, ()))
+        descs = self._all_descs_for_ui(did)
         has_custom_vl = "value_list" in getattr(self.rt, "__dict__", {})
         cached = self._row_tpl_cache.get(did)
         if (
@@ -1724,8 +1829,18 @@ class EntityManager:
 
     def _did_registry_entries(self, ent_reg: Any, did: str) -> list[Any]:
         """Return UniHome EntityRegistry entries for ``did`` without O(E_total) scans per device."""
-        prefix = f"{did}_"
         entities_obj = getattr(ent_reg, "entities", None)
+        deleted_obj = getattr(ent_reg, "deleted_entities", None)
+        cur_len = len(entities_obj) if isinstance(entities_obj, Sized) else -1
+        cur_del = len(deleted_obj) if isinstance(deleted_obj, Sized) else -1
+        sig = (id(ent_reg), cur_len, cur_del)
+        if sig == self._did_reg_cache_sig and cur_len >= 0 and did in self._did_reg_cache:
+            return list(self._did_reg_cache[did])
+        if sig != self._did_reg_cache_sig:
+            self._did_reg_cache.clear()
+            self._did_reg_cache_sig = sig
+
+        prefix = f"{did}_"
         if hasattr(entities_obj, "get_entries_for_device_id"):
             try:
                 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -1735,7 +1850,7 @@ class EntityManager:
                     dev_reg, did, getattr(self.rt.entry, "entry_id", None)
                 )
                 if dev_entry is not None:
-                    return [
+                    res = [
                         reg_e
                         for reg_e in er.async_entries_for_device(
                             ent_reg, dev_entry.id, include_disabled_entities=True
@@ -1743,12 +1858,12 @@ class EntityManager:
                         if getattr(reg_e, "platform", "") == DOMAIN
                         and str(getattr(reg_e, "unique_id", "") or "").startswith(prefix)
                     ]
+                    if cur_len >= 0:
+                        self._did_reg_cache[did] = res
+                    return list(res)
             except Exception:
                 pass
 
-        deleted_obj = getattr(ent_reg, "deleted_entities", None)
-        cur_len = len(entities_obj) if isinstance(entities_obj, Sized) else -1
-        cur_del = len(deleted_obj) if isinstance(deleted_obj, Sized) else -1
         buckets = self._reg_idx_buckets
         if (
             buckets is None
@@ -1771,16 +1886,21 @@ class EntityManager:
             self._reg_idx_del_len = cur_del
         bucket = buckets.get(did.split("_", 1)[0])
         if not bucket:
-            return []
-        return [
-            reg_e
-            for reg_e in bucket
-            if str(getattr(reg_e, "unique_id", "") or "").startswith(prefix)
-        ]
+            res = []
+        else:
+            res = [
+                reg_e
+                for reg_e in bucket
+                if str(getattr(reg_e, "unique_id", "") or "").startswith(prefix)
+            ]
+        if cur_len >= 0:
+            self._did_reg_cache[did] = res
+        return list(res)
 
     def _remove_reg_entry(self, ent_reg: Any, did: str, reg_e: Any) -> None:
         eid = reg_e.entity_id
         ent_reg.async_remove(eid)
+        self._did_reg_cache.pop(did, None)
         if self._reg_idx_reg is ent_reg and self._reg_idx_buckets is not None:
             bucket = self._reg_idx_buckets.get(did.split("_", 1)[0])
             if bucket:
@@ -1793,8 +1913,16 @@ class EntityManager:
                 self._reg_idx_len = len(entities_obj)
             if isinstance(deleted_obj, Sized):
                 self._reg_idx_del_len = len(deleted_obj)
+            self._did_reg_cache_sig = (id(ent_reg), self._reg_idx_len, self._reg_idx_del_len)
 
     async def async_add_device(self, did: str) -> int:
+        lock = self._did_add_locks.get(did)
+        if lock is None:
+            lock = self._did_add_locks[did] = asyncio.Lock()
+        async with lock:
+            return await self._async_add_device_locked(did)
+
+    async def _async_add_device_locked(self, did: str) -> int:
         info = self.rt.hub.device(did)
         if info is None or did in self.rt.excluded:
             return 0
@@ -1910,49 +2038,20 @@ class EntityManager:
                                     self._remove_reg_entry(ent_reg, did, reg_e)
                 except Exception:
                     _LOG.debug("superseded entity cleanup skipped for %s", did, exc_info=True)
-        if descs and not any(d.key == SPEC_MISSING_KEY for d in descs):
-            promoted = [
-                d
-                for d in descs
-                if not getattr(d, "disabled", False)
-                and (getattr(d, "options", None) or {}).get("hidden_default")
-            ]
-            if promoted and (did_entries is None or did_entries):
-                try:
-                    from homeassistant.helpers import entity_registry as er
+        if did_entries is None and getattr(self.rt, "hass", None) is not None and any(
+            getattr(d, "disabled", False) for d in descs
+        ):
+            with contextlib.suppress(Exception):
+                from homeassistant.helpers import entity_registry as er
 
-                    ent_reg = er.async_get(self.rt.hass)
-                    if did_entries is None:
-                        did_entries = self._did_registry_entries(ent_reg, did)
-                    if did_entries:
-                        hider_int = er.RegistryEntryHider.INTEGRATION
-                        dis_int = er.RegistryEntryDisabler.INTEGRATION
-                        by_dom_uid: dict[tuple[str, str], Any] = {}
-                        for reg_e in did_entries:
-                            ruid = str(getattr(reg_e, "unique_id", "") or "")
-                            reg_domain = str(
-                                getattr(reg_e, "domain", None)
-                                or str(getattr(reg_e, "entity_id", "")).split(".", 1)[0]
-                            )
-                            if ruid and reg_domain:
-                                by_dom_uid[(reg_domain, ruid)] = reg_e
-                        for d in promoted:
-                            plat = effective_platform(d)
-                            if plat is None:
-                                continue
-                            reg_e = by_dom_uid.get((plat, f"{did}_{d.key}"))
-                            if (
-                                reg_e is not None
-                                and getattr(reg_e, "disabled_by", None) == dis_int
-                                and getattr(reg_e, "hidden_by", None) is None
-                            ):
-                                ent_reg.async_update_entity(
-                                    reg_e.entity_id,
-                                    disabled_by=None,
-                                    hidden_by=hider_int,
-                                )
-                except Exception:
-                    _LOG.debug("promoted entity registry reconcile skipped for %s", did, exc_info=True)
+                ent_reg = er.async_get(self.rt.hass)
+                did_entries = self._did_registry_entries(ent_reg, did)
+        reg_by_uid: dict[str, Any] = {}
+        if did_entries:
+            for reg_e in did_entries:
+                ruid = str(getattr(reg_e, "unique_id", "") or "")
+                if ruid:
+                    reg_by_uid[ruid] = reg_e
         by_platform: dict[str, list[Entity]] = {}
         primary_done = False
         added = 0
@@ -1964,13 +2063,26 @@ class EntityManager:
                 uid = f"{did}_{desc.key}"
                 if uid in self.known:
                     continue
+                is_disabled_default = bool(getattr(desc, "disabled", False))
+                reg_e = reg_by_uid.get(uid)
+                if is_disabled_default:
+                    self._disabled_descs_dids.add(did)
+                user_enabled = reg_e is not None and getattr(reg_e, "disabled_by", None) is None
+                already_disabled_in_reg = (
+                    is_disabled_default
+                    and reg_e is not None
+                    and getattr(reg_e, "disabled_by", None) is not None
+                )
                 is_aux = (getattr(desc, "options", None) or {}).get("entity_category") in ("config", "diagnostic")
                 is_prim = bool(getattr(desc, "primary", False)) and not is_aux
                 has_split = bool((getattr(desc, "options", None) or {}).get("split_name"))
                 use_dev = is_prim and not has_split and not primary_done
                 primary_done = primary_done or is_prim
                 self.known.add(uid)
-                self.descs.setdefault(did, []).append(desc)
+                if not is_disabled_default or user_enabled:
+                    self.descs.setdefault(did, []).append(desc)
+                if already_disabled_in_reg:
+                    continue
                 added += 1
                 if platform in self._adders:
                     ent = self._make(self._adders[platform][1], (self.rt, info), desc, use_dev)
