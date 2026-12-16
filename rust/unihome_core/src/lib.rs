@@ -1,9 +1,13 @@
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 mod ble;
 mod catalog;
+mod gemini;
+mod hap;
+mod matter;
 mod media_energy;
+mod omni;
 mod protocols;
 mod stream_codecs;
 
@@ -20,11 +24,19 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     build_info.set_item("bridge_api_version", mesh_core::BRIDGE_API_VERSION)?;
     build_info.set_item("catalog_format", "uhcb-v2")?;
     build_info.set_item("target", env!("UNIHOME_BUILD_TARGET"))?;
+    build_info.set_item(
+        "smartcore_modules",
+        PyList::new_bound(m.py(), ["omni", "hap", "matter", "gemini"]),
+    )?;
     m.add("CORE_BUILD_INFO", build_info)?;
     catalog::register(m)?;
     ble::register(m)?;
     protocols::register(m)?;
     media_energy::register(m)?;
     stream_codecs::register(m)?;
+    omni::register(m)?;
+    hap::register(m)?;
+    matter::register(m)?;
+    gemini::register(m)?;
     Ok(())
 }
