@@ -281,3 +281,117 @@ def test_hamh_launchd_scan_kv_import_and_port_conflict(tmp_path: Path) -> None:
     finally:
         sock.close()
     assert busy_port > 0
+
+
+def test_hamh_filtering_secrets_ipv6_probe_and_ha2026_exposed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify HAMH secret stripping, area/label/platform/includeMode=all, IPv6-disabled probe & HA 2026.9+ exposure."""
+    import errno
+
+    from custom_components.unihome.bridges import hamh_migrator
+
+    # 1. Secrets stripped by default in scan_hamh_installations, preserved with include_secrets=True
+    mh_dir = tmp_path / "mh"
+    app_dir = mh_dir / "app"
+    app_dir.mkdir(parents=True)
+    (app_dir / "driver.json").write_text('{"kind":"file","type":"kv"}', encoding="utf-8")
+    (app_dir / "bridges.ids").write_text('["b1"]', encoding="utf-8")
+    _write_json(
+        app_dir / "bridges.b1",
+        {
+            "id": "b1",
+            "name": "Bridge",
+            "port": 5540,
+            "filter": {
+                "includeMode": "all",
+                "include": [
+                    {"type": "domain", "value": "light"},
+                    {"type": "area", "value": "客厅"},
+                    {"type": "label", "value": "core"},
+                    {"type": "platform", "value": "unihome"},
+                ],
+                "exclude": [],
+            },
+            "commissioning": {
+                "passcode": 20202021,
+                "discriminator": 3840,
+                "manualPairingCode": "34970112332",
+                "qrPairingCode": "MT:Y.K9042C00KA0648G00",
+            },
+        },
+    )
+    no_sec = scan_hamh_installations(
+        config_dir=tmp_path / "ha",
+        extra_paths=[mh_dir],
+        launch_agents_dir=tmp_path / "no_agents",
+        include_home_defaults=False,
+    )
+    br0 = no_sec[0]["bridges"][0]
+    assert "passcode" not in br0
+    assert "manual_pairing_code" not in br0
+    assert "qr_pairing_code" not in br0
+    assert br0["has_passcode"] is True
+
+    with_sec = scan_hamh_installations(
+        config_dir=tmp_path / "ha",
+        extra_paths=[mh_dir],
+        launch_agents_dir=tmp_path / "no_agents",
+        include_home_defaults=False,
+        include_secrets=True,
+    )
+    assert with_sec[0]["bridges"][0]["passcode"] == 20202021
+
+    # 2. Filter matching on room/area_id/area_name, label, platform & includeMode=all
+    flt = br0["filter"]
+    assert matches_hamh_filter(
+        {"entity_id": "light.a", "room": "客厅", "labels": ["core"], "platform": "unihome"},
+        flt,
+    )
+    assert not matches_hamh_filter(
+        {"entity_id": "light.b", "room": "卧室", "labels": ["core"], "platform": "unihome"},
+        flt,
+    )
+
+    # 3. IPv6 disabled (EAFNOSUPPORT / EADDRNOTAVAIL) must NOT falsely report busy
+    class _StubSock:
+        def __init__(self, family, *_a):
+            if family == socket.AF_INET6:
+                raise OSError(errno.EAFNOSUPPORT, "Address family not supported")
+
+        def setsockopt(self, *_a):
+            pass
+
+        def bind(self, *_a):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(hamh_migrator.socket, "socket", _StubSock)
+    assert hamh_migrator._probe_udp_busy(socket.AF_INET6, "::", 5540) is False
+
+    # 4. HA 2026.9+ core.entity_registry options exposure
+    st = tmp_path / "ha2" / ".storage"
+    _write_json(
+        st / "core.entity_registry",
+        {
+            "version": 1,
+            "data": {
+                "entities": [
+                    {
+                        "entity_id": "light.er_exposed",
+                        "options": {
+                            "conversation": {"should_expose": True},
+                            "cloud.google_assistant": {"should_expose": True},
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    meta = extract_ha_assistant_metadata(config_dir=tmp_path / "ha2")
+    assert meta["entities"]["light.er_exposed"]["exposed_assistants"] == [
+        "cloud.google_assistant",
+        "conversation",
+    ]

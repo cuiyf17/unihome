@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_native_core_v2_rev_exports_and_no_tokio() -> None:
     native = get_native_core()
-    assert str(native.SMARTHOME_CORE_REV).startswith("adc1d62")
+    assert str(native.SMARTHOME_CORE_REV).startswith("2bc9b67")
     for sym in (
         "EsphomeStreamCodec",
         "MqttStreamDecoder",

@@ -7,12 +7,10 @@ import resource
 import sys
 
 from tests.ha.conftest import (  # noqa: F401
-    DOMAIN,
     harness,
     hass,
     light_info,
     plug_info,
-    spec_loader,
     ws,
 )
 from unihome.core.types import TransportKind
@@ -83,10 +81,15 @@ async def test_omni_anti_echo_stagger_ws_options_and_diagnostics(harness, ws, tm
         (),
         {
             "status": lambda self: {
+                "enabled": True,
                 "running": True,
                 "active_sessions": 2,
                 "pincode": "123-45-678",
                 "private_key": "deadbeef" * 8,
+                "setup_uri": "X-HM://0023SECRETURI",
+                "qr_code": "MT:SECRETQRPAYLOAD",
+                "manual_code": "34970112332",
+                "storage_path": "/secret/path/.storage",
             },
             "async_stop": lambda self: __import__("asyncio").sleep(0),
         },
@@ -96,6 +99,10 @@ async def test_omni_anti_echo_stagger_ws_options_and_diagnostics(harness, ws, tm
     assert "smartcore" in diag
     assert "123-45-678" not in diag_txt
     assert ("deadbeef" * 8) not in diag_txt
+    assert "X-HM://0023SECRETURI" not in diag_txt
+    assert "MT:SECRETQRPAYLOAD" not in diag_txt
+    assert "34970112332" not in diag_txt
+    assert "/secret/path/.storage" not in diag_txt
     assert secret_key not in diag_txt
 
     # 3. OptionsFlow SmartCore step navigation
@@ -215,3 +222,133 @@ def test_150_device_dual_hap_matter_stress_and_memory_budget(tmp_path: Path) -> 
     rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     delta_mb = (rss_after - rss_before) / divisor
     assert delta_mb < 15.0, f"RSS growth too high: {delta_mb:.2f} MiB"
+
+
+async def test_omni_zero_disk_io_nan_safety_and_options_restart(
+    harness, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify zero event-loop disk I/O, NaN attribute filtering, entity removal, and live enable/disable + restart."""
+    from homeassistant.helpers import area_registry as ar, entity_registry as er
+
+    harness.hass.config.config_dir = str(tmp_path)
+    if getattr(harness.hass, "states", None) is None:
+        harness.hass.states = _FakeStates()
+    harness.add(TransportKind.XIAOMIHUB, [light_info(), plug_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    # Register area and entity metadata in live registries
+    areg = ar.async_get(harness.hass)
+    area = areg.async_get_or_create("客厅")
+    ereg = er.async_get(harness.hass)
+    ereg.async_get_or_create(
+        "light",
+        "unihome",
+        "u_nan_1",
+        suggested_object_id="nan_lamp",
+    )
+    ereg.async_update_entity(
+        "light.nan_lamp",
+        area_id=area.id,
+        labels={"main", "warm"},
+        aliases={"吸顶灯"},
+    )
+    ereg.async_get_or_create(
+        "sensor",
+        "unihome",
+        "u_diag_1",
+        suggested_object_id="diag_hidden",
+        disabled_by="user",
+    )
+
+    harness.hass.states.async_set(
+        "light.nan_lamp",
+        "on",
+        {
+            "friendly_name": "客厅灯",
+            "brightness": 180,
+            "bad_nan": float("nan"),
+            "bad_inf": float("inf"),
+            "mixed_list": [1.0, float("nan"), "ok"],
+        },
+    )
+    harness.hass.states.async_set("sensor.diag_hidden", "12", {"friendly_name": "Disabled"})
+
+    # Guard against any disk reads during build_entity_snapshots()
+    real_read_text = Path.read_text
+
+    def _forbid_storage_read(self: Path, *args, **kwargs):
+        if ".storage" in str(self):
+            raise AssertionError(f"unexpected event-loop disk read: {self}")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _forbid_storage_read)
+
+    snaps = rt.smartcore.build_entity_snapshots()
+    assert len(snaps) == 1
+    snap = snaps[0]
+    assert snap["entity_id"] == "light.nan_lamp"
+    assert snap["area_id"] == area.id
+    assert snap["area_name"] == "客厅"
+    assert snap["room"] == "客厅"
+    assert set(snap["labels"]) == {"main", "warm"}
+    assert snap["platform"] == "unihome"
+    assert snap["aliases"] == ["吸顶灯"]
+    assert "bad_nan" not in snap["attributes"]
+    assert "bad_inf" not in snap["attributes"]
+    assert snap["attributes"]["mixed_list"] == [1.0, "ok"]
+
+    # State update with NaN & entity removal via _on_ha_state_changed
+    rt.smartcore.ensure_active()
+    rt.smartcore.sync_all_to_switchboard("ha")
+    rt.smartcore._on_ha_state_changed(
+        type(
+            "_Ev",
+            (),
+            {
+                "context": None,
+                "data": {
+                    "entity_id": "light.nan_lamp",
+                    "new_state": _FakeState(
+                        "light.nan_lamp",
+                        "off",
+                        {"brightness": 0, "bad_nan": float("nan")},
+                    ),
+                },
+            },
+        )()
+    )
+    dev_json = json.loads(rt.smartcore.switchboard.get_device_json("light.nan_lamp"))
+    assert dev_json["state"] == "off"
+    assert dev_json["room"] == "客厅"
+    assert "bad_nan" not in dev_json["attributes"]
+
+    rt.smartcore._on_ha_state_changed(
+        type("_Ev", (), {"context": None, "data": {"entity_id": "light.nan_lamp", "new_state": None}})()
+    )
+    assert rt.smartcore.switchboard.get_device_json("light.nan_lamp") in (None, "")
+
+    # Live options enable -> disable -> stop/start recovery
+    opts = dict(entry.options)
+    opts["smartcore"] = {"matter": {"enabled": True, "listen_port": 0, "node_label": "Opt Bridge"}}
+    harness.hass.config_entries.async_update_entry(entry, options=opts)
+    await harness.hass.async_block_till_done()
+    assert rt.smartcore.matter.status()["running"] is True
+
+    opts2 = dict(entry.options)
+    opts2["smartcore"] = {"matter": {"enabled": False, "listen_port": 0, "node_label": "Opt Bridge"}}
+    harness.hass.config_entries.async_update_entry(entry, options=opts2)
+    await harness.hass.async_block_till_done()
+    assert rt.smartcore.matter.status()["running"] is False
+
+    await rt.smartcore.async_stop()
+    assert rt.smartcore._stopped is True
+    opts3 = dict(entry.options)
+    opts3["smartcore"] = {"matter": {"enabled": True, "listen_port": 0, "node_label": "Recovered"}}
+    harness.hass.config_entries.async_update_entry(entry, options=opts3)
+    rt.smartcore.start_enabled()
+    await harness.hass.async_block_till_done()
+    assert rt.smartcore._stopped is False
+    assert rt.smartcore.matter.status()["running"] is True
+    await rt.smartcore.async_stop()

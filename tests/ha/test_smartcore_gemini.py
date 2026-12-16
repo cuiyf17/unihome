@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from tests.ha.conftest import DOMAIN, harness, hass, light_info, plug_info, spec_loader  # noqa: F401
+from tests.ha.conftest import harness, hass, light_info, plug_info  # noqa: F401
 from unihome.core.types import TransportKind
 
 

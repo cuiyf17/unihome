@@ -1,20 +1,20 @@
 {
-  "core_version": "0.1.0+adc1d622a0b3",
-  "hap_150_devices_register_ms": 2.132,
-  "matter_150_devices_register_ms": 15.396,
-  "matter_pairing_qr_ms": 0.427,
+  "core_version": "0.1.0+2bc9b67ef6b8",
+  "hap_150_devices_register_ms": 3.292,
+  "matter_150_devices_register_ms": 18.761,
+  "matter_pairing_qr_ms": 0.424,
   "matter_qr_code": "MT:Y.K90AFN00KA0648G00",
-  "omni_150_dispatch_ms": 1.289,
-  "gemini_compact_compression_pct": 88.56,
+  "omni_150_dispatch_ms": 1.226,
+  "gemini_compact_compression_pct": 88.34,
   "gemini_compact_tokens": 2313,
-  "gemini_verbose_tokens": 20213,
-  "gemini_fast_intent_us": 175.4,
+  "gemini_verbose_tokens": 19838,
+  "gemini_fast_intent_us": 216.6,
   "gemini_fast_intent_hit": true,
   "dual_hap_matter_ports": {
-    "hap": 63622,
-    "matter": 65349
+    "hap": 56851,
+    "matter": 59201
   },
-  "rss_before_mb": 17.58,
-  "rss_after_mb": 27.16,
-  "rss_delta_mb": 9.58
+  "rss_before_mb": 17.67,
+  "rss_after_mb": 26.3,
+  "rss_delta_mb": 8.62
 }

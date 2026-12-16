@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import socket
 
-from tests.ha.conftest import harness, hass, light_info, plug_info, spec_loader  # noqa: F401
+from tests.ha.conftest import harness, hass, light_info, plug_info  # noqa: F401
 from unihome.core.types import TransportKind
 
 
@@ -111,3 +111,51 @@ async def test_smartcore_matter_hamh_import_and_conflict_guard(hass, harness, tm
     assert str(ha_cfg / ".storage") in rt.smartcore.matter.status()["storage_path"]
     await rt.smartcore.async_stop()
     assert rt.smartcore.matter.status()["running"] is False
+
+
+async def test_smartcore_matter_discriminator_zero_and_curator_adapter(
+    hass, harness, tmp_path: Path
+) -> None:
+    """Verify discriminator=0 is not coerced to 3840 and curator matter_adapter apply/rollback work."""
+    from custom_components.unihome.ecosystems.curator.engine import CurateOptions
+    from custom_components.unihome.ecosystems.curator.matter_adapter import (
+        async_apply_matter,
+        async_rollback_matter,
+    )
+    from custom_components.unihome.ecosystems.curator.store import CuratorStore
+
+    harness.hass.config.config_dir = str(tmp_path)
+    if getattr(harness.hass, "states", None) is None:
+        harness.hass.states = _FakeStates()
+    harness.hass.states.async_set("light.hall", "on", {"friendly_name": "Hall Light"})
+    harness.add(TransportKind.XIAOMIHUB, [light_info(), plug_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    started = await rt.smartcore.matter.async_start({"listen_port": 0, "discriminator": 0})
+    assert started["ok"] is True
+    assert started["pairing"]["discriminator"] == 0
+    ecm = await rt.smartcore.matter.async_open_commissioning_window(
+        timeout_secs=60, passcode=20202021, discriminator=0
+    )
+    assert ecm["ok"] is True
+    assert ecm["pairing"]["discriminator"] == 0
+    assert rt.smartcore.matter.status(include_qr=False)["pairing"].get("qr_svg") is None
+
+    await rt.smartcore.matter.async_user_stop()
+    assert rt.smartcore.matter.status()["enabled"] is False
+    assert rt.smartcore.matter.status()["pairing"]["discriminator"] == 0
+
+    # Curator matter_adapter apply & rollback must use _config / async_save_config cleanly
+    store = CuratorStore(harness.hass)
+    opts = CurateOptions(target="matter_bridge")
+    applied = await async_apply_matter(harness.hass, opts, store, entry=entry, dry_run=False)
+    assert applied["applied"] is True
+    snaps = await store.async_list_snapshots("matter_bridge")
+    assert len(snaps) == 1
+    full_snap = await store.async_get_snapshot(applied["snapshot_id"])
+    assert full_snap is not None
+    rb = await async_rollback_matter(harness.hass, full_snap, entry=entry)
+    assert rb["ok"] is True
+    await rt.smartcore.async_stop()

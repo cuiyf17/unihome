@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import time
 
-from tests.ha.conftest import DOMAIN, harness, hass, light_info, plug_info, spec_loader  # noqa: F401
+from tests.ha.conftest import harness, hass, light_info, plug_info  # noqa: F401
 from unihome.core.types import TransportKind
 
 
@@ -95,6 +95,11 @@ async def test_smartcore_hap_takeover_and_rollback(hass, harness, tmp_path: Path
     rb = await rt.smartcore.hap.async_rollback(entry_id=hk_eid)
     assert rb["ok"] is True and rb["running"] is False
     assert disabled_calls[-1] == (hk_eid, None)
+
+    # Rollback for missing backup returns ok=False
+    rb_missing = await rt.smartcore.hap.async_rollback(entry_id="nonexistent_eid")
+    assert rb_missing["ok"] is False
+
     await rt.smartcore.async_stop()
     assert not rt.smartcore.is_runtime_running()
 
