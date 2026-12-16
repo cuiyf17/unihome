@@ -7,6 +7,24 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-16
+
+### Added
+
+- **P0/P1 Rust Convergence (`smarthome-core@af1695470b53`)**:
+  - **macOS Native BLE Scanner (`mesh-core/macos-ble`)**: Moved BLE CoreBluetooth frame correlation and parsing into Rust (`NativeMacosBleSource`), removing the runtime dependency on HA `bluetooth` / `habluetooth` / `bleak` / PyObjC.
+  - **Pure-Rust ESPHome API Client (`protocols-core/esphome-api`)**: Added `EspHomeNativeClient` over `EsphomeStreamCodec`, removing runtime imports of `aioesphomeapi`, `bleak_esphome`, and `google.protobuf`.
+  - **Bosch Home Connect Dishwasher Parity**: Added `IntensivZone`, `ExtraDry`, `HygienePlus`, `StartInRelative`, `program-finish-time`, active program, and remote-control/connectivity sensors alongside dynamic `start_program` options.
+  - **Native `switch` Display as `light` & `switch_as_x` Migrator**: Added per-switch `expose_as_light` rendering on `UniHomeLight` and `unihome/migrate_switch_as_x` in-place migration preserving entity IDs and light groups.
+  - **MiWiFi / UPnP IGD WAN Monitor (`protocols-core/upnp-igd`)**: Added `RouterWanCoordinator` (`router_wan`) and `unihome/router_wan_adopt` entity adoption to replace HA `upnp` / `ssdp` for router WAN status and external IP.
+  - **Media-Core Video Convergence (`media-core`)**: Moved RTSP request/response auth, Aqara G2H patch verification, WebRTC ICE/SDP filtering, and camera X25519 key agreement into Rust.
+
+### Fixed
+
+- **`090615.aircondition.*` HVAC Mode Switch `AttributeError` (`UniHomeEntity.info`, Hassbian `#345`)**: Exposed zero-slot `@property def info` on `UniHomeEntity` so `UniHomeClimate._needs_mode_commit_temp` resolves model metadata cleanly.
+- **Linptech `linp.sensor_occupy` Local Push Freeze & `-93` Duration Collision (Hassbian `#345`)**: Added cross-transport `PropDiffCache` invalidation across gateway MQTT, BLE Mesh, and cloud HTTP, bypassed push dedup for presence entities, and relocated BLE virtual property `siid=90` IDs from `10..14` to `20..24` so gateway RSSI no longer collides with `no-one-duration`.
+- **Home Connect `DoorState` Polarity**: Corrected `DOOR_OPEN` state mapping for Home Connect dishwashers.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
