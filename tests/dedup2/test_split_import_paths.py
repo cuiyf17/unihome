@@ -71,7 +71,8 @@ ws_central_ssh_clear ws_central_host_save ws_central_host_clear ws_ecosystems
 ws_ecosystem_action ws_esphome_action ws_sgcc_status ws_sgcc_save ws_sgcc_sync
 ws_haier_probe ws_haier_save ws_customizes_get ws_customizes_search ws_customizes_set
 ws_migration_scan ws_migration_backups ws_migration_backup ws_migration_apply
-ws_migration_restore ws_migration_export ws_migration_delete ws_migration_import COMMANDS
+ws_migration_restore ws_migration_export ws_migration_delete ws_migration_import
+ws_migrate_switch_as_x ws_router_wan_status ws_router_wan_adopt COMMANDS
 async_register_commands
 """.split()
 
@@ -88,7 +89,7 @@ def test_websocket_keeps_old_names_and_registers_every_command():
     for name in WEBSOCKET_NAMES:
         assert hasattr(websocket, name), name
     handlers = [n for n in WEBSOCKET_NAMES if n.startswith("ws_")]
-    assert len(handlers) == 54
+    assert len(handlers) == 57
     own = websocket.COMMANDS[: len(handlers)]
     assert len(set(own)) == len(handlers)
     assert set(own) == {getattr(websocket, n) for n in handlers}

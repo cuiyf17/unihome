@@ -539,9 +539,15 @@ class UniHomeEntity(Entity):
     @property
     def info(self) -> Any:
         """Return live core ``DeviceInfo`` for this entity without adding a per-instance slot."""
+        if "info" in self.__dict__:
+            return self.__dict__["info"]
         hub = getattr(self.rt, "hub", None)
         fn = getattr(hub, "device", None)
         return fn(self.did) if callable(fn) else None
+
+    @info.setter
+    def info(self, value: Any) -> None:
+        self.__dict__["info"] = value
 
     # Optimistic write feedback: (siid, piid) -> (value shown, owner token) while
     # a write is in flight. The state shows the new value at once; the write's own result
