@@ -1922,10 +1922,16 @@ class CloudAccountManager:
             if refresh_ble_dids is None
             else tuple(sorted({str(d).strip() for d in refresh_ble_dids if str(d).strip()}))
         )
-        scope_key = (self._coord.session_epoch, id(self.api), mesh_scope, ble_scope)
+        start_epoch = self._coord.session_epoch
+        scope_key = (start_epoch, id(self.api), mesh_scope, ble_scope)
         existing = self._coord.inflight_inc.get(scope_key)
         if existing is not None and not existing.done():
-            res = await asyncio.shield(existing)
+            try:
+                res = await asyncio.shield(existing)
+            except asyncio.CancelledError:
+                if existing.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
+                    return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+                raise
             return {
                 **res,
                 "added_dids": list(res.get("added_dids") or ()),
@@ -1934,7 +1940,12 @@ class CloudAccountManager:
         task = asyncio.create_task(self._run_incremental_refresh_once(mesh_scope, ble_scope))
         self._coord.inflight_inc[scope_key] = task
         try:
-            res = await asyncio.shield(task)
+            try:
+                res = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
+                    return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+                raise
         finally:
             if self._coord.inflight_inc.get(scope_key) is task:
                 self._coord.inflight_inc.pop(scope_key, None)
@@ -2802,6 +2813,7 @@ class CloudAccountManager:
             except Exception as exc:
                 _LOG.warning("cloud snapshot flush on close failed: %s", type(exc).__name__)
         self._closed = True
+        inflight = list(self._coord.inflight_inc.values())
         self._invalidate_session()
         self._cancel_pending_save()
         if self._renewer is not None:
@@ -2812,6 +2824,11 @@ class CloudAccountManager:
         for mgr, _ in list(self._logins.values()):
             await _close_obj(mgr)
         self._logins.clear()
+        for t in inflight:
+            if not t.done():
+                t.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
         self._syncing.clear()
         self.cert_listeners.clear()
         self.on_oauth_webhook_done = None

@@ -206,7 +206,8 @@ def test_trim_all_caches_retains_event_loop_catalog_and_shipped_customizes() -> 
     assert layered.model_options("fake.model.v1").get("chunk_properties") == 1
     rt_mod._trim_all_caches(SimpleNamespace(trim_caches=lambda: 0))
     assert xg3_catalog.load.cache_info().currsize == 1
-    assert store._shipped.cache_info().currsize == 1
+    assert store._shipped.cache_info().currsize == 0
     assert store._LAYERED is not None
+    assert store.load_customizes().model_options("fake.model.v1").get("chunk_properties") == 1
     store.set_user_customizes({})
     assert sys.version_info >= (3, 11)

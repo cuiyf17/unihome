@@ -27,7 +27,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from unihome.ble.ad import Advertisement, has_relevant_ble_ad, mac_from_int, parse_ad_structures
+from unihome.ble.ad import Advertisement
+from unihome.core.native import get_native_core
 from unihome.net.engine import finish_cleanup, kill_process, validate_host
 from unihome.transports.central_mips.ssh_bridge import (
     CentralSshConfig,
@@ -53,6 +54,10 @@ _HCI_SUBEVT_LE_EXT_ADV_REPORT = 0x0D
 _LEGACY_REPORT_FIXED = 10   # event_type(1)+addr_type(1)+addr(6)+data_len(1)+rssi(1)
 _EXT_REPORT_FIXED = 24      # ...+rssi(1) at +13, data_len(1) at +23
 
+_CORE = get_native_core()
+_PARSE_HCI_LE_ADV_REPORTS = _CORE.parse_hci_le_adv_reports
+_HCI_TAP_DECODER = _CORE.HciTapDecoder
+
 
 def parse_hci_le_adv_reports(
     payload: bytes | bytearray | memoryview,
@@ -62,75 +67,26 @@ def parse_hci_le_adv_reports(
     filter_relevant: bool = True,
 ) -> list[Advertisement]:
     """Decode one HCI LE Meta Event payload (starting at ``subevent``) into Advertisements."""
-    mv = payload if isinstance(payload, memoryview) else memoryview(payload)
-    n = len(mv)
-    if n < 2:
+    raw = payload if type(payload) is bytes else bytes(payload)
+    if len(raw) < 2:
         return []
-    subevent = mv[0]
-    num_reports = mv[1]
-    if num_reports == 0:
-        return []
-    out: list[Advertisement] = []
-
-    if subevent == _HCI_SUBEVT_LE_ADV_REPORT:
-        off = 2
-        for _ in range(num_reports):
-            if off + _LEGACY_REPORT_FIXED > n:
-                break
-            addr_type = mv[off + 1]
-            data_len = mv[off + 8]
-            end = off + _LEGACY_REPORT_FIXED + data_len
-            if end > n:
-                break
-            rssi_byte = mv[off + 9 + data_len]
-            rssi = rssi_byte - 256 if rssi_byte >= 128 else rssi_byte
-            if data_len > 0 and rssi != 127:
-                raw_data = bytes(mv[off + 9 : off + 9 + data_len])
-                if not filter_relevant or has_relevant_ble_ad(raw_data):
-                    mac = mac_from_int(int.from_bytes(mv[off + 2 : off + 8], "little"))
-                    out.append(
-                        parse_ad_structures(
-                            mac,
-                            rssi,
-                            raw_data,
-                            address_type=addr_type & 1,
-                            source_node=source_node,
-                            rx_mono=rx_mono,
-                        )
-                    )
-            off = end
-        return out
-
-    if subevent == _HCI_SUBEVT_LE_EXT_ADV_REPORT:
-        off = 2
-        for _ in range(num_reports):
-            if off + _EXT_REPORT_FIXED > n:
-                break
-            addr_type = mv[off + 2]
-            rssi_byte = mv[off + 13]
-            rssi = rssi_byte - 256 if rssi_byte >= 128 else rssi_byte
-            data_len = mv[off + 23]
-            end = off + _EXT_REPORT_FIXED + data_len
-            if end > n:
-                break
-            if data_len > 0 and rssi != 127:
-                raw_data = bytes(mv[off + 24 : off + 24 + data_len])
-                if not filter_relevant or has_relevant_ble_ad(raw_data):
-                    mac = mac_from_int(int.from_bytes(mv[off + 3 : off + 9], "little"))
-                    out.append(
-                        parse_ad_structures(
-                            mac,
-                            rssi,
-                            raw_data,
-                            address_type=addr_type & 1,
-                            source_node=source_node,
-                            rx_mono=rx_mono,
-                        )
-                    )
-            off = end
-        return out
-
-    return out
+    return [
+        Advertisement(
+            mac=mac,
+            rssi=rssi,
+            address_type=atype,
+            name=name,
+            service_data=svc,
+            manufacturer_data=mfr,
+            mesh_messages=mesh_msgs,
+            mesh_beacons=mesh_bcns,
+            source_node=source_node,
+            rx_mono=rx_mono,
+        )
+        for mac, rssi, atype, name, svc, mfr, mesh_msgs, mesh_bcns in _PARSE_HCI_LE_ADV_REPORTS(
+            raw, filter_relevant
+        )
+    ]
 
 
 class TapFrameReader:
@@ -1377,7 +1333,8 @@ class RouterBleProxyClient:
             self.connected = True
             self.last_error = ""
             self.last_heartbeat_ts = time.monotonic()
-            reader = TapFrameReader()
+            decoder = _HCI_TAP_DECODER()
+            hb_tail = b""
             while not self._stop_ev.is_set():
                 try:
                     chunk = await asyncio.wait_for(stdout.read(4096), timeout=_HEARTBEAT_TIMEOUT_S)
@@ -1386,17 +1343,28 @@ class RouterBleProxyClient:
                 if not chunk:
                     raise ConnectionError(self._err_tail.strip() or "ssh stream EOF")
                 now = time.monotonic()
-                prev_hb = reader.heartbeats
-                frames = reader.feed(chunk)
-                if frames or reader.heartbeats != prev_hb:
+                adv_tuples = decoder.feed_adv_reports(chunk, True)
+                hb_window = hb_tail + chunk if hb_tail else chunk
+                hb_tail = hb_window[-3:]
+                if adv_tuples or b"UH\x00\x00" in hb_window:
                     self.last_heartbeat_ts = now
-                for payload in frames:
-                    advs = parse_hci_le_adv_reports(payload, source_node=self.proxy_id, rx_mono=now)
-                    for adv in advs:
-                        self.adv_count += 1
-                        self.last_adv_ts = now
-                        self.last_rssi = adv.rssi
-                        self._on_adv(adv, self.proxy_id)
+                for mac, rssi, atype, name, svc, mfr, mesh_msgs, mesh_bcns in adv_tuples:
+                    adv = Advertisement(
+                        mac=mac,
+                        rssi=rssi,
+                        address_type=atype,
+                        name=name,
+                        service_data=svc,
+                        manufacturer_data=mfr,
+                        mesh_messages=mesh_msgs,
+                        mesh_beacons=mesh_bcns,
+                        source_node=self.proxy_id,
+                        rx_mono=now,
+                    )
+                    self.adv_count += 1
+                    self.last_adv_ts = now
+                    self.last_rssi = rssi
+                    self._on_adv(adv, self.proxy_id)
         finally:
             self.connected = False
             await self._kill_proc()

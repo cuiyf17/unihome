@@ -684,8 +684,8 @@ class MiioLanTransport(Transport):
 
         self._apply_read_hints(dev, None)
         if (
-            miio2miot._data.cache_info().currsize > 0
-            and customizes_store._shipped.cache_info().currsize > 0
+            (miio2miot._use_rodata() or miio2miot._data.cache_info().currsize > 0)
+            and (customizes_store._use_rodata() or customizes_store._shipped.cache_info().currsize > 0)
         ):
             mm, opts = self._resolve_model_bundle(dev.info.model)
             self._apply_mm_rules(dev, mm, self._shared_mm_rules)
@@ -718,8 +718,8 @@ class MiioLanTransport(Transport):
         for dev in list(self._devs.values()):
             if dev.info.model:
                 if (
-                    miio2miot._data.cache_info().currsize > 0
-                    and customizes_store._shipped.cache_info().currsize > 0
+                    (miio2miot._use_rodata() or miio2miot._data.cache_info().currsize > 0)
+                    and (customizes_store._use_rodata() or customizes_store._shipped.cache_info().currsize > 0)
                 ):
                     mm, opts = self._resolve_model_bundle(dev.info.model)
                 else:

@@ -7,12 +7,13 @@ from dataclasses import dataclass
 import functools
 import hashlib
 import hmac
-import json
 import os
 import struct
 from typing import Any
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from unihome.net import jsonwire as _jsonwire
 
 UHOME_PORT = 56800
 FRAME_MAGIC = b"\xaa\x55"
@@ -123,7 +124,7 @@ def pack_frame(
 ) -> bytes:
     """Encode a framed uHome packet: header + optional encrypted body + CRC16."""
     raw = (
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _jsonwire.dumps_bytes(payload, ensure_ascii=False)
         if isinstance(payload, dict)
         else payload
     )
@@ -186,8 +187,8 @@ def unpack_frame(
 def decode_json_payload(frame: UHomeFrame) -> dict[str, Any]:
     """Parse JSON body from a decoded :class:`UHomeFrame`."""
     try:
-        obj = json.loads(frame.payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        obj = _jsonwire.loads(frame.payload)
+    except ValueError as err:
         raise HaierProtocolError(f"invalid frame JSON: {err}") from err
     if not isinstance(obj, dict):
         raise HaierProtocolError("frame JSON must be an object")

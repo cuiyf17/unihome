@@ -140,7 +140,7 @@ async def _collect_miio_lan_devices(raw_devs: Iterable[DeviceInfo]) -> tuple[lis
     if any(d.model and ".router." not in d.model.lower() for d in cands):
         from unihome.core.customizes import miio2miot
 
-        if miio2miot._data.cache_info().currsize == 0:
+        if not miio2miot._use_rodata() and miio2miot._data.cache_info().currsize == 0:
             await asyncio.to_thread(miio2miot._data)
     fresh = _miio_lan_candidates(cands, already_filtered=True)
     subs = _miio_lan_subdevices(raw_all, fresh) if fresh else []
@@ -805,6 +805,8 @@ class Stack:
         unavailable: FactoryUnavailable | None = None
         for topts in instances:
             key = _instance_key(kind, topts)
+            if kind is TransportKind.ESPHOME_MESH and self.ble is not None:
+                topts = {**topts, "adapter": self.ble}
             providers = self._central_providers(topts) if kind is TransportKind.CENTRAL_MIPS else self.providers
             prio = topts.pop("priority", None) if kind is TransportKind.GATEWAY_ROOT else None
             ctx = BuildContext(kind, self.bus, topts, providers, devices)
@@ -1037,6 +1039,12 @@ class Stack:
                         self.mesh_pool = getattr(t, "pool", None)
                     if self.ble is None:
                         self.ble = getattr(t, "adapter", None)
+                    elif getattr(t, "adapter", None) is not self.ble:
+                        if callable(getattr(t, "set_adapter", None)):
+                            t.set_adapter(self.ble)
+                        elif hasattr(t, "pool"):
+                            t.adapter = self.ble
+                            t.pool.adapter = self.ble
                 if self.router is not None:
                     prio = self.instance_priority.get(id(t))
                     if prio is None:
@@ -1173,6 +1181,18 @@ async def _build_platforms_async(stack: Stack) -> list[Any]:
     try:
         mod = importlib.import_module("unihome.platforms")
         registry = stack.parts.platform_registry or await asyncio.to_thread(mod.default_registry)
+        want_names = [
+            pname
+            for pname, pcfg in popts.items()
+            if isinstance(pcfg, Mapping) and pcfg.get("enabled") is not False and pname in registry
+        ]
+        if want_names:
+            def _materialize_platforms() -> None:
+                for pname in want_names:
+                    with contextlib.suppress(Exception):
+                        registry.get(pname)
+
+            await asyncio.to_thread(_materialize_platforms)
         rep = mod.build_platform_transports(registry, popts, stack.bus, stack.providers)
     except ImportError as exc:
         stack.warnings.append(f"platforms not installed: {exc}")
@@ -1209,6 +1229,17 @@ async def build_stack(options: Mapping[str, Any] | None, bus: EventBus,
         preload_extra.append("unihome.platforms")
     await stack._preload_modules(extra=preload_extra)
 
+    ble_opts = dict(opts["ble"])
+    if ble_opts.get("enabled", True):
+        try:
+            stack.ble = (parts.ble_factory or _ble_default)(bus, providers, ble_opts)
+            if ble_opts.get("local_radio"):
+                stack.ble_source = (parts.ble_source_factory or _ble_source_default)(stack.ble)
+                if stack.ble_source is None:
+                    stack.warnings.append("local_radio requested but bleak is not installed")
+        except ImportError as exc:
+            stack.warnings.append(f"BLE module not installed: {exc}")
+
     stack.transports = await stack._build_all(only_new=False)
     stack.transports.extend(await _build_platforms_async(stack))
     _link_gateway_peers(stack.transports)
@@ -1224,22 +1255,15 @@ async def build_stack(options: Mapping[str, Any] | None, bus: EventBus,
     except ImportError as exc:
         raise RuntimeError(f"core/router modules are not installed: {exc}") from None
 
-    ble_opts = dict(opts["ble"])
-    if ble_opts.get("enabled", True):
-        try:
-            stack.ble = (parts.ble_factory or _ble_default)(bus, providers, ble_opts)
-            for t in stack.transports:
-                if t.kind is TransportKind.ESPHOME_MESH and hasattr(t, "pool"):
-                    stack.mesh_pool = t.pool
-                    if getattr(t, "adapter", None) is not stack.ble:
-                        t.adapter = stack.ble
-                        t.pool.adapter = stack.ble
-                        if hasattr(t, "_sync_mesh_to_adapter"):
-                            t._sync_mesh_to_adapter()
-            if ble_opts.get("local_radio"):
-                stack.ble_source = (parts.ble_source_factory or _ble_source_default)(stack.ble)
-                if stack.ble_source is None:
-                    stack.warnings.append("local_radio requested but bleak is not installed")
-        except ImportError as exc:
-            stack.warnings.append(f"BLE module not installed: {exc}")
+    for t in stack.transports:
+        if t.kind is TransportKind.ESPHOME_MESH and hasattr(t, "pool"):
+            stack.mesh_pool = t.pool
+            if stack.ble is not None and getattr(t, "adapter", None) is not stack.ble:
+                if callable(getattr(t, "set_adapter", None)):
+                    t.set_adapter(stack.ble)
+                else:
+                    t.adapter = stack.ble
+                    t.pool.adapter = stack.ble
+                    if hasattr(t, "_sync_mesh_to_adapter"):
+                        t._sync_mesh_to_adapter()
     return stack

@@ -7,7 +7,6 @@ import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import hmac
-import json
 import os
 import socket
 import struct
@@ -16,6 +15,7 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from unihome.core.native import get_native_core
+from unihome.net import jsonwire as _jsonwire
 from unihome.platforms._lan_common import (
     build_discovery_targets,
     norm_mac_compact,
@@ -101,14 +101,15 @@ async def read_tcp_frame(
 
 def encode_json_command(payload: Mapping[str, Any]) -> bytes:
     """Serialize a TP-Link JSON command dict without extra whitespace."""
-    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    obj = payload if isinstance(payload, dict) else dict(payload)
+    return _jsonwire.dumps_bytes(obj)
 
 
 def decode_json_response(raw: bytes) -> dict[str, Any]:
     """Decode UTF-8 JSON bytes into a dictionary, raising :class:`TpLinkProtocolError` on error."""
     try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        obj = _jsonwire.loads(raw)
+    except ValueError as exc:
         raise TpLinkProtocolError(f"invalid TP-Link JSON payload: {exc}") from exc
     if not isinstance(obj, dict):
         raise TpLinkProtocolError(f"expected JSON object, got {type(obj).__name__}")

@@ -176,9 +176,9 @@ def _customizes(spec: Any, model: str) -> dict[str, Any] | None:
 async def _async_customizes(hass: Any, spec: Any, model: str) -> dict[str, Any] | None:
     if spec is None or not model:
         return None
-    from unihome.core.customizes.store import _shipped
+    from unihome.core.customizes.store import _shipped, _use_rodata
 
-    if _shipped.cache_info().currsize == 0:
+    if not _use_rodata() and _shipped.cache_info().currsize == 0:
         return await _util.run_blocking(hass, _customizes, spec, model)
     return _customizes(spec, model)
 

@@ -1154,10 +1154,11 @@ class MqttBridge:
             and from_push
             and pv.code == 0
             and (isinstance(pv.value, (bool, int, float, str)) or pv.value is None)
+            and not self._prop_diff.check_and_update_py(
+                pv.key.did, pv.key.siid, pv.key.piid, pv.value
+            )
         ):
-            val_repr = f"{type(pv.value).__name__}:{pv.value!r}"
-            if not self._prop_diff.check_and_update(pv.key.did, pv.key.siid, pv.key.piid, val_repr):
-                return
+            return
         self.bus.publish(PROP, pv)
 
     def _touch(self, did: str) -> None:

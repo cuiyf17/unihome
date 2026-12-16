@@ -33,12 +33,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_native_core_v2_rev_exports_and_no_tokio() -> None:
     native = get_native_core()
-    assert str(native.SMARTHOME_CORE_REV).startswith("d78bd7a")
+    assert str(native.SMARTHOME_CORE_REV).startswith("a58049d")
     for sym in (
         "EsphomeStreamCodec",
         "MqttStreamDecoder",
         "PropDiffCache",
         "RouteLatencyTable",
+        "HciTapDecoder",
+        "MeshPduCodec",
+        "LinkFrameDecoder",
+        "link_encode_frame",
+        "parse_ble_ad_ltv",
+        "parse_hci_le_adv_reports",
         "mips_pack",
         "mips_unpack",
     ):

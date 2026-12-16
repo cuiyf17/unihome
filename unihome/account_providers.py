@@ -232,10 +232,29 @@ def _is_self_signed_ca_pem(pem_bytes: bytes) -> bool:
         return False
 
 
-async def fetch_peer_ca(host: str, port: int, bundle: Any, timeout: float = 5.0) -> bytes:
-    """PEM of the hub's root CA (when sent) or leaf cert for TOFU pinning."""
+def _select_peer_ca(chain_ders: list[bytes]) -> bytes:
     from unihome.transports.central_mips.certs import is_ca_cert
 
+    chain_pems = [ssl.DER_cert_to_PEM_cert(der).encode("ascii") for der in chain_ders]
+    all_pem = b"".join(chain_pems)
+    known_root = mijia_root_from(all_pem)
+    if known_root:
+        return known_root
+    if getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0):
+        known_ca = mijia_ca_bundle_from(all_pem)
+        if known_ca:
+            return known_ca
+    for pem_b in chain_pems:
+        if _is_self_signed_ca_pem(pem_b):
+            return pem_b
+    for pem_b in chain_pems:
+        if not is_ca_cert(pem_b):
+            return pem_b
+    return chain_pems[0]
+
+
+async def fetch_peer_ca(host: str, port: int, bundle: Any, timeout: float = 5.0) -> bytes:
+    """PEM of the hub's root CA (when sent) or leaf cert for TOFU pinning."""
     ctx = await asyncio.to_thread(_client_ctx_for_fetch, bundle)
     async with asyncio.timeout(timeout):
         _r, w = await asyncio.open_connection(host, port, ssl=ctx)
@@ -245,27 +264,11 @@ async def fetch_peer_ca(host: str, port: int, bundle: Any, timeout: float = 5.0)
         chain = chain_fn() if callable(chain_fn) else None
         if chain:
             enc_der = getattr(ssl, "ENCODING_DER", 2)
-            chain_pems = [
-                ssl.DER_cert_to_PEM_cert(
-                    c if isinstance(c, bytes) else c.public_bytes(enc_der)
-                ).encode("ascii")
+            chain_ders = [
+                c if isinstance(c, bytes) else c.public_bytes(enc_der)
                 for c in chain
             ]
-            all_pem = b"".join(chain_pems)
-            known_root = mijia_root_from(all_pem)
-            if known_root:
-                return known_root
-            if getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0):
-                known_ca = mijia_ca_bundle_from(all_pem)
-                if known_ca:
-                    return known_ca
-            for pem_b in chain_pems:
-                if _is_self_signed_ca_pem(pem_b):
-                    return pem_b
-            for pem_b in chain_pems:
-                if not is_ca_cert(pem_b):
-                    return pem_b
-            return chain_pems[0]
+            return await asyncio.to_thread(_select_peer_ca, chain_ders)
         der = sslobj.getpeercert(binary_form=True)
     finally:
         w.close()

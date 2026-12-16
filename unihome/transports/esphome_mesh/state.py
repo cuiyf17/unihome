@@ -1066,11 +1066,23 @@ class MeshStateStore:
         if mprev is not None and not mprev.done():
             with contextlib.suppress(BaseException):
                 await mprev
+        need_lexists_check = False
         with self._lock:
-            if self._seq_corrupted or (self.path is not None and not self._loaded and os.path.lexists(self.path)):
+            if self._seq_corrupted:
                 return
-            need_seq = self._has_pending_seq_write_locked(fsync=fsync)
-            need_meta = bool(self.meta_path is not None and self._meta_dirty)
+            if self.path is not None and not self._loaded:
+                need_lexists_check = True
+            else:
+                need_seq = self._has_pending_seq_write_locked(fsync=fsync)
+                need_meta = bool(self.meta_path is not None and self._meta_dirty)
+        if need_lexists_check:
+            if self.path is not None and await asyncio.to_thread(os.path.lexists, self.path):
+                return
+            with self._lock:
+                if self._seq_corrupted:
+                    return
+                need_seq = self._has_pending_seq_write_locked(fsync=fsync)
+                need_meta = bool(self.meta_path is not None and self._meta_dirty)
         if need_seq:
             await asyncio.to_thread(self.save_seq, fsync=fsync)
         if need_meta:
@@ -1179,6 +1191,7 @@ class MeshStateStore:
                     meta_payload, _ = self._build_meta_snapshot_locked()
                     self._last_meta_raw = _serialize_payload(meta_payload)
                     self._meta_dirty = False
+                self._loaded = True
                 return
 
             assert doc is not None

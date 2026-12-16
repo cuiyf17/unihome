@@ -137,6 +137,57 @@ class SpecStore:
         raw = self._eng.get_customizes_globs_bytes()
         return _fast_loads(raw) if raw is not None else None
 
+    def customizes_known_models(self) -> list[str]:
+        raw = self._eng.get_customizes_known_models_bytes()
+        if raw is None:
+            return []
+        doc = _fast_loads(raw)
+        return [str(x) for x in doc] if isinstance(doc, list) else []
+
+    def xg3_lookup(self, key: str, *, is_int: bool = False) -> tuple[int, int, list[Any]] | None:
+        if not key:
+            return None
+        hit = self._eng.lookup_xg3(key, is_int)
+        if hit is None:
+            return None
+        pidx, midx, raw = hit
+        doc = _fast_loads(raw)
+        return (int(pidx), int(midx), doc) if isinstance(doc, list) else None
+
+    def xg3_profile(self, prof_idx: int) -> list[Any] | None:
+        raw = self._eng.get_xg3_profile_bytes(int(prof_idx))
+        if raw is None:
+            return None
+        doc = _fast_loads(raw)
+        return doc if isinstance(doc, list) else None
+
+    def xg3_default(self, kind: str) -> tuple[int, list[Any]] | None:
+        if not kind:
+            return None
+        hit = self._eng.get_xg3_default(kind)
+        if hit is None:
+            return None
+        pidx, raw = hit
+        doc = _fast_loads(raw)
+        return (int(pidx), doc) if isinstance(doc, list) else None
+
+    def xg3_models(self, kind: str | None = None) -> list[Any]:
+        raw = self._eng.get_xg3_models_bytes(kind)
+        if raw is None:
+            return []
+        doc = _fast_loads(raw)
+        return doc if isinstance(doc, list) else []
+
+    def xg3_meta(self) -> dict[str, Any]:
+        raw = self._eng.get_xg3_meta_bytes()
+        if raw is None:
+            return {}
+        doc = _fast_loads(raw)
+        return doc if isinstance(doc, dict) else {}
+
+    def xg3_count(self) -> int:
+        return int(self._eng.get_xg3_count())
+
     def manifest(self) -> dict[str, Any]:
         raw = self._eng.get_manifest_bytes()
         return _fast_loads(raw) if raw is not None else {}

@@ -257,7 +257,13 @@ export async function handleAction({ fn, ds, panel, WS }) {
     if (d.exclude !== undefined) rule.exclude_properties = split(d.exclude);
     if (d.sensors !== undefined) rule.sensor_properties = split(d.sensors);
     if (d.switches !== undefined) rule.switch_properties = split(d.switches);
-    if (d.extra && d.extra.trim()) Object.assign(rule, JSON.parse(d.extra));
+    if (d.extra && d.extra.trim()) {
+      const parsed = JSON.parse(d.extra);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("extra must be a JSON object");
+      }
+      Object.assign(rule, parsed);
+    }
     for (const k of ["exclude_properties", "sensor_properties", "switch_properties"]) {
       if (Array.isArray(rule[k]) && !rule[k].length) delete rule[k];
     }

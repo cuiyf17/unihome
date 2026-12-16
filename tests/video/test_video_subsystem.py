@@ -1066,10 +1066,12 @@ def test_panel_summary_probes_custom_rtsp_port(monkeypatch):
     assert row["rtsp_open"] is True
 
 
-def test_xg3_catalog_is_loaded_lifecycle():
+def test_xg3_catalog_is_loaded_lifecycle(monkeypatch):
     from unihome.transports.gateway_root.converters import catalog as xg3_catalog
 
     xg3_catalog.clear_cache()
+    assert xg3_catalog.is_loaded() is True
+    monkeypatch.setattr(xg3_catalog, "_use_rodata", lambda: False)
     assert xg3_catalog.is_loaded() is False
     cat = xg3_catalog.load()
     assert xg3_catalog.is_loaded() is True

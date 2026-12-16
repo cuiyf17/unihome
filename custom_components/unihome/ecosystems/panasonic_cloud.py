@@ -245,7 +245,7 @@ def panasonic_manager(hass: HomeAssistant, entry: Any) -> PanasonicAccountManage
     managers = hass.data.setdefault(DOMAIN, {}).setdefault("_panasonic_managers", {})
     eid = str(getattr(entry, "entry_id", DOMAIN) or DOMAIN)
     mgr = managers.get(eid)
-    if mgr is None:
+    if mgr is None or mgr.entry is not entry:
         mgr = PanasonicAccountManager(hass, entry)
         managers[eid] = mgr
     return mgr

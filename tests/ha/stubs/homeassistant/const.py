@@ -23,6 +23,7 @@ STATE_OFF = "off"
 STATE_ON = "on"
 STATE_UNKNOWN = "unknown"
 STATE_UNAVAILABLE = "unavailable"
+EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
 
 
 class EntityCategory(StrEnum):

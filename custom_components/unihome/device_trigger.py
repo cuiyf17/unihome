@@ -360,5 +360,17 @@ async def async_attach_trigger(
     except ImportError:
         async_dispatcher_connect = None
     if callable(async_dispatcher_connect):
-        return async_dispatcher_connect(hass, f"{DOMAIN}_push_{did}", on_push)
+        unsub_disp = async_dispatcher_connect(hass, f"{DOMAIN}_push_{did}", on_push)
+        reg = getattr(rt, "register_trigger_did", None)
+        if not callable(reg):
+            return unsub_disp
+        unreg_did = reg(did)
+
+        def _unsub() -> None:
+            try:
+                unsub_disp()
+            finally:
+                unreg_did()
+
+        return _unsub
     return rt.subscribe(did, on_push)

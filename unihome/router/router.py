@@ -376,27 +376,33 @@ class TransportRouter:
         for bt in bg_tasks:
             bt.cancel()
         try:
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            if read_tasks:
-                await asyncio.gather(*read_tasks, return_exceptions=True)
-            if bg_tasks:
-                await asyncio.gather(*bg_tasks, return_exceptions=True)
+            try:
+                if pending:
+                    async with asyncio.timeout(1.5):
+                        await asyncio.gather(*pending, return_exceptions=True)
+            except TimeoutError:
+                _LOG.warning("router pending batch flush timed out during stop")
+            try:
+                if read_tasks:
+                    await asyncio.gather(*read_tasks, return_exceptions=True)
+                if bg_tasks:
+                    await asyncio.gather(*bg_tasks, return_exceptions=True)
+            finally:
+                for gs in self._guards.values():
+                    for g in gs.values():
+                        if g.handle is not None:
+                            g.handle.cancel()
+                            g.handle = None
+                self._guards.clear()
+                self._confirmed.clear()
+                self._order_cache.clear()
+                self._did_gen.clear()
+                self._unsub()
         finally:
-            for gs in self._guards.values():
-                for g in gs.values():
-                    if g.handle is not None:
-                        g.handle.cancel()
-                        g.handle = None
-            self._guards.clear()
-            self._confirmed.clear()
-            self._order_cache.clear()
-            self._did_gen.clear()
-            self._unsub()
-        res = await asyncio.gather(*(t.stop() for t in self._transports), return_exceptions=True)
-        for t, r in zip(self._transports, res, strict=False):
-            if isinstance(r, BaseException):
-                _LOG.warning("transport %s failed to stop: %s", self.name_of(t), type(r).__name__)
+            res = await asyncio.gather(*(t.stop() for t in self._transports), return_exceptions=True)
+            for t, r in zip(self._transports, res, strict=False):
+                if isinstance(r, BaseException):
+                    _LOG.warning("transport %s failed to stop: %s", self.name_of(t), type(r).__name__)
 
     def forget_device(self, did: str) -> None:
         """Drop all per-device state, caches, guards, and pending timers/tasks for ``did``."""

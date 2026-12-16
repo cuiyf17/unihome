@@ -548,25 +548,44 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         with contextlib.suppress(ImportError):
             importlib.import_module("aioesphomeapi")
     try:
-        from unihome.core.customizes.store import load_customizes
-        load_customizes()
+        from unihome.core.spec_store import get_spec_store
+
+        spec_store = get_spec_store()
+        if spec_store.available:
+            spec_store.stats()
+    except Exception:
+        pass
+    try:
+        from unihome.core.customizes.store import _use_rodata as _cust_use_rodata, load_customizes
+
+        if not _cust_use_rodata():
+            load_customizes()
     except Exception:
         pass
     if miio_on:
         try:
-            from unihome.core.customizes.miio2miot import for_model
-            for_model("_preload_")
+            from unihome.core.customizes.miio2miot import _use_rodata as _miio_use_rodata, for_model
+
+            if not _miio_use_rodata():
+                for_model("_preload_")
         except Exception:
             pass
     try:
-        from unihome.core.customizes.product_names import load_product_names
-        load_product_names()
+        from unihome.core.customizes.product_names import (
+            _use_rodata_product_names,
+            load_product_names,
+        )
+
+        if not _use_rodata_product_names():
+            load_product_names()
     except Exception:
         pass
     if gw_on:
         try:
-            from unihome.transports.gateway_root.converters.catalog import load as load_xg3_catalog
-            load_xg3_catalog()
+            from unihome.transports.gateway_root.converters import catalog as xg3_catalog
+
+            if not xg3_catalog._use_rodata():
+                xg3_catalog.load()
         except Exception:
             pass
     try:

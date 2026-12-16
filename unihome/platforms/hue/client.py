@@ -7,12 +7,13 @@ from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass, field
 import inspect
-import json
 import ssl
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+
+from unihome.net import jsonwire as _jsonwire
 
 from unihome.platforms._lan_common import (
     cached_insecure_ssl_context,
@@ -177,8 +178,8 @@ class HueBridgeClient:
             if not raw:
                 return resp.status, None
             try:
-                return resp.status, json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return resp.status, _jsonwire.loads(raw)
+            except ValueError as exc:
                 if allow_404:
                     return resp.status, None
                 raise P.HueProtocolError(f"invalid JSON from Hue Bridge: {exc}") from exc
@@ -310,8 +311,8 @@ class HueBridgeClient:
                 if not raw_json:
                     return
                 try:
-                    parsed = json.loads(raw_json)
-                except json.JSONDecodeError:
+                    parsed = _jsonwire.loads(raw_json)
+                except ValueError:
                     return
                 events = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else None)
                 if events and cb is not None:

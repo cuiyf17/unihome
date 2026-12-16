@@ -1432,9 +1432,9 @@ class EntityManager:
 
     async def _raw_descriptions(self, did: str) -> list[Any]:
         if getattr(self.rt.hub, "overrides", None) is None:
-            from unihome.core.customizes.store import _shipped
+            from unihome.core.customizes.store import _shipped, _use_rodata
 
-            if _shipped.cache_info().currsize == 0:
+            if not _use_rodata() and _shipped.cache_info().currsize == 0:
                 exec_job = getattr(self.rt.hass, "async_add_executor_job", None)
                 if callable(exec_job):
                     await exec_job(_shipped)

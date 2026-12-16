@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Any
 
 from . import protocol_core as _pc
 
+_MESH_PDU_CODEC = getattr(_pc._NATIVE, "MeshPduCodec", None)
+
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
@@ -288,7 +290,12 @@ def encrypt_network_pdu(
     _k2: tuple[int, bytes, bytes] | None = None,
     _priv_enc: Any = None,
     _ccm: dict[int, AESCCM] | None = None,
+    _pdu_codec: Any = None,
 ) -> bytes:
+    if _pdu_codec is not None:
+        return _pdu_codec.encrypt_network_pdu(
+            ctl, ttl, seq, src, dst, transport_pdu, is_proxy_config, iv_index
+        )
     nid, enc, priv = _k2 if _k2 is not None else k2(net_key)
     ctl_ttl = (0x80 if ctl else 0) | (ttl & 0x7F)
     seq24 = seq & 0xFFFFFF
@@ -330,9 +337,13 @@ def decrypt_network_pdu(
     _k2: tuple[int, bytes, bytes] | None = None,
     _priv_enc: Any = None,
     _ccm: dict[int, AESCCM] | None = None,
+    _pdu_codec: Any = None,
 ) -> NetworkPdu | None:
     if len(pdu) < 14:
         return None
+    if _pdu_codec is not None:
+        hit = _pdu_codec.decrypt_network_pdu(pdu, is_proxy_config, iv_index)
+        return NetworkPdu(*hit) if hit is not None else None
     nid, enc, priv = _k2 if _k2 is not None else k2(net_key)
     if pdu[0] & 0x7F != nid:
         return None
@@ -400,7 +411,12 @@ def encrypt_access(
     access: bytes,
     aszmic: int = 0,
     _ccm: AESCCM | None = None,
+    _pdu_codec: Any = None,
 ) -> bytes:
+    if _pdu_codec is not None:
+        return _pdu_codec.encrypt_access(
+            iv_index, seq, src, dst, access, aszmic, key if dev else None
+        )
     aead = _ccm if _ccm is not None else _get_ccm(key, 8 if aszmic else 4)
     return aead.encrypt(_access_nonce(dev, aszmic, seq, src, dst, iv_index), access, b"")
 
@@ -416,10 +432,15 @@ def decrypt_access(
     enc: bytes,
     aszmic: int = 0,
     _ccm: AESCCM | None = None,
+    _pdu_codec: Any = None,
 ) -> bytes | None:
     tag = 8 if aszmic else 4
     if len(enc) < tag + 1:
         return None
+    if _pdu_codec is not None:
+        return _pdu_codec.decrypt_access(
+            iv_index, seq, src, dst, enc, aszmic, key if dev else None
+        )
     aead = _ccm if _ccm is not None else _get_ccm(key, tag)
     try:
         return aead.decrypt(_access_nonce(dev, aszmic, seq, src, dst, iv_index), enc, b"")
@@ -474,6 +495,7 @@ def build_access_pdus(
     _priv_enc: Any = None,
     _net_ccm: dict[int, AESCCM] | None = None,
     _app_ccm: dict[int, AESCCM] | None = None,
+    _pdu_codec: Any = None,
 ) -> tuple[list[bytes], int]:
     """Encrypt an Access PDU into unsegmented or segmented Network PDUs.
 
@@ -503,6 +525,7 @@ def build_access_pdus(
         access=access,
         aszmic=aszmic,
         _ccm=access_ccm,
+        _pdu_codec=_pdu_codec,
     )
     if dev:
         akf_aid = 0x00
@@ -523,6 +546,7 @@ def build_access_pdus(
             _k2=_k2,
             _priv_enc=_priv_enc,
             _ccm=_net_ccm,
+            _pdu_codec=_pdu_codec,
         )
         return [pdu], 1
 
@@ -549,6 +573,7 @@ def build_access_pdus(
                 _k2=_k2,
                 _priv_enc=_priv_enc,
                 _ccm=_net_ccm,
+                _pdu_codec=_pdu_codec,
             )
         )
     return pdus, len(segs)
@@ -630,6 +655,7 @@ def build_segment_ack_pdu(
     _k2: tuple[int, bytes, bytes] | None = None,
     _priv_enc: Any = None,
     _net_ccm: dict[int, AESCCM] | None = None,
+    _pdu_codec: Any = None,
 ) -> bytes:
     """Build an encrypted SIG Mesh Lower Transport Segment Acknowledgment Network PDU (`CTL=1`)."""
     if not (1 <= src <= 0x7FFF) or not (1 <= dst <= 0x7FFF):
@@ -649,6 +675,7 @@ def build_segment_ack_pdu(
         _k2=_k2,
         _priv_enc=_priv_enc,
         _ccm=_net_ccm,
+        _pdu_codec=_pdu_codec,
     )
 
 
@@ -985,6 +1012,7 @@ class MeshDecoder:
         "_net_dedup",
         "_net_k2",
         "_next_seq_cb",
+        "_pdu_codec",
         "_pending_seg_acks",
         "_priv_enc",
         "_raw_pdu_dedup",
@@ -1027,20 +1055,39 @@ class MeshDecoder:
         self.controller_addr = int(controller_addr or own_address or 0)
         self._next_seq_cb = next_seq
         self._ack_indications = ack_indications
-        self.network_id = k3(net_key)
-        self.identity_key = identity_key(net_key)
-        self.aid = k4(app_key)
-        self._beacon_key = beacon_key(net_key)
-        self._net_k2 = k2(net_key)
-        self._priv_enc = _RustEcbEncryptor(self._net_k2[2])
-        self._net_ccm = {
-            4: AESCCM(self._net_k2[1], tag_length=4),
-            8: AESCCM(self._net_k2[1], tag_length=8),
-        }
-        self._app_ccm = {
-            4: AESCCM(app_key, tag_length=4),
-            8: AESCCM(app_key, tag_length=8),
-        }
+        self._pdu_codec = (
+            _MESH_PDU_CODEC(net_key, app_key, iv_index, own_address or 1)
+            if _MESH_PDU_CODEC is not None
+            else None
+        )
+        if self._pdu_codec is not None:
+            self.network_id = self._pdu_codec.network_id
+            self.identity_key = identity_key(net_key)
+            self.aid = self._pdu_codec.aid
+            self._beacon_key = self._pdu_codec.beacon_key
+            self._net_k2 = (
+                self._pdu_codec.nid,
+                self._pdu_codec.enc_key,
+                self._pdu_codec.priv_key,
+            )
+            self._priv_enc = None
+            self._net_ccm = None
+            self._app_ccm = None
+        else:
+            self.network_id = k3(net_key)
+            self.identity_key = identity_key(net_key)
+            self.aid = k4(app_key)
+            self._beacon_key = beacon_key(net_key)
+            self._net_k2 = k2(net_key)
+            self._priv_enc = _RustEcbEncryptor(self._net_k2[2])
+            self._net_ccm = {
+                4: AESCCM(self._net_k2[1], tag_length=4),
+                8: AESCCM(self._net_k2[1], tag_length=8),
+            }
+            self._app_ccm = {
+                4: AESCCM(app_key, tag_length=4),
+                8: AESCCM(app_key, tag_length=8),
+            }
         self._replay: dict[int, tuple[int, int, int]] = {}
         self._net_dedup: dict[tuple[int, int, int, bytes], None] = {}
         self._raw_pdu_dedup: dict[bytes, tuple[int, int]] = {}
@@ -1179,6 +1226,7 @@ class MeshDecoder:
                     _k2=self._net_k2,
                     _priv_enc=self._priv_enc,
                     _net_ccm=self._net_ccm,
+                    _pdu_codec=self._pdu_codec,
                 )
                 if ack_pdu:
                     self._pending_seg_acks.append(ack_pdu)
@@ -1243,6 +1291,7 @@ class MeshDecoder:
             _priv_enc=self._priv_enc,
             _net_ccm=self._net_ccm,
             _app_ccm=self._app_ccm,
+            _pdu_codec=self._pdu_codec,
         )
         if len(pdus) > 1 and 1 <= dst <= 0x7FFF:
             now = time.monotonic()
@@ -1276,6 +1325,7 @@ class MeshDecoder:
             _k2=self._net_k2,
             _priv_enc=self._priv_enc,
             _ccm=self._net_ccm,
+            _pdu_codec=self._pdu_codec,
         )
         if n is None:
             self.stats["undecryptable"] += 1
@@ -1378,6 +1428,7 @@ class MeshDecoder:
                     _k2=self._net_k2,
                     _priv_enc=self._priv_enc,
                     _net_ccm=self._net_ccm,
+                    _pdu_codec=self._pdu_codec,
                 )
                 if ack_pdu:
                     self._pending_seg_acks.append(ack_pdu)
@@ -1401,11 +1452,24 @@ class MeshDecoder:
         key = self.app_key if akf else self.device_keys.get(src)
         if key is None:
             return []
-        tag = 8 if aszmic else 4
-        ccm = self._app_ccm[tag] if akf else _get_ccm(key, tag)
-        access = decrypt_access(
-            key, dev=not akf, iv_index=iv, seq=seq, src=src, dst=dst, enc=enc, aszmic=aszmic, _ccm=ccm
-        )
+        if self._pdu_codec is not None:
+            access = decrypt_access(
+                key,
+                dev=not akf,
+                iv_index=iv,
+                seq=seq,
+                src=src,
+                dst=dst,
+                enc=enc,
+                aszmic=aszmic,
+                _pdu_codec=self._pdu_codec,
+            )
+        else:
+            tag = 8 if aszmic else 4
+            ccm = self._app_ccm[tag] if akf else _get_ccm(key, tag)
+            access = decrypt_access(
+                key, dev=not akf, iv_index=iv, seq=seq, src=src, dst=dst, enc=enc, aszmic=aszmic, _ccm=ccm
+            )
         if access is None:
             self.stats["undecryptable"] += 1
             return []

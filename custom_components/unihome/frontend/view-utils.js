@@ -534,8 +534,11 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
   const wantAudio = opts.audio === true || muted === false;
   const retryCount = Number(opts._retryCount || 0);
   const timeoutMs = retryCount > 0 ? 20000 : 25000;
+  let rec = null;
+  const emit = (state, msg = "") => { if (rec ? !rec.closed : !pre.closed) onState?.(state, msg); };
+  try {
   const pc = new RTCPeerConnection(rtcCfg);
-  const rec = {
+  rec = {
     key,
     panel,
     entityId,
@@ -560,7 +563,6 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     markLive: null,
   };
   _ACTIVE_RTC.set(key, rec);
-  const emit = (state, msg = "") => { if (!rec.closed) onState?.(state, msg); };
   const tryAutoRetry = () => {
     if (retryCount >= 1 || rec.closed || rec.isLive) return false;
     const curEl = getVideoEl();
@@ -660,9 +662,8 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     }
   };
 
-  try {
-    emit("connecting");
-    const offer = await pc.createOffer();
+  emit("connecting");
+  const offer = await pc.createOffer();
     if (rec.closed) return;
     await pc.setLocalDescription(offer);
     if (rec.closed) return;

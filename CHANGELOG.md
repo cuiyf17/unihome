@@ -5,6 +5,28 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [Unreleased]
+
+### Added
+
+- **Zero-Tokio `smarthome-core@a58049d` Wave 4 Accelerators**:
+  - `parse_ble_ad_ltv`, `parse_hci_le_adv_reports`, and `HciTapDecoder` (`mesh-core/hci-tap`) wired into `unihome/ble/ad.py` and `unihome/ble/router_ssh_proxy.py`.
+  - `MeshPduCodec` (`mesh-core/mesh-pdu`) with pre-expanded hardware AES ciphers wired into `MeshDecoder`, `encrypt_network_pdu`, `decrypt_network_pdu`, `encrypt_access`, and `decrypt_access`.
+  - `link_encode_frame` and `LinkFrameDecoder` (`protocols-core/wire-link`) wired into `unihome/transports/xiaomihub/link/codec.py`.
+  - Single-buffer `MqttStreamDecoder::feed_bytes_with_opts` (zero `raw_remaining` copy on PUBLISH) and `PropDiffCache.check_and_update_py` FNV-1a 64-bit scalar hash wired across `central_mips`, `gateway_root`, and `cloud_mqtt`.
+  - Indexed `xg3_devices.json.gz` and `miot_customizes` into UHCB compile-time `.rodata` with bounded LRU lookups and zero-clone `_LayeredCustomizes`.
+
+### Fixed & Improved
+
+- **P0 Shutdown, Frontend & BLE Mesh Lifecycle**:
+  - Registered `EVENT_HOMEASSISTANT_STOP` runtime shutdown in `__init__.py` and serialized idempotent `UniHomeRuntime.async_stop()` cancelling background tasks immediately after `supervisor.stop()`.
+  - Cancelled in-flight cloud `inflight_inc` & `_bindkey` tasks on close/cancellation and bounded `Router.stop()` pending flush wait with guaranteed transport stops.
+  - Constructed `stack.ble` before `stack._build_all()` and added `set_adapter()` on `EspHomeMeshTransport` & `EspHomeProxyPool` cleanly unsubscribing prior adapter listeners.
+  - Fixed `unihome-panel.js` entity cache/diff/hass guards, `view-utils.js` `RTCPeerConnection` error handling, and `customizes-view.js` JSON object validation.
+- **P1 Event-Loop Hygiene, Trigger Gating & Protocol Throughput**:
+  - Offloaded peer CA checks, platform import materialization, and `integration_version()` off the event loop; eliminated sync `lexists`/`exists` checks in `esphome_mesh` flush & `go2rtc`; set `_loaded = True` on missing mesh sequence file; checked entry match in `panasonic_manager()` and cleaned manager buckets on unload.
+  - Gated `async_dispatcher_send` push signals on active device triggers (`_trigger_dids`), bounded `mesh_self_heal._last_beacon_ts` & `last_seen`, added `hub.forget_device()`, and switched Tuya/TP-Link/Haier/Yeelight/Aqara/Hue codecs to `unihome.net.jsonwire`.
+
 ## [0.5.2] - 2026-12-16
 
 ### Added

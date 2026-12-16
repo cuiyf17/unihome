@@ -545,6 +545,7 @@ class UniHomeRuntime:
         self.excluded: set[str] = set()          # dids dropped by the import filters
         self.started = time.time()
         self._listeners: dict[str, tuple[DeviceCb, ...]] = {}
+        self._trigger_dids: dict[str, int] = {}
         self._ent_listeners: dict[str, list[Any]] = {}
         self._ent_prop_idx: dict[str, tuple[dict[tuple[int, int], tuple[Any, ...]], tuple[Any, ...]]] = {}
         self._enable_refresh_handles: dict[str, asyncio.TimerHandle] = {}
@@ -583,6 +584,9 @@ class UniHomeRuntime:
         self._devices_rev: int = 1
         self._ai: Any = _AI_UNSET
         self._stopped = False
+        self._stop_done = False
+        self._stop_lock = asyncio.Lock()
+        self._stop_task: asyncio.Task[None] | None = None
         self._started_at: float = time.monotonic()
         self._local_ready_ev: asyncio.Event | None = None
         self._initial_sync_done = False
@@ -910,7 +914,13 @@ class UniHomeRuntime:
         if router is None or getattr(self, "hass", None) is None:
             self._seeds_loaded = True
             return
-        t = self.hass.async_create_task(self._run_seed_load())
+        bg = getattr(getattr(self, "entry", None), "async_create_background_task", None)
+        if callable(bg):
+            t = bg(self.hass, self._run_seed_load(), "unihome_seed_load")
+        elif callable(hbg := getattr(self.hass, "async_create_background_task", None)):
+            t = hbg(self._run_seed_load(), name="unihome_seed_load")
+        else:
+            t = self.hass.async_create_task(self._run_seed_load())
         self._seed_load_task = t
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
@@ -943,9 +953,13 @@ class UniHomeRuntime:
 
     def _allow_product_names_io(self) -> bool:
         """Never open ``product_names.json.gz`` synchronously on HA's event loop."""
-        from unihome.core.customizes.product_names import is_product_names_cached, load_product_names
+        from unihome.core.customizes.product_names import (
+            _use_rodata_product_names,
+            is_product_names_cached,
+            load_product_names,
+        )
 
-        if is_product_names_cached():
+        if is_product_names_cached() or _use_rodata_product_names():
             return True
         hass = getattr(self, "hass", None)
         if hass is not None and callable(getattr(hass, "async_add_executor_job", None)):
@@ -954,22 +968,15 @@ class UniHomeRuntime:
             except RuntimeError:
                 return True
             task = getattr(self, "_product_names_preload_task", None)
-            create_task = getattr(hass, "async_create_task", None)
-            if (task is None or task.done()) and not getattr(self, "_stopped", False) and callable(create_task):
+            if (task is None or task.done()) and not getattr(self, "_stopped", False):
                 async def _preload() -> None:
                     try:
                         await _util.run_blocking(hass, load_product_names)
                     finally:
                         self._product_names_preload_task = None
 
-                t = create_task(_preload())
+                t = self._spawn(_preload(), background=True, name="unihome_product_names_preload")
                 self._product_names_preload_task = t
-                tasks = getattr(self, "_tasks", None)
-                if isinstance(tasks, set):
-                    tasks.add(t)
-                    add_done = getattr(t, "add_done_callback", None)
-                    if callable(add_done):
-                        add_done(tasks.discard)
             return False
         return True
 
@@ -1022,9 +1029,11 @@ class UniHomeRuntime:
             from homeassistant.helpers import aiohttp_client
             from homeassistant.helpers.storage import Store
             from unihome.core.customizes.product_names import (
+                _use_rodata_product_names,
                 async_fetch_product_names,
                 is_queryable_miot_model,
                 load_product_names,
+                product_name as _rodata_pname,
             )
 
             if getattr(self, "_product_names", None) is None:
@@ -1043,15 +1052,23 @@ class UniHomeRuntime:
                     pass
                 self._product_names_loaded = True
 
-            zh_map, _en_map = await _util.run_blocking(self.hass, load_product_names)
-            missing = sorted({
+            cands = sorted({
                 str(d.model).strip()
                 for d in self.hub.devices.values()
                 if getattr(d, "model", None)
                 and is_queryable_miot_model(d.model)
-                and str(d.model).strip() not in zh_map
                 and str(d.model).strip() not in self._product_names
             })
+            if not cands:
+                return
+            if _use_rodata_product_names():
+                def _missing_rodata() -> list[str]:
+                    return [m for m in cands if not _rodata_pname(m, lang="zh", allow_io=True)]
+
+                missing = await _util.run_blocking(self.hass, _missing_rodata)
+            else:
+                zh_map, _en_map = await _util.run_blocking(self.hass, load_product_names)
+                missing = [m for m in cands if m not in zh_map]
             if not missing:
                 return
             session = aiohttp_client.async_get_clientsession(self.hass)
@@ -2203,12 +2220,39 @@ class UniHomeRuntime:
             return False
 
     async def async_stop(self) -> None:
+        if getattr(self, "_stop_done", False):
+            return
+        running = getattr(self, "_stop_task", None)
+        me = asyncio.current_task()
+        if running is not None and not running.done() and running is not me:
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(running)
+            return
+        lock = getattr(self, "_stop_lock", None)
+        if lock is None:
+            lock = self._stop_lock = asyncio.Lock()
+        async with lock:
+            if getattr(self, "_stop_done", False):
+                return
+            self._stop_task = me
+            try:
+                await self._async_stop_impl()
+                self._stop_done = True
+            finally:
+                if getattr(self, "_stop_task", None) is me:
+                    self._stop_task = None
+
+    async def _async_stop_impl(self) -> None:
         self._stopped = True
         local_ev = getattr(self, "_local_ready_ev", None)
         if local_ev is not None:
             local_ev.set()
         self.supervisor.stop()
         self.supervisor.issues.clear_all()
+        me = asyncio.current_task()
+        early_tasks = [t for t in tuple(self._tasks) if t is not me and not t.done()]
+        for t in early_tasks:
+            t.cancel()
         if self.account is not None:
             self.account.on_auth_error = None
             self.account.on_auth_ok = None
@@ -2311,6 +2355,9 @@ class UniHomeRuntime:
         if trim_h is not None:
             trim_h.cancel()
             self._post_trim_handle = None
+        healer = getattr(self, "_mesh_self_healer", None)
+        if healer is not None and callable(getattr(healer, "async_close", None)):
+            await _bounded_stop("mesh self healer", healer.async_close, min(3.0, stop_timeout))
         if getattr(self, "light_groups", None) is not None:
             await _bounded_stop("light group manager", self.light_groups.async_stop)
         if self.attached_video is not None:
@@ -2340,17 +2387,6 @@ class UniHomeRuntime:
                 "router BLE proxy manager",
                 lambda: self._router_ble.stop(restore_router=False),
             )
-        me = asyncio.current_task()
-        tasks = [t for t in tuple(self._tasks) if t is not me and not t.done()]
-        for t in tasks:
-            t.cancel()
-        if tasks:
-            try:
-                async with asyncio.timeout(3.0):
-                    await asyncio.gather(*tasks, return_exceptions=True)
-            except TimeoutError:
-                _LOG.warning("runtime background tasks did not finish within 3.0s")
-        self._tasks.clear()
         self._seed_load_task = None
         mgr = getattr(self, "manager", None)
         trim_mgr = getattr(mgr, "trim_caches", None)
@@ -2360,6 +2396,9 @@ class UniHomeRuntime:
         heavy_read_at = getattr(self, "_heavy_read_at", None)
         if heavy_read_at is not None:
             heavy_read_at.clear()
+        last_seen = getattr(self, "last_seen", None)
+        if last_seen is not None:
+            last_seen.clear()
         for cache_attr in ("_dev_reg_sig", "_active_product_names", "_known_catalog_models", "_ble_checked_unknown_macs"):
             cache_obj = getattr(self, cache_attr, None)
             if cache_obj is not None:
@@ -2373,13 +2412,39 @@ class UniHomeRuntime:
             close = getattr(self.account, "async_close", None)
             if callable(close):
                 await _bounded_stop("cloud account", close, stop_timeout)
+            rem_tasks = [t for t in dict.fromkeys((*early_tasks, *tuple(self._tasks))) if t is not me and not t.done()]
+            for t in rem_tasks:
+                t.cancel()
+            if rem_tasks:
+                try:
+                    async with asyncio.timeout(3.0):
+                        await asyncio.gather(*rem_tasks, return_exceptions=True)
+                except TimeoutError:
+                    _LOG.warning("runtime background tasks did not finish within 3.0s")
+            self._tasks.clear()
 
-    def _spawn(self, coro: Any) -> asyncio.Task[Any] | None:
+    def _spawn(
+        self,
+        coro: Any,
+        *,
+        background: bool = True,
+        name: str | None = None,
+    ) -> asyncio.Task[Any] | None:
         if getattr(self, "_stopped", False):
             if asyncio.iscoroutine(coro):
                 coro.close()
             return None
-        t = self.hass.async_create_task(coro)
+        t: asyncio.Task[Any] | None = None
+        if background:
+            entry_bg = getattr(getattr(self, "entry", None), "async_create_background_task", None)
+            if callable(entry_bg):
+                t = entry_bg(self.hass, coro, name or "unihome_bg")
+            else:
+                hass_bg = getattr(self.hass, "async_create_background_task", None)
+                if callable(hass_bg):
+                    t = hass_bg(coro, name=name or "unihome_bg")
+        if t is None:
+            t = self.hass.async_create_task(coro)
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
         return t
@@ -3103,7 +3168,7 @@ class UniHomeRuntime:
         from unihome.transports.gateway_root.converters import catalog as xg3_catalog
         from .core.proximity_room import predict_nearest_room_for_mac
 
-        cat = xg3_catalog.load() if xg3_catalog.is_loaded() else None
+        xg3_ready = xg3_catalog.is_loaded()
         rble = getattr(self, "router_ble", None)
         rble_ids = rble.proxy_ids() if rble is not None and callable(getattr(rble, "proxy_ids", None)) else set()
         rble_label_fn = getattr(rble, "label_for", None) if rble is not None else None
@@ -3124,8 +3189,8 @@ class UniHomeRuntime:
                     pass
             pdid = int(raw.get("pdid") or 0)
             model = str(getattr(known_info, "model", "") or "") if known_info is not None else ""
-            if not model and pdid and cat is not None:
-                hit = cat.lookup(pdid)
+            if not model and pdid and xg3_ready:
+                hit = xg3_catalog.lookup(pdid)
                 if hit is not None:
                     model = str(getattr(hit[1], "model", "") or "")
             name = (str(getattr(known_info, "name", "") or "") if known_info is not None else "") or (
@@ -3877,6 +3942,9 @@ class UniHomeRuntime:
         forget = getattr(getattr(self.stack, "router", None), "forget_device", None)
         if callable(forget):
             forget(did)
+        forget_hub = getattr(getattr(self, "hub", None), "forget_device", None)
+        if callable(forget_hub):
+            forget_hub(did, keep_device=True)
         dev_reg_sig = getattr(self, "_dev_reg_sig", None)
         if dev_reg_sig is not None:
             dev_reg_sig.pop(did, None)
@@ -4118,6 +4186,10 @@ class UniHomeRuntime:
             self._poll_backoff.pop(did, None)
         self.supervisor.reads.note_push(did)
         self.last_seen[did] = time.time()
+        if len(self.last_seen) > 4096:
+            devs = self.hub.devices
+            for stale in [k for k in self.last_seen if k not in devs]:
+                self.last_seen.pop(stale, None)
         # call_soon: the core Hub may be subscribed after us; let it store first
         pprops = self._pending_props
         if pprops is None:
@@ -4168,6 +4240,10 @@ class UniHomeRuntime:
             return
         self.supervisor.reads.note_push(did)
         self.last_seen[did] = time.time()
+        if len(self.last_seen) > 4096:
+            devs = self.hub.devices
+            for stale in [k for k in self.last_seen if k not in devs]:
+                self.last_seen.pop(stale, None)
         self._notify(did, "event", ev)
 
     @callback
@@ -4273,6 +4349,25 @@ class UniHomeRuntime:
                         self._spawn(self._async_warm_product_names())
         self._notify(info.did, "device", None)
 
+    def register_trigger_did(self, did: str) -> Callable[[], None]:
+        """Track a device id with an active HA device trigger so push dispatch skips idle devices."""
+        d = self._trigger_dids
+        d[did] = d.get(did, 0) + 1
+        removed = False
+
+        def _unreg() -> None:
+            nonlocal removed
+            if removed:
+                return
+            removed = True
+            cur = d.get(did, 0)
+            if cur <= 1:
+                d.pop(did, None)
+            else:
+                d[did] = cur - 1
+
+        return _unreg
+
     def subscribe(self, did: str, cb: DeviceCb) -> Callable[[], None]:
         self._listeners[did] = (*self._listeners.get(did, ()), cb)
         return _DidUnsub(self._listeners, did, cb)
@@ -4357,7 +4452,13 @@ class UniHomeRuntime:
                         cb("prop", pair)
                     except Exception:
                         _LOG.exception("entity update failed for %s", did)
-        if self.hass is not None and not getattr(self.hass, "is_stopping", False):
+        trigger_dids = getattr(self, "_trigger_dids", None)
+        if (
+            trigger_dids
+            and did in trigger_dids
+            and self.hass is not None
+            and not getattr(self.hass, "is_stopping", False)
+        ):
             sig = f"{DOMAIN}_push_{did}"
             for pair in pair_list:
                 with contextlib.suppress(Exception):
@@ -4421,8 +4522,11 @@ class UniHomeRuntime:
                     cb(kind, payload)
                 except Exception:
                     _LOG.exception("entity update failed for %s", did)
+        trigger_dids = getattr(self, "_trigger_dids", None)
         if (
             kind in ("event", "prop")
+            and trigger_dids
+            and did in trigger_dids
             and self.hass is not None
             and not getattr(self.hass, "is_stopping", False)
         ):

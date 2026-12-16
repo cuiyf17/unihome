@@ -17,7 +17,10 @@ from functools import lru_cache
 
 from unihome.core.native import get_native_core
 
-_HAS_RELEVANT_BLE_AD = get_native_core().has_relevant_ble_ad
+_CORE = get_native_core()
+_HAS_RELEVANT_BLE_AD = _CORE.has_relevant_ble_ad
+_PARSE_BLE_AD_LTV = _CORE.parse_ble_ad_ltv
+_DECODE_ESPHOME_RAW_ADVS = _CORE.decode_esphome_raw_advs
 
 AD_SERVICE_DATA_16 = 0x16
 AD_UUID16_INCOMPLETE = 0x02
@@ -99,42 +102,21 @@ def parse_ad_structures(
     source_node: str = "",
     rx_mono: float = 0.0,
 ) -> Advertisement:
-    """Parse LTV structures. Stops silently at the first malformed structure."""
-    adv = Advertisement(
+    """Parse LTV structures via Rust ``unihome_core.parse_ble_ad_ltv``."""
+    raw_b = raw if type(raw) is bytes else bytes(raw)
+    name, svc, mfr, mesh_msgs, mesh_bcns, _ = _PARSE_BLE_AD_LTV(raw_b)
+    return Advertisement(
         mac=mac if mac.isupper() else mac.upper(),
         rssi=int(rssi),
         address_type=address_type,
+        name=name,
+        service_data=svc,
+        manufacturer_data=mfr,
+        mesh_messages=mesh_msgs,
+        mesh_beacons=mesh_bcns,
         source_node=source_node,
         rx_mono=rx_mono,
     )
-    pos, n = 0, len(raw)
-    while pos < n:
-        ln = raw[pos]
-        pos += 1
-        end = pos + ln
-        if ln == 0 or end > n:
-            break
-        t = raw[pos]
-        vpos = pos + 1
-        vlen = ln - 1
-        pos = end
-        if t == 0x01:
-            continue
-        if t == AD_SERVICE_DATA_16:
-            if vlen >= 2:
-                adv.service_data[raw[vpos] | (raw[vpos + 1] << 8)] = bytes(raw[vpos + 2:end])
-        elif t == AD_MANUFACTURER_DATA:
-            if vlen >= 2:
-                adv.manufacturer_data[raw[vpos] | (raw[vpos + 1] << 8)] = bytes(raw[vpos + 2:end])
-        elif t == AD_MESH_MESSAGE:
-            if vlen >= 14:
-                adv.mesh_messages.append(bytes(raw[vpos:end]))
-        elif t == AD_MESH_BEACON:
-            if vlen >= 2:
-                adv.mesh_beacons.append(bytes(raw[vpos:end]))
-        elif t in (AD_COMPLETE_NAME, AD_SHORT_NAME) and not adv.name and vlen > 0:
-            adv.name = bytes(raw[vpos:end]).decode("utf-8", "replace").strip("\x00 ")
-    return adv
 
 
 def parse_relevant_ad_structures(
@@ -147,67 +129,20 @@ def parse_relevant_ad_structures(
     rx_mono: float = 0.0,
 ) -> Advertisement | None:
     """Single-pass LTV parser returning ``None`` unless MiBeacon, BTHome, SwitchBot, or SIG Mesh AD data is present."""
-    service_data: dict[int, bytes] = {}
-    manufacturer_data: dict[int, bytes] = {}
-    mesh_messages: list[bytes] = []
-    mesh_beacons: list[bytes] = []
-    relevant = False
-    name_slice: tuple[int, int] | None = None
-    pos, n = 0, len(raw)
-    if n >= 3 and raw[0] == 2 and raw[1] == 0x01:
-        pos = 3
-    while pos < n:
-        ln = raw[pos]
-        pos += 1
-        end = pos + ln
-        if ln == 0 or end > n:
-            break
-        t = raw[pos]
-        vpos = pos + 1
-        vlen = ln - 1
-        pos = end
-        if t == 0x01:
-            continue
-        if t == AD_SERVICE_DATA_16:
-            if vlen >= 2:
-                u16 = raw[vpos] | (raw[vpos + 1] << 8)
-                if u16 in _RELEVANT_SVC_UUID16:
-                    relevant = True
-                service_data[u16] = bytes(raw[vpos + 2:end])
-        elif t == AD_MANUFACTURER_DATA:
-            if vlen >= 2:
-                cid = raw[vpos] | (raw[vpos + 1] << 8)
-                if cid == MFR_SWITCHBOT:
-                    relevant = True
-                manufacturer_data[cid] = bytes(raw[vpos + 2:end])
-        elif t == AD_MESH_MESSAGE:
-            relevant = True
-            if vlen >= 14:
-                mesh_messages.append(bytes(raw[vpos:end]))
-        elif t == AD_MESH_BEACON:
-            relevant = True
-            if vlen >= 2:
-                mesh_beacons.append(bytes(raw[vpos:end]))
-        elif t in (AD_UUID16_INCOMPLETE, AD_UUID16_COMPLETE):
-            for idx in range(vpos, end - 1, 2):
-                if (raw[idx] | (raw[idx + 1] << 8)) in _RELEVANT_LIST_UUID16:
-                    relevant = True
-                    break
-        elif t in (AD_COMPLETE_NAME, AD_SHORT_NAME) and name_slice is None and vlen > 0:
-            name_slice = (vpos, end)
-    if not relevant:
+    raw_b = raw if type(raw) is bytes else bytes(raw)
+    if not _HAS_RELEVANT_BLE_AD(raw_b):
         return None
+    name, svc, mfr, mesh_msgs, mesh_bcns, _ = _PARSE_BLE_AD_LTV(raw_b)
     mac_str = mac_from_int(mac) if isinstance(mac, int) else (mac if mac.isupper() else mac.upper())
-    name = bytes(raw[name_slice[0]:name_slice[1]]).decode("utf-8", "replace").strip("\x00 ") if name_slice else ""
     return Advertisement(
         mac=mac_str,
         rssi=int(rssi),
         address_type=address_type,
         name=name,
-        service_data=service_data,
-        manufacturer_data=manufacturer_data,
-        mesh_messages=mesh_messages,
-        mesh_beacons=mesh_beacons,
+        service_data=svc,
+        manufacturer_data=mfr,
+        mesh_messages=mesh_msgs,
+        mesh_beacons=mesh_bcns,
         source_node=source_node,
         rx_mono=rx_mono,
     )
@@ -396,18 +331,20 @@ def parse_esphome_message(
     """Decode an ESPHome advertisement message payload. Bad input returns ``[]``."""
     try:
         if msg_type == ESPHOME_MSG_LE_RAW_ADVS:
-            out = []
-            for num, wt, val in iter_fields(payload):
-                if num == 1 and wt == 2:
-                    adv = _parse_raw_adv(
-                        bytes(val),
-                        source_node=source_node,
-                        rx_mono=rx_mono,
-                        relevant_only=relevant_only,
-                    )
-                    if adv is not None:
-                        out.append(adv)
-            return out
+            raw_payload = payload if type(payload) is bytes else bytes(payload)
+            return [
+                parse_ad_structures(
+                    mac_from_int(addr),
+                    rssi,
+                    raw_bytes,
+                    atype,
+                    source_node=source_node,
+                    rx_mono=rx_mono,
+                )
+                for addr, rssi, atype, raw_bytes in _DECODE_ESPHOME_RAW_ADVS(
+                    raw_payload, relevant_only
+                )
+            ]
         if msg_type == ESPHOME_MSG_LE_ADV:
             adv = _parse_legacy_adv(
                 payload,

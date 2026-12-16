@@ -1390,10 +1390,10 @@ class CentralMipsTransport(Transport):
                     kmap.pop(next(iter(kmap)), None)
                 kmap[(n.siid, n.iid)] = time.monotonic()
                 val = n.body["value"]
-                if isinstance(val, (bool, int, float, str)) or val is None:
-                    val_repr = f"{type(val).__name__}:{val!r}"
-                    if not self._prop_diff.check_and_update(n.did, n.siid, n.iid, val_repr):
-                        continue
+                if (isinstance(val, (bool, int, float, str)) or val is None) and not self._prop_diff.check_and_update_py(
+                    n.did, n.siid, n.iid, val
+                ):
+                    continue
                 self.bus.publish(B.PROP, PropValue(key=PropKey(n.did, n.siid, n.iid),
                                                    value=val, source=self.kind))
             else:

@@ -53,6 +53,8 @@ _FLEX_ENABLED_VAL_RE = re.compile(r"^(?:on|open|enable|enabled|1|true)$", re.I)
 _DEFAULT_POWER_PROP_RE = re.compile(r"^(?:default|default[-_]?power[-_]?on[-_]?state)$")
 _NEG_CACHE_TTL_S = 3600.0
 _MAC_COOLDOWN_S = 60.0
+_BEACON_TS_TTL_S = 86400.0
+_BEACON_TS_MAX = 256
 _MAC_COOLDOWN_SCHEDULE_S = (60.0, 120.0, 300.0, 900.0, 1800.0)
 _MAX_GATT_RETRIES = 5
 _RECENT_OFFLINE_WINDOW_S = 900.0
@@ -542,6 +544,17 @@ class MeshResetSelfHealer:
             return False
         wait_s = self._mac_cooldown_wait_s(mac) or _MAC_COOLDOWN_S
         return (now - ts) < wait_s
+
+    def _prune_beacon_ts(self, now: float | None = None) -> None:
+        if not self._last_beacon_ts:
+            return
+        cur = time.time() if now is None else float(now)
+        cutoff = cur - _BEACON_TS_TTL_S
+        for m in [m for m, ts in self._last_beacon_ts.items() if ts < cutoff]:
+            self._last_beacon_ts.pop(m, None)
+        while len(self._last_beacon_ts) > _BEACON_TS_MAX:
+            oldest = min(self._last_beacon_ts, key=lambda k: self._last_beacon_ts[k])
+            self._last_beacon_ts.pop(oldest, None)
 
     def _record_mac_attempt(self, mac: str, now: float) -> None:
         self._mac_cooldown[mac] = now
@@ -2241,6 +2254,7 @@ class MeshResetSelfHealer:
                                     prev_ts = self._last_beacon_ts.get(cmac, -1.0)
                                     if float(cand_ts) > prev_ts:
                                         self._last_beacon_ts[cmac] = float(cand_ts)
+                                        self._prune_beacon_ts(float(cand_ts))
                                         if prev_ts >= 0.0:
                                             self._mac_gatt_attempts.pop(cmac, None)
                                 if cmac not in self._pending_reset_macs or cmac not in self._snapshots:

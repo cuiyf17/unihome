@@ -453,6 +453,12 @@ class CloudAccount:
                     snap.warnings.append(
                         f"ble bindkeys partial ({completed}/{len(tasks)} fetched within {budget:.1f}s budget)"
                     )
+                except BaseException:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
 
         if self.want_central_cert:
             if self.api.style != "oauth":

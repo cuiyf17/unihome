@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
@@ -193,17 +194,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         async def _preload_event_loop_caches() -> None:
             def _warm() -> None:
                 with contextlib.suppress(Exception):
+                    from .runtime import integration_version
+
+                    integration_version()
+                with contextlib.suppress(Exception):
+                    from unihome.core.spec_store import get_spec_store
+
+                    store = get_spec_store()
+                    if store.available:
+                        store.stats()
+                with contextlib.suppress(Exception):
                     from unihome.transports.gateway_root.converters import catalog as xg3_catalog
 
-                    xg3_catalog.load()
-                with contextlib.suppress(Exception):
-                    from unihome.ble import catalog as ble_catalog
+                    if not xg3_catalog._use_rodata():
+                        xg3_catalog.load()
+                        from unihome.ble import catalog as ble_catalog
 
-                    ble_catalog._ble_eid_table()
+                        ble_catalog._ble_eid_table()
                 with contextlib.suppress(Exception):
-                    from unihome.core.customizes.store import load_customizes
+                    from unihome.core.customizes.store import _use_rodata, load_customizes
 
-                    load_customizes()
+                    if not _use_rodata():
+                        load_customizes()
 
             exec_job = getattr(hass, "async_add_executor_job", None)
             if callable(exec_job):
@@ -294,6 +306,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
 
         await async_register_panel(hass)
         rt.schedule_post_setup_trim(delay_s=5.0)
+        ha_bus = getattr(hass, "bus", None)
+        listen_once = getattr(ha_bus, "async_listen_once", None)
+        if callable(listen_once):
+            async def _async_on_ha_stop(_event: Any = None) -> None:
+                if getattr(entry, "runtime_data", None) is rt:
+                    await _async_stop_runtime(hass, rt)
+
+            entry.async_on_unload(listen_once(EVENT_HOMEASSISTANT_STOP, _async_on_ha_stop))
         entry.async_on_unload(entry.add_update_listener(_async_options_updated))
         return True
     except BaseException:
@@ -502,6 +522,19 @@ async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry)
         await hass.config_entries.async_reload(entry.entry_id)
 
 
+async def _async_stop_runtime(hass: HomeAssistant, rt: Any) -> None:
+    """Detach bridges, stop AI manager, and stop runtime cleanly."""
+    from .bridges import xiaoai as xiaoai_bridge
+
+    with contextlib.suppress(Exception):
+        await xiaoai_bridge.async_detach(hass, rt)
+    ai = _attached_ai(rt)
+    if ai is not None:
+        with contextlib.suppress(Exception):
+            await ai.async_stop()
+    await rt.async_stop()
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> bool:
     from .const import AI_PLATFORM, AI_STT_PLATFORM, AI_TASK_PLATFORM, AI_TTS_PLATFORM
 
@@ -523,14 +556,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> 
         return False
     rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
     if rt is not None:
-        from .bridges import xiaoai as xiaoai_bridge
-
-        await xiaoai_bridge.async_detach(hass, rt)
-        ai = _attached_ai(rt)
-        if ai is not None:
-            await ai.async_stop()
-        await rt.async_stop()
+        await _async_stop_runtime(hass, rt)
         entry.runtime_data = None
+    eid = str(getattr(entry, "entry_id", "") or "")
+    if eid:
+        dom = hass.data.get(DOMAIN)
+        if isinstance(dom, dict):
+            for bucket in ("_haier_managers", "_haier_account", "_panasonic_managers", "_panasonic_account"):
+                bmap = dom.get(bucket)
+                if isinstance(bmap, dict):
+                    bmap.pop(eid, None)
     if not any(
         getattr(e, "runtime_data", None) is not None
         for e in hass.config_entries.async_entries(DOMAIN)

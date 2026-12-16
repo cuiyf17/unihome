@@ -456,6 +456,22 @@ class EspHomeMeshTransport(Transport):
         ]
         self.adapter.set_mesh(self.decoder, nodes)
 
+    def set_adapter(self, adapter: BleAdapter) -> None:
+        """Re-bind transport and proxy pool to *adapter* without leaking old listeners."""
+        if self.adapter is adapter and self.pool.adapter is adapter:
+            if self._unsub_mesh_learn is None:
+                self._unsub_mesh_learn = self.adapter.add_mesh_listener(self._learn_from_message)
+            self._sync_mesh_to_adapter()
+            return
+        if self._unsub_mesh_learn is not None:
+            with contextlib.suppress(Exception):
+                self._unsub_mesh_learn()
+            self._unsub_mesh_learn = None
+        self.adapter = adapter
+        self.pool.set_adapter(adapter)
+        self._unsub_mesh_learn = self.adapter.add_mesh_listener(self._learn_from_message)
+        self._sync_mesh_to_adapter()
+
     def _record_last_tx(self, did: str, ts_mono: float, bearer: str) -> None:
         if did in self._last_tx_meta:
             self._last_tx_meta.move_to_end(did)

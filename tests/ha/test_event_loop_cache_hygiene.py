@@ -24,12 +24,13 @@ def test_trim_all_caches_retains_xg3_and_customizes_and_prevents_event_loop_open
     customizes_store.load_customizes()
 
     assert xg3_catalog.is_loaded() is True
-    assert customizes_store._shipped.cache_info().currsize == 1
+    expected_shipped = 0 if customizes_store._use_rodata() else 1
+    assert customizes_store._shipped.cache_info().currsize == expected_shipped
 
     rt_mod._trim_all_caches(None)
 
     assert xg3_catalog.is_loaded() is True
-    assert customizes_store._shipped.cache_info().currsize == 1
+    assert customizes_store._shipped.cache_info().currsize == expected_shipped
 
     opened: list[str] = []
     real_open = builtins.open
@@ -59,8 +60,38 @@ def test_trim_all_caches_retains_xg3_and_customizes_and_prevents_event_loop_open
 
 
 @pytest.mark.asyncio
-async def test_setup_preloads_xg3_ble_and_customizes_off_event_loop(harness: Any) -> None:
-    """async_setup_entry warms xg3_catalog, BLE EID table, and customizes in executor."""
+async def test_setup_preloads_xg3_ble_and_customizes_off_event_loop(
+    hass: Any,
+    harness: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under .rodata, setup avoids hydrating full xg3/BLE/customizes dicts while preventing file I/O; fallback files still preload off-loop."""
+    xg3_catalog.clear_cache()
+    ble_catalog._BLE_EID_TABLE = None
+    customizes_store.clear_shipped_cache()
+
+    if xg3_catalog._use_rodata() and customizes_store._use_rodata():
+        assert xg3_catalog.is_loaded() is True
+        entry = await harness.setup()
+        assert xg3_catalog.load.cache_info().currsize == 0
+        assert ble_catalog._BLE_EID_TABLE is None
+        assert customizes_store._shipped.cache_info().currsize == 0
+        # Zero file I/O when resolving lookups after setup under .rodata.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                gzip,
+                "open",
+                lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected gzip.open")),
+            )
+            assert len(ble_catalog.resolve_ble_convs("miaomiaoc.sensor_ht.t2", 0x055B, 0x1004)) >= 1
+            assert is_sleepy_or_passive_device(
+                SimpleNamespace(did="123", model="miaomiaoc.sensor_ht.t2", protocol="ble", extra=None, urn="")
+            ) is True
+        await hass.config_entries.async_unload(entry.entry_id)
+
+    # Fallback path (e.g. non-default DATA paths) still preloads in executor off-loop.
+    monkeypatch.setattr(xg3_catalog, "_use_rodata", lambda: False)
+    monkeypatch.setattr(customizes_store, "_use_rodata", lambda: False)
     xg3_catalog.clear_cache()
     ble_catalog._BLE_EID_TABLE = None
     customizes_store.clear_shipped_cache()
@@ -74,3 +105,6 @@ async def test_setup_preloads_xg3_ble_and_customizes_off_event_loop(harness: Any
     assert xg3_catalog.is_loaded() is True
     assert ble_catalog._BLE_EID_TABLE is not None
     assert customizes_store._shipped.cache_info().currsize == 1
+    customizes_store.clear_shipped_cache()
+    xg3_catalog.clear_cache()
+    ble_catalog._BLE_EID_TABLE = None

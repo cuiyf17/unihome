@@ -16,6 +16,7 @@ from typing import Any
 
 from unihome.core import bus as topics
 from unihome.core.bus import EventBus
+from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
 from unihome.net.engine import cancel_tasks, finish_cleanup, record_connected
 from unihome.net.jsonwire import loads
@@ -27,6 +28,7 @@ from unihome.transports.cloud.oauth import OAuthClient
 from unihome.transports.cloud.regions import CloudEndpoints
 
 _LOG = logging.getLogger(__name__)
+_PROP_DIFF_CACHE_CLS = get_native_core().PropDiffCache
 
 _NON_CLOUD_DID_PREFIXES = (
     "xh_", "gwroot:", "aqara:", "esphome:", "haier:", "miwifi.",
@@ -98,6 +100,7 @@ class CloudMqttTransport(Transport):
         self._watched: set[str] = set()
         self._pushed_dids: set[str] = set()
         self._pushed_keys: dict[str, set[tuple[int, int]]] = {}
+        self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
         self._pending_watch: set[str] = set()
         self._known_dids: set[str] = set(self._initial_dids)
         self._excluded: set[str] = set()
@@ -181,6 +184,7 @@ class CloudMqttTransport(Transport):
         if was_running:
             self._pushed_dids.clear()
             self._pushed_keys.clear()
+            self._prop_diff.clear()
             await self.client.stop()
             await self.client.start()
 
@@ -233,6 +237,7 @@ class CloudMqttTransport(Transport):
         self.health.connected = False
         self._pushed_dids.clear()
         self._pushed_keys.clear()
+        self._prop_diff.clear()
         # The client reconnects on its own with a bounded backoff. Until stop() the path is
         # trying, not idle (unless paused on dead refresh token awaiting reauth).
         self.health.state = "idle" if self._stopped else ("error" if self._auth_paused else "connecting")
@@ -340,6 +345,7 @@ class CloudMqttTransport(Transport):
         self._pending_watch.clear()
         self._pushed_dids.clear()
         self._pushed_keys.clear()
+        self._prop_diff.clear()
         await self.client.stop()
         self.health.connected = False
         self.health.state = "idle"
@@ -503,6 +509,11 @@ class CloudMqttTransport(Transport):
         if siid is not None and piid is not None and params is not None and not isinstance(params, (dict, list)):
             if did not in self._excluded:
                 self._record_pushed(did, siid, piid)
+                if (
+                    isinstance(params, (bool, int, float, str))
+                    and not self._prop_diff.check_and_update_py(did, siid, piid, params)
+                ):
+                    return
                 self.bus.publish(topics.PROP, PropValue(PropKey(did, siid, piid), params, source=self.kind))
             return
         items = params if isinstance(params, list) else (params,)
@@ -517,9 +528,15 @@ class CloudMqttTransport(Transport):
                 continue
             item_did, item_siid, item_piid = target
             self._record_pushed(item_did, item_siid, item_piid)
+            val = item["value"]
+            if (
+                (isinstance(val, (bool, int, float, str)) or val is None)
+                and not self._prop_diff.check_and_update_py(item_did, item_siid, item_piid, val)
+            ):
+                continue
             self.bus.publish(topics.PROP, PropValue(
                 PropKey(item_did, item_siid, item_piid),
-                item["value"], source=self.kind))
+                val, source=self.kind))
 
     def _event(self, did: str, siid: int | None, eiid: int | None, params: Any) -> None:
         items = params if isinstance(params, list) else (params,)

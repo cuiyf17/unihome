@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import json
 import logging
 import socket
 import struct
@@ -26,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
+from unihome.net import jsonwire as _jsonwire
 from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.net.jsonwire import dumps_bytes, dumps_compact, loads_object
@@ -355,8 +355,8 @@ class AqaraLanTransport(Transport):
             data = reply.get("data")
             if isinstance(data, str):
                 try:
-                    data = json.loads(data)
-                except json.JSONDecodeError:
+                    data = _jsonwire.loads(data)
+                except ValueError:
                     data = []
             sids = [s for s in (data or []) if isinstance(s, str)]
             for s in sids:

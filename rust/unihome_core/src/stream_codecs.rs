@@ -3,9 +3,15 @@ use protocols_core::mips_wire::{pack_mips_message, unpack_mips_message};
 use protocols_core::mqtt_wire::MqttStreamDecoder;
 use protocols_core::prop_diff::PropDiffCache;
 use protocols_core::route_stats::RouteLatencyTable;
+use protocols_core::unihome_link::{
+    encode_frame as rust_link_encode_frame, try_decode_frame as rust_link_try_decode_frame,
+    LinkVal, MAX_DEPTH as LINK_MAX_DEPTH, MAX_FRAME as LINK_MAX_FRAME, MAX_ITEMS as LINK_MAX_ITEMS,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+};
 
 const GIL_RELEASE_MIN_BYTES: usize = 4096;
 
@@ -85,52 +91,9 @@ impl PyEsphomeStreamCodec {
     }
 }
 
-fn scan_mqtt_packet_len(buf: &[u8], max_packet: usize) -> Result<Option<usize>, String> {
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let mut mult = 1usize;
-    let mut rem_len = 0usize;
-    let mut hdr_bytes = 0usize;
-    for i in 0..4 {
-        let idx = 1 + i;
-        if idx >= buf.len() {
-            return Ok(None);
-        }
-        let b = buf[idx];
-        rem_len = rem_len
-            .checked_add(((b & 0x7F) as usize).saturating_mul(mult))
-            .ok_or_else(|| "MQTT remaining length overflow".to_string())?;
-        if (b & 0x80) == 0 {
-            hdr_bytes = i + 1;
-            break;
-        }
-        mult *= 128;
-    }
-    if hdr_bytes == 0 {
-        return Err("malformed MQTT remaining length".to_string());
-    }
-    if rem_len > max_packet {
-        return Err(format!(
-            "MQTT packet remaining length {rem_len} exceeds max_packet limit {max_packet}"
-        ));
-    }
-    let total = 1usize
-        .checked_add(hdr_bytes)
-        .and_then(|n| n.checked_add(rem_len))
-        .ok_or_else(|| "MQTT packet total length overflow".to_string())?;
-    if buf.len() < total {
-        return Ok(None);
-    }
-    Ok(Some(total))
-}
-
 #[pyclass(name = "MqttStreamDecoder")]
 pub struct PyMqttStreamDecoder {
     inner: MqttStreamDecoder,
-    max_packet: usize,
-    rx_buf: Vec<u8>,
-    rx_off: usize,
 }
 
 #[pymethods]
@@ -140,9 +103,6 @@ impl PyMqttStreamDecoder {
     pub fn new(max_packet: usize) -> Self {
         Self {
             inner: MqttStreamDecoder::new(max_packet),
-            max_packet,
-            rx_buf: Vec::new(),
-            rx_off: 0,
         }
     }
 
@@ -154,62 +114,28 @@ impl PyMqttStreamDecoder {
         protocol_version: u8,
         drop_malformed_publish: bool,
     ) -> PyResult<Bound<'py, PyList>> {
-        let frames = if !drop_malformed_publish {
-            maybe_allow_threads!(
-                py,
-                chunk.len(),
-                self.inner.feed_bytes(chunk, protocol_version)
-            )
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-        } else {
-            let work_len = chunk.len().saturating_add(self.rx_buf.len() - self.rx_off);
-            let run = |this: &mut Self, data: &[u8]| -> Result<Vec<protocols_core::mqtt_wire::RawMqttFrame>, String> {
-                if !data.is_empty() {
-                    this.rx_buf.extend_from_slice(data);
-                }
-                let mut collected = Vec::new();
-                while let Some(total) = scan_mqtt_packet_len(&this.rx_buf[this.rx_off..], this.max_packet)? {
-                    let pkt = &this.rx_buf[this.rx_off..this.rx_off + total];
-                    let pkt_type = pkt[0] >> 4;
-                    this.rx_off += total;
-                    match this.inner.feed_bytes(pkt, protocol_version) {
-                        Ok(mut parsed) => collected.append(&mut parsed),
-                        Err(err) => {
-                            if pkt_type == 3 {
-                                this.inner = MqttStreamDecoder::new(this.max_packet);
-                                continue;
-                            }
-                            return Err(err.to_string());
-                        }
-                    }
-                }
-                if this.rx_off >= this.rx_buf.len() {
-                    this.rx_buf.clear();
-                    this.rx_off = 0;
-                } else if this.rx_off > GIL_RELEASE_MIN_BYTES || this.rx_off * 2 >= this.rx_buf.len() {
-                    let rem = this.rx_buf.len() - this.rx_off;
-                    this.rx_buf.copy_within(this.rx_off.., 0);
-                    this.rx_buf.truncate(rem);
-                    this.rx_off = 0;
-                }
-                Ok(collected)
-            };
-            if work_len >= GIL_RELEASE_MIN_BYTES {
-                py.allow_threads(|| run(self, chunk))
-            } else {
-                run(self, chunk)
-            }
-            .map_err(PyValueError::new_err)?
-        };
+        let frames = maybe_allow_threads!(
+            py,
+            chunk.len(),
+            self.inner
+                .feed_bytes_with_opts(chunk, protocol_version, drop_malformed_publish)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
+        let empty_raw = PyBytes::new_bound(py, b"");
         for frame in frames {
+            let raw_rem = if frame.packet_type == 3 {
+                empty_raw.clone()
+            } else {
+                PyBytes::new_bound(py, &frame.raw_remaining)
+            };
             out.append((
                 frame.packet_type,
                 frame.flags,
                 frame.topic,
                 frame.packet_id,
                 PyBytes::new_bound(py, &frame.payload),
-                PyBytes::new_bound(py, &frame.raw_remaining),
+                raw_rem,
             ))?;
         }
         Ok(out)
@@ -288,6 +214,19 @@ impl PyPropDiffCache {
         self.inner.check_and_update(did, siid, piid, val_repr)
     }
 
+    pub fn check_and_update_py(
+        &mut self,
+        did: &str,
+        siid: i32,
+        piid: i32,
+        val: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let Some(h) = py_scalar_fnv1a64(val)? else {
+            return Ok(true);
+        };
+        Ok(self.inner.check_and_update_hash(did, siid, piid, h))
+    }
+
     pub fn invalidate_device(&mut self, did: &str) {
         self.inner.invalidate_device(did);
     }
@@ -333,12 +272,254 @@ impl PyRouteLatencyTable {
     }
 }
 
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn py_scalar_fnv1a64(val: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    const INIT: u64 = 0xcbf29ce484222325;
+    if val.is_none() {
+        return Ok(Some(fnv1a_update(INIT, &[0x00])));
+    }
+    if val.is_instance_of::<PyBool>() {
+        let b = val.extract::<bool>()?;
+        return Ok(Some(fnv1a_update(INIT, &[0x01, u8::from(b)])));
+    }
+    if val.is_instance_of::<PyInt>() {
+        if let Ok(iv) = val.extract::<i64>() {
+            let mut h = fnv1a_update(INIT, &[0x02]);
+            h = fnv1a_update(h, &iv.to_le_bytes());
+            return Ok(Some(h));
+        }
+        if let Ok(iv128) = val.extract::<i128>() {
+            let mut h = fnv1a_update(INIT, &[0x03]);
+            h = fnv1a_update(h, &iv128.to_le_bytes());
+            return Ok(Some(h));
+        }
+        let s = val.str()?;
+        let mut h = fnv1a_update(INIT, &[0x04]);
+        h = fnv1a_update(h, s.to_str()?.as_bytes());
+        return Ok(Some(h));
+    }
+    if val.is_instance_of::<PyFloat>() {
+        let fv = val.extract::<f64>()?;
+        let mut h = fnv1a_update(INIT, &[0x05]);
+        h = fnv1a_update(h, &fv.to_bits().to_le_bytes());
+        return Ok(Some(h));
+    }
+    if val.is_instance_of::<PyString>() {
+        let s = val.downcast::<PyString>()?.to_str()?;
+        let mut h = fnv1a_update(INIT, &[0x06]);
+        h = fnv1a_update(h, &s.len().to_le_bytes());
+        h = fnv1a_update(h, s.as_bytes());
+        return Ok(Some(h));
+    }
+    Ok(None)
+}
+
+fn py_to_link_val(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<LinkVal> {
+    if depth > LINK_MAX_DEPTH {
+        return Err(PyValueError::new_err("value nested too deep"));
+    }
+    if obj.is_none() {
+        return Ok(LinkVal::Null);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(LinkVal::Bool(obj.extract::<bool>()?));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        let iv = obj
+            .extract::<i64>()
+            .map_err(|_| PyValueError::new_err("int out of 64-bit range"))?;
+        return Ok(LinkVal::Int(iv));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        return Ok(LinkVal::Float(obj.extract::<f64>()?));
+    }
+    if obj.is_instance_of::<PyString>() {
+        let s = obj.downcast::<PyString>()?.to_str()?;
+        return Ok(LinkVal::Str(s.to_owned()));
+    }
+    if obj.is_instance_of::<PyBytes>() {
+        return Ok(LinkVal::Bytes(obj.downcast::<PyBytes>()?.as_bytes().to_vec()));
+    }
+    if obj.is_instance_of::<PyByteArray>() {
+        let ba = obj.downcast::<PyByteArray>()?;
+        return Ok(LinkVal::Bytes(ba.to_vec()));
+    }
+    if obj.is_instance_of::<PyMemoryView>() {
+        return Ok(LinkVal::Bytes(obj.extract::<Vec<u8>>()?));
+    }
+    if obj.is_instance_of::<PyList>() {
+        let lst = obj.downcast::<PyList>()?;
+        if lst.len() > LINK_MAX_ITEMS {
+            return Err(PyValueError::new_err("list too long"));
+        }
+        let mut items = Vec::with_capacity(lst.len());
+        for item in lst.iter() {
+            items.push(py_to_link_val(&item, depth + 1)?);
+        }
+        return Ok(LinkVal::List(items));
+    }
+    if obj.is_instance_of::<PyTuple>() {
+        let tup = obj.downcast::<PyTuple>()?;
+        if tup.len() > LINK_MAX_ITEMS {
+            return Err(PyValueError::new_err("list too long"));
+        }
+        let mut items = Vec::with_capacity(tup.len());
+        for item in tup.iter() {
+            items.push(py_to_link_val(&item, depth + 1)?);
+        }
+        return Ok(LinkVal::List(items));
+    }
+    if obj.is_instance_of::<PyDict>() {
+        let dct = obj.downcast::<PyDict>()?;
+        if dct.len() > LINK_MAX_ITEMS {
+            return Err(PyValueError::new_err("map too long"));
+        }
+        let mut entries = Vec::with_capacity(dct.len());
+        for (k, v) in dct.iter() {
+            if !k.is_instance_of::<PyString>() {
+                return Err(PyValueError::new_err("map keys must be str"));
+            }
+            let ks = k.downcast::<PyString>()?.to_str()?.to_owned();
+            entries.push((ks, py_to_link_val(&v, depth + 1)?));
+        }
+        return Ok(LinkVal::Map(entries));
+    }
+    Err(PyValueError::new_err(format!(
+        "cannot encode {}",
+        obj.get_type().name()?
+    )))
+}
+
+fn link_val_to_py(py: Python<'_>, val: &LinkVal) -> PyResult<PyObject> {
+    Ok(match val {
+        LinkVal::Null => py.None(),
+        LinkVal::Bool(b) => b.into_py(py),
+        LinkVal::Int(i) => i.into_py(py),
+        LinkVal::Float(f) => f.into_py(py),
+        LinkVal::Str(s) => s.into_py(py),
+        LinkVal::Bytes(b) => PyBytes::new_bound(py, b).into_py(py),
+        LinkVal::List(items) => {
+            let out = PyList::empty_bound(py);
+            for item in items {
+                out.append(link_val_to_py(py, item)?)?;
+            }
+            out.into_py(py)
+        }
+        LinkVal::Map(entries) => {
+            let d = PyDict::new_bound(py);
+            for (k, v) in entries {
+                d.set_item(k, link_val_to_py(py, v)?)?;
+            }
+            d.into_py(py)
+        }
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (ftype, seq = 0, body = None, has_body = false))]
+pub fn link_encode_frame<'py>(
+    py: Python<'py>,
+    ftype: u8,
+    seq: u64,
+    body: Option<&Bound<'py, PyAny>>,
+    has_body: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let val = if has_body {
+        match body {
+            Some(b) => Some(py_to_link_val(b, 0)?),
+            None => Some(LinkVal::Null),
+        }
+    } else {
+        body.map(|b| py_to_link_val(b, 0)).transpose()?
+    };
+    let wire = rust_link_encode_frame(ftype, seq, val.as_ref())
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &wire))
+}
+
+#[pyclass(name = "LinkFrameDecoder")]
+pub struct PyLinkFrameDecoder {
+    buf: Vec<u8>,
+    pos: usize,
+    max_frame: usize,
+}
+
+#[pymethods]
+impl PyLinkFrameDecoder {
+    #[new]
+    #[pyo3(signature = (max_frame = LINK_MAX_FRAME))]
+    pub fn new(max_frame: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            max_frame,
+        }
+    }
+
+    pub fn pending_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, &self.buf[self.pos..])
+    }
+
+    pub fn feed<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> PyResult<Bound<'py, PyList>> {
+        if !chunk.is_empty() {
+            self.buf.extend_from_slice(chunk);
+        }
+        let out = PyList::empty_bound(py);
+        while self.pos < self.buf.len() {
+            match rust_link_try_decode_frame(&self.buf[self.pos..], self.max_frame) {
+                Ok(Some((ftype, seq, body_opt, consumed))) => {
+                    self.pos += consumed;
+                    let py_body = match body_opt {
+                        Some(ref v) => link_val_to_py(py, v)?,
+                        None => py.None(),
+                    };
+                    out.append((ftype, seq, py_body))?;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    self.compact();
+                    return Err(PyValueError::new_err(e.to_string()));
+                }
+            }
+        }
+        self.compact();
+        Ok(out)
+    }
+}
+
+impl PyLinkFrameDecoder {
+    fn compact(&mut self) {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if self.buf.capacity() > 65_536 {
+                self.buf.shrink_to(16_384);
+            }
+        } else if self.pos > GIL_RELEASE_MIN_BYTES || self.pos * 2 >= self.buf.len() {
+            let rem = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEsphomeStreamCodec>()?;
     m.add_class::<PyMqttStreamDecoder>()?;
+    m.add_class::<PyLinkFrameDecoder>()?;
     m.add_class::<PyPropDiffCache>()?;
     m.add_class::<PyRouteLatencyTable>()?;
     m.add_function(wrap_pyfunction!(mips_pack, m)?)?;
     m.add_function(wrap_pyfunction!(mips_unpack, m)?)?;
+    m.add_function(wrap_pyfunction!(link_encode_frame, m)?)?;
     Ok(())
 }

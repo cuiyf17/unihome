@@ -15,6 +15,12 @@ import codecs
 import struct
 from typing import Any
 
+from unihome.core.native import get_native_core
+
+_CORE = get_native_core()
+_RUST_LINK_ENCODE = _CORE.link_encode_frame
+_RUST_LINK_DECODER = _CORE.LinkFrameDecoder
+
 VERSION = 1
 MAX_FRAME = 4 << 20          # 4 MiB, body + header
 MAX_ITEMS = 262144           # per list/map
@@ -341,21 +347,14 @@ def _dec(buf: bytes | bytearray | memoryview, pos: int, limit: int, depth: int) 
 def encode_frame(ftype: int, seq: int = 0, body: Any = _EMPTY) -> bytes:
     if not 0 < ftype < 0x80:
         raise CodecError("bad frame type")
-    # Reserve 1 byte for the common 1-byte frame length varint.
-    buf = bytearray((0, ftype))
-    if 0 <= seq <= 0x7F:
-        buf.append(seq)
-    else:
-        _enc_uvarint_into(seq, buf)
-    if body is not _EMPTY:
-        _enc(body, buf, 0)
-    length = len(buf) - 1
-    if length > MAX_FRAME:
-        raise CodecError("frame too large")
-    if length <= 0x7F:
-        buf[0] = length
-        return bytes(buf)
-    return enc_uvarint(length) + memoryview(buf)[1:]
+    if seq < 0:
+        raise CodecError("negative uvarint")
+    try:
+        if body is _EMPTY:
+            return _RUST_LINK_ENCODE(ftype, seq, None, False)
+        return _RUST_LINK_ENCODE(ftype, seq, body, True)
+    except (ValueError, OverflowError, TypeError) as err:
+        raise CodecError(str(err)) from err
 
 
 def decode_frame_inner(
@@ -383,49 +382,22 @@ def decode_frame_inner(
 class FrameDecoder:
     """Incremental decoder for a byte stream (used by both peers)."""
 
-    __slots__ = ("_buf", "_max")
+    __slots__ = ("_dec", "_max")
 
     def __init__(self, max_frame: int = MAX_FRAME) -> None:
-        self._buf = bytearray()
         self._max = max_frame
+        self._dec = _RUST_LINK_DECODER(max_frame)
+
+    @property
+    def _buf(self) -> bytes:
+        return self._dec.pending_bytes()
 
     def feed(self, data: bytes) -> list[tuple[int, int, Any]]:
-        buf = self._buf
-        if not buf:
-            if not data:
-                return []
-            src: bytes | bytearray = data
-        else:
-            buf += data
-            src = buf
-        out: list[tuple[int, int, Any]] = []
-        off = 0
-        end = len(src)
-        while off < end:
-            b0 = src[off]
-            if b0 < 0x80:
-                n, pos = b0, off + 1
-            else:
-                try:
-                    n, pos = dec_uvarint(src, off, end)
-                except CodecError:
-                    if end - off > 10:
-                        raise
-                    break  # need more bytes for the length prefix
-            if n > self._max or n == 0:
-                raise CodecError("bad frame length")
-            if end - pos < n:
-                break
-            out.append(decode_frame_inner(src, pos, pos + n))
-            off = pos + n
-        if buf:
-            if off:
-                del buf[:off]
-            if not buf and (end > 4096 or buf.__sizeof__() > 4096):
-                self._buf = bytearray()
-        elif off < end:
-            self._buf.extend(data[off:])
-        return out
+        raw = data if type(data) is bytes else bytes(data)
+        try:
+            return self._dec.feed(raw)
+        except ValueError as err:
+            raise CodecError(str(err)) from err
 
 
 async def read_frame(reader, max_frame: int = MAX_FRAME) -> tuple[int, int, Any]:

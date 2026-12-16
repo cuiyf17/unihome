@@ -280,6 +280,25 @@ class Hub:
                 t.cancel()
         self._spec_tasks.clear()
 
+    def forget_device(self, did: str, *, keep_device: bool = False) -> None:
+        """Prune cached state, push timestamps, write timestamps, and specs for *did*."""
+        if not did:
+            return
+        self._did_values.pop(did, None)
+        self._recovery_dirty.pop(did, None)
+        self.spec_errors.pop(did, None)
+        self._dev_specs.pop(did, None)
+        t = self._spec_tasks.pop(did, None)
+        if t is not None and not t.done():
+            t.cancel()
+        for store_map in (self._state, self._write_ts, self._push_ts, self._unconfirmed_writes):
+            for k in [k for k in store_map if k.did == did]:
+                store_map.pop(k, None)
+        self._bridging = {k for k in self._bridging if k.did != did}
+        if not keep_device and self._devices.pop(did, None) is not None:
+            self._devices_view = None
+            self._children_idx = None
+
     async def __aenter__(self) -> Hub:
         self.start()
         return self
@@ -831,11 +850,15 @@ class Hub:
             spec = await self.ensure_spec(did)
             if spec is None:
                 return []
-        from unihome.core.customizes.store import _shipped as _shipped_customizes
+        from unihome.core.customizes.store import _shipped as _shipped_customizes, _use_rodata
         from unihome.core.entities import build_entities
 
         rec = self._devices.get(did)
-        if self.overrides is None and _shipped_customizes.cache_info().currsize == 0:
+        if (
+            self.overrides is None
+            and not _use_rodata()
+            and _shipped_customizes.cache_info().currsize == 0
+        ):
             await asyncio.to_thread(_shipped_customizes)
         return build_entities(spec, rec.info.model if rec else "", self.overrides)
 

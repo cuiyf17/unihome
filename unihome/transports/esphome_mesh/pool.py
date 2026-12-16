@@ -774,6 +774,28 @@ class EspHomeProxyPool:
         if self._mesh_unsub is None:
             self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
 
+    def set_adapter(self, adapter: BleAdapter) -> None:
+        """Re-bind this pool to *adapter*, cleanly unsubscribing old adapter listeners first."""
+        if self.adapter is adapter:
+            if self._mesh_unsub is None:
+                self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
+            if self._running and self._adv_unsub is None:
+                self._adv_unsub = self.adapter.add_adv_listener(self._on_adapter_adv, relevant_only=True)
+            return
+        if self._adv_unsub is not None:
+            with contextlib.suppress(Exception):
+                self._adv_unsub()
+            self._adv_unsub = None
+        if self._mesh_unsub is not None:
+            with contextlib.suppress(Exception):
+                self._mesh_unsub()
+            self._mesh_unsub = None
+        self.adapter = adapter
+        self._tracked_addr_cache_key = None
+        self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
+        if self._running:
+            self._adv_unsub = self.adapter.add_adv_listener(self._on_adapter_adv, relevant_only=True)
+
     def _refresh_tracked_cache(self) -> tuple[frozenset[int], frozenset[str]]:
         keys_obj = getattr(self.adapter, "keys", None)
         by_mac = getattr(keys_obj, "_by_mac", None)

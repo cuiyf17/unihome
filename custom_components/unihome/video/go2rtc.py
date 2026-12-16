@@ -764,11 +764,6 @@ class Go2RtcSupervisor:
                 # Wait briefly for the Unix socket API to respond.
                 deadline = time.monotonic() + 3.5
                 last_err = ""
-                unix_conn_cls = getattr(aiohttp_mod, "UnixConnector", None)
-                check_sock_exists = (
-                    isinstance(unix_conn_cls, type)
-                    and isinstance(getattr(self._session, "connector", None), unix_conn_cls)
-                )
                 while time.monotonic() < deadline:
                     if self._proc.returncode is not None:
                         if self._stderr_task is not None:
@@ -776,9 +771,6 @@ class Go2RtcSupervisor:
                                 await asyncio.wait_for(self._stderr_task, timeout=0.2)
                         last_err = "\n".join(self._stderr_tail).strip()
                         break
-                    if check_sock_exists and self._sock_path and not os.path.exists(self._sock_path):
-                        await asyncio.sleep(0.005)
-                        continue
                     try:
                         async with self._session.get("http://localhost/api", timeout=aiohttp_mod.ClientTimeout(total=0.4)) as r:
                             if r.status == 200:
