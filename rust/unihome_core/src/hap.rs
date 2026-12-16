@@ -17,10 +17,13 @@ pub struct HapBridgeServer {
 #[pymethods]
 impl HapBridgeServer {
     #[new]
-    pub fn new(config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
+    pub fn new(py: Python<'_>, config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
         let cfg: HapServerConfig = serde_json::from_str(config_json)
             .map_err(|e| PyValueError::new_err(format!("invalid HAP config JSON: {e}")))?;
-        let inner = InnerHapServer::new(cfg, switchboard.runtime.clone(), switchboard.inner.clone())
+        let sb_inner = switchboard.inner.clone();
+        let sb_rt = switchboard.runtime.clone();
+        let inner = py
+            .allow_threads(|| InnerHapServer::new(cfg, sb_rt, sb_inner))
             .map_err(|e| PyRuntimeError::new_err(format!("HAP bridge init failed: {e}")))?;
         Ok(Self { inner })
     }
@@ -41,10 +44,9 @@ impl HapBridgeServer {
         Ok(())
     }
 
-    pub fn set_camera_snapshot(&self, entity_id: &str, jpeg_bytes: &[u8]) {
-        self.inner
-            .camera_cache()
-            .set_snapshot(entity_id, Bytes::from(jpeg_bytes.to_vec()));
+    pub fn set_camera_snapshot(&self, py: Python<'_>, entity_id: &str, jpeg_bytes: &[u8]) {
+        let bytes = Bytes::from(jpeg_bytes.to_vec());
+        py.allow_threads(|| self.inner.camera_cache().set_snapshot(entity_id, bytes));
     }
 
     pub fn export_state_json(&self, py: Python<'_>) -> PyResult<String> {
@@ -55,25 +57,26 @@ impl HapBridgeServer {
         res.map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    pub fn setup_uri(&self) -> PyResult<String> {
-        self.inner
-            .setup_uri()
+    pub fn setup_uri(&self, py: Python<'_>) -> PyResult<String> {
+        py.allow_threads(|| self.inner.setup_uri())
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    pub fn setup_qr_svg(&self) -> PyResult<String> {
-        self.inner
-            .setup_qr_svg()
+    pub fn setup_qr_svg(&self, py: Python<'_>) -> PyResult<String> {
+        py.allow_threads(|| self.inner.setup_qr_svg())
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    pub fn mdns_record_json(&self, port: u16) -> PyResult<String> {
-        let rec = self.inner.mdns_record(port);
-        serde_json::to_string(&rec).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    pub fn mdns_record_json(&self, py: Python<'_>, port: u16) -> PyResult<String> {
+        let res = py.allow_threads(|| {
+            let rec = self.inner.mdns_record(port);
+            serde_json::to_string(&rec)
+        });
+        res.map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    pub fn aid_for_entity(&self, entity_id: &str) -> Option<u64> {
-        self.inner.registry().aid_for_entity(entity_id)
+    pub fn aid_for_entity(&self, py: Python<'_>, entity_id: &str) -> Option<u64> {
+        py.allow_threads(|| self.inner.registry().aid_for_entity(entity_id))
     }
 
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

@@ -16,14 +16,17 @@ pub struct GeminiEngine {
 impl GeminiEngine {
     #[new]
     #[pyo3(signature = (config_json, switchboard))]
-    pub fn new(config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
+    pub fn new(py: Python<'_>, config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
         let cfg: GeminiConfig = if config_json.trim().is_empty() || config_json.trim() == "{}" {
             GeminiConfig::default()
         } else {
             serde_json::from_str(config_json)
                 .map_err(|e| PyValueError::new_err(format!("invalid GeminiConfig JSON: {e}")))?
         };
-        let inner = InnerGeminiEngine::new(cfg, switchboard.inner.clone(), switchboard.runtime.clone())
+        let sb_inner = switchboard.inner.clone();
+        let sb_rt = switchboard.runtime.clone();
+        let inner = py
+            .allow_threads(|| InnerGeminiEngine::new(cfg, sb_inner, sb_rt))
             .map_err(|e| PyRuntimeError::new_err(format!("GeminiEngine init failed: {e}")))?;
         Ok(Self { inner })
     }
@@ -41,10 +44,10 @@ impl GeminiEngine {
         py.allow_threads(|| self.inner.sync_graph())
     }
 
-    pub fn update_config_json(&self, config_json: &str) -> PyResult<()> {
+    pub fn update_config_json(&self, py: Python<'_>, config_json: &str) -> PyResult<()> {
         let cfg: GeminiConfig = serde_json::from_str(config_json)
             .map_err(|e| PyValueError::new_err(format!("invalid GeminiConfig JSON: {e}")))?;
-        self.inner.update_config(cfg);
+        py.allow_threads(|| self.inner.update_config(cfg));
         Ok(())
     }
 
@@ -99,8 +102,8 @@ impl GeminiEngine {
     }
 
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let m = py.allow_threads(|| self.inner.metrics());
-        let active_delayed = py.allow_threads(|| self.inner.list_delayed_actions().len());
+        let (m, active_delayed) =
+            py.allow_threads(|| (self.inner.metrics(), self.inner.pending_delayed_count()));
         let d = PyDict::new_bound(py);
         d.set_item("fast_hits", m.fast_hits)?;
         d.set_item("fast_misses", m.fast_misses)?;

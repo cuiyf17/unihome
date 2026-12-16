@@ -33,10 +33,13 @@ pub struct MatterBridgeServer {
 #[pymethods]
 impl MatterBridgeServer {
     #[new]
-    pub fn new(config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
+    pub fn new(py: Python<'_>, config_json: &str, switchboard: &OmniSwitchboard) -> PyResult<Self> {
         let cfg: MatterBridgeConfig = serde_json::from_str(config_json)
             .map_err(|e| PyValueError::new_err(format!("invalid Matter config JSON: {e}")))?;
-        let inner = InnerMatterServer::new(cfg, switchboard.inner.clone(), switchboard.runtime.clone())
+        let sb_inner = switchboard.inner.clone();
+        let sb_rt = switchboard.runtime.clone();
+        let inner = py
+            .allow_threads(|| InnerMatterServer::new(cfg, sb_inner, sb_rt))
             .map_err(|e| PyRuntimeError::new_err(format!("Matter bridge init failed: {e}")))?;
         Ok(Self { inner })
     }
@@ -71,8 +74,8 @@ impl MatterBridgeServer {
         pairing_to_dict(py, &bundle)
     }
 
-    pub fn revoke_commissioning_window(&self) {
-        self.inner.revoke_commissioning_window();
+    pub fn revoke_commissioning_window(&self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.revoke_commissioning_window());
     }
 
     pub fn list_fabrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -96,8 +99,8 @@ impl MatterBridgeServer {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    pub fn endpoint_id_for(&self, entity_id: &str) -> Option<u16> {
-        self.inner.endpoint_id_for(entity_id)
+    pub fn endpoint_id_for(&self, py: Python<'_>, entity_id: &str) -> Option<u16> {
+        py.allow_threads(|| self.inner.endpoint_id_for(entity_id))
     }
 
     pub fn pairing_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -134,11 +137,14 @@ pub fn matter_generate_pairing_py<'py>(
     vendor_id: u16,
     product_id: u16,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let manual = compute_manual_pairing_code(passcode, discriminator)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let qr = encode_qr_payload(vendor_id, product_id, discriminator, passcode, 0, 4)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let svg = render_qr_svg(&qr).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let (manual, qr, svg) = py
+        .allow_threads(|| -> Result<(String, String, String), String> {
+            let manual = compute_manual_pairing_code(passcode, discriminator).map_err(|e| e.to_string())?;
+            let qr = encode_qr_payload(vendor_id, product_id, discriminator, passcode, 0, 4).map_err(|e| e.to_string())?;
+            let svg = render_qr_svg(&qr).map_err(|e| e.to_string())?;
+            Ok((manual, qr, svg))
+        })
+        .map_err(PyValueError::new_err)?;
     let d = PyDict::new_bound(py);
     d.set_item("qr_code", qr)?;
     d.set_item("qr_svg", svg)?;

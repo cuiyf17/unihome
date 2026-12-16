@@ -103,7 +103,7 @@ impl OmniSwitchboard {
     }
 
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let m = self.inner.metrics();
+        let (m, running) = py.allow_threads(|| (self.inner.metrics(), self.runtime.is_running()));
         let d = PyDict::new_bound(py);
         d.set_item("total_devices", m.total_devices)?;
         d.set_item("fast_path_devices", m.fast_path_devices)?;
@@ -118,7 +118,7 @@ impl OmniSwitchboard {
         d.set_item("ha_fanout", m.ha_fanout)?;
         d.set_item("pending_driver_commands", m.pending_driver_commands)?;
         d.set_item("graph_revision", m.graph_revision)?;
-        d.set_item("runtime_running", self.runtime.is_running())?;
+        d.set_item("runtime_running", running)?;
         Ok(d)
     }
 }
@@ -140,6 +140,7 @@ impl BatchStaggerQueue {
     #[pyo3(signature = (target_id, attr, value_json, lane="lan", gateway_key="default", now_ms=None))]
     pub fn enqueue(
         &self,
+        py: Python<'_>,
         target_id: &str,
         attr: &str,
         value_json: &str,
@@ -150,25 +151,27 @@ impl BatchStaggerQueue {
         let val: Value = serde_json::from_str(value_json)
             .map_err(|e| PyValueError::new_err(format!("invalid value_json: {e}")))?;
         let ts = now_ms.unwrap_or_else(current_epoch_ms);
-        Ok(self.inner.enqueue(
-            target_id,
-            attr,
-            val,
-            GatewayLane::parse(lane),
-            gateway_key,
-            ts,
-        ))
+        let lane = GatewayLane::parse(lane);
+        Ok(py.allow_threads(|| self.inner.enqueue(target_id, attr, val, lane, gateway_key, ts)))
     }
 
     #[pyo3(signature = (now_ms=None, max_items=64))]
-    pub fn pop_ready_json(&self, now_ms: Option<u64>, max_items: usize) -> PyResult<String> {
+    pub fn pop_ready_json(
+        &self,
+        py: Python<'_>,
+        now_ms: Option<u64>,
+        max_items: usize,
+    ) -> PyResult<String> {
         let ts = now_ms.unwrap_or_else(current_epoch_ms);
-        let items = self.inner.pop_ready(ts, max_items);
-        serde_json::to_string(&items).map_err(|e| PyValueError::new_err(e.to_string()))
+        let res = py.allow_threads(|| {
+            let items = self.inner.pop_ready(ts, max_items);
+            serde_json::to_string(&items)
+        });
+        res.map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    pub fn __len__(&self) -> usize {
-        self.inner.len()
+    pub fn __len__(&self, py: Python<'_>) -> usize {
+        py.allow_threads(|| self.inner.len())
     }
 }
 
@@ -214,10 +217,10 @@ impl MdnsAdvertiser {
         }
     }
 
-    pub fn set_records_json(&self, records_json: &str) -> PyResult<()> {
+    pub fn set_records_json(&self, py: Python<'_>, records_json: &str) -> PyResult<()> {
         let recs: Vec<MdnsServiceRecord> = serde_json::from_str(records_json)
             .map_err(|e| PyValueError::new_err(format!("invalid mDNS records JSON: {e}")))?;
-        self.inner.set_records(recs);
+        py.allow_threads(|| self.inner.set_records(recs));
         Ok(())
     }
 
