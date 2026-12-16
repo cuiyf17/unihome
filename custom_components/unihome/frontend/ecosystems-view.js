@@ -1,5 +1,5 @@
-// Lazy-loaded multi-protocol hub, ESPHome, appliances, Haier, cameras, and Matter/Google bridge view.
-import { handleSmartCoreAction, renderSmartCoreCard } from "./smartcore-view.js";
+// Lazy-loaded multi-protocol hub, ESPHome, appliances, Haier, cameras, and Matter/Google/SmartCore bridge view.
+import { renderSmartCoreCard } from "./smartcore-view.js";
 import {
   bannerHtml,
   busyCall,
@@ -3467,9 +3467,6 @@ function _updateEntityState(s, eid, nextState) {
 }
 
 export async function handleAction({ fn, el, ds, panel, WS }) {
-  if (fn && String(fn).startsWith("sc_")) {
-    return handleSmartCoreAction({ fn, el, ds, panel, WS });
-  }
   const s = panel._s;
   const d = lazyDraft(panel, "ecosystems");
   const eco = (s.eco = s.eco || {});
@@ -3494,6 +3491,10 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           "mb_bridges", "bridge_overview", "hk_sheet", "mb_sync_res",
           "br_expose_res", "hk_reset_res", "mb_auth_token",
         ]) delete d[k];
+        if (s.lazyDraft?.smartcore) {
+          delete s.lazyDraft.smartcore.g_key;
+          delete s.lazyDraft.smartcore.g_show_key;
+        }
       }
       if (!keep("lan_brands")) {
         for (const k of ["lan_scan", "lan_probe", "lb_token", "lb_key", "lb_pass"]) delete d[k];

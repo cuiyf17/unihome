@@ -1,61 +1,141 @@
-/* SmartCore Omni-Gateway frontend sub-console (HAP + Matter Bridge + Gemini Home).
- * Built with Modern Web Guidance: accessible role="tablist" with underline indicator,
- * native <dialog> showModal() destructive confirmations, semantic <form> inputs with
- * <label for>, aria-describedby, autocomplete="off", and aria-pressed secret toggle.
- */
-import { esc as _esc } from "./view-utils.js";
+// Lazy-loaded SmartCore Omni-Gateway sub-console (HAP, Matter Bridge, and Gemini Home):
+// renders a WAI-ARIA role="tablist" with roving tabindex and arrow-key navigation,
+// imperative ShadowRoot <dialog> confirmations, data-bind="lazy.smartcore.*" drafts,
+// and safe data:image/svg+xml <img> QR previews.
+import {
+  busyCall,
+  copyText,
+  ensureStyle,
+  esc as _esc,
+  isZhLang,
+  lazyDraft,
+  NO_AUTO,
+  opt,
+  swRow,
+} from "./view-utils.js";
+
+const SC_TABS = ["hap", "matter", "gemini"];
+const _TAB_BOUND = new WeakSet();
 
 const SC_CSS = `
-.sc-card{margin-top:14px}
-.sc-tablist{display:flex;gap:4px;border-bottom:1px solid var(--divider-color,rgba(127,127,127,.22));margin:8px 0 14px;overflow-x:auto}
-.sc-tab{position:relative;background:none;border:0;color:var(--secondary-text-color,#6b7280);padding:9px 14px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;flex:none;white-space:nowrap}
-.sc-tab:focus-visible{outline:2px solid var(--primary-color,#0b57d0);outline-offset:-2px;border-radius:6px}
-.sc-tab[aria-selected="true"]{color:var(--primary-color,#0b57d0)}
-.sc-tab[aria-selected="true"]::after{content:"";position:absolute;inset:auto 0 0;border-block-end:3px solid var(--primary-color,#0b57d0)}
-.sc-qr{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px;border:1px solid var(--divider-color,rgba(127,127,127,.22));border-radius:10px;background:var(--card-background-color,#fff)}
-.sc-qr svg{width:136px;height:136px;background:#fff;padding:6px;border-radius:8px;flex:none}
-.sc-alert{padding:10px 12px;border-radius:8px;border:1px solid;margin:10px 0;font-size:13px}
-.sc-alert.warn{background:rgba(245,158,11,.10);border-color:rgba(245,158,11,.45)}
-.sc-alert.ok{background:rgba(16,185,129,.10);border-color:rgba(16,185,129,.4)}
-.sc-alert.err{background:rgba(239,68,68,.10);border-color:rgba(239,68,68,.4)}
+.sc-tablist{display:flex;gap:4px;border-bottom:1px solid var(--uh-div);margin:8px 0 14px;overflow-x:auto}
+.sc-tab{position:relative;background:none;border:0;color:var(--uh-sec);padding:9px 14px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;flex:none;white-space:nowrap}
+.sc-tab:hover{color:var(--uh-pt)}
+.sc-tab:focus-visible{outline:2px solid var(--uh-pri);outline-offset:-2px;border-radius:6px}
+.sc-tab[aria-selected="true"]{color:var(--uh-pri)}
+.sc-tab[aria-selected="true"]::after{content:"";position:absolute;inset:auto 0 0;border-block-end:3px solid var(--uh-pri)}
+.sc-qr{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2);color:var(--uh-pt)}
+.sc-qr-img{width:136px;height:136px;background:#fff;padding:6px;border-radius:8px;flex:none;display:block}
+.sc-qr-code{margin:4px 0}
+.sc-sub{margin:0 0 8px;font-size:12.5px}
+.sc-empty-hint{margin:4px 0;font-size:12.5px}
+.sc-alert{padding:10px 12px;border-radius:10px;border:1px solid var(--uh-div);margin:10px 0;font-size:13px;color:var(--uh-pt)}
+.sc-alert.warn{background:var(--uwb);border-color:color-mix(in oklab,var(--uh-warn) 38%,transparent)}
+.sc-alert.ok{background:var(--uob);border-color:color-mix(in oklab,var(--uh-ok) 38%,transparent)}
+.sc-alert.err{background:var(--ueb);border-color:color-mix(in oklab,var(--uh-err) 38%,transparent)}
 .sc-form{display:grid;gap:10px}
-.sc-field{display:flex;flex-direction:column;gap:4px}
-.sc-field label{font-size:12px;font-weight:600;color:var(--secondary-text-color,#6b7280)}
-.sc-field input,.sc-field select{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid var(--divider-color,rgba(127,127,127,.3));background:var(--card-background-color,transparent);color:inherit;min-height:38px;box-sizing:border-box}
-.sc-field input:focus-visible,.sc-field select:focus-visible{outline:2px solid var(--primary-color,#0b57d0);outline-offset:1px}
-.sc-hint{font-size:11.5px;color:var(--secondary-text-color,#6b7280)}
+.sc-field{display:flex;flex-direction:column;gap:4px;min-inline-size:0}
+.sc-field.span2{grid-column:1/-1}
+.sc-field label{font-size:12px;font-weight:600;color:var(--uh-sec)}
+.sc-field input,.sc-field select{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid var(--uh-bdr);background:var(--uh-s1);color:var(--uh-pt);min-height:38px;box-sizing:border-box;width:100%}
+.sc-field input:focus-visible,.sc-field select:focus-visible{outline:2px solid var(--uh-pri);outline-offset:1px}
+.sc-hint{font-size:11.5px;color:var(--uh-sec)}
 .sc-pwd-row{display:flex;gap:6px;align-items:center}
 .sc-pwd-row input{flex:1}
-dialog.sc-dlg{border:1px solid var(--divider-color,rgba(127,127,127,.3));border-radius:12px;padding:18px 20px;max-width:440px;width:calc(100% - 32px);background:var(--card-background-color,#fff);color:var(--primary-text-color,#111)}
+dialog.sc-dlg{border:1px solid var(--uh-bdr);border-radius:12px;padding:18px 20px;max-width:440px;width:calc(100% - 32px);background:var(--uh-s1);color:var(--uh-pt)}
 dialog.sc-dlg:modal{overscroll-behavior:contain}
-dialog.sc-dlg::backdrop{background:rgba(0,0,0,.48);overflow:hidden;overscroll-behavior:contain}
+dialog.sc-dlg::backdrop{background:rgba(0,0,0,.48)}
 dialog.sc-dlg h3{margin:0 0 8px;font-size:16px}
 dialog.sc-dlg .sc-dlg-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+@container(max-width:500px){.sc-field.span2{grid-column:auto}}
+@media (forced-colors:active){
+  .sc-tab[aria-selected="true"]{color:Highlight}
+  .sc-tab[aria-selected="true"]::after{border-block-end-color:Highlight}
+  .sc-tab:focus-visible,.sc-field input:focus-visible,.sc-field select:focus-visible{outline:2px solid Highlight}
+  .sc-qr,.sc-alert,dialog.sc-dlg{border-color:CanvasText}
+}
 `;
 
-function _ensureCss(panel) {
-  const sr = panel?.shadowRoot;
-  if (!sr || sr.querySelector("style[data-uh-smartcore-css]")) return;
-  const st = document.createElement("style");
-  st.setAttribute("data-uh-smartcore-css", "1");
-  st.textContent = SC_CSS;
-  sr.appendChild(st);
+function _draft(panel) {
+  return panel && typeof panel === "object" ? lazyDraft(panel, "smartcore") : {};
 }
 
-function _draft(panel) {
-  if (!panel || typeof panel !== "object") return {};
-  const s = (panel._s = panel._s || {});
-  const ld = (s.lazyDraft = s.lazyDraft || {});
-  return (ld.smartcore = ld.smartcore || {});
+function _isZh(panel, lang) {
+  return isZhLang(lang || panel?._effLang?.() || panel?.lang || panel?._hass?.locale?.language || panel?._hass?.language);
+}
+
+function _safeSvgImg(rawSvg, alt, esc) {
+  const s = typeof rawSvg === "string" ? rawSvg.trim() : "";
+  if (!s.startsWith("<svg")) return "";
+  return `<img src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(s)}" alt="${esc(alt)}" class="sc-qr-img">`;
+}
+
+function _clampPort(raw, fallback = 5540) {
+  const n = parseInt(String(raw ?? "").trim(), 10);
+  if (!Number.isFinite(n) || Number.isNaN(n)) return fallback;
+  return Math.max(1, Math.min(65535, n));
+}
+
+function _maybeAutoLoad(panel, d) {
+  if (!panel || typeof panel._ws !== "function") return;
+  if (d.status || d._sc_loading || d._sc_loaded) return;
+  d._sc_loading = true;
+  Promise.resolve(panel._ws("unihome/smartcore_status", {}))
+    .then((res) => {
+      d._sc_loaded = true;
+      if (res && !d.status) d.status = res;
+      panel._render?.();
+    })
+    .catch(() => {
+      d._sc_loaded = true;
+    })
+    .finally(() => {
+      d._sc_loading = false;
+    });
+}
+
+function _bindTabKeyboard(panel) {
+  const sr = panel?.shadowRoot;
+  if (!sr || typeof sr.addEventListener !== "function" || _TAB_BOUND.has(sr)) return;
+  _TAB_BOUND.add(sr);
+  sr.addEventListener("keydown", (e) => {
+    const tabEl = e.target?.closest
+      ? e.target.closest('.sc-tablist [role="tab"]')
+      : (e.target?.dataset?.fn === "sc_tab" ? e.target : null);
+    if (!tabEl) return;
+    const idx = SC_TABS.indexOf(tabEl.dataset?.tab);
+    if (idx < 0) return;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % SC_TABS.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + SC_TABS.length) % SC_TABS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = SC_TABS.length - 1;
+    else return;
+    e.preventDefault();
+    const nextTab = SC_TABS[nextIdx];
+    const d = _draft(panel);
+    d.tab = nextTab;
+    panel._render?.();
+    const focusNext = () => {
+      const btn = sr.getElementById?.(`sc-tab-${nextTab}`) || sr.querySelector?.(`#sc-tab-${nextTab}`);
+      btn?.focus?.({ preventScroll: true });
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(focusNext);
+    else if (typeof queueMicrotask === "function") queueMicrotask(focusNext);
+    else focusNext();
+  });
 }
 
 export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
-  _ensureCss(panel);
+  const sr = panel?.shadowRoot;
+  ensureStyle(sr, "data-uh-smartcore-css", SC_CSS);
+  _bindTabKeyboard(panel);
   const _icon = typeof icon === "function" ? icon : () => "";
   const d = _draft(panel);
-  const isZh = String(lang || "zh").toLowerCase().startsWith("zh");
+  _maybeAutoLoad(panel, d);
+  const isZh = _isZh(panel, lang);
   const st = d.status || null;
-  const tab = d.tab || "hap";
+  const tab = SC_TABS.includes(d.tab) ? d.tab : "hap";
   const scBusy = !!(busy && busy.has("smartcore"));
 
   const t = {
@@ -64,6 +144,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       ? "单 Rust 扩展直连：HomeKit 无损夺舍 + 纯原生 Matter Bridge + Gemini Home 语义中枢"
       : "Single Rust abi3 Core: Zero-Re-Pair HomeKit + Native Matter Bridge + Gemini Home",
     refresh: isZh ? "刷新状态" : "Refresh",
+    tablist: isZh ? "SmartCore 网关模式" : "SmartCore Gateways",
     t_hap: isZh ? "HomeKit 原生桥" : "HomeKit Bridge",
     t_matter: isZh ? "Matter / Google Home" : "Matter Bridge",
     t_gemini: isZh ? "Gemini Home 语义引擎" : "Gemini Home",
@@ -75,47 +156,51 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
   const sb = (st && st.switchboard) || {};
   const legacyHap = st && st.legacy_hap ? st.legacy_hap : null;
   const hamhList = (st && Array.isArray(st.hamh_installs) && st.hamh_installs) || [];
-  const portConflict = (matter && matter.port_conflict) || (st && st.port_conflict) || null;
+  const portConflict = st?.port_conflict ?? matter?.port_conflict ?? null;
 
-  const hapPanel = (() => {
+  const renderHapPanel = () => {
     const haItems = (legacyHap && legacyHap.homeassistant_homekit) || [];
     const hbItems = (legacyHap && legacyHap.homebridge) || [];
     const allLegacy = [...haItems, ...hbItems];
+    const hasBackups = Object.keys(hap.backups || {}).length > 0;
     const legacyHtml = allLegacy.length
       ? allLegacy
           .map(
             (b) => `<div class="row"><div class="name"><b>${esc(b.title || b.entry_id)}</b>
             <span class="pill">${esc(b.source === "homebridge" ? "Homebridge" : "HA HomeKit")}</span>
-            <small><code>${esc(b.mac || "")}</code> · :${esc(b.port)} · ${esc(b.paired_count || 0)} ${isZh ? "已配对端" : "paired"} · ${esc(b.aid_count || 0)} AIDs</small></div>
+            <small><code>${esc(b.mac || "")}</code> · :${esc(b.port)} · ${esc(b.paired_count || 0)} ${isZh ? "已配对端" : "paired"} · ${esc(b.aid_count || 0)} ${isZh ? "配件" : "AIDs"}</small></div>
             <button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_takeover_confirm" data-eid="${esc(b.entry_id)}" data-src="${esc(b.source)}" ${scBusy ? "disabled" : ""}>${isZh ? "一键无损夺舍" : "Lossless Takeover"}</button></div>`,
           )
           .join("")
-      : `<p class="muted" style="font-size:12.5px">${isZh ? "点击“扫描存量桥接”检查本地 HA HomeKit 或 Homebridge 存档。" : "Click Scan Legacy Bridges to detect HA HomeKit or Homebridge persist/ state."}</p>`;
+      : `<p class="muted sc-empty-hint">${isZh ? "点击“扫描存量桥接”检查本地 HA HomeKit 或 Homebridge 存档。" : "Click Scan Legacy Bridges to detect HA HomeKit or Homebridge persist/ state."}</p>`;
 
-    const qrBlock = hap.setup_qr_svg
-      ? `<div class="sc-qr mt8">${hap.setup_qr_svg}<div><b>${esc(hap.bridge_name || "SmartCore HAP")}</b><p class="muted" style="margin:4px 0"><code>${esc(hap.setup_uri || "")}</code></p><small>Port ${esc(hap.port || 0)} · Sessions ${esc(hap.metrics?.active_sessions || 0)} · 15ms Write Coalescing</small></div></div>`
+    const hapQrImg = _safeSvgImg(hap.setup_qr_svg, isZh ? "HomeKit 配对二维码" : "HomeKit Setup QR Code", esc);
+    const qrBlock = hapQrImg || hap.setup_uri
+      ? `<div class="sc-qr mt8">${hapQrImg}<div><b>${esc(hap.bridge_name || "SmartCore HAP")}</b><p class="muted sc-qr-code"><code>${esc(hap.setup_uri || "")}</code></p><small>${isZh ? "端口" : "Port"} ${esc(hap.port || 0)} · ${isZh ? "会话" : "Sessions"} ${esc(hap.metrics?.active_sessions || 0)} · ${isZh ? "15ms 写合并" : "15ms Write Coalescing"}</small></div></div>`
       : "";
 
     return `
       <div class="acts mb8">
         <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_scan" ${scBusy ? "disabled" : ""}>${_icon("magnify", 14)}${isZh ? "扫描存量桥接" : "Scan Legacy Bridges"}</button>
         <button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_create" ${scBusy ? "disabled" : ""}>${_icon("plus", 14)}${isZh ? "新建分桥" : "Create Bridge"}</button>
-        ${hap.running ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_rollback_confirm" ${scBusy ? "disabled" : ""}>${isZh ? "一键回滚原桥" : "Rollback"}</button>` : ""}
+        ${hap.running ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_stop" ${scBusy ? "disabled" : ""}>${isZh ? "停止 HAP 桥" : "Stop HAP"}</button>` : ""}
+        ${hasBackups ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_rollback_confirm" ${scBusy ? "disabled" : ""}>${isZh ? "一键回滚原桥" : "Rollback"}</button>` : ""}
       </div>
       ${legacyHtml}
       ${qrBlock}
     `;
-  })();
+  };
 
-  const matterPanel = (() => {
-    const manualPath = d.hamh_path || "";
+  const renderMatterPanel = () => {
+    const manualPath = d.hamh_path ?? "";
+    const portVal = d.m_port ?? matter.listen_port ?? 5540;
     const hamhHtml = hamhList.length
       ? hamhList
           .map((inst) =>
             (inst.bridges || [])
               .map(
                 (b) => `<div class="sc-alert ok"><b>${isZh ? "发现旧版 home-assistant-matter-hub" : "Detected Legacy HAMH"}: ${esc(b.name)}</b>
-                <div class="sc-hint">${esc(inst.launchd_label || inst.storage_path)} · ${esc(b.device_count || 0)} ${isZh ? "设备" : "devices"} · port ${esc(b.port)}</div>
+                <div class="sc-hint">${esc(inst.launchd_label || inst.storage_path)} · ${esc(b.device_count || 0)} ${isZh ? "设备" : "devices"} · ${isZh ? "端口" : "port"} ${esc(b.port)}</div>
                 <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_import_hamh" data-bid="${esc(b.id)}" data-path="${esc(inst.storage_path)}" ${scBusy ? "disabled" : ""}>${isZh ? "一键导入 HAMH 过滤规则与名称" : "Import HAMH Rules"}</button></div></div>`,
               )
               .join(""),
@@ -123,17 +208,25 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
           .join("")
       : "";
 
-    const conflictHtml = portConflict?.conflict
-      ? `<div class="sc-alert err" role="alert"><b>${isZh ? "端口 UDP :5540 占用冲突" : "UDP :5540 Port Conflict"}</b>
+    let conflictHtml = "";
+    if (portConflict?.conflict) {
+      conflictHtml = `<div class="sc-alert err" role="alert"><b>${isZh ? "端口 UDP :5540 占用冲突" : "UDP :5540 Port Conflict"}</b>
         <div>${esc(portConflict.message || "")}</div>
         ${portConflict.stop_command ? `<div class="mt8"><code>${esc(portConflict.stop_command)}</code> <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_copy_stop" data-cmd="${esc(portConflict.stop_command)}">${isZh ? "复制停用命令" : "Copy Stop Command"}</button></div>` : ""}
-        <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_start" ${scBusy ? "disabled" : ""}>${isZh ? "重新检测并接管 :5540" : "Recheck & Take Over :5540"}</button></div></div>`
-      : "";
+        <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_start" ${scBusy ? "disabled" : ""}>${isZh ? "重新检测并接管 :5540" : "Recheck & Take Over :5540"}</button></div></div>`;
+    } else if (portConflict?.http_port_alive) {
+      conflictHtml = `<div class="sc-alert warn" role="status"><b>${isZh ? "检测到旧版 HTTP 管理端口仍在运行" : "Legacy HTTP Port Alive"}</b>
+        <div>${esc(portConflict.message || (isZh ? "UDP :5540 当前空闲，但旧版 HAMH/Matterbridge HTTP 服务仍在运行。" : "UDP :5540 is free, though a legacy HAMH/Matterbridge HTTP service is still active."))}</div></div>`;
+    } else if (portConflict && portConflict.conflict === false) {
+      const checkedPort = portConflict.port || portVal || 5540;
+      conflictHtml = `<div class="sc-alert ok" role="status">${esc(portConflict.message || (isZh ? `UDP :${checkedPort} 空闲可用` : `UDP :${checkedPort} is free and ready`))}</div>`;
+    }
 
     const pairing = matter.pairing || {};
-    const pairingHtml = pairing.qr_svg
-      ? `<div class="sc-qr mt8">${pairing.qr_svg}<div><b>${isZh ? "Matter 1.3 配网码 (Google Home / Apple Home 通用)" : "Matter 1.3 Commissioning"}</b>
-        <p style="margin:4px 0"><code>${esc(pairing.manual_code || "")}</code></p>
+    const matterQrImg = _safeSvgImg(pairing.qr_svg, isZh ? "Matter 配网二维码" : "Matter Commissioning QR Code", esc);
+    const pairingHtml = matterQrImg || pairing.manual_code || pairing.qr_code
+      ? `<div class="sc-qr mt8">${matterQrImg}<div><b>${isZh ? "Matter 1.3 配网码 (Google Home / Apple Home 通用)" : "Matter 1.3 Commissioning"}</b>
+        <p class="sc-qr-code"><code>${esc(pairing.manual_code || "")}</code></p>
         <div class="sc-hint">${esc(pairing.qr_code || "")}</div>
         <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_ecm" ${scBusy ? "disabled" : ""}>${isZh ? "开启多生态增配窗口 (ECM)" : "Open Multi-Admin Window"}</button></div></div></div>`
       : "";
@@ -142,7 +235,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
     const fabricsHtml = fabrics.length
       ? `<div class="mt8"><b>${isZh ? "已绑定生态 Fabrics" : "Bound Fabrics"} (${fabrics.length})</b>${fabrics
           .map(
-            (f) => `<div class="row"><div class="name"><b>${esc(f.label || `Fabric #${f.fabric_index}`)}</b><small>Index ${esc(f.fabric_index)} · VID ${esc(f.vendor_id)}</small></div>
+            (f) => `<div class="row"><div class="name"><b>${esc(f.label || `Fabric #${f.fabric_index}`)}</b><small>${isZh ? "索引" : "Index"} ${esc(f.fabric_index)} · VID ${esc(f.vendor_id)}</small></div>
             <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_rm_fabric_confirm" data-fidx="${esc(f.fabric_index)}" ${scBusy ? "disabled" : ""}>${isZh ? "移除 Fabric" : "Remove"}</button></div>`,
           )
           .join("")}</div>`
@@ -153,8 +246,8 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       ${conflictHtml}
       <form class="sc-form" id="sc-matter-form">
         <div class="form-grid">
-          <div class="sc-field"><label for="sc-mat-port">${isZh ? "Matter UDP 端口" : "Matter UDP Port"}</label><input id="sc-mat-port" name="listen_port" type="text" inputmode="numeric" value="${esc(d.m_port ?? matter.listen_port ?? 5540)}" aria-describedby="sc-mat-port-h"><span id="sc-mat-port-h" class="sc-hint">${isZh ? "标准 Matter 端口 5540（IPv4/IPv6 双栈）" : "Standard Matter UDP port 5540"}</span></div>
-          <div class="sc-field"><label for="sc-hamh-path">${isZh ? "手动指定 HAMH 数据目录（可选）" : "Manual HAMH Storage Path (optional)"}</label><input id="sc-hamh-path" name="hamh_path" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" value="${esc(manualPath)}" placeholder="~/.home-assistant-matter-hub"></div>
+          <div class="sc-field"><label for="sc-mat-port">${isZh ? "Matter UDP 端口" : "Matter UDP Port"}</label><input id="sc-mat-port" name="listen_port" type="text" inputmode="numeric" data-bind="lazy.smartcore.m_port" value="${esc(portVal)}" aria-describedby="sc-mat-port-h"><span id="sc-mat-port-h" class="sc-hint">${isZh ? "标准 Matter 端口 5540（IPv4/IPv6 双栈）" : "Standard Matter UDP port 5540"}</span></div>
+          <div class="sc-field"><label for="sc-hamh-path">${isZh ? "手动指定 HAMH 数据目录（可选）" : "Manual HAMH Storage Path (optional)"}</label><input id="sc-hamh-path" name="hamh_path" type="text" ${NO_AUTO} data-bind="lazy.smartcore.hamh_path" value="${esc(manualPath)}" placeholder="~/.home-assistant-matter-hub"></div>
         </div>
         <div class="acts">
           <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_scan_hamh" ${scBusy ? "disabled" : ""}>${isZh ? "扫描 HAMH 存档" : "Scan HAMH"}</button>
@@ -167,249 +260,336 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       ${pairingHtml}
       ${fabricsHtml}
     `;
-  })();
+  };
 
-  const geminiPanel = (() => {
+  const renderGeminiPanel = () => {
     const showKey = !!d.g_show_key;
     const gMetrics = gemini.metrics || {};
     const fastTestRes = d.g_test_res || null;
+    const gProto = d.g_proto ?? gemini.protocol ?? "auto";
+    const gEn = d.g_en !== undefined ? !!d.g_en : !!gemini.enabled;
+    const gFast = d.g_fast !== undefined ? !!d.g_fast : gemini.local_fast_intent !== false;
     return `
       <form class="sc-form" id="sc-gemini-form">
         <div class="form-grid">
-          <div class="sc-field"><label for="sc-gem-proto">${isZh ? "协议模式" : "Protocol"}</label><select id="sc-gem-proto" name="protocol"><option value="auto" ${(d.g_proto || gemini.protocol || "auto") === "auto" ? "selected" : ""}>auto</option><option value="gemini" ${(d.g_proto || gemini.protocol) === "gemini" ? "selected" : ""}>Google Gemini Native</option><option value="openai" ${(d.g_proto || gemini.protocol) === "openai" ? "selected" : ""}>OpenAI Compatible</option></select></div>
-          <div class="sc-field"><label for="sc-gem-model">${isZh ? "模型" : "Model"}</label><input id="sc-gem-model" name="model" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" value="${esc(d.g_model ?? gemini.model ?? "gemini-2.5-flash")}"></div>
-          <div class="sc-field span2"><label for="sc-gem-url">${isZh ? "API Base URL" : "API Base URL"}</label><input id="sc-gem-url" name="base_url" type="url" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" value="${esc(d.g_url ?? gemini.base_url ?? "https://generativelanguage.googleapis.com")}"></div>
-          <div class="sc-field span2"><label for="sc-gem-key">${isZh ? "API Key" : "API Key"}</label><div class="sc-pwd-row"><input id="sc-gem-key" name="api_key" type="${showKey ? "text" : "password"}" autocomplete="off" placeholder="${gemini.key_set ? "***" : "AIza... / sk-..."}" value="${esc(d.g_key || "")}"><button type="button" class="btn sm" aria-pressed="${showKey}" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_toggle_key">${isZh ? (showKey ? "隐藏" : "显示") : (showKey ? "Hide" : "Show")}</button></div></div>
+          <div class="sc-field"><label for="sc-gem-proto">${isZh ? "协议模式" : "Protocol"}</label><select id="sc-gem-proto" name="protocol" data-bind="lazy.smartcore.g_proto">${opt("auto", "auto", gProto === "auto", false, esc)}${opt("gemini", "Google Gemini Native", gProto === "gemini", false, esc)}${opt("openai", "OpenAI Compatible", gProto === "openai", false, esc)}</select></div>
+          <div class="sc-field"><label for="sc-gem-model">${isZh ? "模型" : "Model"}</label><input id="sc-gem-model" name="model" type="text" ${NO_AUTO} data-bind="lazy.smartcore.g_model" value="${esc(d.g_model ?? gemini.model ?? "gemini-2.5-flash")}"></div>
+          <div class="sc-field span2"><label for="sc-gem-url">${isZh ? "API Base URL" : "API Base URL"}</label><input id="sc-gem-url" name="base_url" type="url" ${NO_AUTO} data-bind="lazy.smartcore.g_url" value="${esc(d.g_url ?? gemini.base_url ?? "https://generativelanguage.googleapis.com")}"></div>
+          <div class="sc-field span2"><label for="sc-gem-key">${isZh ? "API Key" : "API Key"}</label><div class="sc-pwd-row"><input id="sc-gem-key" name="api_key" type="${showKey ? "text" : "password"}" ${NO_AUTO} data-bind="lazy.smartcore.g_key" placeholder="${gemini.key_set ? "***" : "AIza... / sk-..."}" value="${esc(d.g_key || "")}"><button type="button" class="btn sm" aria-pressed="${showKey}" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_toggle_key">${isZh ? (showKey ? "隐藏" : "显示") : (showKey ? "Hide" : "Show")}</button></div></div>
         </div>
-        <label class="tog-row"><input id="sc-gem-en" type="checkbox" role="switch" class="sw" ${gemini.enabled ? "checked" : ""}><span>${isZh ? "启用 SmartCore Gemini Home 原生对话代理" : "Enable SmartCore Gemini Home Conversation Agent"}</span></label>
-        <label class="tog-row"><input id="sc-gem-fast" type="checkbox" role="switch" class="sw" ${gemini.local_fast_intent !== false ? "checked" : ""}><span>${isZh ? "开启本地 <0.5ms 快筛直通（零 Token 消耗）" : "Enable Local <0.5ms Fast-Intent Bypass"}</span></label>
+        ${swRow('id="sc-gem-en" data-bind="lazy.smartcore.g_en"', gEn, isZh ? "启用 SmartCore Gemini Home 原生对话代理" : "Enable SmartCore Gemini Home Conversation Agent", esc)}
+        ${swRow('id="sc-gem-fast" data-bind="lazy.smartcore.g_fast"', gFast, isZh ? "开启本地 <0.5ms 快筛直通（零 Token 消耗）" : "Enable Local <0.5ms Fast-Intent Bypass", esc)}
         <div class="acts">
           <button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_save" ${scBusy ? "disabled" : ""}>${isZh ? "保存并应用" : "Save Gemini Config"}</button>
           <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_sync" ${scBusy ? "disabled" : ""}>${isZh ? "同步 HA 设备与别名图" : "Sync HomeGraph"}</button>
         </div>
         <div class="sc-hint">${isZh ? "图谱设备" : "Graph Devices"}: ${esc(gMetrics.graph_devices || 0)} · ${isZh ? "Token 压缩率" : "Token Saved"}: ${esc((gMetrics.last_compression_pct || 0).toFixed(1))}% · ${isZh ? "快筛命中" : "Fast Hits"}: ${esc(gMetrics.fast_hits || 0)}</div>
-        <div class="sc-field mt8"><label for="sc-gem-test">${isZh ? "测试本地快筛 / 指令" : "Test Fast-Intent / Command"}</label><div class="sc-pwd-row"><input id="sc-gem-test" name="test_text" type="text" placeholder="${isZh ? "关闭客厅所有灯" : "turn off all living room lights"}" value="${esc(d.g_test_txt || "")}"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_test" ${scBusy ? "disabled" : ""}>${isZh ? "本地测速" : "Test"}</button></div></div>
-        ${fastTestRes ? `<div class="sc-alert ok">${esc(fastTestRes.answer || "")} <small>(${esc(fastTestRes.latency_us || 0)} us · fast=${esc(!!fastTestRes.used_fast_intent)})</small></div>` : ""}
+        <div class="sc-field mt8"><label for="sc-gem-test">${isZh ? "测试本地快筛 / 指令" : "Test Fast-Intent / Command"}</label><div class="sc-pwd-row"><input id="sc-gem-test" name="test_text" type="text" ${NO_AUTO} data-bind="lazy.smartcore.g_test_txt" data-enter="lazy" data-mod="smartcore" data-fn="sc_gem_test" placeholder="${isZh ? "关闭客厅所有灯" : "turn off all living room lights"}" value="${esc(d.g_test_txt || "")}"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_test" ${scBusy ? "disabled" : ""}>${isZh ? "本地测速" : "Test"}</button></div></div>
+        ${fastTestRes ? `<div class="sc-alert ok">${esc(fastTestRes.answer || "")} <small>(${esc(fastTestRes.latency_us || 0)} μs · ${esc(fastTestRes.used_fast_intent ? (isZh ? "本地快筛命中" : "Fast Intent") : (isZh ? "LLM 路径" : "LLM Path"))})</small></div>` : ""}
       </form>
     `;
-  })();
+  };
 
-  const dlg = d.confirm_dlg || null;
-  const dialogHtml = dlg
-    ? `<dialog class="sc-dlg" id="sc-confirm-dlg" aria-labelledby="sc-dlg-title">
-        <h3 id="sc-dlg-title">${esc(dlg.title)}</h3>
-        <p>${esc(dlg.body)}</p>
-        <form method="dialog" class="sc-dlg-acts">
-          <button value="cancel" class="btn sm" autofocus>${isZh ? "取消" : "Cancel"}</button>
-          <button value="confirm" class="btn sm pri">${esc(dlg.okLabel)}</button>
-        </form>
-      </dialog>`
-    : "";
+  const activePanelHtml = tab === "hap"
+    ? renderHapPanel()
+    : (tab === "matter" ? renderMatterPanel() : renderGeminiPanel());
 
-  return `
+  return `${sr ? "" : `<style>${SC_CSS}</style>`}
 <article class="card sc-card">
-  <h2>${_icon("memory", 20)}<span>${esc(t.title)}</span>
-    <span class="pill ${st?.runtime_running ? "ok" : ""}">${st?.runtime_running ? "Tokio Active" : "Lazy Idle"}</span>
-    <span class="pill num">FastPath ${esc(sb.fast_path_commands || 0)} · EchoGuard ${esc(sb.echo_suppressed || 0)}</span>
+  <h2>${_icon("hub", 20)}<span>${esc(t.title)}</span>
+    <span class="pill ${st?.runtime_running ? "ok" : ""}">${esc(st?.runtime_running ? (isZh ? "Tokio 运行中" : "Tokio Active") : (isZh ? "按需休眠" : "Lazy Idle"))}</span>
+    <span class="pill num">${esc(isZh ? "快通路" : "FastPath")} ${esc(sb.fast_path_commands || 0)} · ${esc(isZh ? "回声抑制" : "EchoGuard")} ${esc(sb.echo_suppressed || 0)}</span>
     <span class="sp"></span>
     <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_refresh" ${scBusy ? "disabled" : ""}>${_icon("refresh", 14, scBusy ? "spin" : "")}${esc(t.refresh)}</button>
   </h2>
-  <p class="muted" style="margin:0 0 8px;font-size:12.5px">${esc(t.sub)}</p>
-  <div class="sc-tablist" role="tablist" aria-label="SmartCore Gateways">
-    <button type="button" role="tab" id="sc-tab-hap" class="sc-tab" aria-selected="${tab === "hap"}" data-a="lazy" data-mod="smartcore" data-fn="sc_tab" data-tab="hap">${esc(t.t_hap)}</button>
-    <button type="button" role="tab" id="sc-tab-matter" class="sc-tab" aria-selected="${tab === "matter"}" data-a="lazy" data-mod="smartcore" data-fn="sc_tab" data-tab="matter">${esc(t.t_matter)}</button>
-    <button type="button" role="tab" id="sc-tab-gemini" class="sc-tab" aria-selected="${tab === "gemini"}" data-a="lazy" data-mod="smartcore" data-fn="sc_tab" data-tab="gemini">${esc(t.t_gemini)}</button>
+  <p class="muted sc-sub">${esc(t.sub)}</p>
+  <div class="sc-tablist" role="tablist" aria-label="${esc(t.tablist)}">
+    ${SC_TABS.map((k) => {
+      const active = tab === k;
+      return `<button type="button" role="tab" id="sc-tab-${k}" class="sc-tab" aria-selected="${active}" aria-controls="sc-panel-${k}" tabindex="${active ? 0 : -1}" data-a="lazy" data-mod="smartcore" data-fn="sc_tab" data-tab="${k}">${esc(t[`t_${k}`])}</button>`;
+    }).join("")}
   </div>
-  <div role="tabpanel" aria-labelledby="sc-tab-hap" ${tab === "hap" ? 'tabindex="0"' : "hidden"}>${hapPanel}</div>
-  <div role="tabpanel" aria-labelledby="sc-tab-matter" ${tab === "matter" ? 'tabindex="0"' : "hidden"}>${matterPanel}</div>
-  <div role="tabpanel" aria-labelledby="sc-tab-gemini" ${tab === "gemini" ? 'tabindex="0"' : "hidden"}>${geminiPanel}</div>
-  ${dialogHtml}
+  <div role="tabpanel" id="sc-panel-${tab}" aria-labelledby="sc-tab-${tab}" tabindex="0">${activePanelHtml}</div>
 </article>`;
 }
 
-async function _confirmModal(panel, dlgSpec) {
-  const d = _draft(panel);
-  d.confirm_dlg = dlgSpec;
-  panel._render();
-  const dlg = panel.shadowRoot?.getElementById("sc-confirm-dlg");
-  if (!dlg || typeof dlg.showModal !== "function") {
-    d.confirm_dlg = null;
-    return true;
+async function _confirmModal(panel, { title, body, okLabel, cancelLabel }) {
+  const sr = panel?.shadowRoot;
+  if (
+    !sr
+    || typeof sr.appendChild !== "function"
+    || typeof document === "undefined"
+    || typeof document.createElement !== "function"
+  ) {
+    return typeof window !== "undefined" && typeof window.confirm === "function"
+      ? !!window.confirm(`${title}\n\n${body}`)
+      : false;
   }
+  sr.querySelector?.("dialog.sc-dlg")?.remove?.();
+  const dlg = document.createElement("dialog");
+  dlg.className = "sc-dlg";
+  dlg.setAttribute("aria-labelledby", "sc-dlg-title");
+  dlg.innerHTML = `<h3 id="sc-dlg-title">${_esc(title)}</h3>
+    <p>${_esc(body)}</p>
+    <form method="dialog" class="sc-dlg-acts">
+      <button value="cancel" class="btn sm" autofocus>${_esc(cancelLabel)}</button>
+      <button value="confirm" class="btn sm pri">${_esc(okLabel)}</button>
+    </form>`;
+  if (typeof dlg.showModal !== "function") {
+    return typeof window !== "undefined" && typeof window.confirm === "function"
+      ? !!window.confirm(`${title}\n\n${body}`)
+      : false;
+  }
+  sr.appendChild(dlg);
   return await new Promise((resolve) => {
     dlg.addEventListener(
       "close",
       () => {
         const rv = dlg.returnValue;
         dlg.returnValue = "";
-        d.confirm_dlg = null;
-        panel._render();
+        dlg.remove?.();
         resolve(rv === "confirm");
       },
       { once: true },
     );
-    dlg.showModal();
+    try {
+      dlg.showModal();
+    } catch {
+      dlg.remove?.();
+      resolve(
+        typeof window !== "undefined" && typeof window.confirm === "function"
+          ? !!window.confirm(`${title}\n\n${body}`)
+          : false,
+      );
+    }
   });
 }
 
-export async function handleSmartCoreAction({ fn, ds, panel, WS }) {
+export async function handleAction({ fn, ds, panel, WS }) {
   const d = _draft(panel);
-  const busy = (panel._busy = panel._busy || new Set());
-  const runBusy = async (work) => {
-    busy.add("smartcore");
-    panel._render();
-    try {
-      await work();
-    } finally {
-      busy.delete("smartcore");
-      panel._render();
+  const isZh = _isZh(panel);
+  if (panel && typeof panel === "object") panel._busy = panel._busy || new Set();
+
+  const wsStatus = WS?.SMARTCORE_STATUS || "unihome/smartcore_status";
+  const wsHap = WS?.SMARTCORE_HAP_ACTION || "unihome/smartcore_hap_action";
+  const wsMatter = WS?.SMARTCORE_MATTER_ACTION || "unihome/smartcore_matter_action";
+  const wsGemini = WS?.SMARTCORE_GEMINI_ACTION || "unihome/smartcore_gemini_action";
+
+  const toastErr = (msg) => panel?._toast?.(msg || (isZh ? "操作失败" : "Action failed"));
+  const checkRes = (res) => {
+    if (res && res.ok === false) {
+      toastErr(res.error || res.message);
+      return false;
     }
+    return true;
   };
+  const runBusy = (work) =>
+    busyCall(panel, "smartcore", async () => {
+      try {
+        await work();
+      } catch (err) {
+        toastErr(err?.message || err?.code || String(err));
+      }
+    });
   const refresh = async () => {
-    d.status = await panel._ws(WS.SMARTCORE_STATUS, {});
+    const res = await panel._ws(wsStatus, {});
+    if (checkRes(res) && res) {
+      d.status = res;
+      d._sc_loaded = true;
+    }
   };
 
   if (fn === "sc_tab") {
-    d.tab = ds?.tab || "hap";
-    return panel._render();
+    d.tab = SC_TABS.includes(ds?.tab) ? ds.tab : "hap";
+    return panel._render?.();
   }
   if (fn === "sc_gem_toggle_key") {
     d.g_show_key = !d.g_show_key;
-    return panel._render();
+    return panel._render?.();
   }
   if (fn === "sc_copy_stop" && ds?.cmd) {
-    if (navigator?.clipboard?.writeText) await navigator.clipboard.writeText(ds.cmd);
-    panel._toast?.(ds.cmd);
-    return;
+    return copyText(ds.cmd, panel, isZh ? "已复制停用命令" : "Stop command copied");
   }
   if (fn === "sc_refresh") return runBusy(refresh);
   if (fn === "sc_hap_scan") {
     return runBusy(async () => {
-      const res = await panel._ws(WS.SMARTCORE_HAP_ACTION, { action: "scan" });
+      const res = await panel._ws(wsHap, { action: "scan" });
+      if (!checkRes(res)) return;
       d.status = { ...(d.status || {}), legacy_hap: res };
     });
   }
   if (fn === "sc_hap_takeover_confirm") {
+    const src = ds?.src || "homeassistant_homekit";
+    const isHb = src === "homebridge";
+    const eid = ds?.eid || "";
     const ok = await _confirmModal(panel, {
-      title: "确认无损夺舍原 HomeKit 桥",
-      body: `将自动备份原存档并停用旧 HA HomeKit 条目 (${ds?.eid || ""})，由 SmartCore Rust HAP 原地接管同一端口与已配对客户端。`,
-      okLabel: "确认夺舍",
+      title: isZh
+        ? (isHb ? "确认无损夺舍 Homebridge 桥" : "确认无损夺舍原 HA HomeKit 桥")
+        : (isHb ? "Confirm Lossless Homebridge Takeover" : "Confirm Lossless HA HomeKit Takeover"),
+      body: isZh
+        ? (isHb
+            ? `将备份 Homebridge persist/ 存档 (${eid}) 并接管其 MAC、PIN 与已配对客户端（建议先停止原 Homebridge 进程避免端口冲突）。`
+            : `将自动备份原存档并停用旧 HA HomeKit 条目 (${eid})，由 SmartCore Rust HAP 原地接管同一端口与已配对客户端。`)
+        : (isHb
+            ? `Back up Homebridge persist/ state (${eid}) and take over its MAC, PIN, and paired clients (stop the original Homebridge process first to avoid port conflicts).`
+            : `Back up the existing state, disable the legacy HA HomeKit entry (${eid}), and let SmartCore Rust HAP take over the same port and paired clients.`),
+      okLabel: isZh ? "确认夺舍" : "Take Over",
+      cancelLabel: isZh ? "取消" : "Cancel",
     });
     if (!ok) return;
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_HAP_ACTION, {
-        action: "takeover",
-        entry_id: ds?.eid || "",
-        source: ds?.src || "homeassistant_homekit",
-      });
+      const res = await panel._ws(wsHap, { action: "takeover", entry_id: eid, source: src });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_hap_rollback_confirm") {
     const ok = await _confirmModal(panel, {
-      title: "确认回滚原 HA HomeKit 桥",
-      body: "将停止 SmartCore Rust HAP 并将最新配对密钥同步回原 HA HomeKit。",
-      okLabel: "确认回滚",
+      title: isZh ? "确认回滚原 HA HomeKit 桥" : "Confirm Rollback to HA HomeKit",
+      body: isZh
+        ? "将停止 SmartCore Rust HAP 并将最新配对密钥同步回原 HA HomeKit。"
+        : "Stop SmartCore Rust HAP and sync the latest pairing keys back to the original HA HomeKit entry.",
+      okLabel: isZh ? "确认回滚" : "Rollback",
+      cancelLabel: isZh ? "取消" : "Cancel",
     });
     if (!ok) return;
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_HAP_ACTION, { action: "rollback" });
+      const res = await panel._ws(wsHap, { action: "rollback" });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_hap_create") {
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_HAP_ACTION, { action: "create_bridge" });
+      const res = await panel._ws(wsHap, { action: "create_bridge" });
+      if (!checkRes(res)) return;
+      await refresh();
+    });
+  }
+  if (fn === "sc_hap_stop") {
+    return runBusy(async () => {
+      const res = await panel._ws(wsHap, { action: "stop" });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_matter_scan_hamh") {
-    const mp = panel.shadowRoot?.getElementById("sc-hamh-path")?.value || "";
+    const mp = panel.shadowRoot?.getElementById?.("sc-hamh-path")?.value ?? d.hamh_path ?? "";
     d.hamh_path = mp;
     return runBusy(async () => {
-      const r = await panel._ws(WS.SMARTCORE_MATTER_ACTION, { action: "scan_hamh", storage_path: mp });
+      const r = await panel._ws(wsMatter, { action: "scan_hamh", storage_path: mp });
+      if (!checkRes(r)) return;
       d.status = { ...(d.status || {}), hamh_installs: r.installs || [] };
     });
   }
   if (fn === "sc_matter_import_hamh") {
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_MATTER_ACTION, {
+      const res = await panel._ws(wsMatter, {
         action: "import_hamh",
         bridge_id: ds?.bid || "",
         storage_path: ds?.path || d.hamh_path || "",
       });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_matter_check_port") {
-    const portVal = parseInt(panel.shadowRoot?.getElementById("sc-mat-port")?.value || "5540", 10) || 5540;
+    const portVal = _clampPort(panel.shadowRoot?.getElementById?.("sc-mat-port")?.value ?? d.m_port, 5540);
     d.m_port = portVal;
     return runBusy(async () => {
-      const r = await panel._ws(WS.SMARTCORE_MATTER_ACTION, { action: "check_port", port: portVal });
-      d.status = { ...(d.status || {}), port_conflict: r };
+      const r = await panel._ws(wsMatter, { action: "check_port", port: portVal });
+      if (!checkRes(r)) return;
+      const prevMatter = (d.status && d.status.matter) || {};
+      d.status = {
+        ...(d.status || {}),
+        port_conflict: r,
+        matter: { ...prevMatter, port_conflict: r },
+      };
+      if (r?.conflict) {
+        toastErr(r.message || (isZh ? `端口 :${portVal} 被占用` : `Port :${portVal} is in use`));
+      } else if (r?.http_port_alive) {
+        panel._toast?.(r.message || (isZh ? `旧版 HTTP 端口仍在运行，UDP :${portVal} 空闲` : `Legacy HTTP port alive; UDP :${portVal} is free`));
+      } else {
+        panel._toast?.(r?.message || (isZh ? `UDP :${portVal} 空闲可用` : `UDP :${portVal} is free`));
+      }
     });
   }
   if (fn === "sc_matter_start") {
-    const portVal = parseInt(panel.shadowRoot?.getElementById("sc-mat-port")?.value || "5540", 10) || 5540;
+    const portVal = _clampPort(panel.shadowRoot?.getElementById?.("sc-mat-port")?.value ?? d.m_port, 5540);
     d.m_port = portVal;
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_MATTER_ACTION, { action: "start", port: portVal });
+      const res = await panel._ws(wsMatter, { action: "start", port: portVal });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_matter_stop") {
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_MATTER_ACTION, { action: "stop" });
+      const res = await panel._ws(wsMatter, { action: "stop" });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_matter_ecm") {
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_MATTER_ACTION, { action: "open_commissioning" });
+      const res = await panel._ws(wsMatter, { action: "open_commissioning" });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_matter_rm_fabric_confirm") {
     const fidx = parseInt(ds?.fidx || "0", 10);
     const ok = await _confirmModal(panel, {
-      title: `移除 Fabric #${fidx}`,
-      body: "移除后对应生态中枢需重新配网才能继续控制。",
-      okLabel: "移除",
+      title: isZh ? `移除 Fabric #${fidx}` : `Remove Fabric #${fidx}`,
+      body: isZh
+        ? "移除后对应生态中枢需重新配网才能继续控制。"
+        : "After removal, that ecosystem controller must be re-commissioned to regain control.",
+      okLabel: isZh ? "移除" : "Remove",
+      cancelLabel: isZh ? "取消" : "Cancel",
     });
     if (!ok) return;
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_MATTER_ACTION, { action: "remove_fabric", fabric_index: fidx });
+      const res = await panel._ws(wsMatter, { action: "remove_fabric", fabric_index: fidx });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_gem_save") {
     const sr = panel.shadowRoot;
     const cfg = {
-      enabled: !!sr?.getElementById("sc-gem-en")?.checked,
-      local_fast_intent: !!sr?.getElementById("sc-gem-fast")?.checked,
-      protocol: sr?.getElementById("sc-gem-proto")?.value || "auto",
-      model: sr?.getElementById("sc-gem-model")?.value || "gemini-2.5-flash",
-      base_url: sr?.getElementById("sc-gem-url")?.value || "",
+      enabled: sr?.getElementById?.("sc-gem-en")?.checked ?? (d.g_en !== undefined ? !!d.g_en : !!d.status?.gemini?.enabled),
+      local_fast_intent: sr?.getElementById?.("sc-gem-fast")?.checked ?? (d.g_fast !== undefined ? !!d.g_fast : d.status?.gemini?.local_fast_intent !== false),
+      protocol: sr?.getElementById?.("sc-gem-proto")?.value ?? d.g_proto ?? d.status?.gemini?.protocol ?? "auto",
+      model: sr?.getElementById?.("sc-gem-model")?.value ?? d.g_model ?? d.status?.gemini?.model ?? "gemini-2.5-flash",
+      base_url: sr?.getElementById?.("sc-gem-url")?.value ?? d.g_url ?? d.status?.gemini?.base_url ?? "",
     };
-    const keyVal = sr?.getElementById("sc-gem-key")?.value || "";
+    const keyVal = sr?.getElementById?.("sc-gem-key")?.value ?? d.g_key ?? "";
     if (keyVal) cfg.api_key = keyVal;
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_GEMINI_ACTION, { action: "save", config: cfg });
+      const res = await panel._ws(wsGemini, { action: "save", config: cfg });
+      if (!checkRes(res)) return;
+      delete d.g_key;
       await refresh();
+      panel._toast?.(panel?.t?.saved || (isZh ? "已保存" : "Saved"));
     });
   }
   if (fn === "sc_gem_sync") {
     return runBusy(async () => {
-      await panel._ws(WS.SMARTCORE_GEMINI_ACTION, { action: "sync_graph" });
+      const res = await panel._ws(wsGemini, { action: "sync_graph" });
+      if (!checkRes(res)) return;
       await refresh();
     });
   }
   if (fn === "sc_gem_test") {
-    const txt = panel.shadowRoot?.getElementById("sc-gem-test")?.value || "";
+    const txt = panel.shadowRoot?.getElementById?.("sc-gem-test")?.value ?? d.g_test_txt ?? "";
     d.g_test_txt = txt;
     if (!txt.trim()) return;
     return runBusy(async () => {
-      d.g_test_res = await panel._ws(WS.SMARTCORE_GEMINI_ACTION, { action: "test_fast_intent", text: txt });
+      const res = await panel._ws(wsGemini, { action: "test_fast_intent", text: txt, lang: isZh ? "zh" : "en" });
+      if (!checkRes(res)) return;
+      d.g_test_res = res;
     });
   }
 }
+
+export const handleSmartCoreAction = handleAction;

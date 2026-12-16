@@ -6,7 +6,8 @@ To ensure offline, China-network, and ARM-box installations work without downloa
 archives from GitHub via pip, the pure-Python ``unihome`` core package is bundled inside
 ``_lib/unihome/`` and added to ``sys.path`` by ``_bootstrap.py``.
 
-Usage: build_release_zip.py --tag v0.1.1 [--out dist/unihome.zip]
+Usage: build_release_zip.py --tag v0.1.1 [--out dist/unihome.zip] [--native all|none|TAG,...]
+                            [--split-dir dist] [--slim-universal] [--wheel-req REQ]
 """
 from __future__ import annotations
 
@@ -45,7 +46,6 @@ _GZ_CONVERT_JSON = frozenset({
     "_lib/unihome/core/customizes/data/miio2miot.json",
     "_lib/unihome/core/customizes/data/spec_patches.json",
 })
-_KEEP_DOC_PY: frozenset[str] = frozenset()
 _FIXED_TIME = (2020, 1, 1, 0, 0, 0)  # same bytes for the same input
 _LEGAL_FILES: tuple[tuple[Path, str], ...] = (
     (ROOT / "LICENSE", "LICENSE"),
@@ -84,7 +84,7 @@ def _fix_calc_spaces(css: str) -> str:
                 depth -= 1
             j += 1
         expr = css[pos + 5 : j - 1] if depth == 0 else css[pos + 5 :]
-        fixed = re.sub(r"(?<=[\w%)])\+(?=[\w(])", " + ", expr)
+        fixed = re.sub(r"(?<=[\w%)])\+(?=[\w(.+-])", " + ", expr)
         out.append(f"calc({fixed}{')' if depth == 0 else ''}")
         i = j
     return "".join(out)
@@ -1060,7 +1060,7 @@ def _collect(
 
 
 def _migrate_offline_deferred() -> bool:
-    """Only skip cli/migrate_offline.py if cli/migrate_cmd.py no longer imports it at module top level."""
+    """Only skip cli/migrate_offline.py when cli/migrate_cmd.py does not import it at module top level."""
     cmd_py = CORE_PKG / "cli" / "migrate_cmd.py"
     if not cmd_py.is_file():
         return False
@@ -1176,7 +1176,7 @@ def _transform_entry(
         if keys and (packed := pack_locale_module(text, keys)) is not None:
             return name, packed.encode("utf-8"), zipfile.ZIP_DEFLATED
         return name, minify_js(text).encode("utf-8"), zipfile.ZIP_DEFLATED
-    if name.endswith(".py") and name not in _KEEP_DOC_PY:
+    if name.endswith(".py"):
         return name, strip_python(data.decode("utf-8"), prune_imports=True).encode("utf-8"), zipfile.ZIP_DEFLATED
     return name, data, zipfile.ZIP_DEFLATED
 
@@ -1202,6 +1202,20 @@ def _write_zip_from_transformed(out: Path, items: list[tuple[str, bytes, int]]) 
     return out
 
 
+def _build_with_count(
+    tag: str,
+    out: Path,
+    *,
+    native_tags: tuple[str, ...] | None = None,
+    extra_requirements: tuple[str, ...] = (),
+) -> tuple[Path, int]:
+    manifest = stamped_manifest(tag, extra_requirements=extra_requirements)
+    entries = _entries(native_tags=native_tags)
+    locale_keys = _locale_key_tables()
+    transformed = [_transform_entry(p, name, manifest, locale_keys) for p, name in entries]
+    return _write_zip_from_transformed(out, transformed), len(transformed)
+
+
 def build(
     tag: str,
     out: Path,
@@ -1209,11 +1223,12 @@ def build(
     native_tags: tuple[str, ...] | None = None,
     extra_requirements: tuple[str, ...] = (),
 ) -> Path:
-    manifest = stamped_manifest(tag, extra_requirements=extra_requirements)
-    entries = _entries(native_tags=native_tags)
-    locale_keys = _locale_key_tables()
-    transformed = [_transform_entry(p, name, manifest, locale_keys) for p, name in entries]
-    return _write_zip_from_transformed(out, transformed)
+    return _build_with_count(
+        tag,
+        out,
+        native_tags=native_tags,
+        extra_requirements=extra_requirements,
+    )[0]
 
 
 def build_split_releases(
@@ -1314,8 +1329,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{out} ({out.stat().st_size} bytes)")
         return 0
     native_tags = _parse_native_arg(args.native)
-    out = build(args.tag, args.out, native_tags=native_tags)
-    print(f"{out} ({out.stat().st_size} bytes, {len(files(native_tags=native_tags))} files)")
+    out, file_count = _build_with_count(args.tag, args.out, native_tags=native_tags)
+    print(f"{out} ({out.stat().st_size} bytes, {file_count} files)")
     return 0
 
 

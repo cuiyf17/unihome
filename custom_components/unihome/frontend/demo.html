@@ -249,6 +249,17 @@ AI.rules.push({ ...aiRule("每天晚上 10 点关掉客厅灯"), status: "enable
 AI.audit.push({ ts: now() - 600, batch: 1, source: "conversation", did: DEVICES[0].did, name: DEVICES[0].name, kind: "set", target: "light.on", value: false, before: true, after: false, ok: true, error: "", reason: "关灯", undone: false, risk: null });
 
 let centralSsh = { enabled: true, host: "10.0.0.8", port: 22, user: "root", key_path: "", has_password: true, mode: "lan_direct", remote_port: 0, lan_port: 18889, plaintext: true };
+const smartcoreState = {
+  runtime_running: false,
+  switchboard: { total_devices: 12, fast_path_devices: 10, total_commands: 0, fast_path_commands: 0, echo_suppressed: 0 },
+  hap: { enabled: false, running: false, bridge_name: "SmartCore HAP", port: 21065, setup_uri: "", setup_qr_svg: "", backups: {}, metrics: { active_sessions: 0 } },
+  matter: { enabled: false, running: false, listen_port: 5540, fabrics: [], pairing: {}, port_conflict: { conflict: false, port: 5540 } },
+  gemini: { enabled: false, running: false, protocol: "auto", model: "gemini-2.5-flash", base_url: "https://generativelanguage.googleapis.com", key_set: false, local_fast_intent: true, metrics: { graph_devices: 12, last_compression_pct: 68.5, fast_hits: 0 } },
+  legacy_hap: { homeassistant_homekit: [], homebridge: [], total: 0 },
+  hamh_installs: [],
+  port_conflict: { conflict: false, port: 5540 },
+};
+const scIsZh = (m) => String(m?.lang || hass?.language || "").toLowerCase().startsWith("zh");
 const HANDLERS = {
   "unihome/central_ssh_probe": (m) => ({ reachable: true, host: m.host, model: "RD08-demo", ports: [1883, 18883], local_mips_port: 1883, plaintext_available: true, has_socat: true, has_python3: false, central_running: true, recommended_mode: "lan_direct", error: "" }),
   "unihome/central_ssh_save": (m) => { centralSsh = { ...centralSsh, enabled: m.enabled !== false, host: m.host, port: m.port || 22, lan_port: m.lan_port || 18889, user: m.user || "root", key_path: m.key_path || "", has_password: !!(m.password || (m.keep_password && centralSsh.has_password)), mode: m.mode || "ssh_tunnel", plaintext: m.plaintext !== false }; return { central_ssh: { ...centralSsh } }; },
@@ -425,18 +436,141 @@ const HANDLERS = {
   "unihome/ecosystem_curate_apply": (m) => ({ ok: true, dry_run: !!m.dry_run, applied: !m.dry_run, target: m.target || "homekit", snapshot_id: "demo-snap-1" }),
   "unihome/ecosystem_curate_rollback": (m) => ({ ok: true, target: m.target || "homekit", snapshot_id: m.snapshot_id || "demo-snap-1" }),
   "unihome/smartcore_status": () => ({
-    runtime_running: false,
-    switchboard: { total_devices: 12, fast_path_devices: 10, total_commands: 0, fast_path_commands: 0, echo_suppressed: 0 },
-    hap: { enabled: false, running: false },
-    matter: { enabled: false, running: false, listen_port: 5540, fabrics: [], pairing: {} },
-    gemini: { enabled: false, running: false, protocol: "auto", model: "gemini-2.5-flash", local_fast_intent: true, metrics: {} },
-    legacy_hap: { homeassistant_homekit: [], homebridge: [], total: 0 },
-    hamh_installs: [],
-    port_conflict: { conflict: false },
+    ...structuredClone(smartcoreState),
+    runtime_running: !!(smartcoreState.hap.running || smartcoreState.matter.running || smartcoreState.gemini.enabled),
   }),
-  "unihome/smartcore_hap_action": () => ({ ok: true, running: false }),
-  "unihome/smartcore_matter_action": () => ({ ok: true, installs: [], conflict: false }),
-  "unihome/smartcore_gemini_action": (m) => ({ ok: true, answer: `已处理 ${m.text || ""}`, used_fast_intent: true, latency_us: 150 }),
+  "unihome/smartcore_hap_action": (m) => {
+    const zh = scIsZh(m);
+    if (m.action === "scan") {
+      smartcoreState.legacy_hap = {
+        homeassistant_homekit: [{ entry_id: "hk_1", source: "homeassistant_homekit", title: "UniHome Bridge", mac: "AA:BB:CC:DD:EE:01", port: 21063, paired_count: 2, aid_count: 18 }],
+        homebridge: [{ entry_id: "hb_main", source: "homebridge", title: "Homebridge Persist", mac: "AA:BB:CC:DD:EE:02", port: 51826, paired_count: 1, aid_count: 9 }],
+        total: 2,
+      };
+      return { ok: true, ...structuredClone(smartcoreState.legacy_hap) };
+    }
+    if (m.action === "create_bridge" || m.action === "start" || m.action === "takeover") {
+      smartcoreState.hap = {
+        ...smartcoreState.hap,
+        enabled: true,
+        running: true,
+        bridge_name: "SmartCore HAP",
+        port: 21065,
+        setup_uri: "X-HM://0023ISYWYSMART",
+        setup_qr_svg: qrPlaceholder(),
+        backups: m.action === "takeover"
+          ? { ...(smartcoreState.hap.backups || {}), [m.entry_id || "hk_1"]: { source: m.source || "homeassistant_homekit" } }
+          : (smartcoreState.hap.backups || {}),
+        metrics: { active_sessions: 1 },
+      };
+      return { ok: true, running: true, hap: structuredClone(smartcoreState.hap) };
+    }
+    if (m.action === "stop") {
+      smartcoreState.hap.running = false;
+      return { ok: true, running: false };
+    }
+    if (m.action === "rollback") {
+      smartcoreState.hap.running = false;
+      smartcoreState.hap.backups = {};
+      return { ok: true, running: false, message: zh ? "已回滚" : "Rolled back" };
+    }
+    return { ok: true, running: !!smartcoreState.hap.running };
+  },
+  "unihome/smartcore_matter_action": (m) => {
+    const zh = scIsZh(m);
+    if (m.action === "scan_hamh") {
+      smartcoreState.hamh_installs = [{
+        storage_path: m.storage_path || "~/.home-assistant-matter-hub",
+        launchd_label: "com.hamh.demo",
+        bridges: [{ id: "hamh_1", name: "HAMH Main", device_count: 14, port: 5540 }],
+      }];
+      return { ok: true, installs: structuredClone(smartcoreState.hamh_installs) };
+    }
+    if (m.action === "import_hamh") {
+      smartcoreState.matter.imported_bridge = m.bridge_id || "hamh_1";
+      return { ok: true, imported: 14, bridge_id: m.bridge_id || "hamh_1" };
+    }
+    if (m.action === "check_port") {
+      const port = Number(m.port || smartcoreState.matter.listen_port || 5540);
+      const res = {
+        ok: true,
+        conflict: false,
+        http_port_alive: false,
+        port,
+        message: zh ? `UDP :${port} 空闲可用` : `UDP :${port} is free`,
+      };
+      smartcoreState.port_conflict = res;
+      smartcoreState.matter.port_conflict = res;
+      return res;
+    }
+    if (m.action === "start") {
+      const port = Number(m.port || smartcoreState.matter.listen_port || 5540);
+      smartcoreState.matter = {
+        ...smartcoreState.matter,
+        enabled: true,
+        running: true,
+        listen_port: port,
+        pairing: { manual_code: "3497-011-2332", qr_code: "MT:Y.K9042C00KA0648G00", qr_svg: qrPlaceholder() },
+        fabrics: smartcoreState.matter.fabrics?.length
+          ? smartcoreState.matter.fabrics
+          : [{ fabric_index: 1, label: "Google Home", vendor_id: "0x6006" }],
+        port_conflict: { conflict: false, port },
+      };
+      smartcoreState.port_conflict = { conflict: false, port };
+      return { ok: true, running: true, matter: structuredClone(smartcoreState.matter) };
+    }
+    if (m.action === "stop") {
+      smartcoreState.matter.running = false;
+      return { ok: true, running: false };
+    }
+    if (m.action === "open_commissioning") {
+      smartcoreState.matter.pairing = { manual_code: "3497-011-2332", qr_code: "MT:Y.K9042C00KA0648G00", qr_svg: qrPlaceholder() };
+      return { ok: true, pairing: structuredClone(smartcoreState.matter.pairing) };
+    }
+    if (m.action === "remove_fabric") {
+      smartcoreState.matter.fabrics = (smartcoreState.matter.fabrics || []).filter((f) => f.fabric_index !== m.fabric_index);
+      return { ok: true, fabrics: structuredClone(smartcoreState.matter.fabrics) };
+    }
+    return { ok: true, installs: [], conflict: false };
+  },
+  "unihome/smartcore_gemini_action": (m) => {
+    const zh = scIsZh(m);
+    if (m.action === "save") {
+      const cfg = m.config || {};
+      smartcoreState.gemini = {
+        ...smartcoreState.gemini,
+        enabled: !!cfg.enabled,
+        running: !!cfg.enabled,
+        local_fast_intent: cfg.local_fast_intent !== false,
+        protocol: cfg.protocol || smartcoreState.gemini.protocol || "auto",
+        model: cfg.model || smartcoreState.gemini.model || "gemini-2.5-flash",
+        base_url: cfg.base_url ?? smartcoreState.gemini.base_url ?? "",
+        key_set: Boolean(smartcoreState.gemini.key_set || cfg.api_key),
+      };
+      return { ok: true, gemini: structuredClone(smartcoreState.gemini) };
+    }
+    if (m.action === "sync_graph") {
+      smartcoreState.gemini.metrics = {
+        ...smartcoreState.gemini.metrics,
+        graph_devices: (smartcoreState.gemini.metrics?.graph_devices || 12) + 1,
+      };
+      return { ok: true, graph_devices: smartcoreState.gemini.metrics.graph_devices };
+    }
+    if (m.action === "test_fast_intent") {
+      smartcoreState.gemini.metrics = {
+        ...smartcoreState.gemini.metrics,
+        fast_hits: (smartcoreState.gemini.metrics?.fast_hits || 0) + 1,
+      };
+      smartcoreState.switchboard.fast_path_commands += 1;
+      return {
+        ok: true,
+        answer: zh ? `已本地快筛执行：${m.text || ""}` : `Executed via local fast-intent: ${m.text || ""}`,
+        used_fast_intent: true,
+        latency_us: 150,
+      };
+    }
+    return { ok: true };
+  },
   "unihome/sgcc_status": () => ({
     enabled: true,
     provider: "sgcc",
@@ -711,8 +845,9 @@ const connection = {
 };
 
 const lang = qs.get("lang") || "zh-Hans";
-const hass = { language: lang, locale: { language: lang }, states, connection, callService };
+const hass = { language: lang, locale: { language: lang }, themes: { darkMode: theme === "dark" }, states, connection, callService };
 const panel = document.querySelector("unihome-panel");
+panel.dataset.theme = theme === "dark" ? "dark" : "light";
 panel.panel = { url_path: "unihome" };
 panel.narrow = qs.has("narrow") || innerWidth < 870;
 panel.hass = hass;
@@ -782,7 +917,14 @@ if (qs.get("open_acct")) setTimeout(() => {
 }, 400);
 if (qs.get("dev")) setTimeout(() => panel._act("dev_open", { dataset: { did: qs.get("dev"), tab: qs.get("tab") || "" } }), 300);
 
-document.getElementById("b-theme").onclick = () => { document.body.classList.toggle("dark"); document.body.classList.toggle("light"); };
+document.getElementById("b-theme").onclick = () => {
+  const isDark = !document.body.classList.contains("dark");
+  document.body.classList.toggle("dark", isDark);
+  document.body.classList.toggle("light", !isDark);
+  hass.themes = { ...(hass.themes || {}), darkMode: isDark };
+  panel.dataset.theme = isDark ? "dark" : "light";
+  setHass();
+};
 document.getElementById("b-lang").onclick = () => { hass.language = hass.language.startsWith("zh") ? "en" : "zh-Hans"; hass.locale = { language: hass.language }; setHass(); panel._render(); };
 </script>
 </body>
