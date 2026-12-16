@@ -164,7 +164,7 @@ const status = () => {
     if (d.path) byPath.set(d.path, (byPath.get(d.path) || 0) + 1);
   }
   return {
-    version: "0.5.1",
+    version: "0.5.2",
     counts: { devices: DEVICES.length, online, offline: DEVICES.length - online, entities },
     transports: TRANSPORTS.map(({ base, ...t }) => ({ ...t, devices: byPath.get(t.name) || 0 })),
     latency_history: hist,

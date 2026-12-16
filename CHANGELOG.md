@@ -5,6 +5,18 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [0.5.2] - 2026-12-16
+
+### Added
+
+- **XiaoAI `unihome.xiaoai_speak` Service & MiNA `text_to_speech` Fallback (`#113`)**: Added `unihome.xiaoai_speak` service plus automatic MiNA `text_to_speech` priority/fallback for `xiaomi.wifispeaker.oh2p` / `oh2` across `notify` (`play-text`), `intelligent_speaker`, XiaoAI bridge, and voice assistant output without unmuting.
+- **Synchronous Zero-Tokio Rust Stream Kernels (`unihome_core` Stages 1–3)**: Added `EsphomeStreamCodec` (Noise `NNpsk0`/varint), `MqttStreamDecoder` (3.1.1/5.0), `mips_pack`/`mips_unpack`, `PropDiffCache` dirty-checked heartbeat filter, and `RouteLatencyTable` zero-GC quantile ring buffer.
+
+### Fixed & Improved
+
+- **Bath-Heater `climate` Classification & Light-Group Protection (`#113`)**: Classified bath-heater devices (`raile.bhf_light.sdjyby`, `bath-heater`, `bhf_light`) as `climate` across backend & UI and protected them from light-group member hiding.
+- **`smarthome-core@c46cd54` Audit Hardening**: Added idempotent `BleMeshEngine.register_mibeacon_key`, incremental `BleAdapter` key sync/unregister, unified `CatalogEngine` entry+block memory budget & lock-free scan, and O(N) runtime routing.
+
 ## [0.5.1] - 2026-12-15
 
 ### Added
