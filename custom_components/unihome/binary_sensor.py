@@ -221,7 +221,7 @@ async def _post_setup_router_wan(hass: Any, entry: Any, async_add_entities: Any)
         if coord is not None:
             from .ecosystems.router_wan import RouterWanBinarySensor
 
-            async_add_entities([RouterWanBinarySensor(coord, entry)])
+            async_add_entities([RouterWanBinarySensor(coord)])
 
 
 async_setup_entry = make_platform_setup(

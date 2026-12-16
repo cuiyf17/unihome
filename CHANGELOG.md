@@ -7,6 +7,12 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-16
+
+### Fixed
+
+- **Router WAN Platform Setup Arguments**: Fixed `RouterWanSensor` and `RouterWanBinarySensor` instantiation arguments in `sensor.py` (`_post_setup_sensors`) and `binary_sensor.py` (`_post_setup_router_wan`) when `router_wan.enabled` is `True`.
+
 ## [0.6.1] - 2026-12-16
 
 ### Added

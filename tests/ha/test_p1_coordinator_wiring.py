@@ -92,3 +92,38 @@ def test_router_wan_stays_dormant_when_disabled_and_diag_redacts() -> None:
         }
     )
     assert redacted["entry"]["options"]["ai_api_key"] == diagnostics.REDACTED
+
+
+@pytest.mark.asyncio
+async def test_router_wan_post_setup_hooks_instantiate_entities() -> None:
+    from tests.ha.test_router_wan import _ensure_router_wan_ha_stubs
+
+    _ensure_router_wan_ha_stubs()
+    from custom_components.unihome import binary_sensor as bs_mod, sensor as sensor_mod
+
+    coord = SimpleNamespace(
+        device_key="192.168.1.202",
+        data={"connected": True, "external_ip": "1.2.3.4", "uptime_s": 100, "bytes_received": 10, "bytes_sent": 20},
+        device_info={},
+        async_add_listener=lambda *a, **kw: (lambda: None),
+    )
+    rt = SimpleNamespace(async_ensure_router_wan=AsyncMock(return_value=coord))
+    entry = SimpleNamespace(
+        options={"router_wan": {"enabled": True, "host": "192.168.1.202"}},
+        runtime_data=rt,
+    )
+
+    added_sensors: list[object] = []
+    added_bins: list[object] = []
+    await sensor_mod._post_setup_sensors(object(), entry, added_sensors.extend)
+    await bs_mod._post_setup_router_wan(object(), entry, added_bins.extend)
+
+    assert len(added_bins) == 1
+    assert added_bins[0].unique_id == "router_wan_192.168.1.202_wan_status"
+    assert len(added_sensors) == 4
+    assert {s.unique_id for s in added_sensors} == {
+        "router_wan_192.168.1.202_external_ip",
+        "router_wan_192.168.1.202_uptime",
+        "router_wan_192.168.1.202_bytes_received",
+        "router_wan_192.168.1.202_bytes_sent",
+    }
