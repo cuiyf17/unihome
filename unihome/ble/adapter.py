@@ -1513,10 +1513,14 @@ class BleAdapter:
         if m.kind == "onoff":
             return self._publish_prop(node.did, 2 + elem_idx, 1, d["on"], src)
         if m.kind == "lightness":
-            bri = meshmod.sig_lightness_to_miot(d["lightness"], node.formats, node.prop_ranges, (2, 2))
+            bri = meshmod.sig_lightness_to_miot(
+                d["lightness"], node.formats, getattr(node, "prop_ranges", None), (2, 2)
+            )
             return self._publish_prop(node.did, 2, 2, bri, src)
         if m.kind == "ctl":
-            bri = meshmod.sig_lightness_to_miot(d["lightness"], node.formats, node.prop_ranges, (2, 2))
+            bri = meshmod.sig_lightness_to_miot(
+                d["lightness"], node.formats, getattr(node, "prop_ranges", None), (2, 2)
+            )
             return (
                 self._publish_prop(node.did, 2, 2, bri, src)
                 + self._publish_prop(node.did, 2, 3, d["temperature"], src)
@@ -1524,7 +1528,9 @@ class BleAdapter:
         if m.kind == "ctl_temp":
             return self._publish_prop(node.did, 2, 3, d["temperature"], src)
         if m.kind == "light_hsl":
-            bri = meshmod.sig_lightness_to_miot(d["lightness"], node.formats, node.prop_ranges, (2, 2))
+            bri = meshmod.sig_lightness_to_miot(
+                d["lightness"], node.formats, getattr(node, "prop_ranges", None), (2, 2)
+            )
             return (
                 self._publish_prop(node.did, 2, 2, bri, src)
                 + self._publish_prop(node.did, 2, 4, d["rgb"], src)

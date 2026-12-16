@@ -687,7 +687,7 @@ class MeshStateStore:
             if dev is None:
                 return
             if rule.notify.upper() == "824E" and (rule.siid, rule.piid) == (2, 2) and rule.fmt == "uint8":
-                rng = dev.prop_ranges.get((2, 2))
+                rng = (getattr(dev, "prop_ranges", None) or {}).get((2, 2))
                 is_raw16 = (
                     rng[1] >= 65535.0
                     if rng is not None and rng[1] > rng[0]

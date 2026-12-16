@@ -579,19 +579,21 @@ def _apply_spec_to_mesh_device(
     """Propagate spec formats and ranges onto Mesh state and heal stale `uint8` 824E rules."""
     if formats:
         mdev.formats.update(formats)
-    if ranges:
-        mdev.prop_ranges.update(ranges)
+    mdev_ranges = getattr(mdev, "prop_ranges", None)
+    if ranges and isinstance(mdev_ranges, dict):
+        mdev_ranges.update(ranges)
     if isinstance(mnode_map, dict) and mdev.pri_address in mnode_map:
         mnode = mnode_map[mdev.pri_address]
         if formats:
             mnode.formats.update(formats)
-        if ranges:
-            mnode.prop_ranges.update(ranges)
+        mnode_ranges = getattr(mnode, "prop_ranges", None)
+        if ranges and isinstance(mnode_ranges, dict):
+            mnode_ranges.update(ranges)
     r_bri = mdev.learned_rules.get((2, 2))
     if r_bri is not None and r_bri.notify.upper() == "824E" and r_bri.fmt == "uint8":
         from unihome.ble.mesh import sig_lightness_uses_raw_u16
 
-        if sig_lightness_uses_raw_u16(mdev.formats, mdev.prop_ranges, (2, 2)):
+        if sig_lightness_uses_raw_u16(mdev.formats, mdev_ranges, (2, 2)):
             from unihome.transports.esphome_mesh.state import MeshRule
 
             state.record_learned_rule(

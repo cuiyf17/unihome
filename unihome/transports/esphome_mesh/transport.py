@@ -138,7 +138,9 @@ def _resolve_rule_target(
             notify = _LIGHT_SET_NOTIFY.get(piid, notify)
     if dev.proto == "miot":
         notify, idx = "C5", 0
-    elif notify == "824E" and meshmod.sig_lightness_uses_raw_u16(dev.formats, dev.prop_ranges, (siid, piid)):
+    elif notify == "824E" and meshmod.sig_lightness_uses_raw_u16(
+        dev.formats, getattr(dev, "prop_ranges", None), (siid, piid)
+    ):
         fmt = "uint16"
 
     dst = dev.pri_address if is_grp else (dev.pri_address + idx)
@@ -161,7 +163,9 @@ def _encode_set_access(
     if notify == "824E":
         op = meshmod.OP_LIGHTNESS_SET_UNACK if is_grp else meshmod.OP_LIGHTNESS_SET
         eff_formats = dev.formats if (siid, piid) in dev.formats else ({(siid, piid): fmt} if fmt else {})
-        lightness_u16 = meshmod.miot_to_sig_lightness(int(value), eff_formats, dev.prop_ranges, (siid, piid))
+        lightness_u16 = meshmod.miot_to_sig_lightness(
+            int(value), eff_formats, getattr(dev, "prop_ranges", None), (siid, piid)
+        )
         return dst, op + meshmod._U16_LE.pack(lightness_u16) + bytes([t]), "824E"
     if notify in ("8266", "8260"):
         kelvin = max(800, min(20000, int(value)))
@@ -443,7 +447,7 @@ class EspHomeMeshTransport(Transport):
                 ele_num=d.ele_num,
                 category=d.category,
                 mac=d.mac,
-                prop_ranges=dict(d.prop_ranges),
+                prop_ranges=dict(getattr(d, "prop_ranges", None) or {}),
             )
             for d in self.state.devices.values()
             if d.pri_address > 0
@@ -524,7 +528,7 @@ class EspHomeMeshTransport(Transport):
 
         bri_fmt = (
             "uint16"
-            if meshmod.sig_lightness_uses_raw_u16(dev.formats, dev.prop_ranges, (2, 2))
+            if meshmod.sig_lightness_uses_raw_u16(dev.formats, getattr(dev, "prop_ranges", None), (2, 2))
             else (dev.formats.get((2, 2)) or "uint8")
         )
         if msg.kind == "miot_status":
@@ -628,16 +632,22 @@ class EspHomeMeshTransport(Transport):
             if val is not None:
                 self._check_verify_prop(dev, siid, piid, val)
         elif kind == "lightness":
-            bri = meshmod.sig_lightness_to_miot(d["lightness"], dev.formats, dev.prop_ranges, (2, 2))
+            bri = meshmod.sig_lightness_to_miot(
+                d["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+            )
             self._check_verify_prop(dev, 2, 2, bri)
         elif kind == "ctl":
-            bri = meshmod.sig_lightness_to_miot(d["lightness"], dev.formats, dev.prop_ranges, (2, 2))
+            bri = meshmod.sig_lightness_to_miot(
+                d["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+            )
             self._check_verify_prop(dev, 2, 2, bri)
             self._check_verify_prop(dev, 2, 3, d["temperature"])
         elif kind == "ctl_temp":
             self._check_verify_prop(dev, 2, 3, d["temperature"])
         elif kind == "light_hsl":
-            bri = meshmod.sig_lightness_to_miot(d["lightness"], dev.formats, dev.prop_ranges, (2, 2))
+            bri = meshmod.sig_lightness_to_miot(
+                d["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+            )
             self._check_verify_prop(dev, 2, 2, bri)
             self._check_verify_prop(dev, 2, 4, d["rgb"])
 
@@ -1063,18 +1073,24 @@ class EspHomeMeshTransport(Transport):
             fmt = dev.formats.get((siid, piid), "")
             return meshmod.decode_miot_value(fmt, bytes(msg.data.get("raw") or b""), miot_type=msg.data.get("miot_type"))
         if msg.kind == "lightness":
-            return meshmod.sig_lightness_to_miot(msg.data["lightness"], dev.formats, dev.prop_ranges, (2, 2))
+            return meshmod.sig_lightness_to_miot(
+                msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+            )
         if msg.kind == "ctl_temp":
             return int(msg.data["temperature"])
         if msg.kind == "ctl":
             return (
                 int(msg.data["temperature"])
                 if piid == 3
-                else meshmod.sig_lightness_to_miot(msg.data["lightness"], dev.formats, dev.prop_ranges, (2, 2))
+                else meshmod.sig_lightness_to_miot(
+                    msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+                )
             )
         if msg.kind == "light_hsl":
             return (
-                meshmod.sig_lightness_to_miot(msg.data["lightness"], dev.formats, dev.prop_ranges, (2, 2))
+                meshmod.sig_lightness_to_miot(
+                    msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+                )
                 if piid == 2
                 else msg.data.get("rgb")
             )
