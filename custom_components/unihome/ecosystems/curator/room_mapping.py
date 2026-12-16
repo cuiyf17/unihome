@@ -90,13 +90,6 @@ for _cn, _ens in BILINGUAL_ROOM_DICT:
         _EN_ALIAS_CANONICAL.setdefault(_ntok, _en)
 
 
-def _canon_en_case(raw_en: str) -> str:
-    norm = _norm_room_token(raw_en)
-    if norm in _EN_ALIAS_CANONICAL:
-        return _EN_ALIAS_CANONICAL[norm]
-    return " ".join(w.capitalize() if w.islower() else w for w in norm.split())
-
-
 def bilingual_en_for_cn(ha_name: str) -> str:
     """Return recommended English room name for a Chinese HA area name, if known."""
     name = str(ha_name or "").strip()

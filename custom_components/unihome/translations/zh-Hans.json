@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "所有设置（中枢、连接方式、云端登录、蓝牙密钥、日志）都在侧边栏的 UniHome 面板里：{panel}。点“提交”关闭此窗口，不会改动任何设置。",
+        "description": "在此选择要配置的 SmartCore 模块，或直接关闭不作更改。其余所有设置（中枢、连接方式、云端登录、蓝牙密钥、日志）都在侧边栏的 UniHome 面板中：{panel}。",
         "data": {
           "section": "操作"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini 智家"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "电费余额"

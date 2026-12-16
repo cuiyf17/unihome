@@ -6,11 +6,11 @@ filters while protecting against silent UDP :5540 double-binding conflicts.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
+import errno
 import fnmatch
 import getpass
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -19,6 +19,7 @@ import socket
 import subprocess
 from typing import Any
 
+from ._common import read_json_file
 from .hap_storage import resolve_config_dir
 
 _FLAG_STORAGE_RE = re.compile(r"""--storage-location(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s\\]+))""")
@@ -54,11 +55,12 @@ def _parse_hamh_launch_agent(plist_path: Path) -> dict[str, Any] | None:
     label = str(doc.get("Label") or "").strip()
     args = [str(x) for x in (doc.get("ProgramArguments") or ()) if x is not None]
     workdir = str(doc.get("WorkingDirectory") or "").strip()
-    env_vars = {
-        str(k): str(v)
-        for k, v in (doc.get("EnvironmentVariables") or {}).items()
-        if isinstance(doc.get("EnvironmentVariables"), Mapping)
-    }
+    raw_env = doc.get("EnvironmentVariables")
+    env_vars = (
+        {str(k): str(v) for k, v in raw_env.items()}
+        if isinstance(raw_env, Mapping)
+        else {}
+    )
 
     joined = " ".join(args)
     if args and Path(args[0]).is_file() and args[0].endswith(".sh"):
@@ -105,15 +107,6 @@ def _parse_hamh_launch_agent(plist_path: Path) -> dict[str, Any] | None:
         "mdns_interface": iface,
         "strip_global_ipv6": strip_global_v6,
     }
-
-
-def _read_json_safe(path: Path) -> Any:
-    try:
-        if not path.is_file() or path.stat().st_size > 4_194_304:
-            return None
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
 
 
 def _convert_hamh_filter(raw_filter: Any) -> dict[str, Any]:
@@ -165,11 +158,13 @@ def _convert_hamh_filter(raw_filter: Any) -> dict[str, Any]:
     _bucket(include_items, inc_domains, inc_areas, inc_labels, inc_entities, inc_patterns, inc_platforms)
     _bucket(exclude_items, exc_domains, exc_areas, exc_labels, exc_entities, exc_patterns, exc_platforms)
 
+    include_mode = str(flt.get("includeMode") or flt.get("include_mode") or "any").strip().lower()
     mode = "include" if (inc_domains or inc_areas or inc_labels or inc_entities or inc_patterns or inc_platforms) else (
         "exclude" if (exc_domains or exc_areas or exc_labels or exc_entities or exc_patterns or exc_platforms) else "all"
     )
     return {
         "mode": mode,
+        "include_mode": "all" if include_mode == "all" else "any",
         "domains": sorted(set(inc_domains)),
         "areas": sorted(set(inc_areas)),
         "labels": sorted(set(inc_labels)),
@@ -186,65 +181,115 @@ def _convert_hamh_filter(raw_filter: Any) -> dict[str, Any]:
     }
 
 
+def _lower_set(items: Any) -> frozenset[str]:
+    if not items:
+        return frozenset()
+    return frozenset(str(x).strip().lower() for x in items if str(x).strip())
+
+
+def _lower_tuple(items: Any) -> tuple[str, ...]:
+    if not items:
+        return ()
+    return tuple(str(x).strip().lower() for x in items if str(x).strip())
+
+
+def compile_hamh_filter(flt: Mapping[str, Any]) -> Callable[[Mapping[str, Any]], bool]:
+    """Compile a converted HAMH filter into a fast ``frozenset``-backed predicate."""
+    exc_doms = _lower_set(flt.get("exclude_domains"))
+    exc_areas = _lower_set(flt.get("exclude_areas"))
+    exc_lbls = _lower_set(flt.get("exclude_labels"))
+    exc_plats = _lower_set(flt.get("exclude_platforms"))
+    exc_eids = _lower_set(flt.get("exclude_entities"))
+    exc_pats = _lower_tuple(flt.get("exclude_patterns"))
+
+    inc_doms = _lower_set(flt.get("domains"))
+    inc_areas = _lower_set(flt.get("areas"))
+    inc_lbls = _lower_set(flt.get("labels"))
+    inc_plats = _lower_set(flt.get("platforms"))
+    inc_eids = _lower_set(flt.get("include_entities"))
+    inc_pats = _lower_tuple(flt.get("include_patterns"))
+
+    has_inc = bool(inc_doms or inc_areas or inc_lbls or inc_plats or inc_eids or inc_pats)
+    mode = str(flt.get("mode") or ("include" if has_inc else "all")).strip().lower()
+    raw_flt = flt.get("raw_hamh_filter")
+    raw_inc_mode = raw_flt.get("includeMode") if isinstance(raw_flt, Mapping) else None
+    include_all = (
+        str(flt.get("include_mode") or flt.get("includeMode") or raw_inc_mode or "any")
+        .strip()
+        .lower()
+        == "all"
+    )
+
+    def _match(snapshot: Mapping[str, Any]) -> bool:
+        eid = str(snapshot.get("entity_id") or "").strip().lower()
+        if not eid:
+            return False
+        dom = str(snapshot.get("domain") or eid.partition(".")[0]).strip().lower()
+        snap_areas = {
+            str(snapshot.get(k) or "").strip().lower()
+            for k in ("area_id", "area_name", "room")
+            if str(snapshot.get(k) or "").strip()
+        }
+        platform = str(snapshot.get("platform") or "").strip().lower()
+        labels = {str(x).strip().lower() for x in (snapshot.get("labels") or ()) if str(x).strip()}
+
+        if (
+            dom in exc_doms
+            or bool(snap_areas & exc_areas)
+            or bool(labels & exc_lbls)
+            or (bool(platform) and platform in exc_plats)
+            or eid in exc_eids
+            or any(fnmatch.fnmatchcase(eid, pat) for pat in exc_pats)
+        ):
+            return False
+
+        if not has_inc:
+            return mode != "include"
+
+        if include_all:
+            if inc_doms and dom not in inc_doms:
+                return False
+            if inc_areas and not (snap_areas & inc_areas):
+                return False
+            if inc_lbls and not (labels & inc_lbls):
+                return False
+            if inc_plats and platform not in inc_plats:
+                return False
+            if inc_eids and eid not in inc_eids:
+                return False
+            if inc_pats and not any(fnmatch.fnmatchcase(eid, pat) for pat in inc_pats):
+                return False
+            return True
+
+        return (
+            dom in inc_doms
+            or bool(snap_areas & inc_areas)
+            or bool(labels & inc_lbls)
+            or (bool(platform) and platform in inc_plats)
+            or eid in inc_eids
+            or any(fnmatch.fnmatchcase(eid, pat) for pat in inc_pats)
+        )
+
+    return _match
+
+
 def matches_hamh_filter(snapshot: Mapping[str, Any], flt: Mapping[str, Any]) -> bool:
     """Evaluate a converted HAMH filter (glob patterns, domains, areas, labels, platforms)."""
-    eid = str(snapshot.get("entity_id") or "").strip().lower()
-    if not eid:
-        return False
-    dom = str(snapshot.get("domain") or eid.partition(".")[0]).strip().lower()
-    area = str(snapshot.get("area_id") or snapshot.get("area_name") or "").strip().lower()
-    platform = str(snapshot.get("platform") or "").strip().lower()
-    labels = {str(x).strip().lower() for x in (snapshot.get("labels") or ()) if str(x).strip()}
-
-    def _matches(doms: Iterable[str], areas: Iterable[str], lbls: Iterable[str], plats: Iterable[str], eids: Iterable[str], pats: Iterable[str]) -> bool:
-        if dom in set(doms):
-            return True
-        if area and area in set(areas):
-            return True
-        if labels and (labels & set(lbls)):
-            return True
-        if platform and platform in set(plats):
-            return True
-        if eid in set(eids):
-            return True
-        for pat in pats:
-            if fnmatch.fnmatchcase(eid, pat.lower()):
-                return True
-        return False
-
-    if _matches(
-        flt.get("exclude_domains") or (),
-        flt.get("exclude_areas") or (),
-        flt.get("exclude_labels") or (),
-        flt.get("exclude_platforms") or (),
-        flt.get("exclude_entities") or (),
-        flt.get("exclude_patterns") or (),
-    ):
-        return False
-
-    has_inc = any(
-        bool(flt.get(k))
-        for k in ("domains", "areas", "labels", "platforms", "include_entities", "include_patterns")
-    )
-    if not has_inc:
-        return True
-    return _matches(
-        flt.get("domains") or (),
-        flt.get("areas") or (),
-        flt.get("labels") or (),
-        flt.get("platforms") or (),
-        flt.get("include_entities") or (),
-        flt.get("include_patterns") or (),
-    )
+    return compile_hamh_filter(flt)(snapshot)
 
 
-def _parse_hamh_storage_dir(storage_dir: Path, launchd_meta: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+def _parse_hamh_storage_dir(
+    storage_dir: Path,
+    launchd_meta: Mapping[str, Any] | None = None,
+    *,
+    include_secrets: bool = False,
+) -> dict[str, Any] | None:
     if not storage_dir.is_dir():
         return None
 
     app_dir = storage_dir / "app"
     bridges: list[dict[str, Any]] = []
-    identities = _read_json_safe(app_dir / "entity-identities.data")
+    identities = read_json_file(app_dir / "entity-identities.data", dict_only=False)
     ident_map = (
         identities.get("identities")
         if isinstance(identities, Mapping) and isinstance(identities.get("identities"), Mapping)
@@ -276,7 +321,7 @@ def _parse_hamh_storage_dir(storage_dir: Path, launchd_meta: Mapping[str, Any] |
             port_i = int(doc.get("port") or 5540)
         except (TypeError, ValueError):
             port_i = 5540
-        return {
+        rec: dict[str, Any] = {
             "id": bid,
             "name": str(doc.get("name") or f"Matter Hub {bid[:8]}"),
             "port": port_i,
@@ -285,18 +330,21 @@ def _parse_hamh_storage_dir(storage_dir: Path, launchd_meta: Mapping[str, Any] |
             "filter": flt,
             "feature_flags": dict(ff),
             "basic_information": dict(basic),
-            "passcode": comm.get("passcode"),
             "discriminator": comm.get("discriminator"),
-            "manual_pairing_code": str(comm.get("manualPairingCode") or ""),
-            "qr_pairing_code": str(comm.get("qrPairingCode") or ""),
+            "has_passcode": comm.get("passcode") is not None,
             "is_commissioned": bool(comm.get("isCommissioned", False)),
             "fabric_count": len(comm.get("fabrics") or []) if isinstance(comm.get("fabrics"), list) else 0,
             "anchored_entities": sorted(set(a for a in anchors if a)),
             "source_file": str(source_file),
         }
+        if include_secrets:
+            rec["passcode"] = comm.get("passcode")
+            rec["manual_pairing_code"] = str(comm.get("manualPairingCode") or "")
+            rec["qr_pairing_code"] = str(comm.get("qrPairingCode") or "")
+        return rec
 
     # Layout A: @riddix/hamh v5 KV storage under app/bridges.ids & app/bridges.<id>
-    ids_doc = _read_json_safe(app_dir / "bridges.ids")
+    ids_doc = read_json_file(app_dir / "bridges.ids", dict_only=False)
     seen_files: set[Path] = set()
     if isinstance(ids_doc, list):
         for raw_id in ids_doc:
@@ -305,7 +353,7 @@ def _parse_hamh_storage_dir(storage_dir: Path, launchd_meta: Mapping[str, Any] |
                 continue
             bf = app_dir / f"bridges.{bid}"
             seen_files.add(bf)
-            doc = _read_json_safe(bf)
+            doc = read_json_file(bf, dict_only=False)
             if isinstance(doc, Mapping):
                 norm = _normalize_bridge_doc(doc, bf)
                 if norm:
@@ -315,7 +363,7 @@ def _parse_hamh_storage_dir(storage_dir: Path, launchd_meta: Mapping[str, Any] |
         for bf in sorted(app_dir.glob("bridges.*")):
             if bf in seen_files or bf.name in ("bridges.ids", "bridges.version"):
                 continue
-            doc = _read_json_safe(bf)
+            doc = read_json_file(bf, dict_only=False)
             if isinstance(doc, Mapping):
                 norm = _normalize_bridge_doc(doc, bf)
                 if norm and all(b["id"] != norm["id"] for b in bridges):
@@ -324,7 +372,7 @@ def _parse_hamh_storage_dir(storage_dir: Path, launchd_meta: Mapping[str, Any] |
     # Layout B: Flat JSON bridge configs directly inside storage_dir/*.json
     if not bridges:
         for jf in sorted(storage_dir.glob("*.json")):
-            doc = _read_json_safe(jf)
+            doc = read_json_file(jf, dict_only=False)
             if isinstance(doc, Mapping) and ("filter" in doc or "bridges" in doc):
                 if isinstance(doc.get("bridges"), list):
                     for item in doc["bridges"]:
@@ -359,6 +407,7 @@ def scan_hamh_installations(
     extra_paths: Iterable[str | Path] = (),
     launch_agents_dir: str | Path | None = None,
     include_home_defaults: bool = True,
+    include_secrets: bool = False,
 ) -> list[dict[str, Any]]:
     """Scan LaunchAgents, env vars, standard paths, and manual paths for HAMH configs."""
     cfg_dir = resolve_config_dir(config_dir=config_dir)
@@ -398,7 +447,9 @@ def scan_hamh_installations(
         if cand in seen:
             continue
         seen.add(cand)
-        parsed_dir = _parse_hamh_storage_dir(cand, candidate_meta.get(cand))
+        parsed_dir = _parse_hamh_storage_dir(
+            cand, candidate_meta.get(cand), include_secrets=include_secrets
+        )
         if parsed_dir is not None:
             installs.append(parsed_dir)
     return installs
@@ -413,8 +464,8 @@ def _probe_udp_busy(family: int, bind_host: str, port: int) -> bool:
                 sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         sock.bind((bind_host, int(port)))
         return False
-    except OSError:
-        return True
+    except OSError as err:
+        return err.errno in (errno.EADDRINUSE, errno.EACCES)
     finally:
         if sock is not None:
             with suppress(OSError):
@@ -538,6 +589,7 @@ def check_matter_port_conflict(
 
 __all__ = [
     "check_matter_port_conflict",
+    "compile_hamh_filter",
     "matches_hamh_filter",
     "scan_hamh_installations",
 ]

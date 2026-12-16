@@ -114,7 +114,6 @@ def _normalize_bridge_record(raw: dict[str, Any], backend: str) -> dict[str, Any
         "commissioned": bool(comm.get("isCommissioned") or comm.get("commissioned") or raw.get("commissioned")),
         "fabric_count": len(comm.get("fabrics") or ()) if isinstance(comm.get("fabrics"), list) else int(raw.get("fabric_count") or 0),
         "commissioning": {
-            "passcode": passcode,
             "discriminator": discriminator,
             "qr_payload": qr_code,
             "manual_code": manual,
@@ -291,6 +290,7 @@ class MatterBridgeClient:
         if self.backend in ("hamh", "matterbridge"):
             return self.backend, None, None, None
         health_data: dict[str, Any] | None = None
+        tried_bridges = False
         try:
             st, data = await self._request("GET", "/api/health", timeout_s=min(2.0, self.timeout_s))
             if st < 400 and isinstance(data, dict):
@@ -301,19 +301,21 @@ class MatterBridgeClient:
                     or "matter" in data
                     or "matter" in json.dumps(data).lower()
                 ):
+                    tried_bridges = True
                     st2, bdata = await self._request("GET", "/api/matter/bridges", timeout_s=1.5)
                     if st2 < 400 and isinstance(bdata, (list, dict)):
                         self.backend = "hamh"
                         return "hamh", health_data, bdata, None
         except MatterBridgeClientError:
             pass
-        try:
-            st, bdata = await self._request("GET", "/api/matter/bridges", timeout_s=min(2.0, self.timeout_s))
-            if st < 400 and isinstance(bdata, (list, dict)):
-                self.backend = "hamh"
-                return "hamh", health_data, bdata, None
-        except MatterBridgeClientError:
-            pass
+        if not tried_bridges:
+            try:
+                st, bdata = await self._request("GET", "/api/matter/bridges", timeout_s=min(2.0, self.timeout_s))
+                if st < 400 and isinstance(bdata, (list, dict)):
+                    self.backend = "hamh"
+                    return "hamh", health_data, bdata, None
+            except MatterBridgeClientError:
+                pass
         try:
             st, sdata = await self._request("GET", "/api/settings", timeout_s=min(2.0, self.timeout_s))
             if st < 400 and isinstance(sdata, dict):

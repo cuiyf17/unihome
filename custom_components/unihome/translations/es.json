@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Todos los ajustes (concentradores, rutas de conexión, acceso en la nube, claves BLE, registros) están en el panel de UniHome en la barra lateral: {panel}. Pulsar Enviar cierra esta ventana sin cambiar nada.",
+        "description": "Elija una sección de SmartCore para configurar aquí o cierre sin cambios. Todos los demás ajustes (concentradores, rutas de conexión, acceso en la nube, claves BLE, registros) están en el panel de UniHome en la barra lateral: {panel}.",
         "data": {
           "section": "Acción"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Saldo eléctrico"

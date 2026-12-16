@@ -39,6 +39,9 @@ SECRET_KEYS = frozenset({
     "api_key", "apikey", "ai_api_key", "noise_psk", "encryption_key",
     "paired_clients", "setup_payload", "noc", "icac", "rcac", "ipk",
     "signsk", "signpk", "resumption_key",
+    "setup_uri", "setup_qr_svg", "qr_code", "qr_svg", "manual_code", "manual_code_21",
+    "manual_pairing_code", "qr_pairing_code", "client_uuid_to_bytes",
+    "storage_path", "plist_path", "backup_dir", "persist_dir",
 })
 TO_REDACT: frozenset[str] = SECRET_KEYS
 
@@ -303,13 +306,9 @@ async def async_get_config_entry_diagnostics(
                 "last_error": getattr(sgcc, "last_error", ""),
                 "cooldown_until": getattr(sgcc, "cooldown_until", 0.0),
             }
-        if isinstance(getattr(type(rt), "attached_ai", None), property):
-            ai = rt.attached_ai
-        elif isinstance(getattr(type(rt), "ai", None), property):
-            raw_ai = getattr(rt, "_ai", None)
-            ai = None if type(raw_ai) is object else raw_ai
-        else:
-            ai = getattr(rt, "ai", None)
+        from . import _attached_ai
+
+        ai = _attached_ai(rt)
         if ai is not None:
             # status and audit only: prompts and replies are never kept, the key never shown
             try:
@@ -346,7 +345,10 @@ async def async_get_config_entry_diagnostics(
         sc = getattr(rt, "attached_smartcore", None)
         if sc is not None:
             try:
-                out["smartcore"] = sc.status()
+                if _util.accepts_kw(sc.status, "include_qr"):
+                    out["smartcore"] = sc.status(include_qr=False)
+                else:
+                    out["smartcore"] = sc.status()
             except Exception as e:
                 out["smartcore"] = {"error": type(e).__name__}
     out["performance"] = _performance_telemetry(rt)

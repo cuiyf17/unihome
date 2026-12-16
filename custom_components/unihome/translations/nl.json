@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Alle instellingen (hubs, verbindingspaden, cloudlogin, BLE-sleutels, logboeken) staan in het UniHome-paneel in de zijbalk: {panel}. Verzenden sluit dit venster zonder iets te wijzigen.",
+        "description": "Kies hier een SmartCore-onderdeel om te configureren of sluit zonder wijzigingen. Alle overige instellingen (hubs, verbindingspaden, cloudlogin, BLE-sleutels, logboeken) staan in het UniHome-paneel in de zijbalk: {panel}.",
         "data": {
           "section": "Actie"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Elektriciteitssaldo"

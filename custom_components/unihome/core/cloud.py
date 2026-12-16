@@ -3062,53 +3062,6 @@ def _extract_dev_row(res: Any, did: str) -> Mapping[str, Any] | None:
     return None
 
 
-def _extract_net_app_ids(row: Mapping[str, Any]) -> list[tuple[int | None, int | None]]:
-    net_id = _mesh_int(_first_non_empty(row, "netkey_id", "net_id", "net_index"))
-    app_id = _mesh_int(_first_non_empty(row, "appkey_id", "app_id", "app_index"))
-    pairs: list[tuple[int | None, int | None]] = []
-    app_list = row.get("appkey_id_list")
-    if isinstance(app_list, list):
-        for item in app_list:
-            if isinstance(item, Mapping):
-                a = _mesh_int(_first_non_empty(item, "appkey_id", "app_id", "id", "index"))
-                n = _mesh_int(_first_non_empty(item, "netkey_id", "net_id", "net_index"))
-                pairs.append((n if n is not None else net_id, a if a is not None else app_id))
-            else:
-                a = _mesh_int(item)
-                if a is not None:
-                    pairs.append((net_id, a))
-    if not pairs and (net_id is not None or app_id is not None):
-        pairs.append((net_id, app_id))
-    return pairs
-
-
-def _extract_key_entries(res: Any, *list_keys: str) -> list[Mapping[str, Any]]:
-    if isinstance(res, list):
-        return [r for r in res if isinstance(r, Mapping)]
-    if isinstance(res, Mapping):
-        for lk in list_keys:
-            cand = res.get(lk)
-            if isinstance(cand, list):
-                return [r for r in cand if isinstance(r, Mapping)]
-        return [res]
-    return []
-
-
-def _pick_key_entry(
-    entries: list[Mapping[str, Any]],
-    wanted_id: int | None,
-    id_fields: tuple[str, ...],
-) -> Mapping[str, Any] | None:
-    if not entries:
-        return None
-    if wanted_id is not None:
-        for entry in entries:
-            for fld in id_fields:
-                if _mesh_int(entry.get(fld)) == wanted_id:
-                    return entry
-    return entries[0]
-
-
 def _extract_ele_num(res: Any) -> int | None:
     row: Mapping[str, Any] | None = None
     if isinstance(res, Mapping):

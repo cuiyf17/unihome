@@ -9,10 +9,9 @@ from collections.abc import Iterable, Mapping, Sequence
 import logging
 from typing import Any
 
-from .._util import iter_device_entries, iter_entity_entries
+from .._util import enum_str, iter_device_entries, iter_entity_entries
 from .matter_bridge import (
     _area_name_map,
-    _entity_category_str,
     matter_bridge_manager,
     matter_bridge_summary,
 )
@@ -560,7 +559,7 @@ async def async_apply_exposure_preset(
             if getattr(ent, "hidden_by", None) is not None:
                 skipped.append({"entity_id": eid, "reason": "hidden"})
                 continue
-            if _entity_category_str(getattr(ent, "entity_category", None)) in ("config", "diagnostic"):
+            if enum_str(getattr(ent, "entity_category", None)) in ("config", "diagnostic"):
                 skipped.append({"entity_id": eid, "reason": "entity_category"})
                 continue
         if dom in _NEVER_AUTO_EXPOSE_DOMAINS:

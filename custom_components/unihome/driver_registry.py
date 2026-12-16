@@ -210,20 +210,6 @@ async def async_get_driver(hass: HomeAssistant | Any, brand_key: str) -> ModuleT
         return mod
 
 
-def get_loaded_driver(brand_key: str) -> ModuleType | None:
-    """Return an already-loaded driver module without triggering an import."""
-    cached = _LOADED_DRIVERS.get(brand_key)
-    if cached is not None:
-        return cached
-    spec = DRIVER_REGISTRY.get(brand_key)
-    if spec is None:
-        return None
-    mod = sys.modules.get(spec.module_path)
-    if mod is not None:
-        _LOADED_DRIVERS[brand_key] = mod
-    return mod
-
-
 def unload_driver(brand_key: str) -> None:
     """Forget cached reference to ``brand_key`` when a ConfigEntry unloads."""
     _LOADED_DRIVERS.pop(brand_key, None)

@@ -919,12 +919,6 @@ class UniHomeRuntime:
             self._spawn(self._async_start_esphome())
         if getattr(self, "_router_ble", None) is not None or self.option("ble_ssh_proxies"):
             self._spawn(self.router_ble.start())
-        sc_opt = self.option("smartcore")
-        if isinstance(sc_opt, Mapping) and any(
-            isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
-            for k in ("hap", "matter", "gemini")
-        ):
-            self.smartcore.start_enabled()
 
     def _start_seed_load(self) -> None:
         if getattr(self, "_stopped", False) or getattr(self, "_seeds_loaded", False):

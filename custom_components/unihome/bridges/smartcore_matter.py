@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
+import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -11,11 +12,11 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .._util import run_blocking, update_entry_options
+from .._util import run_blocking
 from ..native import get_native_core
 from .hamh_migrator import (
     check_matter_port_conflict,
-    matches_hamh_filter,
+    compile_hamh_filter,
     scan_hamh_installations,
 )
 from .hap_storage import resolve_storage_dir
@@ -75,6 +76,7 @@ class SmartCoreMatterManager:
         "_config",
         "_last_port_conflict",
         "_mdns_handle",
+        "_pairing_cache",
         "_running",
         "_server",
         "_store",
@@ -91,6 +93,7 @@ class SmartCoreMatterManager:
         self._mdns_handle: Any = None
         self._running = False
         self._last_port_conflict: dict[str, Any] | None = None
+        self._pairing_cache: dict[tuple[int, int, int, int], dict[str, Any]] = {}
 
     async def _async_load_store(self) -> dict[str, Any]:
         if self._config:
@@ -121,6 +124,7 @@ class SmartCoreMatterManager:
         port: int | None = None,
         http_port: int = 8482,
         extra_paths: Iterable[str] = (),
+        installations: Iterable[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         await self._async_load_store()
         raw_port = port if port is not None else self._config.get("listen_port")
@@ -128,7 +132,11 @@ class SmartCoreMatterManager:
         cfg_dir = resolve_storage_dir(self.hass).parent
 
         def _probe() -> dict[str, Any]:
-            installs = scan_hamh_installations(cfg_dir, extra_paths=extra_paths)
+            installs = (
+                list(installations)
+                if installations is not None
+                else scan_hamh_installations(cfg_dir, extra_paths=extra_paths)
+            )
             return check_matter_port_conflict(
                 port=target_port, http_port=http_port, installations=installs
             )
@@ -173,7 +181,8 @@ class SmartCoreMatterManager:
         basic = selected_bridge.get("basic_information") or {}
         self._config["node_label"] = str(selected_bridge.get("name") or self._config["node_label"])
         self._config["product_name"] = str(basic.get("productName") or self._config["product_name"])
-        self._config["listen_port"] = int(selected_bridge.get("port") or 5540)
+        raw_bport = selected_bridge.get("port")
+        self._config["listen_port"] = int(5540 if raw_bport is None else raw_bport)
         if selected_bridge.get("filter"):
             self._config["filter"] = dict(selected_bridge["filter"])
         if selected_bridge.get("feature_flags"):
@@ -193,6 +202,7 @@ class SmartCoreMatterManager:
             port=self._config["listen_port"],
             http_port=int(selected_inst.get("http_port") or 8482),
             extra_paths=extras,
+            installations=installs,
         )
         matched = self.filter_snapshots(self.omni.build_entity_snapshots())
         return {
@@ -207,7 +217,8 @@ class SmartCoreMatterManager:
         flt = self._config.get("filter") or {}
         if not flt:
             return snaps
-        return [s for s in snaps if matches_hamh_filter(s, flt)]
+        matcher = compile_hamh_filter(flt)
+        return [s for s in snaps if matcher(s)]
 
     async def async_update_filter(self, flt: Mapping[str, Any]) -> dict[str, Any]:
         await self._async_load_store()
@@ -215,7 +226,7 @@ class SmartCoreMatterManager:
         await self._async_save_store()
         if self._server is not None:
             snaps = self.filter_snapshots(self.omni.build_entity_snapshots())
-            self._server.set_devices_json(json.dumps(snaps))
+            self._server.set_devices_json(json.dumps(snaps, allow_nan=False))
         return {"ok": True, "filter": self._config["filter"]}
 
     async def async_ensure_started(self) -> dict[str, Any]:
@@ -226,6 +237,7 @@ class SmartCoreMatterManager:
 
     async def async_start(self, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
         await self._async_load_store()
+        candidate_cfg = dict(self._config)
         if overrides:
             for k in (
                 "listen_port",
@@ -237,12 +249,21 @@ class SmartCoreMatterManager:
                 "filter",
             ):
                 if k in overrides and overrides[k] is not None:
-                    self._config[k] = overrides[k]
-        raw_port = self._config.get("listen_port")
+                    candidate_cfg[k] = overrides[k]
+        raw_port = candidate_cfg.get("listen_port")
         target_port = int(5540 if raw_port is None else raw_port)
+
+        cur_bound = 0
+        if self._running and self._server is not None:
+            with suppress(Exception):
+                raw_cur = self._server.metrics().get("listen_port")
+                cur_bound = int(self._config.get("listen_port") if raw_cur is None else raw_cur)
 
         # Pre-flight port conflict check before attempting to bind UDP :5540
         if target_port > 0:
+            if self._running and cur_bound == target_port:
+                # Release our own socket before checking so we never self-conflict on restart.
+                await self.async_stop()
             conflict = await self.async_check_port(port=target_port)
             if conflict.get("conflict"):
                 return {
@@ -254,10 +275,10 @@ class SmartCoreMatterManager:
 
         await self.async_stop()
         nat = self.omni._native or get_native_core()
-        self.omni._ensure_listeners()
+        self.omni.ensure_active()
 
         rust_cfg = {
-            k: self._config[k]
+            k: candidate_cfg[k]
             for k in (
                 "listen_port",
                 "vendor_id",
@@ -278,26 +299,65 @@ class SmartCoreMatterManager:
                 "auto_open_commissioning",
             )
         }
-        srv = nat.MatterBridgeServer(json.dumps(rust_cfg), self.omni.switchboard)
+        srv = await run_blocking(
+            self.hass,
+            nat.MatterBridgeServer,
+            json.dumps(rust_cfg),
+            self.omni.switchboard,
+        )
         all_snaps = self.omni.build_entity_snapshots()
-        filtered = self.filter_snapshots(all_snaps)
+        flt = candidate_cfg.get("filter") or {}
+        if flt:
+            matcher = compile_hamh_filter(flt)
+            filtered = [s for s in all_snaps if matcher(s)]
+        else:
+            filtered = all_snaps
         if filtered:
-            srv.set_devices_json(json.dumps(filtered))
+            await run_blocking(self.hass, srv.set_devices_json, json.dumps(filtered, allow_nan=False))
         bound_port = await run_blocking(self.hass, srv.start)
+
+        # Commit config changes only after srv.start() succeeds.
+        self._config = candidate_cfg
+        self._config["enabled"] = True
         self._server = srv
         self._running = True
-        self._config["enabled"] = True
         await self._async_save_store()
 
-        sc = dict(self.omni.smartcore_options())
-        sc_mat = dict(sc.get("matter") or {})
-        sc_mat.update({"enabled": True, "listen_port": bound_port, "node_label": self._config["node_label"]})
-        sc["matter"] = sc_mat
-        with suppress(Exception):
-            update_entry_options(self.hass, self.omni.rt.entry, smartcore=sc)
+        self.omni.update_module_options(
+            "matter",
+            {
+                "enabled": True,
+                "listen_port": bound_port,
+                "node_label": self._config["node_label"],
+                "strip_global_ipv6": bool(self._config.get("strip_global_ipv6", True)),
+            },
+        )
 
         await self._async_advertise_mdns(bound_port, dict(srv.pairing_info()))
         return {"ok": True, "port": bound_port, "bridged_count": len(filtered), **self.status()}
+
+    def _filter_announce_addresses(self, raw_addrs: Iterable[Any]) -> list[str]:
+        strip_v6 = bool(self._config.get("strip_global_ipv6", True))
+        out: list[str] = []
+        for raw in raw_addrs:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            try:
+                ip = ipaddress.ip_address(s)
+            except ValueError:
+                continue
+            if strip_v6 and ip.version == 6 and ip.is_global:
+                continue
+            out.append(s)
+        return out
+
+    async def _async_unregister_mdns(self) -> None:
+        if self._mdns_handle is not None:
+            azc, info = self._mdns_handle
+            self._mdns_handle = None
+            with suppress(Exception):
+                await azc.async_unregister_service(info)
 
     async def _async_advertise_mdns(self, port: int, pairing: Mapping[str, Any]) -> None:
         with suppress(Exception):
@@ -306,10 +366,23 @@ class SmartCoreMatterManager:
             azc = await async_get_async_zeroconf(self.hass)
             if azc is None or port <= 0:
                 return
-            vid = int(self._config.get("vendor_id") or 0xFFF1)
-            pid = int(self._config.get("product_id") or 0x8000)
-            disc = int(pairing.get("discriminator") or self._config.get("discriminator") or 3840)
+            await self._async_unregister_mdns()
+            raw_vid = self._config.get("vendor_id")
+            vid = int(0xFFF1 if raw_vid is None else raw_vid)
+            raw_pid = self._config.get("product_id")
+            pid = int(0x8000 if raw_pid is None else raw_pid)
+            raw_disc = pairing.get("discriminator")
+            if raw_disc is None:
+                raw_disc = self._config.get("discriminator")
+            disc = int(3840 if raw_disc is None else raw_disc)
             inst_id = f"{vid:04X}{pid:04X}{disc:04X}".upper()
+            parsed_addresses: list[str] = []
+            with suppress(Exception):
+                from homeassistant.components.network import async_get_announce_addresses
+
+                parsed_addresses = self._filter_announce_addresses(
+                    await async_get_announce_addresses(self.hass) or ()
+                )
             info = AsyncServiceInfo(
                 "_matterc._udp.local.",
                 f"{inst_id}._matterc._udp.local.",
@@ -321,6 +394,7 @@ class SmartCoreMatterManager:
                     "DN": str(self._config.get("node_label") or "UniHome"),
                 },
                 server=f"{inst_id.lower()}.local.",
+                parsed_addresses=parsed_addresses,
             )
             await azc.async_register_service(info)
             self._mdns_handle = (azc, info)
@@ -333,24 +407,25 @@ class SmartCoreMatterManager:
         discriminator: int | None = None,
     ) -> dict[str, Any]:
         await self._async_load_store()
-        pin = int(passcode or self._config.get("passcode") or 20202021)
-        disc = int(discriminator if discriminator is not None else self._config.get("discriminator") or 3840)
+        raw_pin = passcode if passcode is not None else self._config.get("passcode")
+        pin = int(20202021 if raw_pin is None else raw_pin)
+        raw_disc = discriminator if discriminator is not None else self._config.get("discriminator")
+        disc = int(3840 if raw_disc is None else raw_disc)
         if self._server is not None:
             bundle = dict(self._server.open_commissioning_window(int(timeout_secs), pin, disc))
             if self._running:
                 await self._async_advertise_mdns(int(self._server.metrics()["listen_port"]), bundle)
             return {"ok": True, "pairing": bundle}
-        nat = self.omni._native or get_native_core()
-        bundle = dict(
-            nat.matter_generate_pairing_py(
-                pin, disc, int(self._config.get("vendor_id") or 0xFFF1), int(self._config.get("product_id") or 0x8000)
-            )
-        )
-        return {"ok": True, "pairing": bundle}
+        raw_vid = self._config.get("vendor_id")
+        vid = int(0xFFF1 if raw_vid is None else raw_vid)
+        raw_pid = self._config.get("product_id")
+        pid = int(0x8000 if raw_pid is None else raw_pid)
+        return {"ok": True, "pairing": self._cached_offline_pairing(pin, disc, vid, pid)}
 
     async def async_revoke_commissioning_window(self) -> dict[str, Any]:
         if self._server is not None:
             self._server.revoke_commissioning_window()
+        await self._async_unregister_mdns()
         return {"ok": True}
 
     def list_fabrics(self) -> list[dict[str, Any]]:
@@ -361,22 +436,42 @@ class SmartCoreMatterManager:
     async def async_remove_fabric(self, fabric_index: int) -> dict[str, Any]:
         if self._server is None:
             return {"ok": False, "error": "not_running"}
-        self._server.remove_fabric(int(fabric_index))
+        await run_blocking(self.hass, self._server.remove_fabric, int(fabric_index))
         return {"ok": True, "fabrics": self.list_fabrics()}
 
+    async def async_user_stop(self) -> None:
+        """Stop Matter bridge on user request and persist ``enabled = False``."""
+        await self._async_load_store()
+        self._config["enabled"] = False
+        await self._async_save_store()
+        self.omni.update_module_options("matter", {"enabled": False})
+        await self.async_stop()
+
     async def async_stop(self) -> None:
-        if self._mdns_handle is not None:
-            azc, info = self._mdns_handle
-            self._mdns_handle = None
-            with suppress(Exception):
-                await azc.async_unregister_service(info)
+        await self._async_unregister_mdns()
         if self._server is not None:
             srv, self._server = self._server, None
             with suppress(Exception):
                 await run_blocking(self.hass, srv.stop)
         self._running = False
 
-    def status(self) -> dict[str, Any]:
+    def _cached_offline_pairing(
+        self, passcode: int, discriminator: int, vendor_id: int, product_id: int
+    ) -> dict[str, Any]:
+        key = (passcode, discriminator, vendor_id, product_id)
+        cached = self._pairing_cache.get(key)
+        if cached is not None:
+            return dict(cached)
+        nat = self.omni._native or get_native_core()
+        bundle = dict(
+            nat.matter_generate_pairing_py(passcode, discriminator, vendor_id, product_id)
+        )
+        if len(self._pairing_cache) >= 16:
+            self._pairing_cache.clear()
+        self._pairing_cache[key] = bundle
+        return dict(bundle)
+
+    def status(self, *, include_qr: bool = True) -> dict[str, Any]:
         pairing: dict[str, Any] = {}
         fabrics: list[dict[str, Any]] = []
         metrics: dict[str, Any] = {}
@@ -386,20 +481,27 @@ class SmartCoreMatterManager:
             metrics = dict(self._server.metrics())
         else:
             with suppress(Exception):
-                nat = self.omni._native or get_native_core()
                 cfg = self._config or _default_matter_cfg(self.hass)
-                pairing = dict(
-                    nat.matter_generate_pairing_py(
-                        int(cfg.get("passcode") or 20202021),
-                        int(cfg.get("discriminator") or 3840),
-                        int(cfg.get("vendor_id") or 0xFFF1),
-                        int(cfg.get("product_id") or 0x8000),
-                    )
+                raw_pin = cfg.get("passcode")
+                raw_disc = cfg.get("discriminator")
+                raw_vid = cfg.get("vendor_id")
+                raw_pid = cfg.get("product_id")
+                pairing = self._cached_offline_pairing(
+                    int(20202021 if raw_pin is None else raw_pin),
+                    int(3840 if raw_disc is None else raw_disc),
+                    int(0xFFF1 if raw_vid is None else raw_vid),
+                    int(0x8000 if raw_pid is None else raw_pid),
                 )
+        if not include_qr and pairing:
+            pairing = {k: v for k, v in pairing.items() if k not in ("qr_svg", "setup_qr_svg")}
+        raw_lp = metrics.get("listen_port")
+        if raw_lp is None:
+            raw_lp = self._config.get("listen_port")
+        listen_port = int(5540 if raw_lp is None else raw_lp)
         return {
             "enabled": bool(self._config.get("enabled", False)),
             "running": self._running,
-            "listen_port": int(metrics.get("listen_port") or self._config.get("listen_port") or 5540),
+            "listen_port": listen_port,
             "node_label": str(self._config.get("node_label") or "UniHome SmartCore Bridge"),
             "storage_path": str(self._config.get("storage_path") or ""),
             "strip_global_ipv6": bool(self._config.get("strip_global_ipv6", True)),

@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Alle Einstellungen (Hubs, Verbindungswege, Cloud-Anmeldung, BLE-Schlüssel, Protokolle) befinden sich im UniHome-Panel in der Seitenleiste: {panel}. Mit Absenden schließen Sie dieses Fenster ohne Änderungen.",
+        "description": "Wählen Sie hier einen SmartCore-Bereich zur Konfiguration oder schließen Sie ohne Änderungen. Alle anderen Einstellungen (Hubs, Verbindungswege, Cloud-Anmeldung, BLE-Schlüssel, Protokolle) befinden sich im UniHome-Panel in der Seitenleiste: {panel}.",
         "data": {
           "section": "Aktion"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Stromguthaben"

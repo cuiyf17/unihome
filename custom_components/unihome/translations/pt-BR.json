@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Todas as configurações (hubs, caminhos de conexão, login na nuvem, chaves BLE, logs) ficam no painel UniHome na barra lateral: {panel}. Enviar fecha esta janela sem alterar nada.",
+        "description": "Escolha uma seção SmartCore para configurar aqui ou feche sem alterações. Todas as demais configurações (hubs, caminhos de conexão, login na nuvem, chaves BLE, logs) ficam no painel UniHome na barra lateral: {panel}.",
         "data": {
           "section": "Ação"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Saldo de energia"

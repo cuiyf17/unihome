@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
-import json
 from pathlib import Path
 from typing import Any
+
+from .._util import norm_mac_colon
+from ._common import read_json_file
 
 _DEFAULT_HOMEBRIDGE_PERSIST = Path.home() / ".homebridge" / "persist"
 
@@ -40,14 +42,13 @@ def resolve_storage_dir(hass: Any = None, config_dir: str | Path | None = None) 
     return resolve_config_dir(hass, config_dir) / ".storage"
 
 
-def _read_json_dict(path: Path) -> dict[str, Any]:
+def _safe_int(val: Any, default: int) -> int:
+    if isinstance(val, bool):
+        return default
     try:
-        if not path.is_file():
-            return {}
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
-        return {}
+        return int(val)
+    except (TypeError, ValueError):
+        return default
 
 
 def _strip_ha_storage_wrapper(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -58,14 +59,10 @@ def _strip_ha_storage_wrapper(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_mac(raw: Any) -> str:
-    s = str(raw or "").strip().upper()
-    if ":" in s or "-" in s:
-        parts = [p for p in s.replace("-", ":").split(":") if p]
-        if len(parts) == 6 and all(len(p) == 2 for p in parts):
-            return ":".join(parts)
-    if len(s) == 12:
-        return ":".join(s[i : i + 2] for i in range(0, 12, 2))
-    return s
+    norm = norm_mac_colon(str(raw or ""))
+    if norm:
+        return norm.upper()
+    return str(raw or "").strip().upper()
 
 
 def _normalize_paired_clients(raw: Any) -> dict[str, str]:
@@ -93,7 +90,7 @@ def parse_ha_homekit_storage(
 ) -> list[dict[str, Any]]:
     """Load HA official HomeKit bridges from ``<config_dir>/.storage/``."""
     storage_dir = resolve_storage_dir(hass, config_dir)
-    entries_doc = _strip_ha_storage_wrapper(_read_json_dict(storage_dir / "core.config_entries"))
+    entries_doc = _strip_ha_storage_wrapper(read_json_file(storage_dir / "core.config_entries", dict_only=True))
     raw_entries = entries_doc.get("entries")
     entry_meta: dict[str, dict[str, Any]] = {}
     if isinstance(raw_entries, list):
@@ -122,13 +119,13 @@ def parse_ha_homekit_storage(
         opts_map = meta.get("options") if isinstance(meta.get("options"), Mapping) else {}
 
         state_raw = _strip_ha_storage_wrapper(
-            _read_json_dict(storage_dir / f"homekit.{entry_id}.state")
+            read_json_file(storage_dir / f"homekit.{entry_id}.state", dict_only=True)
         )
         aids_raw = _strip_ha_storage_wrapper(
-            _read_json_dict(storage_dir / f"homekit.{entry_id}.aids")
+            read_json_file(storage_dir / f"homekit.{entry_id}.aids", dict_only=True)
         )
         iids_raw = _strip_ha_storage_wrapper(
-            _read_json_dict(storage_dir / f"homekit.{entry_id}.iids")
+            read_json_file(storage_dir / f"homekit.{entry_id}.iids", dict_only=True)
         )
 
         paired_clients = _normalize_paired_clients(state_raw.get("paired_clients"))
@@ -158,11 +155,7 @@ def parse_ha_homekit_storage(
             else {}
         )
 
-        port = data_map.get("port", 21063)
-        try:
-            port_i = int(port)
-        except (TypeError, ValueError):
-            port_i = 21063
+        port_i = _safe_int(data_map.get("port", 21063), 21063)
 
         rec: dict[str, Any] = {
             "source": "homeassistant_homekit",
@@ -172,7 +165,7 @@ def parse_ha_homekit_storage(
             "mode": str(opts_map.get("mode") or data_map.get("mode") or "bridge").lower(),
             "port": port_i,
             "mac": _normalize_mac(state_raw.get("mac")),
-            "config_version": int(state_raw.get("config_version") or 1),
+            "config_version": _safe_int(state_raw.get("config_version"), 1),
             "accessories_hash": str(state_raw.get("accessories_hash") or ""),
             "paired_count": len(paired_clients),
             "paired_client_ids": sorted(paired_clients),
@@ -207,10 +200,10 @@ def parse_homebridge_persist(
     bridges: list[dict[str, Any]] = []
     for acc_file in sorted(root.glob("AccessoryInfo.*.json")):
         suffix = acc_file.name[len("AccessoryInfo.") : -len(".json")]
-        raw = _read_json_dict(acc_file)
+        raw = read_json_file(acc_file, dict_only=True)
         if not raw:
             continue
-        id_cache = _read_json_dict(root / f"IdentifierCache.{suffix}.json")
+        id_cache = read_json_file(root / f"IdentifierCache.{suffix}.json", dict_only=True)
         cache_map = id_cache.get("cache") if isinstance(id_cache.get("cache"), Mapping) else {}
         paired = _normalize_paired_clients(raw.get("pairedClients"))
         perms = (
@@ -224,9 +217,9 @@ def parse_homebridge_persist(
             "title": str(raw.get("displayName") or f"Homebridge {suffix}"),
             "disabled_by": None,
             "mode": "bridge",
-            "port": int(raw.get("port") or 51826),
+            "port": _safe_int(raw.get("port"), 51826),
             "mac": _normalize_mac(raw.get("username") or suffix),
-            "config_version": int(raw.get("configVersion") or 1),
+            "config_version": _safe_int(raw.get("configVersion"), 1),
             "setup_id": str(raw.get("setupID") or ""),
             "paired_count": len(paired),
             "paired_client_ids": sorted(paired),
@@ -257,7 +250,7 @@ def extract_ha_assistant_metadata(
     devices: dict[str, dict[str, Any]] = {}
     entities: dict[str, dict[str, Any]] = {}
 
-    area_doc = _strip_ha_storage_wrapper(_read_json_dict(storage_dir / "core.area_registry"))
+    area_doc = _strip_ha_storage_wrapper(read_json_file(storage_dir / "core.area_registry", dict_only=True))
     for item in area_doc.get("areas") or ():
         if isinstance(item, Mapping):
             aid = str(item.get("id") or "").strip()
@@ -265,7 +258,7 @@ def extract_ha_assistant_metadata(
             if aid and name:
                 areas[aid] = name
 
-    dev_doc = _strip_ha_storage_wrapper(_read_json_dict(storage_dir / "core.device_registry"))
+    dev_doc = _strip_ha_storage_wrapper(read_json_file(storage_dir / "core.device_registry", dict_only=True))
     for item in dev_doc.get("devices") or ():
         if isinstance(item, Mapping):
             did = str(item.get("id") or "").strip()
@@ -277,7 +270,8 @@ def extract_ha_assistant_metadata(
                     "model": str(item.get("model") or "").strip(),
                 }
 
-    ent_doc = _strip_ha_storage_wrapper(_read_json_dict(storage_dir / "core.entity_registry"))
+    ent_doc = _strip_ha_storage_wrapper(read_json_file(storage_dir / "core.entity_registry", dict_only=True))
+    er_disabled: dict[str, set[str]] = {}
     for item in ent_doc.get("entities") or ():
         if not isinstance(item, Mapping):
             continue
@@ -294,6 +288,19 @@ def extract_ha_assistant_metadata(
             for a in raw_aliases
             if isinstance(a, str) and str(a).strip()
         ] if isinstance(raw_aliases, Iterable) and not isinstance(raw_aliases, (str, bytes)) else []
+        er_exposed: set[str] = set()
+        raw_opts = item.get("options")
+        if isinstance(raw_opts, Mapping):
+            for asst_key, asst_cfg in raw_opts.items():
+                if not isinstance(asst_cfg, Mapping) or "should_expose" not in asst_cfg:
+                    continue
+                asst_name = str(asst_key or "").strip()
+                if not asst_name:
+                    continue
+                if asst_cfg.get("should_expose") is True:
+                    er_exposed.add(asst_name)
+                elif asst_cfg.get("should_expose") is False:
+                    er_disabled.setdefault(eid, set()).add(asst_name)
         entities[eid] = {
             "entity_id": eid,
             "name": str(item.get("name") or item.get("original_name") or eid).strip(),
@@ -302,11 +309,11 @@ def extract_ha_assistant_metadata(
             "device_id": did,
             "aliases": aliases,
             "labels": [str(x).strip() for x in (item.get("labels") or ()) if str(x).strip()],
-            "exposed_assistants": [],
+            "exposed_assistants": sorted(er_exposed),
         }
 
     exposed_doc = _strip_ha_storage_wrapper(
-        _read_json_dict(storage_dir / "homeassistant.exposed_entities")
+        read_json_file(storage_dir / "homeassistant.exposed_entities", dict_only=True)
     )
     exposed_map = exposed_doc.get("exposed_entities")
     if isinstance(exposed_map, Mapping):
@@ -316,16 +323,22 @@ def extract_ha_assistant_metadata(
             assistants_map = cfg.get("assistants")
             if not isinstance(assistants_map, Mapping):
                 continue
-            enabled = [
+            enabled = {
                 str(k)
                 for k, v in assistants_map.items()
                 if v is True or (isinstance(v, Mapping) and v.get("should_expose") is not False)
-            ]
+            }
+            disabled = {
+                str(k)
+                for k, v in assistants_map.items()
+                if v is False or (isinstance(v, Mapping) and v.get("should_expose") is False)
+            }
+            eid_s = str(eid)
             row = entities.setdefault(
-                str(eid),
+                eid_s,
                 {
-                    "entity_id": str(eid),
-                    "name": str(eid),
+                    "entity_id": eid_s,
+                    "name": eid_s,
                     "area_id": "",
                     "area_name": "",
                     "device_id": "",
@@ -334,7 +347,8 @@ def extract_ha_assistant_metadata(
                     "exposed_assistants": [],
                 },
             )
-            row["exposed_assistants"] = sorted(set(enabled))
+            combined = (set(row.get("exposed_assistants") or ()) | enabled) - disabled - er_disabled.get(eid_s, set())
+            row["exposed_assistants"] = sorted(combined)
 
     return {
         "storage_dir": str(storage_dir),

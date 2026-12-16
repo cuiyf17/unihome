@@ -201,6 +201,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
         "lock_cameras": {},
     },
     "platforms": {},                            # raw build_stack platform options (plugins)
+    "smartcore": {},                            # SmartCore HAP / Matter / Gemini options
     # AI control (unihome/ai): off by default; endpoint empty = browse loopback only for one;
     # "allowed" = device ids the user allowed for AI (default none); api_key is a secret.
     "ai": {

@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "All settings (hubs, connection paths, cloud login, BLE keys, logs) are in the UniHome panel in the sidebar: {panel}. Submit closes this window and changes nothing.",
+        "description": "Choose a SmartCore section to configure here, or close without changes. All other settings (hubs, connection paths, cloud login, BLE keys, logs) live in the UniHome panel in the sidebar: {panel}.",
         "data": {
           "section": "Action"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Electricity Balance"

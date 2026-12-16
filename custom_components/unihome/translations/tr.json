@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Tüm ayarlar (hub'lar, bağlantı yolları, bulut girişi, BLE anahtarları, günlükler) kenar çubuğundaki UniHome panelindedir: {panel}. Gönder'e basmak bu pencereyi hiçbir şey değiştirmeden kapatır.",
+        "description": "Burada yapılandırmak için bir SmartCore bölümü seçin veya değişiklik yapmadan kapatın. Diğer tüm ayarlar (hub'lar, bağlantı yolları, bulut girişi, BLE anahtarları, günlükler) kenar çubuğundaki UniHome panelindedir: {panel}.",
         "data": {
           "section": "İşlem"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Elektrik bakiyesi"

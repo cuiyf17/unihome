@@ -17,15 +17,26 @@ def _smartcore_mgr(rt: Any) -> Any:
     return sc
 
 
+def _int_in_range(val: Any, name: str, lo: int, hi: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer")
+    if not (lo <= val <= hi):
+        raise ValueError(f"{name} must be {lo}..{hi}")
+    return val
+
+
 @make_ws_cmd("unihome/smartcore_status", pass_rt=True)
 async def ws_smartcore_status(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Return SmartCore status plus read-only legacy bridge & port probe info."""
-    sc = _smartcore_mgr(rt)
 
     async def _work() -> dict[str, Any]:
+        sc = _smartcore_mgr(rt)
+        await sc.hap._async_load_store()
+        await sc.matter._async_load_store()
+        await sc.gemini._async_load_store()
         legacy_hap = await sc.hap.async_scan_legacy()
         hamh_installs = await sc.matter.async_scan_hamh()
-        port_probe = await sc.matter.async_check_port()
+        port_probe = await sc.matter.async_check_port(installations=hamh_installs)
         return {
             **sc.status(),
             "legacy_hap": legacy_hap,
@@ -62,33 +73,38 @@ async def ws_smartcore_status(hass: HomeAssistant, connection: Any, msg: dict, r
 )
 async def ws_smartcore_hap_action(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Control or migrate the SmartCore HAP bridge."""
-    sc = _smartcore_mgr(rt)
     action = str(msg["action"])
 
     async def _work() -> dict[str, Any]:
+        sc = _smartcore_mgr(rt)
         if action == "scan":
             return await sc.hap.async_scan_legacy(msg.get("homebridge_dir") or None)
         if action == "takeover":
+            raw_port = msg.get("port")
+            port_override = _int_in_range(raw_port, "port", 0, 65535) if raw_port is not None else None
             return await sc.hap.async_takeover(
                 entry_id=(msg.get("entry_id") or "").strip() or None,
                 source=str(msg.get("source") or "homeassistant_homekit"),
                 homebridge_dir=(msg.get("homebridge_dir") or "").strip() or None,
-                port_override=msg.get("port"),
+                port_override=port_override,
             )
         if action == "rollback":
             return await sc.hap.async_rollback((msg.get("entry_id") or "").strip() or None)
         if action == "create_bridge":
+            raw_port = msg.get("port")
+            port = _int_in_range(21065 if raw_port is None else raw_port, "port", 0, 65535)
             return await sc.hap.async_create_bridge(
                 bridge_name=str(msg.get("bridge_name") or "UniHome SmartCore Bridge"),
-                port=int(msg.get("port") or 21065),
+                port=port,
                 pincode=str(msg.get("pincode") or ""),
             )
         if action == "start":
             return await sc.hap.async_ensure_started()
         if action == "stop":
-            await sc.hap.async_stop()
+            await sc.hap.async_user_stop()
             return {"ok": True, **sc.hap.status()}
         if action == "qr":
+            await sc.hap._async_load_store()
             st = sc.hap.status()
             return {
                 "ok": True,
@@ -131,10 +147,10 @@ async def ws_smartcore_hap_action(hass: HomeAssistant, connection: Any, msg: dic
 )
 async def ws_smartcore_matter_action(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Configure, migrate from HAMH, or inspect SmartCore Matter Bridge."""
-    sc = _smartcore_mgr(rt)
     action = str(msg["action"])
 
     async def _work() -> dict[str, Any]:
+        sc = _smartcore_mgr(rt)
         extras = [str(msg["storage_path"])] if str(msg.get("storage_path") or "").strip() else ()
         if action == "scan_hamh":
             installs = await sc.matter.async_scan_hamh(extras)
@@ -145,32 +161,37 @@ async def ws_smartcore_matter_action(hass: HomeAssistant, connection: Any, msg: 
                 storage_path=str(msg.get("storage_path") or "").strip(),
             )
         if action == "check_port":
+            raw_port = msg.get("port")
+            raw_http = msg.get("http_port")
             return await sc.matter.async_check_port(
-                port=msg.get("port"),
-                http_port=int(msg.get("http_port") or 8482),
+                port=_int_in_range(raw_port, "port", 0, 65535) if raw_port is not None else None,
+                http_port=_int_in_range(8482 if raw_http is None else raw_http, "http_port", 1, 65535),
                 extra_paths=extras,
             )
         if action == "start":
             overrides: dict[str, Any] = {}
             if msg.get("port") is not None:
-                overrides["listen_port"] = int(msg["port"])
+                overrides["listen_port"] = _int_in_range(msg["port"], "port", 0, 65535)
             if str(msg.get("node_label") or "").strip():
                 overrides["node_label"] = str(msg["node_label"]).strip()
             if msg.get("strip_global_ipv6") is not None:
                 overrides["strip_global_ipv6"] = bool(msg["strip_global_ipv6"])
             if msg.get("passcode") is not None:
-                overrides["passcode"] = int(msg["passcode"])
+                overrides["passcode"] = _int_in_range(msg["passcode"], "passcode", 1, 99_999_998)
             if msg.get("discriminator") is not None:
-                overrides["discriminator"] = int(msg["discriminator"])
+                overrides["discriminator"] = _int_in_range(msg["discriminator"], "discriminator", 0, 4095)
             return await sc.matter.async_start(overrides or None)
         if action == "stop":
-            await sc.matter.async_stop()
+            await sc.matter.async_user_stop()
             return {"ok": True, **sc.matter.status()}
         if action == "open_commissioning":
+            raw_to = msg.get("timeout_secs")
+            raw_pin = msg.get("passcode")
+            raw_disc = msg.get("discriminator")
             return await sc.matter.async_open_commissioning_window(
-                timeout_secs=int(msg.get("timeout_secs") or 300),
-                passcode=msg.get("passcode"),
-                discriminator=msg.get("discriminator"),
+                timeout_secs=_int_in_range(300 if raw_to is None else raw_to, "timeout_secs", 1, 65535),
+                passcode=_int_in_range(raw_pin, "passcode", 1, 99_999_998) if raw_pin is not None else None,
+                discriminator=_int_in_range(raw_disc, "discriminator", 0, 4095) if raw_disc is not None else None,
             )
         if action == "revoke_commissioning":
             return await sc.matter.async_revoke_commissioning_window()
@@ -178,13 +199,14 @@ async def ws_smartcore_matter_action(hass: HomeAssistant, connection: Any, msg: 
             fidx = msg.get("fabric_index")
             if fidx is None:
                 raise ValueError("fabric_index is required")
-            return await sc.matter.async_remove_fabric(int(fidx))
+            return await sc.matter.async_remove_fabric(_int_in_range(fidx, "fabric_index", 1, 254))
         if action == "update_filter":
             raw_f = msg.get("filter")
             if not isinstance(raw_f, Mapping):
                 raise ValueError("filter must be an object")
             return await sc.matter.async_update_filter(raw_f)
         if action == "qr":
+            await sc.matter._async_load_store()
             return {"ok": True, "pairing": sc.matter.status().get("pairing") or {}}
         raise ValueError(f"unsupported matter action {action}")
 
@@ -209,11 +231,12 @@ async def ws_smartcore_matter_action(hass: HomeAssistant, connection: Any, msg: 
 )
 async def ws_smartcore_gemini_action(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Configure and query the Rust SmartCore Gemini Home semantic hub."""
-    sc = _smartcore_mgr(rt)
     action = str(msg["action"])
 
     async def _work() -> dict[str, Any]:
+        sc = _smartcore_mgr(rt)
         if action == "status":
+            await sc.gemini._async_load_store()
             return {"ok": True, **sc.gemini.status()}
         if action == "save":
             cfg = msg.get("config") or {}

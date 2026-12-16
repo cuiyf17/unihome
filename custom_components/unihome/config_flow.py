@@ -1,4 +1,4 @@
-"""Config flow: choose cloud or local; cloud shows the QR code next. Everything else lives in the panel."""
+"""Config flow: choose cloud or local; cloud shows the QR code next. Options flow covers SmartCore bridges and Gemini; all other settings live in the panel."""
 from __future__ import annotations
 
 import contextlib

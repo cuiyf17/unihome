@@ -789,21 +789,3 @@ def predict_nearest_room_for_mac(rt: Any, mac: str, *, is_mesh: bool = False) ->
         extra={},
     )
     return resolve_nearest_ble_mesh_room(rt, stub)
-
-
-def resolve_nearest_proxy_from_engine(
-    engine: Any,
-    mac_or_int: str | int,
-    *,
-    current_proxy_id: int | None = None,
-    hysteresis_db: int = 5,
-) -> int | None:
-    """Resolve optimal proxy ID from Rust ``BleMeshEngine`` using ``hysteresis_db`` deadband."""
-    if isinstance(mac_or_int, int):
-        mac_u64 = mac_or_int
-    else:
-        norm = _util.norm_mac_colon(mac_or_int)
-        if not norm:
-            return None
-        mac_u64 = int(norm.replace(":", ""), 16)
-    return engine.resolve_nearest_proxy(mac_u64, current_proxy_id, int(hysteresis_db))

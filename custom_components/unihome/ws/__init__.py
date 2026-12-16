@@ -1,8 +1,8 @@
 """HA WebSocket commands behind the UniHome panel. Shapes follow ``docs/ui.md``.
 
 Every command is admin only (the panel itself is ``require_admin``). Inputs are re-validated in
-the handler bodies as well as in the schemas, and nothing returned here carries a token, a key or
-a certificate.
+the handler bodies as well as in the schemas; credentials, API keys, and private keys are masked
+or omitted unless an explicit admin action requests pairing codes or migration backup export.
 """
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ __all__ = [
     "BRIDGE_COMMANDS",
     "COMMANDS",
     "MAX_DID",
+    "SMARTCORE_COMMANDS",
     "_LOG",
     "_activate_cloud_after_login",
     "_fail",

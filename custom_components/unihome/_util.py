@@ -254,38 +254,6 @@ def entries_for_config_entry(reg: Any, entry_id: str) -> list[Any]:
     return []
 
 
-def entries_for_device(ent_reg: Any, dev_id: str, *, include_disabled: bool = True) -> list[Any]:
-    """Return EntityRegistry entries belonging to ``dev_id``."""
-    if ent_reg is None or not dev_id:
-        return []
-    entities_obj = getattr(ent_reg, "entities", None)
-    get_for_dev = getattr(entities_obj, "get_entries_for_device_id", None) if entities_obj is not None else None
-    if callable(get_for_dev):
-        try:
-            return list(get_for_dev(dev_id, include_disabled) or ())
-        except TypeError:
-            return list(get_for_dev(dev_id) or ())
-    try:
-        from homeassistant.helpers import entity_registry as er
-
-        fn = getattr(er, "async_entries_for_device", None)
-        if callable(fn):
-            try:
-                return list(fn(ent_reg, dev_id, include_disabled_entities=include_disabled) or ())
-            except TypeError:
-                return list(fn(ent_reg, dev_id) or ())
-    except Exception:
-        pass
-    out = []
-    for e in iter_entity_entries(ent_reg):
-        if getattr(e, "device_id", None) != dev_id:
-            continue
-        if not include_disabled and getattr(e, "disabled_by", None) is not None:
-            continue
-        out.append(e)
-    return out
-
-
 def area_name_map(areg: Any) -> dict[str, str]:
     """Return ``{area_id: area_name}`` from an AreaRegistry."""
     if areg is None:

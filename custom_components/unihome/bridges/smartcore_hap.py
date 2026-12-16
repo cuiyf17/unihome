@@ -7,7 +7,7 @@ from contextlib import suppress
 import json
 import logging
 from pathlib import Path
-import random
+import secrets
 import shutil
 import socket
 import string
@@ -17,35 +17,47 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .._util import run_blocking, update_entry_options
+from .._util import run_blocking
 from ..native import get_native_core
+from ._common import atomic_write_json, read_json_file
 from .hap_storage import parse_ha_homekit_storage, parse_homebridge_persist, resolve_storage_dir
 
 _LOG = logging.getLogger(__name__)
 _STORE_VERSION = 1
 _STORE_KEY = "unihome.smartcore_hap"
+_HAP_FORBIDDEN_PINS = frozenset({
+    "000-00-000",
+    "111-11-111",
+    "222-22-222",
+    "333-33-333",
+    "444-44-444",
+    "555-55-555",
+    "666-66-666",
+    "777-77-777",
+    "888-88-888",
+    "999-99-999",
+    "123-45-678",
+    "876-54-321",
+})
 
 
 def _random_pincode() -> str:
-    return f"{random.randint(100, 999)}-{random.randint(10, 99)}-{random.randint(100, 999)}"
+    while True:
+        raw = f"{secrets.randbelow(100_000_000):08d}"
+        pin = f"{raw[:3]}-{raw[3:5]}-{raw[5:]}"
+        if pin not in _HAP_FORBIDDEN_PINS:
+            return pin
 
 
 def _random_setup_id() -> str:
-    return "".join(random.choices(string.ascii_uppercase + string.digits, k=4))
-
-
-def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    alphabet = string.ascii_uppercase + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(4))
 
 
 class SmartCoreHapManager:
     """Native Rust HAP R2 bridge & seamless HA HomeKit / Homebridge takeover manager."""
 
     __slots__ = (
-        "_backups",
         "_bridge_meta",
         "_config",
         "_mdns_handle",
@@ -65,7 +77,6 @@ class SmartCoreHapManager:
         self._mdns_handle: Any = None
         self._running = False
         self._bridge_meta: dict[str, Any] = {}
-        self._backups: dict[str, Any] = {}
 
     async def _async_load_store(self) -> dict[str, Any]:
         if self._config:
@@ -151,9 +162,10 @@ class SmartCoreHapManager:
                 if pdir.is_dir():
                     for f in pdir.glob("*.json"):
                         shutil.copy2(f, backup_dir / f.name)
-            _atomic_write_json(
+            atomic_write_json(
                 backup_dir / "takeover_meta.json",
                 {"entry_id": tid, "source": source, "port": target.get("port"), "ts": int(time.time())},
+                mode=0o600,
             )
             return str(backup_dir)
 
@@ -167,16 +179,14 @@ class SmartCoreHapManager:
         }
 
         # Disable HA official homekit config entry cleanly so it releases its TCP port
+        disabled_ha_entry = False
         if source == "homeassistant_homekit" and getattr(self.hass, "config_entries", None) is not None:
             ce = self.hass.config_entries
-            if hasattr(ce, "async_set_disabled_by"):
-                with suppress(Exception):
-                    from homeassistant.config_entries import ConfigEntryDisabler
+            with suppress(Exception):
+                from homeassistant.config_entries import ConfigEntryDisabler
 
-                    await ce.async_set_disabled_by(tid, ConfigEntryDisabler.USER)
-            elif hasattr(ce, "async_unload"):
-                with suppress(Exception):
-                    await ce.async_unload(tid)
+                await ce.async_set_disabled_by(tid, ConfigEntryDisabler.USER)
+                disabled_ha_entry = True
 
         bind_port = int(port_override if port_override is not None else target.get("port") or 21063)
         if port_override is None and bind_port > 0:
@@ -213,25 +223,48 @@ class SmartCoreHapManager:
             "config_version": import_state["config_version"],
             "import_state": import_state,
         }
+        try:
+            start_res = await self.async_start(hap_cfg)
+        except Exception as err:
+            if disabled_ha_entry:
+                with suppress(Exception):
+                    await self.hass.config_entries.async_set_disabled_by(tid, None)
+            self._config["enabled"] = False
+            await self._async_save_store()
+            return {
+                "ok": False,
+                "error": type(err).__name__,
+                "detail": str(err),
+                "takeover_entry_id": tid,
+            }
+
+        if not start_res.get("ok"):
+            if disabled_ha_entry:
+                with suppress(Exception):
+                    await self.hass.config_entries.async_set_disabled_by(tid, None)
+            self._config["enabled"] = False
+            await self._async_save_store()
+            return {
+                "ok": False,
+                "takeover_entry_id": tid,
+                **start_res,
+            }
+
         self._config["enabled"] = True
         self._config["active"] = hap_cfg
-        start_res = await self.async_start(hap_cfg)
         await self._async_save_store()
 
-        # Persist non-secret summary into entry options
-        sc = dict(self.omni.smartcore_options())
-        sc_hap = dict(sc.get("hap") or {})
-        sc_hap.update({
-            "enabled": True,
-            "port": start_res.get("port", bind_port),
-            "takeover_entry_id": tid,
-            "bridge_name": hap_cfg["bridge_name"],
-        })
-        sc["hap"] = sc_hap
-        with suppress(Exception):
-            update_entry_options(self.hass, self.omni.rt.entry, smartcore=sc)
+        self.omni.update_module_options(
+            "hap",
+            {
+                "enabled": True,
+                "port": start_res.get("port", bind_port),
+                "takeover_entry_id": tid,
+                "bridge_name": hap_cfg["bridge_name"],
+            },
+        )
         return {
-            "ok": bool(start_res.get("ok")),
+            "ok": True,
             "takeover_entry_id": tid,
             "source": source,
             "backup_dir": bpath,
@@ -245,7 +278,13 @@ class SmartCoreHapManager:
         await self._async_load_store()
         backups = self._config.get("backups") or {}
         tid = entry_id or (next(iter(backups), "") if backups else "")
-        binfo = backups.get(tid) or {}
+        binfo = backups.get(tid) if tid else None
+        if not tid or not isinstance(binfo, Mapping):
+            return {"ok": False, "error": "no_backup_found", "running": self._running}
+        bdir_str = str(binfo.get("backup_dir") or "")
+        if not bdir_str or not Path(bdir_str).is_dir():
+            return {"ok": False, "error": "backup_dir_missing", "running": self._running}
+        source = str(binfo.get("source") or "homeassistant_homekit")
 
         # Export any newly paired clients from active Rust HAP before stopping
         exported_raw = ""
@@ -255,45 +294,39 @@ class SmartCoreHapManager:
         await self.async_stop()
 
         storage_dir = resolve_storage_dir(self.hass)
-        bdir_str = str(binfo.get("backup_dir") or "")
 
         def _restore_files() -> None:
-            if bdir_str:
-                bdir = Path(bdir_str)
+            bdir = Path(bdir_str)
+            if source == "homeassistant_homekit":
                 for suf in ("state", "aids", "iids"):
                     bak = bdir / f"homekit.{tid}.{suf}"
                     if bak.is_file():
                         shutil.copy2(bak, storage_dir / bak.name)
-            if exported_raw and (storage_dir / f"homekit.{tid}.state").is_file():
-                try:
-                    exp = json.loads(exported_raw)
-                    st_path = storage_dir / f"homekit.{tid}.state"
-                    cur_st = json.loads(st_path.read_text(encoding="utf-8"))
-                    if isinstance(cur_st, dict) and isinstance(exp.get("paired_clients"), dict):
-                        cur_st["paired_clients"] = exp["paired_clients"]
-                        cur_st["config_version"] = int(exp.get("config_version") or cur_st.get("config_version") or 1)
-                        _atomic_write_json(st_path, cur_st)
-                except Exception:
-                    pass
+                st_path = storage_dir / f"homekit.{tid}.state"
+                if exported_raw and st_path.is_file():
+                    try:
+                        exp = json.loads(exported_raw)
+                        cur_st = read_json_file(st_path, dict_only=True)
+                        if cur_st and isinstance(exp.get("paired_clients"), dict):
+                            target_st = cur_st["data"] if isinstance(cur_st.get("data"), dict) else cur_st
+                            target_st["paired_clients"] = exp["paired_clients"]
+                            target_st["config_version"] = int(
+                                exp.get("config_version") or target_st.get("config_version") or 1
+                            )
+                            atomic_write_json(st_path, cur_st, mode=0o600)
+                    except Exception:
+                        pass
 
-        if tid:
-            await run_blocking(self.hass, _restore_files)
+        await run_blocking(self.hass, _restore_files)
 
-        if tid and getattr(self.hass, "config_entries", None) is not None:
+        if source != "homebridge" and getattr(self.hass, "config_entries", None) is not None:
             ce = self.hass.config_entries
-            if hasattr(ce, "async_set_disabled_by"):
-                with suppress(Exception):
-                    await ce.async_set_disabled_by(tid, None)
+            with suppress(Exception):
+                await ce.async_set_disabled_by(tid, None)
 
         self._config["enabled"] = False
         await self._async_save_store()
-        sc = dict(self.omni.smartcore_options())
-        if isinstance(sc.get("hap"), Mapping):
-            sc_hap = dict(sc["hap"])
-            sc_hap["enabled"] = False
-            sc["hap"] = sc_hap
-            with suppress(Exception):
-                update_entry_options(self.hass, self.omni.rt.entry, smartcore=sc)
+        self.omni.update_module_options("hap", {"enabled": False})
 
         return {"ok": True, "rolled_back_entry_id": tid, "running": False}
 
@@ -307,7 +340,7 @@ class SmartCoreHapManager:
         await self._async_load_store()
         pin = pincode.strip() or _random_pincode()
         sid = _random_setup_id()
-        mac_bytes = [0x02, *(random.randint(0, 255) for _ in range(5))]
+        mac_bytes = [0x02, *(secrets.randbits(8) for _ in range(5))]
         cfg = {
             "bridge_name": bridge_name.strip() or "UniHome SmartCore Bridge",
             "bind_ip": "0.0.0.0",
@@ -319,10 +352,20 @@ class SmartCoreHapManager:
             "config_version": 1,
             "import_state": None,
         }
-        self._config["enabled"] = True
-        self._config["active"] = cfg
-        await self._async_save_store()
-        return await self.async_start(cfg)
+        res = await self.async_start(cfg)
+        if res.get("ok"):
+            self._config["enabled"] = True
+            self._config["active"] = cfg
+            await self._async_save_store()
+            self.omni.update_module_options(
+                "hap",
+                {
+                    "enabled": True,
+                    "port": res.get("port", cfg["port"]),
+                    "bridge_name": cfg["bridge_name"],
+                },
+            )
+        return res
 
     async def async_ensure_started(self) -> dict[str, Any]:
         await self._async_load_store()
@@ -336,11 +379,11 @@ class SmartCoreHapManager:
     async def async_start(self, config: Mapping[str, Any]) -> dict[str, Any]:
         await self.async_stop()
         nat = self.omni._native or get_native_core()
-        self.omni._ensure_listeners()
-        srv = nat.HapBridgeServer(json.dumps(dict(config)), self.omni.switchboard)
+        self.omni.ensure_active()
+        srv = await run_blocking(self.hass, nat.HapBridgeServer, json.dumps(dict(config)), self.omni.switchboard)
         snaps = self.omni.build_entity_snapshots()
         if snaps:
-            srv.update_devices_json(json.dumps(snaps))
+            await run_blocking(self.hass, srv.update_devices_json, json.dumps(snaps, allow_nan=False))
         bound_port = await run_blocking(self.hass, srv.start)
         self._server = srv
         self._running = True
@@ -362,6 +405,13 @@ class SmartCoreHapManager:
 
             azc = await async_get_async_zeroconf(self.hass)
             if azc is not None and port > 0:
+                parsed_addresses: list[str] = []
+                with suppress(Exception):
+                    from homeassistant.components.network import async_get_announce_addresses
+
+                    parsed_addresses = [
+                        str(a) for a in (await async_get_announce_addresses(self.hass) or ()) if a
+                    ]
                 props = {str(k): str(v) for k, v in rec.get("txt") or ()}
                 info = AsyncServiceInfo(
                     "_hap._tcp.local.",
@@ -369,13 +419,27 @@ class SmartCoreHapManager:
                     port=port,
                     properties=props,
                     server=f"{rec['host_name']}.local.",
+                    parsed_addresses=parsed_addresses,
                 )
+                if self._mdns_handle is not None:
+                    prev_azc, prev_info = self._mdns_handle
+                    self._mdns_handle = None
+                    with suppress(Exception):
+                        await prev_azc.async_unregister_service(prev_info)
                 await azc.async_register_service(info)
                 self._mdns_handle = (azc, info)
 
     def update_camera_snapshot(self, entity_id: str, jpeg_bytes: bytes) -> None:
         if self._server is not None and jpeg_bytes:
             self._server.set_camera_snapshot(entity_id, jpeg_bytes)
+
+    async def async_user_stop(self) -> None:
+        """Stop HAP bridge on user request and persist ``enabled = False``."""
+        await self._async_load_store()
+        self._config["enabled"] = False
+        await self._async_save_store()
+        self.omni.update_module_options("hap", {"enabled": False})
+        await self.async_stop()
 
     async def async_stop(self) -> None:
         if self._mdns_handle is not None:
@@ -389,14 +453,13 @@ class SmartCoreHapManager:
                 await run_blocking(self.hass, srv.stop)
         self._running = False
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, include_qr: bool = True) -> dict[str, Any]:
         metrics = dict(self._server.metrics()) if self._server is not None else {}
-        return {
+        out: dict[str, Any] = {
+            "enabled": bool(self._config.get("enabled", False)),
             "running": self._running,
             "bridge_name": self._bridge_meta.get("bridge_name") or (self._config.get("active") or {}).get("bridge_name", ""),
             "port": self._bridge_meta.get("port") or (self._config.get("active") or {}).get("port", 0),
-            "setup_uri": self._bridge_meta.get("setup_uri", ""),
-            "setup_qr_svg": self._bridge_meta.get("setup_qr_svg", ""),
             "backups": {
                 k: {bk: bv for bk, bv in v.items() if bk != "backup_dir"}
                 for k, v in (self._config.get("backups") or {}).items()
@@ -404,6 +467,10 @@ class SmartCoreHapManager:
             },
             "metrics": metrics,
         }
+        if include_qr:
+            out["setup_uri"] = self._bridge_meta.get("setup_uri", "")
+            out["setup_qr_svg"] = self._bridge_meta.get("setup_qr_svg", "")
+        return out
 
 
 __all__ = ["SmartCoreHapManager"]

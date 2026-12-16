@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Tous les paramètres (hubs, chemins de connexion, compte cloud, clés BLE, journaux) se trouvent dans le panneau UniHome de la barre latérale : {panel}. Valider ferme cette fenêtre sans rien modifier.",
+        "description": "Choisissez une section SmartCore à configurer ici ou fermez sans modifier. Tous les autres paramètres (hubs, chemins de connexion, compte cloud, clés BLE, journaux) se trouvent dans le panneau UniHome de la barre latérale : {panel}.",
         "data": {
           "section": "Action"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Solde d'électricité"

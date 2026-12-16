@@ -357,33 +357,7 @@ class BridgeFilter:
         }
 
     def matches(self, entity: EntitySnapshot) -> bool:
-        eid = entity.entity_id.lower()
-        dom = entity.domain.lower()
-        if not eid or dom not in DOMAIN_TO_MATTER:
-            return False
-        if not self.expose_unavailable and entity.state.lower() == "unavailable":
-            return False
-        if eid in self.exclude_entities:
-            return False
-        if eid in self.include_entities:
-            return True
-
-        has_scope = bool(self.domains or self.areas or self.labels)
-        in_scope = True
-        if self.domains and dom not in self.domains:
-            in_scope = False
-        if in_scope and self.areas:
-            in_scope = entity.area_id.lower() in self.areas
-        if in_scope and self.labels:
-            ent_labels = {lbl.lower() for lbl in entity.labels}
-            in_scope = bool(ent_labels.intersection(self.labels))
-
-        if self.mode == "all":
-            return in_scope if has_scope else True
-        if self.mode == "exclude":
-            return not in_scope if has_scope else True
-        # "include": when scope selectors exist, require matching one (or explicit include_entities).
-        return in_scope if has_scope else False
+        return self._matcher()(entity)
 
     def _matcher(self) -> Callable[[EntitySnapshot], bool]:
         exclude = frozenset(self.exclude_entities)
@@ -417,6 +391,7 @@ class BridgeFilter:
                 return in_scope if has_scope else True
             if mode == "exclude":
                 return not in_scope if has_scope else True
+            # "include": when scope selectors exist, require matching one (or explicit include_entities).
             return in_scope if has_scope else False
 
         return _match

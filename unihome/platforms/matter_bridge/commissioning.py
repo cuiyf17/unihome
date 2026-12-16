@@ -180,13 +180,13 @@ def encode_qr_payload(
 # --- Minimal QR Code Encoder (Versions 1..4, Byte mode, ECC-L / ECC-M) ---
 
 _QR_SPECS = (
-    # (version, size, align_pos, ecc_level, total_data_bytes, ecc_bytes, format_bits_table)
-    # Using ECC-L for V1..V4 and ECC-M for V2 so 22-char MT: payloads scan with high margin.
-    # Format info uint15 table index = mask (0..7) computed at runtime via BCH(15,5).
+    # (version, size, align_pos, ecc_level, total_data_bytes, ecc_bytes)
+    # Using ECC-L for V1/V4 and ECC-M for V2/V3 so 22-char MT: payloads scan reliably.
+    # Format info uint15 is computed at runtime via BCH(15,5) in _qr_format_bits().
     (1, 21, (), 1, 19, 7),      # Version 1-L: up to 17 payload bytes
     (2, 25, (18,), 0, 28, 16),  # Version 2-M: up to 26 payload bytes (ideal for MT:... = 22 bytes)
     (3, 29, (22,), 0, 44, 26),  # Version 3-M: up to 42 payload bytes
-    (4, 33, (26,), 1, 80, 20),  # Version 4-L: up to 78 payload bytes (1 block? V4-L uses 1 block: 80 data + 20 ECC)
+    (4, 33, (26,), 1, 80, 20),  # Version 4-L: 1 block of 80 data + 20 ECC bytes (up to 78 payload bytes)
 )
 _ECC_MODE_BITS = {1: 0b01, 0: 0b00, 3: 0b10, 2: 0b11}  # L=01, M=00, Q=11, H=10 (here 1->L, 0->M)
 

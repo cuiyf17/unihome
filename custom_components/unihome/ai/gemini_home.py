@@ -1,6 +1,7 @@
 """SmartCore Gemini Home Manager: Rust zero-GIL semantic graph & local fast-intent hub."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from contextlib import suppress
 import json
@@ -10,8 +11,9 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .._util import run_blocking, update_entry_options
+from .._util import iter_entity_entries, run_blocking
 from ..bridges.hap_storage import extract_ha_assistant_metadata
+from ..core.redact import resolve_masked_secret
 from ..native import get_native_core
 
 _LOG = logging.getLogger(__name__)
@@ -37,7 +39,17 @@ def _default_gemini_cfg() -> dict[str, Any]:
 class SmartCoreGeminiManager:
     """High-speed Rust Gemini Home semantic controller & HA Assist backend."""
 
-    __slots__ = ("_config", "_engine", "_running", "_store", "hass", "omni")
+    __slots__ = (
+        "_config",
+        "_engine",
+        "_loaded",
+        "_resolved_exposed",
+        "_running",
+        "_start_lock",
+        "_store",
+        "hass",
+        "omni",
+    )
 
     def __init__(self, hass: HomeAssistant, omni: Any) -> None:
         self.hass = hass
@@ -46,11 +58,17 @@ class SmartCoreGeminiManager:
         self._config: dict[str, Any] = _default_gemini_cfg()
         self._engine: Any = None
         self._running = False
+        self._loaded = False
+        self._resolved_exposed: list[str] | None = None
+        self._start_lock: asyncio.Lock | None = None
 
     async def _async_load_store(self) -> dict[str, Any]:
+        if self._loaded:
+            return self._config
         loaded = await self._store.async_load()
         if isinstance(loaded, dict):
             self._config = {**_default_gemini_cfg(), **loaded}
+        self._loaded = True
         return self._config
 
     def _ensure_engine(self) -> Any:
@@ -74,66 +92,114 @@ class SmartCoreGeminiManager:
         ):
             if k in patch:
                 self._config[k] = patch[k]
-        if "api_key" in patch:
-            raw_key = str(patch.get("api_key") or "").strip()
-            if raw_key and raw_key != "***":
-                self._config["api_key"] = raw_key
-            elif patch.get("api_key") == "":
-                self._config["api_key"] = ""
+        if "api_key" in patch and patch.get("api_key") is not None:
+            self._config["api_key"] = resolve_masked_secret(
+                str(patch.get("api_key") or "").strip(),
+                self._config.get("api_key", ""),
+            )
         await self._store.async_save(self._config)
 
-        sc = dict(self.omni.smartcore_options())
-        sc["gemini"] = {
-            "enabled": bool(self._config.get("enabled", False)),
-            "protocol": str(self._config.get("protocol") or "auto"),
-            "base_url": str(self._config.get("base_url") or ""),
-            "model": str(self._config.get("model") or "gemini-2.5-flash"),
-            "local_fast_intent": bool(self._config.get("local_fast_intent", True)),
-        }
-        with suppress(Exception):
-            update_entry_options(self.hass, self.omni.rt.entry, smartcore=sc)
+        self.omni.update_module_options(
+            "gemini",
+            {
+                "enabled": bool(self._config.get("enabled", False)),
+                "protocol": str(self._config.get("protocol") or "auto"),
+                "base_url": str(self._config.get("base_url") or ""),
+                "model": str(self._config.get("model") or "gemini-2.5-flash"),
+                "local_fast_intent": bool(self._config.get("local_fast_intent", True)),
+            },
+        )
 
         if self._engine is not None:
             self._engine.update_config_json(json.dumps(self._config))
         if self._config.get("enabled"):
-            await self.async_start()
+            if self._running:
+                await self.async_sync_graph()
+            else:
+                await self.async_start()
         else:
             await self.async_stop()
         return self.status()
 
     async def async_start(self) -> dict[str, Any]:
-        await self._async_load_store()
-        self.omni._ensure_listeners()
-        self.omni.sync_all_to_switchboard("ha")
-        eng = self._ensure_engine()
-        eng.update_config_json(json.dumps(self._config))
-        await run_blocking(self.hass, eng.start)
-        await self.async_sync_graph()
-        self._running = True
-        return self.status()
+        if self._start_lock is None:
+            self._start_lock = asyncio.Lock()
+        async with self._start_lock:
+            await self._async_load_store()
+            if self._running:
+                return self.status()
+            self.omni.ensure_active()
+            self.omni.sync_all_to_switchboard("ha")
+            eng = await run_blocking(self.hass, self._ensure_engine)
+            eng.update_config_json(json.dumps(self._config))
+            await run_blocking(self.hass, eng.start)
+            await self.async_sync_graph()
+            self._running = True
+            return self.status()
+
+    def _read_live_er_exposed(self) -> tuple[set[str], set[str], bool]:
+        exposed: set[str] = set()
+        explicit_disabled: set[str] = set()
+        saw_er = False
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            ent_reg = er.async_get(self.hass)
+            for entry in iter_entity_entries(ent_reg):
+                saw_er = True
+                eid = str(getattr(entry, "entity_id", "") or "").strip()
+                opts = getattr(entry, "options", None)
+                if not eid or not isinstance(opts, Mapping):
+                    continue
+                for asst in ("conversation", "cloud.google_assistant"):
+                    acfg = opts.get(asst)
+                    if not isinstance(acfg, Mapping) or "should_expose" not in acfg:
+                        continue
+                    if acfg.get("should_expose") is True:
+                        exposed.add(eid)
+                    elif acfg.get("should_expose") is False:
+                        explicit_disabled.add(eid)
+        except Exception:
+            pass
+        return exposed, explicit_disabled, saw_er
 
     async def async_sync_graph(self) -> dict[str, Any]:
-        def _extract() -> list[str] | None:
-            meta = extract_ha_assistant_metadata(self.hass)
-            ents = meta.get("entities") or {}
-            exposed = [
-                eid
-                for eid, info in ents.items()
-                if any(
-                    a in (info.get("exposed_assistants") or ())
-                    for a in ("conversation", "cloud.google_assistant")
-                )
-            ]
-            return exposed if exposed else None
+        await self._async_load_store()
+        pinned = self._config.get("exposed_entities")
+        if pinned is not None:
+            effective_exposed = list(pinned)
+        else:
+            er_exposed, er_disabled, _ = self._read_live_er_exposed()
 
-        exposed = await run_blocking(self.hass, _extract)
-        if self._config.get("exposed_entities") is None and exposed is not None:
-            self._config["exposed_entities"] = exposed
+            def _extract_disk() -> list[str]:
+                meta = extract_ha_assistant_metadata(self.hass)
+                ents = meta.get("entities") or {}
+                return [
+                    eid
+                    for eid, info in ents.items()
+                    if any(
+                        a in (info.get("exposed_assistants") or ())
+                        for a in ("conversation", "cloud.google_assistant")
+                    )
+                ]
+
+            disk_exposed = await run_blocking(self.hass, _extract_disk)
+            merged = sorted((er_exposed | set(disk_exposed)) - er_disabled)
+            self._resolved_exposed = merged if merged else None
+            effective_exposed = self._resolved_exposed
+
         self.omni.sync_all_to_switchboard("ha")
-        eng = self._ensure_engine()
+        eng = await run_blocking(self.hass, self._ensure_engine)
         eng.update_config_json(json.dumps(self._config))
-        count = eng.sync_graph()
-        rep = dict(eng.compile_compact_context(int(self._config.get("max_context_chars") or 24000), self._config.get("exposed_entities")))
+        count = await run_blocking(self.hass, eng.sync_graph)
+        rep = dict(
+            await run_blocking(
+                self.hass,
+                eng.compile_compact_context,
+                int(self._config.get("max_context_chars") or 24000),
+                effective_exposed,
+            )
+        )
         return {
             "synced_devices": count,
             "compression_pct": rep.get("compression_pct", 0.0),
@@ -148,11 +214,12 @@ class SmartCoreGeminiManager:
         lang: str = "zh",
         skip_llm: bool = False,
     ) -> dict[str, Any]:
-        eng = self._ensure_engine()
+        await self._async_load_store()
+        eng = await run_blocking(self.hass, self._ensure_engine)
         if not self._running:
-            self.omni._ensure_listeners()
+            self.omni.ensure_active()
             self.omni.sync_all_to_switchboard("ha")
-            eng.sync_graph()
+            await run_blocking(self.hass, eng.sync_graph)
 
         def _exec() -> dict[str, Any]:
             raw = eng.process_command_json(text, lang, bool(skip_llm))
@@ -168,6 +235,11 @@ class SmartCoreGeminiManager:
 
     def status(self) -> dict[str, Any]:
         metrics = dict(self._engine.metrics()) if self._engine is not None else {}
+        exposed = (
+            self._config.get("exposed_entities")
+            if self._config.get("exposed_entities") is not None
+            else self._resolved_exposed
+        )
         return {
             "enabled": bool(self._config.get("enabled", False)),
             "running": self._running,
@@ -176,7 +248,7 @@ class SmartCoreGeminiManager:
             "model": str(self._config.get("model") or "gemini-2.5-flash"),
             "local_fast_intent": bool(self._config.get("local_fast_intent", True)),
             "key_set": bool(self._config.get("api_key")),
-            "exposed_count": len(self._config.get("exposed_entities") or ()),
+            "exposed_count": len(exposed or ()),
             "metrics": metrics,
         }
 

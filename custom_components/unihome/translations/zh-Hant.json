@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "所有設定（中樞、連線通道、雲端登入、藍牙金鑰、日誌）都在側邊欄的 UniHome 面板中：{panel}。按下提交會關閉此視窗，不會變更任何設定。",
+        "description": "在此選擇要設定的 SmartCore 模組，或直接關閉不作變更。其餘所有設定（中樞、連線通道、雲端登入、藍牙金鑰、日誌）皆位於側邊欄的 UniHome 面板中：{panel}。",
         "data": {
           "section": "操作"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini 智家"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "電費餘額"

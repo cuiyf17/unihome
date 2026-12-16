@@ -29,6 +29,7 @@ from .const import (
 )
 from ._util import (
     accepts_kw as _accepts_kw,
+    run_blocking,
     stack_options as _stack_options,
     update_entry_options,
 )
@@ -126,9 +127,9 @@ async def _spec_loader(hass: HomeAssistant, options: Mapping[str, Any] | None = 
     patch_file = hass.config.path("unihome_spec_patches.json")
     # Spec patch files are read while the loader is built off the event loop.
     if options is None:
-        return await hass.async_add_executor_job(sa.default_spec_loader, session, cache_dir, patch_file)
-    return await hass.async_add_executor_job(
-        lambda: sa.default_spec_loader(session, cache_dir, patch_file, options=options)
+        return await run_blocking(hass, sa.default_spec_loader, session, cache_dir, patch_file)
+    return await run_blocking(
+        hass, sa.default_spec_loader, session, cache_dir, patch_file, options=options
     )
 
 
@@ -217,11 +218,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                     if not _use_rodata():
                         load_customizes()
 
-            exec_job = getattr(hass, "async_add_executor_job", None)
-            if callable(exec_job):
-                await exec_job(_warm)
-            else:
-                await asyncio.to_thread(_warm)
+            await run_blocking(hass, _warm)
 
         spec_loader, _, _ = await asyncio.gather(
             _load_spec_loader(),
@@ -291,13 +288,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         await rt.async_add_all(background_threshold=64)
         rt.apply_pins()
         rt.start_polling()
+        sc_opt = options.get("smartcore")
+        if isinstance(sc_opt, Mapping) and any(
+            isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
+            for k in ("hap", "matter", "gemini")
+        ):
+            rt.smartcore.start_enabled()
         ai_opt = options.get("ai")
         if isinstance(ai_opt, Mapping) and ai_opt.get("enabled"):
             from .ai.control import attach as attach_ai
 
             attach_ai(hass, rt)
             await _ensure_ai_agent(hass, entry, rt)
-        elif _smartcore_gemini_enabled(options):
+        if _smartcore_gemini_enabled(options):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
 
         from .bridges import xiaoai as xiaoai_bridge
@@ -400,11 +403,18 @@ def _smartcore_gemini_enabled(options: Mapping[str, Any] | None) -> bool:
 
 
 async def _ensure_smartcore_gemini_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: Any) -> None:
-    """Forward ``conversation`` when SmartCore Gemini Home is enabled."""
+    """Forward ``conversation`` or add the Gemini entity when SmartCore Gemini Home is enabled."""
     from .const import AI_PLATFORM
+    from .conversation import add_missing_conversation_agents
 
+    if getattr(rt, "_smartcore_agent_loaded", False):
+        return
+    if add_missing_conversation_agents(hass, entry, add_gemini=True):
+        rt._smartcore_agent_loaded = True
+        return
     ai = _attached_ai(rt)
-    if (ai is not None and getattr(ai, "agent_loaded", False)) or getattr(rt, "_smartcore_agent_loaded", False):
+    if ai is not None and getattr(ai, "agent_loaded", False):
+        rt._smartcore_agent_loaded = True
         return
     rt._smartcore_agent_loaded = True
     await hass.config_entries.async_forward_entry_setups(entry, [AI_PLATFORM])
@@ -416,13 +426,17 @@ async def _ensure_ai_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: A
     if ai is None or not ai.enabled:
         return
     from .const import AI_PLATFORM, AI_STT_PLATFORM, AI_TASK_PLATFORM, AI_TTS_PLATFORM
+    from .conversation import add_missing_conversation_agents
 
     todo: list[str] = []
-    if not ai.agent_loaded and not getattr(rt, "_smartcore_agent_loaded", False):
-        ai.agent_loaded = True
-        todo.append(AI_PLATFORM)
-    elif not ai.agent_loaded:
-        ai.agent_loaded = True
+    if not ai.agent_loaded:
+        if add_missing_conversation_agents(hass, entry, add_ai=True) or getattr(
+            rt, "_smartcore_agent_loaded", False
+        ):
+            ai.agent_loaded = True
+        else:
+            ai.agent_loaded = True
+            todo.append(AI_PLATFORM)
     if ai.stt_cfg.enabled and not ai.stt_loaded:
         ai.stt_loaded = True
         todo.append(AI_STT_PLATFORM)
@@ -529,9 +543,16 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
             if getattr(rt, "ai", None) is not None:
                 await _ensure_ai_agent(hass, entry, rt)
     if cur_opts.get("smartcore") != prev_opts.get("smartcore"):
-        sc_mgr = getattr(rt, "smartcore", None)
+        sc_opt = cur_opts.get("smartcore")
+        any_sc_on = isinstance(sc_opt, Mapping) and any(
+            isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
+            for k in ("hap", "matter", "gemini")
+        )
+        sc_mgr = getattr(rt, "attached_smartcore", None)
+        if sc_mgr is None and any_sc_on:
+            sc_mgr = getattr(rt, "smartcore", None)
         if sc_mgr is not None:
-            sc_mgr.start_enabled()
+            await sc_mgr.async_apply_options()
         if _smartcore_gemini_enabled(cur_opts):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
 
@@ -593,7 +614,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> 
     if eid:
         dom = hass.data.get(DOMAIN)
         if isinstance(dom, dict):
-            for bucket in ("_haier_managers", "_haier_account", "_panasonic_managers", "_panasonic_account"):
+            for bucket in (
+                "_haier_managers",
+                "_haier_account",
+                "_panasonic_managers",
+                "_panasonic_account",
+                "_matter_bridge",
+                "_matter_bridge_managers",
+                "_conv_platforms",
+            ):
                 bmap = dom.get(bucket)
                 if isinstance(bmap, dict):
                     bmap.pop(eid, None)

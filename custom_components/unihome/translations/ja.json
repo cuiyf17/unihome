@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "すべての設定（ハブ、接続経路、クラウドログイン、BLE キー、ログ）はサイドバーの UniHome パネルにあります：{panel}。送信を押すと変更せずにこのウィンドウを閉じます。",
+        "description": "ここで設定する SmartCore セクションを選択するか、変更せずに閉じます。その他の設定（ハブ、接続経路、クラウドログイン、BLE キー、ログ）はサイドバーの UniHome パネルにあります：{panel}。",
         "data": {
           "section": "操作"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "電気料金残高"

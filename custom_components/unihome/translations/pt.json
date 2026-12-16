@@ -59,7 +59,7 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Todas as definições (hubs, caminhos de ligação, início de sessão na nuvem, chaves BLE, registos) encontram-se no painel UniHome na barra lateral: {panel}. Premir Submeter fecha esta janela sem alterações.",
+        "description": "Escolha uma secção SmartCore para configurar aqui ou feche sem alterações. Todas as restantes definições (hubs, caminhos de ligação, início de sessão na nuvem, chaves BLE, registos) encontram-se no painel UniHome na barra lateral: {panel}.",
         "data": {
           "section": "Ação"
         }
@@ -449,6 +449,11 @@
     }
   },
   "entity": {
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
       "sgcc_balance": {
         "name": "Saldo de eletricidade"

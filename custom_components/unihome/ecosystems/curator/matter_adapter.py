@@ -34,7 +34,7 @@ def resolve_matter_exposed_eids(
     if cfg is None and hass is not None:
         try:
             mgr = matter_bridge_manager(hass, entry)
-            cached = getattr(mgr, "_data", None)
+            cached = getattr(mgr, "_config", None)
             if isinstance(cached, Mapping):
                 cfg = cached
         except Exception:
@@ -297,7 +297,7 @@ async def async_apply_matter(
         previous_data=prev_cfg,
         summary={"before_count": plan["before_count"], "after_count": len(final_eids)},
     )
-    await mgr.async_save({"filter": proposed_filter})
+    await mgr.async_save_config({"filter": proposed_filter})
     out["applied"] = True
     out["mode_applied"] = "matter_bridge_filter"
     out["snapshot_id"] = snap["snapshot_id"]
@@ -315,7 +315,7 @@ async def async_rollback_matter(
     if not isinstance(prev, Mapping):
         return {"ok": False, "reason": "invalid_snapshot_data", "snapshot_id": snapshot.get("snapshot_id")}
     mgr = matter_bridge_manager(hass, entry)
-    await mgr.async_save(dict(prev))
+    await mgr.async_save_config(dict(prev))
     return {
         "ok": True,
         "target": "matter_bridge",
