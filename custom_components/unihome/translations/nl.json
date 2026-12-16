@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Alle instellingen (hubs, verbindingspaden, cloudlogin, BLE-sleutels, logboeken) staan in het UniHome-paneel in de zijbalk: {panel}. Verzenden sluit dit venster zonder iets te wijzigen."
+        "description": "Alle instellingen (hubs, verbindingspaden, cloudlogin, BLE-sleutels, logboeken) staan in het UniHome-paneel in de zijbalk: {panel}. Verzenden sluit dit venster zonder iets te wijzigen.",
+        "data": {
+          "section": "Actie"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore Native HomeKit-bridge",
+        "description": "Configureer de native Rust HAP R2-bridge (gebruik het UniHome-paneel voor overname).",
+        "data": {
+          "enabled": "SmartCore HomeKit-bridge inschakelen",
+          "bridge_name": "Bridgenaam",
+          "port": "HAP TCP-poort"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore Native Matter-bridge",
+        "description": "Configureer de native Rust Matter 1.3-bridge voor Google Home (Gemini Home) en Apple Home.",
+        "data": {
+          "enabled": "SmartCore Matter-bridge inschakelen",
+          "node_label": "Bridgelabel",
+          "listen_port": "Matter UDP-poort",
+          "strip_global_ipv6": "Globale IPv6-adressen strippen (voorkeur voor link-local op macOS)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home-engine",
+        "description": "Configureer de native Rust semantische home-graph en lokale fast-intent.",
+        "data": {
+          "enabled": "SmartCore Gemini Home-gespreksagent inschakelen",
+          "protocol": "Protocol (auto / gemini / openai)",
+          "base_url": "API-basis-URL",
+          "model": "Modelnaam",
+          "local_fast_intent": "Lokale <0,5 ms fast-intent-bypass inschakelen"
+        }
       }
     }
   },
@@ -78,6 +111,14 @@
         "us": "Verenigde Staten",
         "ru": "Rusland",
         "i2": "India"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Sluiten zonder wijzigingen (beheer alles in het UniHome-paneel)",
+        "smartcore_hap": "SmartCore Native HomeKit-bridge",
+        "smartcore_matter": "SmartCore Native Matter-bridge (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home-gespreksengine"
       }
     }
   },

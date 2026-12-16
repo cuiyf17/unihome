@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "すべての設定（ハブ、接続経路、クラウドログイン、BLE キー、ログ）はサイドバーの UniHome パネルにあります：{panel}。送信を押すと変更せずにこのウィンドウを閉じます。"
+        "description": "すべての設定（ハブ、接続経路、クラウドログイン、BLE キー、ログ）はサイドバーの UniHome パネルにあります：{panel}。送信を押すと変更せずにこのウィンドウを閉じます。",
+        "data": {
+          "section": "操作"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore ネイティブ HomeKit ブリッジ",
+        "description": "ネイティブ Rust HAP R2 ブリッジを設定します（移行は UniHome パネルで行います）。",
+        "data": {
+          "enabled": "SmartCore HomeKit ブリッジを有効にする",
+          "bridge_name": "ブリッジ名",
+          "port": "HAP TCP ポート"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore ネイティブ Matter ブリッジ",
+        "description": "Google Home（Gemini Home）および Apple Home 向けの Rust Matter 1.3 ブリッジを設定します。",
+        "data": {
+          "enabled": "SmartCore Matter ブリッジを有効にする",
+          "node_label": "ブリッジラベル",
+          "listen_port": "Matter UDP ポート",
+          "strip_global_ipv6": "グローバル IPv6 を除外（macOS ではリンクローカル優先）"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home エンジン",
+        "description": "Rust ネイティブの意味グラフとローカル高速インテントを設定します。",
+        "data": {
+          "enabled": "SmartCore Gemini Home 会話エージェントを有効にする",
+          "protocol": "プロトコル (auto / gemini / openai)",
+          "base_url": "API ベース URL",
+          "model": "モデル名",
+          "local_fast_intent": "ローカル <0.5ms 高速インテントを有効にする"
+        }
       }
     }
   },
@@ -78,6 +111,14 @@
         "us": "アメリカ合衆国",
         "ru": "ロシア",
         "i2": "インド"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "変更せず閉じる（UniHome パネルですべて管理）",
+        "smartcore_hap": "SmartCore ネイティブ HomeKit ブリッジ",
+        "smartcore_matter": "SmartCore ネイティブ Matter ブリッジ (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home 会話エンジン"
       }
     }
   },

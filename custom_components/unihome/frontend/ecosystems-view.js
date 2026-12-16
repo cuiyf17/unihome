@@ -1,4 +1,5 @@
 // Lazy-loaded multi-protocol hub, ESPHome, appliances, Haier, cameras, and Matter/Google bridge view.
+import { handleSmartCoreAction, renderSmartCoreCard } from "./smartcore-view.js";
 import {
   bannerHtml,
   busyCall,
@@ -3424,7 +3425,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
 </article>` : ""}`;
   })() : "";
 
-  const bridgeCard = show("bridge") ? renderBridgeCard(data, hd, busy, s, esc, icon, tab) : "";
+  const bridgeCard = show("bridge") ? `${renderSmartCoreCard({ busy, esc, icon, lang, panel })}${renderBridgeCard(data, hd, busy, s, esc, icon, tab)}` : "";
 
   return `${sr ? "" : `<style>${ECO_CSS}</style>`}<div class="eco-page">${bannerHtml(icon, "", esc(s.zero_banner), { size: undefined })}
 <div class="chips rooms">${tabBtn("", s.tab_all, null)}${tabBtn("lan_brands", s.tab_lan_brands, counts.lan_brands || 0)}${hasProtos ? tabBtn("protocols", s.tab_protocols, protoTotal) : ""}${tabBtn("esphome", s.tab_esphome, counts.esphome || 0)}${tabBtn("appliances", s.tab_appliances, counts.appliances || 0)}${tabBtn("cameras", s.tab_cameras, Math.max(counts.cameras || 0, unifiedCams.length))}${tabBtn("bridge", s.tab_bridge, null)}</div>
@@ -3466,6 +3467,9 @@ function _updateEntityState(s, eid, nextState) {
 }
 
 export async function handleAction({ fn, el, ds, panel, WS }) {
+  if (fn && String(fn).startsWith("sc_")) {
+    return handleSmartCoreAction({ fn, el, ds, panel, WS });
+  }
   const s = panel._s;
   const d = lazyDraft(panel, "ecosystems");
   const eco = (s.eco = s.eco || {});

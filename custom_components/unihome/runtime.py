@@ -671,6 +671,20 @@ class UniHomeRuntime:
         return None if ai is _AI_UNSET else ai
 
     @property
+    def smartcore(self) -> Any:
+        sc = getattr(self, "_smartcore", None)
+        if sc is None and not getattr(self, "_stopped", False) and getattr(self, "hass", None) is not None:
+            from .bridges.omni_bridge import SmartCoreOmniManager
+
+            sc = SmartCoreOmniManager(self.hass, self)
+            self._smartcore = sc
+        return sc
+
+    @property
+    def attached_smartcore(self) -> Any:
+        return getattr(self, "_smartcore", None)
+
+    @property
     def sgcc(self) -> Any:
         hub = getattr(self, "_sgcc", _SGCC_UNSET)
         if hub is _SGCC_UNSET:
@@ -815,6 +829,7 @@ class UniHomeRuntime:
     _shared_log_handle: asyncio.TimerHandle | None = None
     _shared_log_cb: Callable[[dict[str, Any]], None] | None = None
     _ai: Any = None
+    _smartcore: Any = None
     _product_names_loaded: bool = False
     _product_names_warming: bool = False
     _product_names_preload_task: asyncio.Task[Any] | None = None
@@ -904,6 +919,12 @@ class UniHomeRuntime:
             self._spawn(self._async_start_esphome())
         if getattr(self, "_router_ble", None) is not None or self.option("ble_ssh_proxies"):
             self._spawn(self.router_ble.start())
+        sc_opt = self.option("smartcore")
+        if isinstance(sc_opt, Mapping) and any(
+            isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
+            for k in ("hap", "matter", "gemini")
+        ):
+            self.smartcore.start_enabled()
 
     def _start_seed_load(self) -> None:
         if getattr(self, "_stopped", False) or getattr(self, "_seeds_loaded", False):
@@ -2362,6 +2383,8 @@ class UniHomeRuntime:
             await _bounded_stop("light group manager", self.light_groups.async_stop)
         if self.attached_video is not None:
             await _bounded_stop("video manager", self.attached_video.async_stop)
+        if self.attached_smartcore is not None:
+            await _bounded_stop("smartcore omni", self.attached_smartcore.async_stop)
         if getattr(self, "notices", None) is not None:
             await _bounded_stop("device notices", self.notices.async_stop)
         try:

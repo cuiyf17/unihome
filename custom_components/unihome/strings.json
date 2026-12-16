@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "All settings (hubs, connection paths, cloud login, BLE keys, logs) are in the UniHome panel in the sidebar: {panel}. Submit closes this window and changes nothing."
+        "description": "All settings (hubs, connection paths, cloud login, BLE keys, logs) are in the UniHome panel in the sidebar: {panel}. Submit closes this window and changes nothing.",
+        "data": {
+          "section": "Action"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore Native HomeKit Bridge",
+        "description": "Configure the native Rust HAP R2 bridge (use the UniHome panel for one-click legacy takeover).",
+        "data": {
+          "enabled": "Enable SmartCore HomeKit Bridge",
+          "bridge_name": "Bridge name",
+          "port": "HAP TCP port"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore Native Matter Bridge",
+        "description": "Configure the native Rust Matter 1.3 bridge for Google Home (Gemini Home) and Apple Home.",
+        "data": {
+          "enabled": "Enable SmartCore Matter Bridge",
+          "node_label": "Bridge label",
+          "listen_port": "Matter UDP port",
+          "strip_global_ipv6": "Strip global IPv6 addresses (prefer link-local on macOS)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home Engine",
+        "description": "Configure the native Rust semantic home graph and local fast-intent engine.",
+        "data": {
+          "enabled": "Enable SmartCore Gemini Home Conversation Agent",
+          "protocol": "Protocol (auto / gemini / openai)",
+          "base_url": "API base URL",
+          "model": "Model name",
+          "local_fast_intent": "Enable local <0.5ms fast-intent bypass"
+        }
       }
     }
   },
@@ -68,6 +101,14 @@
       "options": {
         "cloud": "Xiaomi account login (scan a QR code on the next step): fills in devices, rooms and keys",
         "local": "Local only: multi-brand LAN direct (no cloud account)"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Close without changes (manage everything in the UniHome panel)",
+        "smartcore_hap": "SmartCore Native HomeKit Bridge",
+        "smartcore_matter": "SmartCore Native Matter Bridge (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home Conversation Engine"
       }
     },
     "region": {

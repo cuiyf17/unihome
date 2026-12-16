@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Tutte le impostazioni (hub, percorsi di connessione, accesso cloud, chiavi BLE, log) si trovano nel pannello UniHome nella barra laterale: {panel}. Premi Invia per chiudere questa finestra senza modifiche."
+        "description": "Tutte le impostazioni (hub, percorsi di connessione, accesso cloud, chiavi BLE, log) si trovano nel pannello UniHome nella barra laterale: {panel}. Premi Invia per chiudere questa finestra senza modifiche.",
+        "data": {
+          "section": "Azione"
+        }
+      },
+      "smartcore_hap": {
+        "title": "Bridge HomeKit Nativo SmartCore",
+        "description": "Configura il bridge nativo Rust HAP R2 (usa il pannello UniHome per il subentro).",
+        "data": {
+          "enabled": "Attiva Bridge HomeKit SmartCore",
+          "bridge_name": "Nome bridge",
+          "port": "Porta TCP HAP"
+        }
+      },
+      "smartcore_matter": {
+        "title": "Bridge Matter Nativo SmartCore",
+        "description": "Configura il bridge nativo Rust Matter 1.3 per Google Home (Gemini Home) e Apple Home.",
+        "data": {
+          "enabled": "Attiva Bridge Matter SmartCore",
+          "node_label": "Etichetta bridge",
+          "listen_port": "Porta UDP Matter",
+          "strip_global_ipv6": "Rimuovi IPv6 globali (preferisci link-local su macOS)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "Motore SmartCore Gemini Home",
+        "description": "Configura il grafo semantico nativo Rust e Fast-Intent locale.",
+        "data": {
+          "enabled": "Attiva agente conversazionale SmartCore Gemini Home",
+          "protocol": "Protocollo (auto / gemini / openai)",
+          "base_url": "URL base API",
+          "model": "Nome modello",
+          "local_fast_intent": "Attiva bypass locale Fast-Intent <0,5 ms"
+        }
       }
     }
   },
@@ -78,6 +111,14 @@
         "us": "Stati Uniti",
         "ru": "Russia",
         "i2": "India"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Chiudi senza modifiche (gestisci tutto nel pannello UniHome)",
+        "smartcore_hap": "Bridge HomeKit Nativo SmartCore",
+        "smartcore_matter": "Bridge Matter Nativo SmartCore (Google Home)",
+        "smartcore_gemini": "Motore conversazionale SmartCore Gemini Home"
       }
     }
   },

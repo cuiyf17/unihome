@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Все настройки (хабы, маршруты подключения, облачный вход, ключи BLE, журналы) находятся на панели UniHome на боковой панели: {panel}. Кнопка Отправить закроет это окно без изменений."
+        "description": "Все настройки (хабы, маршруты подключения, облачный вход, ключи BLE, журналы) находятся на панели UniHome на боковой панели: {panel}. Кнопка Отправить закроет это окно без изменений.",
+        "data": {
+          "section": "Действие"
+        }
+      },
+      "smartcore_hap": {
+        "title": "Нативный мост HomeKit SmartCore",
+        "description": "Настройка нативного Rust-моста HAP R2 (перенос без потери привязки через панель UniHome).",
+        "data": {
+          "enabled": "Включить мост HomeKit SmartCore",
+          "bridge_name": "Имя моста",
+          "port": "TCP-порт HAP"
+        }
+      },
+      "smartcore_matter": {
+        "title": "Нативный мост Matter SmartCore",
+        "description": "Настройка нативного Rust-моста Matter 1.3 для Google Home (Gemini Home) и Apple Home.",
+        "data": {
+          "enabled": "Включить мост Matter SmartCore",
+          "node_label": "Метка моста",
+          "listen_port": "UDP-порт Matter",
+          "strip_global_ipv6": "Скрывать глобальные IPv6-адреса (приоритет link-local на macOS)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "Движок SmartCore Gemini Home",
+        "description": "Настройка нативного семантического графа Rust и локального fast-intent.",
+        "data": {
+          "enabled": "Включить голосовой агент SmartCore Gemini Home",
+          "protocol": "Протокол (auto / gemini / openai)",
+          "base_url": "Базовый URL API",
+          "model": "Имя модели",
+          "local_fast_intent": "Включить локальный fast-intent <0,5 мс"
+        }
       }
     }
   },
@@ -78,6 +111,14 @@
         "us": "США",
         "ru": "Россия",
         "i2": "Индия"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Закрыть без изменений (управлять всем в панели UniHome)",
+        "smartcore_hap": "Нативный мост HomeKit SmartCore",
+        "smartcore_matter": "Нативный мост Matter SmartCore (Google Home)",
+        "smartcore_gemini": "Голосовой движок SmartCore Gemini Home"
       }
     }
   },

@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "所有设置（中枢、连接方式、云端登录、蓝牙密钥、日志）都在侧边栏的 UniHome 面板里：{panel}。点“提交”关闭此窗口，不会改动任何设置。"
+        "description": "所有设置（中枢、连接方式、云端登录、蓝牙密钥、日志）都在侧边栏的 UniHome 面板里：{panel}。点“提交”关闭此窗口，不会改动任何设置。",
+        "data": {
+          "section": "操作"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore 原生 HomeKit 网桥",
+        "description": "配置纯 Rust 原生 HAP R2 网桥（请在 UniHome 面板使用一键无损夺舍与回滚）。",
+        "data": {
+          "enabled": "启用 SmartCore HomeKit 网桥",
+          "bridge_name": "网桥名称",
+          "port": "HAP TCP 端口"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore 原生 Matter 网桥",
+        "description": "配置纯 Rust Matter 1.3 网桥，同时接入 Google Home (Gemini Home) 与 Apple Home。",
+        "data": {
+          "enabled": "启用 SmartCore Matter 网桥",
+          "node_label": "网桥名称",
+          "listen_port": "Matter UDP 端口",
+          "strip_global_ipv6": "剥离公网 IPv6 地址（macOS 优先链路本地地址）"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home 引擎",
+        "description": "配置纯 Rust 语义家庭状态图与毫秒级本地快筛。",
+        "data": {
+          "enabled": "启用 SmartCore Gemini Home 对话代理",
+          "protocol": "协议 (auto / gemini / openai)",
+          "base_url": "API 基础地址",
+          "model": "模型名称",
+          "local_fast_intent": "启用本地 <0.5ms 快筛直通"
+        }
       }
     }
   },
@@ -68,6 +101,14 @@
       "options": {
         "cloud": "米家账号登录（下一步扫码）:自动导入设备、房间和密钥",
         "local": "仅本地：多品牌局域网直连（不使用云端账号）"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "直接关闭（在 UniHome 面板管理全部设置）",
+        "smartcore_hap": "SmartCore 原生 HomeKit 网桥",
+        "smartcore_matter": "SmartCore 原生 Matter 网桥 (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home 对话引擎"
       }
     },
     "region": {

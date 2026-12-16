@@ -74,7 +74,7 @@ def _normalize_config(raw: Any) -> dict[str, Any]:
     d = raw if isinstance(raw, Mapping) else {}
     flt = BridgeFilter.from_mapping(d.get("filter") if isinstance(d.get("filter"), Mapping) else _DEFAULT_CONFIG["filter"])
     backend = str(d.get("backend") or "auto").strip().lower()
-    if backend not in ("auto", "hamh", "matterbridge"):
+    if backend not in ("auto", "smartcore", "hamh", "matterbridge"):
         backend = "auto"
     raw_url = str(d.get("base_url") or DEFAULT_HAMH_URL).strip()
     try:

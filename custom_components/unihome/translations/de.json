@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Alle Einstellungen (Hubs, Verbindungswege, Cloud-Anmeldung, BLE-Schlüssel, Protokolle) befinden sich im UniHome-Panel in der Seitenleiste: {panel}. Mit Absenden schließen Sie dieses Fenster ohne Änderungen."
+        "description": "Alle Einstellungen (Hubs, Verbindungswege, Cloud-Anmeldung, BLE-Schlüssel, Protokolle) befinden sich im UniHome-Panel in der Seitenleiste: {panel}. Mit Absenden schließen Sie dieses Fenster ohne Änderungen.",
+        "data": {
+          "section": "Aktion"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore Natives HomeKit-Bridge",
+        "description": "Natives Rust-HAP-R2-Bridge konfigurieren (Übernahme im UniHome-Panel nutzen).",
+        "data": {
+          "enabled": "SmartCore HomeKit-Bridge aktivieren",
+          "bridge_name": "Bridge-Name",
+          "port": "HAP-TCP-Port"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore Natives Matter-Bridge",
+        "description": "Natives Rust-Matter-1.3-Bridge für Google Home (Gemini Home) und Apple Home konfigurieren.",
+        "data": {
+          "enabled": "SmartCore Matter-Bridge aktivieren",
+          "node_label": "Bridge-Bezeichnung",
+          "listen_port": "Matter-UDP-Port",
+          "strip_global_ipv6": "Globale IPv6-Adressen entfernen (Link-Local auf macOS bevorzugen)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home Engine",
+        "description": "Nativen Rust-Semantik-Home-Graph und lokalen Fast-Intent konfigurieren.",
+        "data": {
+          "enabled": "SmartCore Gemini Home-Konversationsagent aktivieren",
+          "protocol": "Protokoll (auto / gemini / openai)",
+          "base_url": "API-Basis-URL",
+          "model": "Modellname",
+          "local_fast_intent": "Lokalen <0,5-ms-Fast-Intent-Bypass aktivieren"
+        }
       }
     }
   },
@@ -78,6 +111,14 @@
         "us": "Vereinigte Staaten",
         "ru": "Russland",
         "i2": "Indien"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Ohne Änderungen schließen (alles im UniHome-Panel verwalten)",
+        "smartcore_hap": "SmartCore Natives HomeKit-Bridge",
+        "smartcore_matter": "SmartCore Natives Matter-Bridge (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home-Konversationsengine"
       }
     }
   },

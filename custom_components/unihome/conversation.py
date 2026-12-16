@@ -1,11 +1,7 @@
-"""Conversation agent "UniHome AI" (Assist): plain-word commands for the allowed devices.
-
-It plans with the configured AI service, runs the safe steps, and answers in the user's
-language with what really ran. Risky steps are never run from here: the answer asks the user
-to confirm them in the UniHome panel.
-"""
+"""Conversation agents: ``UniHome AI`` and native Rust ``SmartCore Gemini Home``."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.components import conversation
@@ -16,7 +12,6 @@ from .ai.entity_base import (
     _UniHomeAiEntityMixin,
     build_context_note,
     conversation_id_for,
-    make_setup_entry,
     record_assistant,
 )
 
@@ -83,4 +78,93 @@ class UniHomeConversationAgent(_UniHomeAiEntityMixin, conversation.ConversationE
         )
 
 
-async_setup_entry = make_setup_entry(UniHomeConversationAgent)
+class SmartCoreGeminiConversationAgent(_UniHomeAiEntityMixin, conversation.ConversationEntity):
+    """High-speed Rust SmartCore Gemini Home Conversation Agent."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "smartcore_gemini"
+    _attr_name = "SmartCore Gemini Home"
+    _unique_suffix = "_smartcore_gemini_agent"
+    _attr_supported_features = conversation.ConversationEntityFeature.CONTROL
+
+    @property
+    def supported_languages(self) -> Any:
+        return MATCH_ALL
+
+    def _gemini(self) -> Any:
+        rt = getattr(self._entry, "runtime_data", None)
+        if rt is None:
+            return None
+        sc = getattr(rt, "smartcore", None)
+        return getattr(sc, "gemini", None) if sc is not None else None
+
+    async def async_process(self, user_input: conversation.ConversationInput) -> conversation.ConversationResult:
+        if getattr(self, "hass", None) is not None:
+            return await super().async_process(user_input)
+        return await self._async_handle_message(user_input, None)
+
+    async def _async_handle_message(
+        self,
+        user_input: conversation.ConversationInput,
+        chat_log: Any,
+    ) -> conversation.ConversationResult:
+        lang = str(getattr(user_input, "language", None) or "zh")
+        text = str(getattr(user_input, "text", "") or "")[:MAX_TEXT]
+        conversation_id = getattr(user_input, "conversation_id", None)
+        zh = lang.lower().startswith("zh")
+        gem = self._gemini()
+        cont = False
+        if gem is None:
+            answer = "SmartCore Gemini Home 尚未就绪。" if zh else "SmartCore Gemini Home is not ready."
+        elif not text.strip():
+            answer = "请说出要控制什么设备。" if zh else "Please say which device to control."
+        else:
+            try:
+                res = await gem.async_process_command(text, lang=lang)
+                answer = str(res.get("answer") or "")
+                cont = bool(res.get("needs_confirm")) or answer.rstrip().endswith(("?", "\uff1f"))
+            except Exception as e:
+                answer = (
+                    f"SmartCore Gemini 执行失败 ({type(e).__name__})。"
+                    if zh
+                    else f"SmartCore Gemini failed ({type(e).__name__})."
+                )
+        record_assistant(
+            chat_log,
+            getattr(self, "entity_id", None) or self._attr_unique_id,
+            answer,
+        )
+        response = intent.IntentResponse(language=lang)
+        response.async_set_speech(answer)
+        return conversation.ConversationResult(
+            response=response,
+            conversation_id=conversation_id,
+            continue_conversation=cont,
+        )
+
+
+async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    """Register active UniHome / SmartCore Gemini conversation entities."""
+    rt = getattr(entry, "runtime_data", None)
+    opts = getattr(entry, "options", None) or {}
+    ai = getattr(rt, "_ai", None) if rt is not None else None
+    ai_on = bool(
+        (ai is not None and type(ai) is not object and getattr(ai, "enabled", False))
+        or (isinstance(opts.get("ai"), Mapping) and opts["ai"].get("enabled"))
+    )
+    sc = opts.get("smartcore") if isinstance(opts.get("smartcore"), Mapping) else {}
+    sc_gem = sc.get("gemini") if isinstance(sc.get("gemini"), Mapping) else {}
+    sc_attached = getattr(rt, "_smartcore", None) if rt is not None else None
+    gem_on = bool(
+        sc_gem.get("enabled")
+        or (
+            sc_attached is not None
+            and sc_attached.gemini.status().get("enabled")
+        )
+    )
+    entities: list[Any] = []
+    if ai_on or not gem_on:
+        entities.append(UniHomeConversationAgent(entry))
+    if gem_on:
+        entities.append(SmartCoreGeminiConversationAgent(entry))
+    async_add_entities(entities)

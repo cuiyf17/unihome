@@ -59,7 +59,40 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Tüm ayarlar (hub'lar, bağlantı yolları, bulut girişi, BLE anahtarları, günlükler) kenar çubuğundaki UniHome panelindedir: {panel}. Gönder'e basmak bu pencereyi hiçbir şey değiştirmeden kapatır."
+        "description": "Tüm ayarlar (hub'lar, bağlantı yolları, bulut girişi, BLE anahtarları, günlükler) kenar çubuğundaki UniHome panelindedir: {panel}. Gönder'e basmak bu pencereyi hiçbir şey değiştirmeden kapatır.",
+        "data": {
+          "section": "İşlem"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore Yerel HomeKit Köprüsü",
+        "description": "Yerel Rust HAP R2 köprüsünü yapılandırın (kayıpsız devralma için UniHome panelini kullanın).",
+        "data": {
+          "enabled": "SmartCore HomeKit Köprüsünü Etkinleştir",
+          "bridge_name": "Köprü adı",
+          "port": "HAP TCP bağlantı noktası"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore Yerel Matter Köprüsü",
+        "description": "Google Home (Gemini Home) ve Apple Home için yerel Rust Matter 1.3 köprüsünü yapılandırın.",
+        "data": {
+          "enabled": "SmartCore Matter Köprüsünü Etkinleştir",
+          "node_label": "Köprü etiketi",
+          "listen_port": "Matter UDP bağlantı noktası",
+          "strip_global_ipv6": "Genel IPv6 adreslerini çıkar (macOS üzerinde link-local tercih et)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home Motoru",
+        "description": "Yerel Rust anlamsal ev grafiğini ve hızlı niyet algılamayı yapılandırın.",
+        "data": {
+          "enabled": "SmartCore Gemini Home Konuşma Aracısını Etkinleştir",
+          "protocol": "Protokol (auto / gemini / openai)",
+          "base_url": "API temel URL",
+          "model": "Model adı",
+          "local_fast_intent": "Yerel <0,5 ms hızlı niyet atlamayı etkinleştir"
+        }
       }
     }
   },
@@ -78,6 +111,14 @@
         "us": "Amerika Birleşik Devletleri",
         "ru": "Rusya",
         "i2": "Hindistan"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Değişiklik yapmadan kapat (her şeyi UniHome panelinde yönet)",
+        "smartcore_hap": "SmartCore Yerel HomeKit Köprüsü",
+        "smartcore_matter": "SmartCore Yerel Matter Köprüsü (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home Konuşma Motoru"
       }
     }
   },

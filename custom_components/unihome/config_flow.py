@@ -89,17 +89,109 @@ def _aqara_from_discovery(info: Any) -> dict[str, Any] | None:
 
 
 class UniHomeOptionsFlow(OptionsFlow):
-    """Settings live in the panel; "Configure" only points there and keeps the options as they are."""
+    """Settings live in the panel; supports closing unchanged OR jumping to SmartCore setup steps."""
 
     def __init__(self, entry: Any = None) -> None:
         self._entry = entry
 
+    def _cur_entry(self) -> Any:
+        return self._entry or getattr(self, "config_entry", None)
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
-        entry = self._entry or getattr(self, "config_entry", None)
+        entry = self._cur_entry()
         if user_input is not None:
+            section = str(user_input.get("section") or "close")
+            if section == "smartcore_hap":
+                return await self.async_step_smartcore_hap()
+            if section == "smartcore_matter":
+                return await self.async_step_smartcore_matter()
+            if section == "smartcore_gemini":
+                return await self.async_step_smartcore_gemini()
             return self.async_create_entry(title="", data=dict(getattr(entry, "options", None) or {}))
-        return self.async_show_form(step_id="init", data_schema=vol.Schema({}),
-                                    description_placeholders={"panel": f"/{PANEL_URL_PATH}"})
+
+        from homeassistant.helpers.selector import (
+            SelectSelector,
+            SelectSelectorConfig,
+            SelectSelectorMode,
+        )
+
+        schema = vol.Schema({
+            vol.Optional("section", default="close"): SelectSelector(
+                SelectSelectorConfig(
+                    options=["close", "smartcore_hap", "smartcore_matter", "smartcore_gemini"],
+                    mode=SelectSelectorMode.LIST,
+                    translation_key="smartcore_section",
+                )
+            )
+        })
+        return self.async_show_form(
+            step_id="init",
+            data_schema=schema,
+            description_placeholders={"panel": f"/{PANEL_URL_PATH}"},
+        )
+
+    async def async_step_smartcore_hap(self, user_input: dict[str, Any] | None = None) -> Any:
+        entry = self._cur_entry()
+        opts = dict(getattr(entry, "options", None) or {})
+        sc = dict(opts.get("smartcore") or {})
+        hap = dict(sc.get("hap") or {})
+        if user_input is not None:
+            hap["enabled"] = bool(user_input.get("enabled", False))
+            hap["port"] = int(user_input.get("port") or 21064)
+            hap["bridge_name"] = str(user_input.get("bridge_name") or "UniHome SmartCore Bridge").strip()
+            sc["hap"] = hap
+            opts["smartcore"] = sc
+            return self.async_create_entry(title="", data=opts)
+        schema = vol.Schema({
+            vol.Optional("enabled", default=bool(hap.get("enabled", False))): bool,
+            vol.Optional("bridge_name", default=str(hap.get("bridge_name") or "UniHome SmartCore Bridge")): str,
+            vol.Optional("port", default=int(hap.get("port") or 21064)): int,
+        })
+        return self.async_show_form(step_id="smartcore_hap", data_schema=schema)
+
+    async def async_step_smartcore_matter(self, user_input: dict[str, Any] | None = None) -> Any:
+        entry = self._cur_entry()
+        opts = dict(getattr(entry, "options", None) or {})
+        sc = dict(opts.get("smartcore") or {})
+        mat = dict(sc.get("matter") or {})
+        if user_input is not None:
+            mat["enabled"] = bool(user_input.get("enabled", False))
+            mat["listen_port"] = int(user_input.get("listen_port") or 5540)
+            mat["node_label"] = str(user_input.get("node_label") or "UniHome SmartCore Bridge").strip()
+            mat["strip_global_ipv6"] = bool(user_input.get("strip_global_ipv6", True))
+            sc["matter"] = mat
+            opts["smartcore"] = sc
+            return self.async_create_entry(title="", data=opts)
+        schema = vol.Schema({
+            vol.Optional("enabled", default=bool(mat.get("enabled", False))): bool,
+            vol.Optional("node_label", default=str(mat.get("node_label") or "UniHome SmartCore Bridge")): str,
+            vol.Optional("listen_port", default=int(mat.get("listen_port") or 5540)): int,
+            vol.Optional("strip_global_ipv6", default=bool(mat.get("strip_global_ipv6", True))): bool,
+        })
+        return self.async_show_form(step_id="smartcore_matter", data_schema=schema)
+
+    async def async_step_smartcore_gemini(self, user_input: dict[str, Any] | None = None) -> Any:
+        entry = self._cur_entry()
+        opts = dict(getattr(entry, "options", None) or {})
+        sc = dict(opts.get("smartcore") or {})
+        gem = dict(sc.get("gemini") or {})
+        if user_input is not None:
+            gem["enabled"] = bool(user_input.get("enabled", False))
+            gem["protocol"] = str(user_input.get("protocol") or "auto").strip()
+            gem["base_url"] = str(user_input.get("base_url") or "https://generativelanguage.googleapis.com").strip()
+            gem["model"] = str(user_input.get("model") or "gemini-2.5-flash").strip()
+            gem["local_fast_intent"] = bool(user_input.get("local_fast_intent", True))
+            sc["gemini"] = gem
+            opts["smartcore"] = sc
+            return self.async_create_entry(title="", data=opts)
+        schema = vol.Schema({
+            vol.Optional("enabled", default=bool(gem.get("enabled", False))): bool,
+            vol.Optional("protocol", default=str(gem.get("protocol") or "auto")): str,
+            vol.Optional("base_url", default=str(gem.get("base_url") or "https://generativelanguage.googleapis.com")): str,
+            vol.Optional("model", default=str(gem.get("model") or "gemini-2.5-flash")): str,
+            vol.Optional("local_fast_intent", default=bool(gem.get("local_fast_intent", True))): bool,
+        })
+        return self.async_show_form(step_id="smartcore_gemini", data_schema=schema)
 
 
 class UniHomeConfigFlow(CloudLoginSteps, ReauthSteps, ConfigFlow, domain=DOMAIN):

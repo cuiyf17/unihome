@@ -37,12 +37,14 @@ SECRET_KEYS = frozenset({
     "stok", "oauth", "oauth_state", "oauth_token", "oauth_code", "key_path", "ssh_key", "passphrase",
     "client_secret", "local_key", "localkey", "authorization", "lan_password", "pincode", "passcode",
     "api_key", "apikey", "ai_api_key", "noise_psk", "encryption_key",
+    "paired_clients", "setup_payload", "noc", "icac", "rcac", "ipk",
+    "signsk", "signpk", "resumption_key",
 })
 TO_REDACT: frozenset[str] = SECRET_KEYS
 
 _SECRET_RE = re.compile(
-    r"(?i)(token|secret|passw|passphrase|bindkey|beaconkey|cookie|ssecurity|_pem$|private|(?:^|_)certs?\b"
-    r"|psk|encryption[_-]?key|api[_-]?key|local[_-]?key)"
+    r"(?i)(token|secret|passw|passcode|pincode|passphrase|bindkey|beaconkey|cookie|ssecurity|_pem$|private|(?:^|_)certs?\b"
+    r"|psk|encryption[_-]?key|api[_-]?key|local[_-]?key|paired_clients|setup_payload|sign[sp]k|resumption_key|(?:^|_)(?:noc|icac|rcac|ipk)$)"
 )
 _IP_KEYS = frozenset({"ip", "host", "localip", "local_ip", "mqtt_host"})
 _IP_LIST_KEYS = frozenset({"hosts", "ips"})
@@ -341,6 +343,12 @@ async def async_get_config_entry_diagnostics(
         routes = batch_fn(dids) if callable(batch_fn) else {}
         out["devices"] = [_device_row(rt, d, _route=routes.get(d)) for d in dids]
         out["recent_logs"] = list(rt.logs.records)[-50:]
+        sc = getattr(rt, "attached_smartcore", None)
+        if sc is not None:
+            try:
+                out["smartcore"] = sc.status()
+            except Exception as e:
+                out["smartcore"] = {"error": type(e).__name__}
     out["performance"] = _performance_telemetry(rt)
     return redact(out)
 

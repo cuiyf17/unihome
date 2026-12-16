@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant, callback
 
 from ..const import DOMAIN
 from .ai import AI_COMMANDS
+from .smartcore import SMARTCORE_COMMANDS
 from .xiaoai import XIAOAI_COMMANDS
 from .common import (
     _activate_cloud_after_login, _fail, _LOG, _need_cloud_flow, _need_rt, _resolve_masked_secret,
@@ -189,6 +190,7 @@ COMMANDS = (
     *XIAOAI_COMMANDS,
     *CSG_COMMANDS,
     *BRIDGE_COMMANDS,
+    *SMARTCORE_COMMANDS,
 )
 
 

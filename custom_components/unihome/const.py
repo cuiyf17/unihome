@@ -227,7 +227,7 @@ CONF_CENTRAL_CLIENT_ID = "central_client_id"   # persistent hub client id
 LIVE_KEYS = frozenset({
     "pins", "device_homes", "light_groups", "ha_entity_cards", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
     "ai", "ai_rules", "panel", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
-    "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video",
+    "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video", "smartcore",
     "auto_import_xh", "central_hosts",
 })
 SECRET_SETTING_KEYS = ("ble_bindkeys", "aqara_lan_password", "central_ssh_password", "sgcc_password", "haier_key",
