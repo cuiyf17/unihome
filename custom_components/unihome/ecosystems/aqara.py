@@ -44,6 +44,12 @@ def hub_from_zeroconf(service_type: str, name: str, host: str, port: int | None,
         if v is not None
     }
     model = props.get("model") or props.get("md") or ""
+    if not model:
+        low_name = str(name or "").strip().lower()
+        if low_name.startswith("camera-hub-g2hpro-") or low_name == "camera-hub-g2hpro":
+            model = "lumi.camera.agl001"
+        elif low_name.startswith("camera-hub-g2h-") or low_name == "camera-hub-g2h":
+            model = "lumi.camera.gwagl02"
     entry = _catalog().get(model) if model else None
     return {"host": str(host), "port": int(port) if port else None,
             "model": entry.model if entry else model, "did": props.get("did") or None,

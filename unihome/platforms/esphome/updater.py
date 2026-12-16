@@ -91,18 +91,15 @@ def compare_version(installed: str | None, target: str | None) -> int:
 
 
 def _read_api_version() -> str:
-    """Return the installed `aioesphomeapi` package version string."""
+    """Return the built-in native ESPHome API version string."""
     try:
-        from importlib.metadata import version
+        from unihome.core.native import get_native_core
 
-        return str(version("aioesphomeapi") or "")
+        core = get_native_core()
+        rev = getattr(core, "SMARTHOME_CORE_REV", None) or getattr(core, "CORE_VERSION", None)
+        return f"native-{rev}" if rev else "native-1.10"
     except Exception:
-        try:
-            import aioesphomeapi  # type: ignore[import-not-found]
-
-            return str(getattr(aioesphomeapi, "__version__", "") or "")
-        except Exception:
-            return ""
+        return "native-1.10"
 
 
 async def _drain_tail(stream: asyncio.StreamReader | None, limit: int = _MAX_OUTPUT_BYTES) -> bytes:
@@ -176,7 +173,7 @@ def _probe_local_env() -> tuple[str | None, str, bool]:
 
 
 async def get_esphome_versions(force: bool = False) -> dict[str, Any]:
-    """Return cached local ESPHome CLI and `aioesphomeapi` versions."""
+    """Return cached local ESPHome CLI and native API versions."""
     global _version_cache, _version_cache_ts
     now = time.monotonic()
     if not force and _version_cache and (now - _version_cache_ts) < _VERSION_CACHE_TTL_S:
@@ -380,7 +377,7 @@ async def upgrade_esphome_core(
     cli_path: str | None = None,
     timeout_s: float = 420.0,
 ) -> dict[str, Any]:
-    """Upgrade the local ESPHome CLI and/or `aioesphomeapi` library."""
+    """Upgrade the local ESPHome CLI."""
     before = await get_esphome_versions(force=True)
     exe, brew, cli_py, use_brew, same_py = await asyncio.to_thread(
         _probe_upgrade_env,
@@ -408,11 +405,6 @@ async def upgrade_esphome_core(
             rc, _out, err = await _run_upgrade(pip_cmd)
         return rc, pip_cmd, err
 
-    async def _upgrade_api_best_effort() -> None:
-        rc_pip, _pip_cmd, e2 = await _run_pip(sys.executable, "aioesphomeapi")
-        if rc_pip != 0:
-            _LOG.warning("pip upgrade of aioesphomeapi exited with %s: %s", rc_pip, e2)
-
     async def _fail_result(rc: int, cmd: list[str], err: str) -> dict[str, Any]:
         return {
             "ok": False,
@@ -432,25 +424,22 @@ async def upgrade_esphome_core(
             rc, cmd, err = await _run_pip(cli_py or sys.executable, "esphome")
         if rc != 0:
             return await _fail_result(rc, cmd, err)
-        await _upgrade_api_best_effort()
     elif exe:
         if same_py:
-            rc, cmd, err = await _run_pip(sys.executable, "esphome", "aioesphomeapi")
+            rc, cmd, err = await _run_pip(sys.executable, "esphome")
             if rc != 0:
                 return await _fail_result(rc, cmd, err)
         else:
             rc, cmd, err = await _run_pip(cli_py or sys.executable, "esphome")
             if rc != 0 and cli_py:
                 # Fallback to installing inside the active HA venv if an external CLI python cannot upgrade.
-                rc2, cmd2, err2 = await _run_pip(sys.executable, "esphome", "aioesphomeapi")
+                rc2, cmd2, err2 = await _run_pip(sys.executable, "esphome")
                 if rc2 != 0:
                     return await _fail_result(rc2, cmd2, err2)
             elif rc != 0:
                 return await _fail_result(rc, cmd, err)
-            else:
-                await _upgrade_api_best_effort()
     else:
-        rc, cmd, err = await _run_pip(sys.executable, "aioesphomeapi")
+        rc, cmd, err = await _run_pip(sys.executable, "esphome")
         if rc != 0:
             return await _fail_result(rc, cmd, err)
 

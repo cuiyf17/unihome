@@ -106,7 +106,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "anyhow",
  "flate2",
@@ -352,7 +352,7 @@ dependencies = [
 [[package]]
 name = "energy-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "anyhow",
  "base64",
@@ -687,6 +687,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -699,12 +705,16 @@ dependencies = [
 [[package]]
 name = "media-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "aes",
  "base64",
  "cbc",
+ "flate2",
+ "hex",
+ "md-5",
  "memchr",
+ "ring",
 ]
 
 [[package]]
@@ -725,7 +735,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "aes",
  "anyhow",
@@ -733,6 +743,7 @@ dependencies = [
  "ctr",
  "hex",
  "hmac",
+ "libc",
  "md-5",
  "rustc-hash",
  "sha1",
@@ -902,7 +913,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -910,9 +921,16 @@ dependencies = [
  "base64",
  "cbc",
  "crc32fast",
+ "flate2",
+ "hex",
  "mesh-core",
  "ring",
+ "rustls",
+ "serde",
  "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1056,6 +1074,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -1212,7 +1231,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "smartcore-gemini"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1235,7 +1254,7 @@ dependencies = [
 [[package]]
 name = "smartcore-hap"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "anyhow",
  "base64",
@@ -1264,7 +1283,7 @@ dependencies = [
 [[package]]
 name = "smartcore-matter"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "aes",
  "anyhow",
@@ -1294,7 +1313,7 @@ dependencies = [
 [[package]]
 name = "smartcore-omni"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8a2c5ad577f9680518dbb7fb17b49205e430f362#8a2c5ad577f9680518dbb7fb17b49205e430f362"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=e900eed42373413b494a6aec4b2396a8ffafc2b4#e900eed42373413b494a6aec4b2396a8ffafc2b4"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -1463,6 +1482,7 @@ dependencies = [
  "catalog-engine",
  "energy-core",
  "flate2",
+ "libc",
  "media-core",
  "mesh-core",
  "protocols-core",

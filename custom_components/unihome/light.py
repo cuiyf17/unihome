@@ -14,6 +14,8 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
+from homeassistant.const import STATE_ON
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from unihome.core.values import safe_bool, safe_float
 
@@ -80,25 +82,31 @@ def rgb_to_int(rgb: tuple[int, int, int]) -> int:
     return (r << 16) | (g << 8) | b
 
 
-class UniHomeLight(UniHomeEntity, LightEntity):
+class UniHomeLight(UniHomeEntity, RestoreEntity, LightEntity):
     __slots__ = (
         "_b_range",
         "_ct_mired",
         "_ct_mired_range",
         "_ct_percent",
         "_ct_raw_range",
+        "_invert",
         "_last_mode",
+        "_on_role",
+        "_restored",
     )
 
     effect = role_describe_prop("mode")
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
+        self._restored: bool | None = None
+        self._on_role: str = "on" if self.has("on") else "value"
         self._ct_mired_range: tuple[int, int] = (153, 500)
         self._ct_raw_range: tuple[float, float] = (0.0, 100.0)
         self._attr_min_color_temp_kelvin: int = 2700
         self._attr_max_color_temp_kelvin: int = 6500
         o = self.desc_opts
+        self._invert: bool = bool(o.get("invert", False))
         self._b_range = tuple(o.get("brightness_range") or (1, 100))
         self._ct_mired = False
         self._ct_percent = False
@@ -148,9 +156,20 @@ class UniHomeLight(UniHomeEntity, LightEntity):
         if feat:
             self._attr_supported_features = feat
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self._attr_supported_color_modes == {ColorMode.ONOFF}:
+            val = await self.async_restore_last_value(self._on_role)
+            if val is not None:
+                self._restored = val == STATE_ON
+
     @property
     def is_on(self) -> bool | None:
-        return safe_bool(self.pv("on"))
+        v = safe_bool(self.pv(self._on_role))
+        if v is None:
+            return getattr(self, "_restored", None)
+        self._restored = None
+        return (not v) if self._invert else v
 
     @property
     def color_temp_kelvin(self) -> int | None:
@@ -212,7 +231,8 @@ class UniHomeLight(UniHomeEntity, LightEntity):
         return tf * 1000.0 if unit in ("ms", "milliseconds") else tf
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        values: dict[str, Any] = {"on": True} if self.is_on is not True else {}
+        on_target = not self._invert
+        values: dict[str, Any] = {self._on_role: on_target} if self.is_on is not True else {}
         tv = self._transition_value(kwargs)
         if tv is not None:
             values["transition"] = tv
@@ -249,11 +269,11 @@ class UniHomeLight(UniHomeEntity, LightEntity):
         if ATTR_EFFECT in kwargs and self.has("mode"):
             values["mode"] = self.lookup("mode", kwargs[ATTR_EFFECT])
         if not values:
-            values["on"] = True
+            values[self._on_role] = on_target
         await self.async_set_roles(values)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        values: dict[str, Any] = {"on": False}
+        values: dict[str, Any] = {self._on_role: bool(self._invert)}
         tv = self._transition_value(kwargs)
         if tv is not None:
             values["transition"] = tv

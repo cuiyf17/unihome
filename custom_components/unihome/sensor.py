@@ -495,17 +495,27 @@ def _factory(rt, info, desc, use_device_name=False):
     return UniHomeSensor(rt, info, desc, use_device_name)
 
 
-async def _post_setup_sgcc(hass: Any, entry: Any, async_add_entities: Any) -> None:
-    sgcc_opt = (getattr(entry, "options", None) or {}).get("sgcc")
+async def _post_setup_sensors(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    opts = getattr(entry, "options", None) or {}
+    sgcc_opt = opts.get("sgcc")
     if isinstance(sgcc_opt, Mapping) and sgcc_opt.get("enabled"):
         from .ecosystems.sgcc_sensor import async_setup_sgcc_sensors
 
         await async_setup_sgcc_sensors(hass, entry, async_add_entities)
+    rw_opt = opts.get("router_wan")
+    if isinstance(rw_opt, Mapping) and rw_opt.get("enabled"):
+        rt = getattr(entry, "runtime_data", None)
+        ensure = getattr(rt, "async_ensure_router_wan", None)
+        coord = await ensure() if callable(ensure) else None
+        if coord is not None:
+            from .ecosystems.router_wan import ROUTER_WAN_SENSORS, RouterWanSensor
+
+            async_add_entities([RouterWanSensor(coord, entry, desc) for desc in ROUTER_WAN_SENSORS])
 
 
 async_setup_entry = make_platform_setup(
     "sensor",
     _factory,
     esphome=True,
-    post_setup=_post_setup_sgcc,
+    post_setup=_post_setup_sensors,
 )

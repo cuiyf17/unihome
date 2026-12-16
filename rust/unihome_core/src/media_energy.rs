@@ -4,12 +4,21 @@ use energy_core::{
 };
 use media_core::annexb::scan_annexb_ranges;
 use media_core::{
-    decrypt_smartcamera_image as rust_decrypt_img, packetize_h264_rtp as rust_packetize_rtp,
+    analyze_sdp_offer as rust_analyze_sdp, build_g2h_busybox_patch_cmd as rust_g2h_cmd,
+    decrypt_smartcamera_image as rust_decrypt_img, ezviz_fallback_path as rust_ezviz_fallback,
+    filter_and_sort_ice_candidates as rust_filter_sort_ice,
+    find_g2h_patch_offsets as rust_find_g2h_offsets, generate_x25519_keypair as rust_x25519_kp,
+    infer_rtsp_sub_path as rust_infer_rtsp_sub_path, is_blocked_webrtc_ip as rust_is_blocked_ip,
+    packetize_h264_rtp as rust_packetize_rtp, patch_g2h_camera_binary as rust_patch_g2h_bin,
+    patch_g2h_camera_gz as rust_patch_g2h_gz, rtsp_build_auth_header as rust_rtsp_auth,
+    rtsp_build_request as rust_rtsp_req, rtsp_extract_sdp_codecs as rust_rtsp_codecs,
+    rtsp_parse_response as rust_rtsp_parse, scrub_media_url as rust_scrub_media_url,
+    x25519_public_from_private as rust_x25519_pub, x25519_shared_secret as rust_x25519_shared,
     AnnexBFramer as InnerAnnexBFramer,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 
 const GIL_RELEASE_MIN_BYTES: usize = 4096;
 
@@ -138,6 +147,222 @@ pub fn sm4_decrypt_b64(py: Python<'_>, blob: &str, key: &str) -> PyResult<String
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+#[pyfunction]
+#[pyo3(signature = (method, url, cseq = 1, extra_headers = vec![]))]
+pub fn rtsp_build_request(
+    method: &str,
+    url: &str,
+    cseq: u32,
+    extra_headers: Vec<(String, String)>,
+) -> String {
+    let refs: Vec<(&str, &str)> = extra_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    rust_rtsp_req(method, url, cseq, &refs)
+}
+
+#[pyfunction]
+pub fn rtsp_parse_response<'py>(
+    py: Python<'py>,
+    raw: &[u8],
+) -> PyResult<Bound<'py, PyDict>> {
+    let resp = maybe_allow_threads(py, raw.len(), || rust_rtsp_parse(raw));
+    let d = PyDict::new_bound(py);
+    d.set_item("status_code", resp.status_code)?;
+    let hdrs = PyList::empty_bound(py);
+    for (k, v) in resp.headers {
+        hdrs.append((k, v))?;
+    }
+    d.set_item("headers", hdrs)?;
+    d.set_item("body", resp.body)?;
+    Ok(d)
+}
+
+#[inline]
+fn maybe_allow_threads<T: Send>(py: Python<'_>, len: usize, f: impl FnOnce() -> T + Send) -> T {
+    if len >= GIL_RELEASE_MIN_BYTES {
+        py.allow_threads(f)
+    } else {
+        f()
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (method, uri, username, password, challenge, nc = None, cnonce = None))]
+pub fn rtsp_build_auth_header(
+    method: &str,
+    uri: &str,
+    username: &str,
+    password: &str,
+    challenge: &str,
+    nc: Option<&str>,
+    cnonce: Option<&str>,
+) -> Option<String> {
+    rust_rtsp_auth(method, uri, username, password, challenge, nc, cnonce)
+}
+
+#[pyfunction]
+pub fn rtsp_extract_sdp_codecs(sdp: &str) -> Vec<String> {
+    rust_rtsp_codecs(sdp)
+}
+
+#[pyfunction]
+pub fn scrub_media_url(url: &str) -> String {
+    rust_scrub_media_url(url)
+}
+
+#[pyfunction]
+pub fn infer_rtsp_sub_path(url: &str) -> Option<String> {
+    rust_infer_rtsp_sub_path(url)
+}
+
+#[pyfunction]
+pub fn ezviz_fallback_path(url: &str) -> Option<String> {
+    rust_ezviz_fallback(url)
+}
+
+#[pyfunction]
+pub fn g2h_find_patch_offsets<'py>(
+    py: Python<'py>,
+    data: &[u8],
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = maybe_allow_threads(py, data.len(), || rust_find_g2h_offsets(data))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let d = PyDict::new_bound(py);
+    d.set_item("md5", res.md5)?;
+    d.set_item("task_offset", res.task_offset)?;
+    d.set_item("irled_offset", res.irled_offset)?;
+    d.set_item("task_patched", res.task_patched)?;
+    d.set_item("irled_patched", res.irled_patched)?;
+    Ok(d)
+}
+
+fn patch_result_to_dict<'py>(
+    py: Python<'py>,
+    res: media_core::G2hPatchResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new_bound(py);
+    d.set_item("original_md5", res.original_md5)?;
+    d.set_item("patched_md5", res.patched_md5)?;
+    d.set_item("task_offset", res.task_offset)?;
+    d.set_item("irled_offset", res.irled_offset)?;
+    d.set_item("task_already_patched", res.task_already_patched)?;
+    d.set_item("irled_already_patched", res.irled_already_patched)?;
+    d.set_item("patched_binary", PyBytes::new_bound(py, &res.patched_binary))?;
+    Ok(d)
+}
+
+#[pyfunction]
+pub fn g2h_patch_camera_binary<'py>(
+    py: Python<'py>,
+    data: &[u8],
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = maybe_allow_threads(py, data.len(), || rust_patch_g2h_bin(data))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    patch_result_to_dict(py, res)
+}
+
+#[pyfunction]
+pub fn g2h_patch_camera_gz<'py>(
+    py: Python<'py>,
+    gz_data: &[u8],
+) -> PyResult<Bound<'py, PyDict>> {
+    let res = maybe_allow_threads(py, gz_data.len(), || rust_patch_g2h_gz(gz_data))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    patch_result_to_dict(py, res)
+}
+
+#[pyfunction]
+#[pyo3(signature = (task_offset, irled_offset, expected_md5 = None))]
+pub fn g2h_build_busybox_patch_cmd(
+    task_offset: usize,
+    irled_offset: usize,
+    expected_md5: Option<&str>,
+) -> PyResult<String> {
+    rust_g2h_cmd(task_offset, irled_offset, expected_md5)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (addr, extra_blocked_ips = vec![]))]
+pub fn webrtc_is_blocked_ip(addr: &str, extra_blocked_ips: Vec<String>) -> bool {
+    rust_is_blocked_ip(addr, &extra_blocked_ips)
+}
+
+#[pyfunction]
+#[pyo3(signature = (candidates, preferred_lan_ip = None, extra_blocked_ips = vec![]))]
+pub fn webrtc_filter_sort_candidates(
+    candidates: Vec<String>,
+    preferred_lan_ip: Option<&str>,
+    extra_blocked_ips: Vec<String>,
+) -> Vec<String> {
+    rust_filter_sort_ice(&candidates, preferred_lan_ip, &extra_blocked_ips)
+}
+
+#[pyfunction]
+#[pyo3(signature = (sdp, stream_codecs = None, source_count = 1))]
+pub fn webrtc_analyze_sdp<'py>(
+    py: Python<'py>,
+    sdp: &str,
+    stream_codecs: Option<Vec<String>>,
+    source_count: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let a = rust_analyze_sdp(sdp);
+    let (need_h264, need_opus) = match stream_codecs {
+        Some(ref cs) => {
+            let refs: Vec<&str> = cs.iter().map(|s| s.as_str()).collect();
+            a.needs_fallback_for_stream(&refs, source_count, sdp)
+        }
+        None => (a.need_h264_fallback, a.need_opus_fallback),
+    };
+    let d = PyDict::new_bound(py);
+    d.set_item("wants_video", a.wants_video)?;
+    d.set_item("wants_audio", a.wants_audio)?;
+    d.set_item("codecs", a.codecs)?;
+    d.set_item("need_h264_fallback", need_h264)?;
+    d.set_item("need_opus_fallback", need_opus)?;
+    Ok(d)
+}
+
+#[pyfunction]
+pub fn xiaomi_x25519_keypair<'py>(
+    py: Python<'py>,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+    let (priv_k, pub_k) = rust_x25519_kp().map_err(PyValueError::new_err)?;
+    Ok((
+        PyBytes::new_bound(py, &priv_k),
+        PyBytes::new_bound(py, &pub_k),
+    ))
+}
+
+#[pyfunction]
+pub fn xiaomi_x25519_public_from_private<'py>(
+    py: Python<'py>,
+    private_key: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let pk: &[u8; 32] = private_key
+        .try_into()
+        .map_err(|_| PyValueError::new_err("private_key must be 32 bytes"))?;
+    Ok(PyBytes::new_bound(py, &rust_x25519_pub(pk)))
+}
+
+#[pyfunction]
+pub fn xiaomi_x25519_shared_secret<'py>(
+    py: Python<'py>,
+    private_key: &[u8],
+    peer_public: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let sk: &[u8; 32] = private_key
+        .try_into()
+        .map_err(|_| PyValueError::new_err("private_key must be 32 bytes"))?;
+    let pk: &[u8; 32] = peer_public
+        .try_into()
+        .map_err(|_| PyValueError::new_err("peer_public must be 32 bytes"))?;
+    let shared = rust_x25519_shared(sk, pk).map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new_bound(py, &shared))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnnexBFramer>()?;
     m.add_function(wrap_pyfunction!(split_annexb_nalus, m)?)?;
@@ -147,5 +372,22 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sm3_hex, m)?)?;
     m.add_function(wrap_pyfunction!(sm4_encrypt_b64, m)?)?;
     m.add_function(wrap_pyfunction!(sm4_decrypt_b64, m)?)?;
+    m.add_function(wrap_pyfunction!(rtsp_build_request, m)?)?;
+    m.add_function(wrap_pyfunction!(rtsp_parse_response, m)?)?;
+    m.add_function(wrap_pyfunction!(rtsp_build_auth_header, m)?)?;
+    m.add_function(wrap_pyfunction!(rtsp_extract_sdp_codecs, m)?)?;
+    m.add_function(wrap_pyfunction!(scrub_media_url, m)?)?;
+    m.add_function(wrap_pyfunction!(infer_rtsp_sub_path, m)?)?;
+    m.add_function(wrap_pyfunction!(ezviz_fallback_path, m)?)?;
+    m.add_function(wrap_pyfunction!(g2h_find_patch_offsets, m)?)?;
+    m.add_function(wrap_pyfunction!(g2h_patch_camera_binary, m)?)?;
+    m.add_function(wrap_pyfunction!(g2h_patch_camera_gz, m)?)?;
+    m.add_function(wrap_pyfunction!(g2h_build_busybox_patch_cmd, m)?)?;
+    m.add_function(wrap_pyfunction!(webrtc_is_blocked_ip, m)?)?;
+    m.add_function(wrap_pyfunction!(webrtc_filter_sort_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(webrtc_analyze_sdp, m)?)?;
+    m.add_function(wrap_pyfunction!(xiaomi_x25519_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(xiaomi_x25519_public_from_private, m)?)?;
+    m.add_function(wrap_pyfunction!(xiaomi_x25519_shared_secret, m)?)?;
     Ok(())
 }

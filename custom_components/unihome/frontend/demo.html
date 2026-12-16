@@ -571,6 +571,29 @@ const HANDLERS = {
     }
     return { ok: true };
   },
+  "unihome/migrate_switch_as_x": (m) => ({
+    dry_run: m.dry_run !== false,
+    items: [],
+    migrated: [],
+  }),
+  "unihome/router_wan_status": () => ({
+    enabled: false,
+    host: "",
+    running: false,
+    last_update_success: false,
+    data: null,
+  }),
+  "unihome/router_wan_adopt": () => ({
+    adopted: [],
+    count: 0,
+  }),
+  "unihome/hasslife_test_login": () => ({ ok: true }),
+  "unihome/hasslife_status": () => ({
+    enabled: false,
+    running: false,
+    connected: false,
+    tracked_count: 0,
+  }),
   "unihome/sgcc_status": () => ({
     enabled: true,
     provider: "sgcc",

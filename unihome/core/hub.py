@@ -70,14 +70,16 @@ _VIRTUAL_PROP_NAMES: dict[int, tuple[str, ...]] = {
     7: ("no-one-duration", "no-motion-duration"),
     8: ("submersion-state", "water-leak"),
     9: ("smoke-status", "smoke-concentration", "status"),
-    10: ("near-occupancy", "customized-property-1"),
-    11: ("no-one-duration",),
-    12: ("has-someone-duration",),
-    13: ("occupancy-status",),
-    14: ("customized-property-1",),
+    20: ("near-occupancy", "customized-property-1"),
+    21: ("no-one-duration",),
+    22: ("has-someone-duration",),
+    23: ("occupancy-status",),
+    24: ("customized-property-1",),
 }
 
 # BleAdapter direct virtual readings (siid 2..5) -> semantic index in _VIRTUAL_PROP_NAMES.
+# Keys 10 (action) and 11 (rssi) are reserved by XiaomiHub's SENSOR_SIID=90 table,
+# so BLE-only virtual props use 20..24 to avoid RSSI/action collisions.
 _BLE_TO_VIRTUAL_PIID: dict[tuple[int, int], int] = {
     (2, 1): 1,   # temperature
     (2, 2): 2,   # humidity
@@ -87,12 +89,12 @@ _BLE_TO_VIRTUAL_PIID: dict[tuple[int, int], int] = {
     (4, 2): 6,   # motion
     (4, 3): 8,   # moisture_leak
     (4, 4): 9,   # smoke
-    (4, 12): 10, # occupancy_close_range
+    (4, 12): 20, # occupancy_close_range
     (5, 1): 7,   # no_motion
-    (5, 5): 13,  # occupancy_zones_mask
-    (5, 10): 11, # no_one_minutes
-    (5, 11): 12, # has_someone_minutes
-    (5, 12): 14, # occupancy_close_range_mask
+    (5, 5): 23,  # occupancy_zones_mask
+    (5, 10): 21, # no_one_minutes
+    (5, 11): 22, # has_someone_minutes
+    (5, 12): 24, # occupancy_close_range_mask
 }
 
 
@@ -572,7 +574,7 @@ class Hub:
                 val_raw = pv.value
                 ble_adapter_val = (
                     isinstance(val_raw, bool)
-                    if vpiid in (5, 6, 8, 9, 10)
+                    if vpiid in (5, 6, 8, 9, 20)
                     else (isinstance(val_raw, (int, float)) and not isinstance(val_raw, bool))
                 )
                 if ble_adapter_val:
@@ -634,12 +636,12 @@ class Hub:
             idx: dict[int, tuple[int, int, Any]] = {}
             for k, names in _VIRTUAL_PROP_NAMES.items():
                 for want in names:
-                    if k in (10, 14) and want == "customized-property-1" and not is_occ_spec:
+                    if k in (20, 24) and want == "customized-property-1" and not is_occ_spec:
                         continue
                     p = by_name.get(want)
                     if p is None:
                         continue
-                    if k in (13, 14) and not (p.is_numeric and not p.is_bool):
+                    if k in (23, 24) and not (p.is_numeric and not p.is_bool):
                         continue
                     idx[k] = (p.siid, p.piid, p)
                     break
@@ -660,7 +662,7 @@ class Hub:
         val = pv.value
         if eff_vpiid == 7 and prop.unit == "minutes" and isinstance(val, (int, float)) and not isinstance(val, bool):
             val = int(round(val / 60.0))
-        elif eff_vpiid in (11, 12) and prop.unit == "seconds" and isinstance(val, (int, float)) and not isinstance(val, bool):
+        elif eff_vpiid in (21, 22) and prop.unit == "seconds" and isinstance(val, (int, float)) and not isinstance(val, bool):
             val = int(val) * 60
         if isinstance(val, bool) and not prop.is_bool and prop.is_numeric:
             val = int(val)

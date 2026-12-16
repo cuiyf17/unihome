@@ -39,7 +39,7 @@ from unihome.net.backoff import Backoff, after_session, extended_delay, stable_a
 from unihome.net.engine import cancel_tasks
 from unihome.net.jsonwire import dumps_bytes, loads_object
 from unihome.net.mqtt import MqttError
-from unihome.transports._common import is_strict_int, mark_connected, mark_error, normalize_excluded
+from unihome.transports._common import is_presence_model, is_strict_int, mark_connected, mark_error, normalize_excluded
 from unihome.transports.base import (
     AmbiguousTransportError,
     NotSupported,
@@ -253,6 +253,7 @@ class MqttBridge:
         self.reconnects = 0
         self.instance_id = f"{self.config.host}:{self.config.port}"
         self._origin: Any = self
+        self._unsub_prop: Callable[[], None] | None = self.bus.subscribe(PROP, self._on_bus_prop)
         self._index_group_members(self.devices.values())
 
     def on_write_ack(self, cb: Callable[[str, int, int, int], None]) -> Callable[[], None]:
@@ -413,8 +414,14 @@ class MqttBridge:
             DevicesEvent(TransportKind.GATEWAY_ROOT, list(self.devices.values()), origin=self._origin),
         )
 
+    def _on_bus_prop(self, pv: Any) -> None:
+        if isinstance(pv, PropValue) and pv.code == 0 and pv.origin != self.instance_id:
+            self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+
     async def start(self) -> None:
         self._stopping = False
+        if self._unsub_prop is None:
+            self._unsub_prop = self.bus.subscribe(PROP, self._on_bus_prop)
         if not _cat_conv.is_loaded():
             await asyncio.to_thread(_cat_conv.load)
         self.client.on_message(self._on_message)
@@ -457,6 +464,9 @@ class MqttBridge:
 
     async def stop(self) -> None:
         self._stopping = True
+        if self._unsub_prop is not None:
+            self._unsub_prop()
+            self._unsub_prop = None
         self._force_pair_until = 0.0
         if self._disconnect_grace is not None:
             self._disconnect_grace.cancel()
@@ -1149,10 +1159,12 @@ class MqttBridge:
             for cb in tuple(self._prop_cbs):
                 with contextlib.suppress(Exception):
                     cb(pv)
+        dev = self.devices.get(pv.key.did)
         if (
             dedup_scalar
             and from_push
             and pv.code == 0
+            and not is_presence_model(dev.model if dev is not None else None)
             and (isinstance(pv.value, (bool, int, float, str)) or pv.value is None)
             and not self._prop_diff.check_and_update_py(
                 pv.key.did, pv.key.siid, pv.key.piid, pv.value

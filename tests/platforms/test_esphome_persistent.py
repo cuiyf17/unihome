@@ -407,14 +407,14 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
         assert "--device" in calls[-2]
         assert "--device" not in calls[-1]
 
-    # Case 1: True Homebrew Cellar CLI -> brew upgrade esphome + pip aioesphomeapi
+    # Case 1: True Homebrew Cellar CLI -> brew upgrade esphome (no pip aioesphomeapi)
     cellar_cli = tmp_path / "Cellar" / "esphome" / "2026.10.1" / "bin" / "esphome"
     cellar_cli.parent.mkdir(parents=True)
     cellar_cli.write_text("#!/opt/homebrew/Cellar/esphome/2026.10.1/libexec/bin/python\n", encoding="utf-8")
     with (
         patch("unihome.platforms.esphome.updater.find_esphome_cli", return_value=str(cellar_cli)),
         patch("unihome.platforms.esphome.updater.asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("unihome.platforms.esphome.updater._read_api_version", return_value="46.6.0"),
+        patch("unihome.platforms.esphome.updater._read_api_version", return_value="native-1.10"),
         patch("unihome.platforms.esphome.updater.shutil.which", return_value="/opt/homebrew/bin/brew"),
     ):
         calls.clear()
@@ -423,7 +423,7 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
         up_cellar = await upgrade_esphome_core(cli_path=str(cellar_cli))
         assert up_cellar["ok"] is True
         assert any("brew" in c[0] and "upgrade" in c and "esphome" in c for c in calls)
-        assert any("aioesphomeapi" in c for c in calls)
+        assert not any("aioesphomeapi" in c for c in calls)
 
     # Case 2: Pip-installed CLI under /opt/homebrew/bin with EXTERNALLY-MANAGED marker
     py_root = tmp_path / "hb_py"
@@ -440,7 +440,7 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
     with (
         patch("unihome.platforms.esphome.updater.find_esphome_cli", return_value=str(pip_cli)),
         patch("unihome.platforms.esphome.updater.asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("unihome.platforms.esphome.updater._read_api_version", return_value="46.6.0"),
+        patch("unihome.platforms.esphome.updater._read_api_version", return_value="native-1.10"),
         patch("unihome.platforms.esphome.updater.shutil.which", return_value="/opt/homebrew/bin/brew"),
     ):
         calls.clear()
@@ -452,7 +452,7 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
             c[0] == str(fake_py) and "--break-system-packages" in c and "esphome" in c
             for c in calls
         )
-        assert any("aioesphomeapi" in c for c in calls)
+        assert not any("aioesphomeapi" in c for c in calls)
         assert not any("brew" in c[0] for c in calls)
 
 

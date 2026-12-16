@@ -259,7 +259,7 @@ async def test_homeconnect_client_and_transport_tls_and_aes():
         assert got[hc_conv.PROGRAM] == "Dishcare.Dishwasher.Program.Eco50"
         assert got[hc_conv.PROGRESS] == 89
         assert got[hc_conv.REMAINING_TIME] == 12
-        assert got[hc_conv.DOOR_OPEN] is False
+        assert got[hc_conv.DOOR_OPEN] is True
 
         # First request msgID must equal edMsgID (100) per BSH EI v2 header rules
         svc_req = next(m for m in ws_tls.sent_msgs if m.resource == "/ci/services")

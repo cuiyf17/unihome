@@ -29,7 +29,7 @@ from .core import display as disp
 from .core import filters as flt
 from .core import stack_adapter as sa
 from .const import DOMAIN, LOG_BUFFER, MESH_GATEWAY_MODEL_TOKENS, PANEL_URL_PATH, PUSH_COALESCE_S, fast_copy, hidden_tabs_from_options, merged_options
-from .entity import EntityManager, UniHomeEntity
+from .entity import EntityManager, UniHomeEntity, effective_platform
 from .core.latency_store import async_load_seeds, async_save_seeds
 from .core.redact import scrub
 from .core.supervisor import ISSUE_LOGIN, Supervisor
@@ -617,6 +617,8 @@ class UniHomeRuntime:
                 self.mesh_pool.set_excluded_sources(rble.proxy_ids())
         self._sgcc: Any = _SGCC_UNSET
         self._video: Any = _VIDEO_UNSET
+        self._router_wan: Any = None
+        self._hasslife: Any = None
         self._post_trim_handle: asyncio.TimerHandle | None = None
         from .core.light_groups import LightGroupManager
 
@@ -726,6 +728,60 @@ class UniHomeRuntime:
         mgr = getattr(self, "_video", _VIDEO_UNSET)
         return None if mgr is _VIDEO_UNSET else mgr
 
+    @property
+    def attached_router_wan(self) -> Any:
+        return getattr(self, "_router_wan", None)
+
+    async def async_ensure_router_wan(self) -> Any:
+        """Create and initially refresh the RouterWanCoordinator on demand."""
+        coord = getattr(self, "_router_wan", None)
+        if coord is None:
+            if getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+                return None
+            from .ecosystems.router_wan import RouterWanCoordinator
+
+            coord = RouterWanCoordinator(self.hass, self.entry)
+            self._router_wan = coord
+            try:
+                await coord.async_config_entry_first_refresh()
+            except Exception as err:
+                _LOG.debug("router_wan initial refresh deferred: %s", err)
+        return coord
+
+    @property
+    def attached_hasslife(self) -> Any:
+        return getattr(self, "_hasslife", None)
+
+    async def async_sync_hasslife(self) -> None:
+        """Start or stop UniHomeHassLifeBridge according to entry.options['hasslife']."""
+        cur = getattr(self, "_hasslife", None)
+        hl_opt = (getattr(self.entry, "options", None) or {}).get("hasslife")
+        want = (
+            not getattr(self, "_stopped", False)
+            and getattr(self, "hass", None) is not None
+            and isinstance(hl_opt, Mapping)
+            and bool(hl_opt.get("enabled"))
+            and bool(str(hl_opt.get("username") or "").strip())
+            and bool(str(hl_opt.get("password") or ""))
+        )
+        if cur is not None:
+            self._hasslife = None
+            with contextlib.suppress(Exception):
+                await cur.async_stop()
+        if not want:
+            return
+        from .bridges.hasslife import UniHomeHassLifeBridge
+
+        sc = getattr(self, "attached_smartcore", None)
+        switchboard = getattr(sc, "switchboard", None) if sc is not None else None
+        bridge = UniHomeHassLifeBridge.from_options(
+            self.hass,
+            self.entry.options,
+            switchboard=switchboard,
+        )
+        self._hasslife = bridge
+        await bridge.async_start()
+
     def schedule_post_setup_trim(self, delay_s: float = 5.0) -> None:
         """Debounced one-shot trim releasing transient catalog/AST caches after setup."""
         handle = getattr(self, "_post_trim_handle", None)
@@ -830,6 +886,8 @@ class UniHomeRuntime:
     _shared_log_cb: Callable[[dict[str, Any]], None] | None = None
     _ai: Any = None
     _smartcore: Any = None
+    _router_wan: Any = None
+    _hasslife: Any = None
     _product_names_loaded: bool = False
     _product_names_warming: bool = False
     _product_names_preload_task: asyncio.Task[Any] | None = None
@@ -2377,6 +2435,16 @@ class UniHomeRuntime:
             await _bounded_stop("light group manager", self.light_groups.async_stop)
         if self.attached_video is not None:
             await _bounded_stop("video manager", self.attached_video.async_stop)
+        if self.attached_hasslife is not None:
+            hl = self._hasslife
+            self._hasslife = None
+            await _bounded_stop("hasslife bridge", hl.async_stop)
+        if self.attached_router_wan is not None:
+            rw = self._router_wan
+            self._router_wan = None
+            shut = getattr(rw, "async_shutdown", None)
+            if callable(shut):
+                await _bounded_stop("router_wan coordinator", shut)
         if self.attached_smartcore is not None:
             await _bounded_stop("smartcore omni", self.attached_smartcore.async_stop)
         if getattr(self, "notices", None) is not None:
@@ -3555,7 +3623,7 @@ class UniHomeRuntime:
 
     def display_row(self, did: str, desc: Any) -> dict[str, Any] | None:
         platform = sa.kind_str(desc.platform)
-        if platform not in disp.DEFAULTS:
+        if platform not in disp.DEFAULTS and platform not in disp.OPTIONAL_DEFAULTS:
             return None
         opts = desc.options
         is_btext = bool(opts.get("binary_text")) if opts else False
@@ -3564,23 +3632,36 @@ class UniHomeRuntime:
             return None                       # "both": the binary row carries the options
         if "display" not in self.__dict__:
             raw = (self.entry.options or {}).get("display")
+            base = disp.DEFAULTS.get(platform) or disp.OPTIONAL_DEFAULTS[platform]
             if not isinstance(raw, Mapping) or not raw:
-                return dict(disp.DEFAULTS[platform])
+                return dict(base)
             body = raw.get(f"{did}_{key}")
             if not isinstance(body, Mapping) or not body:
-                return dict(disp.DEFAULTS[platform])
+                return dict(base)
             return disp.effective(platform, body)
         return self.display(f"{did}_{key}", platform)
 
     def apply_display(self, did: str, descs: list[Any]) -> list[Any]:
-        """Add the text twin of binary sensors shown as text; drop the binary one for ``text``."""
+        """Add binary-text twins and apply per-switch ``expose_as_light`` / ``invert`` display options."""
         if "display" not in self.__dict__:
             raw = (self.entry.options or {}).get("display")
             if not isinstance(raw, Mapping) or not raw:
                 return descs
         out: list[Any] = []
         for d in descs:
-            if sa.kind_str(d.platform) != "binary_sensor":
+            plat = sa.kind_str(d.platform)
+            if plat == "switch":
+                cfg = self.display(f"{did}_{d.key}", "switch")
+                exp = bool(cfg.get("expose_as_light"))
+                inv = bool(cfg.get("invert"))
+                if exp or inv:
+                    nd = copy.copy(d)
+                    nd.options = {**(d.options or {}), "expose_as_light": exp, "invert": inv}
+                    out.append(nd)
+                else:
+                    out.append(d)
+                continue
+            if plat != "binary_sensor":
                 out.append(d)
                 continue
             mode = self.display(f"{did}_{d.key}", "binary_sensor")["binary"]
@@ -3615,7 +3696,12 @@ class UniHomeRuntime:
                     did = next((d for d in descs_map if uid.startswith(f"{d}_")), None)
             if not did:
                 continue
-            if (old.get(uid) or {}).get("binary") != (new.get(uid) or {}).get("binary"):
+            old_u = old.get(uid) or {}
+            new_u = new.get(uid) or {}
+            if (
+                old_u.get("binary") != new_u.get("binary")
+                or bool(old_u.get("expose_as_light")) != bool(new_u.get("expose_as_light"))
+            ):
                 rebuild.add(did)
             else:
                 repaint.add(did)
@@ -3768,7 +3854,7 @@ class UniHomeRuntime:
         return rebuilt
 
     async def _rebuild_entities(self, did: str) -> int:
-        old = {d.key: sa.kind_str(d.platform) for d in self.manager.descs.get(did, ())}
+        old = {d.key: effective_platform(d) for d in self.manager.descs.get(did, ())}
         for ent in self.manager.forget(did):
             remove = getattr(ent, "async_remove", None)
             if callable(remove):
@@ -3777,8 +3863,8 @@ class UniHomeRuntime:
                 except Exception:
                     _LOG.debug("entity removal during spec refresh failed")
         n = await self.manager.async_add_device(did)
-        new = {d.key for d in self.manager.descs.get(did, ())}
-        gone = {k: p for k, p in old.items() if k not in new}
+        new = {d.key: effective_platform(d) for d in self.manager.descs.get(did, ())}
+        gone = {k: p for k, p in old.items() if p and (k not in new or new[k] != p)}
         if gone:
             self._forget_registry(did, gone)
         return n

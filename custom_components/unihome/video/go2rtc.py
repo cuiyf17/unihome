@@ -21,9 +21,11 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
-from homeassistant import const as _ha_const
+from homeassistant.components import camera as _ha_camera
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from webrtc_models import RTCIceCandidateInit
 
 from .._util import run_blocking
 from unihome.net.engine import kill_process, read_bounded_response
@@ -32,32 +34,45 @@ if TYPE_CHECKING:
     import aiohttp
     from homeassistant.components.camera import Camera
 
-EVENT_HOMEASSISTANT_STOP = getattr(_ha_const, "EVENT_HOMEASSISTANT_STOP", "homeassistant_stop")
-
-
-class RTCIceCandidateInit:
-    def __init__(self, candidate: str = "") -> None:
-        self.candidate = candidate
-
 
 @dataclass(frozen=True)
-class HAWebRTCAnswer:
+class _FallbackHAWebRTCAnswer:
     answer: str
 
 
+_FallbackHAWebRTCAnswer.__name__ = "HAWebRTCAnswer"
+
+
 @dataclass(frozen=True)
-class HAWebRTCCandidate:
+class _FallbackHAWebRTCCandidate:
     candidate: Any
 
 
+_FallbackHAWebRTCCandidate.__name__ = "HAWebRTCCandidate"
+
+
 @dataclass(frozen=True)
-class WebRTCError:
+class _FallbackWebRTCError:
     code: str
     message: str
 
 
-WebRTCSendMessage = Callable[[Any], None]
-_HA_WEBRTC_TYPES_CACHE: tuple[Any, Any, Any, Any] | None = None
+_FallbackWebRTCError.__name__ = "WebRTCError"
+
+
+HAWebRTCAnswer = getattr(_ha_camera, "WebRTCAnswer", _FallbackHAWebRTCAnswer)
+HAWebRTCCandidate = getattr(_ha_camera, "WebRTCCandidate", _FallbackHAWebRTCCandidate)
+WebRTCError = getattr(_ha_camera, "WebRTCError", _FallbackWebRTCError)
+WebRTCSendMessage = getattr(_ha_camera, "WebRTCSendMessage", Callable[[Any], None])
+
+
+def _native_core() -> Any | None:
+    try:
+        from ..native import get_native_core
+
+        return get_native_core()
+    except Exception:
+        return None
 
 
 def __getattr__(name: str) -> Any:
@@ -71,31 +86,6 @@ def __getattr__(name: str) -> Any:
 
 def _aiohttp() -> Any:
     return sys.modules[__name__].aiohttp
-
-
-def _get_ha_webrtc_types() -> tuple[Any, Any, Any, Any]:
-    global _HA_WEBRTC_TYPES_CACHE, RTCIceCandidateInit, HAWebRTCAnswer, HAWebRTCCandidate, WebRTCError
-    if _HA_WEBRTC_TYPES_CACHE is not None:
-        return _HA_WEBRTC_TYPES_CACHE
-    try:
-        from webrtc_models import RTCIceCandidateInit as _IceInit
-        from homeassistant.components.camera import (
-            WebRTCAnswer as _Ans,
-            WebRTCCandidate as _Cand,
-            WebRTCError as _Err,
-        )
-
-        if "webrtc_models" in sys.modules:
-            RTCIceCandidateInit = _IceInit
-            HAWebRTCAnswer = _Ans
-            HAWebRTCCandidate = _Cand
-            WebRTCError = _Err
-            _HA_WEBRTC_TYPES_CACHE = (_IceInit, _Ans, _Cand, _Err)
-            return _HA_WEBRTC_TYPES_CACHE
-    except ImportError:
-        pass
-    _HA_WEBRTC_TYPES_CACHE = (RTCIceCandidateInit, HAWebRTCAnswer, HAWebRTCCandidate, WebRTCError)
-    return _HA_WEBRTC_TYPES_CACHE
 
 _LOG = logging.getLogger(__name__)
 
@@ -132,6 +122,9 @@ def _extract_candidate_ip(cand_str: str) -> str:
 
 
 def _is_blocked_webrtc_ip(addr_str: str, extra_blocked: frozenset[str] = frozenset()) -> bool:
+    core = _native_core()
+    if core is not None:
+        return bool(core.webrtc_is_blocked_ip(str(addr_str or ""), list(extra_blocked)))
     clean = _normalize_ip_token(addr_str)
     if not clean:
         return False
@@ -253,6 +246,9 @@ def _try_bind_webrtc_port(port: int) -> int:
 
 def scrub_media_url(text: str) -> str:
     """Redact userinfo and query-string secrets inside media URLs before logging or UI display."""
+    core = _native_core()
+    if core is not None:
+        return str(core.scrub_media_url(str(text or "")))
     cleaned = _CRED_RE.sub("://***@", str(text or ""))
     return _QUERY_SECRET_RE.sub(r"\1***", cleaned)
 
@@ -1028,7 +1024,12 @@ class UniHomeWebRTCProvider:
         send_message: WebRTCSendMessage,
     ) -> None:
         """Resolve live stream URL on demand, start go2rtc if hibernated, and negotiate WebRTC."""
-        IceInitCls, AnsCls, CandCls, ErrCls = _get_ha_webrtc_types()
+        IceInitCls, AnsCls, CandCls, ErrCls = (
+            RTCIceCandidateInit,
+            HAWebRTCAnswer,
+            HAWebRTCCandidate,
+            WebRTCError,
+        )
         Go2RtcWsClient, Go2RtcAnswer, Go2RtcCandidate, WebRTCOffer, WsError = _get_ws_primitives()
         stream_id = _STREAM_ID_RE.sub("_", str(getattr(camera, "entity_id", "") or f"cam_{id(camera)}"))
 
@@ -1101,33 +1102,39 @@ class UniHomeWebRTCProvider:
 
             # Omit ffmpeg fallback producers whenever the camera stream codecs already match client capabilities.
             reg_sources = list(sources)
-            offer_low = str(offer_sdp or "").lower()
-            wants_video = (
-                "\nm=video " in offer_low
-                or "\r\nm=video " in offer_low
-                or offer_low.startswith("m=video ")
-            )
-            wants_audio = (
-                "\nm=audio " in offer_low
-                or "\r\nm=audio " in offer_low
-                or offer_low.startswith("m=audio ")
-            )
             codecs = tuple(
                 str(c).upper()
                 for c in (self._get_stream_codecs(camera) if callable(self._get_stream_codecs) else ())
             )
-            need_h264_fallback = (
-                wants_video
-                and "h265/90000" not in offer_low
-                and len(sources) == 1
-                and "H264" not in codecs
-            )
-            native_audio_ok = (
-                ("PCMA" in codecs and "pcma/8000" in offer_low)
-                or ("PCMU" in codecs and "pcmu/8000" in offer_low)
-                or ("OPUS" in codecs and "opus/48000" in offer_low)
-            )
-            need_opus_fallback = wants_audio and not native_audio_ok
+            core = _native_core()
+            if core is not None:
+                sdp_info = core.webrtc_analyze_sdp(str(offer_sdp or ""), list(codecs), len(sources))
+                need_h264_fallback = bool(sdp_info["need_h264_fallback"])
+                need_opus_fallback = bool(sdp_info["need_opus_fallback"])
+            else:
+                offer_low = str(offer_sdp or "").lower()
+                wants_video = (
+                    "\nm=video " in offer_low
+                    or "\r\nm=video " in offer_low
+                    or offer_low.startswith("m=video ")
+                )
+                wants_audio = (
+                    "\nm=audio " in offer_low
+                    or "\r\nm=audio " in offer_low
+                    or offer_low.startswith("m=audio ")
+                )
+                need_h264_fallback = (
+                    wants_video
+                    and "h265/90000" not in offer_low
+                    and len(sources) == 1
+                    and "H264" not in codecs
+                )
+                native_audio_ok = (
+                    ("PCMA" in codecs and "pcma/8000" in offer_low)
+                    or ("PCMU" in codecs and "pcmu/8000" in offer_low)
+                    or ("OPUS" in codecs and "opus/48000" in offer_low)
+                )
+                need_opus_fallback = wants_audio and not native_audio_ok
             if session_id in self._aborted_sessions:
                 await _cleanup_if_needed()
                 return
@@ -1180,6 +1187,20 @@ class UniHomeWebRTCProvider:
                         return
                     queued = list(active_sess.pending_candidates or ())
                     active_sess.pending_candidates = None
+                    core = _native_core()
+                    if core is not None and len(preferred_ips) <= 1:
+                        raw_cands = [
+                            str(getattr(getattr(m, "candidate", None), "candidate", "") or "")
+                            for m in queued
+                        ]
+                        filtered = core.webrtc_filter_sort_candidates(
+                            raw_cands,
+                            preferred_ips[0] if preferred_ips else None,
+                            list(blocked_ips),
+                        )
+                        for cand_str in filtered:
+                            send_message(CandCls(IceInitCls(cand_str)))
+                        return
                     queued.sort(
                         key=lambda m: _candidate_sort_key(
                             str(getattr(getattr(m, "candidate", None), "candidate", "") or ""),

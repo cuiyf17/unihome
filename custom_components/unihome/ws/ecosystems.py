@@ -2153,3 +2153,79 @@ def ws_haier_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> N
     if saved != cur:
         update_entry_options(hass, rt.entry, haier=saved)
     connection.send_result(msg["id"], {"ok": True, "haier_lan": redact_haier_devices(devs)})
+
+
+@make_ws_cmd("unihome/router_wan_status", {}, pass_rt=True)
+async def ws_router_wan_status(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Return current RouterWanCoordinator status and resolved target host."""
+    from ..ecosystems.router_wan import resolve_router_wan_host
+
+    opts = getattr(rt.entry, "options", None) or {}
+    rw_opt = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
+    coord = getattr(rt, "attached_router_wan", None)
+    data = getattr(coord, "data", None) if coord is not None else None
+    connection.send_result(msg["id"], {
+        "enabled": bool(rw_opt.get("enabled", False)),
+        "host": resolve_router_wan_host(rt.entry),
+        "running": coord is not None,
+        "last_update_success": bool(getattr(coord, "last_update_success", False)) if coord is not None else False,
+        "data": dict(data) if isinstance(data, Mapping) else None,
+    })
+
+
+@make_ws_cmd("unihome/router_wan_adopt", {}, pass_rt=True)
+async def ws_router_wan_adopt(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Adopt existing HA ``upnp`` WAN status / external IP entities into UniHome."""
+    from ..ecosystems.router_wan import async_adopt_upnp_router_entities
+
+    async def _work() -> dict[str, Any]:
+        adopted = await async_adopt_upnp_router_entities(hass, rt.entry)
+        return {"adopted": adopted, "count": len(adopted)}
+
+    await _answer(connection, msg, _work)
+
+
+@make_ws_cmd("unihome/hasslife_test_login", {
+    vol.Required("username"): str,
+    vol.Optional("password", default=""): str,
+    vol.Optional("keep_password", default=False): bool,
+    vol.Optional("base_url"): str,
+}, pass_rt=True)
+async def ws_hasslife_test_login(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Verify HassLife account credentials off the event loop without echoing secrets."""
+    from ..bridges.hasslife import async_check_hasslife_login
+
+    opts = getattr(rt.entry, "options", None) or {}
+    hl_opt = opts.get("hasslife") if isinstance(opts.get("hasslife"), Mapping) else {}
+    pw = _resolve_masked_secret(
+        msg.get("password"),
+        hl_opt.get("password"),
+        keep=bool(msg.get("keep_password")),
+    )
+    if not pw:
+        connection.send_error(msg["id"], "invalid_args", "password required")
+        return
+    base_url = msg.get("base_url")
+    ok = await async_check_hasslife_login(
+        hass,
+        str(msg["username"]).strip(),
+        pw,
+        base_url=str(base_url).strip() if isinstance(base_url, str) and base_url.strip() else None,
+    )
+    connection.send_result(msg["id"], {"ok": bool(ok)})
+
+
+@make_ws_cmd("unihome/hasslife_status", {}, pass_rt=True)
+async def ws_hasslife_status(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Return non-secret HassLife bridge runtime status."""
+    opts = getattr(rt.entry, "options", None) or {}
+    hl_opt = opts.get("hasslife") if isinstance(opts.get("hasslife"), Mapping) else {}
+    bridge = getattr(rt, "attached_hasslife", None)
+    tracked = getattr(bridge, "_tracked_entities", None) if bridge is not None else None
+    client = getattr(bridge, "_client", None) if bridge is not None else None
+    connection.send_result(msg["id"], {
+        "enabled": bool(hl_opt.get("enabled", False)),
+        "running": bool(getattr(bridge, "running", False)) if bridge is not None else False,
+        "connected": bool(client is not None and not client.is_stopped()),
+        "tracked_count": len(tracked) if isinstance(tracked, list) else 0,
+    })

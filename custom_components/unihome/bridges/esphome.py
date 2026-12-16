@@ -8,7 +8,7 @@ import logging
 import math
 import re
 from collections.abc import Callable, Mapping
-from functools import lru_cache, partial
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -206,7 +206,7 @@ _NUMBER_MODE_INT_MAP: dict[int, NumberMode] = {
 
 
 def esphome_kind_for_info(info: Any) -> tuple[str, str] | None:
-    """Return ``(ha_domain, esp_kind)`` for an aioesphomeapi EntityInfo object."""
+    """Return ``(ha_domain, esp_kind)`` for an ESPHome EntityInfo object."""
     return _INFO_KIND_MAP.get(type(info).__name__)
 
 
@@ -289,17 +289,8 @@ def _esp_int(raw: Any) -> int | None:
     return int(val) if isinstance(val, int) else None
 
 
-@lru_cache(maxsize=64)
-def _esp_model_enum(cls_name: str, code: int) -> Any:
-    try:
-        from aioesphomeapi import model as api_model
-
-        cls = getattr(api_model, cls_name, None)
-        if cls is not None:
-            return cls(code)
-    except Exception:
-        pass
-    return code
+def _esp_model_enum(_cls_name: str, code: int) -> int:
+    return int(code)
 
 
 def _map_esp_modes(raw_modes: Any, table: Mapping[int, str]) -> list[str]:

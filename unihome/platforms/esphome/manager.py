@@ -498,6 +498,10 @@ class EspHomeManager:
     ) -> None:
         """Set optional tracked BLE address integer set for zero-copy advertisement pre-filtering."""
         self._tracked_addrs = tracked_addrs
+        for rt in self._nodes.values():
+            fn = getattr(rt.client, "set_tracked_addrs", None)
+            if callable(fn):
+                fn(tracked_addrs)
 
     def add_ble_adv_listener(self, cb: Callable[[Any], Any]) -> Callable[[], None]:
         """Register an additional listener receiving parsed BLE ``Advertisement`` frames."""
@@ -723,15 +727,15 @@ class EspHomeManager:
     def _resolve_client(self, spec: EspHomeNodeSpec) -> Any:
         if self._client_factory is not None:
             return self._client_factory(spec)
-        try:
-            from aioesphomeapi import APIClient
-        except ImportError as err:
-            raise RuntimeError("aioesphomeapi_unavailable") from err
-        return APIClient(
-            address=spec.host,
+        from .native_client import EspHomeNativeClient
+
+        return EspHomeNativeClient(
+            host=spec.host,
             port=spec.port,
             password=spec.password or None,
             noise_psk=spec.noise_psk,
+            name=spec.node_id or spec.name,
+            tracked_addrs=self._tracked_addrs,
         )
 
     async def _populate_runtime(self, node_id: str, rt: _NodeRuntime, client: Any) -> None:
@@ -892,6 +896,30 @@ class EspHomeManager:
             raw_advs = getattr(resp, "advertisements", None)
             advs = raw_advs if raw_advs is not None else (resp if isinstance(resp, (list, tuple)) else (resp,))
             for item in advs:
+                if isinstance(item, Advertisement):
+                    if item.source_node != node_id:
+                        item = Advertisement(
+                            mac=item.mac,
+                            rssi=item.rssi,
+                            address_type=item.address_type,
+                            name=item.name,
+                            service_data=item.service_data,
+                            manufacturer_data=item.manufacturer_data,
+                            mesh_messages=item.mesh_messages,
+                            mesh_beacons=item.mesh_beacons,
+                            source_node=node_id,
+                            rx_mono=item.rx_mono or now,
+                        )
+                    rt.adv_rx_count += 1
+                    elapsed = now - rt.adv_rx_window_start
+                    if elapsed < 0.001:
+                        elapsed = 0.001
+                    rt.adv_rx_per_s = rt.adv_rx_count / elapsed
+                    if elapsed >= 5.0:
+                        rt.adv_rx_window_start = now
+                        rt.adv_rx_count = 0
+                    _emit_ble_adv(item)
+                    continue
                 addr = getattr(item, "address", None)
                 if addr is None:
                     continue
@@ -977,12 +1005,7 @@ class EspHomeManager:
 
     @staticmethod
     def _resolve_reconnect_logic_cls() -> Any:
-        try:
-            from aioesphomeapi import ReconnectLogic as _RL  # type: ignore[import-not-found]
-
-            return _RL
-        except ImportError:
-            return None
+        return None
 
     async def _start_node_persistent(
         self,

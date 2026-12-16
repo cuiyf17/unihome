@@ -1155,7 +1155,7 @@ def curate_entities(
                 })
             elif rec.domain == "switch" and rec.decision == "include" and _LIGHT_NAME_RE.search(sw_txt) and not _NON_LIGHT_NAME_RE.search(sw_txt):
                 rec.flags.append("switch_light_needs_switch_as_x")
-                rec.advisory = "照明负载仍以 switch 暴露，建议在 HA 中使用「开关变灯光 (switch_as_x)」转换为 light。"
+                rec.advisory = "照明负载仍以 switch 暴露，建议在 UniHome 中开启原生「作为灯光暴露 (expose_as_light)」直接转为 light。"
                 switch_as_x_warnings.append({
                     "entity_id": rec.entity_id,
                     "name": rec.clean_name or rec.name,

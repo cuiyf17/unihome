@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -244,6 +245,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                     parts = StackParts(ble_source_factory=_ha_ble_src)
                 elif getattr(parts, "ble_source_factory", None) is None and dataclasses.is_dataclass(parts):
                     parts = dataclasses.replace(parts, ble_source_factory=_ha_ble_src)
+            elif sys.platform == "darwin":
+                raw_ble_opt = options.get("ble")
+                want_local_radio = (
+                    bool(options.get("ble_local_radio"))
+                    if "ble_local_radio" in options
+                    else bool(isinstance(raw_ble_opt, Mapping) and raw_ble_opt.get("local_radio"))
+                )
+                if want_local_radio:
+                    from unihome.ble.sources import NativeMacosBleSource, has_native_macos_ble
+
+                    if has_native_macos_ble():
+                        import dataclasses
+                        from unihome.stack import StackParts
+
+                        def _native_macos_ble_src(adapter: Any) -> Any:
+                            return NativeMacosBleSource(adapter)
+
+                        if parts is None:
+                            parts = StackParts(ble_source_factory=_native_macos_ble_src)
+                        elif (
+                            getattr(parts, "ble_source_factory", None) is None
+                            and dataclasses.is_dataclass(parts)
+                        ):
+                            parts = dataclasses.replace(parts, ble_source_factory=_native_macos_ble_src)
             stack = await sa.build(factory, options, bus, providers, parts,
                                    config_dir=config_dir)
         except sa.StackUnavailable as e:
@@ -302,6 +327,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             await _ensure_ai_agent(hass, entry, rt)
         if _smartcore_gemini_enabled(options):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
+        hl_opt = options.get("hasslife")
+        if isinstance(hl_opt, Mapping) and hl_opt.get("enabled"):
+            await rt.async_sync_hasslife()
 
         from .bridges import xiaoai as xiaoai_bridge
 
@@ -555,6 +583,14 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
             await sc_mgr.async_apply_options()
         if _smartcore_gemini_enabled(cur_opts):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
+    if cur_opts.get("hasslife") != prev_opts.get("hasslife"):
+        await rt.async_sync_hasslife()
+    if cur_opts.get("router_wan") != prev_opts.get("router_wan"):
+        rw = getattr(rt, "attached_router_wan", None)
+        if rw is not None:
+            req = getattr(rw, "async_request_refresh", None)
+            if callable(req):
+                await req()
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:

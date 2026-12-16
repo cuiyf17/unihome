@@ -1,6 +1,7 @@
 """Binary sensor platform."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import asyncio
 from typing import Any
 
@@ -211,4 +212,21 @@ def _binary_factory(rt, info, desc, use_device_name=False):
     return UniHomeBinarySensor(rt, info, desc, use_device_name)
 
 
-async_setup_entry = make_platform_setup("binary_sensor", _binary_factory, esphome=True)
+async def _post_setup_router_wan(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    rw_opt = (getattr(entry, "options", None) or {}).get("router_wan")
+    if isinstance(rw_opt, Mapping) and rw_opt.get("enabled"):
+        rt = getattr(entry, "runtime_data", None)
+        ensure = getattr(rt, "async_ensure_router_wan", None)
+        coord = await ensure() if callable(ensure) else None
+        if coord is not None:
+            from .ecosystems.router_wan import RouterWanBinarySensor
+
+            async_add_entities([RouterWanBinarySensor(coord, entry)])
+
+
+async_setup_entry = make_platform_setup(
+    "binary_sensor",
+    _binary_factory,
+    esphome=True,
+    post_setup=_post_setup_router_wan,
+)

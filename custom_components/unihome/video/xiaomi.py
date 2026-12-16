@@ -59,18 +59,43 @@ class _TwoFactorFlow:
 
 def generate_x25519_keypair_hex() -> tuple[str, str]:
     """Generate an ephemeral X25519 keypair and return ``(public_hex, private_hex)``."""
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import (
-        Encoding,
-        NoEncryption,
-        PrivateFormat,
-        PublicFormat,
-    )
+    try:
+        from ..native import get_native_core
 
-    priv = X25519PrivateKey.generate()
-    pub_bytes = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    priv_bytes = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-    return pub_bytes.hex(), priv_bytes.hex()
+        pub_bytes, priv_bytes = get_native_core().xiaomi_x25519_keypair()
+        return bytes(pub_bytes).hex(), bytes(priv_bytes).hex()
+    except Exception:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            NoEncryption,
+            PrivateFormat,
+            PublicFormat,
+        )
+
+        priv = X25519PrivateKey.generate()
+        pub_bytes = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        priv_bytes = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+        return pub_bytes.hex(), priv_bytes.hex()
+
+
+def derive_x25519_shared_secret_hex(private_hex: str, peer_public_hex: str) -> str:
+    """Derive a 32-byte X25519 shared secret hex string via ``unihome_core`` with cryptography fallback."""
+    priv_bytes = bytes.fromhex(private_hex)
+    peer_bytes = bytes.fromhex(peer_public_hex)
+    try:
+        from ..native import get_native_core
+
+        return bytes(get_native_core().xiaomi_x25519_shared_secret(priv_bytes, peer_bytes)).hex()
+    except Exception:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import (
+            X25519PrivateKey,
+            X25519PublicKey,
+        )
+
+        priv = X25519PrivateKey.from_private_bytes(priv_bytes)
+        pub = X25519PublicKey.from_public_bytes(peer_bytes)
+        return priv.exchange(pub).hex()
 
 
 _BATTERY_P2P_MODEL_TOKENS = (

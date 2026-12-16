@@ -28,7 +28,7 @@ from unihome.core.types import (
 )
 from unihome.net.backoff import Backoff, capped_doubling, extended_delay, stable_after
 from unihome.net.engine import cancel_tasks, chunked, finish_cleanup, record_connected, tcp_probe
-from unihome.transports._common import is_strict_int, normalize_excluded
+from unihome.transports._common import is_presence_model, is_strict_int, normalize_excluded
 from unihome.transports.base import AmbiguousTransportError, NotSupported, Transport, TransportError
 
 from . import mdns, protocol as P
@@ -227,6 +227,7 @@ class CentralMipsTransport(Transport):
         self._subscribed: set[str] = set()
         self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
         self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
+        self._unsub_prop: Callable[[], None] | None = self.bus.subscribe(B.PROP, self._on_bus_prop)
         self._excluded: set[str] = set()
         self._devlist_known = False
         self._refresh_task: asyncio.Task | None = None
@@ -323,6 +324,8 @@ class CentralMipsTransport(Transport):
     async def start(self) -> None:
         """Make one connection attempt, then keep the link up in the background."""
         self._stopping = False
+        if self._unsub_prop is None:
+            self._unsub_prop = self.bus.subscribe(B.PROP, self._on_bus_prop)
         if not self.config.enabled:
             self.state = "disabled"
             return
@@ -335,6 +338,9 @@ class CentralMipsTransport(Transport):
 
     async def _stop(self) -> None:
         self._stopping = True
+        if self._unsub_prop is not None:
+            self._unsub_prop()
+            self._unsub_prop = None
         bg = list(self._bg_tasks)
         self._bg_tasks.clear()
         await cancel_tasks((self._supervisor, self._refresh_task, self._drop_task, *bg), exclude_current=False)
@@ -1281,6 +1287,9 @@ class CentralMipsTransport(Transport):
             raise NotSupported("central_mips: property not supported on hub")
         if out and all(o.code in (CODE_TIMEOUT, P.CODE_HUB_TIMEOUT, -704042011, -704083036) for o in out):
             raise TransportError("get_props failed: hub could not reach device")
+        for pv in out:
+            if pv.code == 0:
+                self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
         return out
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
@@ -1361,6 +1370,10 @@ class CentralMipsTransport(Transport):
                     return dict(body) if isinstance(body, dict) else {"code": 0, "result": body}
         return {"code": CODE_NO_RESULT, "message": "invalid result"}
 
+    def _on_bus_prop(self, pv: Any) -> None:
+        if isinstance(pv, PropValue) and pv.code == 0 and pv.source is not self.kind:
+            self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+
     # ------------------------------------------------------------------ push
     def _on_message(self, topic: str, payload: bytes) -> None:
         if self._topic_cid != self.client_id:
@@ -1390,8 +1403,11 @@ class CentralMipsTransport(Transport):
                     kmap.pop(next(iter(kmap)), None)
                 kmap[(n.siid, n.iid)] = time.monotonic()
                 val = n.body["value"]
-                if (isinstance(val, (bool, int, float, str)) or val is None) and not self._prop_diff.check_and_update_py(
-                    n.did, n.siid, n.iid, val
+                dev = self._devices.get(n.did)
+                if (
+                    not is_presence_model(dev.model if dev is not None else None)
+                    and (isinstance(val, (bool, int, float, str)) or val is None)
+                    and not self._prop_diff.check_and_update_py(n.did, n.siid, n.iid, val)
                 ):
                     continue
                 self.bus.publish(B.PROP, PropValue(key=PropKey(n.did, n.siid, n.iid),

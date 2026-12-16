@@ -1,0 +1,447 @@
+"""UPnP IGD router WAN monitoring coordinator, entities, and entity-adoption helper."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+import contextlib
+from datetime import timedelta
+import json
+import logging
+from typing import Any
+
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+    BinarySensorEntityDescription,
+)
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory, UnitOfInformation, UnitOfTime
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+    UpdateFailed,
+)
+
+from .._util import iter_entity_entries, norm_mac_colon
+from ..const import DOMAIN
+from ..native import get_native_core
+
+_LOG = logging.getLogger(__name__)
+
+DEFAULT_SCAN_INTERVAL = timedelta(seconds=30)
+_DISCOVER_TIMEOUT_MS = 1500
+_DESC_TIMEOUT_MS = 3000
+_POLL_TIMEOUT_MS = 3000
+_MIWIFI_TIMEOUT_MS = 2000
+
+WAN_STATUS_DESCRIPTION = BinarySensorEntityDescription(
+    key="wan_status",
+    translation_key="router_wan_status",
+    device_class=BinarySensorDeviceClass.CONNECTIVITY,
+    entity_category=EntityCategory.DIAGNOSTIC,
+)
+
+ROUTER_WAN_SENSORS: tuple[SensorEntityDescription, ...] = (
+    SensorEntityDescription(
+        key="external_ip",
+        translation_key="router_wan_external_ip",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=True,
+        icon="mdi:ip-network",
+    ),
+    SensorEntityDescription(
+        key="uptime",
+        translation_key="router_wan_uptime",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    SensorEntityDescription(
+        key="bytes_received",
+        translation_key="router_wan_bytes_received",
+        device_class=SensorDeviceClass.DATA_SIZE,
+        native_unit_of_measurement=UnitOfInformation.BYTES,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    SensorEntityDescription(
+        key="bytes_sent",
+        translation_key="router_wan_bytes_sent",
+        device_class=SensorDeviceClass.DATA_SIZE,
+        native_unit_of_measurement=UnitOfInformation.BYTES,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+)
+
+
+def resolve_router_wan_host(entry: ConfigEntry) -> str:
+    """Resolve target router host from ``options.router_wan.host`` fallback ``options.central_ssh.host``."""
+    opts = getattr(entry, "options", None) or {}
+    rw = opts.get("router_wan")
+    if isinstance(rw, Mapping):
+        host = str(rw.get("host") or "").strip()
+        if host:
+            return host
+    ssh = opts.get("central_ssh")
+    if isinstance(ssh, Mapping):
+        host = str(ssh.get("host") or "").strip()
+        if host:
+            return host
+    return ""
+
+
+def _default_location_url(entry: ConfigEntry, host: str) -> str:
+    opts = getattr(entry, "options", None) or {}
+    rw = opts.get("router_wan")
+    if isinstance(rw, Mapping):
+        loc = str(rw.get("location_url") or "").strip()
+        if loc:
+            return loc
+    if host:
+        return f"http://{host}:5351/rootDesc.xml"
+    return ""
+
+
+def _parse_miwifi_meta(raw: str) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    mac = norm_mac_colon(str(parsed.get("mac") or ""))
+    if mac:
+        out["mac"] = mac
+    for src_k, dst_k in (("routername", "friendly_name"), ("hardware", "model_name")):
+        val = str(parsed.get(src_k) or "").strip()
+        if val:
+            out[dst_k] = val
+    return out
+
+
+class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """30-second coordinator polling router UPnP IGD WAN status off the event loop."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            _LOG,
+            config_entry=entry,
+            name="UniHome Router WAN",
+            update_interval=DEFAULT_SCAN_INTERVAL,
+        )
+        self.entry = entry
+        self.host = resolve_router_wan_host(entry)
+        self._location_url = _default_location_url(entry, self.host)
+        self._description: dict[str, Any] | None = None
+        opts = getattr(entry, "options", None) or {}
+        rw = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
+        self._mac = norm_mac_colon(str(rw.get("mac") or ""))
+        self._miwifi_checked = False
+        self._miwifi_meta: dict[str, str] = {}
+
+    @property
+    def description(self) -> dict[str, Any] | None:
+        """Return cached UPnP IGD description dictionary if available."""
+        return self._description
+
+    @property
+    def device_key(self) -> str:
+        """Return stable device identifier suffix (host or UDN)."""
+        udn = str((self._description or {}).get("udn") or "").strip()
+        return self.host or udn or "default"
+
+    @property
+    def mac(self) -> str:
+        """Return normalized router MAC address if known."""
+        return self._mac
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Build DeviceInfo linked by MAC and UniHome ``router_wan_<host_or_udn>`` identifier."""
+        desc = self._description or {}
+        ident = f"router_wan_{self.device_key}"
+        name = (
+            str(desc.get("friendly_name") or "").strip()
+            or self._miwifi_meta.get("friendly_name")
+            or (f"Router ({self.host})" if self.host else "Router WAN")
+        )
+        manufacturer = str(desc.get("manufacturer") or "").strip() or None
+        model = (
+            str(desc.get("model_name") or "").strip()
+            or self._miwifi_meta.get("model_name")
+            or None
+        )
+        connections = {(dr.CONNECTION_NETWORK_MAC, self._mac)} if self._mac else set()
+        return DeviceInfo(
+            identifiers={(DOMAIN, ident)},
+            connections=connections,
+            name=name,
+            manufacturer=manufacturer,
+            model=model,
+        )
+
+    async def _discover_and_fetch_description(
+        self, core: Any, *, prefer_discovery: bool = False, fallback_loc: str = ""
+    ) -> dict[str, Any]:
+        candidates: list[str] = []
+        if not prefer_discovery and self._location_url:
+            candidates.append(self._location_url)
+        try:
+            discovered = await self.hass.async_add_executor_job(
+                core.upnp_igd_discover,
+                _DISCOVER_TIMEOUT_MS,
+                self.host or None,
+            )
+        except Exception as err:
+            _LOG.debug("UPnP IGD SSDP discovery failed for %s: %s", self.host or "*", err)
+            discovered = []
+
+        for loc in discovered or ():
+            if loc and loc not in candidates:
+                candidates.append(loc)
+        if fallback_loc and fallback_loc not in candidates:
+            candidates.append(fallback_loc)
+
+        last_err: Exception | None = None
+        for loc in candidates:
+            try:
+                desc = await self.hass.async_add_executor_job(
+                    core.upnp_igd_fetch_description,
+                    loc,
+                    _DESC_TIMEOUT_MS,
+                )
+            except Exception as err:
+                last_err = err
+                continue
+            if isinstance(desc, Mapping) and desc.get("wan_conn_control_url"):
+                self._location_url = loc
+                self._description = dict(desc)
+                return self._description
+
+        raise UpdateFailed(
+            f"Unable to fetch UPnP IGD description for {self.host or 'router'}: {last_err or 'no IGD found'}"
+        )
+
+    async def _maybe_fetch_miwifi_meta(self, core: Any) -> None:
+        if self._miwifi_checked or not self.host:
+            return
+        self._miwifi_checked = True
+        try:
+            raw = await self.hass.async_add_executor_job(
+                core.miwifi_fetch_init_info,
+                self.host,
+                _MIWIFI_TIMEOUT_MS,
+            )
+        except Exception:
+            return
+        meta = _parse_miwifi_meta(str(raw or ""))
+        self._miwifi_meta = meta
+        if not self._mac and meta.get("mac"):
+            self._mac = meta["mac"]
+
+    async def _poll_with_description(self, core: Any, desc: Mapping[str, Any]) -> dict[str, Any]:
+        status = await self.hass.async_add_executor_job(
+            core.upnp_igd_poll_status,
+            desc["wan_conn_control_url"],
+            desc["wan_conn_service_type"],
+            desc.get("wan_cfg_control_url"),
+            _POLL_TIMEOUT_MS,
+        )
+        return dict(status)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        core = get_native_core()
+        await self._maybe_fetch_miwifi_meta(core)
+
+        desc = self._description
+        if desc is None:
+            desc = await self._discover_and_fetch_description(core)
+
+        try:
+            return await self._poll_with_description(core, desc)
+        except Exception as first_err:
+            # Router reboot or port change invalidates cached control URLs: re-discover via SSDP first.
+            _LOG.debug("UPnP IGD poll failed (%s); re-discovering %s", first_err, self.host or "*")
+            prev_loc = self._location_url
+            self._description = None
+            self._location_url = ""
+            try:
+                fresh_desc = await self._discover_and_fetch_description(
+                    core, prefer_discovery=True, fallback_loc=prev_loc
+                )
+                return await self._poll_with_description(core, fresh_desc)
+            except UpdateFailed:
+                raise
+            except Exception as retry_err:
+                raise UpdateFailed(f"UPnP IGD poll failed after rediscovery: {retry_err}") from retry_err
+
+
+class _RouterWanBaseEntity(CoordinatorEntity[RouterWanCoordinator]):
+    """Shared device metadata and availability wiring for Router WAN entities."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: RouterWanCoordinator, key: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"router_wan_{coordinator.device_key}_{key}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return self.coordinator.device_info
+
+
+class RouterWanBinarySensor(_RouterWanBaseEntity, BinarySensorEntity):
+    """Diagnostic connectivity binary sensor reflecting WAN link status."""
+
+    entity_description = WAN_STATUS_DESCRIPTION
+
+    def __init__(self, coordinator: RouterWanCoordinator) -> None:
+        super().__init__(coordinator, WAN_STATUS_DESCRIPTION.key)
+
+    @property
+    def is_on(self) -> bool | None:
+        data = self.coordinator.data
+        if not isinstance(data, Mapping):
+            return None
+        return bool(data.get("connected"))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        data = self.coordinator.data
+        if not isinstance(data, Mapping):
+            return None
+        attrs = {
+            k: data.get(k)
+            for k in ("connection_status", "last_connection_error", "physical_link_status")
+            if data.get(k) not in (None, "")
+        }
+        return attrs or None
+
+
+class RouterWanSensor(_RouterWanBaseEntity, SensorEntity):
+    """Diagnostic UPnP IGD WAN metric sensor (external IP, uptime, byte counters)."""
+
+    def __init__(
+        self,
+        coordinator: RouterWanCoordinator,
+        description: SensorEntityDescription,
+    ) -> None:
+        super().__init__(coordinator, description.key)
+        self.entity_description = description
+
+    @property
+    def native_value(self) -> Any:
+        data = self.coordinator.data
+        if not isinstance(data, Mapping):
+            return None
+        key = self.entity_description.key
+        if key == "uptime":
+            return data.get("uptime_s") if "uptime_s" in data else data.get("uptime")
+        if key == "external_ip":
+            val = str(data.get("external_ip") or "").strip()
+            return val or None
+        return data.get(key)
+
+
+def _match_upnp_metric_key(entity_id: str) -> tuple[str, str] | None:
+    if entity_id.startswith("binary_sensor.") and entity_id.endswith("_wan_status"):
+        return ("binary_sensor", "wan_status")
+    if entity_id.startswith("sensor.") and entity_id.endswith("_external_ip"):
+        return ("sensor", "external_ip")
+    return None
+
+
+async def async_adopt_upnp_router_entities(
+    hass: HomeAssistant,
+    uh_entry: ConfigEntry,
+    *,
+    device_key: str | None = None,
+) -> list[str]:
+    """Adopt existing ``upnp`` WAN status & external IP entities onto UniHome without changing ``entity_id``."""
+    ent_reg = er.async_get(hass)
+    candidates: list[tuple[Any, str, str]] = []
+    for ent in list(iter_entity_entries(ent_reg)):
+        if getattr(ent, "platform", None) != "upnp":
+            continue
+        matched = _match_upnp_metric_key(str(getattr(ent, "entity_id", "") or ""))
+        if matched is None:
+            continue
+        domain, metric_key = matched
+        candidates.append((ent, domain, metric_key))
+
+    if not candidates:
+        return []
+
+    key_base = (device_key or resolve_router_wan_host(uh_entry) or "default").strip() or "default"
+
+    # Unload any active upnp config entries before async_update_entity_platform so HA permits migration.
+    upnp_entry_ids = {
+        str(getattr(ent, "config_entry_id", "") or "")
+        for ent, _, _ in candidates
+        if getattr(ent, "config_entry_id", None) and getattr(ent, "config_entry_id", None) != uh_entry.entry_id
+    }
+    unloaded_entries: set[str] = set()
+    failed_entries: set[str] = set()
+    config_entries = getattr(hass, "config_entries", None)
+    for upnp_eid in sorted(upnp_entry_ids):
+        if config_entries is None:
+            continue
+        upnp_entry = config_entries.async_get_entry(upnp_eid)
+        if upnp_entry is None:
+            unloaded_entries.add(upnp_eid)
+            continue
+        state_obj = getattr(upnp_entry, "state", None)
+        state_val = getattr(state_obj, "value", state_obj)
+        if state_val == "not_loaded":
+            unloaded_entries.add(upnp_eid)
+            continue
+        try:
+            ok = await config_entries.async_unload(upnp_eid)
+        except Exception as err:
+            _LOG.warning("Failed to unload upnp config entry %s during WAN entity adoption: %s", upnp_eid, err)
+            failed_entries.add(upnp_eid)
+            continue
+        if ok is False:
+            failed_entries.add(upnp_eid)
+        else:
+            unloaded_entries.add(upnp_eid)
+
+    adopted: list[str] = []
+    for ent, domain, metric_key in candidates:
+        src_eid = str(getattr(ent, "config_entry_id", "") or "")
+        if src_eid and src_eid in failed_entries:
+            continue
+        target_uid = f"router_wan_{key_base}_{metric_key}"
+        existing_uid_eid = ent_reg.async_get_entity_id(domain, DOMAIN, target_uid)
+        if existing_uid_eid is not None and existing_uid_eid != ent.entity_id:
+            continue
+        try:
+            with contextlib.suppress(ValueError):
+                ent_reg.async_update_entity_platform(
+                    ent.entity_id,
+                    DOMAIN,
+                    new_config_entry_id=uh_entry.entry_id,
+                    new_unique_id=target_uid,
+                )
+                adopted.append(ent.entity_id)
+                continue
+        except Exception as err:
+            _LOG.debug("Skipping adoption of %s: %s", ent.entity_id, err)
+    return adopted

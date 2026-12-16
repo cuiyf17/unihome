@@ -1,11 +1,17 @@
 use mesh_core::crypto::rc4_drop as rust_rc4_drop;
+use protocols_core::upnp_igd::{
+    discover_igd_ssdp as rust_discover_igd_ssdp,
+    fetch_igd_description as rust_fetch_igd_description,
+    fetch_miwifi_init_info as rust_fetch_miwifi_init_info,
+    poll_igd_status as rust_poll_igd_status,
+};
 use protocols_core::{
     aqara, broadlink, cloud_rc4, gree, haier, midea, miio::MiioCrypto as InnerMiioCrypto,
     tplink, tuya, zhonghong,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict};
 
 const GIL_RELEASE_MIN_BYTES: usize = 4096;
 
@@ -562,6 +568,76 @@ pub fn tplink_klap_auth_hash<'py>(py: Python<'py>, username: &str, password: &st
     PyBytes::new_bound(py, &tplink::klap_auth_hash(username, password))
 }
 
+#[pyfunction]
+#[pyo3(signature = (timeout_ms = 1500, target_host = None))]
+pub fn upnp_igd_discover(
+    py: Python<'_>,
+    timeout_ms: u64,
+    target_host: Option<&str>,
+) -> PyResult<Vec<String>> {
+    py.allow_threads(|| rust_discover_igd_ssdp(timeout_ms, target_host))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (location_url, timeout_ms = 3000))]
+pub fn upnp_igd_fetch_description<'py>(
+    py: Python<'py>,
+    location_url: &str,
+    timeout_ms: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let desc = py
+        .allow_threads(|| rust_fetch_igd_description(location_url, timeout_ms))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let d = PyDict::new_bound(py);
+    d.set_item("friendly_name", desc.friendly_name)?;
+    d.set_item("manufacturer", desc.manufacturer)?;
+    d.set_item("model_name", desc.model_name)?;
+    d.set_item("udn", desc.udn)?;
+    d.set_item("wan_conn_service_type", desc.wan_conn_service_type)?;
+    d.set_item("wan_conn_control_url", desc.wan_conn_control_url)?;
+    d.set_item("wan_cfg_control_url", desc.wan_cfg_control_url)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (wan_conn_control_url, wan_conn_service_type, wan_cfg_control_url = None, timeout_ms = 3000))]
+pub fn upnp_igd_poll_status<'py>(
+    py: Python<'py>,
+    wan_conn_control_url: &str,
+    wan_conn_service_type: &str,
+    wan_cfg_control_url: Option<&str>,
+    timeout_ms: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let st = py
+        .allow_threads(|| {
+            rust_poll_igd_status(
+                wan_conn_control_url,
+                wan_conn_service_type,
+                wan_cfg_control_url,
+                timeout_ms,
+            )
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let d = PyDict::new_bound(py);
+    d.set_item("connected", st.connected)?;
+    d.set_item("connection_status", st.connection_status)?;
+    d.set_item("last_connection_error", st.last_connection_error)?;
+    d.set_item("uptime_s", st.uptime_s)?;
+    d.set_item("external_ip", st.external_ip)?;
+    d.set_item("physical_link_status", st.physical_link_status)?;
+    d.set_item("bytes_received", st.bytes_received)?;
+    d.set_item("bytes_sent", st.bytes_sent)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (host, timeout_ms = 2000))]
+pub fn miwifi_fetch_init_info(py: Python<'_>, host: &str, timeout_ms: u64) -> PyResult<String> {
+    py.allow_threads(|| rust_fetch_miwifi_init_info(host, timeout_ms))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MiioCrypto>()?;
     m.add_class::<Rc4Cipher>()?;
@@ -609,5 +685,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tplink_xor_decrypt, m)?)?;
     m.add_function(wrap_pyfunction!(tplink_pack_tcp_frame, m)?)?;
     m.add_function(wrap_pyfunction!(tplink_klap_auth_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(upnp_igd_discover, m)?)?;
+    m.add_function(wrap_pyfunction!(upnp_igd_fetch_description, m)?)?;
+    m.add_function(wrap_pyfunction!(upnp_igd_poll_status, m)?)?;
+    m.add_function(wrap_pyfunction!(miwifi_fetch_init_info, m)?)?;
     Ok(())
 }

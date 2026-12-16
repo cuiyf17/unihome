@@ -27,6 +27,15 @@ from unihome.net.engine import safe_close_writer, tcp_probe
 
 _LOG = logging.getLogger(__name__)
 
+
+def _native_core() -> Any | None:
+    try:
+        from ..native import get_native_core
+
+        return get_native_core()
+    except Exception:
+        return None
+
 _G2H_MODELS = frozenset({"lumi.camera.gwagl02", "lumi.camera.gwag03", "znsxj12lm"})
 _G2H_PRO_MODELS = frozenset({"lumi.camera.agl001", "lumi.camera.gwpagl01", "znsxj15lm", "lumi.camera.g3", "znsxj13lm"})
 
@@ -68,6 +77,9 @@ def infer_rtsp_sub_path(path: str, brand: str = "") -> str:
     p = str(path or "").strip()
     if not p:
         return ""
+    core = _native_core()
+    if core is not None:
+        return str(core.infer_rtsp_sub_path(p) or "")
     if m := _EZVIZ_CH_RE.match(p):
         return f"{m.group(1)}02{m.group(2) or ''}"
     if m := _EZVIZ_LEGACY_RE.match(p):
@@ -84,7 +96,13 @@ def infer_rtsp_sub_path(path: str, brand: str = "") -> str:
 
 def ezviz_fallback_path(path: str) -> str:
     """Return legacy EZVIZ ``/h264/ch{N}/main/av_stream`` path for ISAPI ``/Streaming/Channels/{N}01``."""
-    m = _ISAPI_CH_NUM_RE.match(str(path or "").strip())
+    p = str(path or "").strip()
+    if not p:
+        return ""
+    core = _native_core()
+    if core is not None:
+        return str(core.ezviz_fallback_path(p) or "")
+    m = _ISAPI_CH_NUM_RE.match(p)
     return f"/h264/ch{m.group(1)}/main/av_stream" if m else ""
 
 
@@ -95,6 +113,9 @@ def slug_source_id(raw: str) -> str:
 
 def find_g2h_patch_offsets(data: bytes) -> dict[str, Any]:
     """Locate and verify task-table and ``irled_proc`` patch offsets inside a G2H ``camera`` ELF."""
+    core = _native_core()
+    if core is not None:
+        return dict(core.g2h_find_patch_offsets(bytes(data)))
     if len(data) < 4096 or data[:4] != b"\x7fELF" or data[4] != 1:
         raise ValueError("not a valid 32-bit ARM ELF G2H camera binary")
 
@@ -165,6 +186,18 @@ def find_g2h_patch_offsets(data: bytes) -> dict[str, Any]:
 
 def patch_g2h_camera_binary(data: bytes) -> tuple[bytes, dict[str, Any]]:
     """Patch G2H ``camera`` ELF in memory to enable ``rtsp_task`` alongside HomeKit with no IR blink."""
+    core = _native_core()
+    if core is not None:
+        res = core.g2h_patch_camera_binary(bytes(data))
+        meta = {
+            "md5": res["original_md5"],
+            "patched_md5": res["patched_md5"],
+            "task_offset": int(res["task_offset"]),
+            "irled_offset": int(res["irled_offset"]),
+            "task_patched": bool(res["task_already_patched"]),
+            "irled_patched": bool(res["irled_already_patched"]),
+        }
+        return bytes(res["patched_binary"]), meta
     meta = find_g2h_patch_offsets(data)
     buf = bytearray(data)
     task_off = int(meta["task_offset"])
@@ -317,6 +350,19 @@ def _build_digest_auth_header(
     username: str,
     password: str,
 ) -> str:
+    core = _native_core()
+    if core is not None:
+        hdr = core.rtsp_build_auth_header(
+            method,
+            uri,
+            username,
+            password,
+            challenge,
+            "00000001",
+            "unihome01",
+        )
+        if hdr:
+            return str(hdr)
     params = {
         k.lower(): (v1 if v1 is not None and v1 != "" else (v2 or ""))
         for k, v1, v2 in _DIGEST_KV_RE.findall(challenge)
@@ -378,12 +424,43 @@ async def async_probe_rtsp(
     pw = parts.password or ""
 
     def _fmt_req(cseq: int, auth_header: str = "") -> bytes:
+        core = _native_core()
+        if core is not None:
+            extra: list[tuple[str, str]] = []
+            if method == "DESCRIBE":
+                extra.append(("Accept", "application/sdp"))
+            if auth_header:
+                extra.append(("Authorization", auth_header))
+            return str(core.rtsp_build_request(method, req_url, cseq, extra)).encode()
         hdrs = [f"{method} {req_url} RTSP/1.0", f"CSeq: {cseq}", "User-Agent: UniHome/1.0"]
         if method == "DESCRIBE":
             hdrs.append("Accept: application/sdp")
         if auth_header:
             hdrs.append(f"Authorization: {auth_header}")
         return ("\r\n".join(hdrs) + "\r\n\r\n").encode()
+
+    def _parse_rtsp_reply(raw_text: str) -> tuple[int, str, list[tuple[str, str]], str]:
+        lines = raw_text.splitlines()
+        first_line = lines[0] if lines else ""
+        m = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first_line)
+        reason = m.group(2).strip() if m else ""
+        core = _native_core()
+        if core is not None:
+            parsed = core.rtsp_parse_response(raw_text.encode("utf-8", errors="ignore"))
+            status_code = int(parsed.get("status_code") or 0)
+            headers = [(str(k), str(v)) for k, v in (parsed.get("headers") or ())]
+            body = str(parsed.get("body") or "")
+            return status_code, reason, headers, body
+        if not m:
+            return 0, "", [], ""
+        headers = []
+        for ln in lines[1:]:
+            if not ln.strip():
+                break
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers.append((k.strip(), v.strip()))
+        return int(m.group(1)), reason, headers, raw_text
 
     t_start = asyncio.get_running_loop().time()
     use_single_socket = _send_rtsp_once is _ORIG_SEND_RTSP_ONCE
@@ -402,16 +479,13 @@ async def async_probe_rtsp(
         except (OSError, TimeoutError) as err:
             return {"ok": False, "reachable": False, "status": 0, "error": str(err) or type(err).__name__}
 
-        lines = text.splitlines()
-        first_line = lines[0] if lines else ""
-        m = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first_line)
-        if not m:
+        status, reason, headers, body = _parse_rtsp_reply(text)
+        if status <= 0:
+            first_line = text.splitlines()[0] if text else ""
             return {"ok": False, "reachable": bool(text), "status": 0, "error": first_line or "invalid_rtsp_reply"}
-        status = int(m.group(1))
-        reason = m.group(2).strip()
 
         if status == 401 and has_creds and (user or pw):
-            www_headers = [ln.split(":", 1)[1].strip() for ln in lines[1:] if ln.lower().startswith("www-authenticate:")]
+            www_headers = [v for k, v in headers if k.lower() == "www-authenticate"]
             digest_ch = next((h for h in www_headers if h.lower().startswith("digest ")), "")
             basic_ch = next((h for h in www_headers if h.lower().startswith("basic")), "")
             auth_hdr = ""
@@ -441,19 +515,20 @@ async def async_probe_rtsp(
                     with contextlib.suppress(OSError, TimeoutError):
                         text2 = await _send_rtsp_once(host, port, req2, rem_timeout)
                 if text2:
-                    lines2 = text2.splitlines()
-                    first2 = lines2[0] if lines2 else ""
-                    m2 = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first2)
-                    if m2:
+                    st2, rsn2, hdrs2, body2 = _parse_rtsp_reply(text2)
+                    if st2 > 0:
                         text = text2
-                        status = int(m2.group(1))
-                        reason = m2.group(2).strip()
+                        status = st2
+                        reason = rsn2
+                        headers = hdrs2
+                        body = body2
 
-        server_hdr = next(
-            (ln.split(":", 1)[1].strip() for ln in text.splitlines()[1:] if ln.lower().startswith("server:")),
-            "",
-        )
-        codecs = sorted(set(re.findall(r"a=rtpmap:\d+\s+([A-Za-z0-9_-]+)/", text)))
+        server_hdr = next((v for k, v in headers if k.lower() == "server"), "")
+        core = _native_core()
+        if core is not None:
+            codecs = list(core.rtsp_extract_sdp_codecs(body or text))
+        else:
+            codecs = sorted(set(re.findall(r"a=rtpmap:\d+\s+([A-Za-z0-9_-]+)/", text)))
         return {
             "ok": status == 200,
             "reachable": True,
@@ -488,6 +563,11 @@ def build_g2h_busybox_patch_cmd(
     expected_md5: str = "",
 ) -> str:
     """Build a ``dd``-free BusyBox RAM patch command for ``/tmp/out/camera`` verified by size/MD5."""
+    if int(task_off) < 0 or int(irled_off) < 0:
+        raise ValueError("invalid or overlapping G2H binary patch offsets")
+    core = _native_core()
+    if core is not None:
+        return str(core.g2h_build_busybox_patch_cmd(int(task_off), int(irled_off), expected_md5 or None))
     patches = sorted(((int(irled_off), b"\x00\x20\x70\x47"), (int(task_off), b"rtsp_task")), key=lambda x: x[0])
     (o1, b1), (o2, b2) = patches
     if o1 < 0 or o1 + len(b1) > o2:
@@ -512,7 +592,12 @@ def build_g2h_busybox_patch_cmd(
 
 
 def _analyze_g2h_gz_b64(b64_gz: str) -> tuple[int, int, str]:
-    raw_bin = gzip.decompress(base64.b64decode(b64_gz))
+    gz_raw = base64.b64decode(b64_gz)
+    core = _native_core()
+    if core is not None:
+        res = core.g2h_patch_camera_gz(gz_raw)
+        return int(res["task_offset"]), int(res["irled_offset"]), str(res["patched_md5"])
+    raw_bin = gzip.decompress(gz_raw)
     meta = find_g2h_patch_offsets(raw_bin)
     task_off = int(meta["task_offset"])
     irled_off = int(meta["irled_offset"])

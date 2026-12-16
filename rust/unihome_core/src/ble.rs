@@ -24,8 +24,9 @@ use mesh_core::mibeacon::{
     parse_mibeacon_objects as rust_parse_objs, parse_mibeacon_objects_ref, parse_mibeacon_ref,
     u64_to_mac_le,
 };
+use mesh_core::macos_ble::MacosBleScanner as InnerMacosBleScanner;
 use mesh_core::BleMeshEngine as InnerBleEngine;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1349,10 +1350,90 @@ impl PyMeshPduCodec {
     }
 }
 
+#[pyfunction]
+pub fn has_macos_ble() -> bool {
+    cfg!(target_os = "macos")
+}
+
+#[pyclass]
+pub struct MacosBleScanner {
+    inner: InnerMacosBleScanner,
+}
+
+#[pymethods]
+impl MacosBleScanner {
+    #[new]
+    #[pyo3(signature = (timeout_ms = 5000))]
+    pub fn new(py: Python<'_>, timeout_ms: u64) -> PyResult<Self> {
+        let inner = py
+            .allow_threads(|| InnerMacosBleScanner::start(timeout_ms))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    pub fn wakeup_fd(&self) -> i32 {
+        self.inner.wakeup_fd()
+    }
+
+    pub fn state(&self) -> u8 {
+        self.inner.state()
+    }
+
+    pub fn stop(&self, py: Python<'_>) {
+        py.allow_threads(|| self.inner.stop());
+    }
+
+    pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let st = py.allow_threads(|| self.inner.stats());
+        let d = PyDict::new_bound(py);
+        d.set_item("state", st.state)?;
+        d.set_item("scanning", st.scanning)?;
+        d.set_item("callbacks_total", st.callbacks_total)?;
+        d.set_item("matched_total", st.matched_total)?;
+        d.set_item("dropped_filter", st.dropped_filter)?;
+        d.set_item("dropped_overflow", st.dropped_overflow)?;
+        d.set_item("corr_cache_len", st.corr_cache_len)?;
+        Ok(d)
+    }
+
+    pub fn drain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let batch = py.allow_threads(|| self.inner.drain());
+        let out = PyList::empty_bound(py);
+        for adv in batch {
+            let sd_list = PyList::empty_bound(py);
+            for (uuid16, raw) in adv.service_data {
+                sd_list.append((uuid16, PyBytes::new_bound(py, &raw)))?;
+            }
+            let mfr_list = PyList::empty_bound(py);
+            for (cid, raw) in adv.manufacturer_data {
+                mfr_list.append((cid, PyBytes::new_bound(py, &raw)))?;
+            }
+            let mesh_list = PyList::empty_bound(py);
+            for raw in adv.synthesized_mesh_beacons {
+                mesh_list.append(PyBytes::new_bound(py, &raw))?;
+            }
+            let uuid_tup = PyTuple::new_bound(py, adv.service_uuids);
+            out.append((
+                adv.address,
+                adv.mac_u64,
+                adv.rssi,
+                adv.local_name,
+                uuid_tup,
+                sd_list,
+                mfr_list,
+                mesh_list,
+            ))?;
+        }
+        Ok(out)
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BleMeshEngine>()?;
     m.add_class::<PyHciTapDecoder>()?;
     m.add_class::<PyMeshPduCodec>()?;
+    m.add_class::<MacosBleScanner>()?;
+    m.add_function(wrap_pyfunction!(has_macos_ble, m)?)?;
     m.add_function(wrap_pyfunction!(extract_fe95_dedup_fields, m)?)?;
     m.add_function(wrap_pyfunction!(parse_and_decrypt_mibeacon, m)?)?;
     m.add_function(wrap_pyfunction!(decrypt_mibeacon_v2_ctr, m)?)?;

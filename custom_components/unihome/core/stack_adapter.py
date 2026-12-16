@@ -546,7 +546,7 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
                             importlib.import_module(sub, mod)
     if load_esphome_api:
         with contextlib.suppress(ImportError):
-            importlib.import_module("aioesphomeapi")
+            importlib.import_module("unihome.platforms.esphome.native_client")
     try:
         from unihome.core.spec_store import get_spec_store
 

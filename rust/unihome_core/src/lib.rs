@@ -3,10 +3,12 @@ use pyo3::types::{PyDict, PyList};
 
 mod ble;
 mod catalog;
+mod esphome_api;
 #[cfg(feature = "smartcore-gemini")]
 mod gemini;
 #[cfg(feature = "smartcore-hap")]
 mod hap;
+mod hasslife;
 #[cfg(feature = "smartcore-matter")]
 mod matter;
 mod media_energy;
@@ -59,5 +61,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     protocols::register(m)?;
     media_energy::register(m)?;
     stream_codecs::register(m)?;
+    esphome_api::register(m)?;
+    hasslife::register(m)?;
     Ok(())
 }

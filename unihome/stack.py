@@ -1161,8 +1161,10 @@ def _ble_default(bus: EventBus, providers: Providers, ble_options: dict[str, Any
 
 
 def _ble_source_default(adapter: Any) -> Any:
-    mod = importlib.import_module("unihome.ble")
-    return mod.BleakSource(adapter) if mod.has_bleak() else None
+    src_mod = importlib.import_module("unihome.ble.sources")
+    if sys.platform == "darwin" and src_mod.has_native_macos_ble():
+        return src_mod.NativeMacosBleSource(adapter)
+    return src_mod.BleakSource(adapter) if src_mod.has_bleak() else None
 
 
 def _link_gateway_peers(transports: Iterable[Any]) -> None:
@@ -1236,7 +1238,7 @@ async def build_stack(options: Mapping[str, Any] | None, bus: EventBus,
             if ble_opts.get("local_radio"):
                 stack.ble_source = (parts.ble_source_factory or _ble_source_default)(stack.ble)
                 if stack.ble_source is None:
-                    stack.warnings.append("local_radio requested but bleak is not installed")
+                    stack.warnings.append("local_radio requested but no BLE scanner backend is available")
         except ImportError as exc:
             stack.warnings.append(f"BLE module not installed: {exc}")
 

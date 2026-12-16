@@ -36,6 +36,7 @@ from .ad import (
     QINGPING_UUID16,
     SWITCHBOT_UUID16,
     Advertisement,
+    mac_from_int,
 )
 from .bthome import BTHOME_UUID128_TO_16
 from .mibeacon import FE95_UUID128, mac_str_from_be, mac_str_from_le, normalize_mac, try_normalize_mac
@@ -265,6 +266,183 @@ def has_bleak() -> bool:
     except Exception:
         return False
     return True
+
+
+def has_native_macos_ble() -> bool:
+    """Return True when running on macOS with the compiled ``MacosBleScanner`` kernel."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        from unihome.core.native import get_native_core
+
+        core = get_native_core()
+        has_fn = getattr(core, "has_macos_ble", None)
+        scanner_cls = getattr(core, "MacosBleScanner", None)
+        return bool(callable(has_fn) and has_fn() and scanner_cls is not None)
+    except Exception:
+        return False
+
+
+class NativeMacosBleSource:
+    """Passive macOS CoreBluetooth scanner backed by ``unihome_core.MacosBleScanner``."""
+
+    __slots__ = (
+        "_factory",
+        "_fd",
+        "_last_err_ts",
+        "_loop",
+        "_scanner",
+        "_timeout_ms",
+        "adapter",
+        "running",
+    )
+
+    def __init__(
+        self,
+        adapter: BleAdapter,
+        *,
+        timeout_ms: int = 5000,
+        scanner_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self._timeout_ms = max(100, int(timeout_ms))
+        self._factory = scanner_factory
+        self._scanner: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._fd: int = -1
+        self._last_err_ts: float = -60.0
+        self.running: bool = False
+
+    def _resolve_factory(self) -> Callable[..., Any]:
+        if self._factory is not None:
+            return self._factory
+        if sys.platform != "darwin":
+            raise SourceUnavailable("native macOS BLE scanner is only supported on macOS")
+        try:
+            from unihome.core.native import get_native_core
+
+            core = get_native_core()
+        except Exception as exc:
+            raise SourceUnavailable("unihome_core native kernel is unavailable") from exc
+        has_fn = getattr(core, "has_macos_ble", None)
+        scanner_cls = getattr(core, "MacosBleScanner", None)
+        if not (callable(has_fn) and has_fn() and scanner_cls is not None):
+            raise SourceUnavailable("MacosBleScanner is unavailable in unihome_core")
+        return scanner_cls
+
+    def _ingest_drained(self, batch: Iterable[tuple[Any, ...]]) -> int:
+        now = time.monotonic()
+        ingested = 0
+        for item in batch:
+            address, mac_u64, rssi, local_name, service_uuids, service_data, mfr_data, synth_beacons = item
+            if isinstance(mac_u64, int) and not isinstance(mac_u64, bool) and mac_u64 != 0:
+                mac = mac_from_int(mac_u64)
+            else:
+                mac = try_normalize_mac(str(address)) if address else ""
+
+            sdata: dict[int, bytes] = {}
+            for u16, raw in service_data or ():
+                if isinstance(u16, int) and not isinstance(u16, bool):
+                    sdata[u16] = raw if type(raw) is bytes else bytes(raw)
+                else:
+                    parsed_u16 = _service_uuid16(u16)
+                    if parsed_u16 is not None:
+                        sdata[parsed_u16] = raw if type(raw) is bytes else bytes(raw)
+
+            for su in service_uuids or ():
+                parsed_su = su if (isinstance(su, int) and not isinstance(su, bool)) else _service_uuid16(su)
+                if parsed_su in (0x1828, 0x1827) and parsed_su not in sdata:
+                    sdata[parsed_su] = b""
+
+            mdata: dict[int, bytes] = {}
+            for cid, raw in mfr_data or ():
+                if isinstance(cid, int) and not isinstance(cid, bool):
+                    mdata[cid] = raw if type(raw) is bytes else bytes(raw)
+
+            beacons = [raw if type(raw) is bytes else bytes(raw) for raw in (synth_beacons or ()) if raw]
+            if not sdata and not mdata and not beacons:
+                continue
+
+            rssi_val = rssi if (isinstance(rssi, int) and not isinstance(rssi, bool) and rssi != 127) else -75
+            adv = Advertisement(
+                mac=mac,
+                rssi=rssi_val,
+                name=str(local_name or ""),
+                service_data=sdata,
+                manufacturer_data=mdata,
+                mesh_beacons=beacons,
+                source_node="local",
+                rx_mono=now,
+            )
+            self.adapter.ingest_advertisement(adv, source_node="local")
+            ingested += 1
+        return ingested
+
+    def _drain(self) -> int:
+        scanner = self._scanner
+        if scanner is None:
+            return 0
+        try:
+            batch = scanner.drain()
+            if not batch:
+                return 0
+            return self._ingest_drained(batch)
+        except Exception:
+            now = time.monotonic()
+            if (now - self._last_err_ts) >= 60.0:
+                self._last_err_ts = now
+                _LOG.exception("native macOS BLE drain failed")
+            return 0
+
+    def replay_mesh_proxies(self) -> int:
+        """Drain any buffered native CoreBluetooth advertisements (including 0x1827/0x1828)."""
+        return self._drain()
+
+    def stats(self) -> dict[str, Any]:
+        scanner = self._scanner
+        if scanner is None or not hasattr(scanner, "stats"):
+            return {}
+        try:
+            return dict(scanner.stats())
+        except Exception:
+            return {}
+
+    async def start(self) -> None:
+        if self.running:
+            return
+        factory = self._resolve_factory()
+        scanner = await asyncio.to_thread(factory, timeout_ms=self._timeout_ms)
+        try:
+            fd = int(scanner.wakeup_fd())
+            if fd < 0:
+                raise SourceUnavailable("MacosBleScanner returned invalid wakeup_fd")
+            loop = asyncio.get_running_loop()
+            loop.add_reader(fd, self._drain)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                scanner.stop()
+            raise
+        self._scanner = scanner
+        self._loop = loop
+        self._fd = fd
+        self.running = True
+        self._drain()
+
+    async def stop(self) -> None:
+        scanner, self._scanner = self._scanner, None
+        loop, self._loop = self._loop, None
+        fd, self._fd = self._fd, -1
+        self.running = False
+        if loop is not None and fd >= 0:
+            with contextlib.suppress(Exception):
+                loop.remove_reader(fd)
+        if scanner is not None:
+            try:
+                res = scanner.stop()
+                if asyncio.iscoroutine(res):
+                    await finish_cleanup(res)
+            except Exception:
+                _LOG.debug("native macOS BLE scanner stop failed", exc_info=True)
 
 
 class BleakSource:

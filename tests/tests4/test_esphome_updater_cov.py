@@ -58,19 +58,19 @@ def test_version_parsing_and_comparison() -> None:
 
 
 def test_read_api_version_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
-    import importlib.metadata as md
+    import unihome.core.native as nat
 
-    monkeypatch.setattr(md, "version", lambda _n: "9.9.9")
-    assert up._read_api_version() == "9.9.9"
+    monkeypatch.setattr(nat, "get_native_core", lambda: SimpleNamespace(SMARTHOME_CORE_REV="abc123"))
+    assert up._read_api_version() == "native-abc123"
 
-    def boom(_n: str) -> str:
-        raise md.PackageNotFoundError
+    monkeypatch.setattr(nat, "get_native_core", lambda: SimpleNamespace(CORE_VERSION="0.9.0"))
+    assert up._read_api_version() == "native-0.9.0"
 
-    monkeypatch.setattr(md, "version", boom)
-    monkeypatch.setitem(sys.modules, "aioesphomeapi", SimpleNamespace(__version__="1.2.3"))
-    assert up._read_api_version() == "1.2.3"
-    monkeypatch.setitem(sys.modules, "aioesphomeapi", None)
-    assert up._read_api_version() == ""
+    def boom() -> Any:
+        raise RuntimeError("no core")
+
+    monkeypatch.setattr(nat, "get_native_core", boom)
+    assert up._read_api_version() == "native-1.10"
 
 
 async def test_run_exec_real_subprocess_paths() -> None:
@@ -226,29 +226,28 @@ async def test_upgrade_via_homebrew(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_upgrade_via_pip_variants(monkeypatch: pytest.MonkeyPatch) -> None:
-    # CLI lives in this interpreter: one combined pip command
+    # CLI lives in this interpreter: one pip command for esphome
     env = _Upgrade(monkeypatch, cli="/usr/bin/esphome", py=sys.executable, brew=None, rcs=[(0, "", "")])
     assert (await up.upgrade_esphome_core())["ok"]
-    assert env.cmds[0][-2:] == ["esphome", "aioesphomeapi"]
+    assert env.cmds[0][-1] == "esphome" and "aioesphomeapi" not in env.cmds[0]
     env = _Upgrade(monkeypatch, cli="/usr/bin/esphome", py=sys.executable, brew=None, rcs=[(1, "", "bad")])
     assert (await up.upgrade_esphome_core())["error"] == "bad"
 
-    # CLI lives in another interpreter: two commands, a failing second one is only logged
-    env = _Upgrade(monkeypatch, cli="/usr/bin/esphome", py="/other/python3", brew=None,
-                   rcs=[(0, "", ""), (1, "", "api fail")])
+    # CLI lives in another interpreter: upgrades CLI python, no separate aioesphomeapi pip call
+    env = _Upgrade(monkeypatch, cli="/usr/bin/esphome", py="/other/python3", brew=None, rcs=[(0, "", "")])
     assert (await up.upgrade_esphome_core())["ok"]
-    assert env.cmds[0][0] == "/other/python3" and env.cmds[1][0] == sys.executable
+    assert len(env.cmds) == 1 and env.cmds[0][0] == "/other/python3" and env.cmds[0][-1] == "esphome"
     # If external CLI interpreter upgrade fails, fall back cleanly to active HA interpreter
     env = _Upgrade(monkeypatch, cli="/usr/bin/esphome", py="/other/python3", brew=None,
                    rcs=[(1, "", "no"), (0, "", "")])
     assert (await up.upgrade_esphome_core())["ok"]
-    assert env.cmds[1][0] == sys.executable and env.cmds[1][-2:] == ["esphome", "aioesphomeapi"]
+    assert env.cmds[1][0] == sys.executable and env.cmds[1][-1] == "esphome"
     env = _Upgrade(monkeypatch, cli="/usr/bin/esphome", py="/other/python3", brew=None,
                    rcs=[(1, "", "no"), (1, "", "fallback fail")])
     assert (await up.upgrade_esphome_core())["ok"] is False
 
-    # no CLI at all: only the API library is upgraded
+    # no CLI at all: installs/upgrades esphome CLI without aioesphomeapi
     env = _Upgrade(monkeypatch, cli=None, py=None, brew=None, rcs=[(0, "", "")])
-    assert (await up.upgrade_esphome_core())["ok"] and env.cmds[0][-1] == "aioesphomeapi"
+    assert (await up.upgrade_esphome_core())["ok"] and env.cmds[0][-1] == "esphome"
     env = _Upgrade(monkeypatch, cli=None, py=None, brew=None, rcs=[(1, "", "no")])
     assert (await up.upgrade_esphome_core())["ok"] is False

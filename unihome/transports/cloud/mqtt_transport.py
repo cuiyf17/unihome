@@ -20,7 +20,7 @@ from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
 from unihome.net.engine import cancel_tasks, finish_cleanup, record_connected
 from unihome.net.jsonwire import loads
-from unihome.transports._common import coerce_int, normalize_excluded, parse_devices_bus_payload
+from unihome.transports._common import coerce_int, is_presence_model, normalize_excluded, parse_devices_bus_payload
 from unihome.transports.base import NotSupported, Transport, TransportError
 from unihome.transports.cloud.api import AuthError, is_ghost_cloud_did
 from unihome.transports.cloud.mqtt_client import MqttClient
@@ -103,8 +103,10 @@ class CloudMqttTransport(Transport):
         self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
         self._pending_watch: set[str] = set()
         self._known_dids: set[str] = set(self._initial_dids)
+        self._device_models: dict[str, str] = {}
         self._excluded: set[str] = set()
         self._unsub_devices: Callable[[], None] | None = None
+        self._unsub_prop: Callable[[], None] | None = self.bus.subscribe(topics.PROP, self._on_bus_prop)
         self._watch_tasks: set[asyncio.Task[Any]] = set()
         self._start_task: asyncio.Task[None] | None = None
         self._need_default_ssl = ssl_context is None and self.endpoints.mqtt_tls
@@ -253,6 +255,10 @@ class CloudMqttTransport(Transport):
             )
             self._record_error(err, count=not routine_rotation)       # type and message: the panel and the log show why
 
+    def _on_bus_prop(self, pv: Any) -> None:
+        if isinstance(pv, PropValue) and pv.code == 0 and pv.source is not self.kind:
+            self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+
     def _on_bus_devices(self, payload: Any) -> None:
         parsed = parse_devices_bus_payload(payload)
         if parsed is None:
@@ -264,6 +270,9 @@ class CloudMqttTransport(Transport):
             did = getattr(d, "did", None)
             if not did or not isinstance(did, str) or not _is_cloud_watchable_did(did):
                 continue
+            model = getattr(d, "model", None)
+            if isinstance(model, str) and model:
+                self._device_models[did] = model
             self._known_dids.add(did)
             if (
                 did in seen
@@ -319,6 +328,8 @@ class CloudMqttTransport(Transport):
             self.client.ssl = await asyncio.to_thread(_ssl.create_default_context)
         if self._unsub_devices is None:
             self._unsub_devices = self.bus.subscribe(topics.DEVICES, self._on_bus_devices)
+        if self._unsub_prop is None:
+            self._unsub_prop = self.bus.subscribe(topics.PROP, self._on_bus_prop)
         if self._initial_dids:
             await self.watch(self._initial_dids)
         self.health.state = "connecting"
@@ -329,6 +340,11 @@ class CloudMqttTransport(Transport):
             except TransportError as e:
                 self.health.last_error = str(e)[:200]
             else:
+                for d in devs:
+                    did = getattr(d, "did", None)
+                    model = getattr(d, "model", None)
+                    if isinstance(did, str) and did and isinstance(model, str) and model:
+                        self._device_models[did] = model
                 await self.watch(d.did for d in devs)
 
     async def stop(self) -> None:
@@ -336,6 +352,9 @@ class CloudMqttTransport(Transport):
         if self._unsub_devices is not None:
             self._unsub_devices()
             self._unsub_devices = None
+        if self._unsub_prop is not None:
+            self._unsub_prop()
+            self._unsub_prop = None
         tasks = list(self._watch_tasks)
         self._watch_tasks.clear()
         if self._start_task is not None and self._start_task is not asyncio.current_task():
@@ -510,7 +529,8 @@ class CloudMqttTransport(Transport):
             if did not in self._excluded:
                 self._record_pushed(did, siid, piid)
                 if (
-                    isinstance(params, (bool, int, float, str))
+                    not is_presence_model(self._device_models.get(did))
+                    and isinstance(params, (bool, int, float, str))
                     and not self._prop_diff.check_and_update_py(did, siid, piid, params)
                 ):
                     return
@@ -530,7 +550,8 @@ class CloudMqttTransport(Transport):
             self._record_pushed(item_did, item_siid, item_piid)
             val = item["value"]
             if (
-                (isinstance(val, (bool, int, float, str)) or val is None)
+                not is_presence_model(self._device_models.get(item_did))
+                and (isinstance(val, (bool, int, float, str)) or val is None)
                 and not self._prop_diff.check_and_update_py(item_did, item_siid, item_piid, val)
             ):
                 continue

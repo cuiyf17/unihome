@@ -38,7 +38,7 @@ SECRET_KEYS = frozenset({
     "client_secret", "local_key", "localkey", "authorization", "lan_password", "pincode", "passcode",
     "api_key", "apikey", "ai_api_key", "noise_psk", "encryption_key",
     "paired_clients", "setup_payload", "noc", "icac", "rcac", "ipk",
-    "signsk", "signpk", "resumption_key",
+    "signsk", "signpk", "resumption_key", "password_sha1",
     "setup_uri", "setup_qr_svg", "qr_code", "qr_svg", "manual_code", "manual_code_21",
     "manual_pairing_code", "qr_pairing_code", "client_uuid_to_bytes",
     "storage_path", "plist_path", "backup_dir", "persist_dir",
@@ -351,6 +351,24 @@ async def async_get_config_entry_diagnostics(
                     out["smartcore"] = sc.status()
             except Exception as e:
                 out["smartcore"] = {"error": type(e).__name__}
+        opts = getattr(entry, "options", None) or {}
+        rw = getattr(rt, "attached_router_wan", None)
+        rw_opt = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
+        out["router_wan"] = {
+            "enabled": bool(rw_opt.get("enabled", False)),
+            "running": rw is not None,
+            "last_update_success": bool(getattr(rw, "last_update_success", False)) if rw is not None else False,
+            "host": getattr(rw, "host", None) or rw_opt.get("host", ""),
+            "data": dict(rw.data) if (rw is not None and isinstance(getattr(rw, "data", None), Mapping)) else None,
+        }
+        hl = getattr(rt, "attached_hasslife", None)
+        hl_opt = opts.get("hasslife") if isinstance(opts.get("hasslife"), Mapping) else {}
+        tracked_hl = getattr(hl, "_tracked_entities", None) if hl is not None else None
+        out["hasslife"] = {
+            "enabled": bool(hl_opt.get("enabled", False)),
+            "running": bool(getattr(hl, "running", False)) if hl is not None else False,
+            "tracked_count": len(tracked_hl) if isinstance(tracked_hl, list) else 0,
+        }
     out["performance"] = _performance_telemetry(rt)
     return redact(out)
 
@@ -403,6 +421,18 @@ def _performance_telemetry(rt: Any) -> dict[str, Any]:
                     ble_stats["nearest_proxy_count"] = len(eng.all_nearest_proxies(5))
                 break
     perf["ble_mesh_engine"] = ble_stats
+    try:
+        from unihome.ble.sources import has_native_macos_ble
+
+        ble_src = getattr(stack, "ble_source", None) if stack is not None else None
+        src_stats = ble_src.stats() if (ble_src is not None and callable(getattr(ble_src, "stats", None))) else None
+        perf["macos_ble"] = {
+            "available": bool(has_native_macos_ble()),
+            "active_source": type(ble_src).__name__ if ble_src is not None else None,
+            "stats": dict(src_stats) if isinstance(src_stats, Mapping) else None,
+        }
+    except Exception as e:
+        perf["macos_ble"] = {"error": type(e).__name__}
     return perf
 
 

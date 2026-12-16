@@ -28,6 +28,14 @@ def is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_presence_model(model: str | None) -> bool:
+    """Return True for occupancy/motion models that should bypass push value dedup."""
+    if not model:
+        return False
+    low = str(model).lower()
+    return ".sensor_occupy." in low or ".sensor_motion." in low or ".motion." in low
+
+
 def coerce_int(value: Any, default: int | None = None) -> int | None:
     """Convert *value* to ``int`` safely, rejecting booleans and non-finite floats."""
     if type(value) is int:

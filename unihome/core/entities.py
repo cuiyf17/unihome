@@ -215,6 +215,7 @@ _CONFIG_PROPS = frozenset({
     "extra-dry",
     "hygiene-plus",
     "intensiv-zone",
+    "start-in-relative",
     "fade-time",
     "sleep-aid-mode",
     "wake-up-mode",
@@ -294,6 +295,9 @@ _DIAGNOSTIC_PROPS = frozenset({
     "bssid",
     "firmware-version",
     "mcu-version",
+    "connectivity",
+    "remote-control-active",
+    "remote-start-allowed",
 })
 _DIAGNOSTIC_SUFFIXES = (
     "-life-level",
@@ -478,6 +482,7 @@ _SENSOR_CLASS: dict[str, str] = {
     "rssi": "signal_strength",
     "noise-decibel": "sound_pressure",
     "water-flow": "volume_flow_rate",
+    "program-finish-time": "timestamp",
 }
 
 # value units that must agree with a device class, else the class is dropped
@@ -525,6 +530,8 @@ _BINARY_CLASS: dict[str, str] = {
     "tamper-alarm": "tamper",
     "vibration-state": "vibration",
     "co-status": "carbon_monoxide",
+    "connectivity": "connectivity",
+    "remote-control-active": "running",
 }
 
 _UNIT_MAP = {

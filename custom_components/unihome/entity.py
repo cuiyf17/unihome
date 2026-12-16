@@ -380,10 +380,13 @@ def _promote_useful_vendor_descs(
 
 
 def effective_platform(desc: Any) -> str | None:
-    """Resolve the effective HA platform for *desc*, mapping ``binary_text`` to ``sensor``."""
+    """Resolve the effective HA platform for *desc*, mapping ``binary_text`` to ``sensor`` and ``expose_as_light`` to ``light``."""
     platform = kind_str(desc.platform)
-    if (getattr(desc, "options", None) or {}).get("binary_text") and platform == "binary_sensor":
+    opts = getattr(desc, "options", None) or {}
+    if opts.get("binary_text") and platform == "binary_sensor":
         platform = "sensor"
+    elif opts.get("expose_as_light") and platform == "switch":
+        platform = "light"
     return platform if platform in PLATFORMS else None
 
 
@@ -532,6 +535,13 @@ class UniHomeEntity(Entity):
                 refs = {(int(r.siid), int(r.piid)) for r in props.values() if r is not None}
                 if refs:
                     self._refs, self._sorted_refs = _shared_refs(tuple(sorted(refs)))
+
+    @property
+    def info(self) -> Any:
+        """Return live core ``DeviceInfo`` for this entity without adding a per-instance slot."""
+        hub = getattr(self.rt, "hub", None)
+        fn = getattr(hub, "device", None)
+        return fn(self.did) if callable(fn) else None
 
     # Optimistic write feedback: (siid, piid) -> (value shown, owner token) while
     # a write is in flight. The state shows the new value at once; the write's own result
