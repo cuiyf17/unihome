@@ -361,14 +361,6 @@ async def async_get_config_entry_diagnostics(
             "host": getattr(rw, "host", None) or rw_opt.get("host", ""),
             "data": dict(rw.data) if (rw is not None and isinstance(getattr(rw, "data", None), Mapping)) else None,
         }
-        hl = getattr(rt, "attached_hasslife", None)
-        hl_opt = opts.get("hasslife") if isinstance(opts.get("hasslife"), Mapping) else {}
-        tracked_hl = getattr(hl, "_tracked_entities", None) if hl is not None else None
-        out["hasslife"] = {
-            "enabled": bool(hl_opt.get("enabled", False)),
-            "running": bool(getattr(hl, "running", False)) if hl is not None else False,
-            "tracked_count": len(tracked_hl) if isinstance(tracked_hl, list) else 0,
-        }
     out["performance"] = _performance_telemetry(rt)
     return redact(out)
 

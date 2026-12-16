@@ -618,7 +618,6 @@ class UniHomeRuntime:
         self._sgcc: Any = _SGCC_UNSET
         self._video: Any = _VIDEO_UNSET
         self._router_wan: Any = None
-        self._hasslife: Any = None
         self._post_trim_handle: asyncio.TimerHandle | None = None
         from .core.light_groups import LightGroupManager
 
@@ -748,40 +747,6 @@ class UniHomeRuntime:
                 _LOG.debug("router_wan initial refresh deferred: %s", err)
         return coord
 
-    @property
-    def attached_hasslife(self) -> Any:
-        return getattr(self, "_hasslife", None)
-
-    async def async_sync_hasslife(self) -> None:
-        """Start or stop UniHomeHassLifeBridge according to entry.options['hasslife']."""
-        cur = getattr(self, "_hasslife", None)
-        hl_opt = (getattr(self.entry, "options", None) or {}).get("hasslife")
-        want = (
-            not getattr(self, "_stopped", False)
-            and getattr(self, "hass", None) is not None
-            and isinstance(hl_opt, Mapping)
-            and bool(hl_opt.get("enabled"))
-            and bool(str(hl_opt.get("username") or "").strip())
-            and bool(str(hl_opt.get("password") or ""))
-        )
-        if cur is not None:
-            self._hasslife = None
-            with contextlib.suppress(Exception):
-                await cur.async_stop()
-        if not want:
-            return
-        from .bridges.hasslife import UniHomeHassLifeBridge
-
-        sc = getattr(self, "attached_smartcore", None)
-        switchboard = getattr(sc, "switchboard", None) if sc is not None else None
-        bridge = UniHomeHassLifeBridge.from_options(
-            self.hass,
-            self.entry.options,
-            switchboard=switchboard,
-        )
-        self._hasslife = bridge
-        await bridge.async_start()
-
     def schedule_post_setup_trim(self, delay_s: float = 5.0) -> None:
         """Debounced one-shot trim releasing transient catalog/AST caches after setup."""
         handle = getattr(self, "_post_trim_handle", None)
@@ -887,7 +852,6 @@ class UniHomeRuntime:
     _ai: Any = None
     _smartcore: Any = None
     _router_wan: Any = None
-    _hasslife: Any = None
     _product_names_loaded: bool = False
     _product_names_warming: bool = False
     _product_names_preload_task: asyncio.Task[Any] | None = None
@@ -2435,10 +2399,6 @@ class UniHomeRuntime:
             await _bounded_stop("light group manager", self.light_groups.async_stop)
         if self.attached_video is not None:
             await _bounded_stop("video manager", self.attached_video.async_stop)
-        if self.attached_hasslife is not None:
-            hl = self._hasslife
-            self._hasslife = None
-            await _bounded_stop("hasslife bridge", hl.async_stop)
         if self.attached_router_wan is not None:
             rw = self._router_wan
             self._router_wan = None

@@ -327,9 +327,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             await _ensure_ai_agent(hass, entry, rt)
         if _smartcore_gemini_enabled(options):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
-        hl_opt = options.get("hasslife")
-        if isinstance(hl_opt, Mapping) and hl_opt.get("enabled"):
-            await rt.async_sync_hasslife()
 
         from .bridges import xiaoai as xiaoai_bridge
 
@@ -583,8 +580,6 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
             await sc_mgr.async_apply_options()
         if _smartcore_gemini_enabled(cur_opts):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
-    if cur_opts.get("hasslife") != prev_opts.get("hasslife"):
-        await rt.async_sync_hasslife()
     if cur_opts.get("router_wan") != prev_opts.get("router_wan"):
         rw = getattr(rt, "attached_router_wan", None)
         if rw is not None:

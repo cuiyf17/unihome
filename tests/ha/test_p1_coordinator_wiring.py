@@ -1,4 +1,4 @@
-"""Coordinator wiring tests for P1-4 (expose_as_light), P1-5 (router_wan WS/diag), and P1-6 (hasslife)."""
+"""Coordinator wiring tests for P1-4 (expose_as_light) and P1-5 (router_wan WS/diag)."""
 from __future__ import annotations
 
 import copy
@@ -21,14 +21,11 @@ from unihome.core.entities import EntityDesc, Platform, PropRef  # noqa: E402
 
 def test_p1_defaults_and_ws_registration() -> None:
     assert DEFAULT_OPTIONS["router_wan"]["enabled"] is False
-    assert DEFAULT_OPTIONS["hasslife"]["enabled"] is False
     cmd_names = {getattr(c, "_ws_command", None) or c.__name__ for c in ws_pkg.COMMANDS}
     assert {
         "unihome/migrate_switch_as_x",
         "unihome/router_wan_status",
         "unihome/router_wan_adopt",
-        "unihome/hasslife_test_login",
-        "unihome/hasslife_status",
     }.issubset(cmd_names)
 
 
@@ -76,33 +73,22 @@ async def test_switch_expose_as_light_display_and_rebuild_diff() -> None:
     assert forgotten == [(did, {"switch_2_1": "switch"})]
 
 
-@pytest.mark.asyncio
-async def test_hasslife_stays_dormant_when_disabled_and_diag_redacts() -> None:
+def test_router_wan_stays_dormant_when_disabled_and_diag_redacts() -> None:
     rt = rt_mod.UniHomeRuntime.__new__(rt_mod.UniHomeRuntime)
     rt._stopped = False
     rt.hass = object()
-    rt._hasslife = None
-    rt.entry = SimpleNamespace(options={"hasslife": {"enabled": False, "username": "u", "password": "secret"}})
-
-    await rt.async_sync_hasslife()
-    assert rt.attached_hasslife is None
+    rt._router_wan = None
+    rt.entry = SimpleNamespace(options={"router_wan": {"enabled": False, "host": "192.168.1.1"}})
+    assert rt.attached_router_wan is None
 
     redacted = diagnostics.redact(
         {
             "entry": {
                 "options": {
-                    "hasslife": {
-                        "enabled": False,
-                        "username": "alice",
-                        "password": "my_raw_password",
-                        "password_sha1": "0123456789abcdef",
-                    }
+                    "ai_api_key": "sk-secret-key",
                 }
             },
             "domain": DOMAIN,
         }
     )
-    hl = redacted["entry"]["options"]["hasslife"]
-    assert hl["password"] == diagnostics.REDACTED
-    assert hl["password_sha1"] == diagnostics.REDACTED
-    assert hl["username"] == "alice"
+    assert redacted["entry"]["options"]["ai_api_key"] == diagnostics.REDACTED

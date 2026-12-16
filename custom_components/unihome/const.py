@@ -203,15 +203,6 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     "platforms": {},                            # raw build_stack platform options (plugins)
     "smartcore": {},                            # SmartCore HAP / Matter / Gemini options
     "router_wan": {"enabled": False, "host": "", "scan_interval_s": 30},
-    "hasslife": {
-        "enabled": False,
-        "username": "",
-        "password": "",
-        "host": "server.blear.cn",
-        "port": 4448,
-        "version": "3.8.7",
-        "local_intent": True,
-    },
     # AI control (unihome/ai): off by default; endpoint empty = browse loopback only for one;
     # "allowed" = device ids the user allowed for AI (default none); api_key is a secret.
     "ai": {
@@ -239,10 +230,10 @@ LIVE_KEYS = frozenset({
     "pins", "device_homes", "light_groups", "ha_entity_cards", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
     "ai", "ai_rules", "panel", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
     "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video", "smartcore",
-    "router_wan", "hasslife", "auto_import_xh", "central_hosts",
+    "router_wan", "auto_import_xh", "central_hosts",
 })
 SECRET_SETTING_KEYS = ("ble_bindkeys", "aqara_lan_password", "central_ssh_password", "sgcc_password", "haier_key",
-                       "ai_api_key", "hasslife_password")
+                       "ai_api_key")
 
 LOG_BUFFER = 500
 PUSH_COALESCE_S = 0.25

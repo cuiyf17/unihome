@@ -53,7 +53,6 @@ WS_COMMANDS = {
     "unihome/xiaoai_status", "unihome/xiaoai_speakers", "unihome/xiaoai_settings_set", "unihome/xiaoai_speaker_set",
     "unihome/smartcore_status", "unihome/smartcore_hap_action", "unihome/smartcore_matter_action", "unihome/smartcore_gemini_action",
     "unihome/migrate_switch_as_x", "unihome/router_wan_status", "unihome/router_wan_adopt",
-    "unihome/hasslife_test_login", "unihome/hasslife_status",
 }
 
 
