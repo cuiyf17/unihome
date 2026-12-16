@@ -7,6 +7,26 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-16
+
+### Added
+
+- **Universal HAOS / Container / Native System Optimizer**:
+  - Added lazy-loaded [ecosystems/system_optimizer.py](custom_components/unihome/ecosystems/system_optimizer.py), [ws/optimizer.py](custom_components/unihome/ws/optimizer.py), `unihome.optimize_memory` service, and a System Diagnostics & HAOS Slimming console tab inside the Migration view.
+  - Auto-detects runtime environment & OS memory allocator (`libjemalloc.so.2` `mallctl arena.4096.purge/decay` on HAOS Alpine, `malloc_trim(0)` on glibc, `malloc_zone_pressure_relief` on macOS) and runs periodic trims via zero-coroutine `asyncio.TimerHandle`.
+  - Audits redundant/idle/protected integrations (preserving anything referenced in YAML, Lovelace `/hacsfiles/`, or Assist pipelines), detects ignored `esphome` mDNS `aioesphomeapi` drag, and safely purges orphaned `deleted_entities` / `deleted_devices` registry entries.
+- **SGCC / CSG Yesterday Electricity Cost (`#111`)**: Added `last_day_cost` sensor (`sgcc_last_day_cost`) and energy view chip using CSG daily actual `charge` when present or calibrated ladder tariff estimates (`last_day_cost_estimated`).
+
+### Fixed & Improved
+
+- **Xiaomi Gateway Virtual-Service Entities (`#115`)**: Allowed `virtual-service` events and actions on gateway devices (`xiaomi.gateway.*` / `urn=gateway`, e.g., `xiaomi.gateway.hub1`) while keeping `generic_prop` and router noise filtered.
+- **Rust Convergence (`smarthome-core@0479a34`) & PyO3 Efficiency**:
+  - Wired 4-level `RouteLatencyTable`, raw-byte `PropDiffCache`, `TuyaStreamCodec`, SM4-ECB (`energy-core`), `MeshRuntimeCore` persistent MAC tracking, zero-JSON `OmniSwitchboard` with non-blocking Unix `wakeup_fd`, and full-roster `sync_from_switchboard` across SmartCore HAP & Matter bridges.
+  - Kept Matter CASE session resumption tickets purely in memory and offloaded `FabricTable::save` via `spawn_blocking` to eliminate flash wear.
+- **Memory, Flash Wear & Stability**:
+  - Full `__slots__`, shared `_EMPTY_REFS` / `_unrecorded_attributes` union, numeric `MEASUREMENT` coalescing, skipped in-memory retention of disabled `EntityDesc`s, lazy-loaded WebSocket commands, `_io.py` & `.storage` dirty-write guards, and disabled vendor aux auto-promotion.
+  - Fixed `CloudHttpTransport` / `OAuthClient.close_session()` shielded teardown (preventing `aiohttp 3.14` resolver FD leaks on mid-stop cancellation), `ZhongHongClient` concurrent `cancel_tasks`, `SharedProxyAdapter` GATT notify wiring & reconnect generation guards, `_HubStateView` tuple-key compatibility, `StillImageCache` dynamic budget, `EspHomeHaBridge.build_device_info` metadata invalidation, and frontend Logs/QR/WebRTC/Energy lifecycle bugs.
+
 ## [0.6.1] - 2026-12-16
 
 ### Added
