@@ -17,6 +17,13 @@
           "code_or_url": "Código de verificação ou URL de redirecionamento"
         }
       },
+      "reauth_oauth": {
+        "title": "Entrar na Xiaomi novamente",
+        "description": "A nuvem da Xiaomi recusou o login salvo. Abra {url} para entrar na Xiaomi, cole abaixo o código de verificação ou a URL de redirecionamento e clique em Enviar. Enquanto isso, os dispositivos locais continuam funcionando.",
+        "data": {
+          "code_or_url": "Código de verificação ou URL de redirecionamento"
+        }
+      },
       "cloud_qr": {
         "title": "Entrar com o Mi Home",
         "description": "Escaneie este código com o app Mi Home, confirme no app e clique em Enviar.\n\n![Código QR]({qr})\n\nSem câmera por perto? Abra {url} no celular com o Mi Home ou marque «Entrar depois pelo painel».",

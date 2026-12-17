@@ -1579,6 +1579,9 @@ class LightGroupManager:
         self._hidden_store_dirty: bool = False
         self._latest_wanted_hidden: set[str] = set()
         self._hidden_store: Any = None
+        self._hidden_store_retry_handle: Any = None
+        self._hidden_store_retry_attempts: int = 0
+        self._stopped: bool = False
 
     def config(self) -> dict[str, dict[str, Any]]:
         return normalize_light_groups(self.runtime.option("light_groups"))
@@ -1599,7 +1602,16 @@ class LightGroupManager:
             return
         self.apply_options()
 
+    def _cancel_hidden_store_retry(self) -> None:
+        handle, self._hidden_store_retry_handle = self._hidden_store_retry_handle, None
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                handle.cancel()
+
     async def async_stop(self) -> None:
+        self._stopped = True
+        self._cancel_hidden_store_retry()
+        self._hidden_store_retry_attempts = 0
         for ent in self._entities.values():
             ent.mark_disabled()
         self._entities.clear()
@@ -1811,15 +1823,47 @@ class LightGroupManager:
             return None
         return self._hidden_store
 
+    def _schedule_hidden_store_retry(self, *, entry_id: str, delay_s: float) -> None:
+        self._cancel_hidden_store_retry()
+        if self.hass is None or getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False):
+            return
+        loop = getattr(self.hass, "loop", None)
+        if loop is None:
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+        if loop is None or not callable(getattr(loop, "call_later", None)):
+            return
+
+        def _retry() -> None:
+            self._hidden_store_retry_handle = None
+            if self.hass is None or getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False):
+                return
+            self._schedule_hidden_store_sync(
+                entry_id=entry_id,
+                wanted_hidden=self._latest_wanted_hidden,
+                changed=False,
+                _from_retry=True,
+            )
+
+        with contextlib.suppress(Exception):
+            self._hidden_store_retry_handle = loop.call_later(delay_s, _retry)
+
     def _schedule_hidden_store_sync(
-        self, *, entry_id: str, wanted_hidden: set[str], changed: bool
+        self, *, entry_id: str, wanted_hidden: set[str], changed: bool, _from_retry: bool = False
     ) -> None:
-        if self.hass is None or getattr(self.runtime, "_stopped", False):
+        if self.hass is None or getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False):
+            self._cancel_hidden_store_retry()
             return
         self._latest_wanted_hidden = set(wanted_hidden)
         if changed:
             self._hidden_store_dirty = True
+            self._hidden_store_retry_attempts = 0
+            self._cancel_hidden_store_retry()
         if self._hidden_store_loaded and not changed and not self._hidden_store_dirty:
+            return
+        if not changed and not _from_retry and (
+            self._hidden_store_retry_handle is not None or self._hidden_store_retry_attempts >= 5
+        ):
             return
         spawn = getattr(self.hass, "async_create_task", None)
         if not callable(spawn):
@@ -1831,6 +1875,7 @@ class LightGroupManager:
             lock = getattr(self, "_hidden_store_lock", None)
             if lock is None:
                 lock = self._hidden_store_lock = asyncio.Lock()
+            save_failed = False
             try:
                 async with lock:
                     st = self._get_hidden_store(entry_id)
@@ -1844,7 +1889,7 @@ class LightGroupManager:
                         if isinstance(raw, Mapping) and isinstance(raw.get("hidden"), (list, tuple)):
                             persisted = {str(e).strip().lower() for e in raw["hidden"] if e}
                             orphan = persisted - self._latest_wanted_hidden
-                            if orphan and not getattr(self.runtime, "_stopped", False):
+                            if orphan and not getattr(self.runtime, "_stopped", False) and not getattr(self, "_stopped", False):
                                 with contextlib.suppress(Exception):
                                     from homeassistant.helpers import entity_registry as er
 
@@ -1863,25 +1908,40 @@ class LightGroupManager:
                                             if cur_hidden == int_hider or str(cur_hidden) == str(int_hider):
                                                 upd_ent(eid, hidden_by=None)
                         self._hidden_store_dirty = True
-                    while self._hidden_store_dirty and not getattr(self.runtime, "_stopped", False):
+                    while (
+                        self._hidden_store_dirty
+                        and not getattr(self.runtime, "_stopped", False)
+                        and not getattr(self, "_stopped", False)
+                    ):
                         self._hidden_store_dirty = False
                         cur_list = sorted(self._managed_hidden_eids)
                         try:
                             await st.async_save({"hidden": cur_list})
                         except Exception:
                             self._hidden_store_dirty = True
+                            save_failed = True
                             break
+                        self._hidden_store_retry_attempts = 0
+                        self._cancel_hidden_store_retry()
             finally:
                 self._hidden_store_task = None
-                if (
-                    self._hidden_store_dirty
-                    and not getattr(self.runtime, "_stopped", False)
-                    and callable(getattr(self.hass, "async_create_task", None))
-                ):
-                    with contextlib.suppress(Exception):
-                        t2 = self.hass.async_create_task(_sync_store())
-                        if isinstance(t2, asyncio.Task):
-                            self._hidden_store_task = t2
+                stopped = bool(getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False))
+                if stopped:
+                    self._cancel_hidden_store_retry()
+                elif self._hidden_store_dirty:
+                    if save_failed:
+                        attempt = self._hidden_store_retry_attempts + 1
+                        if attempt <= 5:
+                            self._hidden_store_retry_attempts = attempt
+                            self._schedule_hidden_store_retry(
+                                entry_id=entry_id,
+                                delay_s=min(60.0, 2.0 ** attempt),
+                            )
+                    elif callable(getattr(self.hass, "async_create_task", None)):
+                        with contextlib.suppress(Exception):
+                            t2 = self.hass.async_create_task(_sync_store())
+                            if isinstance(t2, asyncio.Task):
+                                self._hidden_store_task = t2
 
         with contextlib.suppress(Exception):
             t = spawn(_sync_store())

@@ -743,8 +743,8 @@ async def ws_device_extended_detail(hass: HomeAssistant, connection: Any, msg: d
         dev_fn = getattr(hub, "device", None)
         if callable(dev_fn):
             info = dev_fn(did)
-        elif isinstance(getattr(hub, "devices", None), dict):
-            info = hub.devices.get(did)
+        elif isinstance(hub_devs := getattr(hub, "devices", None), dict):
+            info = hub_devs.get(did)
         if info is None:
             stack_devs = getattr(getattr(rt, "stack", None), "devices", None)
             if isinstance(stack_devs, dict):

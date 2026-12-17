@@ -17,6 +17,13 @@
           "code_or_url": "Doğrulama kodu veya yönlendirme URL'si"
         }
       },
+      "reauth_oauth": {
+        "title": "Xiaomi'ye yeniden giriş yapın",
+        "description": "Xiaomi bulutu kayıtlı oturumu reddetti. Xiaomi ile giriş yapmak için {url} adresini açın, doğrulama kodunu veya yönlendirme URL'sini aşağıya yapıştırıp Gönder'e basın. Bu sırada yerel cihazlar çalışmaya devam eder.",
+        "data": {
+          "code_or_url": "Doğrulama kodu veya yönlendirme URL'si"
+        }
+      },
       "cloud_qr": {
         "title": "Mi Home ile giriş yapın",
         "description": "Bu kodu Mi Home uygulamasıyla tarayın, uygulamada onaylayın ve Gönder'e basın.\n\n![QR kodu]({qr})\n\nKamera yok mu? Mi Home yüklü telefonda {url} adresini açın veya «Panelden daha sonra giriş yap» kutusunu işaretleyin.",

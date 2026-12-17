@@ -1432,7 +1432,11 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
             res = await upgrade_esphome_core()
             await rt.esphome_bridge.async_refresh_versions(force=True)
             if not res.get("ok"):
-                connection.send_error(msg["id"], "upgrade_failed", str(res.get("error") or "upgrade failed"))
+                connection.send_error(
+                    msg["id"],
+                    "upgrade_failed",
+                    scrub(str(res.get("error") or "upgrade failed"))[:200],
+                )
                 return
             payload = await _ecosystems_payload(hass, rt)
         except Exception as err:

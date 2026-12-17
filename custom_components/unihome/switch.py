@@ -4,8 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from homeassistant.components import switch as ha_switch
-from homeassistant.components.switch import SwitchEntity
+from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.const import STATE_ON, EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -22,10 +21,9 @@ class UniHomeSwitch(UniHomeEntity, RestoreEntity, SwitchEntity):
         super().__init__(rt, info, desc, use_device_name)
         self._restored: bool | None = None
         self._role = "on" if self.has("on") else "value"
-        dc_cls = getattr(ha_switch, "SwitchDeviceClass", None)
         raw_dc = getattr(desc, "device_class", None) or self.desc_opts.get("device_class")
-        if dc_cls is not None and raw_dc:
-            self._attr_device_class = coerce_device_class(dc_cls, raw_dc)
+        if raw_dc:
+            self._attr_device_class = coerce_device_class(SwitchDeviceClass, raw_dc)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()

@@ -8,6 +8,7 @@ import time
 from typing import Any, ClassVar
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor.const import DEVICE_CLASS_UNITS as _HA_DC_UNITS
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -18,14 +19,9 @@ from unihome.core.values import safe_bool
 from ._platform_helpers import make_platform_setup
 from .entity import _PUSH_KINDS, UniHomeEntity, binary_invert_flag, coerce_device_class
 
-try:
-    from homeassistant.components.sensor.const import DEVICE_CLASS_UNITS as _HA_DC_UNITS
-except ImportError:
-    _HA_DC_UNITS = {}
-
 _HA_DC_UNIT_STRS: dict[Any, frozenset[str | None]] = {
     dc: frozenset(str(x) if x is not None else None for x in units)
-    for dc, units in (_HA_DC_UNITS or {}).items()
+    for dc, units in _HA_DC_UNITS.items()
 }
 
 _MISSING = object()

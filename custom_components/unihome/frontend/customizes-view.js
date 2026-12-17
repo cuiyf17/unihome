@@ -146,7 +146,7 @@ const asCsv = (v) => (Array.isArray(v) ? v.join(", ") : v ? String(v) : "");
 function renderRow(m, s, esc, selModel, isZh) {
   const title = m.name ? `${esc(m.name)}${m.count ? ` <span class="muted num">×${esc(m.count)}</span>` : ""}` : `<code>${esc(m.model)}</code>`;
   const rawSpecUrl = String(m.spec_url || "").trim();
-  const safeSpecUrl = /^https:\/\//i.test(rawSpecUrl) ? rawSpecUrl : "";
+  const safeSpecUrl = /^https:\/\/home\.miot-spec\.com\//i.test(rawSpecUrl) ? rawSpecUrl : "";
   const spec = safeSpecUrl
     ? `<a class="speclnk" href="${esc(safeSpecUrl)}" target="_blank" rel="noopener noreferrer"><code>${esc(m.model)}</code> · ${esc(s.spec)}</a>`
     : `<code>${esc(m.model)}</code>`;

@@ -17,6 +17,13 @@
           "code_or_url": "Bestätigungscode oder Weiterleitungs-URL"
         }
       },
+      "reauth_oauth": {
+        "title": "Erneut bei Xiaomi anmelden",
+        "description": "Die Xiaomi-Cloud hat die gespeicherte Anmeldung abgelehnt. Öffnen Sie {url}, melden Sie sich bei Xiaomi an, fügen Sie unten den Bestätigungscode oder die Weiterleitungs-URL ein und klicken Sie auf Absenden. Lokale Geräte funktionieren weiterhin.",
+        "data": {
+          "code_or_url": "Bestätigungscode oder Weiterleitungs-URL"
+        }
+      },
       "cloud_qr": {
         "title": "Mit Mi Home anmelden",
         "description": "Scannen Sie diesen Code mit der Mi Home-App, bestätigen Sie in der App und klicken Sie auf Absenden.\n\n![QR-Code]({qr})\n\nKeine Kamera zur Hand? Öffnen Sie {url} auf dem Smartphone mit der Mi Home-App, oder aktivieren Sie „Später im Panel anmelden“.",

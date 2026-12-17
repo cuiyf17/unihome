@@ -123,23 +123,33 @@ class SmartCoreHapManager:
         "_bridged_eids",
         "_bridge_meta",
         "_config",
+        "_last_pairing_gen",
         "_last_saved_json",
         "_mdns_handle",
+        "_poll_handle",
+        "_poll_task",
         "_running",
         "_server",
+        "_state_persist_path",
         "_store",
         "_trimmed_import_state",
         "hass",
         "omni",
     )
 
-    def __init__(self, hass: HomeAssistant, omni: Any) -> None:
+    def __init__(self, hass: HomeAssistant | None, omni: Any) -> None:
         self.hass = hass
         self.omni = omni
-        self._store: Store[dict[str, Any]] = Store(hass, _STORE_VERSION, _STORE_KEY, private=True)
+        self._store: Store[dict[str, Any]] | None = (
+            Store(hass, _STORE_VERSION, _STORE_KEY, private=True) if hass is not None else None
+        )
         self._config: dict[str, Any] = {}
         self._server: Any = None
         self._mdns_handle: Any = None
+        self._poll_handle: asyncio.TimerHandle | None = None
+        self._poll_task: asyncio.Task[Any] | None = None
+        self._state_persist_path: Path | None = None
+        self._last_pairing_gen: int = 0
         self._running = False
         self._bridged_eids: frozenset[str] | None = None
         self._bridge_meta: dict[str, Any] = {}
@@ -148,6 +158,11 @@ class SmartCoreHapManager:
 
     async def _async_load_store(self, *, need_import_state: bool = False) -> dict[str, Any]:
         if self._config and not (need_import_state and self._trimmed_import_state):
+            return self._config
+        if self._store is None:
+            self._config = {"enabled": False, "bridges": {}, "backups": {}}
+            self._last_saved_json = None
+            self._trimmed_import_state = False
             return self._config
         loaded = await self._store.async_load()
         if isinstance(loaded, dict):
@@ -167,6 +182,8 @@ class SmartCoreHapManager:
         self._bridge_meta.pop("setup_qr_svg", None)
 
     async def _async_save_store(self) -> None:
+        if self._store is None:
+            return
         to_save = self._config
         if self._trimmed_import_state and isinstance(self._config.get("active"), Mapping):
             disk = await self._store.async_load()
@@ -463,7 +480,7 @@ class SmartCoreHapManager:
             "config_version": 1,
             "import_state": None,
         }
-        res = await self.async_start(cfg)
+        res = await self.async_start(cfg, _fresh_bridge=True)
         if res.get("ok"):
             self._config["enabled"] = True
             self._config["active"] = cfg
@@ -512,6 +529,148 @@ class SmartCoreHapManager:
         await run_blocking(self.hass, srv.update_devices_json, _json_dumps(snaps, allow_nan=False, ensure_ascii=False))
         return len(snaps)
 
+    def _resolve_state_persist_path(self, config: Mapping[str, Any]) -> Path | None:
+        hass = self.hass
+        if hass is None:
+            return None
+        cfg_obj = getattr(hass, "config", None)
+        if cfg_obj is None:
+            return None
+        raw_dir = getattr(cfg_obj, "config_dir", None)
+        if isinstance(raw_dir, str) and raw_dir.strip() == "/nonexistent-ha-config":
+            return None
+        tid = str(config.get("takeover_entry_id") or "").strip()
+        if tid:
+            safe_tid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in tid)
+            filename = f"unihome.smartcore_hap_state.{safe_tid}.json"
+        else:
+            filename = "unihome.smartcore_hap_state.json"
+        path_fn = getattr(cfg_obj, "path", None)
+        if callable(path_fn):
+            with suppress(Exception):
+                raw_path = path_fn(".storage", filename)
+                if isinstance(raw_path, (str, Path)):
+                    s = str(raw_path).strip()
+                    if s and not s.startswith("/nonexistent-ha-config"):
+                        return Path(s).expanduser()
+        if isinstance(raw_dir, (str, Path)) and str(raw_dir).strip():
+            return Path(raw_dir).expanduser() / ".storage" / filename
+        return None
+
+    async def _async_persist_dirty_state(self, srv: Any) -> bool:
+        persisted = False
+        persist_path = self._state_persist_path
+        if persist_path is not None and hasattr(srv, "set_state_persist_path"):
+            with suppress(Exception):
+                await run_blocking(self.hass, srv.set_state_persist_path, str(persist_path))
+                persisted = True
+        cur_pgen = (
+            int(srv.pairing_generation())
+            if callable(getattr(srv, "pairing_generation", None))
+            else self._last_pairing_gen
+        )
+        pairing_changed = cur_pgen != self._last_pairing_gen
+        need_export = (persist_path is not None and not persisted) or (
+            isinstance(self._config.get("active"), dict)
+            and (persist_path is None or pairing_changed)
+        )
+        if need_export and callable(getattr(srv, "export_state_json", None)):
+            raw = ""
+            with suppress(Exception):
+                raw = await run_blocking(self.hass, srv.export_state_json)
+            if raw:
+                exported = _json_loads(raw)
+                if isinstance(exported, dict):
+                    if persist_path is not None and not persisted:
+                        with suppress(Exception):
+                            await run_blocking(
+                                self.hass, atomic_write_json, persist_path, exported, mode=0o600
+                            )
+                            persisted = True
+                    if isinstance(self._config.get("active"), dict) and (
+                        persist_path is None or pairing_changed
+                    ):
+                        self._config["active"]["import_state"] = exported
+                        self._trimmed_import_state = False
+                        await self._async_save_store()
+                        self._release_heavy_ram()
+                        persisted = True
+        self._last_pairing_gen = cur_pgen
+        return persisted
+
+    async def async_poll_state_changes(self) -> dict[str, bool]:
+        """Check native HAP server dirty flags, persist state, and refresh mDNS TXT ``sf``/``c#``."""
+        srv = self._server
+        if srv is None or not self._running:
+            return {
+                "state_dirty": False,
+                "mdns_dirty": False,
+                "persisted": False,
+                "mdns_updated": False,
+            }
+        take_state = getattr(srv, "take_state_dirty", None)
+        take_mdns = getattr(srv, "take_mdns_dirty", None)
+        state_dirty = bool(take_state()) if callable(take_state) else False
+        mdns_dirty = bool(take_mdns()) if callable(take_mdns) else False
+        persisted = False
+        mdns_updated = False
+        if state_dirty:
+            persisted = await self._async_persist_dirty_state(srv)
+        if mdns_dirty and self._server is srv and self._running:
+            await self._async_advertise_mdns(srv, int(self._bridge_meta.get("port") or 0))
+            mdns_updated = True
+        return {
+            "state_dirty": state_dirty,
+            "mdns_dirty": mdns_dirty,
+            "persisted": persisted,
+            "mdns_updated": mdns_updated,
+        }
+
+    def _schedule_state_poll(self) -> None:
+        if self._poll_handle is not None or not self._running or self._server is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if loop.is_closed():
+            return
+        self._poll_handle = loop.call_later(2.0, self._on_state_poll_timer)
+
+    def _on_state_poll_timer(self) -> None:
+        self._poll_handle = None
+        if not self._running or self._server is None:
+            return
+        if self._poll_task is not None and not self._poll_task.done():
+            self._schedule_state_poll()
+            return
+        coro = self._async_state_poll_tick()
+        create_t = getattr(self.hass, "async_create_task", None) if self.hass is not None else None
+        if callable(create_t):
+            self._poll_task = create_t(coro)
+        else:
+            self._poll_task = asyncio.create_task(coro)
+
+    async def _async_state_poll_tick(self) -> None:
+        try:
+            await self.async_poll_state_changes()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOG.debug("SmartCore HAP state poll failed", exc_info=True)
+        finally:
+            self._poll_task = None
+            if self._running and self._server is not None:
+                self._schedule_state_poll()
+
+    def _cancel_state_poll(self) -> None:
+        if self._poll_handle is not None:
+            self._poll_handle.cancel()
+            self._poll_handle = None
+        if self._poll_task is not None and not self._poll_task.done():
+            self._poll_task.cancel()
+        self._poll_task = None
+
     async def async_refresh_devices(
         self,
         *,
@@ -526,7 +685,13 @@ class SmartCoreHapManager:
         flt = active.get("filter") if isinstance(active, Mapping) else None
         count = await self._async_sync_srv_devices(srv, flt, snapshots)
         new_cv = srv.metrics().get("config_version")
-        if new_cv != prev_cv and self._server is srv and self._running:
+        poll_res = await self.async_poll_state_changes()
+        if (
+            new_cv != prev_cv
+            and not poll_res.get("mdns_updated")
+            and self._server is srv
+            and self._running
+        ):
             await self._async_advertise_mdns(srv, int(self._bridge_meta.get("port") or 0))
         return count
 
@@ -570,20 +735,37 @@ class SmartCoreHapManager:
         config: Mapping[str, Any],
         *,
         snapshots: list[dict[str, Any]] | None = None,
+        _fresh_bridge: bool = False,
     ) -> dict[str, Any]:
         await self.async_stop()
         effective_cfg = dict(config)
+        persist_path = self._resolve_state_persist_path(effective_cfg)
         if effective_cfg.get("takeover_entry_id") and effective_cfg.get("import_state") is None:
             await self._async_load_store(need_import_state=True)
             disk_active = self._config.get("active")
             if isinstance(disk_active, Mapping) and disk_active.get("import_state") is not None:
                 effective_cfg["import_state"] = disk_active["import_state"]
+        if effective_cfg.get("import_state") is None and not _fresh_bridge and persist_path is not None:
+            disk_state = await run_blocking(self.hass, read_json_file, persist_path, dict_only=True)
+            if isinstance(disk_state, dict) and disk_state.get("private_key_hex"):
+                exp_mac = str(effective_cfg.get("mac") or "").strip().lower()
+                disk_mac = str(disk_state.get("mac") or "").strip().lower()
+                if not exp_mac or not disk_mac or exp_mac == disk_mac:
+                    effective_cfg["import_state"] = disk_state
         nat = self.omni._native or get_native_core()
         self.omni.ensure_active()
         srv = await run_blocking(self.hass, nat.HapBridgeServer, _json_dumps(effective_cfg, ensure_ascii=False), self.omni.switchboard)
+        if persist_path is not None and callable(getattr(srv, "set_state_persist_path", None)):
+            await run_blocking(self.hass, srv.set_state_persist_path, str(persist_path))
         await self._async_sync_srv_devices(srv, effective_cfg.get("filter"), snapshots)
         bound_port = await run_blocking(self.hass, srv.start)
         self._server = srv
+        self._state_persist_path = persist_path
+        self._last_pairing_gen = (
+            int(srv.pairing_generation())
+            if callable(getattr(srv, "pairing_generation", None))
+            else 0
+        )
         self._running = True
         self.omni.recompute_tracked_entities()
         self._bridge_meta = {
@@ -595,6 +777,11 @@ class SmartCoreHapManager:
         }
         self._release_heavy_ram()
         await self._async_advertise_mdns(srv, bound_port)
+        if callable(getattr(srv, "take_state_dirty", None)):
+            srv.take_state_dirty()
+        if callable(getattr(srv, "take_mdns_dirty", None)):
+            srv.take_mdns_dirty()
+        self._schedule_state_poll()
         return {"ok": True, "port": bound_port, **self.status()}
 
     async def _async_advertise_mdns(self, srv: Any, port: int) -> None:
@@ -629,6 +816,10 @@ class SmartCoreHapManager:
         await self.async_stop()
 
     async def async_stop(self) -> None:
+        self._cancel_state_poll()
+        if self._server is not None and self._running:
+            with suppress(Exception):
+                await self.async_poll_state_changes()
         if self._mdns_handle is not None:
             azc, info = self._mdns_handle
             self._mdns_handle = None
@@ -639,6 +830,8 @@ class SmartCoreHapManager:
             with suppress(Exception):
                 await run_blocking(self.hass, srv.stop)
         self._running = False
+        self._state_persist_path = None
+        self._last_pairing_gen = 0
         self._bridged_eids = None
         self.omni.recompute_tracked_entities()
 

@@ -17,6 +17,13 @@
           "code_or_url": "Verificatiecode of doorverwijs-URL"
         }
       },
+      "reauth_oauth": {
+        "title": "Opnieuw inloggen bij Xiaomi",
+        "description": "De Xiaomi-cloud heeft de opgeslagen aanmelding geweigerd. Open {url} om bij Xiaomi in te loggen, plak hieronder de verificatiecode of doorverwijs-URL en klik op Verzenden. Lokale apparaten blijven ondertussen werken.",
+        "data": {
+          "code_or_url": "Verificatiecode of doorverwijs-URL"
+        }
+      },
       "cloud_qr": {
         "title": "Inloggen met Mi Home",
         "description": "Scan deze code met de Mi Home-app, bevestig in de app en klik op Verzenden.\n\n![QR-code]({qr})\n\nGeen camera bij de hand? Open {url} op de telefoon met Mi Home, of vink „Later inloggen via het paneel” aan.",

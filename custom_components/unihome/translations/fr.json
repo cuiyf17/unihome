@@ -17,6 +17,13 @@
           "code_or_url": "Code de vérification ou URL de redirection"
         }
       },
+      "reauth_oauth": {
+        "title": "Se reconnecter à Xiaomi",
+        "description": "Le cloud Xiaomi a refusé la session enregistrée. Ouvrez {url} pour vous connecter à Xiaomi, collez le code de vérification ou l'URL de redirection ci-dessous puis cliquez sur Valider. Les appareils locaux continuent de fonctionner entre-temps.",
+        "data": {
+          "code_or_url": "Code de vérification ou URL de redirection"
+        }
+      },
       "cloud_qr": {
         "title": "Se connecter avec Mi Home",
         "description": "Scannez ce code avec l'application Mi Home, confirmez dans l'application puis cliquez sur Valider.\n\n![Code QR]({qr})\n\nPas d'appareil photo ? Ouvrez {url} sur le téléphone équipé de Mi Home, ou cochez « Se connecter plus tard depuis le panneau ».",

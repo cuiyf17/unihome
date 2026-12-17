@@ -4,16 +4,13 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from homeassistant.components import number as ha_number
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 
 from unihome.core.customizes.converters import apply_value_ratio, invert_value_ratio
 from unihome.core.values import safe_float
 
 from ._platform_helpers import make_platform_setup
 from .entity import UniHomeEntity, coerce_device_class
-
-NumberDeviceClass = getattr(ha_number, "NumberDeviceClass", None)
 
 
 class UniHomeNumber(UniHomeEntity, NumberEntity):
@@ -28,8 +25,7 @@ class UniHomeNumber(UniHomeEntity, NumberEntity):
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
         o = self.desc_opts
-        if NumberDeviceClass is not None:
-            self._attr_device_class = coerce_device_class(NumberDeviceClass, desc.device_class)
+        self._attr_device_class = coerce_device_class(NumberDeviceClass, desc.device_class)
         raw_prec = o.get("precision")
         self._precision = (
             raw_prec

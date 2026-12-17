@@ -4,12 +4,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from homeassistant.components import light as ha_light
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_EFFECT,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     ColorMode,
     LightEntity,
     LightEntityFeature,
@@ -220,10 +220,9 @@ class UniHomeLight(UniHomeEntity, RestoreEntity, LightEntity):
     def _transition_value(self, kwargs: Mapping[str, Any]) -> Any | None:
         if not self.has("transition"):
             return None
-        attr_t = getattr(ha_light, "ATTR_TRANSITION", "transition")
-        if attr_t not in kwargs:
+        if ATTR_TRANSITION not in kwargs:
             return None
-        tf = safe_float(kwargs[attr_t])
+        tf = safe_float(kwargs[ATTR_TRANSITION])
         if tf is None or tf < 0:
             return None
         prop = self.role_prop("transition")

@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant
 
 from .._util import update_entry_options
 from ..const import CONF_MODE, DOMAIN, MODE_CLOUD
-from ..core.redact import resolve_masked_secret
+from ..core.redact import resolve_masked_secret, scrub
 
 _resolve_masked_secret = resolve_masked_secret
 
@@ -291,7 +291,7 @@ async def _answer(
     except Exception as err:
         for etype, code in errors:
             if isinstance(err, etype):
-                connection.send_error(msg["id"], code or err.code, str(err))
+                connection.send_error(msg["id"], code or err.code, scrub(str(err))[:200])
                 return
         if not catch_all:
             raise

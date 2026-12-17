@@ -17,6 +17,13 @@
           "code_or_url": "Codice di verifica o URL di reindirizzamento"
         }
       },
+      "reauth_oauth": {
+        "title": "Accedi di nuovo a Xiaomi",
+        "description": "Il cloud Xiaomi ha rifiutato l'accesso salvato. Apri {url} per accedere a Xiaomi, incolla qui sotto il codice di verifica o l'URL di reindirizzamento e premi Invia. Nel frattempo i dispositivi locali continuano a funzionare.",
+        "data": {
+          "code_or_url": "Codice di verifica o URL di reindirizzamento"
+        }
+      },
       "cloud_qr": {
         "title": "Accedi con Mi Home",
         "description": "Scansiona questo codice con l'app Mi Home, conferma nell'app e premi Invia.\n\n![Codice QR]({qr})\n\nNiente fotocamera? Apri {url} sul telefono con Mi Home, oppure seleziona «Accedi più tardi dal pannello».",

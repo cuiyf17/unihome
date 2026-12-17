@@ -17,6 +17,13 @@
           "code_or_url": "Código de verificación o URL de redirección"
         }
       },
+      "reauth_oauth": {
+        "title": "Iniciar sesión de nuevo en Xiaomi",
+        "description": "La nube de Xiaomi rechazó la sesión guardada. Abre {url} para iniciar sesión en Xiaomi, pega abajo el código de verificación o la URL de redirección y pulsa Enviar. Los dispositivos locales siguen funcionando mientras tanto.",
+        "data": {
+          "code_or_url": "Código de verificación o URL de redirección"
+        }
+      },
       "cloud_qr": {
         "title": "Iniciar sesión con Mi Home",
         "description": "Escanea este código con la app Mi Home, confirma en la app y pulsa Enviar.\n\n![Código QR]({qr})\n\n¿No tienes cámara a mano? Abre {url} en el teléfono con Mi Home, o marca «Iniciar sesión más tarde desde el panel».",

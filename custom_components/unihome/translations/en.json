@@ -17,6 +17,13 @@
           "code_or_url": "Verification code or redirect URL"
         }
       },
+      "reauth_oauth": {
+        "title": "Sign in to Xiaomi again",
+        "description": "The Xiaomi cloud rejected the saved login. Open {url} to sign in with Xiaomi, then paste the verification code or redirect URL below and press Submit. Local devices keep working meanwhile.",
+        "data": {
+          "code_or_url": "Verification code or redirect URL"
+        }
+      },
       "cloud_qr": {
         "title": "Sign in with Mi Home",
         "description": "Scan this code with the Mi Home app, confirm in the app, then press Submit.\n\n![QR code]({qr})\n\nNo camera at hand? Open {url} on the phone that has Mi Home. Or tick \"Sign in later\" and log in from the UniHome panel.",

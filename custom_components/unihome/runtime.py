@@ -3385,16 +3385,23 @@ class UniHomeRuntime:
 
     def apply_ble_discovery_options(self) -> None:
         """Apply live BLE unknown-device adoption settings and wire auto-discovery callback."""
+        auto_discover = bool(self.option("ble_auto_discover_join", True))
         ble = getattr(getattr(self, "stack", None), "ble", None)
-        if ble is None:
-            return
-        raw_opts = getattr(getattr(self, "entry", None), "options", {}) or {}
-        ble_settings = getattr(ble, "settings", None)
-        if ble_settings is not None and "ble_accept_unknown_plain" not in raw_opts:
-            raw_ble = raw_opts.get("ble")
-            if not isinstance(raw_ble, Mapping) or "accept_unknown_plain" not in raw_ble:
-                ble_settings.accept_unknown_plain = bool(self.option("ble_auto_discover_join", True))
-        ble.on_unknown_device = self._on_unknown_ble_device
+        allow_discovery = auto_discover
+        if ble is not None:
+            raw_opts = getattr(getattr(self, "entry", None), "options", {}) or {}
+            ble_settings = getattr(ble, "settings", None)
+            if ble_settings is not None and "ble_accept_unknown_plain" not in raw_opts:
+                raw_ble = raw_opts.get("ble")
+                if not isinstance(raw_ble, Mapping) or "accept_unknown_plain" not in raw_ble:
+                    ble_settings.accept_unknown_plain = auto_discover
+            ble.on_unknown_device = self._on_unknown_ble_device
+            if ble_settings is not None:
+                allow_discovery = bool(auto_discover or getattr(ble_settings, "accept_unknown_plain", False))
+        with contextlib.suppress(Exception):
+            from unihome.net.io_hub import set_allow_discovery_ads
+
+            set_allow_discovery_ads(allow_discovery)
 
     def _on_router_ble_adv(self, adv: Any, proxy_key: str) -> None:
         if getattr(self, "_stopped", False):
@@ -4788,7 +4795,8 @@ class UniHomeRuntime:
             info = dev_fn(did) if callable(dev_fn) else None
             sources_view = getattr(self.hub, "sources_view", None)
             get_sources = sources_view if callable(sources_view) else getattr(self.hub, "sources", None)
-            srcs = get_sources(did) if callable(get_sources) else ()
+            raw_srcs = get_sources(did) if callable(get_sources) else ()
+            srcs: Iterable[Any] = raw_srcs if isinstance(raw_srcs, Iterable) else ()
             if not (
                 _sleepy_wifi_cloud_pollable(info, srcs)
                 and self._sleepy_cloud_http_available(did)

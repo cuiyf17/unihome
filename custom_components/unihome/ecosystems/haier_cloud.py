@@ -235,10 +235,13 @@ class HaierAccountManager:
         self._loaded = True
         new_store = creds.to_store()
         raw = await self._store.async_load()
-        is_legacy = isinstance(raw, Mapping) and _is_legacy_flat_haier(raw)
-        data = dict(raw) if isinstance(raw, Mapping) and not is_legacy else {}
-        if is_legacy and isinstance(raw.get("_digital_models"), Mapping):
-            data["_digital_models"] = dict(raw["_digital_models"])
+        raw_map = raw if isinstance(raw, Mapping) else None
+        is_legacy = raw_map is not None and _is_legacy_flat_haier(raw_map)
+        data = dict(raw_map) if raw_map is not None and not is_legacy else {}
+        if is_legacy and raw_map is not None:
+            digital_models = raw_map.get("_digital_models")
+            if isinstance(digital_models, Mapping):
+                data["_digital_models"] = dict(digital_models)
         if not is_legacy and data.get(eff_eid) == new_store:
             return
         data[eff_eid] = new_store

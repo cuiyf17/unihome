@@ -294,10 +294,10 @@ class UniHomeConfigFlow(CloudLoginSteps, ReauthSteps, ConfigFlow, domain=DOMAIN)
             return
 
         async def _cleanup() -> None:
-            if close_needed:
+            if close_needed and acc is not None:
                 with contextlib.suppress(Exception):
                     await acc.async_close()
-            if cancel_needed:
+            if cancel_needed and r_acc is not None:
                 with contextlib.suppress(Exception):
                     await r_acc.async_login_cancel(reauth_fid)
 

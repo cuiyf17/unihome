@@ -278,7 +278,8 @@ class UniHomeRemote(UniHomeEntity, RemoteEntity):
                 await self._store.async_flush(delay=len(cmds) > 1)
                 self.async_write_ha_state()
 
-    async def async_delete_command(self, command: Iterable[str], **kwargs: Any) -> None:
+    async def async_delete_command(self, **kwargs: Any) -> None:
+        command = kwargs.get("command")
         cmds = [command] if isinstance(command, str) else list(command or ())
         device = str(kwargs.get("device") or _DEFAULT_DEVICE).strip() or _DEFAULT_DEVICE
         removed = await self._store.async_delete(self.did, device, [str(c).strip() for c in cmds if str(c).strip()])

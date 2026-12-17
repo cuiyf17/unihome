@@ -17,6 +17,13 @@
           "code_or_url": "驗證碼或重新導向網址"
         }
       },
+      "reauth_oauth": {
+        "title": "重新登入小米帳號",
+        "description": "小米雲端拒絕了已儲存的登入狀態。請開啟 {url} 登入小米帳號，再將驗證碼或重新導向網址貼到下方並按提交。這段期間本機裝置仍可正常運作。",
+        "data": {
+          "code_or_url": "驗證碼或重新導向網址"
+        }
+      },
       "cloud_qr": {
         "title": "使用米家掃碼登入",
         "description": "請用米家 App 掃描下方 QR Code 並在 App 中確認，再按提交。\n\n![QR Code]({qr})\n\n手邊沒有相機？請在裝有米家 App 的手機上開啟 {url}。也可以勾選「稍後於面板中登入」，之後再於 UniHome 面板登入。",

@@ -128,9 +128,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
             )
         self._swing_h_vlist = bool(self.vlist("swing_horizontal"))
         if self.has("swing_horizontal"):
-            sh_flag = getattr(ClimateEntityFeature, "SWING_HORIZONTAL_MODE", ClimateEntityFeature(0))
-            if sh_flag:
-                f |= sh_flag
+            f |= ClimateEntityFeature.SWING_HORIZONTAL_MODE
             self._attr_swing_horizontal_modes = (
                 self.vlist_descriptions("swing_horizontal") if self._swing_h_vlist else [SWING_ON, SWING_OFF]
             )

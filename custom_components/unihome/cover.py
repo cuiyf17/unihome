@@ -6,8 +6,13 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
 
-from homeassistant.components import cover as ha_cover
-from homeassistant.components.cover import ATTR_POSITION, CoverDeviceClass, CoverEntity, CoverEntityFeature
+from homeassistant.components.cover import (
+    ATTR_POSITION,
+    ATTR_TILT_POSITION,
+    CoverDeviceClass,
+    CoverEntity,
+    CoverEntityFeature,
+)
 from homeassistant.core import callback
 
 from unihome.core.values import safe_float
@@ -112,9 +117,7 @@ class UniHomeCover(UniHomeEntity, CoverEntity):
         if self.has("target_position"):
             f |= CoverEntityFeature.SET_POSITION | CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE
         if self.has("target_tilt_position"):
-            set_tilt_flag = getattr(CoverEntityFeature, "SET_TILT_POSITION", CoverEntityFeature(0))
-            if set_tilt_flag:
-                f |= set_tilt_flag
+            f |= CoverEntityFeature.SET_TILT_POSITION
         self._attr_supported_features = f
         self._view_cache: dict[str, Any] | None = None
 
@@ -243,7 +246,7 @@ class UniHomeCover(UniHomeEntity, CoverEntity):
         await self.async_set_roles({"target_position": scale_from_ha(pos, *self._range)})
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
-        fv = safe_float(kwargs.get(getattr(ha_cover, "ATTR_TILT_POSITION", "tilt_position")))
+        fv = safe_float(kwargs.get(ATTR_TILT_POSITION))
         if fv is None or not self.has("target_tilt_position"):
             return
         await self.async_set_roles({"target_tilt_position": scale_from_ha(round(fv), *self._tilt_range)})

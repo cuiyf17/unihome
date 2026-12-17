@@ -1,5 +1,5 @@
 // Lazy-loaded State Grid (95598), CSG, and Energy integration view.
-import { busyCall, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, swRow, useCss } from "./view-utils.js";
+import { busyCall, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, safeImgSrc, swRow, useCss } from "./view-utils.js";
 
 const L = {
   zh: {
@@ -429,7 +429,8 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   const errCls = budMatch && acctsList.length ? "warn" : "err";
   const hasFormDraft = Object.keys(d).some((k) => k !== "cfg_open" && !k.startsWith("acct_open_"));
   const cssHtml = useCss(panel, "data-uh-energy-css", ENG_CSS);
-  const cfgOpen = d.cfg_open !== undefined ? !!d.cfg_open : (!acctsList.length || !!(csgQr && csgQr.qr_url) || hasFormDraft || isAuthErr);
+  const safeCsgQrUrl = csgQr ? safeImgSrc(csgQr.qr_url) : "";
+  const cfgOpen = d.cfg_open !== undefined ? !!d.cfg_open : (!acctsList.length || !!safeCsgQrUrl || hasFormDraft || isAuthErr);
   return `${cssHtml}<div class="eng-page">
 <article class="card" style="margin-bottom:16px">
   <h2>${icon("flash", 20)}<span>${esc(s.title)}</span><span class="sp"></span>
@@ -476,7 +477,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
       <input type="password" data-bind="lazy.energy.auth_token" value="${esc(authToken)}" autocomplete="off">
     </label>
   </div>
-  ${csgQr && csgQr.qr_url ? `<div class="banner" style="margin-bottom:10px;align-items:center">${icon("qrcode", 20)}<div style="flex:1"><div>${esc(s.csg_qr_wait)}</div><div class="mt8"><img src="${esc(csgQr.qr_url)}" alt="CSG QR" width="140" height="140" style="width:140px;height:140px;border-radius:10px;background:#fff;padding:4px" referrerpolicy="no-referrer"></div></div><button type="button" class="btn sm pri" data-a="lazy" data-mod="energy" data-fn="csg_qr_poll" ${isAuthBusy ? "disabled" : ""}>${esc(s.csg_qr_poll)}</button></div>` : ""}
+  ${safeCsgQrUrl ? `<div class="banner" style="margin-bottom:10px;align-items:center">${icon("qrcode", 20)}<div style="flex:1"><div>${esc(s.csg_qr_wait)}</div><div class="mt8"><img src="${esc(safeCsgQrUrl)}" alt="CSG QR" width="140" height="140" style="width:140px;height:140px;border-radius:10px;background:#fff;padding:4px" referrerpolicy="no-referrer"></div></div><button type="button" class="btn sm pri" data-a="lazy" data-mod="energy" data-fn="csg_qr_poll" ${isAuthBusy ? "disabled" : ""}>${esc(s.csg_qr_poll)}</button></div>` : ""}
   <div class="form-grid">${tariffSel(CSG_TARIFFS)}${freshFld}</div>` : `
   <div class="form-grid">
     <label class="field"><span>${esc(s.account)}${acctMasked ? ` <span class="pill num">${esc(acctMasked)}</span>` : ""}${data.has_sgcc_app_session ? ` <span class="pill ok">✓ ${esc(s.sgcc_app_saved)}</span>` : ""}</span>

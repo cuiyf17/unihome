@@ -15,6 +15,7 @@ Secrets are never logged.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import re
 from typing import Any
@@ -770,17 +771,20 @@ def _known_voice_target_ids(ai: Any) -> set[str]:
     cands_fn = getattr(voice, "candidates", None)
     if callable(cands_fn):
         try:
-            cands = cands_fn() or {}
+            cands = cands_fn()
         except Exception:
-            cands = {}
-        for p in cands.get("media_players") or ():
-            pid = str(p.get("id") or "").strip()
-            if pid:
-                known.add(pid)
-        for x in cands.get("xiaoai") or ():
-            xdid = str(x.get("did") or "").strip()
-            if xdid:
-                known.add(xdid)
+            cands = None
+        if isinstance(cands, Mapping):
+            for p in cands.get("media_players") or ():
+                if isinstance(p, Mapping):
+                    pid = str(p.get("id") or "").strip()
+                    if pid:
+                        known.add(pid)
+            for x in cands.get("xiaoai") or ():
+                if isinstance(x, Mapping):
+                    xdid = str(x.get("did") or "").strip()
+                    if xdid:
+                        known.add(xdid)
     return known
 
 
