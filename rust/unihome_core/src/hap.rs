@@ -98,6 +98,31 @@ impl HapBridgeServer {
         py.allow_threads(|| self.inner.registry().aid_for_entity(entity_id))
     }
 
+    pub fn set_state_persist_path(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        py.allow_threads(|| self.inner.set_state_persist_path(path))
+            .map_err(|e| PyRuntimeError::new_err(format!("HAP persist path failed: {e}")))
+    }
+
+    pub fn take_state_dirty(&self) -> bool {
+        self.inner.take_state_dirty()
+    }
+
+    pub fn take_mdns_dirty(&self) -> bool {
+        self.inner.take_mdns_dirty()
+    }
+
+    pub fn is_paired(&self) -> bool {
+        self.inner.is_paired()
+    }
+
+    pub fn pairing_generation(&self) -> u64 {
+        self.inner.pairing_generation()
+    }
+
+    pub fn mdns_generation(&self) -> u64 {
+        self.inner.mdns_generation()
+    }
+
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = py.allow_threads(|| self.inner.metrics());
         let d = PyDict::new_bound(py);

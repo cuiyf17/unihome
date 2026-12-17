@@ -73,7 +73,14 @@ impl GeminiEngine {
         exposed_entities: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let rep = py.allow_threads(|| {
-            let set: Option<HashSet<String>> = exposed_entities.map(|v| v.into_iter().collect());
+            let set: Option<HashSet<String>> = exposed_entities.map(|v| {
+                let mut out = HashSet::with_capacity(v.len().saturating_mul(2));
+                for s in v {
+                    out.insert(s.to_ascii_lowercase());
+                    out.insert(s);
+                }
+                out
+            });
             self.inner
                 .graph()
                 .compile_compact_context(max_chars, set.as_ref())

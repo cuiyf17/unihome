@@ -183,6 +183,10 @@ impl PySmartCoreIoHub {
         self.inner.set_allow_untracked(allow);
     }
 
+    pub fn set_allow_discovery_ads(&self, allow: bool) {
+        self.inner.set_allow_discovery_ads(allow);
+    }
+
     #[pyo3(signature = (conn_id, host, port, noise_psk = None, connect_timeout_ms = 10000))]
     pub fn open_esphome(
         &self,
