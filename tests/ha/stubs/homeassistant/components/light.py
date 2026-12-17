@@ -7,6 +7,7 @@ ATTR_BRIGHTNESS = "brightness"
 ATTR_COLOR_TEMP_KELVIN = "color_temp_kelvin"
 ATTR_RGB_COLOR = "rgb_color"
 ATTR_EFFECT = "effect"
+ATTR_TRANSITION = "transition"
 
 
 class ColorMode(StrEnum):

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import time
 
+import pytest
+
 from tests.ha.conftest import harness, hass, light_info, plug_info  # noqa: F401
 from unihome.core.types import TransportKind
 
@@ -182,3 +184,174 @@ def test_hap_150_accessories_update_and_qr_fast() -> None:
     finally:
         srv.stop()
         sb.shutdown()
+
+
+def test_hap_bridge_server_native_state_persist_and_dirty_methods(tmp_path: Path) -> None:
+    """[6] HapBridgeServer exposes persist path, dirty flags, and pairing/mDNS generations."""
+    import os
+    import sys
+
+    from unihome.core.native import get_native_core
+
+    nat = get_native_core()
+    sb = nat.OmniSwitchboard(1500)
+    srv = nat.HapBridgeServer(
+        json.dumps({
+            "bridge_name": "Persist Test",
+            "bind_ip": "127.0.0.1",
+            "port": 0,
+            "mac": "02:AA:BB:CC:DD:01",
+            "pincode": "234-56-789",
+            "setup_id": "PRST",
+            "category": 2,
+            "config_version": 1,
+            "import_state": None,
+        }),
+        sb,
+    )
+    try:
+        assert srv.is_paired() is False
+        assert srv.pairing_generation() == 0
+        assert srv.mdns_generation() == 0
+        # Fresh bridge generated a signing key -> take_state_dirty starts True then clears
+        assert srv.take_state_dirty() is True
+        assert srv.take_state_dirty() is False
+        assert srv.take_mdns_dirty() is False
+
+        persist_file = tmp_path / ".storage" / "hap_persist.json"
+        srv.set_state_persist_path(str(persist_file))
+        assert persist_file.is_file()
+        if sys.platform != "win32":
+            assert (os.stat(persist_file).st_mode & 0o777) == 0o600
+        persisted = json.loads(persist_file.read_text(encoding="utf-8"))
+        assert persisted["mac"] == "02:AA:BB:CC:DD:01"
+        assert persisted["private_key_hex"]
+
+        # Initial device sync establishes topology baseline; subsequent topology change bumps config_version
+        dev1 = {
+            "entity_id": "light.persist_1",
+            "did": "p1",
+            "name": "Persist Light",
+            "room": "Living",
+            "domain": "light",
+            "aliases": [],
+            "state": "on",
+            "attributes": {"brightness": 128, "supported_color_modes": ["brightness"]},
+            "ranges": None,
+            "fast_path": True,
+            "updated_at_ms": 1000,
+            "revision": 1,
+        }
+        dev2 = {**dev1, "entity_id": "light.persist_2", "did": "p2", "name": "Persist Light 2"}
+        srv.update_devices_json(json.dumps([dev1]))
+        srv.update_devices_json(json.dumps([dev1, dev2]))
+        assert srv.mdns_generation() >= 1
+        assert srv.take_state_dirty() is True
+        assert srv.take_mdns_dirty() is True
+        assert srv.take_mdns_dirty() is False
+    finally:
+        srv.stop()
+        sb.shutdown()
+
+
+async def test_smartcore_hap_manager_persists_dirty_state_and_readvertises_mdns_sf(
+    hass,
+    harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[6] SmartCoreHapManager configures 0o600 persist path via hass.config.path and updates mDNS sf on pairing/unpairing."""
+    import os
+    import sys
+
+    from custom_components.unihome.bridges.smartcore_hap import SmartCoreHapManager
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    # Safe fallback when hass is None or /nonexistent-ha-config -> no .storage write attempted
+    mgr_none = SmartCoreHapManager(None, rt.smartcore)
+    assert mgr_none._resolve_state_persist_path({}) is None
+    hass.config.config_dir = "/nonexistent-ha-config"
+    assert SmartCoreHapManager(hass, rt.smartcore)._resolve_state_persist_path({}) is None
+    hass.config.config_dir = str(tmp_path)
+
+    hap_mgr = rt.smartcore.hap
+    adv_calls: list[tuple[int, dict[str, str]]] = []
+
+    async def _fake_adv(_self, srv, port: int) -> None:
+        rec = json.loads(srv.mdns_record_json(port))
+        adv_calls.append((port, {str(k): str(v) for k, v in rec.get("txt") or ()}))
+
+    monkeypatch.setattr(SmartCoreHapManager, "_async_advertise_mdns", _fake_adv)
+
+    res = await hap_mgr.async_create_bridge(bridge_name="Dirty Poll Bridge", port=0)
+    assert res["ok"] is True
+    persist_path = hap_mgr._state_persist_path
+    assert persist_path is not None
+    assert persist_path.parent == tmp_path / ".storage"
+    assert persist_path.is_file()
+    if sys.platform != "win32":
+        assert (os.stat(persist_path).st_mode & 0o777) == 0o600
+    assert len(adv_calls) == 1
+    assert adv_calls[0][1]["sf"] == "1"
+
+    # Simulate pairing / unpairing dirty flags via a thin delegating proxy around the Rust server
+    real_srv = hap_mgr._server
+    paired_state = [False]
+    state_dirty = [True]
+    mdns_dirty = [True]
+    pgen = [1]
+
+    class _SrvProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def is_paired(self) -> bool:
+            return paired_state[0]
+
+        def pairing_generation(self) -> int:
+            return pgen[0]
+
+        def take_state_dirty(self) -> bool:
+            val = state_dirty[0]
+            state_dirty[0] = False
+            return val
+
+        def take_mdns_dirty(self) -> bool:
+            val = mdns_dirty[0]
+            mdns_dirty[0] = False
+            return val
+
+        def mdns_record_json(self, port: int) -> str:
+            return json.dumps({
+                "instance_name": "Dirty Poll Bridge",
+                "host_name": "smartcore-test",
+                "port": port,
+                "txt": [["sf", "0" if paired_state[0] else "1"], ["c#", "1"]],
+            })
+
+    hap_mgr._server = _SrvProxy(real_srv)
+    try:
+        paired_state[0] = True
+        poll1 = await hap_mgr.async_poll_state_changes()
+        assert poll1 == {"state_dirty": True, "mdns_dirty": True, "persisted": True, "mdns_updated": True}
+        assert adv_calls[-1][1]["sf"] == "0"
+
+        # Unpairing inside refresh tick also re-advertises sf=1
+        paired_state[0] = False
+        pgen[0] = 2
+        state_dirty[0] = True
+        mdns_dirty[0] = True
+        await hap_mgr.async_refresh_devices(snapshots=[])
+        assert adv_calls[-1][1]["sf"] == "1"
+    finally:
+        hap_mgr._server = real_srv
+
+    await rt.smartcore.async_stop()

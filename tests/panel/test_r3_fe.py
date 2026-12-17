@@ -454,6 +454,10 @@ def test_r3_strings_and_all_13_translations_complete() -> None:
         "router_wan_bytes_sent",
     } <= set(strings["entity"]["sensor"])
     assert "code_or_url" in strings["config"]["step"]["reauth_confirm"]["data"]
+    reauth_oauth = strings["config"]["step"]["reauth_oauth"]
+    assert "code_or_url" in reauth_oauth["data"]
+    assert "{url}" in reauth_oauth["description"]
+    assert "{qr}" not in reauth_oauth["description"]
 
     def flat(d, p=""):
         out = {}

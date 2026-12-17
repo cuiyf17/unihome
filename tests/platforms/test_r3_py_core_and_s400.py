@@ -109,6 +109,21 @@ def test_s400_build_entities_appends_four_sensors_without_dupes(model: str) -> N
     assert not any(e.siid == S400_VIRTUAL_SIID for e in other)
 
 
+def test_s400_build_entities_sets_sensor_precision() -> None:
+    spec = parse_spec({
+        "type": "urn:miot-spec-v2:device:scale:0000A07D:yunmai-ms103:1",
+        "services": [],
+    })
+    ents = build_entities(spec, "xiaomi.scales.ms110", customizes=False)
+    s400_prec = {e.key: e.options.get("precision") for e in ents if e.siid == S400_VIRTUAL_SIID}
+    assert s400_prec == {
+        "sensor_90_31": 1,
+        "sensor_90_32": 0,
+        "sensor_90_33": 1,
+        "sensor_90_34": 1,
+    }
+
+
 def test_hub_s400_event_dispatch_preserves_event_and_emits_virtual_props() -> None:
     bus = EventBus()
     hub = Hub(bus, _DummyRouter())  # type: ignore[arg-type]
@@ -359,7 +374,7 @@ async def test_link_client_and_transport_ipv6_socket_bound_and_non_finite_float(
     ])
     assert sent_reqs == []
     assert [r.code for r in res] == [P.ERR_INVALID, P.ERR_INVALID, P.ERR_INVALID]
-    assert all(math.isnan(res[0].value) or True for _ in [0])
+    assert math.isnan(res[0].value) and math.isinf(res[1].value) and math.isinf(res[2].value)
 
 
 async def test_gateway_root_ssh_shell_isolates_stdin_and_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:

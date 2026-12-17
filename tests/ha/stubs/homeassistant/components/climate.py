@@ -22,6 +22,7 @@ class ClimateEntityFeature(IntFlag):
     SWING_MODE = 32
     TURN_OFF = 128
     TURN_ON = 256
+    SWING_HORIZONTAL_MODE = 512
 
 
 class ClimateEntity(Entity):
@@ -35,6 +36,8 @@ class ClimateEntity(Entity):
     _attr_preset_modes: list[str] | None = None
     _attr_swing_mode: str | None = None
     _attr_swing_modes: list[str] | None = None
+    _attr_swing_horizontal_mode: str | None = None
+    _attr_swing_horizontal_modes: list[str] | None = None
     _attr_min_temp: float = 7.0
     _attr_max_temp: float = 35.0
     _attr_min_humidity: float = 30.0

@@ -638,7 +638,8 @@ async def test_import_xh_multi_entry_and_login_reauth_flow_fixes(hass, tmp_path:
     rflow.hass = hass
     rflow.context = {"entry_id": "e1"}
     rform = await rflow.async_step_reauth()
-    assert rform["type"] == "form" and rform["description_placeholders"]["url"] == "https://oauth.example/auth"
+    assert rform["type"] == "form" and rform["step_id"] == "reauth_oauth"
+    assert rform["description_placeholders"] == {"url": "https://oauth.example/auth"}
     assert rflow._reauth_method == "oauth"
     rflow.async_remove()
     await hass.async_block_till_done()
@@ -648,8 +649,9 @@ async def test_import_xh_multi_entry_and_login_reauth_flow_fixes(hass, tmp_path:
     rflow2 = UniHomeConfigFlow()
     rflow2.hass = hass
     rflow2.context = {"entry_id": "e1"}
-    await rflow2.async_step_reauth()
-    done = await rflow2.async_step_reauth_confirm({"code_or_url": "http://127.0.0.1/?code=OK"})
+    rform2 = await rflow2.async_step_reauth()
+    assert rform2["step_id"] == "reauth_oauth"
+    done = await rflow2.async_step_reauth_oauth({"code_or_url": "http://127.0.0.1/?code=OK"})
     assert done == {"type": "abort", "reason": "reauth_successful"}
 
 

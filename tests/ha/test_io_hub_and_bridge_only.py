@@ -406,3 +406,156 @@ async def test_optimizer_universal_stubs_archival_and_safe_takeover(
     assert not (cc_dir / "legacy_unused").exists()
     archived_dirs = list((cfg_dir / ".unihome_backups" / "archived_custom_components").rglob("legacy_unused"))
     assert len(archived_dirs) == 1
+
+
+async def test_async_io_hub_allow_discovery_ads_toggle_and_runtime_wiring(harness, tmp_path: Path) -> None:
+    """[2, 3] set_allow_discovery_ads(False/True) filters vs admits BTHome/MiBeacon/SwitchBot discovery ads."""
+    from unihome.net.io_hub import async_close_io_hub, get_io_hub, set_allow_discovery_ads
+    from unihome.transports.esphome_mesh.api import (
+        MSG_BLE_RAW_ADV_RESP,
+        MSG_DEVICE_INFO_REQ,
+        MSG_DEVICE_INFO_RESP,
+        MSG_HELLO_REQ,
+        MSG_HELLO_RESP,
+        EspHomeProxyClient,
+        pb_field_str,
+        pb_field_varint,
+    )
+
+    def _len_delim(fnum: int, data: bytes) -> bytes:
+        hdr = bytearray([(fnum << 3) | 2])
+        n = len(data)
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                hdr.append(b | 0x80)
+            else:
+                hdr.append(b)
+                break
+        return bytes(hdr) + data
+
+    def _adv_pb(mac_u64: int, raw_ad: bytes) -> bytes:
+        return _len_delim(
+            1,
+            pb_field_varint(1, mac_u64)
+            + pb_field_varint(2, (-55) & 0xFFFFFFFF)
+            + pb_field_varint(3, 0)
+            + _len_delim(4, raw_ad),
+        )
+
+    bthome_ad = bytes([0x02, 0x01, 0x06, 0x05, 0x16, 0xD2, 0xFC, 0x40, 0x02])
+    mibeacon_ad = bytes([0x02, 0x01, 0x06, 0x04, 0x16, 0x95, 0xFE, 0x50])
+    switchbot_svc_ad = bytes([0x02, 0x01, 0x06, 0x04, 0x16, 0x3D, 0xFD, 0x01])
+    switchbot_mfr_ad = bytes([0x02, 0x01, 0x06, 0x04, 0xFF, 0x69, 0x09, 0x01])
+    unrelated_ad = bytes([0x02, 0x01, 0x06, 0x04, 0xFF, 0x4C, 0x00, 0x02])
+
+    codec_cls = get_native_core().EsphomeStreamCodec
+    srv_closed = asyncio.Event()
+    phase_q: asyncio.Queue[int] = asyncio.Queue()
+
+    async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        srv_codec = codec_cls(False)
+        sender_task: asyncio.Task[None] | None = None
+        try:
+            while True:
+                chunk = await reader.read(4096)
+                if not chunk:
+                    break
+                for msg_type, _payload in srv_codec.feed_bytes(bytes(chunk)):
+                    if msg_type == MSG_HELLO_REQ:
+                        resp = pb_field_varint(1, 1) + pb_field_varint(2, 10) + pb_field_str(4, "disc-esp")
+                        writer.write(srv_codec.encode_frame(MSG_HELLO_RESP, resp))
+                        await writer.drain()
+                    elif msg_type == MSG_DEVICE_INFO_REQ:
+                        info = pb_field_str(2, "disc-esp") + pb_field_str(3, "AA:BB:CC:DD:EE:11")
+                        writer.write(srv_codec.encode_frame(MSG_DEVICE_INFO_RESP, info))
+                        await writer.drain()
+
+                        async def _send_batches() -> None:
+                            while True:
+                                batch_id = await phase_q.get()
+                                if batch_id == 0:
+                                    break
+                                salt = bytes([batch_id])
+                                payload = (
+                                    _adv_pb(0xAA0000000001, bthome_ad + salt)
+                                    + _adv_pb(0xAA0000000002, mibeacon_ad + salt)
+                                    + _adv_pb(0xAA0000000003, switchbot_svc_ad + salt)
+                                    + _adv_pb(0xAA0000000004, switchbot_mfr_ad + salt)
+                                    + _adv_pb(0xAA0000000005, unrelated_ad + salt)
+                                )
+                                writer.write(srv_codec.encode_frame(MSG_BLE_RAW_ADV_RESP, payload))
+                                await writer.drain()
+
+                        sender_task = asyncio.create_task(_send_batches())
+        finally:
+            if sender_task is not None:
+                sender_task.cancel()
+            writer.close()
+            srv_closed.set()
+
+    server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    seen_macs: list[str] = []
+    client = EspHomeProxyClient(
+        "127.0.0.1",
+        port,
+        name="disc-esp",
+        on_raw_adv=lambda _node, adv: seen_macs.append(adv.mac),
+        tracked_addrs={0x112233445566},
+    )
+    try:
+        hub = get_io_hub()
+        assert hub is not None
+        assert hub._last_allow_discovery_ads is False
+        await client.connect(timeout=5.0)
+
+        # 1. Default (allow_discovery_ads=False): untracked discovery ads are dropped.
+        await phase_q.put(1)
+        await asyncio.sleep(0.1)
+        assert seen_macs == []
+
+        # 2. Enable discovery ads: BTHome/MiBeacon/SwitchBot pass; unrelated Apple ad still dropped.
+        set_allow_discovery_ads(True)
+        await phase_q.put(2)
+        for _ in range(40):
+            if len(seen_macs) >= 4:
+                break
+            await asyncio.sleep(0.025)
+        assert sorted(seen_macs) == [
+            "AA:00:00:00:00:01",
+            "AA:00:00:00:00:02",
+            "AA:00:00:00:00:03",
+            "AA:00:00:00:00:04",
+        ]
+
+        # 3. Disable discovery ads again: untracked discovery ads are dropped once more.
+        seen_macs.clear()
+        set_allow_discovery_ads(False)
+        await phase_q.put(3)
+        await asyncio.sleep(0.1)
+        assert seen_macs == []
+        await phase_q.put(0)
+    finally:
+        await client.close()
+        server.close()
+        await server.wait_closed()
+        await asyncio.wait_for(srv_closed.wait(), timeout=2.0)
+        await async_close_io_hub()
+
+    # 4. Runtime option ble_auto_discover_join toggles io_hub discovery flag via apply_ble_discovery_options().
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup(options={"ble_auto_discover_join": False})
+    try:
+        hub = get_io_hub()
+        assert hub is not None
+        assert hub._last_allow_discovery_ads is False
+        entry.runtime_data.options["ble_auto_discover_join"] = True
+        entry.options = dict(entry.options, ble_auto_discover_join=True)
+        entry.runtime_data.apply_ble_discovery_options()
+        assert hub._last_allow_discovery_ads is True
+    finally:
+        await async_close_io_hub()

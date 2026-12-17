@@ -104,6 +104,7 @@ const fe = process.argv[1];
 const { UniHomePanel } = await import(pathToFileURL(`${fe}/unihome-panel.js`).href);
 const devMod = await import(pathToFileURL(`${fe}/device-view.js`).href);
 const cusMod = await import(pathToFileURL(`${fe}/customizes-view.js`).href);
+const engMod = await import(pathToFileURL(`${fe}/energy-view.js`).href);
 const aiMod = await import(pathToFileURL(`${fe}/ai-view.js`).href);
 const migMod = await import(pathToFileURL(`${fe}/migration-view.js`).href);
 const rootMod = await import(pathToFileURL(`${fe}/root-view.js`).href);
@@ -206,12 +207,13 @@ const valveDlg = devMod.renderDeviceDialog({
 });
 assert.ok(valveDlg.includes('data-domain="valve"') && valveDlg.includes('data-svc="open_valve"'));
 
-// [212] customizes-view.js spec_url https:// allowlist
+// [212] + R4[28] customizes-view.js spec_url restricts to https://home.miot-spec.com/
 const cusHtml = cusMod.render({
   data: {
     loaded_models: [
       { model: "bad.js", name: "BadJS", spec_url: "javascript:alert(1)" },
       { model: "bad.http", name: "BadHTTP", spec_url: "http://example.com/spec" },
+      { model: "bad.https", name: "BadHTTPS", spec_url: "https://evil.example/spec" },
       { model: "good.https", name: "GoodHTTPS", spec_url: "https://home.miot-spec.com/spec/good.https" },
     ],
     user: {},
@@ -224,7 +226,34 @@ const cusHtml = cusMod.render({
 });
 assert.ok(!cusHtml.includes("javascript:alert(1)"));
 assert.ok(!cusHtml.includes("http://example.com"));
+assert.ok(!cusHtml.includes("https://evil.example"));
 assert.ok(cusHtml.includes('href="https://home.miot-spec.com/spec/good.https"'));
+
+// R4[29] energy-view.js sanitizes csgQr.qr_url via safeImgSrc
+const engBase = {
+  accounts: [],
+  budget: { remaining: 2, budget: 2 },
+};
+const engPanel = { shadowRoot: { querySelector: () => null } };
+const engBadHtml = engMod.render({
+  data: engBase,
+  busy: new Set(),
+  icon: () => "",
+  lang: "en",
+  draft: { provider: "csg", csg_qr: { qr_url: "javascript:alert(1)" } },
+  panel: engPanel,
+});
+assert.ok(!engBadHtml.includes("<img"));
+assert.ok(!engBadHtml.includes("javascript:alert(1)"));
+const engGoodHtml = engMod.render({
+  data: engBase,
+  busy: new Set(),
+  icon: () => "",
+  lang: "en",
+  draft: { provider: "csg", csg_qr: { qr_url: "https://qr.example.com/csg.png" } },
+  panel: engPanel,
+});
+assert.ok(engGoodHtml.includes('<img src="https://qr.example.com/csg.png"'));
 
 // [98] ai-view.js lazy-loads ai-i18n on language hot-switch and uses placeholder="***" with empty value
 let aiRenders = 0;

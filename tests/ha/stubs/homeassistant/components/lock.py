@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+from homeassistant.components._base import IntFlag
 from homeassistant.helpers.entity import Entity
+
+
+class LockEntityFeature(IntFlag):
+    OPEN = 1
 
 
 class LockEntity(Entity):

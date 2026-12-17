@@ -243,10 +243,13 @@ async def test_reauth_and_login_flow_cancel_previous_flow_on_retry() -> None:
     entry = SimpleNamespace(entry_id="e1", options={}, runtime_data=SimpleNamespace(account=racc))
     rf = _Flow(entry)
     form1 = await rf.async_step_reauth()
-    assert form1["description_placeholders"]["qr"].startswith("data:image/png;base64,")
+    assert form1["step_id"] == "reauth_oauth"
+    assert "qr" not in form1["description_placeholders"]
+    assert form1["description_placeholders"]["url"] == "https://oauth.example/r"
     assert rf._reauth_login == "rf-1"
 
-    await rf.async_step_reauth_confirm({"code_or_url": "bad"})
+    form2 = await rf.async_step_reauth_oauth({"code_or_url": "bad"})
+    assert form2["step_id"] == "reauth_oauth"
     assert cancelled_reauth == ["rf-1"]
     assert rf._reauth_login == "rf-2"
 

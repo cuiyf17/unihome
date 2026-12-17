@@ -412,3 +412,25 @@ async def test_start_idempotent_when_link_disabled(world):
     await t.start()
     assert t._unsub is unsub_first
     assert t._fb_task is fb_first
+
+
+async def test_link_skips_stateless_siid0_snapshot_replay_but_processes_live_pushes(world):
+    _, _, rig, make, serve_unix, _ = world
+    srv = await serve_unix()
+    srv.add("blt.3.btn1", "lumi.remote.b186acn01", name="Button", protocol="ble", writable=False)
+    # Seed a stateless siid=0 MiBeacon event (0x4A0C button press) in the SUB snapshot
+    srv.devices["blt.3.btn1"].props[(0, 0x4A0C)] = "01"
+    t = await make()
+    assert t.channel == "link-unix"
+    assert ("blt.3.btn1", 0, 0x4A0C) not in t._cache
+    assert not [e for e in rig.events if e.did == "blt.3.btn1"]
+
+    # Live siid=0 push frame still emits the button event normally
+    srv.inject_props("blt.3.btn1", {(0, 0x4A0C): "01"})
+    assert await until(lambda: any(e.did == "blt.3.btn1" for e in rig.events))
+    assert ("blt.3.btn1", 0, 0x4A0C) not in t._cache
+
+    # Reconnect must not replay the live event either
+    before_events = len(rig.events)
+    t._activate_link()
+    assert len(rig.events) == before_events

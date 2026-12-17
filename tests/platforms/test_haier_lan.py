@@ -466,3 +466,69 @@ async def test_fetch_china_local_key_tls_loopback_and_errors(tmp_path, monkeypat
         await fetch_china_local_key("", "AA11BB22CC33")
 
 
+def test_haier_digital_model_boolean_and_readonly_power_does_not_hijack_primary() -> None:
+    from unihome.core.entities import Platform, build_entities
+    from unihome.core.spec import parse_spec
+    from unihome.platforms.haier.profiles import profile_from_digital_model, profile_spec_doc
+
+    dm = [
+        {"name": "powerStatus", "desc": "供电状态", "readable": True, "writable": False, "valueRange": {"type": "BOOLEAN"}},
+        {"name": "onOffStatus", "desc": "开关", "readable": True, "writable": True, "valueRange": {"type": "BOOLEAN"}},
+        {
+            "name": "dishWashProg",
+            "desc": "洗涤程序",
+            "readable": True,
+            "writable": True,
+            "valueRange": {"type": "LIST", "dataList": [{"data": "1", "desc": "智能洗"}]},
+        },
+    ]
+    prof = profile_from_digital_model("EYBW15266K-T1", "海尔洗碗机", dm)
+    by_key = {a.key: a for a in prof.attrs}
+    assert by_key["power_status"].platform == "binary_sensor"
+    assert by_key["on_off_status"].platform == "switch"
+
+    spec = parse_spec(profile_spec_doc(prof))
+    ents = build_entities(spec, prof.model, hide_non_standard=True)
+    sw = next(e for e in ents if e.platform is Platform.SWITCH)
+    bs = next(e for e in ents if e.platform is Platform.BINARY_SENSOR)
+    assert sw.primary is True
+    assert bs.primary is False
+
+
+async def test_haier_transport_forwards_on_creds_updated(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unihome.core.bus import EventBus
+    from unihome.platforms.haier import HaierLanConfig, HaierLanTransport, transport as haier_transport
+
+    captured: dict[str, object] = {}
+
+    class _FakeWsSession:
+        def __init__(self, get_creds, device_ids, **kw) -> None:
+            captured["get_creds"] = get_creds
+            captured["device_ids"] = device_ids
+            captured.update(kw)
+            self.connected = False
+
+        def start(self) -> None:
+            captured["started"] = True
+
+        async def stop(self) -> None:
+            captured["stopped"] = True
+
+    monkeypatch.setattr(haier_transport, "HaierCloudWsSession", _FakeWsSession)
+
+    cb = lambda creds: creds  # noqa: E731
+    bridge = lambda: None  # noqa: E731
+    tr = HaierLanTransport(
+        EventBus(),
+        [HaierLanConfig(host="", mac="001122334455", model="EC60-EWH")],
+        cloud_bridge=bridge,
+        on_creds_updated=cb,
+    )
+    await tr.start()
+    try:
+        assert captured.get("started") is True
+        assert captured.get("on_creds_updated") is cb
+    finally:
+        await tr.stop()
+
+

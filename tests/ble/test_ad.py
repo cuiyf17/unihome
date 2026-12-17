@@ -70,3 +70,10 @@ def test_ad_accepts_bytearray_and_writable_memoryview():
         msg = ad.pb_varint(1, int(MAC.replace(":", ""), 16)) + ad.pb_bytes(5, wrap(sd))
         (leg,) = ad.parse_esphome_message(ad.ESPHOME_MSG_LE_ADV, wrap(msg))
         assert leg.service_data[0xFE95] == b"\x01\x02"
+
+
+def test_uuid_to_u16_rejects_signed_and_non_hex_strings():
+    assert ad.uuid_to_u16("fe95") == 0xFE95
+    assert ad.uuid_to_u16("0000FE95-0000-1000-8000-00805F9B34FB") == 0xFE95
+    for bad in ("-001", "+001", "0x01", "0000-001-0000-1000-8000-00805f9b34fb", "0000+001-0000-1000-8000-00805f9b34fb"):
+        assert ad.uuid_to_u16(bad) is None

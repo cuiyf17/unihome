@@ -3,6 +3,13 @@ from __future__ import annotations
 from homeassistant.components._base import Entity, IntFlag, StrEnum
 
 
+class HumidifierAction(StrEnum):
+    HUMIDIFYING = "humidifying"
+    DRYING = "drying"
+    IDLE = "idle"
+    OFF = "off"
+
+
 class HumidifierDeviceClass(StrEnum):
     HUMIDIFIER = "humidifier"
     DEHUMIDIFIER = "dehumidifier"

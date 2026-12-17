@@ -184,3 +184,52 @@ async def test_account_sync_auth_failure_also_reauths(hass, harness):
         await rt.account.async_renew()
     assert isinstance(sync_err.value.__cause__, AuthError)
     assert hass.data["_reauth"] == [{"entry_id": entry.entry_id}]
+
+
+async def test_oauth_reauth_uses_dedicated_reauth_oauth_step_without_qr(hass, harness):
+    entry, _old = await _setup(harness)
+    rt = entry.runtime_data
+    rt.account.data["auth_style"] = "oauth"
+    rt.account.methods = lambda _region: ("qr", "oauth")
+
+    started: list[str] = []
+    submitted: list[tuple[str, str]] = []
+    state = {"val": "pending"}
+
+    async def fake_start(region, method="qr"):
+        started.append(method)
+        return {"flow_id": f"oa-{len(started)}", "qr_image_url": "", "url": "https://oauth.example/login"}
+
+    async def fake_poll(_fid):
+        return {"state": state["val"]}
+
+    async def fake_submit(fid, code_or_url):
+        submitted.append((fid, code_or_url))
+        if "OK" in code_or_url:
+            return {"state": "done"}
+        return {"state": "error"}
+
+    rt.account.async_login_start = fake_start
+    rt.account.async_login_poll = fake_poll
+    rt.account.async_oauth_submit = fake_submit
+
+    flow = flow_for(hass, entry)
+    res = await flow.async_step_reauth({})
+    assert res["type"] == "form" and res["step_id"] == "reauth_oauth"
+    assert res["description_placeholders"] == {"url": "https://oauth.example/login"}
+    assert "qr" not in res["description_placeholders"]
+    assert started == ["oauth"]
+
+    res = await flow.async_step_reauth_oauth({})
+    assert res["type"] == "form" and res["step_id"] == "reauth_oauth"
+    assert res["errors"] == {"base": "scan_pending"}
+
+    res = await flow.async_step_reauth_oauth({"code_or_url": "bad"})
+    assert res["type"] == "form" and res["step_id"] == "reauth_oauth"
+    assert res["errors"] == {"base": "login_failed"}
+    assert started == ["oauth", "oauth"]
+
+    done = await flow.async_step_reauth_oauth({"code_or_url": "http://127.0.0.1/?code=OK"})
+    assert done == {"type": "abort", "reason": "reauth_successful"}
+    assert submitted[-1] == ("oa-2", "http://127.0.0.1/?code=OK")
+    assert hass.config_entries.reloads == 0
