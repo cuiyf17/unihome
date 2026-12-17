@@ -7,6 +7,16 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-17
+
+### Fixed
+
+- **HA `2026.9–2026.10` Climate & Water Heater Compatibility**:
+  - Restored `set_temperature_unit` and `alias_legacy_temperature_props` in [custom_components/unihome/_platform_helpers.py](custom_components/unihome/_platform_helpers.py) and wired them back into [entity.py](custom_components/unihome/entity.py), [climate.py](custom_components/unihome/climate.py), [water_heater.py](custom_components/unihome/water_heater.py), and [bridges/esphome.py](custom_components/unihome/bridges/esphome.py). Because `native_*` temperature APIs on `ClimateEntity` and `WaterHeaterEntity` were introduced in Home Assistant `2026.11`, removing these helpers in `v0.6.2` caused climate and water heater entities to fail registration on HA `2026.9–2026.10` (while staying strictly on `native_*` with zero deprecation warnings on HA `2026.11+`).
+  - Restored dual-version (`<2026.11` and `2026.11+`) regression coverage in [tests/rev5/test_r41_hassbian_140_esphome_fixes.py](tests/rev5/test_r41_hassbian_140_esphome_fixes.py).
+- **Always Build Offline Universal `unihome.zip` in Release Workflow**:
+  - Removed the unconfigured `publish-pypi` job and `--slim-universal` / `PYPI_PUBLISHED` branching from [.github/workflows/release.yml](.github/workflows/release.yml) so `unihome.zip` always bundles all 6 `_native/*.abi3.so` binaries without referencing an unpublished `unihome-core` PyPI wheel (per-arch offline zips and wheel assets remain attached).
+
 ## [0.6.3] - 2026-12-17
 
 ### Fixed

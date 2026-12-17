@@ -163,51 +163,8 @@ jobs:
           path: _dist_wheels/*.whl
           if-no-files-found: error
 
-  publish-pypi:
-    needs: build-native
-    runs-on: ubuntu-24.04
-    permissions:
-      id-token: write
-      contents: read
-    outputs:
-      published: ${{ steps.flag.outputs.published }}
-    steps:
-      - name: Download all 6 wheel artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: dist-wheels
-          pattern: unihome-wheel-*
-          merge-multiple: true
-
-      - name: Check wheel metadata with twine
-        run: |
-          COUNT=$(find dist-wheels -maxdepth 1 -name '*.whl' | wc -l)
-          echo "Wheel count: ${COUNT}"
-          test "${COUNT}" -eq 6
-          pip install --quiet twine
-          twine check dist-wheels/*.whl
-
-      - name: Publish unihome-core wheels to PyPI
-        id: pypi
-        continue-on-error: true
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist-wheels
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          skip-existing: true
-
-      - name: Record PyPI publication status
-        id: flag
-        run: |
-          if [ "${{ steps.pypi.outcome }}" = "success" ]; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::PyPI publish did not succeed (configure PyPI Trusted Publishing for elvin-li/unihome release.yml or set PYPI_API_TOKEN); falling back to universal unihome.zip"
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-
   release:
-    needs: [build-native, publish-pypi]
+    needs: [build-native]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -248,15 +205,9 @@ jobs:
       - name: Build zip, checksums, and release notes
         env:
           TAG: ${{ github.ref_name }}
-          PYPI_PUBLISHED: ${{ needs.publish-pypi.outputs.published }}
         run: |
           mkdir -p dist
-          WHEEL_REQ="unihome-core==${TAG#v}"
-          if [ "${PYPI_PUBLISHED}" = "true" ]; then
-            python scripts/build_release_zip.py --tag "$TAG" --split-dir dist --slim-universal --wheel-req "${WHEEL_REQ}"
-          else
-            python scripts/build_release_zip.py --tag "$TAG" --split-dir dist
-          fi
+          python scripts/build_release_zip.py --tag "$TAG" --split-dir dist
           python -c '
           import json, os, pathlib, zipfile
 
@@ -269,19 +220,15 @@ jobs:
               "darwin_arm64": "unihome-darwin-arm64.zip",
           }
           expected_bins = {f"_native/{tag}.abi3.so" for tag in expected}
-          slim = os.environ.get("PYPI_PUBLISHED") == "true"
           tag_ver = os.environ["TAG"].lstrip("v")
           wheel_req = f"unihome-core=={tag_ver}"
 
           with zipfile.ZipFile("dist/unihome.zip") as z:
               names = set(z.namelist())
               manifest = json.loads(z.read("manifest.json"))
-          if slim:
-              assert not any(n.startswith("_native/") and n.endswith((".so", ".pyd")) for n in names), "slim unihome.zip must omit _native binaries"
-              assert wheel_req in manifest.get("requirements", []), f"missing {wheel_req} in slim manifest"
-          else:
-              missing = sorted(expected_bins - names)
-              assert not missing, f"missing native binaries in unihome.zip: {missing}"
+          missing = sorted(expected_bins - names)
+          assert not missing, f"missing native binaries in unihome.zip: {missing}"
+          assert wheel_req not in manifest.get("requirements", []), f"unihome.zip must remain offline without {wheel_req}"
 
           for tag, zip_name in expected.items():
               p = pathlib.Path("dist") / zip_name
@@ -291,7 +238,7 @@ jobs:
                   split_manifest = json.loads(z.read("manifest.json"))
               assert natives == [f"_native/{tag}.abi3.so"], f"{zip_name} natives mismatch: {natives}"
               assert wheel_req not in split_manifest.get("requirements", []), f"{zip_name} must remain offline without wheel req"
-          print(f"Verified marketplace zip (slim={slim}) + {len(expected)} per-arch split zips")
+          print(f"Verified universal zip + {len(expected)} per-arch split zips")
           '
           (cd custom_components/unihome/_native && sha256sum *.abi3.so) > dist/SHA256SUMS.txt
           (cd dist/wheels && sha256sum *.whl) >> dist/SHA256SUMS.txt
@@ -300,14 +247,9 @@ jobs:
           ls -lh dist/*.zip dist/wheels/*.whl
           python scripts/changelog_section.py "${TAG#v}" > dist/notes.md
           python -c '
-          import os, pathlib
+          import pathlib
 
-          slim = os.environ.get("PYPI_PUBLISHED") == "true"
-          univ_note = (
-              "Slim pure-Python bundle; HA installs matching single-arch `unihome-core` PyPI wheel automatically"
-              if slim
-              else "All 6 `_native/*.abi3.so` binaries"
-          )
+          univ_note = "All 6 `_native/*.abi3.so` binaries (offline universal)"
           rows = [
               ("unihome.zip", "HACS / Marketplace", univ_note),
               ("unihome-linux-x86_64-musl.zip", "Linux x86_64 (HAOS / Alpine Docker)", "Offline single-arch package"),

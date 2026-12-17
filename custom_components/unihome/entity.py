@@ -820,7 +820,12 @@ class UniHomeEntity(Entity):
         from homeassistant.const import UnitOfTemperature
 
         unit = UnitOfTemperature.FAHRENHEIT if desc.unit == "°F" else UnitOfTemperature.CELSIUS
-        self._attr_native_temperature_unit = unit
+        if entity_cls is not None:
+            from ._platform_helpers import set_temperature_unit
+
+            set_temperature_unit(self, entity_cls, unit)
+        else:
+            self._attr_native_temperature_unit = unit
         tr = self.desc_opts.get("temp_range")
         if tr:
             self._attr_min_temp, self._attr_max_temp = float(tr[0]), float(tr[1])

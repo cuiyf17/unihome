@@ -55,6 +55,7 @@ from unihome.platforms.esphome import (
 )
 
 from .. import _util
+from .._platform_helpers import alias_legacy_temperature_props, set_temperature_unit
 from ..const import DOMAIN
 
 _ESP_BACKUP_RE = re.compile(r"^(.+?)_esphome_backup(?:_\d+)?$")
@@ -844,7 +845,7 @@ class UniHomeEspClimate(_UniHomeEspEntity, ClimateEntity):
         super().__init__(bridge, node_id, mac, info, esp_kind)
         raw_unit = str(getattr(getattr(info, "temperature_unit", None), "name", getattr(info, "temperature_unit", "")) or "")
         unit = UnitOfTemperature.FAHRENHEIT if "FAHRENHEIT" in raw_unit.upper() or raw_unit == "1" else UnitOfTemperature.CELSIUS
-        self._attr_native_temperature_unit = unit
+        set_temperature_unit(self, ClimateEntity, unit)
         _apply_esp_temp_range(
             self,
             info,
@@ -1022,6 +1023,9 @@ class UniHomeEspClimate(_UniHomeEspEntity, ClimateEntity):
 
     async def async_turn_off(self) -> None:
         await self.async_set_hvac_mode(HVACMode.OFF)
+
+
+alias_legacy_temperature_props(UniHomeEspClimate, ClimateEntity)
 
 
 class UniHomeEspCover(_UniHomeEspEntity, CoverEntity):
@@ -1239,7 +1243,7 @@ class UniHomeEspWaterHeater(_UniHomeEspEntity, WaterHeaterEntity):
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
-        self._attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+        set_temperature_unit(self, WaterHeaterEntity, UnitOfTemperature.CELSIUS)
         _apply_esp_temp_range(
             self,
             info,
@@ -1281,6 +1285,9 @@ class UniHomeEspWaterHeater(_UniHomeEspEntity, WaterHeaterEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._bridge.manager.send_water_heater(self._node_id, self._key, on=False)
+
+
+alias_legacy_temperature_props(UniHomeEspWaterHeater, WaterHeaterEntity)
 
 
 class UniHomeEspUpdate(_EspBaseEntity, UpdateEntity):

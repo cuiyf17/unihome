@@ -18,7 +18,12 @@ from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.helpers import entity_registry as er  # noqa: E402
 
 from custom_components.unihome.const import DOMAIN  # noqa: E402
+from custom_components.unihome._platform_helpers import (  # noqa: E402
+    alias_legacy_temperature_props,
+    set_temperature_unit,
+)
 from custom_components.unihome.entity import UniHomeEntity  # noqa: E402
+import custom_components.unihome.bridges.esphome as eb  # noqa: E402
 from custom_components.unihome.bridges.esphome import (  # noqa: E402
     EspHomeHaBridge,
     UniHomeEspClimate,
@@ -297,20 +302,112 @@ async def test_hassbian_140_1_rebind_helper_and_adopt_cand_none_tombstone_purge(
     bridge.close()
 
 
-def test_hassbian_140_2_modern_ha2026_temperature_unit_and_props() -> None:
-    """HA 2026.9+ native temperature units and range metadata populate cleanly without legacy shims."""
+def test_hassbian_140_2_legacy_and_modern_temperature_unit_and_props(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HA 2026.9-2026.10 (pre-2026.11) and 2026.11+ both expose temperature_unit and temp props."""
+
+    class _LegacyClimateBase:
+        """Simulates HA 2026.9-2026.10 ClimateEntity without native_* attrs."""
+
+        _attr_temperature_unit: Any = None
+
+        @property
+        def temperature_unit(self) -> Any:
+            return self._attr_temperature_unit
+
+    class _LegacyWaterHeaterBase:
+        """Simulates HA 2026.9-2026.10 WaterHeaterEntity without native_* attrs."""
+
+        _attr_temperature_unit: Any = None
+
+        @property
+        def temperature_unit(self) -> Any:
+            return self._attr_temperature_unit
 
     class _ModernClimateBase:
         _attr_native_temperature_unit: Any = None
 
+        @property
+        def native_temperature_unit(self) -> Any:
+            return self._attr_native_temperature_unit
+
+        @property
+        def native_current_temperature(self) -> float | None:
+            return None
+
+    class _SampleLegacyClimate(_LegacyClimateBase):
+        @property
+        def native_current_temperature(self) -> float | None:
+            return 22.5
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            return 24.0
+
+        @property
+        def native_target_temperature_low(self) -> float | None:
+            return 20.0
+
+        @property
+        def native_target_temperature_high(self) -> float | None:
+            return 26.0
+
+    alias_legacy_temperature_props(_SampleLegacyClimate, _LegacyClimateBase)
+    leg_c = _SampleLegacyClimate()
+    set_temperature_unit(leg_c, _LegacyClimateBase, UnitOfTemperature.FAHRENHEIT)
+    assert leg_c.temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert not hasattr(leg_c, "_attr_native_temperature_unit")
+    assert leg_c.current_temperature == 22.5
+    assert leg_c.target_temperature == 24.0
+    assert leg_c.target_temperature_low == 20.0
+    assert leg_c.target_temperature_high == 26.0
+
+    class _SampleLegacyWaterHeater(_LegacyWaterHeaterBase):
+        @property
+        def native_current_temperature(self) -> float | None:
+            return 41.0
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            return 45.0
+
+    alias_legacy_temperature_props(_SampleLegacyWaterHeater, _LegacyWaterHeaterBase)
+    leg_wh = _SampleLegacyWaterHeater()
+    set_temperature_unit(leg_wh, _LegacyWaterHeaterBase, UnitOfTemperature.CELSIUS)
+    assert leg_wh.temperature_unit == UnitOfTemperature.CELSIUS
+    assert not hasattr(leg_wh, "_attr_native_temperature_unit")
+    assert leg_wh.current_temperature == 41.0
+    assert leg_wh.target_temperature == 45.0
+
+    # Modern HA 2026.11+ base class populates _attr_native_temperature_unit and leaves legacy aliases unbound.
+    class _SampleModernClimate(_ModernClimateBase):
+        @property
+        def native_target_temperature(self) -> float | None:
+            return 25.0
+
+        @property
+        def native_target_temperature_low(self) -> float | None:
+            return 21.0
+
+        @property
+        def native_target_temperature_high(self) -> float | None:
+            return 27.0
+
+    alias_legacy_temperature_props(_SampleModernClimate, _ModernClimateBase)
+    mod_c = _SampleModernClimate()
+    set_temperature_unit(mod_c, _ModernClimateBase, UnitOfTemperature.CELSIUS)
+    assert mod_c.native_temperature_unit == UnitOfTemperature.CELSIUS
+    assert not hasattr(mod_c, "_attr_temperature_unit")
+    assert not hasattr(_SampleModernClimate, "target_temperature_low")
+
+    # UniHomeEntity.init_temperature_range delegates to set_temperature_unit cleanly.
     dummy_ent = SimpleNamespace(desc_opts={"temp_range": (16, 30, 0.5)})
     UniHomeEntity.init_temperature_range(
-        dummy_ent, _ModernClimateBase, SimpleNamespace(unit="°F"), with_step=True
+        dummy_ent, _LegacyClimateBase, SimpleNamespace(unit="°F"), with_step=True
     )
-    assert dummy_ent._attr_native_temperature_unit == UnitOfTemperature.FAHRENHEIT
+    assert dummy_ent._attr_temperature_unit == UnitOfTemperature.FAHRENHEIT
     assert dummy_ent._attr_min_temp == 16.0 and dummy_ent._attr_max_temp == 30.0
 
-    # Real UniHomeEspClimate and UniHomeEspWaterHeater on HA 2026.9+ native APIs.
+    # Real UniHomeEspClimate and UniHomeEspWaterHeater under monkeypatched legacy base classes.
     mgr = EspHomeManager(persistent=False)
     mgr.set_specs([EspHomeNodeSpec(node_id="n1", name="n1", friendly_name="N1", host="10.0.0.51", mac="AA:BB:CC:DD:EE:51")])
     mgr._nodes["n1"].connected = True
@@ -332,6 +429,9 @@ def test_hassbian_140_2_modern_ha2026_temperature_unit_and_props() -> None:
         is_node_connected=lambda _nid: True,
     )
 
+    monkeypatch.setattr(eb, "ClimateEntity", _LegacyClimateBase)
+    monkeypatch.setattr(eb, "WaterHeaterEntity", _LegacyWaterHeaterBase)
+
     c_ent = UniHomeEspClimate(
         fake_bridge,
         "n1",
@@ -339,7 +439,8 @@ def test_hassbian_140_2_modern_ha2026_temperature_unit_and_props() -> None:
         _make_info("ClimateInfo", key=1, name="AC", supports_two_point_target_temperature=True),
         "climate",
     )
-    assert c_ent._attr_native_temperature_unit == UnitOfTemperature.CELSIUS
+    assert c_ent._attr_temperature_unit == UnitOfTemperature.CELSIUS
+    assert "_attr_native_temperature_unit" not in c_ent.__dict__
 
     wh_ent = UniHomeEspWaterHeater(
         fake_bridge,
@@ -348,7 +449,8 @@ def test_hassbian_140_2_modern_ha2026_temperature_unit_and_props() -> None:
         _make_info("WaterHeaterInfo", key=2, name="Tank"),
         "water_heater",
     )
-    assert wh_ent._attr_native_temperature_unit == UnitOfTemperature.CELSIUS
+    assert wh_ent._attr_temperature_unit == UnitOfTemperature.CELSIUS
+    assert "_attr_native_temperature_unit" not in wh_ent.__dict__
 
     # Dead write-only attributes are absent on ESPHome entity instances.
     s_ent = UniHomeEspSensor(
