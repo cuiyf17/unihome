@@ -438,8 +438,17 @@ def _smartcore_gemini_enabled(options: Mapping[str, Any] | None) -> bool:
     return bool(isinstance(gem, Mapping) and gem.get("enabled"))
 
 
+def _has_ha_component(hass: Any, *names: str) -> bool:
+    comps = getattr(getattr(hass, "config", None), "components", None)
+    if not comps:
+        return True
+    return any(n in comps for n in names)
+
+
 async def _ensure_smartcore_gemini_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: Any) -> None:
     """Forward ``conversation`` or add the Gemini entity when SmartCore Gemini Home is enabled."""
+    if not _has_ha_component(hass, "conversation"):
+        return
     from .const import AI_PLATFORM
     from .conversation import add_missing_conversation_agents
 
@@ -461,12 +470,17 @@ async def _ensure_ai_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: A
     ai = _attached_ai(rt)
     if ai is None or not ai.enabled:
         return
+    has_conv = _has_ha_component(hass, "conversation")
+    has_assist = _has_ha_component(hass, "assist_pipeline", "conversation")
+    has_ai_task = _has_ha_component(hass, "ai_task")
+    if not (has_conv or has_assist or has_ai_task):
+        return
     from .const import AI_PLATFORM, AI_STT_PLATFORM, AI_TASK_PLATFORM, AI_TTS_PLATFORM
     from .conversation import add_missing_conversation_agents
 
     todo: list[str] = []
     mark_flags: list[str] = []
-    if not ai.agent_loaded:
+    if has_conv and not ai.agent_loaded:
         if add_missing_conversation_agents(hass, entry, add_ai=True) or getattr(
             rt, "_smartcore_agent_loaded", False
         ):
@@ -474,13 +488,13 @@ async def _ensure_ai_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: A
         else:
             mark_flags.append("agent_loaded")
             todo.append(AI_PLATFORM)
-    if ai.stt_cfg.enabled and not ai.stt_loaded:
+    if has_assist and ai.stt_cfg.enabled and not ai.stt_loaded:
         mark_flags.append("stt_loaded")
         todo.append(AI_STT_PLATFORM)
-    if ai.tts_cfg.enabled and not ai.tts_loaded:
+    if has_assist and ai.tts_cfg.enabled and not ai.tts_loaded:
         mark_flags.append("tts_loaded")
         todo.append(AI_TTS_PLATFORM)
-    if ai.task_cfg.enabled and not ai.task_loaded:
+    if has_ai_task and ai.task_cfg.enabled and not ai.task_loaded:
         mark_flags.append("task_loaded")
         todo.append(AI_TASK_PLATFORM)
     if todo:

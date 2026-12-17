@@ -36,6 +36,12 @@ async def ws_system_optimizer_scan(
         vol.Optional("purge_deleted_registry", default=False): bool,
         vol.Optional("disable_entry_ids", default=list): [str],
         vol.Optional("enable_entry_ids", default=list): [str],
+        vol.Optional("apply_recommended_safe", default=False): bool,
+        vol.Optional("adopt_switch_as_x", default=False): bool,
+        vol.Optional("adopt_router_wan", default=False): bool,
+        vol.Optional("install_stub_domains", default=list): [str],
+        vol.Optional("remove_stub_domains", default=list): [str],
+        vol.Optional("archive_custom_components", default=list): [str],
     },
     pass_rt=True,
 )
@@ -45,7 +51,7 @@ async def ws_system_optimizer_apply(
     msg: dict,
     rt: Any,
 ) -> None:
-    """Apply safe memory trim, orphan registry cleanup, or ConfigEntry enable/disable."""
+    """Apply safe memory trim, orphan registry cleanup, stubs, archival, or takeovers."""
 
     async def _work() -> dict[str, Any]:
         from ..ecosystems.system_optimizer import async_apply_ha_optimization
@@ -58,6 +64,12 @@ async def ws_system_optimizer_apply(
                 "purge_deleted_registry": bool(msg.get("purge_deleted_registry", False)),
                 "disable_entry_ids": list(msg.get("disable_entry_ids") or ()),
                 "enable_entry_ids": list(msg.get("enable_entry_ids") or ()),
+                "apply_recommended_safe": bool(msg.get("apply_recommended_safe", False)),
+                "adopt_switch_as_x": bool(msg.get("adopt_switch_as_x", False)),
+                "adopt_router_wan": bool(msg.get("adopt_router_wan", False)),
+                "install_stub_domains": list(msg.get("install_stub_domains") or ()),
+                "remove_stub_domains": list(msg.get("remove_stub_domains") or ()),
+                "archive_custom_components": list(msg.get("archive_custom_components") or ()),
             },
         )
 

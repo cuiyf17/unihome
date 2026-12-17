@@ -75,11 +75,15 @@ def normalize(raw: Any) -> dict[str, Any]:
         return default_filters()
     if not isinstance(raw, Mapping):
         raise FilterError("filters must be an object")
-    unknown = set(raw) - set(DEFAULT_FILTERS)
+    unknown = set(raw) - set(DEFAULT_FILTERS) - {"bridge_only"}
     if unknown:
         raise FilterError(f"unknown filter {min(unknown)}")
     out = default_filters()
     out["homes"] = _items(raw.get("homes"), "homes")
+    if "bridge_only" in raw:
+        bo = _items(raw.get("bridge_only"), "bridge_only")
+        if bo:
+            out["bridge_only"] = bo
     for c in CATEGORIES:
         body = raw.get(c)
         if body is None:

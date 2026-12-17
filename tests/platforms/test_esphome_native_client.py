@@ -481,6 +481,9 @@ async def _run_full_protocol_check(psk: bytes | None, password: str) -> None:
     finally:
         await client.close()
         await srv.stop()
+        from unihome.net.io_hub import async_close_io_hub
+
+        await async_close_io_hub()
 
 
 async def test_native_client_plaintext_and_noise_full_loopback() -> None:
@@ -499,6 +502,9 @@ async def test_native_client_invalid_password_rejected() -> None:
     finally:
         await client.close()
         await srv.stop()
+        from unihome.net.io_hub import async_close_io_hub
+
+        await async_close_io_hub()
 
 
 async def test_esphome_manager_and_bridge_end_to_end_native_client(monkeypatch: pytest.MonkeyPatch) -> None:

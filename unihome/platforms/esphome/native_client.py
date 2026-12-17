@@ -616,12 +616,13 @@ class EspHomeNativeClient(EspHomeProxyClient):
     @property
     def _connection(self) -> Any:
         """Expose active transport handle for ``EspHomeManager.get_client`` liveness check."""
-        return self._writer if self._connected else None
+        return (self._writer if self._writer is not None else self._native_conn_id) if self._connected else None
 
     async def connect(self, timeout: float = 10.0, *, login: bool = True) -> EspHomeDeviceInfo:
         async with self._connect_lock:
             if (
                 self._writer is not None
+                or self._native_conn_id
                 or self._connected
                 or self._rx_task is not None
                 or self._ping_task is not None
@@ -687,7 +688,8 @@ class EspHomeNativeClient(EspHomeProxyClient):
                     api_version_major=api_maj,
                     api_version_minor=api_min,
                 )
-                self._ping_task = asyncio.create_task(self._ping_loop(gen), name=f"esphome-ping-{self.name}")
+                if not self._native_conn_id:
+                    self._ping_task = asyncio.create_task(self._ping_loop(gen), name=f"esphome-ping-{self.name}")
                 self.last_error = ""
                 return self.device_info_obj
             except Exception as exc:

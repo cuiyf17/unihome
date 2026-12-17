@@ -77,7 +77,19 @@ const L = {
     opt_del_devs: "孤立已删除设备",
     opt_purge_btn: "清理残留已删除实体/设备",
     opt_purged_msg: "已清理 {ents} 个孤立实体与 {devs} 个孤立设备",
-    opt_esphome_warn: "检测到已忽略的 ESPHome 条目，但内置 mDNS 发现仍使 aioesphomeapi 常驻内存。建议在 configuration.yaml 中关闭 built-in ESPHome mDNS。",
+    opt_esphome_warn: "检测到已忽略的 ESPHome 条目且内置 mDNS 发现仍使 aioesphomeapi 常驻内存。可点击下方一键安装 custom_components/esphome 空覆盖桩（或直接在设备固件 YAML 中关闭 mDNS）。",
+    opt_apply_safe_btn: "一键安全优化与接管",
+    opt_takeover_title: "全系统自动检测与接管建议",
+    opt_takeover_none: "当前未发现待接管或可安全停用的多余集成。",
+    opt_stubs_title: "零依赖空覆盖桩（屏蔽内置发现依赖）",
+    opt_unused_cc_title: "未使用的 custom_components 目录",
+    opt_iohub_title: "Rust SmartCoreIoHub 原生内核状态",
+    opt_restart_toast: "已应用；请重启 Home Assistant 以完成依赖卸载",
+    opt_stub_install: "安装空桩",
+    opt_stub_remove: "移除空桩",
+    opt_archive_btn: "归档目录",
+    opt_go_btn: "前往处理",
+    opt_apply_btn: "立即执行",
     opt_redundant_title: "可由 UniHome 替代的冗余集成",
     opt_redundant_none: "未发现冗余集成条目。",
     opt_idle_title: "零引用的闲置可选集成",
@@ -167,7 +179,19 @@ const L = {
     opt_del_devs: "Orphaned Deleted Devices",
     opt_purge_btn: "Purge Orphaned Registry Entries",
     opt_purged_msg: "Purged {ents} orphaned entities and {devs} orphaned devices",
-    opt_esphome_warn: "Ignored ESPHome entries detected while aioesphomeapi is still loaded via built-in mDNS discovery. Consider disabling built-in ESPHome mDNS in configuration.yaml.",
+    opt_esphome_warn: "Ignored ESPHome entries detected while aioesphomeapi stays loaded via built-in mDNS discovery. Install the zero-dependency custom_components/esphome override stub below (or disable mDNS inside each ESPHome device YAML).",
+    opt_apply_safe_btn: "Safe Optimize & Takeover",
+    opt_takeover_title: "Auto-Detected Integrations & Takeover Plan",
+    opt_takeover_none: "No pending redundant integrations or safe takeovers detected.",
+    opt_stubs_title: "Zero-Dependency Override Stubs",
+    opt_unused_cc_title: "Unused custom_components Directories",
+    opt_iohub_title: "Rust SmartCoreIoHub Native Telemetry",
+    opt_restart_toast: "Applied; restart Home Assistant to finalize stub changes",
+    opt_stub_install: "Install Stub",
+    opt_stub_remove: "Remove Stub",
+    opt_archive_btn: "Archive",
+    opt_go_btn: "Open",
+    opt_apply_btn: "Apply",
     opt_redundant_title: "Redundant Integrations Superseded by UniHome",
     opt_redundant_none: "No redundant integrations found.",
     opt_idle_title: "Idle Optional Integrations (0 Refs)",
@@ -479,6 +503,11 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
   const disabled = (opt && Array.isArray(opt.disabled_entries) && opt.disabled_entries) || [];
   const prot = (opt && Array.isArray(opt.protected_entries) && opt.protected_entries) || [];
   const guides = (opt && Array.isArray(opt.guides) && opt.guides) || [];
+  const stubs = (opt && Array.isArray(opt.override_stubs) && opt.override_stubs) || [];
+  const unusedCc = (opt && Array.isArray(opt.unused_custom_components) && opt.unused_custom_components) || [];
+  const takeover = (opt && Array.isArray(opt.takeover_plan) && opt.takeover_plan) || [];
+  const iohub = (opt && opt.rust_io_hub) || null;
+  const safeCount = Number(opt?.recommended_safe_count || 0);
   const heavy = Array.isArray(mem.heavy_modules) ? mem.heavy_modules : [];
 
   const orphEnts = Number(storage.deleted_entities_orphan || 0);
@@ -503,7 +532,8 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
       <span class="sp"></span>
       <span class="acts">
         <button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_scan" ${isBusy ? "disabled" : ""}>${icon("refresh", 14, busy && busy.has("opt_scan") ? "spin" : "")}${esc(s.opt_rescan)}</button>
-        <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_trim" ${isBusy ? "disabled" : ""}>${icon("flash", 14)}${esc(s.opt_trim_btn)}</button>
+        <button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_trim" ${isBusy ? "disabled" : ""}>${icon("flash", 14)}${esc(s.opt_trim_btn)}</button>
+        <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_apply_safe" ${isBusy ? "disabled" : ""}>${icon("check", 14)}${esc(s.opt_apply_safe_btn)}${safeCount ? ` (${safeCount})` : ""}</button>
       </span>
     </h2>
     <p class="muted">${esc(s.opt_hint)}</p>
@@ -516,6 +546,7 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
         ${renderKpi(icon("cog-outline", 22), "", mem.threads ?? "–", s.opt_threads, esc)}
         ${renderKpi(icon("flash", 22), "ok", `${mem.python_alloc || "pymalloc"} / ${mem.c_allocator || "unknown"}`, s.opt_alloc, esc)}
       </div>
+      ${iohub ? `<div style="margin-bottom:10px"><span class="muted" style="font-size:12.5px">${esc(s.opt_iohub_title)}:</span><div class="opt-pills"><span class="pill ${iohub.active ? "ok" : ""}">${iohub.active ? "ACTIVE" : "IDLE"}</span><span class="pill num">ESPHome: ${esc(iohub.esphome_conns ?? 0)}</span><span class="pill num">HCI Taps: ${esc(iohub.hci_taps ?? 0)}</span><span class="pill num">BLE Filtered/Dedup: ${esc((iohub.ble_dropped_filter || 0) + (iohub.ble_dropped_dedup || 0))}</span><span class="pill num">Bridge-Only: ${esc(iohub.bridge_only_count ?? 0)}</span></div></div>` : ""}
       <div>
         <span class="muted" style="font-size:12.5px">${esc(s.opt_heavy)}:</span>
         <div class="opt-pills">${heavy.length ? heavy.map((m) => `<span class="pill"><code>${esc(m)}</code></span>`).join("") : `<span class="muted">${esc(s.opt_heavy_none)}</span>`}</div>
@@ -523,6 +554,12 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
     `}
   </article>
   ${opt ? `<article class="card">
+    <h2>${icon("flash", 20)}<span>${esc(s.opt_takeover_title)}</span><span class="sp"></span><span class="pill num">${takeover.length}</span></h2>
+    ${takeover.length ? takeover.map((it) => `<div class="row"><div class="name"><b>${esc(isZh ? (it.title_zh || it.title) : it.title)}</b><small>${esc(isZh ? (it.description_zh || it.description) : it.description)}</small></div><div class="acts">${it.estimated_mb ? `<span class="pill">${esc(`~${it.estimated_mb} MB`)}</span>` : ""}<span class="pill ${it.safe ? "ok" : "warn"}">${esc(it.safe ? s.opt_safe_badge : s.opt_unsafe_badge)}</span>${it.action_kind === "apply" ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify(it.apply_payload || {}))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_apply_btn)}</button>` : `<button type="button" class="btn sm" data-a="nav" data-p="${esc(it.target_view || "ecosystems")}">${esc(s.opt_go_btn)}</button>`}</div></div>`).join("") : `<div class="empty" style="padding:14px"><p>${esc(s.opt_takeover_none)}</p></div>`}
+    ${stubs.length ? `<details class="sub-card" style="margin-top:12px" open><summary><span>${esc(s.opt_stubs_title)}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">${stubs.map((sb) => `<div class="row"><div class="name"><b><code>${esc(sb.domain)}</code></b></div><div class="acts"><span class="pill ${sb.installed ? "ok" : (sb.conflict_custom ? "warn" : "")}">${esc(sb.installed ? (isZh ? "已安装" : "Installed") : (sb.conflict_custom ? (isZh ? "已有自定义" : "Custom Dir") : (isZh ? "未安装" : "Not Installed")))}</span>${!sb.conflict_custom ? (sb.installed ? `<button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify({ remove_stub_domains: [sb.domain] }))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_stub_remove)}</button>` : `<button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify({ install_stub_domains: [sb.domain] }))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_stub_install)}</button>`) : ""}</div></div>`).join("")}</div></details>` : ""}
+    ${unusedCc.length ? `<details class="sub-card" style="margin-top:12px" open><summary><span>${esc(s.opt_unused_cc_title)} (${unusedCc.length})</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">${unusedCc.map((c) => `<div class="row"><div class="name"><b>${esc(c.name || c.domain)} <code>${esc(c.domain)}</code></b><small>${esc(c.version ? `v${c.version} · ` : "")}${esc(`${c.size_kb ?? 0} KB`)}</small></div><div class="acts"><button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify({ archive_custom_components: [c.domain] }))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_archive_btn)}</button></div></div>`).join("")}</div></details>` : ""}
+  </article>
+  <article class="card">
     <h2>${icon("delete-outline", 20)}<span>${esc(s.opt_reg_title)}</span><span class="sp"></span>
       <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_purge" ${isBusy || (orphEnts === 0 && orphDevs === 0) ? "disabled" : ""}>${icon("delete-outline", 14)}${esc(s.opt_purge_btn)}</button>
     </h2>
@@ -681,6 +718,20 @@ export async function handleAction({ fn, ds, panel, WS }) {
       cur.last_opt_trim = res?.trim_memory || null;
       cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
       panel._toast?.(panel.t ? panel.t.saved : "Done");
+    });
+  }
+
+  if (fn === "opt_apply_safe" || fn === "opt_action") {
+    let payload = { apply_recommended_safe: true };
+    if (fn === "opt_action" && ds.payload) {
+      try { payload = JSON.parse(ds.payload); } catch { payload = {}; }
+    }
+    return busyCall(panel, "opt_apply", async () => {
+      const res = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_APPLY", "unihome/system_optimizer_apply"), payload);
+      if (res?.trim_memory) cur.last_opt_trim = res.trim_memory;
+      cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+      const locStr = loc(panel._effLang ? panel._effLang() : panel.lang);
+      panel._toast?.(res?.restart_required ? locStr.opt_restart_toast : (panel.t ? panel.t.saved : "Done"));
     });
   }
 

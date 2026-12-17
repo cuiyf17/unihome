@@ -3,7 +3,7 @@ import { bannerHtml, copyText, esc as _esc, handleRouterBleAction, isZhLang, NO_
 
 const ROOT_CSS = `.steps{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:16px}.steps span{font-size:13px;color:var(--uh-sec);border-radius:999px;padding:6px 12px;background:var(--um)}.steps span.on{background:var(--uh-pri);color:#fff}.steps span.done{background:var(--us);color:var(--uh-pri)}ol.plan{display:grid;margin:0;padding-left:22px;gap:10px}ol.plan li{padding-left:4px}.subcard{background:color-mix(in oklab,var(--uh-s2) 36%,var(--uh-s1))}`;
 const LOGS_CSS = `.logs{font-family:var(--code-font-family,monospace);font-size:12.5px;scrollbar-width:thin;scrollbar-color:color-mix(in oklab,var(--uh-sec) 40%,transparent) transparent;line-height:1.55;max-height:calc(100dvh - 300px);min-height:300px;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;overscroll-behavior:contain;padding:8px 0}.logs div{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:1px 12px;white-space:pre-wrap;word-break:break-word}.logs div:hover{background:var(--um)}.logs .lv{font-weight:600;width:58px}.lv.INFO{color:var(--uh-pri)}.lv.DEBUG{color:var(--uh-sec)}.lv.WARNING{color:var(--uh-warn)}.lv.ERROR{color:var(--uh-err)}.log-diag{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px;font-size:12px}.log-diag .pill{font-size:11.5px}`;
-const SUB_CSS = `.qr{display:flex;align-items:center;flex-wrap:wrap;gap:20px}.qr img,.qr .ph{width:200px;height:200px;border-radius:12px;background:#fff;padding:8px;border:1px solid var(--uh-div);display:inline-flex;align-items:center;justify-content:center;color:var(--uh-sec)}.sticky-foot{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:2;padding:12px 18px;border-radius:14px;background:color-mix(in oklab,var(--uh-s1) 94%,transparent);border:1px solid var(--upb);backdrop-filter:blur(12px)}.dirty{color:var(--uh-warn);font-size:13px}.kin{width:250px;font-family:var(--code-font-family,monospace);font-size:12.5px}.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,210px) 36px;gap:8px 12px;align-items:center;padding:11px 0;border-top:1px solid var(--uh-div)}.set:first-of-type{border-top:0}.set input[type=checkbox]{justify-self:end;display:block;margin-inline-start:auto;flex:none;appearance:none;position:relative;width:40px;height:22px;min-width:40px;min-height:0;padding:0;border-radius:999px;border:1.5px solid var(--uh-bdr);background:var(--um);cursor:pointer;transition:background .15s,border-color .15s}.set input[type=checkbox]::before{content:"";position:absolute;top:50%;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;border:1px solid var(--uh-div);transform:translateY(-50%);transition:transform .15s}.set input[type=checkbox]:checked{background:var(--uh-pri);border-color:var(--uh-pri)}.set input[type=checkbox]:checked::before{transform:translate(18px,-50%);border-color:transparent}.set input[type=checkbox]:focus-visible{outline:2px solid var(--uh-pri);outline-offset:2px}.set b{font-weight:500;font-size:14px}.set small{display:block;font-size:12px;margin-top:2px;color:var(--uh-sec)}.set input:not([type=checkbox]),.set select{width:100%}.flt-sec{padding:14px 0;border-top:1px solid var(--uh-div)}.flt-sec:first-of-type{border-top:0;padding-top:4px}.flt-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.flt-hd select{width:auto;min-height:32px;padding:4px 12px;font-size:12.5px;border-radius:999px;background:var(--uh-s2);border-color:var(--uh-div);font-weight:500}.chips label{position:relative;display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:500;padding:6px 13px;min-height:34px;border-radius:999px;background:var(--uh-s2);border:1.5px solid var(--uh-div);color:var(--uh-pt);max-width:100%;overflow-wrap:anywhere;cursor:pointer;transition:background .15s,border-color .15s}.chips label:hover{border-color:var(--upb)}.chips label:is(.on,:has(:checked)){background:var(--us);border-color:var(--uh-pri);color:var(--uh-pri);font-weight:600}.chips label:is(.on,:has(:checked))::before{content:"✓";font-size:11.5px;font-weight:700}.chips label:has(:focus-visible){outline:2px solid var(--uh-pri);outline-offset:2px}.chips input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}.btn{white-space:nowrap}.set.nav{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 16px}.set.nav>:first-child{flex:1 1 240px;min-inline-size:0}.rb-sec{margin-top:12px;padding-top:12px;border-top:1px solid var(--uh-div)}.rb-hdr{display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px}.rb-rows{display:grid;gap:8px;margin-top:8px}.rb-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}.rb-row .name{flex:1 1 240px;min-inline-size:0}.rb-row .name small{display:block;font-size:12px;color:var(--uh-sec);margin-top:3px}.rb-pills{display:inline-flex;flex-wrap:wrap;gap:5px;margin-inline-start:6px;vertical-align:middle}.rb-togs{display:grid;gap:6px;margin-top:10px}.rb-acts{display:flex;flex-wrap:wrap;gap:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}@container(max-width:480px){.set{grid-template-columns:1fr auto}.set>:nth-child(2){grid-column:1/-1;grid-row:2}}@media(max-width:640px){.kform{flex-wrap:nowrap}.kin{flex:1;min-width:0;width:auto}}`;
+const SUB_CSS = `.qr{display:flex;align-items:center;flex-wrap:wrap;gap:20px}.qr img,.qr .ph{width:200px;height:200px;border-radius:12px;background:#fff;padding:8px;border:1px solid var(--uh-div);display:inline-flex;align-items:center;justify-content:center;color:var(--uh-sec)}.sticky-foot{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:2;padding:12px 18px;border-radius:14px;background:color-mix(in oklab,var(--uh-s1) 94%,transparent);border:1px solid var(--upb);backdrop-filter:blur(12px)}.dirty{color:var(--uh-warn);font-size:13px}.kin{width:250px;font-family:var(--code-font-family,monospace);font-size:12.5px}.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,210px) 36px;gap:8px 12px;align-items:center;padding:11px 0;border-top:1px solid var(--uh-div)}.set:first-of-type{border-top:0}.set input[type=checkbox]{justify-self:end;display:block;margin-inline-start:auto;flex:none;appearance:none;position:relative;width:40px;height:22px;min-width:40px;min-height:0;padding:0;border-radius:999px;border:1.5px solid var(--uh-bdr);background:var(--um);cursor:pointer;transition:background .15s,border-color .15s}.set input[type=checkbox]::before{content:"";position:absolute;top:50%;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;border:1px solid var(--uh-div);transform:translateY(-50%);transition:transform .15s}.set input[type=checkbox]:checked{background:var(--uh-pri);border-color:var(--uh-pri)}.set input[type=checkbox]:checked::before{transform:translate(18px,-50%);border-color:transparent}.set input[type=checkbox]:focus-visible{outline:2px solid var(--uh-pri);outline-offset:2px}.set b{font-weight:500;font-size:14px}.set small{display:block;font-size:12px;margin-top:2px;color:var(--uh-sec)}.set input:not([type=checkbox]),.set select{width:100%}.flt-sec{padding:14px 0;border-top:1px solid var(--uh-div)}.flt-sec:first-of-type{border-top:0;padding-top:4px}.flt-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.flt-hd select{width:auto;min-height:32px;padding:4px 12px;font-size:12.5px;border-radius:999px;background:var(--uh-s2);border-color:var(--uh-div);font-weight:500}.chips label{position:relative;display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:500;padding:6px 13px;min-height:34px;border-radius:999px;background:var(--uh-s2);border:1.5px solid var(--uh-div);color:var(--uh-pt);max-width:100%;overflow-wrap:anywhere;cursor:pointer;transition:background .15s,border-color .15s}.chips label:hover{border-color:var(--upb)}.chips label:is(.on,:has(:checked)){background:var(--us);border-color:var(--uh-pri);color:var(--uh-pri);font-weight:600}.chips label:is(.on,:has(:checked))::before{content:"✓";font-size:11.5px;font-weight:700}.chips label:has(:focus-visible){outline:2px solid var(--uh-pri);outline-offset:2px}.chips input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}.btn{white-space:nowrap}.set.nav{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 16px}.set.nav>:first-child{flex:1 1 240px;min-inline-size:0}.rb-sec{margin-top:12px;padding-top:12px;border-top:1px solid var(--uh-div)}.rb-hdr{display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px}.rb-rows{display:grid;gap:8px;margin-top:8px}.rb-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}.rb-row .name{flex:1 1 240px;min-inline-size:0}.rb-row .name small{display:block;font-size:12px;color:var(--uh-sec);margin-top:3px}.rb-pills{display:inline-flex;flex-wrap:wrap;gap:5px;margin-inline-start:6px;vertical-align:middle}.rb-togs{display:grid;gap:6px;margin-top:10px}.rb-acts{display:flex;flex-wrap:wrap;gap:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.set-tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}.set-pane[hidden]{display:none !important}.set-pane[data-pane="general"]{order:-1}.set-shortcuts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.set-opt-pills{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}@container(max-width:480px){.set{grid-template-columns:1fr auto}.set>:nth-child(2){grid-column:1/-1;grid-row:2}}@media(max-width:640px){.kform{flex-wrap:nowrap}.kin{flex:1;min-width:0;width:auto}}`;
 
 export function render({ data: w, busy, esc = _esc, icon, t, panel }) {
   const stepCls = (n) => (w.step === n ? "on" : w.step > n ? "done" : "");
@@ -123,10 +123,19 @@ export function renderImport({ t, s, eq, opt, icon, esc = _esc, bn, panel }) {
     }
     return `<div class="flt-sec"><div class="flt-hd"><b>${t["flt_" + c]}</b><select data-bind="flt.${c}.mode">${opt("exclude", t.flt_exclude, d[c].mode === "exclude")}${opt("include", t.flt_include, d[c].mode === "include")}</select></div><div class="chips">${opts.length ? opts.map((o) => chip(`flt.${c}.item`, o.value, o.label, sel.has(o.value))).join("") : `<span class="muted">–</span>`}</div></div>`;
   };
+  const boSel = new Set(d.bridge_only || []);
+  const boChips = allDevs.length
+    ? allDevs.map((x) => chip(
+        "flt.bridge_only",
+        x.did,
+        `${x.name}${x.room ? " · " + x.room : ""}${homes.length > 1 && x.home ? ` [${x.home}]` : ""}`,
+        boSel.has(x.did),
+      )).join("")
+    : `<span class="muted">–</span>`;
   return (
     useCss(panel, "data-uh-root-sub-css", SUB_CSS) +
     bn(t.flt_hint) +
-    `<div class="card"><h2>${icon("home-automation")}${t.flt_homes}</h2><div class="chips">${homes.length ? homes.map((h) => chip("flt.home", h.value, `${h.value} (${h.count})`, (d.homes || []).includes(h.value))).join("") : `<span class="muted">${t.flt_no_homes}</span>`}</div><small class="muted">${t.flt_homes_hint}</small></div><div class="card mt"><h2>${icon("tune")}${t.flt_title}<span class="sp"></span><label class="muted">${t.flt_logic} <select data-bind="flt.logic">${opt("or", t.flt_or, d.logic === "or")}${opt("and", t.flt_and, d.logic === "and")}</select></label></h2>${FCATS.map(cat).join("")}</div><div class="card mt acts sticky-foot"><span class="num"><b>${pv.included ?? "–"}</b> / ${pv.total ?? "–"} ${t.flt_match}</span><span class="sp"></span>${dirty ? `<span class="dirty">● ${t.changed}</span><button class="btn" data-a="flt_discard">${t.cancel}</button>` : ""}<button class="btn pri" data-a="flt_save" ${dirty ? "" : "disabled"}>${t.save}</button></div>`
+    `<div class="card"><h2>${icon("home-automation")}${t.flt_homes}</h2><div class="chips">${homes.length ? homes.map((h) => chip("flt.home", h.value, `${h.value} (${h.count})`, (d.homes || []).includes(h.value))).join("") : `<span class="muted">${t.flt_no_homes}</span>`}</div><small class="muted">${t.flt_homes_hint}</small></div><div class="card mt"><h2>${icon("tune")}${t.flt_title}<span class="sp"></span><label class="muted">${t.flt_logic} <select data-bind="flt.logic">${opt("or", t.flt_or, d.logic === "or")}${opt("and", t.flt_and, d.logic === "and")}</select></label></h2>${FCATS.map(cat).join("")}</div><div class="card mt"><h2>${icon("lan-connect")}${esc(panel?._zh ? "仅桥接（不建 HA 实体）" : "Bridge Only (Skip HA Entities)")}</h2><small class="muted" style="display:block;margin-bottom:10px">${esc(panel?._zh ? "勾选后的设备不在 Home Assistant 创建 Python 实体与历史记录，但仍保留在 SmartCore 内核供 HomeKit / Matter / Gemini 毫秒级直控（大幅减少 HA 内存与数据库磨损）。" : "Checked devices skip Home Assistant Python entity & recorder creation while remaining available to HomeKit, Matter, and Gemini via SmartCore.")}</small><div class="chips">${boChips}</div></div><div class="card mt acts sticky-foot"><span class="num"><b>${pv.included ?? "–"}</b> / ${pv.total ?? "–"} ${t.flt_match}</span><span class="sp"></span>${dirty ? `<span class="dirty">● ${t.changed}</span><button class="btn" data-a="flt_discard">${t.cancel}</button>` : ""}<button class="btn pri" data-a="flt_save" ${dirty ? "" : "disabled"}>${t.save}</button></div>`
   );
 }
 
@@ -300,12 +309,58 @@ export function renderSettings({ t, s, panel, lang, LANGS, eq, opt, icon, esc = 
   const hlpCard = pick3("Registered in the HA Card Picker — search 'UniHome' in a Panel or Sections dashboard view, or copy the YAML snippet.", "已自动注册到 HA 卡片选择器，新建「面板（单张卡片）」或「分区」视图仪表盘时可直接搜索 UniHome 选用，或复制右侧配置。", "已自動註冊到 HA 卡片選擇器，新建「面板（單張卡片）」或「分區」儀表板時可直接搜尋 UniHome 選用，或複製右側配置。");
   const homeSw = (lbl, hlp, scope, on) => `<div class="set"><div><b>${esc(lbl)}</b><small>${esc(hlp)}</small></div><div><input type="checkbox" role="switch" aria-label="${esc(lbl)}" data-ch="set_home" data-scope="${scope}" ${on ? "checked" : ""} ${busyHome ? "disabled" : ""}></div><span></span></div>`;
   const secEntries = Object.entries(sections);
-  const stdSecs = secEntries.filter(([k]) => !(k in redirSecs));
-  const redirList = secEntries.filter(([k]) => k in redirSecs);
-  const redirGrid = redirList.length
-    ? `<div class="grid g2" style="align-items:start">${redirList.map(([k, fs]) => renderSection(k, fs)).join("")}</div>`
-    : "";
-  return `${useCss(panel, "data-uh-root-sub-css", SUB_CSS)}${bn(t.settings_hint)}<div class="grid g1">${stdSecs.map(([k, fs]) => renderSection(k, fs)).join("")}${redirGrid}<div class="card"><h2>${icon("translate")}${t.settings_panel}</h2><div class="set"><div><b>${t.language}</b></div><div><select data-bind="lang">${opt("auto", t.lang_auto, s.langPref === "auto")}${LANGS.map(([code, name]) => opt(code, name, s.langPref === code)).join("")}</select></div><span></span></div>${homeSw(lblUser, hlpUser, "user", userOn)}${isAdmin ? homeSw(lblSys, hlpSys, "system", sysOn) : ""}<div class="set nav"><div><b>${esc(lblCard)}</b><small>${esc(hlpCard)}</small></div><div class="acts" style="justify-content:flex-end"><code style="font-size:12px">custom:unihome-panel</code><button type="button" class="btn sm" data-a="set_card_copy">${t.logs_copy}</button></div></div></div></div>${dirty ? `<div class="card mt acts sticky-foot"><span class="dirty">● ${t.changed} (${dirty})</span><span class="sp"></span><button class="btn" data-a="set_discard">${t.cancel}</button><button class="btn pri" data-a="set_save">${t.save}</button></div>` : ""}`;
+  const paneMap = {
+    panel: "general",
+    general: "general",
+    entities: "general",
+    paths: "network",
+    routing: "network",
+    cloud: "network",
+    ble: "ble",
+    hubs: "ble",
+    zhonghong: "ble",
+    ai: "advanced",
+  };
+  const paneGroups = { general: [], network: [], ble: [], advanced: [] };
+  for (const pair of secEntries) {
+    const pid = paneMap[pair[0]] || "general";
+    paneGroups[pid].push(pair);
+  }
+  const sd = (s.lazyDraft ||= {}).settings ||= {};
+  const activeTab = ["general", "network", "ble", "optimizer", "advanced", "all"].includes(sd.set_tab) ? sd.set_tab : "general";
+  const tabDefs = [
+    ["general", pick3("General & Panel", "常规与界面", "常規與介面")],
+    ["network", pick3("Network & Routing", "连接与路由", "連線與路由")],
+    ["ble", pick3("Bluetooth & Hubs", "蓝牙与网关", "藍牙與閘道")],
+    ["optimizer", pick3("System Optimize & Takeover", "系统优化与接管", "系統最佳化與接管")],
+    ["advanced", pick3("AI & Advanced", "AI 与高级", "AI 與進階")],
+    ["all", pick3("All Settings", "全部", "全部")],
+  ];
+  const tabBar = `<div class="set-tabs" role="tablist" aria-label="${esc(t.nav_settings || "Settings")}">${tabDefs.map(([id, lbl]) => `<button type="button" role="tab" aria-selected="${activeTab === id}" class="chip ${activeTab === id ? "on" : ""}" data-a="lazy" data-mod="root" data-fn="set_tab" data-tab="${id}">${esc(lbl)}</button>`).join("")}</div>`;
+  const paneHidden = (pid) => (activeTab !== "all" && activeTab !== pid ? " hidden" : "");
+
+  const optData = s.setOpt || s.migration?.optimizer || null;
+  const optBusy = !!(panel?._busy?.has?.("set_opt_scan") || panel?._busy?.has?.("set_opt_apply"));
+  const optMem = optData?.memory || {};
+  const optIo = optData?.rust_io_hub || {};
+  const optPlan = Array.isArray(optData?.takeover_plan) ? optData.takeover_plan : [];
+  const optStubs = Array.isArray(optData?.override_stubs) ? optData.override_stubs : [];
+  const optUnusedCc = Array.isArray(optData?.unused_custom_components) ? optData.unused_custom_components : [];
+  const optSafeCount = Number(optData?.recommended_safe_count || 0);
+  const optEstMb = Number(optData?.estimated_savings_mb || 0);
+  const optRes = s.setOptRes || null;
+  const optimizerCard = `<article class="card"><h2>${icon("flash")}${esc(pick3("Auto-Detect, Optimize & Takeover (Universal HA)", "全系统自动检测 · 瘦身优化与生态接管", "全系統自動偵測 · 瘦身最佳化與生態接管"))}<span class="sp"></span><span class="acts"><button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_scan" ${optBusy ? "disabled" : ""}>${icon("refresh", 14, panel?._busy?.has?.("set_opt_scan") ? "spin" : "")}${esc(pick3("Detect Now", "立即扫描检测", "立即掃描偵測"))}</button><button type="button" class="btn sm pri" data-a="lazy" data-mod="root" data-fn="set_opt_apply_safe" ${optBusy ? "disabled" : ""}>${icon("flash", 14)}${esc(pick3("One-Click Safe Optimize & Takeover", "一键安全优化与接管", "一鍵安全最佳化與接管"))}${optSafeCount ? ` (${optSafeCount})` : ""}</button></span></h2><p class="muted">${esc(pick3("Automatically inspects installed integrations, redundant hubs, switch_as_x/UPnP helpers, ignored mDNS heavy stacks, and Rust IoHub status on any HA install.", "适用于任意一台全新或存量 HA：自动识别已安装集成、可由 UniHome 接管的助手与协议栈、零引用冗余条目、未使用目录及 Rust IoHub 吞吐状态。", "適用於任意一台全新或存量 HA：自動識別已安裝整合、可由 UniHome 接管的助手與協定堆疊、零引用冗餘項目及 Rust IoHub 狀態。"))}</p>${optRes?.restart_required ? bannerHtml(icon, "warn", esc(pick3("Override stub changed — restart Home Assistant to unload legacy Python extensions.", "已更新空覆盖桩，请重启 Home Assistant 以彻底卸载旧 Python 扩展依赖。", "已更新空覆蓋樁，請重啟 Home Assistant 以卸載舊 Python 擴充。")), { style: "margin-bottom:10px" }) : ""}${!optData ? `<div class="empty" style="padding:16px"><p>${esc(pick3("Click Detect Now to inspect this Home Assistant system and generate tailored one-click optimizations.", "点击右上角「立即扫描检测」开始体检当前系统并生成专属接管与瘦身方案。", "點擊右上角「立即掃描偵測」開始體檢目前系統。"))}</p></div>` : `<div class="set-opt-pills"><span class="pill pri">RSS ${esc(optMem.rss_mb != null ? `${Number(optMem.rss_mb).toFixed(1)} MB` : "–")}</span><span class="pill">${esc(String(optMem.runtime_kind || "native").toUpperCase())} · ${esc(optMem.python_alloc || "pymalloc")} / ${esc(optMem.c_allocator || "unknown")}</span><span class="pill ${optIo.active ? "ok" : ""}">Rust IoHub ${optIo.active ? esc(`ESP ${optIo.esphome_conns || 0} · Tap ${optIo.hci_taps || 0} · BLE丢弃 ${(optIo.ble_dropped_filter || 0) + (optIo.ble_dropped_dedup || 0)}`) : esc(pick3("Idle", "待命", "待命"))}</span>${optIo.bridge_only_count ? `<span class="pill pri">${esc(pick3(`Bridge-only ${optIo.bridge_only_count}`, `仅桥接设备 ${optIo.bridge_only_count}`, `僅橋接設備 ${optIo.bridge_only_count}`))}</span>` : ""}${optEstMb > 0 ? `<span class="pill ok">${esc(pick3(`Est. safe savings ~${optEstMb} MB`, `安全可释放约 ${optEstMb} MB`, `安全可釋放約 ${optEstMb} MB`))}</span>` : ""}</div><div class="mt10">${optPlan.length ? optPlan.map((it) => `<div class="row"><div class="name"><b>${esc(isZh ? (it.title_zh || it.title) : it.title)}</b><small>${esc(isZh ? (it.description_zh || it.description) : it.description)}</small></div><div class="acts">${it.estimated_mb ? `<span class="pill">${esc(`~${it.estimated_mb} MB`)}</span>` : ""}<span class="pill ${it.safe ? "ok" : "warn"}">${esc(it.safe ? pick3("Safe", "安全自动", "安全自動") : pick3("Guided", "按需操作", "按需操作"))}</span>${it.action_kind === "apply" ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify(it.apply_payload || {}))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Apply", "立即执行", "立即執行"))}</button>` : `<button type="button" class="btn sm" data-a="nav" data-p="${esc(it.target_view || "migrate")}">${esc(pick3("Open", "前往处理", "前往處理"))}</button>`}</div></div>`).join("") : `<div class="banner ok" style="margin-top:8px">${icon("check", 16)}<span>${esc(pick3("No pending redundant integrations or safe takeovers detected.", "当前系统已高度精简，未发现待清理冗余项。", "目前系統已精簡，無待清理項目。"))}</span></div>`}</div>${optStubs.length ? `<div class="mt10"><small class="muted">${esc(pick3("Zero-Dependency Override Stubs (prevents mDNS loading legacy stacks):", "零依赖空覆盖桩（阻止 HA 发现时预加载重型依赖）：", "零依賴空覆蓋樁："))}</small><div class="set-opt-pills">${optStubs.map((sb) => `<span class="pill ${sb.installed ? "ok" : (sb.conflict_custom ? "warn" : "")}"><code>${esc(sb.domain)}</code> · ${esc(sb.installed ? pick3("Installed", "已安装", "已安裝") : (sb.conflict_custom ? pick3("Custom Dir Exists", "存在自定义目录", "存在自訂目錄") : pick3("Not Installed", "未安装", "未安裝")))}</span>${!sb.conflict_custom ? (sb.installed ? `<button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify({ remove_stub_domains: [sb.domain] }))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Remove", "移除", "移除"))}</button>` : `<button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify({ install_stub_domains: [sb.domain] }))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Install Stub", "安装空桩", "安裝空樁"))}</button>`) : ""}`).join("")}</div></div>` : ""}${optUnusedCc.length ? `<div class="mt10"><small class="muted">${esc(pick3("Unused custom_components directories:", "未使用的 custom_components 目录：", "未使用的目錄："))}</small><div class="acts mt8">${optUnusedCc.map((c) => `<code>${esc(c.domain)}</code>`).join(" ") }<button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify({ archive_custom_components: optUnusedCc.map((c) => c.domain) }))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Archive Unused Dirs", "一键归档未使用目录", "一鍵歸檔"))}</button></div></div>` : ""}`}<div class="acts mt10"><button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_full">${icon("swap-horizontal", 14)}${esc(pick3("Open Full System Optimizer & Guides", "打开完整 HAOS 体检、依赖清单与配置指南", "開啟完整系統體檢與指南"))}</button></div></article>`;
+
+  const quickNavCard = `<article class="card"><h2>${icon("tune")}${esc(pick3("Common Management Shortcuts", "常用管理入口", "常用管理入口"))}</h2><div class="set-shortcuts"><button type="button" class="btn sm" data-a="nav" data-p="import">${icon("view-dashboard-outline", 14)}${esc(t.nav_import || "Import & Bridge-Only Filters")}</button><button type="button" class="btn sm" data-a="nav" data-p="ecosystems">${icon("home-import-outline", 14)}${esc(t.nav_ecosystems || "Ecosystems & SmartCore")}</button><button type="button" class="btn sm" data-a="nav" data-p="migrate">${icon("swap-horizontal", 14)}${esc(t.nav_migrate || "Migration & Rollback")}</button><button type="button" class="btn sm" data-a="nav" data-p="customizes">${icon("tune", 14)}${esc(t.nav_customizes || "Model Customizes")}</button><button type="button" class="btn sm" data-a="nav" data-p="logs">${icon("text-box-outline", 14)}${esc(t.nav_logs || "Logs")}</button></div></article>`;
+
+  const panelCard = `<div class="card"><h2>${icon("translate")}${t.settings_panel}</h2><div class="set"><div><b>${t.language}</b></div><div><select data-bind="lang">${opt("auto", t.lang_auto, s.langPref === "auto")}${LANGS.map(([code, name]) => opt(code, name, s.langPref === code)).join("")}</select></div><span></span></div>${homeSw(lblUser, hlpUser, "user", userOn)}${isAdmin ? homeSw(lblSys, hlpSys, "system", sysOn) : ""}<div class="set nav"><div><b>${esc(lblCard)}</b><small>${esc(hlpCard)}</small></div><div class="acts" style="justify-content:flex-end"><code style="font-size:12px">custom:unihome-panel</code><button type="button" class="btn sm" data-a="set_card_copy">${t.logs_copy}</button></div></div></div>`;
+
+  const renderGroupSecs = (pairs) => pairs.map(([k, fs]) => renderSection(k, fs)).join("");
+  const bleList = paneGroups.ble.filter(([k]) => !(k in redirSecs));
+  const bleRedir = paneGroups.ble.filter(([k]) => k in redirSecs);
+  const bleRedirGrid = bleRedir.length ? `<div class="grid g2" style="align-items:start">${renderGroupSecs(bleRedir)}</div>` : "";
+
+  return `${useCss(panel, "data-uh-root-sub-css", SUB_CSS)}${bn(t.settings_hint)}${tabBar}<div class="grid g1"><div class="set-pane grid g1" data-pane="network"${paneHidden("network")}>${renderGroupSecs(paneGroups.network)}</div><div class="set-pane grid g1" data-pane="ble"${paneHidden("ble")}>${renderGroupSecs(bleList)}${bleRedirGrid}</div><div class="set-pane grid g1" data-pane="general"${paneHidden("general")}>${panelCard}${renderGroupSecs(paneGroups.general)}</div><div class="set-pane grid g1" data-pane="optimizer"${paneHidden("optimizer")}>${optimizerCard}</div><div class="set-pane grid g1" data-pane="advanced"${paneHidden("advanced")}>${renderGroupSecs(paneGroups.advanced)}${quickNavCard}</div></div>${dirty ? `<div class="card mt acts sticky-foot"><span class="dirty">● ${t.changed} (${dirty})</span><span class="sp"></span><button class="btn" data-a="set_discard">${t.cancel}</button><button class="btn pri" data-a="set_save">${t.save}</button></div>` : ""}`;
 }
 
 const REG_ZH = {
@@ -679,6 +734,51 @@ export async function handleRootAction({ a, el, ds, panel, WS, eq, clone, csshAr
 export async function handleAction({ fn, ds = {}, panel, WS }) {
   const s = panel._s;
   const isZh = panel._zh;
+  const scanCmd = WS?.SYSTEM_OPTIMIZER_SCAN || "unihome/system_optimizer_scan";
+  const applyCmd = WS?.SYSTEM_OPTIMIZER_APPLY || "unihome/system_optimizer_apply";
+  if (fn === "set_tab") {
+    const tab = ds.tab || "general";
+    ((s.lazyDraft ||= {}).settings ||= {}).set_tab = tab;
+    if (tab === "optimizer" && !s.setOpt && !s.migration?.optimizer) {
+      await panel._withBusy("set_opt_scan", async () => {
+        const res = await panel._ws(scanCmd, {});
+        s.setOpt = res;
+        (s.migration ||= {}).optimizer = res;
+      });
+    }
+    panel._render(1);
+    return;
+  }
+  if (fn === "set_opt_scan") {
+    await panel._withBusy("set_opt_scan", async () => {
+      const res = await panel._ws(scanCmd, {});
+      s.setOpt = res;
+      (s.migration ||= {}).optimizer = res;
+    });
+    panel._render(1);
+    return;
+  }
+  if (fn === "set_opt_apply_safe" || fn === "set_opt_apply") {
+    let payload = { apply_recommended_safe: true };
+    if (fn === "set_opt_apply" && ds.payload) {
+      try { payload = JSON.parse(ds.payload); } catch { payload = {}; }
+    }
+    await panel._withBusy("set_opt_apply", async () => {
+      const applyRes = await panel._ws(applyCmd, payload);
+      s.setOptRes = applyRes || null;
+      const scanRes = await panel._ws(scanCmd, {});
+      s.setOpt = scanRes;
+      (s.migration ||= {}).optimizer = scanRes;
+      panel._toast(applyRes?.restart_required ? (isZh ? "已应用；请重启 Home Assistant 使空覆盖桩生效" : "Applied; restart Home Assistant to activate override stubs") : (panel.t?.saved || "Saved"));
+    });
+    panel._render(1);
+    return;
+  }
+  if (fn === "set_opt_full") {
+    ((s.lazyDraft ||= {}).migration ||= {}).mig_tab = "optimizer";
+    panel._go("migrate");
+    return;
+  }
   if (fn.startsWith("rb_")) {
     return handleRouterBleAction({ fn, ds, panel, WS, mod: "root", busyKey: "router_ble" });
   }

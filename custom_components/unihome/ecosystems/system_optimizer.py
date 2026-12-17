@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+from datetime import UTC, datetime
 import json
 import os
 import re
 import resource
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping
@@ -122,6 +124,30 @@ _DEFAULT_CONFIG_SUBCOMPONENTS: tuple[str, ...] = (
 
 _MAX_SCAN_FILE_BYTES = 4 * 1024 * 1024
 _SUBPROCESS_TIMEOUT_S = 2.0
+
+_STUB_DOMAINS: frozenset[str] = frozenset({"esphome", "homekit_controller"})
+_STUB_MARKER = ".unihome_stub"
+_SAFE_DOMAIN_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_STUB_LABELS: dict[str, str] = {
+    "esphome": "ESPHome",
+    "homekit_controller": "HomeKit Device",
+}
+_SAFE_IDLE_AUTO_EXCLUDE: frozenset[str] = frozenset({"mcp_server", "hacs", "marketplace"})
+_XIAOMI_MIGRATE_DOMAINS: tuple[str, ...] = (
+    "xiaomi_home",
+    "xiaomi_miot",
+    "xiaomi_miio",
+    "xiaomi_ble",
+    "aqara_gateway",
+    "xiaomi_gateway3",
+)
+_VOICE_DOMAINS: frozenset[str] = frozenset({
+    "assist_pipeline",
+    "conversation",
+    "ollama",
+    "macos_hear",
+    "macos_say",
+})
 
 
 def _detect_runtime_kind() -> str:
@@ -429,6 +455,9 @@ def _build_guides(
         "automation", "config", "frontend", "history", "http", "logbook", "person",
         "recorder", "scene", "script", "sun", "system_health", "zone",
     )]
+    yaml_domains = set(disk.get("config_yaml_domains") or ())
+    if not (disk.get("assist_engines") or ()) and not (yaml_domains & {"assist_pipeline", "conversation"}):
+        kept_defaults = [c for c in kept_defaults if c != "assist_pipeline"]
     slim_lines = ["homeassistant:", "  # Replaced default_config: to skip unused Bluetooth/UPnP/Cloud stacks"]
     for comp in kept_defaults:
         slim_lines.append(f"{comp}:")
@@ -484,17 +513,19 @@ def _build_guides(
         guides.append({
             "id": "esphome_mdns_disable",
             "title": "Disable Built-in ESPHome mDNS Discovery",
-            "title_zh": "关闭内置 ESPHome mDNS 发现（释放 aioesphomeapi）",
+            "title_zh": "停用内置 ESPHome mDNS 发现（释放 aioesphomeapi）",
             "description": (
-                "Ignored ESPHome entries still keep aioesphomeapi loaded when mDNS discovery is active. "
-                "Add this to configuration.yaml if UniHome handles your ESPHome proxies."
+                "Ignored ESPHome entries still load aioesphomeapi and dbus_fast when mDNS discovery is active. "
+                "If UniHome manages all your ESPHome devices, install an empty custom_components/esphome override stub "
+                "or disable mDNS inside each ESPHome device firmware YAML."
             ),
             "description_zh": (
-                "即使已忽略 ESPHome 发现条目，内置 mDNS 仍会加载 aioesphomeapi。"
-                "若已改用 UniHome 管理 ESPHome 网关，建议在 configuration.yaml 中关闭 mDNS 发现。"
+                "即使已忽略 ESPHome 发现条目，内置 mDNS 仍会加载 aioesphomeapi 与 dbus_fast。"
+                "若所有 ESPHome 设备已统一交由 UniHome 管理，建议放置空的 custom_components/esphome 覆盖桩，"
+                "或在各 ESPHome 设备固件 YAML 中关闭 mDNS 广播。"
             ),
             "applicable": True,
-            "snippet": "esphome:\n  mdns:\n    disabled: true",
+            "snippet": "# Inside each ESPHome device firmware YAML (not HA configuration.yaml):\nmdns:\n  disabled: true",
         })
 
     if runtime_kind == "native" and python_alloc == "pymalloc":
@@ -528,6 +559,41 @@ def _build_guides(
             "snippet": native_snip,
         })
 
+    if active_domains & _VOICE_DOMAINS:
+        guides.append({
+            "id": "voice_pipeline_slim",
+            "title": "Slim Assist / Voice Pipeline (~27 MB)",
+            "title_zh": "精简 Assist / 语音对话管线（可再省 ~27 MB）",
+            "description": (
+                "assist_pipeline / conversation / hassil preload numpy, micro_vad_cpp, speex_noise_cpp, "
+                "and intent catalogs. Remove assist_pipeline: and conversation: from configuration.yaml "
+                "if you no longer use HA Assist."
+            ),
+            "description_zh": (
+                "assist_pipeline / conversation / hassil 会常驻加载 numpy、VAD 与意图词库。"
+                "若不再使用 HA 内置语音助手，可在 configuration.yaml 移除 assist_pipeline: 与 conversation:。"
+            ),
+            "applicable": True,
+            "snippet": "# In configuration.yaml (ensure default_config: is already replaced):\n# Remove `assist_pipeline:` and `conversation:` lines, then restart HA.",
+        })
+
+    if "mcp_server" in active_domains or "mcp" in sys.modules:
+        guides.append({
+            "id": "mcp_sidecar",
+            "title": "Offload mcp_server to Lightweight Sidecar (~26 MB)",
+            "title_zh": "用轻量反代替代内置 mcp_server（可再省 ~26 MB）",
+            "description": (
+                "HA built-in mcp_server imports the full Python mcp SDK, pydantic, and jsonschema. "
+                "Moving MCP behind a tiny sidecar proxy allows disabling mcp_server in HA."
+            ),
+            "description_zh": (
+                "内置 mcp_server 会引入完整 mcp Python SDK、pydantic 与 jsonschema（约 26-29 MB）。"
+                "建议用独立轻量 MCP sidecar 代理到 HA HTTP API 后停用内置 mcp_server。"
+            ),
+            "applicable": True,
+            "snippet": "# Route /api/mcp and /mcp_server/* to your lightweight MCP sidecar in reverse proxy,\n# then disable the built-in mcp_server integration entry and restart HA.",
+        })
+
     return guides
 
 
@@ -539,6 +605,247 @@ def _entry_list(hass: Any) -> list[Any]:
     if callable(fn):
         return list(fn())
     return []
+
+
+def _is_managed_stub(cc_dir: Path, domain: str) -> bool:
+    dom_dir = cc_dir / domain
+    if not dom_dir.is_dir():
+        return False
+    if (dom_dir / _STUB_MARKER).is_file():
+        return True
+    mf_path = dom_dir / "manifest.json"
+    if not mf_path.is_file():
+        return False
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        data = json.loads(mf_path.read_text(encoding="utf-8"))
+        if isinstance(data, Mapping):
+            name = str(data.get("name") or "")
+            reqs = data.get("requirements")
+            deps = data.get("dependencies")
+            return "(Disabled Override)" in name and reqs == [] and deps == []
+    return False
+
+
+def _stub_manifest(domain: str) -> str:
+    label = _STUB_LABELS.get(domain, domain)
+    payload = {
+        "domain": domain,
+        "name": f"{label} (Disabled Override)",
+        "codeowners": ["@elvin-li"],
+        "config_flow": True,
+        "dependencies": [],
+        "iot_class": "local_push",
+        "requirements": [],
+        "version": "1.0.0",
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def _stub_init_py(domain: str) -> str:
+    return (
+        f'"""Zero-dependency override stub for ``{domain}`` installed by UniHome System Optimizer."""\n'
+        "from __future__ import annotations\n\n"
+        "from typing import Any\n\n"
+        "async def async_setup(hass: Any, config: dict[str, Any]) -> bool:\n"
+        "    del hass, config\n"
+        "    return True\n\n"
+        "async def async_setup_entry(hass: Any, entry: Any) -> bool:\n"
+        "    del hass, entry\n"
+        "    return True\n\n"
+        "async def async_unload_entry(hass: Any, entry: Any) -> bool:\n"
+        "    del hass, entry\n"
+        "    return True\n"
+    )
+
+
+def _stub_config_flow_py(domain: str) -> str:
+    cls_name = "".join(part.capitalize() for part in domain.split("_")) + "DisabledConfigFlow"
+    return (
+        f'"""Config flow stub that aborts ``{domain}`` discovery so heavy deps stay unloaded."""\n'
+        "from __future__ import annotations\n\n"
+        "from typing import Any\n\n"
+        "from homeassistant import config_entries\n\n"
+        f"class {cls_name}(config_entries.ConfigFlow, domain={domain!r}):\n"
+        "    VERSION = 1\n\n"
+        "    async def _abort(self, _info: Any = None) -> Any:\n"
+        '        return self.async_abort(reason="disabled_by_unihome")\n\n'
+        "    async_step_user = _abort\n"
+        "    async_step_zeroconf = _abort\n"
+        "    async_step_dhcp = _abort\n"
+        "    async_step_mqtt = _abort\n"
+        "    async_step_hassio = _abort\n"
+        "    async_step_homekit = _abort\n"
+        "    async_step_reauth = _abort\n"
+        "    async_step_reconfigure = _abort\n"
+        "    async_step_discovery_confirm = _abort\n"
+    )
+
+
+def _install_override_stub(config_dir: Path | None, domain: str) -> str:
+    if config_dir is None or domain not in _STUB_DOMAINS:
+        return "invalid"
+    cc_dir = config_dir / "custom_components"
+    target = cc_dir / domain
+    if target.exists():
+        if not target.is_dir() or not _is_managed_stub(cc_dir, domain):
+            return "conflict_custom"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "manifest.json").write_text(_stub_manifest(domain), encoding="utf-8")
+    (target / "__init__.py").write_text(_stub_init_py(domain), encoding="utf-8")
+    (target / "config_flow.py").write_text(_stub_config_flow_py(domain), encoding="utf-8")
+    (target / _STUB_MARKER).write_text("unihome-managed-stub\n", encoding="utf-8")
+    return "installed"
+
+
+def _remove_override_stub(config_dir: Path | None, domain: str) -> str:
+    if config_dir is None or domain not in _STUB_DOMAINS:
+        return "skipped"
+    cc_dir = config_dir / "custom_components"
+    target = cc_dir / domain
+    if not target.is_dir() or not _is_managed_stub(cc_dir, domain):
+        return "skipped"
+    shutil.rmtree(target)
+    return "removed"
+
+
+def _archive_custom_components_sync(
+    config_dir: Path | None,
+    domains: Iterable[str],
+    protected_domains: set[str],
+) -> list[dict[str, str]]:
+    if config_dir is None or not config_dir.is_dir():
+        return []
+    cc_dir = config_dir / "custom_components"
+    if not cc_dir.is_dir():
+        return []
+    try:
+        cc_resolved = cc_dir.resolve()
+    except OSError:
+        return []
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    archive_root = config_dir / ".unihome_backups" / "archived_custom_components" / stamp
+    results: list[dict[str, str]] = []
+    for raw_dom in domains:
+        dom = str(raw_dom or "").strip()
+        if not _SAFE_DOMAIN_RE.fullmatch(dom) or dom == DOMAIN or dom in protected_domains:
+            results.append({"domain": dom, "status": "refused"})
+            continue
+        src = cc_dir / dom
+        if not src.is_dir() or src.is_symlink():
+            results.append({"domain": dom, "status": "not_found"})
+            continue
+        try:
+            src_resolved = src.resolve()
+            src_resolved.relative_to(cc_resolved)
+        except (OSError, ValueError):
+            results.append({"domain": dom, "status": "refused"})
+            continue
+        archive_root.mkdir(parents=True, exist_ok=True)
+        dst = archive_root / dom
+        if dst.exists():
+            dst = archive_root / f"{dom}_{int(os.getpid())}"
+        shutil.move(str(src), str(dst))
+        results.append({"domain": dom, "status": "archived", "archive_path": str(dst)})
+    return results
+
+
+def _dir_size_kb(path: Path) -> float:
+    total = 0
+    with contextlib.suppress(OSError):
+        for p in path.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+    return round(total / 1024.0, 1)
+
+
+def _scan_override_stubs_and_unused_cc(
+    config_dir: Path | None,
+    active_domains: set[str],
+    yaml_domains: set[str],
+    hacsfiles_count: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    cc_dir = (config_dir / "custom_components") if config_dir is not None else None
+    stubs: list[dict[str, Any]] = []
+    for dom in sorted(_STUB_DOMAINS):
+        exists = bool(cc_dir is not None and (cc_dir / dom).exists())
+        managed = bool(cc_dir is not None and _is_managed_stub(cc_dir, dom))
+        stubs.append({
+            "domain": dom,
+            "installed": exists and managed,
+            "managed_by_unihome": managed,
+            "conflict_custom": exists and not managed,
+        })
+
+    unused: list[dict[str, Any]] = []
+    if cc_dir is not None and cc_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for child in sorted(cc_dir.iterdir()):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                dom = child.name
+                if not _SAFE_DOMAIN_RE.fullmatch(dom) or dom == DOMAIN:
+                    continue
+                if _is_managed_stub(cc_dir, dom):
+                    continue
+                if dom in active_domains or dom in yaml_domains:
+                    continue
+                if dom in ("hacs", "marketplace") and hacsfiles_count > 0:
+                    continue
+                name = dom
+                version = ""
+                mf = child / "manifest.json"
+                if mf.is_file():
+                    with contextlib.suppress(OSError, ValueError, TypeError):
+                        parsed = json.loads(mf.read_text(encoding="utf-8"))
+                        if isinstance(parsed, Mapping):
+                            name = str(parsed.get("name") or dom)
+                            version = str(parsed.get("version") or "")
+                unused.append({
+                    "domain": dom,
+                    "name": name,
+                    "version": version,
+                    "size_kb": _dir_size_kb(child),
+                })
+    return stubs, unused
+
+
+def _read_rust_io_hub_stats(rt: Any) -> dict[str, Any]:
+    bo_count = len(getattr(rt, "bridge_only", ()) or ()) if rt is not None else 0
+    stats: dict[str, Any] = {
+        "active": False,
+        "esphome_conns": 0,
+        "hci_taps": 0,
+        "ble_rx_total": 0,
+        "ble_dropped_filter": 0,
+        "ble_dropped_dedup": 0,
+        "ble_emitted": 0,
+        "state_dropped_dedup": 0,
+        "pings_replied": 0,
+        "bridge_only_count": bo_count,
+    }
+    mod = sys.modules.get("unihome.net.io_hub")
+    hub = getattr(mod, "_singleton", None) if mod is not None else None
+    if hub is None or getattr(hub, "_closed", True):
+        return stats
+    metrics_fn = getattr(hub, "metrics", None)
+    if not callable(metrics_fn):
+        return stats
+    with contextlib.suppress(Exception):
+        m = metrics_fn()
+        if isinstance(m, Mapping):
+            stats["active"] = True
+            for key in (
+                "esphome_conns",
+                "hci_taps",
+                "ble_rx_total",
+                "ble_dropped_filter",
+                "ble_dropped_dedup",
+                "ble_emitted",
+                "state_dropped_dedup",
+                "pings_replied",
+            ):
+                stats[key] = int(m.get(key, 0) or 0)
+    return stats
 
 
 def _find_entry(hass: Any, entry_id: str) -> Any | None:
@@ -663,6 +970,9 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
     protected_entries: list[dict[str, Any]] = []
     disabled_entries: list[dict[str, Any]] = []
     ignored_esphome_count = 0
+    active_esphome_count = 0
+    ignored_hkc_count = 0
+    active_hkc_count = 0
     active_domains: set[str] = set(disk.get("config_yaml_domains") or ())
 
     for entry in entries:
@@ -675,8 +985,16 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
         total_entity_count = entry_total_entities.get(entry_id, 0)
         device_count = entry_devices.get(entry_id, 0)
 
-        if domain == "esphome" and (ignored or disabled_by is not None):
-            ignored_esphome_count += 1
+        if domain == "esphome":
+            if ignored or disabled_by is not None:
+                ignored_esphome_count += 1
+            else:
+                active_esphome_count += 1
+        elif domain == "homekit_controller":
+            if ignored or disabled_by is not None:
+                ignored_hkc_count += 1
+            else:
+                active_hkc_count += 1
 
         if ignored:
             continue
@@ -774,6 +1092,211 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
                 "reason": f"{entity_count} active entity/entities" if entity_count > 0 else "Referenced in YAML/Lovelace",
             })
 
+    yaml_domains = set(disk.get("config_yaml_domains") or ())
+    override_stubs, unused_custom_components = await run_blocking(
+        hass,
+        _scan_override_stubs_and_unused_cc,
+        config_dir,
+        active_domains,
+        yaml_domains,
+        hacsfiles_count,
+    )
+    stub_by_domain = {s["domain"]: s for s in override_stubs}
+    rust_io_hub = _read_rust_io_hub_stats(rt)
+
+    takeover_plan: list[dict[str, Any]] = []
+    xiaomi_active = [d for d in _XIAOMI_MIGRATE_DOMAINS if d in active_domains]
+    if xiaomi_active:
+        takeover_plan.append({
+            "id": "migrate_xiaomi_ecosystems",
+            "title": "Migrate Xiaomi / Aqara Integrations to UniHome",
+            "title_zh": "迁移米家 / Aqara 旧版集成至 UniHome",
+            "description": f"Detected active legacy integrations ({', '.join(xiaomi_active)}). Use Migration Assistant to hand over entity IDs safely.",
+            "description_zh": f"检测到已启用的旧版集成（{', '.join(xiaomi_active)}），建议先使用切换助理无损保留 entity_id 移交至 UniHome。",
+            "count": len(xiaomi_active),
+            "domains": xiaomi_active,
+            "safe": False,
+            "action_kind": "navigate",
+            "target_view": "migrate",
+            "estimated_mb": 12.0,
+        })
+
+    if "switch_as_x" in active_domains:
+        sw_count = sum(1 for e in entries if getattr(e, "domain", None) == "switch_as_x" and getattr(e, "disabled_by", None) is None and not _is_entry_ignored(e))
+        takeover_plan.append({
+            "id": "adopt_switch_as_x",
+            "title": "Adopt switch_as_x Helpers into UniHome Lights",
+            "title_zh": "一键接管 switch_as_x 灯光转换辅助实体",
+            "description": f"Found {sw_count or 1} active switch_as_x helper(s) that UniHome can expose natively as light entities.",
+            "description_zh": f"检测到 {sw_count or 1} 个 switch_as_x 辅助实体，可由 UniHome 直接以 light 实体接管并保留原 entity_id。",
+            "count": sw_count or 1,
+            "domains": ["switch_as_x"],
+            "safe": True,
+            "action_kind": "apply",
+            "apply_payload": {"adopt_switch_as_x": True},
+            "estimated_mb": 3.0,
+        })
+
+    if "upnp" in active_domains:
+        takeover_plan.append({
+            "id": "adopt_router_wan",
+            "title": "Adopt UPnP Router WAN Entities into UniHome",
+            "title_zh": "接管 UPnP 路由器外网状态与 IP 实体",
+            "description": "Adopt existing UPnP WAN status / external IP sensors into UniHome so upnp / ssdp can be disabled.",
+            "description_zh": "将现存 UPnP 路由器 WAN 状态与外网 IP 实体无缝移交给 UniHome，随后可停用 upnp / ssdp。",
+            "count": 1,
+            "domains": ["upnp"],
+            "safe": True,
+            "action_kind": "apply",
+            "apply_payload": {"adopt_router_wan": True},
+            "estimated_mb": 4.0,
+        })
+
+    if active_esphome_count > 0:
+        takeover_plan.append({
+            "id": "takeover_esphome_proxies",
+            "title": "Hand Over ESPHome Nodes to UniHome Native Rust Kernel",
+            "title_zh": "将 ESPHome 节点收口至 UniHome 原生 Rust 内核",
+            "description": f"{active_esphome_count} active ESPHome entry/entries can run directly inside UniHome SmartCoreIoHub.",
+            "description_zh": f"当前有 {active_esphome_count} 个启用中的 ESPHome 条目，可交由 UniHome 原生 Tokio 内核直连。",
+            "count": active_esphome_count,
+            "domains": ["esphome"],
+            "safe": False,
+            "action_kind": "navigate",
+            "target_view": "ecosystems",
+            "estimated_mb": 12.0,
+        })
+
+    esp_stub = stub_by_domain.get("esphome") or {}
+    if (ignored_esphome_count > 0 or "aioesphomeapi" in sys.modules) and active_esphome_count == 0 and not esp_stub.get("installed") and not esp_stub.get("conflict_custom"):
+        takeover_plan.append({
+            "id": "install_esphome_stub",
+            "title": "Install Zero-Dep ESPHome Override Stub (~11 MB)",
+            "title_zh": "安装 ESPHome 空覆盖桩（卸载 aioesphomeapi / dbus_fast，省 ~11 MB）",
+            "description": "Ignored ESPHome entries still import aioesphomeapi & dbus_fast via mDNS. Install the empty override stub and restart HA.",
+            "description_zh": "已忽略的 ESPHome 条目仍会在 mDNS 发现时拖入 aioesphomeapi 与 dbus_fast，一键安装空覆盖桩后重启即可彻底卸载。",
+            "count": max(1, ignored_esphome_count),
+            "domains": ["esphome"],
+            "safe": True,
+            "action_kind": "apply",
+            "apply_payload": {"install_stub_domains": ["esphome"]},
+            "estimated_mb": 11.0,
+        })
+
+    hkc_stub = stub_by_domain.get("homekit_controller") or {}
+    if (ignored_hkc_count > 0 or "aiohomekit" in sys.modules) and active_hkc_count == 0 and not hkc_stub.get("installed") and not hkc_stub.get("conflict_custom"):
+        takeover_plan.append({
+            "id": "install_homekit_controller_stub",
+            "title": "Install Zero-Dep HomeKit Device Override Stub (~8 MB)",
+            "title_zh": "安装 HomeKit Device 空覆盖桩（阻止 aiohomekit 发现加载，省 ~8 MB）",
+            "description": "Ignored homekit_controller entries still pull aiohomekit on mDNS discovery. Install the empty override stub.",
+            "description_zh": "已忽略的 homekit_controller 条目仍可能在 mDNS 发现时拉起 aiohomekit，安装空覆盖桩后重启即可释放。",
+            "count": max(1, ignored_hkc_count),
+            "domains": ["homekit_controller"],
+            "safe": True,
+            "action_kind": "apply",
+            "apply_payload": {"install_stub_domains": ["homekit_controller"]},
+            "estimated_mb": 8.0,
+        })
+
+    if "homekit" in active_domains:
+        takeover_plan.append({
+            "id": "takeover_homekit_hap",
+            "title": "Take Over Apple HomeKit Bridge in Rust SmartCore",
+            "title_zh": "由 SmartCore Rust 原生无损接管 HomeKit Bridge",
+            "description": "Detected HA built-in homekit integration. Use SmartCore HomeKit lossless takeover to keep pairings & rooms.",
+            "description_zh": "检测到内置 homekit 集成，可在「生态 / SmartCore」一键无损夺舍并保留所有苹果家庭配对与房间。",
+            "count": 1,
+            "domains": ["homekit"],
+            "safe": False,
+            "action_kind": "navigate",
+            "target_view": "ecosystems",
+            "estimated_mb": 10.0,
+        })
+
+    if "matter" in active_domains:
+        takeover_plan.append({
+            "id": "takeover_matter_bridge",
+            "title": "Replace External Matter Hub with SmartCore Matter Bridge",
+            "title_zh": "由 SmartCore 原生 Matter Bridge 接管内置 Matter",
+            "description": "Detected built-in matter integration. Manage local multi-fabric Matter bridging inside UniHome SmartCore.",
+            "description_zh": "检测到内置 matter 集成，可迁移至 UniHome SmartCore 内置原生 Matter 网关以减少外部进程。",
+            "count": 1,
+            "domains": ["matter"],
+            "safe": False,
+            "action_kind": "navigate",
+            "target_view": "ecosystems",
+            "estimated_mb": 8.0,
+        })
+
+    safe_disable_items = [
+        *[x for x in redundant_entries if x.get("safe")],
+        *[x for x in idle_entries if x.get("safe") and x.get("domain") not in _SAFE_IDLE_AUTO_EXCLUDE],
+    ]
+    if safe_disable_items:
+        takeover_plan.append({
+            "id": "disable_redundant_and_idle",
+            "title": f"Disable {len(safe_disable_items)} Safe Redundant / Idle Integration(s)",
+            "title_zh": f"停用 {len(safe_disable_items)} 个零引用冗余 / 闲置集成",
+            "description": "All listed integrations have 0 active entities and 0 YAML/Lovelace/Assist references.",
+            "description_zh": "以下集成当前均无活跃实体且未被 YAML / 看板 / Assist 引用，可安全停用。",
+            "count": len(safe_disable_items),
+            "domains": sorted({str(x.get("domain") or "") for x in safe_disable_items if x.get("domain")}),
+            "safe": True,
+            "action_kind": "apply",
+            "apply_payload": {"disable_entry_ids": [str(x["entry_id"]) for x in safe_disable_items]},
+            "estimated_mb": float(len(safe_disable_items) * 3),
+        })
+
+    if unused_custom_components:
+        takeover_plan.append({
+            "id": "archive_unused_custom_components",
+            "title": f"Archive {len(unused_custom_components)} Unused custom_components Dir(s)",
+            "title_zh": f"归档 {len(unused_custom_components)} 个未使用的 custom_components 目录",
+            "description": "Unused custom integration folders generate startup loader warnings; archiving moves them into .unihome_backups/.",
+            "description_zh": "未启用的第三方集成目录会在每次启动刷 loader 警告；归档后安全移入 .unihome_backups/。",
+            "count": len(unused_custom_components),
+            "domains": [c["domain"] for c in unused_custom_components],
+            "safe": False,
+            "action_kind": "apply",
+            "apply_payload": {"archive_custom_components": [c["domain"] for c in unused_custom_components]},
+            "estimated_mb": 0.5,
+        })
+
+    voice_found = sorted(active_domains & _VOICE_DOMAINS)
+    if voice_found:
+        takeover_plan.append({
+            "id": "voice_pipeline_slim",
+            "title": "Optional: Slim HA Assist / Voice Pipeline (~27 MB)",
+            "title_zh": "可选瘦身：卸载 HA Assist 语音管线与本地意图库（省 ~27 MB）",
+            "description": f"Active voice/pipeline modules: {', '.join(voice_found)}. Follow the configuration.yaml guide if unused.",
+            "description_zh": f"当前启用语音/对话模块：{', '.join(voice_found)}。若不使用 HA 原生语音管线，可按下方指南移除以释放 ~27 MB。",
+            "count": len(voice_found),
+            "domains": voice_found,
+            "safe": False,
+            "action_kind": "navigate",
+            "target_view": "migrate",
+            "estimated_mb": 27.0,
+        })
+
+    if "mcp_server" in active_domains or "mcp" in sys.modules:
+        takeover_plan.append({
+            "id": "mcp_sidecar_offload",
+            "title": "Optional: Offload Built-in mcp_server to Sidecar (~26 MB)",
+            "title_zh": "可选瘦身：用轻量 sidecar 替代内置 mcp_server（省 ~26 MB）",
+            "description": "Built-in mcp_server loads the heavy mcp Python SDK. Proxy /api/mcp & /mcp_server/* to a lightweight sidecar.",
+            "description_zh": "内置 mcp_server 常驻占用 ~26–29 MB（mcp SDK + jsonschema）；改由独立轻量 sidecar 转发后可停用内置条目。",
+            "count": 1,
+            "domains": ["mcp_server"],
+            "safe": False,
+            "action_kind": "navigate",
+            "target_view": "migrate",
+            "estimated_mb": 26.0,
+        })
+
+    recommended_safe_count = sum(1 for item in takeover_plan if item.get("safe"))
+    estimated_savings_mb = round(sum(float(item.get("estimated_mb") or 0.0) for item in takeover_plan if item.get("safe")), 1)
+
     esphome_mdns_warning = bool(ignored_esphome_count > 0 and "aioesphomeapi" in sys.modules)
     guides = _build_guides(
         mem=mem,
@@ -814,6 +1337,12 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
         "disabled_entries": disabled_entries,
         "guides": guides,
         "auto_trim": cfg,
+        "override_stubs": override_stubs,
+        "unused_custom_components": unused_custom_components,
+        "rust_io_hub": rust_io_hub,
+        "takeover_plan": takeover_plan,
+        "recommended_safe_count": recommended_safe_count,
+        "estimated_savings_mb": estimated_savings_mb,
     }
 
 
@@ -822,11 +1351,86 @@ async def async_apply_ha_optimization(
     rt: Any,
     payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute requested safe memory trim, orphan registry purge, or entry toggles."""
+    """Execute requested safe memory trim, orphan registry purge, stubs, archival, or takeovers."""
     data = payload or {}
     out: dict[str, Any] = {"ok": True}
+    config_dir = ha_config_dir(hass)
 
-    if bool(data.get("trim_memory", False)):
+    do_trim = bool(data.get("trim_memory", False))
+    do_purge = bool(data.get("purge_deleted_registry", False))
+    req_disable = [str(x).strip() for x in (data.get("disable_entry_ids") or ()) if str(x).strip()]
+    req_enable = [str(x).strip() for x in (data.get("enable_entry_ids") or ()) if str(x).strip()]
+    req_install_stubs = [str(x).strip() for x in (data.get("install_stub_domains") or ()) if str(x).strip()]
+    req_remove_stubs = [str(x).strip() for x in (data.get("remove_stub_domains") or ()) if str(x).strip()]
+    req_archive_cc = [str(x).strip() for x in (data.get("archive_custom_components") or ()) if str(x).strip()]
+
+    if bool(data.get("apply_recommended_safe", False)):
+        scan = await async_scan_ha_system(hass, rt)
+        do_trim = True
+        do_purge = True
+        seen_dis = set(req_disable)
+        for item in (*scan.get("redundant_entries", ()), *scan.get("idle_entries", ())):
+            if not item.get("safe"):
+                continue
+            if item.get("domain") in _SAFE_IDLE_AUTO_EXCLUDE:
+                continue
+            eid = str(item.get("entry_id") or "").strip()
+            if eid and eid not in seen_dis:
+                seen_dis.add(eid)
+                req_disable.append(eid)
+        plan_ids = {p.get("id") for p in scan.get("takeover_plan", ())}
+        if "install_esphome_stub" in plan_ids and "esphome" not in req_install_stubs:
+            req_install_stubs.append("esphome")
+        out["apply_recommended_safe"] = True
+
+    if bool(data.get("adopt_switch_as_x", False)):
+        from ..migration.switch_as_x import async_migrate_switch_as_x
+
+        out["adopt_switch_as_x"] = await async_migrate_switch_as_x(hass, getattr(rt, "entry", None), apply_changes=True)
+
+    if bool(data.get("adopt_router_wan", False)):
+        from .router_wan import async_adopt_upnp_router_entities
+
+        adopted = await async_adopt_upnp_router_entities(hass, getattr(rt, "entry", None))
+        out["adopt_router_wan"] = {"adopted": adopted, "count": len(adopted)}
+
+    if req_install_stubs or req_remove_stubs:
+        stub_res: dict[str, str] = {}
+        restart_req = False
+        for dom in dict.fromkeys(req_install_stubs):
+            status = await run_blocking(hass, _install_override_stub, config_dir, dom)
+            stub_res[dom] = status
+            if status == "installed":
+                restart_req = True
+        for dom in dict.fromkeys(req_remove_stubs):
+            if dom in stub_res:
+                continue
+            status = await run_blocking(hass, _remove_override_stub, config_dir, dom)
+            stub_res[dom] = status
+            if status == "removed":
+                restart_req = True
+        out["stub_actions"] = stub_res
+        if restart_req:
+            out["restart_required"] = True
+
+    if req_archive_cc:
+        protected = {
+            str(getattr(e, "domain", "") or "")
+            for e in _entry_list(hass)
+            if getattr(e, "domain", None)
+            and getattr(e, "disabled_by", None) is None
+            and not _is_entry_ignored(e)
+        }
+        protected.add(DOMAIN)
+        out["archived_custom_components"] = await run_blocking(
+            hass,
+            _archive_custom_components_sync,
+            config_dir,
+            req_archive_cc,
+            protected,
+        )
+
+    if do_trim:
         before = await run_blocking(hass, read_process_memory_info)
         trim_fn = getattr(rt, "async_trim_memory", None)
         if callable(trim_fn):
@@ -851,7 +1455,7 @@ async def async_apply_ha_optimization(
             "allocator_info": allocator_info,
         }
 
-    if bool(data.get("purge_deleted_registry", False)):
+    if do_purge:
         ent_reg = er.async_get(hass)
         dev_reg = dr.async_get(hass)
         all_entry_ids: set[str] = {
@@ -898,9 +1502,6 @@ async def async_apply_ha_optimization(
     disabled_ids: list[str] = []
     enabled_ids: list[str] = []
     skipped_entries: list[dict[str, str]] = []
-
-    req_disable = [str(x).strip() for x in (data.get("disable_entry_ids") or ()) if str(x).strip()]
-    req_enable = [str(x).strip() for x in (data.get("enable_entry_ids") or ()) if str(x).strip()]
 
     set_disabled = getattr(getattr(hass, "config_entries", None), "async_set_disabled_by", None)
     if (req_disable or req_enable) and callable(set_disabled):

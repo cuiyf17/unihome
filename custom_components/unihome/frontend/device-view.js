@@ -587,8 +587,9 @@ const RGB_SWATCHES = [
 export const STYLES = `
 .dlg-scrim{position:fixed;inset:0;z-index:9998;background:light-dark(rgba(15,23,42,.38),rgba(2,6,23,.68));touch-action:none}
 .dlg-scrim[hidden]{display:none !important}
-dialog.dev-dlg{padding:0;border:1px solid color-mix(in oklab,var(--uh-div) 92%,transparent);border-radius:24px;background:#f4f6f9;background:var(--primary-background-color,var(--uh-s0,#f4f6f9));color:#1a202c;color:var(--primary-text-color,var(--uh-pt,#1a202c));width:min(94vw,544px);max-width:544px;max-height:min(90dvh,860px);box-shadow:0 8px 24px rgba(15,23,42,.14);margin:auto;overflow:hidden;overscroll-behavior:contain}
+dialog.dev-dlg{padding:0;border:1px solid color-mix(in oklab,var(--uh-div) 92%,transparent);border-radius:24px;background:#f4f6f9;background:var(--primary-background-color,var(--uh-s0,#f4f6f9));color:#1a202c;color:var(--primary-text-color,var(--uh-pt,#1a202c));width:min(94vw,544px);max-width:544px;height:fit-content;max-height:min(90vh,860px);max-height:min(90dvh,860px);box-shadow:0 8px 24px rgba(15,23,42,.14);margin:auto;overflow:hidden;overscroll-behavior:contain}
 dialog.dev-dlg[open]{display:flex;flex-direction:column;opacity:1;transform:none;animation:uhDlgIn .18s cubic-bezier(.22,1,.36,1)}
+dialog.dev-dlg[open]:empty{display:none !important}
 dialog.dev-dlg[open]:not(:modal){position:fixed;inset:0;z-index:9999;margin:auto}
 dialog.dev-dlg.ios-sheet[open]{position:fixed;top:auto;left:0;right:0;bottom:0;z-index:9999;width:100%;max-width:100%;height:85vh;height:85dvh;max-height:92vh;max-height:92dvh;margin:0;border-radius:24px 24px 0 0;border-bottom:0;box-shadow:none;display:flex !important;flex-direction:column !important;opacity:1 !important;transform:none !important;animation:none !important;visibility:visible !important;-webkit-transform:translateZ(0)}
 dialog.dev-dlg.ios-sheet .dlg-grab{display:block;width:40px;height:4px;margin:10px auto 0}
@@ -870,18 +871,30 @@ export function initDialog(dlg, panel) {
   if (!dlg || dlg._uhInit) return;
   dlg._uhInit = true;
   dlg.addEventListener("close", () => {
+    if (dlg.open || dlg.hasAttribute?.("open") || dlg._opening) return;
     stopAllHaWebRtc("dlg:");
     if (panel._s.devDid || panel._s.devCfg) { panel._s.devDid = ""; panel._s.devTab = ""; panel._s.devCfg = 0; }
     if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
     if (panel._scrim) panel._scrim.hidden = true;
     dlg.classList?.remove("ios-sheet");
+    dlg._lastHtml = "";
+    dlg.returnValue = "";
     dlg.replaceChildren();
   });
   if (typeof HTMLDialogElement === "undefined" || !("closedBy" in HTMLDialogElement.prototype)) {
-    dlg.addEventListener("click", (ev) => {
-      if (ev.target !== dlg) return;
+    const _outsideDlg = (ev) => {
       const r = dlg.getBoundingClientRect();
-      if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) {
+      if (!r.width || !r.height) return false;
+      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+    };
+    let _pressedOutside = false;
+    dlg.addEventListener("pointerdown", (ev) => {
+      _pressedOutside = ev.target === dlg && _outsideDlg(ev);
+    });
+    dlg.addEventListener("pointerup", (ev) => {
+      const wasOut = _pressedOutside;
+      _pressedOutside = false;
+      if (wasOut && ev.target === dlg && _outsideDlg(ev)) {
         if (panel._closeDlg) panel._closeDlg(true);
         else dlg.close();
       }

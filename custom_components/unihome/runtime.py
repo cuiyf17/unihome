@@ -625,6 +625,8 @@ class UniHomeRuntime:
         self._scene_entities: dict[str, Any] = {}
         self.logs = LogBuffer()
         self.excluded: set[str] = set()          # dids dropped by the import filters
+        self.bridge_only: set[str] = set()       # dids exposed only to SmartCore bridges (no HA entities)
+        self.bridge_only_eids: dict[str, list[str]] = {}
         self.started = time.time()
         self._listeners: dict[str, tuple[DeviceCb, ...]] = {}
         dom_data = getattr(hass, "data", None)
@@ -722,6 +724,18 @@ class UniHomeRuntime:
 
         self.notices = DeviceNotices(self)        # device added / removed notices
 
+    def _tracked_ble_macs(self) -> frozenset[str]:
+        macs: set[str] = set()
+        pool = getattr(self, "mesh_pool", None)
+        if pool is not None and callable(getattr(pool, "_tracked_macs", None)):
+            with contextlib.suppress(Exception):
+                macs.update(str(m).strip().upper() for m in pool._tracked_macs() if m)
+        for d in getattr(getattr(self, "hub", None), "devices", {}).values():
+            mac = getattr(d, "mac", None)
+            if mac:
+                macs.add(str(mac).strip().upper())
+        return frozenset(macs)
+
     @property
     def router_ble(self) -> RouterBleProxyManager:
         """Return lazily instantiated SSH router BLE proxy manager."""
@@ -733,6 +747,7 @@ class UniHomeRuntime:
             mgr = RouterBleProxyManager(
                 self._on_router_ble_adv,
                 known_hosts=sa.central_ssh_known_hosts(cfg_dir),
+                tracked_macs=self._tracked_ble_macs,
             )
             mgr.set_proxies(self.option("ble_ssh_proxies") or ())
             self._router_ble = mgr
@@ -2665,6 +2680,12 @@ class UniHomeRuntime:
         try:
             await _bounded_stop("transport stack", self.stack.stop, max(stop_timeout, min(8.0, stop_timeout * 1.6)))
         finally:
+            try:
+                from unihome.net.io_hub import async_close_io_hub
+            except Exception:
+                async_close_io_hub = None  # type: ignore[assignment]
+            if async_close_io_hub is not None:
+                await _bounded_stop("native io hub", async_close_io_hub, min(3.0, stop_timeout))
             close = getattr(self.account, "async_close", None)
             if callable(close):
                 await _bounded_stop("cloud account", close, stop_timeout)
@@ -2845,6 +2866,9 @@ class UniHomeRuntime:
 
         included_dids.sort(key=_priority_key)
         self._initial_sync_done = True
+        if getattr(self, "_router_ble", None) is not None:
+            with contextlib.suppress(Exception):
+                self._router_ble.push_tracked_macs()
         if background_threshold > 0 and len(included_dids) > background_threshold:
             first_count = min(48, background_threshold)
             first_batch = included_dids[:first_count]
@@ -4063,6 +4087,23 @@ class UniHomeRuntime:
         self._compiled_filters_src = self.filters
         self._compiled_filters = _compile_filter_obj(self.filters)
         self.excluded = set(self.hub.devices) - flt.included(self.hub.devices.values(), self.filters)
+        bo: set[str] = set()
+        raw_f = self.entry.options.get("filters")
+        for src in (
+            raw_f.get("bridge_only") if isinstance(raw_f, Mapping) else None,
+            self.entry.options.get("bridge_only"),
+        ):
+            if isinstance(src, (list, tuple, set, frozenset)):
+                for item in src:
+                    if isinstance(item, (str, int)) and not isinstance(item, bool):
+                        s = str(item).strip()
+                        if s and s not in self.excluded:
+                            bo.add(s)
+        self.bridge_only = bo
+        if getattr(self, "bridge_only_eids", None):
+            for stale_did in list(self.bridge_only_eids):
+                if stale_did not in bo:
+                    self.bridge_only_eids.pop(stale_did, None)
         if sync:
             self._sync_exclusions_soon()
         return self.filters
@@ -4110,6 +4151,7 @@ class UniHomeRuntime:
     async def async_apply_filters(self) -> dict[str, int]:
         """Apply changed filters live: drop newly excluded devices, add newly included ones."""
         before = set(self.excluded)
+        before_bo = set(getattr(self, "bridge_only", ()))
         self.load_filters(sync=False)
         await self._async_sync_transport_exclusions()
         newly_excluded = sorted(self.excluded - before)
@@ -4123,6 +4165,21 @@ class UniHomeRuntime:
         for did in newly_included:
             await self.async_add_device(did)
             added += 1
+        entering_bo = sorted((self.bridge_only - before_bo) - self.excluded)
+        leaving_bo = sorted((before_bo - self.bridge_only) - self.excluded)
+        for did in entering_bo:
+            dropped += await self.async_drop_device(did)
+            if self.hub.device(did) is not None:
+                await self.async_add_device(did)
+        for did in leaving_bo:
+            self.manager.forget(did)
+            if self.hub.device(did) is not None:
+                await self.async_add_device(did)
+                added += 1
+        if before_bo != self.bridge_only and self.attached_smartcore is not None:
+            refresh_sc = getattr(self.attached_smartcore, "async_refresh_snapshots", None)
+            if callable(refresh_sc):
+                await refresh_sc()
         if self._has_panel_subs() and (dropped or added or before != self.excluded):
             affected = [*newly_excluded, *newly_included]
             if affected:

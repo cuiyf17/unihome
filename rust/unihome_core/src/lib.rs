@@ -12,6 +12,8 @@ mod hap;
 mod matter;
 mod media_energy;
 #[cfg(feature = "smartcore-omni")]
+mod io_hub;
+#[cfg(feature = "smartcore-omni")]
 mod omni;
 #[cfg(feature = "smartcore-omni")]
 use tracing as _;
@@ -38,6 +40,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     {
         sc_mods.push("omni");
         omni::register(m)?;
+        io_hub::register(m)?;
     }
     #[cfg(feature = "smartcore-hap")]
     {

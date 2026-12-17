@@ -555,6 +555,9 @@ class EspHomeApiError(Exception):
         self.error_code = int(error_code)
 
 
+_ORIG_OPEN_CONNECTION = asyncio.open_connection
+
+
 class EspHomeProxyClient:
     """Async client for one ESPHome ``:6053`` node with Bluetooth Proxy & ADV-TX."""
 
@@ -585,6 +588,8 @@ class EspHomeProxyClient:
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._io_hub: Any = None
+        self._native_conn_id: int = 0
         self._enc_cs: NoiseCipherState | None = None
         self._dec_cs: NoiseCipherState | None = None
         self._codec: Any = None
@@ -697,6 +702,68 @@ class EspHomeProxyClient:
     async def _open_and_hello(
         self, hello_pb: bytes, *, timeout: float, gen: int
     ) -> bytes:
+        hub = None
+        if asyncio.open_connection is _ORIG_OPEN_CONNECTION:
+            from unihome.net.io_hub import get_io_hub
+
+            hub = get_io_hub()
+        if hub is not None:
+            self._rx_queue.clear()
+            self._enc_cs = None
+            self._dec_cs = None
+            self._codec = None
+
+            def _on_frame(msg_type: int, payload: bytes) -> None:
+                if gen == self._session_gen and self._connected:
+                    self._dispatch_packet(msg_type, payload)
+
+            def _on_ble_adv(mac_int: int, rssi: int, addr_type: int, raw_ad: bytes) -> None:
+                if gen != self._session_gen or not self._connected:
+                    return
+                adv = parse_ad_structures(
+                    mac_from_int(mac_int),
+                    rssi,
+                    raw_ad,
+                    address_type=addr_type,
+                    source_node=self.name,
+                    rx_mono=time.monotonic(),
+                )
+                self._emit_adv(adv)
+
+            def _on_disconnected(reason: str) -> None:
+                if gen != self._session_gen:
+                    return
+                self._native_conn_id = 0
+                self._io_hub = None
+                self._connected = False
+                self.last_error = reason
+                self._fail_pending(EspHomeApiError(f"disconnected: {reason}"))
+                self._fire_disconnect(reason)
+                self._cancel_subscription_watchdog()
+
+            try:
+                cid = await hub.open_esphome(
+                    self.host,
+                    self.port,
+                    noise_psk=self.noise_psk or None,
+                    connect_timeout=timeout,
+                    on_frame=_on_frame,
+                    on_ble_adv=_on_ble_adv,
+                    on_disconnected=_on_disconnected,
+                    tracked_provider=self._current_tracked_addrs,
+                )
+            except Exception as exc:
+                if self.noise_psk and "plaintext" in str(exc).lower():
+                    raise EspHomeApiError("device uses plaintext API; clear noise_psk to connect") from exc
+                raise
+            self._io_hub = hub
+            self._native_conn_id = cid
+            self._connected = True
+            t0 = time.monotonic()
+            hello_resp = await self._request_one(MSG_HELLO_REQ, hello_pb, MSG_HELLO_RESP, timeout=timeout)
+            self._record_rtt((time.monotonic() - t0) * 1000.0)
+            return hello_resp
+
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(self.host, self.port),
             timeout=timeout,
@@ -722,6 +789,7 @@ class EspHomeProxyClient:
         async with self._connect_lock:
             if (
                 self._writer is not None
+                or self._native_conn_id
                 or self._connected
                 or self._rx_task is not None
                 or self._ping_task is not None
@@ -774,7 +842,8 @@ class EspHomeProxyClient:
                     api_version_minor=api_min,
                 )
                 await self._discover_services(timeout=min(timeout, 5.0))
-                self._ping_task = asyncio.create_task(self._ping_loop(gen), name=f"esphome-ping-{self.name}")
+                if not self._native_conn_id:
+                    self._ping_task = asyncio.create_task(self._ping_loop(gen), name=f"esphome-ping-{self.name}")
                 self.last_error = ""
                 return self.device_info_obj
             except Exception as exc:
@@ -978,10 +1047,18 @@ class EspHomeProxyClient:
         return msg_type, payload
 
     def _send_packet(self, msg_type: int, payload: bytes, *, allow_closing: bool = False) -> None:
-        if (not self._connected and not allow_closing) or self._writer is None:
+        if not self._connected and not allow_closing:
             raise EspHomeApiError("not connected")
         if len(payload) > 65500:
             raise EspHomeApiError(f"payload too large: {len(payload)}")
+        if self._native_conn_id and self._io_hub is not None:
+            try:
+                self._io_hub.send_esphome(self._native_conn_id, msg_type, payload)
+            except Exception as exc:
+                raise EspHomeApiError(str(exc)) from exc
+            return
+        if self._writer is None:
+            raise EspHomeApiError("not connected")
         if self._enc_cs is not None:
             data_hdr = _NOISE_DATA_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
             ct = self._enc_cs.encrypt_with_ad(b"", data_hdr if not payload else data_hdr + payload)
@@ -1007,7 +1084,13 @@ class EspHomeProxyClient:
         allow_closing: bool = False,
     ) -> None:
         async with self._write_lock:
-            if (not self._connected and not allow_closing) or self._writer is None:
+            if not self._connected and not allow_closing:
+                raise EspHomeApiError("not connected")
+            if self._native_conn_id and self._io_hub is not None:
+                for msg_type, payload in packets:
+                    self._send_packet(msg_type, payload, allow_closing=allow_closing)
+                return
+            if self._writer is None:
                 raise EspHomeApiError("not connected")
             for msg_type, payload in packets:
                 self._send_packet(msg_type, payload, allow_closing=allow_closing)
@@ -1399,6 +1482,8 @@ class EspHomeProxyClient:
         tracked_addrs: set[int] | frozenset[int] | Callable[[], set[int] | frozenset[int]] | None,
     ) -> None:
         self._tracked_addrs = tracked_addrs
+        if self._native_conn_id and self._io_hub is not None:
+            self._io_hub.refresh_tracked_macs()
 
     def _current_tracked_addrs(self) -> set[int] | frozenset[int] | None:
         t = self._tracked_addrs
@@ -1651,6 +1736,10 @@ class EspHomeProxyClient:
         self._rx_task = None
         self._sub_watchdog_task = None
         self._bg_tasks.clear()
+        cid, self._native_conn_id = self._native_conn_id, 0
+        hub, self._io_hub = self._io_hub, None
+        if cid and hub is not None:
+            hub.close_esphome(cid)
         writer, self._writer = self._writer, None
         await safe_close_writer(writer, timeout=2.0)
         self._reader = None

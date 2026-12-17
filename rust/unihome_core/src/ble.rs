@@ -928,7 +928,7 @@ fn mac6_to_u64(mac: &[u8; 6]) -> u64 {
 }
 
 #[inline]
-fn adv_is_empty(adv: &ParsedHciAdv) -> bool {
+pub(crate) fn adv_is_empty(adv: &ParsedHciAdv) -> bool {
     adv.local_name.is_none()
         && adv.service_data_16.is_empty()
         && adv.manufacturer_data.is_empty()
@@ -938,7 +938,7 @@ fn adv_is_empty(adv: &ParsedHciAdv) -> bool {
         && adv.mesh_pb_adv.is_none()
 }
 
-fn parsed_hci_adv_to_py<'py>(
+pub(crate) fn parsed_hci_adv_to_py<'py>(
     py: Python<'py>,
     adv: &ParsedHciAdv,
 ) -> PyResult<(

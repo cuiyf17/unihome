@@ -1960,6 +1960,16 @@ class EntityManager:
             descs = [spec_missing_desc()]
         if self.rt.option("link_stats"):
             descs = [*descs, *link_descs(info)]
+        if did in getattr(self.rt, "bridge_only", ()):
+            kept_descs = [
+                desc
+                for desc in descs
+                if effective_platform(desc) is not None and not getattr(desc, "disabled", False)
+            ]
+            self.descs[did] = kept_descs
+            self._built[did] = self._build_inputs(did, info)
+            self.by_device[did] = 0
+            return 0
         did_entries: list[Any] | None = None
         if descs and self.rt.hub.spec_for(did) is not None:
             model_l = (info.model or "").lower()
