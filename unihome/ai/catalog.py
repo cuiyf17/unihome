@@ -20,8 +20,8 @@ from typing import Any
 
 from unihome.core.spec import INT_FORMATS, NUMERIC_FORMATS, DeviceSpec, SpecProperty
 
-MAX_DEVICES = 60
-MAX_CHARS = 200_000
+MAX_DEVICES = 200
+MAX_CHARS = 1_000_000
 # 单个设备的字符预算：防止属性极多的设备吃光全局预算
 MAX_CHARS_PER_DEVICE = 12_000
 MAX_PROPS_PER_DEVICE = 128
