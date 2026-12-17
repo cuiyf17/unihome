@@ -209,26 +209,28 @@ impl CatalogEngine {
         self.get_json_bytes(py, "__meta__:xg3_meta")
     }
 
-    pub fn get_xg3_count(&self) -> PyResult<usize> {
-        let cat = global_catalog()?;
-        let Some(arc) = cat
-            .get_json_arc("__meta__:xg3_count")
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-        else {
-            return Ok(0);
-        };
-        Ok(std::str::from_utf8(&arc)
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(0))
+    pub fn get_xg3_count(&self, py: Python<'_>) -> PyResult<usize> {
+        py.allow_threads(|| {
+            let cat = global_catalog()?;
+            let Some(arc) = cat
+                .get_json_arc("__meta__:xg3_count")
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+            else {
+                return Ok(0);
+            };
+            Ok(std::str::from_utf8(&arc)
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0))
+        })
     }
 
     pub fn get_manifest_bytes<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
         self.get_json_bytes(py, "__meta__:manifest")
     }
 
-    pub fn extract_entity_slots<'py>(&self, py: Python<'py>, spec_json: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let slots = maybe_allow_threads!(py, spec_json.len(), extract_entity_slot_specs(spec_json))
+    pub fn extract_entity_slots<'py>(&self, py: Python<'py>, spec_json: crate::py_util::BytesLike) -> PyResult<Bound<'py, PyList>> {
+        let slots = maybe_allow_threads!(py, spec_json.len(), extract_entity_slot_specs(&spec_json))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
         for s in slots {

@@ -1,7 +1,67 @@
-use pyo3::exceptions::PyValueError;
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString,
+    PyTuple,
+};
 use serde_json::{Map, Number, Value};
+use std::ops::Deref;
+
+/// Zero-copy for immutable `bytes` (`PyBytes`), safe snapshot for `bytearray` / `memoryview`.
+pub enum BytesLike {
+    Bytes(Py<PyBytes>, *const u8, usize),
+    Owned(Vec<u8>),
+}
+
+// SAFETY: `Py<PyBytes>` is Send + Sync and Python `bytes` storage is immutable for its lifetime.
+unsafe impl Send for BytesLike {}
+unsafe impl Sync for BytesLike {}
+
+impl BytesLike {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(_, ptr, len) => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: strong ref `Py<PyBytes>` keeps the immutable `PyBytes` buffer alive.
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Deref for BytesLike {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl<'py> FromPyObject<'py> for BytesLike {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(b) = ob.downcast::<PyBytes>() {
+            let s = b.as_bytes();
+            return Ok(Self::Bytes(b.clone().unbind(), s.as_ptr(), s.len()));
+        }
+        if let Ok(ba) = ob.downcast::<PyByteArray>() {
+            // SAFETY: GIL is held and `to_vec()` immediately copies before releasing it.
+            return Ok(Self::Owned(unsafe { ba.as_bytes() }.to_vec()));
+        }
+        if let Ok(buf) = PyBuffer::<u8>::get_bound(ob) {
+            return Ok(Self::Owned(buf.to_vec(ob.py())?));
+        }
+        Err(PyTypeError::new_err(
+            "expected bytes, bytearray, or bytes-like buffer",
+        ))
+    }
+}
 
 pub const GIL_RELEASE_MIN_BYTES: usize = 4096;
 

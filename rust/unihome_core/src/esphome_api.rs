@@ -1,4 +1,4 @@
-use crate::py_util::{dict_get_opt, dict_set};
+use crate::py_util::{dict_get_opt, dict_set, BytesLike};
 use protocols_core::esphome_proto::{
     decode_auth_resp as rust_decode_auth, decode_device_info_resp_compat as rust_decode_devinfo,
     decode_entity_state as rust_decode_state, decode_hello_resp as rust_decode_hello,
@@ -29,9 +29,9 @@ fn str_vec_to_py<'py>(py: Python<'py>, items: &[String]) -> PyResult<Bound<'py, 
 #[pyfunction]
 pub fn esphome_decode_hello<'py>(
     py: Python<'py>,
-    payload: &[u8],
+    payload: BytesLike,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let h = rust_decode_hello(payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let h = rust_decode_hello(&payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let d = PyDict::new_bound(py);
     dict_set!(py, d, "api_version_major", h.api_version_major);
     dict_set!(py, d, "api_version_minor", h.api_version_minor);
@@ -41,8 +41,8 @@ pub fn esphome_decode_hello<'py>(
 }
 
 #[pyfunction]
-pub fn esphome_decode_auth(payload: &[u8]) -> PyResult<bool> {
-    let a = rust_decode_auth(payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
+pub fn esphome_decode_auth(payload: BytesLike) -> PyResult<bool> {
+    let a = rust_decode_auth(&payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(a.invalid_password)
 }
 
@@ -50,11 +50,11 @@ pub fn esphome_decode_auth(payload: &[u8]) -> PyResult<bool> {
 #[pyo3(signature = (payload, api_major = 1, api_minor = 10))]
 pub fn esphome_decode_device_info<'py>(
     py: Python<'py>,
-    payload: &[u8],
+    payload: BytesLike,
     api_major: u32,
     api_minor: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let info = rust_decode_devinfo(payload, api_major, api_minor)
+    let info = rust_decode_devinfo(&payload, api_major, api_minor)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let compat_flags = info.bluetooth_proxy_feature_flags_compat(api_major, api_minor);
     let d = PyDict::new_bound(py);
@@ -86,11 +86,11 @@ pub fn esphome_decode_device_info<'py>(
 pub fn esphome_decode_list_entity<'py>(
     py: Python<'py>,
     msg_type: u32,
-    payload: &[u8],
+    payload: BytesLike,
     api_major: u32,
     api_minor: u32,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let Some(item) = rust_decode_entity(msg_type, payload)
+    let Some(item) = rust_decode_entity(msg_type, &payload)
         .map_err(|e| PyValueError::new_err(e.to_string()))?
     else {
         return Ok(None);
@@ -350,10 +350,10 @@ pub fn esphome_decode_list_entity<'py>(
 pub fn esphome_decode_entity_state<'py>(
     py: Python<'py>,
     msg_type: u32,
-    payload: &[u8],
+    payload: BytesLike,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let Some(st) =
-        rust_decode_state(msg_type, payload).map_err(|e| PyValueError::new_err(e.to_string()))?
+        rust_decode_state(msg_type, &payload).map_err(|e| PyValueError::new_err(e.to_string()))?
     else {
         return Ok(None);
     };

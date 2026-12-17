@@ -1,4 +1,4 @@
-use crate::py_util::{maybe_allow_threads, serde_val_to_py, GIL_RELEASE_MIN_BYTES};
+use crate::py_util::{maybe_allow_threads, serde_val_to_py, BytesLike, GIL_RELEASE_MIN_BYTES};
 use protocols_core::esphome_frame::EsphomeStreamCodec;
 use protocols_core::mips_wire::{pack_mips_message, unpack_mips_message};
 use protocols_core::mqtt_wire::MqttStreamDecoder;
@@ -13,10 +13,11 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
 };
+use std::sync::Mutex;
 
 #[pyclass(name = "EsphomeStreamCodec")]
 pub struct PyEsphomeStreamCodec {
-    inner: EsphomeStreamCodec,
+    inner: Mutex<EsphomeStreamCodec>,
 }
 
 #[pymethods]
@@ -25,42 +26,58 @@ impl PyEsphomeStreamCodec {
     #[pyo3(signature = (use_noise = false))]
     pub fn new(use_noise: bool) -> Self {
         Self {
-            inner: EsphomeStreamCodec::new(use_noise),
+            inner: Mutex::new(EsphomeStreamCodec::new(use_noise)),
         }
     }
 
     pub fn is_noise(&self) -> bool {
-        self.inner.is_noise()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_noise()
     }
 
     pub fn is_ready(&self) -> bool {
-        self.inner.is_ready()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_ready()
     }
 
     pub fn start_handshake<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         psk_b64_or_raw: &str,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let out = self
             .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .start_handshake(psk_b64_or_raw)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(PyBytes::new_bound(py, &out))
     }
 
-    pub fn complete_handshake(&mut self, py: Python<'_>, chunk: &[u8]) -> PyResult<bool> {
-        maybe_allow_threads!(py, chunk.len(), self.inner.complete_handshake(chunk))
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+    pub fn complete_handshake(&self, py: Python<'_>, chunk: BytesLike) -> PyResult<bool> {
+        maybe_allow_threads!(
+            py,
+            chunk.len(),
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .complete_handshake(&chunk)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     pub fn feed_bytes<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
-        chunk: &[u8],
+        chunk: BytesLike,
     ) -> PyResult<Bound<'py, PyList>> {
-        let frames = maybe_allow_threads!(py, chunk.len(), self.inner.feed_bytes(chunk))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let frames = maybe_allow_threads!(
+            py,
+            chunk.len(),
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .feed_bytes(&chunk)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
         for (msg_type, payload) in frames {
             out.append((msg_type, PyBytes::new_bound(py, &payload)))?;
@@ -69,20 +86,27 @@ impl PyEsphomeStreamCodec {
     }
 
     pub fn encode_frame<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         msg_type: u32,
-        payload: &[u8],
+        payload: BytesLike,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let wire = maybe_allow_threads!(py, payload.len(), self.inner.encode_frame(msg_type, payload))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let wire = maybe_allow_threads!(
+            py,
+            payload.len(),
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .encode_frame(msg_type, &payload)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(PyBytes::new_bound(py, &wire))
     }
 }
 
 #[pyclass(name = "MqttStreamDecoder")]
 pub struct PyMqttStreamDecoder {
-    inner: MqttStreamDecoder,
+    inner: Mutex<MqttStreamDecoder>,
 }
 
 #[pymethods]
@@ -91,15 +115,15 @@ impl PyMqttStreamDecoder {
     #[pyo3(signature = (max_packet = 1048576))]
     pub fn new(max_packet: usize) -> Self {
         Self {
-            inner: MqttStreamDecoder::new(max_packet),
+            inner: Mutex::new(MqttStreamDecoder::new(max_packet)),
         }
     }
 
     #[pyo3(signature = (chunk, protocol_version, drop_malformed_publish = false))]
     pub fn feed_bytes<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
-        chunk: &[u8],
+        chunk: BytesLike,
         protocol_version: u8,
         drop_malformed_publish: bool,
     ) -> PyResult<Bound<'py, PyList>> {
@@ -107,7 +131,9 @@ impl PyMqttStreamDecoder {
             py,
             chunk.len(),
             self.inner
-                .feed_bytes_with_opts(chunk, protocol_version, drop_malformed_publish)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .feed_bytes_with_opts(&chunk, protocol_version, drop_malformed_publish)
         )
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
@@ -136,14 +162,14 @@ impl PyMqttStreamDecoder {
 pub fn mips_pack<'py>(
     py: Python<'py>,
     msg_id: u32,
-    payload: &[u8],
+    payload: BytesLike,
     reply_topic: Option<&str>,
     version: &str,
 ) -> Bound<'py, PyBytes> {
     let out = maybe_allow_threads!(
         py,
         payload.len(),
-        pack_mips_message(msg_id, payload, reply_topic, version)
+        pack_mips_message(msg_id, &payload, reply_topic, version)
     );
     PyBytes::new_bound(py, &out)
 }
@@ -152,9 +178,9 @@ pub fn mips_pack<'py>(
 #[allow(clippy::type_complexity)]
 pub fn mips_unpack<'py>(
     py: Python<'py>,
-    data: &[u8],
+    data: BytesLike,
 ) -> PyResult<Option<(u32, String, Option<String>, Bound<'py, PyBytes>)>> {
-    let parsed = maybe_allow_threads!(py, data.len(), unpack_mips_message(data));
+    let parsed = maybe_allow_threads!(py, data.len(), unpack_mips_message(&data));
     Ok(parsed.map(|m| {
         (
             m.msg_id,
@@ -167,7 +193,7 @@ pub fn mips_unpack<'py>(
 
 #[pyclass(name = "PropDiffCache")]
 pub struct PyPropDiffCache {
-    inner: PropDiffCache,
+    inner: Mutex<PropDiffCache>,
 }
 
 #[pymethods]
@@ -176,20 +202,23 @@ impl PyPropDiffCache {
     #[pyo3(signature = (max_entries = 32768))]
     pub fn new(max_entries: usize) -> Self {
         Self {
-            inner: PropDiffCache::new(max_entries),
+            inner: Mutex::new(PropDiffCache::new(max_entries)),
         }
     }
 
     #[allow(clippy::type_complexity)]
     pub fn filter_properties_changed_json(
-        &mut self,
+        &self,
         py: Python<'_>,
-        json_bytes: &[u8],
+        json_bytes: BytesLike,
     ) -> PyResult<(Vec<(String, i32, i32, String, i32)>, usize)> {
         let (items, total_seen) = maybe_allow_threads!(
             py,
             json_bytes.len(),
-            self.inner.filter_properties_changed_json(json_bytes)
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .filter_properties_changed_json(&json_bytes)
         )
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = items
@@ -200,12 +229,19 @@ impl PyPropDiffCache {
     }
 
     pub fn filter_mqtt_props_bytes<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
-        raw: &[u8],
+        raw: BytesLike,
     ) -> PyResult<Bound<'py, PyList>> {
-        let items = maybe_allow_threads!(py, raw.len(), self.inner.filter_mqtt_props_bytes(raw))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let items = maybe_allow_threads!(
+            py,
+            raw.len(),
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .filter_mqtt_props_bytes(&raw)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
         for (did, siid, piid, val) in items {
             let py_val = serde_val_to_py(py, &val)?;
@@ -215,12 +251,19 @@ impl PyPropDiffCache {
     }
 
     pub fn filter_mips_props_bytes<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
-        raw: &[u8],
+        raw: BytesLike,
     ) -> PyResult<Bound<'py, PyList>> {
-        let items = maybe_allow_threads!(py, raw.len(), self.inner.filter_mips_props_bytes(raw))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let items = maybe_allow_threads!(
+            py,
+            raw.len(),
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .filter_mips_props_bytes(&raw)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
         for (did, siid, piid, val) in items {
             let py_val = serde_val_to_py(py, &val)?;
@@ -229,38 +272,51 @@ impl PyPropDiffCache {
         Ok(out)
     }
 
-    pub fn check_and_update(&mut self, did: &str, siid: i32, piid: i32, val_repr: &str) -> bool {
-        self.inner.check_and_update(did, siid, piid, val_repr)
+    pub fn check_and_update(&self, did: &str, siid: i32, piid: i32, val_repr: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_and_update(did, siid, piid, val_repr)
     }
 
     pub fn check_and_update_py(
-        &mut self,
+        &self,
         did: &str,
         siid: i32,
         piid: i32,
         val: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(h) = py_scalar_fnv1a64(val)? else {
-            self.inner.invalidate_key(did, siid, piid);
+            guard.invalidate_key(did, siid, piid);
             return Ok(true);
         };
-        Ok(self.inner.check_and_update_hash(did, siid, piid, h))
+        Ok(guard.check_and_update_hash(did, siid, piid, h))
     }
 
-    pub fn invalidate_device(&mut self, did: &str) {
-        self.inner.invalidate_device(did);
+    pub fn invalidate_device(&self, did: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_device(did);
     }
 
-    pub fn invalidate_key(&mut self, did: &str, siid: i32, piid: i32) {
-        self.inner.invalidate_key(did, siid, piid);
+    pub fn invalidate_key(&self, did: &str, siid: i32, piid: i32) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_key(did, siid, piid);
     }
 
-    pub fn clear(&mut self) {
-        self.inner.clear();
+    pub fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn stats(&self) -> (u64, u64, usize) {
-        self.inner.stats()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).stats()
     }
 }
 
@@ -395,15 +451,16 @@ fn py_to_link_val(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<LinkVal> {
         let s = obj.downcast::<PyString>()?.to_str()?;
         return Ok(LinkVal::Str(s.to_owned()));
     }
-    if obj.is_instance_of::<PyBytes>() {
-        return Ok(LinkVal::Bytes(obj.downcast::<PyBytes>()?.as_bytes().to_vec()));
-    }
-    if obj.is_instance_of::<PyByteArray>() {
-        let ba = obj.downcast::<PyByteArray>()?;
-        return Ok(LinkVal::Bytes(ba.to_vec()));
-    }
-    if obj.is_instance_of::<PyMemoryView>() {
-        return Ok(LinkVal::Bytes(obj.extract::<Vec<u8>>()?));
+    if obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || obj.is_instance_of::<PyMemoryView>()
+    {
+        let raw = obj.extract::<BytesLike>()?;
+        let bytes = match raw {
+            BytesLike::Bytes(_, _, _) => raw.as_slice().to_vec(),
+            BytesLike::Owned(v) => v,
+        };
+        return Ok(LinkVal::Bytes(bytes));
     }
     if obj.is_instance_of::<PyList>() {
         let lst = obj.downcast::<PyList>()?;
@@ -495,11 +552,15 @@ pub fn link_encode_frame<'py>(
     Ok(PyBytes::new_bound(py, &wire))
 }
 
-#[pyclass(name = "LinkFrameDecoder")]
-pub struct PyLinkFrameDecoder {
+struct LinkDecoderState {
     buf: Vec<u8>,
     pos: usize,
     max_frame: usize,
+}
+
+#[pyclass(name = "LinkFrameDecoder")]
+pub struct PyLinkFrameDecoder {
+    state: Mutex<LinkDecoderState>,
 }
 
 #[pymethods]
@@ -508,46 +569,50 @@ impl PyLinkFrameDecoder {
     #[pyo3(signature = (max_frame = LINK_MAX_FRAME))]
     pub fn new(max_frame: usize) -> Self {
         Self {
-            buf: Vec::new(),
-            pos: 0,
-            max_frame,
+            state: Mutex::new(LinkDecoderState {
+                buf: Vec::new(),
+                pos: 0,
+                max_frame,
+            }),
         }
     }
 
     pub fn pending_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new_bound(py, &self.buf[self.pos..])
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        PyBytes::new_bound(py, &guard.buf[guard.pos..])
     }
 
-    pub fn feed<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> PyResult<Bound<'py, PyList>> {
+    pub fn feed<'py>(&self, py: Python<'py>, chunk: BytesLike) -> PyResult<Bound<'py, PyList>> {
         let decoded = py
             .allow_threads(|| -> Result<Vec<(u8, u64, Option<LinkVal>)>, String> {
-                let max_buf = self.max_rx_cap();
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let max_buf = st.max_rx_cap();
                 if !chunk.is_empty() {
-                    let unread = self.buf.len().saturating_sub(self.pos);
+                    let unread = st.buf.len().saturating_sub(st.pos);
                     if unread.checked_add(chunk.len()).is_none_or(|t| t > max_buf) {
-                        self.reset();
+                        st.reset();
                         return Err(format!("link RX buffer exceeds {max_buf} byte limit"));
                     }
-                    if self.pos > 0 && self.buf.len().saturating_add(chunk.len()) > max_buf {
-                        self.compact_force();
+                    if st.pos > 0 && st.buf.len().saturating_add(chunk.len()) > max_buf {
+                        st.compact_force();
                     }
-                    self.buf.extend_from_slice(chunk);
+                    st.buf.extend_from_slice(&chunk);
                 }
                 let mut frames = Vec::new();
-                while self.pos < self.buf.len() {
-                    match rust_link_try_decode_frame(&self.buf[self.pos..], self.max_frame) {
+                while st.pos < st.buf.len() {
+                    match rust_link_try_decode_frame(&st.buf[st.pos..], st.max_frame) {
                         Ok(Some((ftype, seq, body_opt, consumed))) => {
-                            self.pos += consumed;
+                            st.pos += consumed;
                             frames.push((ftype, seq, body_opt));
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            self.reset();
+                            st.reset();
                             return Err(e.to_string());
                         }
                     }
                 }
-                self.compact();
+                st.compact();
                 Ok(frames)
             })
             .map_err(PyValueError::new_err)?;
@@ -563,7 +628,7 @@ impl PyLinkFrameDecoder {
     }
 }
 
-impl PyLinkFrameDecoder {
+impl LinkDecoderState {
     #[inline]
     fn max_rx_cap(&self) -> usize {
         self.max_frame.saturating_mul(2).saturating_add(64).max(4096)

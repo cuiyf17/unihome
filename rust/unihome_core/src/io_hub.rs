@@ -5,7 +5,7 @@ use smartcore_omni::{IoEvent, SmartCoreIoHub as InnerIoHub, SmartCoreRuntime};
 
 use crate::ble::{adv_is_empty, parsed_hci_adv_to_py};
 use crate::omni::OmniSwitchboard;
-use crate::py_util::dict_set;
+use crate::py_util::{dict_set, BytesLike};
 
 #[pyclass(name = "SmartCoreIoHub")]
 #[derive(Clone)]
@@ -46,7 +46,32 @@ impl PySmartCoreIoHub {
 
     #[pyo3(signature = (max_items = 256))]
     pub fn drain_events<'py>(&self, py: Python<'py>, max_items: usize) -> PyResult<Bound<'py, PyList>> {
-        let events = py.allow_threads(|| self.inner.drain_events(max_items));
+        if max_items == 0 {
+            return Ok(PyList::empty_bound(py));
+        }
+        let cap = max_items;
+        let events = py.allow_threads(|| {
+            let mut kept = Vec::new();
+            for _ in 0..64 {
+                if kept.len() >= cap {
+                    break;
+                }
+                let need = cap - kept.len();
+                let batch = self.inner.drain_events(need);
+                if batch.is_empty() {
+                    break;
+                }
+                for ev in batch {
+                    if let IoEvent::HciAdv { ref adv, .. } = ev {
+                        if adv.rssi == 127 || adv_is_empty(adv) {
+                            continue;
+                        }
+                    }
+                    kept.push(ev);
+                }
+            }
+            kept
+        });
         let out = PyList::empty_bound(py);
         for ev in events {
             match ev {
@@ -180,9 +205,9 @@ impl PySmartCoreIoHub {
         py: Python<'_>,
         conn_id: u64,
         msg_type: u32,
-        payload: &[u8],
+        payload: BytesLike,
     ) -> PyResult<()> {
-        let data = payload.to_vec();
+        let data = payload.as_slice().to_vec();
         py.allow_threads(|| self.inner.send_esphome(conn_id, msg_type, data))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
@@ -197,15 +222,24 @@ impl PySmartCoreIoHub {
         py: Python<'_>,
         tap_id: u64,
         raw_fd: i32,
-        initial_bytes: Option<Vec<u8>>,
+        initial_bytes: Option<BytesLike>,
         heartbeat_timeout_ms: u64,
     ) -> PyResult<()> {
         #[cfg(unix)]
         {
-            let init = initial_bytes.unwrap_or_default();
+            if raw_fd < 0 {
+                return Err(pyo3::exceptions::PyValueError::new_err("invalid raw_fd (< 0)"));
+            }
+            // Duplicate with F_DUPFD_CLOEXEC so Python always retains ownership of `raw_fd`
+            // and closes it cleanly regardless of errors.
+            let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if dup_fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let init = initial_bytes.map(|b| b.as_slice().to_vec()).unwrap_or_default();
             py.allow_threads(|| {
                 self.inner
-                    .attach_hci_tap_fd(tap_id, raw_fd, init, heartbeat_timeout_ms)
+                    .attach_hci_tap_fd(tap_id, dup_fd, init, heartbeat_timeout_ms)
             })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
         }

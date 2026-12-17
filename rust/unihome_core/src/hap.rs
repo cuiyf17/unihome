@@ -63,8 +63,8 @@ impl HapBridgeServer {
         py.allow_threads(|| self.inner.sync_from_switchboard(entity_ids.as_deref()))
     }
 
-    pub fn set_camera_snapshot(&self, py: Python<'_>, entity_id: &str, jpeg_bytes: &[u8]) {
-        let bytes = Bytes::from(jpeg_bytes.to_vec());
+    pub fn set_camera_snapshot(&self, py: Python<'_>, entity_id: &str, jpeg_bytes: crate::py_util::BytesLike) {
+        let bytes = Bytes::from(jpeg_bytes.as_slice().to_vec());
         py.allow_threads(|| self.inner.camera_cache().set_snapshot(entity_id, bytes));
     }
 

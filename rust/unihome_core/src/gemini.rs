@@ -108,6 +108,19 @@ impl GeminiEngine {
         })
     }
 
+    #[pyo3(signature = (text, lang="zh"))]
+    pub fn match_fast_intent_json(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        lang: &str,
+    ) -> PyResult<String> {
+        py.allow_threads(|| {
+            let outcome = self.inner.match_fast_intent_dry_run(text, lang);
+            serde_json::to_string(&outcome).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        })
+    }
+
     pub fn list_delayed_actions_json(&self, py: Python<'_>) -> PyResult<String> {
         py.allow_threads(|| {
             let items = self.inner.list_delayed_actions();
