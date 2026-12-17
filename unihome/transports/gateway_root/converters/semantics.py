@@ -398,8 +398,13 @@ def encode(conv: Conv, value: Any) -> Any:
             if v == value:
                 return k
         return value
-    if conv.conv == "MathConv" and p.get("multiply", 1.0) not in (0, 0.0, 1.0):
-        return value / p["multiply"]
+    if conv.conv == "MathConv":
+        mul = p.get("multiply", 1.0)
+        if isinstance(mul, (int, float)) and not isinstance(mul, bool) and math.isfinite(mul) and mul not in (0, 0.0, 1.0):
+            fv = _num(value)
+            if fv is not None and not isinstance(value, bool) and math.isfinite(float(fv)):
+                return fv / mul
+        return value
     if conv.conv == "BrightnessConv":
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             return round(value / 255.0 * float(p.get("max", 100.0)))

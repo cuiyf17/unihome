@@ -590,6 +590,8 @@ class SGCCAppApi:
             rows = _find_list(biz, "list")
             if rows and isinstance(rows[0], dict):
                 return rows[0]
+        except (ApiSessionDead, ApiRateLimited, ApiNeedsHuman, ApiAuthError):
+            raise
         except ApiError:
             if acct.get("sumMoney") not in (None, "") or acct.get("totalPq") not in (None, ""):
                 return {"sumMoney": acct.get("sumMoney"), "totalPq": acct.get("totalPq")}

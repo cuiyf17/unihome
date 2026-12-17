@@ -437,6 +437,7 @@ class SharedProxyAdapter:
     """Socket-sharing adapter reusing an existing ``EspHomeManager`` node connection."""
 
     __slots__ = (
+        "_bound_client",
         "_conn_unsubs",
         "_mgr",
         "_notify_unsubs",
@@ -449,6 +450,7 @@ class SharedProxyAdapter:
         self._mgr = manager
         self.name = node_id
         self._on_gatt_notify = on_gatt_notify
+        self._bound_client: Any = None
         self._notify_unsubs: dict[tuple[int, int], Callable[[], Any]] = {}
         self._conn_unsubs: dict[int, Callable[[], Any]] = {}
         self._rtt_ms: float | None = None
@@ -486,6 +488,7 @@ class SharedProxyAdapter:
     def _ensure_gatt_notify(self, client: Any) -> None:
         if hasattr(client, "_on_gatt_notify") and getattr(client, "_on_gatt_notify", None) is None:
             client._on_gatt_notify = self._on_gatt_notify
+            self._bound_client = client
 
     @property
     def connections_free(self) -> int:
@@ -702,7 +705,11 @@ class SharedProxyAdapter:
             return
         await asyncio.wait_for(client.bluetooth_gatt_write_descriptor(address, handle, data), timeout=timeout)
 
-    async def close(self) -> None:
+    def close_sync(self) -> None:
+        for client in (self._client, self._bound_client):
+            if client is not None and getattr(client, "_on_gatt_notify", None) is self._on_gatt_notify:
+                client._on_gatt_notify = None
+        self._bound_client = None
         for unsub in list(self._notify_unsubs.values()):
             if callable(unsub):
                 with contextlib.suppress(Exception):
@@ -713,6 +720,9 @@ class SharedProxyAdapter:
                 with contextlib.suppress(Exception):
                     unsub()
         self._conn_unsubs.clear()
+
+    async def close(self) -> None:
+        self.close_sync()
 
 
 class EspHomeProxyPool:
@@ -950,6 +960,10 @@ class EspHomeProxyPool:
             cl_name = _norm_proxy_alias(getattr(cl, "name", ""))
             if cl_name:
                 a_set.add(cl_name)
+            inner_cl = getattr(cl, "_client", None)
+            inner_name = _norm_proxy_alias(getattr(inner_cl, "name", "")) if inner_cl is not None else ""
+            if inner_name:
+                a_set.add(inner_name)
             mgr = getattr(cl, "_mgr", None)
             if mgr is not None:
                 dinfo_fn = getattr(mgr, "device_info", None)
@@ -1856,7 +1870,9 @@ class EspHomeProxyPool:
     def _unbind_shared_node(self, node_id: str) -> None:
         self._shared_nodes.discard(node_id)
         gen = self._proxy_gens.pop(node_id, None)
-        self._clients.pop(node_id, None)
+        adapter = self._clients.pop(node_id, None)
+        if isinstance(adapter, SharedProxyAdapter):
+            adapter.close_sync()
         lk = self._proxy_tx_locks.get(node_id)
         if lk is not None and not lk.locked():
             self._proxy_tx_locks.pop(node_id, None)
@@ -1945,35 +1961,42 @@ class EspHomeProxyPool:
             with contextlib.suppress(Exception):
                 self._mesh_unsub()
             self._mesh_unsub = None
-        tasks: list[asyncio.Task[Any]] = []
+        mgr_and_bg: list[asyncio.Task[Any]] = []
         if self._manager_task is not None:
             self._manager_task.cancel()
-            tasks.append(self._manager_task)
+            mgr_and_bg.append(self._manager_task)
             self._manager_task = None
-        for key in list(self._tasks):
-            t = self._tasks.pop(key, None)
-            if t is not None and not t.done():
-                t.cancel()
-                tasks.append(t)
         for t in list(self._bg_tasks):
             if not t.done():
                 t.cancel()
-            tasks.append(t)
+            mgr_and_bg.append(t)
         self._bg_tasks.clear()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if mgr_and_bg:
+            await asyncio.gather(*mgr_and_bg, return_exceptions=True)
         old_sessions = self.active_sessions
         self._clear_session(notify=False)
         for sess in old_sessions:
             cl = self._clients.get(sess.proxy_key)
             if cl is not None and getattr(cl, "connected", False):
-                with contextlib.suppress(BaseException):
-                    await cl.ble_disconnect(sess.ble_addr_int)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(cl.ble_disconnect(sess.ble_addr_int), timeout=1.5)
+        proxy_tasks: list[asyncio.Task[Any]] = []
+        for key in list(self._tasks):
+            t = self._tasks.pop(key, None)
+            if t is not None and not t.done():
+                t.cancel()
+                proxy_tasks.append(t)
+        if proxy_tasks:
+            await asyncio.gather(*proxy_tasks, return_exceptions=True)
         for k, cl in self._clients.items():
             self._snapshot_client_rtt(k, cl)
+        shared_adapters = [
+            cl for nid in list(self._shared_nodes)
+            if isinstance((cl := self._clients.get(nid)), SharedProxyAdapter)
+        ]
         for nid in list(self._shared_nodes):
             self._unbind_shared_node(nid)
-        clients = list(self._clients.values())
+        clients = list(self._clients.values()) + shared_adapters
         self._clients.clear()
         self._shared_nodes.clear()
         if clients:
@@ -2327,6 +2350,7 @@ class EspHomeProxyPool:
         return count
 
     def _handle_gatt_notify(self, proxy_key: str, addr: int, handle: int, data: bytes) -> None:
+        proxy_key = self._resolve_proxy_key(proxy_key)
         self._reconcile_sessions()
         sess = self._sessions.get(proxy_key)
         if sess is None or sess.ble_addr_int != addr:
@@ -2626,7 +2650,8 @@ class EspHomeProxyPool:
                                                 await asyncio.wait_for(old_cl.ble_disconnect(old.ble_addr_int), timeout=2.0)
                                     roamed = await self.connect_gatt_candidate(best)
                                     if not roamed and self._session is None:
-                                        self._promote_primary_session()
+                                        if self._promote_primary_session() is None and old is not None:
+                                            self._notify_gatt_disconnected()
                     elif self.has_adv_tx:
                         self._schedule_pending_segment_acks()
                     if self._session is None:

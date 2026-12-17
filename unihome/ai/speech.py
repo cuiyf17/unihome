@@ -339,10 +339,15 @@ class SttClient:
         txt = raw.decode("utf-8", errors="replace").strip()
         try:
             obj = json.loads(txt)
-            if isinstance(obj, dict) and isinstance(obj.get("text"), str):
-                return strip_thinking(obj["text"]).strip()
         except ValueError:
-            pass
+            return strip_thinking(txt).strip()
+        if isinstance(obj, dict) and "text" in obj:
+            text = obj["text"]
+            if text is None:
+                return ""
+            if isinstance(text, str):
+                return strip_thinking(text).strip()
+            raise AiReplyError("STT reply text is not a string")
         return strip_thinking(txt).strip()
 
 

@@ -1000,9 +1000,13 @@ class EspHomeProxyClient:
                         raise asyncio.IncompleteReadError(incomplete, length)
                     await wait_fn("_read_packet")
                 mv = memoryview(buf)
+                slice_mv: memoryview | None = None
                 try:
-                    plain = dec_cs.decrypt_with_ad(b"", mv[3:total])
+                    slice_mv = mv[3:total]
+                    plain = dec_cs.decrypt_with_ad(b"", slice_mv)
                 finally:
+                    if slice_mv is not None:
+                        slice_mv.release()
                     mv.release()
                     if len(buf) == total:
                         buf.clear()
@@ -1507,6 +1511,17 @@ class EspHomeProxyClient:
             self._emit_adv(adv)
 
     def _dispatch_packet(self, msg_type: int, payload: bytes | memoryview) -> None:
+        try:
+            self._dispatch_packet_inner(msg_type, payload)
+        except (ValueError, struct.error) as exc:
+            _LOG.warning(
+                "esphome %s: dropping malformed frame msg_type=%d: %s",
+                self.name,
+                msg_type,
+                exc,
+            )
+
+    def _dispatch_packet_inner(self, msg_type: int, payload: bytes | memoryview) -> None:
         if msg_type == MSG_BLE_RAW_ADV_RESP:
             self._dispatch_raw_adv_resp(payload)
             return

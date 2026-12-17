@@ -28,7 +28,7 @@ from typing import Any
 from unihome.core.types import DeviceInfo
 
 from .root import CONFIRM_TOKEN, HostRunner, LocalExecRunner, RootManager, RootPlan
-from .shell import ShellRunner, SshShell, TelnetShell
+from .shell import ShellRunner, SshShell, TelnetShell, _validate_telnet_creds, validate_username
 
 _LOG = logging.getLogger(__name__)
 
@@ -44,10 +44,16 @@ async def _no_fetch(host: str) -> dict[str, Any]:
     return {}
 
 
-def _default_runner_factory(method: str, host: str) -> ShellRunner:
+def _default_runner_factory(
+    method: str,
+    host: str,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+) -> ShellRunner:
     if method == "ssh":
-        return SshShell(host)
-    return TelnetShell(host)
+        return SshShell(host, username=username or "root")
+    return TelnetShell(host, username="root" if username is None else username, password=password or "")
 
 
 def _plan_to_dict(plan: RootPlan, *, host: str) -> dict[str, Any]:
@@ -192,14 +198,28 @@ async def execute(
         return _noop(f"not executed: {exc}")
     if not shown.auto_runnable:
         return _noop("not executed: plan has no auto-runnable steps; follow it manually")
+    if shown.blockers:
+        return _noop("not executed: " + "; ".join(shown.blockers))
 
     if runner is None:
-        factory = runner_factory or _default_runner_factory
-        runner = factory(shown.method, host)
-        if username is not None and hasattr(runner, "username"):
-            runner.username = username  # type: ignore[attr-defined]
-        if password is not None and hasattr(runner, "_password"):
-            runner._password = password  # type: ignore[attr-defined]
+        try:
+            if username is not None:
+                if shown.method == "ssh":
+                    validate_username(username)
+                else:
+                    _validate_telnet_creds(username, "")
+            if password is not None:
+                _validate_telnet_creds("", password)
+            if runner_factory is None:
+                runner = _default_runner_factory(shown.method, host, username=username, password=password)
+            else:
+                runner = runner_factory(shown.method, host)
+                if username is not None and hasattr(runner, "username"):
+                    runner.username = username  # type: ignore[attr-defined]
+                if password is not None and hasattr(runner, "_password"):
+                    runner._password = password  # type: ignore[attr-defined]
+        except ValueError as exc:
+            return _noop(f"not executed: {exc}")
 
     res = await _manager.enable(
         device, dry_run=False, confirm=confirm, runner=runner,

@@ -372,7 +372,10 @@ class BridgeFilter:
         def _match(entity: EntitySnapshot) -> bool:
             eid = entity.entity_id.lower()
             dom = entity.domain.lower()
-            if not eid or dom not in DOMAIN_TO_MATTER:
+            if not eid or (
+                dom not in DOMAIN_TO_MATTER
+                and not (dom == "event" and entity.device_class.lower() == "doorbell")
+            ):
                 return False
             if not expose_unavail and entity.state.lower() == "unavailable":
                 return False
@@ -740,7 +743,7 @@ def export_google_assistant_yaml(
 
     lines = [
         "google_assistant:",
-        f"  project_id: {project_id or '<your-gcp-project-id>'}",
+        f"  project_id: {_yaml_scalar(project_id or '<your-gcp-project-id>')}",
         f"  report_state: {'true' if report_state else 'false'}",
     ]
     if report_state:
@@ -752,7 +755,7 @@ def export_google_assistant_yaml(
         ])
     lines.append(f"  expose_by_default: {'true' if bf.mode != 'include' else 'false'}")
     lines.append("  exposed_domains:")
-    lines.extend(f"    - {dom}" for dom in domains)
+    lines.extend(f"    - {_yaml_scalar(dom)}" for dom in domains)
     if lock_explicit:
         lines.append('  # secure_devices_pin: "1234"  # required by Google Assistant to unlock locks')
 
@@ -773,19 +776,23 @@ def export_google_assistant_yaml(
     if bf.include_entities or bf.exclude_entities or exposed_eps:
         lines.append("  entity_config:")
         seen_eids: set[str] = set()
-        for eid in bf.include_entities:
+        for eid in bf.exclude_entities:
+            if eid in seen_eids:
+                continue
             seen_eids.add(eid)
-            lines.append(f"    {eid}:")
+            lines.append(f"    {_yaml_scalar(eid)}:")
+            lines.append("      expose: false")
+        for eid in bf.include_entities:
+            if eid in seen_eids:
+                continue
+            seen_eids.add(eid)
+            lines.append(f"    {_yaml_scalar(eid)}:")
             lines.append("      expose: true")
             _append_entity_meta(ep_by_eid.get(eid))
-        for eid in bf.exclude_entities:
-            seen_eids.add(eid)
-            lines.append(f"    {eid}:")
-            lines.append("      expose: false")
         for ep in exposed_eps:
             if ep.entity_id not in seen_eids:
                 seen_eids.add(ep.entity_id)
-                lines.append(f"    {ep.entity_id}:")
+                lines.append(f"    {_yaml_scalar(ep.entity_id)}:")
                 if bf.mode == "include":
                     lines.append("      expose: true")
                 _append_entity_meta(ep)

@@ -815,6 +815,10 @@ def profile_from_digital_model(
                 known_cloud.add(ckey)
                 known_keys.add(key)
                 continue
+            if not readable and not writable:
+                known_cloud.add(ckey)
+                known_keys.add(key)
+                continue
             if is_bool and len(dlist) == 2:
                 plat = "switch" if writable else "binary_sensor"
                 attrs.append(HaierAttrSpec(key, desc, plat, writable=writable, cloud_key=ckey))
@@ -963,7 +967,10 @@ def profile_descriptors(model: str) -> list[dict[str, Any]]:
 _MIOT_PROP_MAP: dict[str, tuple[str, str]] = {
     "power": ("on", "00000006"),
     "on": ("on", "00000006"),
+    "on_off": ("on", "00000006"),
     "on_off_status": ("on", "00000006"),
+    "power_status": ("on", "00000006"),
+    "power_switch": ("on", "00000006"),
     "mode": ("mode", "00000008"),
     "operation_mode": ("mode", "00000008"),
     "heating_mode": ("mode", "00000008"),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue
@@ -89,6 +90,23 @@ def light_device_info(
     )
 
 
+def _safe_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    try:
+        fval = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _safe_int(raw: Any) -> int | None:
+    fval = _safe_float(raw)
+    return None if fval is None else round(fval)
+
+
 def _decode_v2_props(payload: Mapping[str, Any]) -> dict[tuple[int, int], Any]:
     props: dict[tuple[int, int], Any] = {}
     on_blk = payload.get("on")
@@ -97,19 +115,23 @@ def _decode_v2_props(payload: Mapping[str, Any]) -> dict[tuple[int, int], Any]:
 
     bri_pct = 100.0
     dim_blk = payload.get("dimming")
-    if isinstance(dim_blk, Mapping) and dim_blk.get("brightness") is not None:
-        bri_pct = float(dim_blk["brightness"])
+    if isinstance(dim_blk, Mapping) and (raw_bri := _safe_float(dim_blk.get("brightness"))) is not None:
+        bri_pct = raw_bri
         props[PROP_BRIGHTNESS] = max(1, min(100, round(bri_pct)))
 
     ct_blk = payload.get("color_temperature")
-    if isinstance(ct_blk, Mapping) and ct_blk.get("mirek") is not None and ct_blk.get("mirek_valid", True):
-        props[PROP_CT] = P.mirek_to_kelvin(int(ct_blk["mirek"]))
+    if isinstance(ct_blk, Mapping) and ct_blk.get("mirek_valid", True):
+        if (mirek := _safe_int(ct_blk.get("mirek"))) is not None and mirek > 0:
+            props[PROP_CT] = P.mirek_to_kelvin(mirek)
 
     col_blk = payload.get("color")
     if isinstance(col_blk, Mapping):
         xy = col_blk.get("xy")
-        if isinstance(xy, Mapping) and "x" in xy and "y" in xy:
-            props[PROP_COLOR] = P.xy_to_rgb(float(xy["x"]), float(xy["y"]), bri_pct=bri_pct)
+        if isinstance(xy, Mapping):
+            x = _safe_float(xy.get("x"))
+            y = _safe_float(xy.get("y"))
+            if x is not None and y is not None:
+                props[PROP_COLOR] = P.xy_to_rgb(x, y, bri_pct=bri_pct)
     return props
 
 
@@ -119,16 +141,19 @@ def _decode_v1_props(state: Mapping[str, Any]) -> dict[tuple[int, int], Any]:
         props[PROP_ON] = bool(state["on"])
 
     bri_pct = 100.0
-    if state.get("bri") is not None:
-        bri_pct = max(1.0, min(100.0, float(state["bri"]) * 100.0 / 254.0))
+    if (raw_bri := _safe_float(state.get("bri"))) is not None:
+        bri_pct = max(1.0, min(100.0, raw_bri * 100.0 / 254.0))
         props[PROP_BRIGHTNESS] = max(1, min(100, round(bri_pct)))
 
-    if state.get("ct"):
-        props[PROP_CT] = P.mirek_to_kelvin(int(state["ct"]))
+    if (ct := _safe_int(state.get("ct"))) is not None and ct > 0:
+        props[PROP_CT] = P.mirek_to_kelvin(ct)
 
     xy = state.get("xy")
     if isinstance(xy, Sequence) and not isinstance(xy, (str, bytes)) and len(xy) >= 2:
-        props[PROP_COLOR] = P.xy_to_rgb(float(xy[0]), float(xy[1]), bri_pct=bri_pct)
+        x = _safe_float(xy[0])
+        y = _safe_float(xy[1])
+        if x is not None and y is not None:
+            props[PROP_COLOR] = P.xy_to_rgb(x, y, bri_pct=bri_pct)
     return props
 
 

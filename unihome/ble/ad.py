@@ -88,10 +88,13 @@ def mac_from_int(address: int) -> str:
     return int(address).to_bytes(6, "big").hex(":").upper()
 
 
+def _as_byteslike(raw: bytes | bytearray | memoryview) -> bytes | bytearray | memoryview:
+    return raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+
+
 def has_relevant_ble_ad(raw: bytes | bytearray | memoryview) -> bool:
     """Zero-copy LTV scan delegated to Rust ``unihome_core.has_relevant_ble_ad``."""
-    raw_b = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
-    return bool(_HAS_RELEVANT_BLE_AD(raw_b))
+    return bool(_HAS_RELEVANT_BLE_AD(_as_byteslike(raw)))
 
 
 def parse_ad_structures(
@@ -104,8 +107,7 @@ def parse_ad_structures(
     rx_mono: float = 0.0,
 ) -> Advertisement:
     """Parse LTV structures via Rust ``unihome_core.parse_ble_ad_ltv``."""
-    raw_b = raw if type(raw) is bytes else bytes(raw)
-    name, svc, mfr, mesh_msgs, mesh_bcns, _ = _PARSE_BLE_AD_LTV(raw_b)
+    name, svc, mfr, mesh_msgs, mesh_bcns, _ = _PARSE_BLE_AD_LTV(_as_byteslike(raw))
     return Advertisement(
         mac=mac if mac.isupper() else mac.upper(),
         rssi=int(rssi),
@@ -130,7 +132,7 @@ def parse_relevant_ad_structures(
     rx_mono: float = 0.0,
 ) -> Advertisement | None:
     """Single-pass LTV parser returning ``None`` unless MiBeacon, BTHome, SwitchBot, or SIG Mesh AD data is present."""
-    raw_b = raw if type(raw) is bytes else bytes(raw)
+    raw_b = _as_byteslike(raw)
     if not _HAS_RELEVANT_BLE_AD(raw_b):
         return None
     name, svc, mfr, mesh_msgs, mesh_bcns, _ = _PARSE_BLE_AD_LTV(raw_b)
@@ -150,11 +152,13 @@ def parse_relevant_ad_structures(
 
 
 def build_ad_structure(ad_type: int, value: bytes) -> bytes:
-    return bytes([len(value) + 1, ad_type]) + value
+    val_b = value if type(value) is bytes else bytes(value)
+    return bytes([len(val_b) + 1, ad_type]) + val_b
 
 
 def build_service_data_ad(uuid16: int, data: bytes) -> bytes:
-    return build_ad_structure(AD_SERVICE_DATA_16, _U16_LE.pack(uuid16) + data)
+    data_b = data if type(data) is bytes else bytes(data)
+    return build_ad_structure(AD_SERVICE_DATA_16, _U16_LE.pack(uuid16) + data_b)
 
 
 # ---- minimal protobuf -------------------------------------------------------
@@ -219,7 +223,8 @@ def pb_varint(num: int, v: int) -> bytes:
 
 
 def pb_bytes(num: int, b: bytes) -> bytes:
-    return _put_varint(num << 3 | 2) + _put_varint(len(b)) + b
+    b_raw = b if type(b) is bytes else bytes(b)
+    return _put_varint(num << 3 | 2) + _put_varint(len(b_raw)) + b_raw
 
 
 def _parse_raw_adv(
@@ -343,7 +348,7 @@ def parse_esphome_message(
     """Decode an ESPHome advertisement message payload. Bad input returns ``[]``."""
     try:
         if msg_type == ESPHOME_MSG_LE_RAW_ADVS:
-            raw_payload = payload if type(payload) is bytes else bytes(payload)
+            raw_payload = _as_byteslike(payload)
             return [
                 parse_ad_structures(
                     mac_from_int(addr),

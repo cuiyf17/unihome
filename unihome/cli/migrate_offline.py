@@ -227,20 +227,43 @@ def _get_offline_occupant(rows: list[dict[str, Any]], entity_id: str) -> dict[st
     return next((row for row in rows if row.get("entity_id") == entity_id), None)
 
 
+def _count_entity_ids(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in rows:
+        eid = str(row.get("entity_id") or "")
+        if eid:
+            counts[eid] = counts.get(eid, 0) + 1
+    return counts
+
+
 def _reassign_entity_id(
     row: dict[str, Any],
     old_eid: str,
     new_eid: str,
     existing_eids: set[str],
     by_eid: dict[str, dict[str, Any]] | None = None,
+    *,
+    eid_counts: dict[str, int] | None = None,
 ) -> None:
-    existing_eids.discard(old_eid)
+    actual_old = str(row.get("entity_id") or old_eid)
+    if eid_counts is not None:
+        rem = eid_counts.get(actual_old, 0) - 1
+        if rem > 0:
+            eid_counts[actual_old] = rem
+        else:
+            eid_counts.pop(actual_old, None)
+            existing_eids.discard(actual_old)
+        eid_counts[new_eid] = eid_counts.get(new_eid, 0) + 1
+    elif by_eid is None:
+        existing_eids.discard(actual_old)
     existing_eids.add(new_eid)
     row["entity_id"] = new_eid
     if by_eid is not None:
-        if by_eid.get(old_eid) is row:
-            by_eid.pop(old_eid, None)
-        by_eid.setdefault(new_eid, row)
+        if by_eid.get(actual_old) is row:
+            by_eid.pop(actual_old, None)
+        if eid_counts is None and actual_old not in by_eid:
+            existing_eids.discard(actual_old)
+        by_eid[new_eid] = row
 
 
 def _park_entity_row(
@@ -250,9 +273,10 @@ def _park_entity_row(
     *,
     disable: bool = False,
     by_eid: dict[str, dict[str, Any]] | None = None,
+    eid_counts: dict[str, int] | None = None,
 ) -> str:
     parked = next_parked_entity_id(orig_eid, existing_eids)
-    _reassign_entity_id(row, orig_eid, parked, existing_eids, by_eid=by_eid)
+    _reassign_entity_id(row, orig_eid, parked, existing_eids, by_eid=by_eid, eid_counts=eid_counts)
     if disable:
         row["disabled_by"] = "user"
     return parked
@@ -337,7 +361,8 @@ def offline_apply_migration(
         backup_id = bkp["backup_id"]
         load_backup_file(config_dir, backup_id)
 
-    existing_eids = {str(r.get("entity_id") or "") for r in ent_rows}
+    eid_counts = _count_entity_ids(ent_rows)
+    existing_eids = set(eid_counts)
     handed_over: list[dict[str, str]] = []
     disabled_entities: list[str] = []
     metadata_copied: list[str] = []
@@ -357,10 +382,24 @@ def offline_apply_migration(
             metadata_copied.append(orig_tgt_eid)
 
         if rename_entity_ids and orig_src_eid != orig_tgt_eid:
-            parked = _park_entity_row(src_row, orig_src_eid, existing_eids, disable=disable_source_entities)
+            parked = _park_entity_row(
+                src_row,
+                orig_src_eid,
+                existing_eids,
+                disable=disable_source_entities,
+                by_eid=by_eid,
+                eid_counts=eid_counts,
+            )
             if disable_source_entities:
                 disabled_entities.append(parked)
-            _reassign_entity_id(tgt_row, orig_tgt_eid, orig_src_eid, existing_eids)
+            _reassign_entity_id(
+                tgt_row,
+                orig_tgt_eid,
+                orig_src_eid,
+                existing_eids,
+                by_eid=by_eid,
+                eid_counts=eid_counts,
+            )
             handed_over.append({"from": orig_tgt_eid, "to": orig_src_eid, "parked_source": parked})
             dirty.add("core.entity_registry")
         elif disable_source_entities:
@@ -437,7 +476,8 @@ def offline_restore_backup(config_dir: str | Path, backup_id_or_path: str | Path
     ent_rows: list[dict[str, Any]] = ent_doc["data"]["entities"]
     dev_rows: list[dict[str, Any]] = dev_doc["data"]["devices"]
     cfg_rows: list[dict[str, Any]] = cfg_doc["data"]["entries"]
-    existing_eids = {str(r.get("entity_id") or "") for r in ent_rows}
+    eid_counts = _count_entity_ids(ent_rows)
+    existing_eids = set(eid_counts)
     by_plat_uid, by_eid = _index_entity_rows(ent_rows)
     snapshot_identities = build_snapshot_identities(ent_snaps)
 
@@ -466,8 +506,9 @@ def offline_restore_backup(config_dir: str | Path, backup_id_or_path: str | Path
                     existing_eids,
                     disable=(occupant.get("platform") == TARGET_DOMAIN),
                     by_eid=by_eid,
+                    eid_counts=eid_counts,
                 )
-            _reassign_entity_id(row, cur_eid, orig_eid, existing_eids, by_eid=by_eid)
+            _reassign_entity_id(row, cur_eid, orig_eid, existing_eids, by_eid=by_eid, eid_counts=eid_counts)
         for k in _RESTORE_ENT_SCALARS:
             row[k] = s.get(k)
         row["labels"] = list(s.get("labels") or [])

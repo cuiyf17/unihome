@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import enum
+import math
 import socket
 import struct
 import time
@@ -608,6 +609,18 @@ def _build_sp4_packet(flag: int, state: Mapping[str, Any], *, type_b: bool) -> b
     return bytes(packet)
 
 
+def _safe_sp4_float(raw: Any, field: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise BroadlinkProtocolError(f"invalid SP4 {field} value: {raw!r}")
+    try:
+        fval = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BroadlinkProtocolError(f"invalid SP4 {field} value: {exc}") from exc
+    if not math.isfinite(fval):
+        raise BroadlinkProtocolError(f"non-finite SP4 {field} value: {raw!r}")
+    return fval
+
+
 def _parse_sp4_payload(payload: bytes, *, type_b: bool) -> dict[str, Any]:
     len_offset = 0x0A if type_b else 0x08
     json_offset = 0x0E if type_b else 0x0C
@@ -623,7 +636,10 @@ def _parse_sp4_payload(payload: bytes, *, type_b: bool) -> dict[str, Any]:
         for attr in ("current", "volt", "power", "totalconsum", "overload"):
             val = obj.pop(attr, -1)
             if val != -1:
-                obj[attr] = val / 1000.0
+                scaled = _safe_sp4_float(val, attr) / 1000.0
+                if not math.isfinite(scaled):
+                    raise BroadlinkProtocolError(f"non-finite SP4B field {attr}: {val!r}")
+                obj[attr] = scaled
     return obj
 
 
@@ -710,7 +726,8 @@ def parse_plug_power_response(devtype: int, payload: bytes) -> PlugState:
     kind = devtype_kind(devtype)
     if kind in ("sp4", "sp4b"):
         obj = _parse_sp4_payload(payload, type_b=(kind == "sp4b"))
-        power_w = float(obj["power"]) if isinstance(obj.get("power"), (int, float)) else None
+        raw_power = obj.get("power")
+        power_w = _safe_sp4_float(raw_power, "power") if raw_power is not None else None
         nightlight = bool(obj["ntlight"]) if "ntlight" in obj else None
         return PlugState(
             power=bool(obj.get("pwr", False)),
@@ -756,7 +773,8 @@ def parse_plug_energy_response(devtype: int, payload: bytes) -> float:
             raise BroadlinkProtocolError(f"invalid SP3S energy bytes {bcd_hex!r}") from exc
     if kind == "sp4b":
         obj = _parse_sp4_payload(payload, type_b=True)
-        return float(obj.get("power", 0.0))
+        raw_power = obj.get("power")
+        return 0.0 if raw_power is None else _safe_sp4_float(raw_power, "power")
     if kind == "mp1s":
         if len(payload) < 26:
             raise BroadlinkProtocolError(f"MP1S energy payload too short: {len(payload)} bytes")

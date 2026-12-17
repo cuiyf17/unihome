@@ -648,13 +648,13 @@ def _dec_miot_doorbell(eid: int, d: bytes, n: int) -> list[Reading]:
     return [Reading("action", {"action": "doorbell"}, "event")]
 
 
-def _is_xiaomi_v2_lock_model(model: str) -> bool:
-    m = model.strip().lower()
+def _is_xiaomi_v2_lock_model(model: str | int | None) -> bool:
+    m = str(model or "").strip().lower()
     return m.startswith("xiaomi.lock.") and not m.startswith("xiaomi.lock.4cs")
 
 
-def _is_loock_lock_model(model: str) -> bool:
-    return model.strip().lower().startswith("loock.lock.")
+def _is_loock_lock_model(model: str | int | None) -> bool:
+    return str(model or "").strip().lower().startswith("loock.lock.")
 
 
 def _emit_miot_lock_readings(
@@ -707,11 +707,11 @@ def _emit_miot_lock_readings(
     return out
 
 
-def _dec_miot_lock_event(eid: int, d: bytes, n: int, *, model: str = "") -> list[Reading]:
+def _dec_miot_lock_event(eid: int, d: bytes, n: int, *, model: str | int | None = "") -> list[Reading]:
     del eid
     if n < 9:
         return []
-    m_low = model.strip().lower()
+    m_low = str(model or "").strip().lower()
     schema_b = "4cs" if m_low.startswith("xiaomi.lock.4cs") else "std"
     act_b = _MIOT_LOCK_4CS_ACTIONS if schema_b == "4cs" else _MIOT_LOCK_STD_ACTIONS
     method_b = _MIOT_LOCK_4CS_METHODS if schema_b == "4cs" else _MIOT_LOCK_STD_METHODS
@@ -936,11 +936,11 @@ _MODEL_DECODERS: dict[int, Callable[..., list[Reading]]] = {
 }
 
 
-def decode_object(eid: int, d: bytes, *, model: str = "") -> list[Reading]:
+def decode_object(eid: int, d: bytes, *, model: str | int | None = "") -> list[Reading]:
     """Decode one MiBeacon object. Unknown ids and malformed lengths return ``[]``."""
     mfn = _MODEL_DECODERS.get(eid)
     if mfn is not None:
-        return mfn(eid, d, len(d), model=model)
+        return mfn(eid, d, len(d), model=str(model or "").strip().lower())
     fn = _DECODERS.get(eid)
     return fn(eid, d, len(d)) if fn is not None else []
 

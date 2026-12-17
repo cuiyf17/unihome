@@ -295,6 +295,7 @@ class NativeMacosBleSource:
         "_last_err_ts",
         "_loop",
         "_scanner",
+        "_start_lock",
         "_timeout_ms",
         "adapter",
         "running",
@@ -313,6 +314,7 @@ class NativeMacosBleSource:
         self._scanner: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._fd: int = -1
+        self._start_lock = asyncio.Lock()
         self._last_err_ts: float = -60.0
         self.running: bool = False
 
@@ -411,58 +413,60 @@ class NativeMacosBleSource:
             return {}
 
     async def start(self) -> None:
-        if self.running:
-            return
-        factory = self._resolve_factory()
-        init_task = asyncio.create_task(asyncio.to_thread(factory, timeout_ms=self._timeout_ms))
-        try:
-            scanner = await init_task
-        except BaseException:
-            def _stop_abandoned(t: asyncio.Task[Any]) -> None:
-                if t.cancelled():
-                    return
-                with contextlib.suppress(Exception):
-                    abandoned = t.result()
-                    if abandoned is not None:
-                        abandoned.stop()
+        async with self._start_lock:
+            if self.running or self._scanner is not None:
+                return
+            factory = self._resolve_factory()
+            init_task = asyncio.create_task(asyncio.to_thread(factory, timeout_ms=self._timeout_ms))
+            try:
+                scanner = await init_task
+            except BaseException:
+                def _stop_abandoned(t: asyncio.Task[Any]) -> None:
+                    if t.cancelled():
+                        return
+                    with contextlib.suppress(Exception):
+                        abandoned = t.result()
+                        if abandoned is not None:
+                            abandoned.stop()
 
-            init_task.add_done_callback(_stop_abandoned)
-            raise
-        try:
-            fd = int(scanner.wakeup_fd())
-            if fd < 0:
-                raise SourceUnavailable("MacosBleScanner returned invalid wakeup_fd")
-            loop = asyncio.get_running_loop()
-            loop.add_reader(fd, self._drain)
-        except BaseException:
-            with contextlib.suppress(Exception):
-                await finish_cleanup(asyncio.to_thread(scanner.stop))
-            raise
-        self._scanner = scanner
-        self._loop = loop
-        self._fd = fd
-        self.running = True
-        self._drain()
+                init_task.add_done_callback(_stop_abandoned)
+                raise
+            try:
+                fd = int(scanner.wakeup_fd())
+                if fd < 0:
+                    raise SourceUnavailable("MacosBleScanner returned invalid wakeup_fd")
+                loop = asyncio.get_running_loop()
+                loop.add_reader(fd, self._drain)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await finish_cleanup(asyncio.to_thread(scanner.stop))
+                raise
+            self._scanner = scanner
+            self._loop = loop
+            self._fd = fd
+            self.running = True
+            self._drain()
 
     async def stop(self) -> None:
-        scanner, self._scanner = self._scanner, None
-        loop, self._loop = self._loop, None
-        fd, self._fd = self._fd, -1
-        self.running = False
-        if loop is not None and fd >= 0:
-            with contextlib.suppress(Exception):
-                loop.remove_reader(fd)
-        if scanner is not None:
-            try:
-                stop_fn = scanner.stop
-                if inspect.iscoroutinefunction(stop_fn):
-                    await finish_cleanup(stop_fn())
-                else:
-                    res = await finish_cleanup(asyncio.to_thread(stop_fn))
-                    if asyncio.iscoroutine(res):
-                        await finish_cleanup(res)
-            except Exception:
-                _LOG.debug("native macOS BLE scanner stop failed", exc_info=True)
+        async with self._start_lock:
+            scanner, self._scanner = self._scanner, None
+            loop, self._loop = self._loop, None
+            fd, self._fd = self._fd, -1
+            self.running = False
+            if loop is not None and fd >= 0:
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(fd)
+            if scanner is not None:
+                try:
+                    stop_fn = scanner.stop
+                    if inspect.iscoroutinefunction(stop_fn):
+                        await finish_cleanup(stop_fn())
+                    else:
+                        res = await finish_cleanup(asyncio.to_thread(stop_fn))
+                        if asyncio.iscoroutine(res):
+                            await finish_cleanup(res)
+                except Exception:
+                    _LOG.debug("native macOS BLE scanner stop failed", exc_info=True)
 
 
 class BleakSource:
@@ -739,6 +743,13 @@ def _ha_info_has_mesh_proxy(service_info: Any) -> bool:
     return False
 
 
+def _ha_bluetooth_available(hass: Any) -> bool:
+    comps = getattr(getattr(hass, "config", None), "components", None)
+    if comps:
+        return "bluetooth" in comps or "homeassistant.components.bluetooth" in sys.modules
+    return True
+
+
 class HaBluetoothSource:
     """Subscribe passive BLE advertisements from Home Assistant's Bluetooth stack."""
 
@@ -755,7 +766,7 @@ class HaBluetoothSource:
 
     def _sync_mesh_addresses(self, macs: Iterable[str] | None = None) -> None:
         """Subscribe per-MAC HA advertisement callbacks so raw ``0x2A`` Mesh frames bypass UUID filters."""
-        if self.hass is None or self._unsub is None:
+        if self.hass is None or self._unsub is None or not _ha_bluetooth_available(self.hass):
             return
         try:
             from homeassistant.components import bluetooth  # type: ignore[import-not-found]
@@ -903,6 +914,8 @@ class HaBluetoothSource:
         """Register passive callback for MiBeacon + BTHome + Mesh frames; returns True if active."""
         if self._unsub is not None or self.hass is None:
             return self._unsub is not None
+        if not _ha_bluetooth_available(self.hass):
+            return False
         try:
             from homeassistant.components import bluetooth  # type: ignore[import-not-found]
         except Exception:
@@ -964,7 +977,7 @@ class HaBluetoothSource:
 
     def replay_mesh_proxies(self) -> int:
         """Re-ingest currently cached 0x1828/0x1827 advertisements from HA Bluetooth."""
-        if self.hass is None:
+        if self.hass is None or not _ha_bluetooth_available(self.hass):
             return 0
         try:
             from homeassistant.components import bluetooth

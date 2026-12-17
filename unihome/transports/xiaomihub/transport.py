@@ -812,6 +812,12 @@ class XiaomiHubTransport(Transport):
         else:
             self._inflight.pop(ikey, None)
 
+    def _cancel_waits(self, waits: list[tuple[int, tuple[str, int, int], _PendingWrite]]) -> None:
+        for _, ikey, w in waits:
+            self._remove_inflight(ikey, w)
+            if not w.fut.done():
+                w.fut.cancel()
+
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
         vals = list(values)
         client = self._require_connected()
@@ -855,6 +861,7 @@ class XiaomiHubTransport(Transport):
                 self._remove_inflight(ikey, pw)
                 if not fut.done():
                     fut.cancel()
+                self._cancel_waits(waits)
                 raise TransportError(str(exc)) from exc
             out.append(PropValue(k, v.value, WRITE_ACCEPTED, source=self.kind))
             waits.append((len(out) - 1, ikey, pw))
@@ -862,10 +869,7 @@ class XiaomiHubTransport(Transport):
             try:
                 done, _ = await asyncio.wait([w.fut for _, _, w in waits], timeout=self.cfg.confirm_timeout_s)
             except BaseException:
-                for _, ikey, w in waits:
-                    self._remove_inflight(ikey, w)
-                    if not w.fut.done():
-                        w.fut.cancel()
+                self._cancel_waits(waits)
                 raise
             for i, ikey, w in waits:
                 if w.fut in done and not w.fut.cancelled():

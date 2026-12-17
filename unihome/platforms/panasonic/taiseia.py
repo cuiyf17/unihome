@@ -240,7 +240,8 @@ def encode_taiseia_commands(type_id: int, changes: Mapping[str, Any]) -> list[tu
             if raw_fan == "auto":
                 writes.append((0x02, 0))
             elif raw_fan.startswith("level_"):
-                writes.append((0x02, max(1, min(8, int(raw_fan.split("_", 1)[1])))))
+                tail = raw_fan.split("_", 1)[1]
+                writes.append((0x02, max(1, min(8, int(tail)))) if tail.isdigit() else (0x02, 0))
             elif raw_fan.isdigit():
                 writes.append((0x02, max(0, min(8, int(raw_fan)))))
             else:
@@ -317,6 +318,9 @@ class TaiseiaClient:
                 try:
                     chunk = await asyncio.wait_for(reader.read(4096), timeout=self.timeout)
                 except TimeoutError:
+                    norm_so_far = bytes(buf).replace(b"\r\n", b"\n")
+                    if not buf or b"\n\n" not in norm_so_far:
+                        raise
                     break
                 if not chunk:
                     break
@@ -342,7 +346,7 @@ class TaiseiaClient:
             "Connection: close\r\n\r\n"
         ).encode("ascii")
         status, body = await self._raw_http(req)
-        if status >= 400:
+        if status == 0 or status >= 400:
             raise ConnectionError(f"TaiSEIA device.xml HTTP {status}")
         text = body.decode("utf-8", errors="replace")
         udn_m = _RE_UDN.search(text)
@@ -378,7 +382,7 @@ class TaiseiaClient:
             "Connection: close\r\n\r\n"
         ).encode("ascii") + envelope
         status, body = await self._raw_http(req)
-        if status >= 400:
+        if status == 0 or status >= 400:
             raise ConnectionError(f"TaiSEIA SetSaanet HTTP {status}")
         text = body.decode("utf-8", errors="replace")
         m = _RE_RET_SAANET.search(text)
@@ -455,9 +459,13 @@ async def async_discover_taiseia(
                 return
             loc_m = _RE_LOCATION.search(text)
             if loc_m:
-                u = urlsplit(loc_m.group(1).strip())
-                host = u.hostname or (str(addr[0]) if addr else "")
-                port = int(u.port or TAISEIA_PORT)
+                try:
+                    u = urlsplit(loc_m.group(1).strip())
+                    host = u.hostname or (str(addr[0]) if addr else "")
+                    port = int(u.port or TAISEIA_PORT)
+                except ValueError:
+                    host = str(addr[0]) if addr else ""
+                    port = TAISEIA_PORT
             else:
                 host = str(addr[0]) if addr else ""
                 port = TAISEIA_PORT

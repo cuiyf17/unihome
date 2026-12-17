@@ -224,6 +224,10 @@ class XiaoAiBridge:
             if self._loop_task is not None:
                 self._loop_task.cancel()
                 self._loop_task = None
+            for sp in self._speakers.values():
+                if sp.task is not None:
+                    sp.task.cancel()
+                    sp.task = None
             self.state = "off"
             return
         if not self.running:

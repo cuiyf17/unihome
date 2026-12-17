@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
@@ -146,6 +147,7 @@ def device_info(
         did=did,
         model=model,
         name=name or model,
+        urn=URN_BY_MODEL.get(model, URN_BY_MODEL[MODEL_AC_LAN]),
         ip=host or None,
         mac=clean_mac or None,
         protocol="panasonic",
@@ -389,100 +391,198 @@ def spec_doc_for(model: str) -> dict[str, Any]:
     return doc
 
 
+def _safe_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            val = float(raw)
+        except OverflowError:
+            return None
+        return val if math.isfinite(val) else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+        except (ValueError, OverflowError):
+            return None
+        return val if math.isfinite(val) else None
+    return None
+
+
+def _safe_int(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    val = _safe_float(raw)
+    if val is None:
+        return None
+    try:
+        return round(val)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _safe_bool_flag(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("true", "on", "yes"):
+            return True
+        if s in ("false", "off", "no"):
+            return False
+    iv = _safe_int(raw)
+    return None if iv is None else (iv != 0)
+
+
+def _require_int(raw: Any, label: str) -> int:
+    val = _safe_int(raw)
+    if val is None:
+        raise ValueError(f"invalid {label}: {raw!r}")
+    return val
+
+
+def _require_float(raw: Any, label: str) -> float:
+    val = _safe_float(raw)
+    if val is None:
+        raise ValueError(f"invalid {label}: {raw!r}")
+    return val
+
+
 def _extract_cloud_common(model: str, payload: Mapping[str, Any]) -> dict[tuple[int, int], Any]:
     """Map raw Mainland China JSON payload fields into MIoT property tuples."""
     out: dict[tuple[int, int], Any] = {}
     if model == MODEL_AC_CLOUD:
         # Split AC uses runStatus 48=on/49=off; Ducted uses 1=on/0=off
         rs = payload.get("runStatus")
-        if rs is not None:
-            out[(2, 1)] = (int(rs) == 48) if int(rs) in (48, 49) else bool(int(rs))
-        rm = payload.get("runMode")
-        if rm is not None:
-            m_i = int(rm)
+        if isinstance(rs, bool):
+            out[(2, 1)] = rs
+        else:
+            rs_i = _safe_int(rs)
+            if rs_i is not None:
+                out[(2, 1)] = (rs_i == 48) if rs_i in (48, 49) else bool(rs_i)
+        m_i = _safe_int(payload.get("runMode"))
+        if m_i is not None:
             split_map = {65: 0, 66: 1, 68: 2, 69: 3, 67: 4}
             duct_map = {0: 0, 3: 1, 2: 2, 4: 4}
             if m_i in split_map:
                 out[(2, 2)] = split_map[m_i]
             elif m_i in duct_map:
                 out[(2, 2)] = duct_map[m_i]
-        st = payload.get("setTemperature")
+        st = _safe_float(payload.get("setTemperature"))
         if st is not None:
-            out[(2, 3)] = float(st) / 2.0
+            out[(2, 3)] = st / 2.0
+        ws = _safe_int(payload.get("windSet"))
+        if ws is not None:
+            split_wind = {65: 0, 49: 1, 50: 2, 52: 3, 53: 4, 54: 5, 55: 6}
+            duct_wind = {0: 0, 10: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
+            if ws in split_wind:
+                out[(3, 1)] = split_wind[ws]
+            elif ws in duct_wind:
+                out[(3, 1)] = duct_wind[ws]
         for tk in ("inhaleTemperature", "insideTemperature"):
-            if payload.get(tk) is not None:
-                out[(4, 1)] = float(payload[tk]) / 2.0
+            tv = _safe_float(payload.get(tk))
+            if tv is not None:
+                out[(4, 1)] = tv / 2.0
                 break
-        if payload.get("outsideTemperature") is not None:
-            out[(4, 3)] = float(payload["outsideTemperature"]) / 2.0
-        if payload.get("insideHumidity") is not None:
-            out[(4, 2)] = float(payload["insideHumidity"])
-        if payload.get("nanoe") is not None:
-            out[(5, 1)] = bool(int(payload["nanoe"]))
+        ot = _safe_float(payload.get("outsideTemperature"))
+        if ot is not None:
+            out[(4, 3)] = ot / 2.0
+        ih = _safe_float(payload.get("insideHumidity"))
+        if ih is not None:
+            out[(4, 2)] = ih
+        nanoe = _safe_bool_flag(payload.get("nanoe"))
+        if nanoe is not None:
+            out[(5, 1)] = nanoe
     elif model in (MODEL_ERV_CLOUD, MODEL_PURIFIER_CLOUD):
-        rs = payload.get("runSta", payload.get("runningStatus"))
-        if rs is not None:
-            out[(2, 1)] = bool(int(rs))
-        av = payload.get("airVo", payload.get("airVolume"))
+        rs_b = _safe_bool_flag(payload.get("runSta", payload.get("runningStatus")))
+        if rs_b is not None:
+            out[(2, 1)] = rs_b
+        av = _safe_int(payload.get("airVo", payload.get("airVolume")))
         if av is not None:
-            out[(2, 2)] = max(0, min(6, int(av)))
-        rm = payload.get("runM", payload.get("runningMode"))
-        if rm is not None:
-            out[(2, 3)] = int(rm)
+            out[(2, 2)] = max(0, min(6, av))
+        rm_i = _safe_int(payload.get("runM", payload.get("runningMode")))
+        if rm_i is not None:
+            out[(2, 3)] = rm_i
         for pk in ("raPMC", "oaPMC", "saPMC", "PM25Cur", "pm25Quti"):
-            if payload.get(pk) is not None:
-                out[(4, 1)] = int(payload[pk])
+            pv = _safe_int(payload.get(pk))
+            if pv is not None:
+                out[(4, 1)] = pv
                 break
         for hk in ("raHumC", "oaHumC", "saHumC"):
-            if payload.get(hk) is not None:
-                out[(4, 2)] = float(payload[hk])
+            hv = _safe_float(payload.get(hk))
+            if hv is not None:
+                out[(4, 2)] = hv
                 break
         for tk in ("raTeC", "oaTeC", "saTeC"):
-            if payload.get(tk) is not None:
-                out[(4, 3)] = float(payload[tk])
+            tv = _safe_float(payload.get(tk))
+            if tv is not None:
+                out[(4, 3)] = tv
                 break
     elif model == MODEL_HUMIDIFIER_CLOUD:
-        if payload.get("runSta") is not None:
-            out[(2, 1)] = bool(int(payload["runSta"]))
-        if payload.get("humidSet") is not None:
-            out[(2, 2)] = max(30, min(85, 30 + int(payload["humidSet"]) * 5))
-        if payload.get("windVoSet") is not None:
-            out[(2, 3)] = max(1, min(6, int(payload["windVoSet"])))
-        if payload.get("raHumC") is not None:
-            out[(4, 1)] = float(payload["raHumC"])
+        rs_b = _safe_bool_flag(payload.get("runSta"))
+        if rs_b is not None:
+            out[(2, 1)] = rs_b
+        hs = _safe_int(payload.get("humidSet"))
+        if hs is not None:
+            out[(2, 2)] = max(30, min(85, 30 + hs * 5))
+        wv = _safe_int(payload.get("windVoSet"))
+        if wv is not None:
+            out[(2, 3)] = max(1, min(6, wv))
+        rh = _safe_float(payload.get("raHumC"))
+        if rh is not None:
+            out[(4, 1)] = rh
     elif model == MODEL_FRIDGE_CLOUD:
-        if payload.get("PCTempSet") is not None:
-            out[(2, 1)] = float(payload["PCTempSet"])
-        if payload.get("FCTempSet") is not None:
-            out[(2, 2)] = float(payload["FCTempSet"])
-        if payload.get("PCTempCur") is not None:
-            out[(2, 3)] = float(payload["PCTempCur"])
-        if payload.get("FCTempCur") is not None:
-            out[(2, 4)] = float(payload["FCTempCur"])
+        pc_set = _safe_float(payload.get("PCTempSet"))
+        if pc_set is not None:
+            out[(2, 1)] = pc_set
+        fc_set = _safe_float(payload.get("FCTempSet"))
+        if fc_set is not None:
+            out[(2, 2)] = fc_set
+        pc_cur = _safe_float(payload.get("PCTempCur"))
+        if pc_cur is not None:
+            out[(2, 3)] = pc_cur
+        fc_cur = _safe_float(payload.get("FCTempCur"))
+        if fc_cur is not None:
+            out[(2, 4)] = fc_cur
     elif model == MODEL_YUBA_CLOUD:
-        rm = payload.get("runM", payload.get("runningMode"))
-        if rm is not None:
-            rm_i = int(rm)
+        rm_i = _safe_int(payload.get("runM", payload.get("runningMode")))
+        if rm_i is not None:
             out[(2, 1)] = rm_i not in (0, 32)
             out[(2, 2)] = rm_i
-        if payload.get("warmTempset") is not None:
-            out[(2, 3)] = float(payload["warmTempset"])
-        if payload.get("lightSet") is not None:
-            out[(3, 1)] = bool(int(payload["lightSet"]))
+        wt = _safe_float(payload.get("warmTempset"))
+        if wt is not None:
+            out[(2, 3)] = wt
+        ls = _safe_bool_flag(payload.get("lightSet"))
+        if ls is not None:
+            out[(3, 1)] = ls
     elif model in (MODEL_WASHER_CLOUD, MODEL_DRYER_CLOUD):
-        if payload.get("powerStatus") is not None:
-            out[(2, 1)] = bool(int(payload["powerStatus"]))
-        elif payload.get("runingStatus") is not None:
-            out[(2, 1)] = bool(int(payload["runingStatus"]))
-        if payload.get("runingStage") is not None:
-            out[(2, 2)] = int(payload["runingStage"])
-        if payload.get("remainTimeInMin") is not None:
-            out[(2, 3)] = int(payload["remainTimeInMin"])
+        ps = _safe_bool_flag(payload.get("powerStatus"))
+        if ps is not None:
+            out[(2, 1)] = ps
+        else:
+            rs_b = _safe_bool_flag(payload.get("runingStatus"))
+            if rs_b is not None:
+                out[(2, 1)] = rs_b
+        st_i = _safe_int(payload.get("runingStage"))
+        if st_i is not None:
+            out[(2, 2)] = st_i
+        rem = _safe_int(payload.get("remainTimeInMin"))
+        if rem is not None:
+            out[(2, 3)] = rem
     elif model == MODEL_KNOB_CLOUD:
-        if payload.get("findStatus") is not None:
-            out[(2, 1)] = bool(int(payload["findStatus"]))
-        if payload.get("electricity") is not None:
-            out[(2, 2)] = max(0, min(100, int(payload["electricity"])))
+        fs = _safe_bool_flag(payload.get("findStatus"))
+        if fs is not None:
+            out[(2, 1)] = fs
+        el = _safe_int(payload.get("electricity"))
+        if el is not None:
+            out[(2, 2)] = max(0, min(100, el))
     return out
 
 
@@ -514,61 +614,77 @@ class PanasonicConverter:
 
     def _decode_lan_map(self, model: str, payload: Mapping[str, Any]) -> dict[tuple[int, int], Any]:
         out: dict[tuple[int, int], Any] = {}
-        if "power" in payload and payload["power"] is not None:
-            out[(2, 1)] = bool(payload["power"])
+        pb = _safe_bool_flag(payload.get("power"))
+        if pb is not None:
+            out[(2, 1)] = pb
         if model == MODEL_AC_LAN:
-            if "mode" in payload:
-                mc = _AC_MODE_NAME_TO_CODE.get(str(payload["mode"]).strip().lower())
+            if isinstance(payload.get("mode"), str):
+                mc = _AC_MODE_NAME_TO_CODE.get(payload["mode"].strip().lower())
                 if mc is not None:
                     out[(2, 2)] = mc
-            if "target_temp" in payload:
-                out[(2, 3)] = float(payload["target_temp"])
-            if "fan_level" in payload:
-                fc = _FAN_NAME_TO_CODE.get(str(payload["fan_level"]).strip().lower())
+            tt = _safe_float(payload.get("target_temp"))
+            if tt is not None:
+                out[(2, 3)] = tt
+            if isinstance(payload.get("fan_level"), str):
+                fc = _FAN_NAME_TO_CODE.get(payload["fan_level"].strip().lower())
                 if fc is not None:
                     out[(3, 1)] = fc
-            if "indoor_temp" in payload:
-                out[(4, 1)] = float(payload["indoor_temp"])
-            if "humidity" in payload:
-                out[(4, 2)] = float(payload["humidity"])
-            if "outdoor_temp" in payload:
-                out[(4, 3)] = float(payload["outdoor_temp"])
-            if "pm25" in payload:
-                out[(4, 4)] = int(payload["pm25"])
-            if "nanoe" in payload:
-                out[(5, 1)] = bool(payload["nanoe"])
+            it = _safe_float(payload.get("indoor_temp"))
+            if it is not None:
+                out[(4, 1)] = it
+            hm = _safe_float(payload.get("humidity"))
+            if hm is not None:
+                out[(4, 2)] = hm
+            ot = _safe_float(payload.get("outdoor_temp"))
+            if ot is not None:
+                out[(4, 3)] = ot
+            pm = _safe_int(payload.get("pm25"))
+            if pm is not None:
+                out[(4, 4)] = pm
+            nb = _safe_bool_flag(payload.get("nanoe"))
+            if nb is not None:
+                out[(5, 1)] = nb
         elif model in (MODEL_DEHUMIDIFIER_LAN, MODEL_HUMIDIFIER_LAN):
-            if "target_humidity" in payload:
-                out[(2, 2)] = int(payload["target_humidity"])
-            if "fan_level" in payload:
-                fc = _FAN_NAME_TO_CODE.get(str(payload["fan_level"]).strip().lower())
+            th = _safe_int(payload.get("target_humidity"))
+            if th is not None:
+                out[(2, 2)] = th
+            if isinstance(payload.get("fan_level"), str):
+                fc = _FAN_NAME_TO_CODE.get(payload["fan_level"].strip().lower())
                 if fc is not None:
                     out[(2, 3)] = fc
-            if "humidity" in payload:
-                out[(4, 1)] = float(payload["humidity"])
+            hm = _safe_float(payload.get("humidity"))
+            if hm is not None:
+                out[(4, 1)] = hm
         elif model in (MODEL_PURIFIER_LAN, MODEL_ERV_LAN):
-            if "fan_level" in payload:
-                fc = _FAN_NAME_TO_CODE.get(str(payload["fan_level"]).strip().lower())
+            if isinstance(payload.get("fan_level"), str):
+                fc = _FAN_NAME_TO_CODE.get(payload["fan_level"].strip().lower())
                 if fc is not None:
                     out[(2, 2)] = fc
-            if "pm25" in payload:
-                out[(4, 1)] = int(payload["pm25"])
-            if "indoor_temp" in payload and model == MODEL_ERV_LAN:
-                out[(4, 3)] = float(payload["indoor_temp"])
+            pm = _safe_int(payload.get("pm25"))
+            if pm is not None:
+                out[(4, 1)] = pm
+            if model == MODEL_ERV_LAN:
+                it = _safe_float(payload.get("indoor_temp"))
+                if it is not None:
+                    out[(4, 3)] = it
         elif model == MODEL_WATER_HEATER_LAN:
-            if "target_temp" in payload:
-                out[(2, 2)] = float(payload["target_temp"])
-            if "water_temp" in payload:
-                out[(2, 3)] = float(payload["water_temp"])
-            if "mode" in payload:
-                wm = {"auto": 0, "manual": 1, "stop": 2}.get(str(payload["mode"]).lower())
+            tt = _safe_float(payload.get("target_temp"))
+            if tt is not None:
+                out[(2, 2)] = tt
+            wt = _safe_float(payload.get("water_temp"))
+            if wt is not None:
+                out[(2, 3)] = wt
+            if isinstance(payload.get("mode"), str):
+                wm = {"auto": 0, "manual": 1, "stop": 2}.get(payload["mode"].strip().lower())
                 if wm is not None:
                     out[(2, 4)] = wm
         elif model == MODEL_FRIDGE_LAN:
-            if "fridge_temp" in payload:
-                out[(2, 3)] = float(payload["fridge_temp"])
-            if "freezer_temp" in payload:
-                out[(2, 4)] = float(payload["freezer_temp"])
+            ft = _safe_float(payload.get("fridge_temp"))
+            if ft is not None:
+                out[(2, 3)] = ft
+            fzt = _safe_float(payload.get("freezer_temp"))
+            if fzt is not None:
+                out[(2, 4)] = fzt
         return out
 
     def encode_set(
@@ -590,14 +706,14 @@ class PanasonicConverter:
                 changes["power"] = coerce_bool(val, strict=True)
             elif model == MODEL_AC_LAN:
                 if key == (2, 2):
-                    if isinstance(val, int) and val in _AC_CODE_TO_NAME:
+                    if isinstance(val, int) and not isinstance(val, bool) and val in _AC_CODE_TO_NAME:
                         changes["mode"] = _AC_CODE_TO_NAME[val]
                     else:
                         changes["mode"] = str(val).strip().lower()
                 elif key == (2, 3):
-                    changes["target_temp"] = float(val)
+                    changes["target_temp"] = _require_float(val, "target_temp")
                 elif key == (3, 1):
-                    if isinstance(val, int) and val in _FAN_CODE_TO_NAME:
+                    if isinstance(val, int) and not isinstance(val, bool) and val in _FAN_CODE_TO_NAME:
                         changes["fan_level"] = _FAN_CODE_TO_NAME[val]
                     else:
                         changes["fan_level"] = str(val).strip().lower()
@@ -605,22 +721,22 @@ class PanasonicConverter:
                     changes["nanoe"] = coerce_bool(val, strict=True)
             elif model in (MODEL_DEHUMIDIFIER_LAN, MODEL_HUMIDIFIER_LAN):
                 if key == (2, 2):
-                    changes["target_humidity"] = int(val)
+                    changes["target_humidity"] = _require_int(val, "target_humidity")
                 elif key == (2, 3):
-                    changes["fan_level"] = _FAN_CODE_TO_NAME.get(int(val), "auto") if isinstance(val, int) else str(val)
+                    changes["fan_level"] = _FAN_CODE_TO_NAME.get(val, "auto") if isinstance(val, int) and not isinstance(val, bool) else str(val)
             elif model in (MODEL_PURIFIER_LAN, MODEL_ERV_LAN):
                 if key == (2, 2):
-                    changes["fan_level"] = _FAN_CODE_TO_NAME.get(int(val), "auto") if isinstance(val, int) else str(val)
+                    changes["fan_level"] = _FAN_CODE_TO_NAME.get(val, "auto") if isinstance(val, int) and not isinstance(val, bool) else str(val)
             elif model == MODEL_WATER_HEATER_LAN:
                 if key == (2, 2):
-                    changes["target_temp"] = float(val)
+                    changes["target_temp"] = _require_float(val, "target_temp")
                 elif key == (2, 4):
-                    changes["mode"] = {0: "auto", 1: "manual", 2: "stop"}.get(int(val), "auto") if isinstance(val, int) else str(val)
+                    changes["mode"] = {0: "auto", 1: "manual", 2: "stop"}.get(val, "auto") if isinstance(val, int) and not isinstance(val, bool) else str(val)
             elif model == MODEL_FRIDGE_LAN:
                 if key == (2, 1):
-                    changes["fridge_temp"] = float(val)
+                    changes["fridge_temp"] = _require_float(val, "fridge_temp")
                 elif key == (2, 2):
-                    changes["freezer_temp"] = float(val)
+                    changes["freezer_temp"] = _require_float(val, "freezer_temp")
         return changes
 
     def _encode_cloud_set(self, model: str, values: Iterable[PropValue], *, subtype: str) -> dict[str, Any]:
@@ -634,43 +750,49 @@ class PanasonicConverter:
                     on = coerce_bool(val)
                     changes["runStatus"] = (48 if on else 49) if is_split else (1 if on else 0)
                 elif key == (2, 2):
-                    code = int(val)
+                    code = _require_int(val, "mode")
                     if is_split:
                         changes["runMode"] = {0: 65, 1: 66, 2: 68, 3: 69, 4: 67}.get(code, 66)
                     else:
                         changes["runMode"] = {0: 0, 1: 3, 2: 2, 4: 4}.get(code, 3)
                 elif key == (2, 3):
-                    changes["setTemperature"] = round(float(val) * 2.0)
+                    changes["setTemperature"] = round(_require_float(val, "target_temp") * 2.0)
+                elif key == (3, 1):
+                    code = _require_int(val, "fan_level")
+                    if is_split:
+                        changes["windSet"] = {0: 65, 1: 49, 2: 50, 3: 52, 4: 53, 5: 54, 6: 55}.get(code, 65)
+                    else:
+                        changes["windSet"] = {0: 10, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}.get(code, 10)
                 elif key == (5, 1):
                     changes["nanoe"] = 1 if coerce_bool(val) else 0
             elif model in (MODEL_ERV_CLOUD, MODEL_PURIFIER_CLOUD):
                 if key == (2, 1):
                     changes["runSta"] = 1 if coerce_bool(val) else 0
                 elif key == (2, 2):
-                    changes["airVo"] = int(val)
+                    changes["airVo"] = _require_int(val, "fan_level")
                 elif key == (2, 3):
-                    changes["runM"] = int(val)
+                    changes["runM"] = _require_int(val, "mode")
             elif model == MODEL_HUMIDIFIER_CLOUD:
                 if key == (2, 1):
                     changes["runSta"] = 1 if coerce_bool(val) else 0
                 elif key == (2, 2):
-                    changes["humidSet"] = max(2, min(10, round((float(val) - 30.0) / 5.0)))
+                    changes["humidSet"] = max(2, min(10, round((_require_float(val, "target_humidity") - 30.0) / 5.0)))
                 elif key == (2, 3):
-                    changes["windVoSet"] = max(1, min(4, int(val)))
+                    changes["windVoSet"] = max(1, min(4, _require_int(val, "fan_level")))
             elif model == MODEL_FRIDGE_CLOUD:
                 if key == (2, 1):
-                    changes["PCTempSet"] = round(float(val))
+                    changes["PCTempSet"] = round(_require_float(val, "fridge_target_temp"))
                 elif key == (2, 2):
-                    changes["FCTempSet"] = round(float(val))
+                    changes["FCTempSet"] = round(_require_float(val, "freezer_target_temp"))
             elif model == MODEL_YUBA_CLOUD:
                 if key == (2, 1):
                     standby = 32 if subtype == "YUBA_54BA1C" else 0
                     default_on = 37 if subtype == "YUBA_54BA1C" else 38
                     changes["runM"] = default_on if coerce_bool(val) else standby
                 elif key == (2, 2):
-                    changes["runM"] = int(val)
+                    changes["runM"] = _require_int(val, "mode")
                 elif key == (2, 3):
-                    changes["warmTempset"] = round(float(val))
+                    changes["warmTempset"] = round(_require_float(val, "target_temp"))
                 elif key == (3, 1):
                     changes["lightSet"] = 1 if coerce_bool(val) else 0
             elif model in (MODEL_WASHER_CLOUD, MODEL_DRYER_CLOUD):

@@ -103,6 +103,10 @@ def has_crypto() -> bool:
     return _NATIVE is not None
 
 
+def _as_byteslike(raw: bytes | bytearray | memoryview) -> bytes | bytearray | memoryview:
+    return raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+
+
 def aes_ecb(
     key: bytes,
     block: bytes,
@@ -112,62 +116,53 @@ def aes_ecb(
 ) -> bytes:
     """Encrypt a 16-byte block (or multi-block buffer) using Rust AES-128-ECB."""
     del cipher_obj, encryptor_obj
-    return _AES_ECB_FN(
-        key if isinstance(key, (bytes, bytearray)) else bytes(key),
-        block if isinstance(block, (bytes, bytearray)) else bytes(block),
-    )
+    return _AES_ECB_FN(_as_byteslike(key), _as_byteslike(block))
 
 
 def aes_cmac(key: bytes, msg: bytes, *, _aes_alg: Any = None) -> bytes:
     """Compute AES-128-CMAC using Rust ``unihome_core``."""
     del _aes_alg
-    return _AES_CMAC_FN(
-        key if isinstance(key, (bytes, bytearray)) else bytes(key),
-        msg if isinstance(msg, (bytes, bytearray)) else bytes(msg),
-    )
+    return _AES_CMAC_FN(_as_byteslike(key), _as_byteslike(msg))
 
 
 @functools.lru_cache(maxsize=32)
+def _s1_cached(m: bytes) -> bytes:
+    return _MESH_S1_FN(m)
+
+
 def s1(m: bytes) -> bytes:
     """SIG Mesh ``s1`` salt generation function (Section 3.8.2.4)."""
-    return _MESH_S1_FN(m if isinstance(m, (bytes, bytearray)) else bytes(m))
+    return _s1_cached(m if type(m) is bytes else bytes(m))
 
 
 def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
     """SIG Mesh ``k1`` derivation function (Section 3.8.2.5)."""
-    return _MESH_K1_FN(
-        n if isinstance(n, (bytes, bytearray)) else bytes(n),
-        salt if isinstance(salt, (bytes, bytearray)) else bytes(salt),
-        p if isinstance(p, (bytes, bytearray)) else bytes(p),
-    )
+    return _MESH_K1_FN(_as_byteslike(n), _as_byteslike(salt), _as_byteslike(p))
 
 
 def k2(net_key: bytes, p: bytes = b"\x00") -> tuple[int, bytes, bytes]:
     """Derive ``(NID, EncryptionKey, PrivacyKey)`` from 16-byte ``NetKey`` (Section 3.8.2.6)."""
-    return _MESH_K2_FN(
-        net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key),
-        p if isinstance(p, (bytes, bytearray)) else bytes(p),
-    )
+    return _MESH_K2_FN(_as_byteslike(net_key), _as_byteslike(p))
 
 
 def k3(net_key: bytes) -> bytes:
     """Derive 8-byte ``NetworkID`` from 16-byte ``NetKey`` (Section 3.8.2.7)."""
-    return _MESH_K3_FN(net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key))
+    return _MESH_K3_FN(_as_byteslike(net_key))
 
 
 def k4(app_key: bytes) -> int:
     """Derive 6-bit ``AID`` from 16-byte ``AppKey`` (Section 3.8.2.8)."""
-    return int(_MESH_K4_FN(app_key if isinstance(app_key, (bytes, bytearray)) else bytes(app_key)))
+    return int(_MESH_K4_FN(_as_byteslike(app_key)))
 
 
 def derive_identity_key(net_key: bytes) -> bytes:
     """Derive 16-byte ``IdentityKey`` for Node Identity matching (Section 3.8.6.3.2)."""
-    return _DERIVE_ID_KEY_FN(net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key))
+    return _DERIVE_ID_KEY_FN(_as_byteslike(net_key))
 
 
 def derive_beacon_key(net_key: bytes) -> bytes:
     """Derive 16-byte ``BeaconKey`` for Secure Network Beacon authentication (Section 3.8.6.3.1)."""
-    return _DERIVE_BCN_KEY_FN(net_key if isinstance(net_key, (bytes, bytearray)) else bytes(net_key))
+    return _DERIVE_BCN_KEY_FN(_as_byteslike(net_key))
 
 
 def verify_secure_network_beacon(
@@ -177,9 +172,9 @@ def verify_secure_network_beacon(
 ) -> dict[str, Any] | None:
     """Verify a 22-byte Secure Network Beacon (``0x01 | flags | net_id[8] | iv_index[4] | auth[8]``)."""
     res = _VERIFY_BCN_FN(
-        beacon if isinstance(beacon, (bytes, bytearray)) else bytes(beacon),
-        network_id if isinstance(network_id, (bytes, bytearray)) else bytes(network_id),
-        beacon_key if isinstance(beacon_key, (bytes, bytearray)) else bytes(beacon_key),
+        _as_byteslike(beacon),
+        _as_byteslike(network_id),
+        _as_byteslike(beacon_key),
     )
     if res is None:
         return None
@@ -194,11 +189,7 @@ def verify_secure_network_beacon(
 
 def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
     """Split a Proxy PDU into GATT Proxy SAR chunks (Section 6.3.1)."""
-    return _SAR_ENCODE_FN(
-        int(msg_type) & 0x3F,
-        payload if isinstance(payload, (bytes, bytearray)) else bytes(payload),
-        int(mtu),
-    )
+    return _SAR_ENCODE_FN(int(msg_type) & 0x3F, _as_byteslike(payload), int(mtu))
 
 
 def is_group_address(addr: int) -> bool:
@@ -418,7 +409,7 @@ def encode_miot_typed_value(
         if f == "hex":
             raw = (
                 bytes(value)[:64]
-                if isinstance(value, (bytes, bytearray))
+                if isinstance(value, (bytes, bytearray, memoryview))
                 else bytes.fromhex(str(value).strip())[:64]
             )
             return (raw.ljust(4, b"\x00") if len(raw) < 4 else raw), MIOT_TYPE_STRING
@@ -440,6 +431,7 @@ def decode_miot_value(
     """Decode little-endian Xiaomi MIoT wire bytes into a typed Python value."""
     if not raw:
         return None
+    raw = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)
     f = (fmt or "").strip().lower()
     if not f and miot_type is not None:
         if miot_type == MIOT_TYPE_BOOL:
@@ -499,11 +491,12 @@ def encode_miot_set_property(
 ) -> bytes:
     """Encode Xiaomi ``0xC3038F``/``0xC4038F`` MIoT Set Property payload."""
     op = OP_MIOT_SET if ack else OP_MIOT_SET_UNACK
+    raw_val = value if type(value) is bytes else bytes(value)
     if miot_type is None:
-        val_b = (value.ljust(4, b"\x00") if len(value) < 4 else value) if pad_to_4 else value
+        val_b = (raw_val.ljust(4, b"\x00") if len(raw_val) < 4 else raw_val) if pad_to_4 else raw_val
         tail = bytes((tid & 0xFF,)) if tid is not None else b""
         return op + bytes((siid & 0xFF, piid & 0xFF)) + val_b + tail
-    val4 = value.ljust(4, b"\x00") if (pad_to_4 and len(value) < 4) else value
+    val4 = raw_val.ljust(4, b"\x00") if (pad_to_4 and len(raw_val) < 4) else raw_val
     if tid is None and len(val4) == 4 and pad_to_4 and omit_tail_when_no_tid:
         return op + bytes((siid & 0xFF, piid & 0xFF)) + val4
     t = 0 if tid is None else (tid & 0xFF)
@@ -520,9 +513,10 @@ def encode_miot_action(
 ) -> bytes:
     """Encode Xiaomi ``0xCA038F`` MIoT Action payload."""
     hdr = OP_MIOT_ACTION + bytes((siid & 0xFF, aiid & 0xFF))
+    in_b = in_bytes if type(in_bytes) is bytes else bytes(in_bytes)
     if tid_after:
-        return hdr + in_bytes + bytes((tid & 0xFF,))
-    return hdr + bytes((tid & 0xFF,)) + in_bytes
+        return hdr + in_b + bytes((tid & 0xFF,))
+    return hdr + bytes((tid & 0xFF,)) + in_b
 
 
 def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
@@ -538,15 +532,12 @@ def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -
         except ValueError:
             return False
         return bool(_IS_PH_BKEY_FN(raw_b))
-    return bool(_IS_PH_BKEY_FN(raw if isinstance(raw, (bytes, bytearray)) else bytes(raw)))
+    return bool(_IS_PH_BKEY_FN(_as_byteslike(raw)))
 
 
 def expand_legacy_beaconkey(beaconkey: bytes, *, strict: bool = False) -> bytes:
     """Expand a 12-byte MiBeacon v2/v3 token into a 16-byte AES key."""
-    return _EXPAND_BKEY_FN(
-        beaconkey if isinstance(beaconkey, (bytes, bytearray)) else bytes(beaconkey),
-        bool(strict),
-    )
+    return _EXPAND_BKEY_FN(_as_byteslike(beaconkey), bool(strict))
 
 
 def build_mibeacon_v4_nonce(
@@ -558,7 +549,8 @@ def build_mibeacon_v4_nonce(
     ext2: int,
 ) -> bytes:
     """Build the 13-byte AES-CCM nonce for MiBeacon v4/v5."""
-    return _ST_NONCE_MB_V4.pack(mac_le, pdid & 0xFFFF, frame_cnt & 0xFF, ext0 & 0xFF, ext1 & 0xFF, ext2 & 0xFF)
+    mac_b = mac_le if type(mac_le) is bytes else bytes(mac_le)
+    return _ST_NONCE_MB_V4.pack(mac_b, pdid & 0xFFFF, frame_cnt & 0xFF, ext0 & 0xFF, ext1 & 0xFF, ext2 & 0xFF)
 
 
 def build_mibeacon_v2_nonce(
@@ -571,6 +563,7 @@ def build_mibeacon_v2_nonce(
     mac_le: bytes,
 ) -> bytes:
     """Build the 13-byte AES-CCM CTR nonce for legacy MiBeacon v2/v3."""
+    mac_b = mac_le[:5] if type(mac_le) is bytes else bytes(mac_le[:5])
     return _ST_NONCE_MB_V2.pack(
         frame_ctrl & 0xFFFF,
         pdid & 0xFFFF,
@@ -578,7 +571,7 @@ def build_mibeacon_v2_nonce(
         ext0 & 0xFF,
         ext1 & 0xFF,
         ext2 & 0xFF,
-        mac_le[:5],
+        mac_b,
     )
 
 
@@ -588,10 +581,7 @@ def parse_mibeacon_objects(
     stop_on_zero_len: bool = True,
 ) -> list[tuple[int, bytes]]:
     """Decode TLV objects ``[eid:u16le][len:u8][data:len]`` from decrypted MiBeacon plaintext."""
-    return _PARSE_MIBEACON_OBJS_FN(
-        plaintext if isinstance(plaintext, (bytes, bytearray)) else bytes(plaintext),
-        bool(stop_on_zero_len),
-    )
+    return _PARSE_MIBEACON_OBJS_FN(_as_byteslike(plaintext), bool(stop_on_zero_len))
 
 
 __all__ = [

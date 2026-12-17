@@ -8,16 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib
 import inspect
 import ipaddress
 import os
 import re
 import socket
 import stat
-import sys
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from typing import Any, TypeVar
 
 from .backoff import Backoff
@@ -361,6 +359,17 @@ def unix_socket_present(path: str) -> bool:
         return False
 
 
+_ZONE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _parse_ip_literal(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    addr = ipaddress.ip_address(value)
+    scope = getattr(addr, "scope_id", None)
+    if scope is not None and not _ZONE_ID_RE.fullmatch(scope):
+        raise ValueError("bad IPv6 zone ID")
+    return addr
+
+
 def validate_host(host: str) -> str:
     """Accept an IPv4/IPv6 literal (with optional brackets) or plain hostname; reject option injection."""
     if not isinstance(host, str):
@@ -371,42 +380,19 @@ def validate_host(host: str) -> str:
     if raw.startswith("[") and raw.endswith("]"):
         inner = raw[1:-1]
         try:
-            addr = ipaddress.ip_address(inner)
+            addr = _parse_ip_literal(inner)
         except ValueError as exc:
             raise ValueError("bad bracketed IPv6 host") from exc
         if addr.version != 6:
             raise ValueError("bracketed host must be IPv6")
         return str(addr)
     try:
-        return str(ipaddress.ip_address(raw))
+        return str(_parse_ip_literal(raw))
     except ValueError:
         pass
     if not _HOSTNAME_RE.fullmatch(raw):
         raise ValueError("bad host: expected an IP literal or hostname")
     return raw
-
-
-def make_lazy_getattr(
-    pkg_name: str,
-    pkg_globals: dict[str, Any],
-    exports: Mapping[str, tuple[str, str]],
-) -> Callable[[str], Any]:
-    """Create a package ``__getattr__`` that lazily imports and caches *exports*."""
-
-    def _getattr(name: str) -> Any:
-        spec = exports.get(name)
-        if spec is None:
-            raise AttributeError(f"module {pkg_name!r} has no attribute {name!r}")
-        mod_name, attr_name = spec
-        full_name = f"{pkg_name}{mod_name}" if mod_name.startswith(".") else mod_name
-        mod = sys.modules.get(full_name)
-        if mod is None:
-            mod = importlib.import_module(mod_name, pkg_name)
-        val = getattr(mod, attr_name)
-        pkg_globals[name] = val
-        return val
-
-    return _getattr
 
 
 class ReconnectingRunner:

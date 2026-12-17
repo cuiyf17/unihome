@@ -5,7 +5,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from unihome.platforms._lan_common import (
@@ -49,7 +49,7 @@ class GreeConfig:
     model: str = ""
     mid: str = ""
     ver: str = ""
-    key: str = ""
+    key: str = field(default="", repr=False)
     cipher_version: int | None = None
     timeout: float = 2.0
     poll_interval: float = 4.0

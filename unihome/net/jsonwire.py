@@ -52,25 +52,29 @@ def _check_finite(obj: Any) -> None:
                     stack.append(item)
 
 
+_ORJSON_SUPPORTED_KWS = frozenset({"ensure_ascii", "allow_nan", "sort_keys", "default"})
+
+
 def _orjson_bytes(obj: Any, kw: dict[str, Any]) -> bytes | None:
-    """Return orjson bytes when output preserves stdlib ``ensure_ascii`` semantics."""
+    """Return orjson bytes when options preserve stdlib ``json.dumps`` semantics."""
     if _orjson is None:
         return None
-    nkw = len(kw)
-    opt = 0
-    require_ascii = True
-    if nkw == 0:
-        pass
-    elif nkw == 1 and kw.get("ensure_ascii") is False:
-        require_ascii = False
-    elif nkw == 1 and kw.get("allow_nan") is False:
+    if kw:
+        for key in kw:
+            if key not in _ORJSON_SUPPORTED_KWS:
+                return None
+    opt = _orjson.OPT_SORT_KEYS if kw.get("sort_keys") is True else 0
+    require_ascii = kw.get("ensure_ascii", True) is not False
+    if kw.get("allow_nan") is False:
         _check_finite(obj)
-    elif nkw == 1 and kw.get("sort_keys") is True:
-        opt = _orjson.OPT_SORT_KEYS
-    else:
+    default_fn = kw.get("default")
+    if default_fn is not None and not callable(default_fn):
         return None
     try:
-        raw = _orjson.dumps(obj, option=opt) if opt else _orjson.dumps(obj)
+        if default_fn is not None:
+            raw = _orjson.dumps(obj, default=default_fn, option=opt) if opt else _orjson.dumps(obj, default=default_fn)
+        else:
+            raw = _orjson.dumps(obj, option=opt) if opt else _orjson.dumps(obj)
     except TypeError:
         return None
     if require_ascii and not raw.isascii():

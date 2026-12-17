@@ -19,6 +19,24 @@ _MAX_DRAIN_BATCHES = 4
 TrackedProvider = Callable[[], Iterable[str | int] | None]
 
 
+def _is_unfiltered_empty_provider(provider: TrackedProvider) -> bool:
+    """Detect ``RouterBleProxyClient._resolve_tracked_macs()`` empty-tuple return when unfiltered."""
+    owner = getattr(provider, "__self__", None)
+    if owner is None or not hasattr(owner, "_tracked_macs"):
+        return False
+    if getattr(provider, "__name__", "") != "_resolve_tracked_macs":
+        return False
+    src = getattr(owner, "_tracked_macs", None)
+    if src is None:
+        return True
+    if callable(src):
+        try:
+            return src() is None
+        except Exception:
+            return True
+    return False
+
+
 def _mac_to_int(val: str | int) -> int | None:
     """Convert an integer or colon/dash-separated 48-bit MAC string into a positive int."""
     if isinstance(val, int) and not isinstance(val, bool):
@@ -68,6 +86,7 @@ class AsyncIoHub:
         self._taps: dict[int, _TapEntry] = {}
         self._tracked_providers: dict[tuple[str, int], TrackedProvider] = {}
         self._last_tracked_macs: frozenset[int] | None = None
+        self._last_allow_untracked: bool | None = None
         if self._wakeup_fd is not None and self._wakeup_fd >= 0:
             loop.add_reader(self._wakeup_fd, self._on_wakeup)
 
@@ -241,28 +260,33 @@ class AsyncIoHub:
                 with contextlib.suppress(OSError):
                     os.close(fd_int)
             raise RuntimeError("io_hub closed")
+        tap_id = self._alloc_id()
+        added = False
         try:
+            if fd_int < 0:
+                raise ValueError(f"invalid raw_fd {fd_int}")
             init = bytes(initial_bytes) if initial_bytes else None
             hb_ms = int(heartbeat_timeout_ms)
+            if hb_ms < 0:
+                raise ValueError(f"invalid heartbeat_timeout_ms {hb_ms}")
             os.set_blocking(fd_int, False)
+            self._taps[tap_id] = _TapEntry(on_adv=on_adv, on_hb=on_hb, on_closed=on_closed)
+            if tracked_provider is not None:
+                self._tracked_providers[("tap", tap_id)] = tracked_provider
+            added = True
+            self.refresh_tracked_macs()
+            # Rust duplicates the fd via F_DUPFD_CLOEXEC; Python always closes its own fd_int.
+            self._native.attach_hci_tap_fd(tap_id, fd_int, init, hb_ms)
         except BaseException:
+            if added:
+                self._taps.pop(tap_id, None)
+                self._tracked_providers.pop(("tap", tap_id), None)
+                self.refresh_tracked_macs()
+            raise
+        finally:
             if fd_int >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd_int)
-            raise
-        tap_id = self._alloc_id()
-        self._taps[tap_id] = _TapEntry(on_adv=on_adv, on_hb=on_hb, on_closed=on_closed)
-        if tracked_provider is not None:
-            self._tracked_providers[("tap", tap_id)] = tracked_provider
-        self.refresh_tracked_macs()
-        try:
-            # Rust immediately takes OwnedFd ownership when fd_int >= 0; do not double-close on error.
-            self._native.attach_hci_tap_fd(tap_id, fd_int, init, hb_ms)
-        except BaseException:
-            self._taps.pop(tap_id, None)
-            self._tracked_providers.pop(("tap", tap_id), None)
-            self.refresh_tracked_macs()
-            raise
         return tap_id
 
     def close_hci_tap(self, tap_id: int) -> None:
@@ -280,18 +304,29 @@ class AsyncIoHub:
     def refresh_tracked_macs(self) -> None:
         if self._closed:
             return
+        total_sources = len(self._conns) + len(self._taps)
+        has_unfiltered = total_sources > len(self._tracked_providers)
         merged: set[int] = set()
         for provider in tuple(self._tracked_providers.values()):
             try:
                 items = provider()
             except Exception:
                 continue
+            if items is None:
+                has_unfiltered = True
+                continue
             if not items:
+                if isinstance(items, tuple) and _is_unfiltered_empty_provider(provider):
+                    has_unfiltered = True
                 continue
             for item in items:
                 mac_int = _mac_to_int(item)
                 if mac_int is not None:
                     merged.add(mac_int)
+        if has_unfiltered != self._last_allow_untracked:
+            self._last_allow_untracked = has_unfiltered
+            with contextlib.suppress(Exception):
+                self._native.set_allow_untracked(has_unfiltered)
         frozen = frozenset(merged)
         if frozen == self._last_tracked_macs:
             return
@@ -321,6 +356,7 @@ class AsyncIoHub:
         self._taps.clear()
         self._tracked_providers.clear()
         self._last_tracked_macs = None
+        self._last_allow_untracked = None
         if shutdown_native:
             with contextlib.suppress(Exception):
                 self._native.shutdown()

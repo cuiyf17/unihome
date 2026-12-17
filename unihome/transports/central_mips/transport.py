@@ -27,7 +27,14 @@ from unihome.core.types import (
     is_write_ok,
 )
 from unihome.net.backoff import Backoff, capped_doubling, extended_delay, stable_after
-from unihome.net.engine import cancel_tasks, chunked, finish_cleanup, record_connected, tcp_probe
+from unihome.net.engine import (
+    cancel_tasks,
+    chunked,
+    finish_cleanup,
+    record_connected,
+    spawn_bg_task,
+    tcp_probe,
+)
 from unihome.transports._common import is_strict_int, normalize_excluded, should_emit_prop
 from unihome.transports.base import AmbiguousTransportError, NotSupported, Transport, TransportError
 
@@ -90,6 +97,8 @@ def _build_ssl_context_and_pins(bundle: Any) -> tuple[_ssl.SSLContext, frozenset
             pins = frozenset(hashlib.sha256(der).hexdigest() for der in leaf_ders)
         else:
             pins = frozenset(cert_der_sha256_all(bundle.ca_pem)) or None
+            if not pins:
+                raise ValueError("no PEM certificate found")
     load_cert_chain_pem(ctx, bundle.cert_pem, bundle.key_pem, prefix="unihome-mips-")
     return ctx, pins
 
@@ -383,6 +392,14 @@ class CentralMipsTransport(Transport):
             if waiter is not None:
                 if await waiter(wait, since=self._cert_gen):
                     self._no_hub_backoff.reset()
+            elif wait_cert:
+                delay = wait if wait is not None else self._rmax
+                try:
+                    await asyncio.wait_for(self._cert_poke.wait(), timeout=delay)
+                    self._cert_poke.clear()
+                    self._no_hub_backoff.reset()
+                except TimeoutError:
+                    pass
             else:
                 await asyncio.sleep(wait if wait is not None else self._rmax)
             if not await self._do_connect("reconnect failed"):
@@ -487,9 +504,16 @@ class CentralMipsTransport(Transport):
         try:
             res = report()
             if inspect.isawaitable(res):
-                t = asyncio.get_running_loop().create_task(res)
-                self._bg_tasks.add(t)
-                t.add_done_callback(self._bg_tasks.discard)
+                async def _run_auth_hook(aw: Any = res) -> None:
+                    await aw
+
+                spawn_bg_task(
+                    self._bg_tasks,
+                    _run_auth_hook(),
+                    name="central-mips-auth-failure",
+                    log=_LOG,
+                    label="central_mips cert provider auth-failure hook",
+                )
         except Exception:
             _LOG.exception("central_mips: cert provider auth-failure hook failed")
 
@@ -1020,9 +1044,13 @@ class CentralMipsTransport(Transport):
             with contextlib.suppress(TransportError, MqttError, TimeoutError, OSError):
                 await self.list_devices()
 
-        task = asyncio.get_running_loop().create_task(_retry(), name="central-mips-devlist-retry")
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        spawn_bg_task(
+            self._bg_tasks,
+            _retry(),
+            name="central-mips-devlist-retry",
+            log=_LOG,
+            label="central_mips devlist retry",
+        )
 
     async def list_devices(self) -> list[DeviceInfo]:
         quiet_idle_probe = self._initial_setup and not self._ever_connected and not self._ssh_enabled()
@@ -1277,7 +1305,7 @@ class CentralMipsTransport(Transport):
             if countable_errs:
                 first_msg = str(countable_errs[0])
                 self._record_error(f"{P.M_GET} timeout" if "timed out" in first_msg else first_msg)
-            raise TransportError(f"get_props failed: {results[0]}")
+            raise TransportError(f"get_props failed: {results[0]}") from results[0]
         out = [
             r if isinstance(r, PropValue)
             else PropValue(key=k, value=None, code=CODE_TIMEOUT, source=self.kind)
@@ -1286,6 +1314,8 @@ class CentralMipsTransport(Transport):
         if out and all(o.code in (-4003, -4004) for o in out):
             raise NotSupported("central_mips: property not supported on hub")
         if out and all(o.code in (CODE_TIMEOUT, P.CODE_HUB_TIMEOUT, -704042011, -704083036) for o in out):
+            if countable_errs:
+                raise TransportError("get_props failed: hub could not reach device") from countable_errs[0]
             raise TransportError("get_props failed: hub could not reach device")
         for pv in out:
             if pv.code == 0:
@@ -1335,7 +1365,19 @@ class CentralMipsTransport(Transport):
         if out and all(o.code in (-4003, -4004) for o in out):
             raise NotSupported("central_mips: device not bound to hub")
         if out and all(o.code in (CODE_TIMEOUT, P.CODE_HUB_TIMEOUT, -704042011, -704083036) for o in out):
-            raise TransportError("set_props failed: hub could not reach device")
+            if errs:
+                ambig = next((e for e in errs if isinstance(e, AmbiguousTransportError)), None)
+                cause = ambig or errs[0]
+                msg = str(cause)
+                is_to = "timeout" in msg.lower() or "timed out" in msg.lower()
+                if ambig is not None:
+                    raise AmbiguousTransportError(
+                        f"set_props {'timed out' if is_to else 'failed'}: {msg}"
+                    ) from cause
+                if is_to:
+                    raise TransportError(f"set_props timed out: {msg}") from cause
+                raise TransportError(f"set_props failed: {msg}") from cause
+            raise TransportError("set_props timed out: hub could not reach device")
         return out
 
     async def call_action(self, call: ActionCall) -> dict:
@@ -1450,7 +1492,19 @@ class CentralMipsTransport(Transport):
                         _LOG.debug("central_mips device list refresh failed (%d): %s", fails, exc)
                     await asyncio.sleep(capped_doubling(_REFRESH_RETRY_MIN, _REFRESH_RETRY_MAX, fails - 1))
 
-        self._refresh_task = asyncio.get_running_loop().create_task(run())
+        rtask = asyncio.get_running_loop().create_task(run(), name="central-mips-devlist-refresh")
+        self._refresh_task = rtask
+
+        def _on_refresh_done(t: asyncio.Task[None]) -> None:
+            if self._refresh_task is t:
+                self._refresh_task = None
+            if not t.cancelled():
+                with contextlib.suppress(BaseException):
+                    exc = t.exception()
+                    if exc is not None:
+                        _LOG.debug("central_mips device list refresh task failed: %s", exc)
+
+        rtask.add_done_callback(_on_refresh_done)
 
 
 _FALLBACK_ID: str | None = None

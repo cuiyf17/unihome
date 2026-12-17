@@ -1212,8 +1212,8 @@ class MqttClient:
         for batch in chunked(items, self.subscribe_chunk):
             part = await s.subscribe(batch, to)
             codes.extend(part)
-            if any(c == 0x80 for c in part):
-                bad = [t for (t, _), c in zip(batch, part, strict=False) if c == 0x80]
+            if any(c >= 0x80 for c in part):
+                bad = [t for (t, _), c in zip(batch, part, strict=False) if c >= 0x80]
                 _LOG.warning("broker refused subscription: %s", ", ".join(bad))
         return codes
 
@@ -1242,13 +1242,14 @@ class MqttClient:
         if qos != 1:
             raise ValueError("qos must be 0 or 1")
         pid = self._next_pid()
+        pkt = build_publish(topic, data, 1, pid, retain, version=self.version)
         self._inflight[pid] = (topic, data, retain)
         fut = asyncio.get_running_loop().create_future()
         self._acks[pid] = fut
         try:
             if self.connected:
                 with contextlib.suppress(OSError, MqttError):  # resent on reconnect
-                    await self.send(build_publish(topic, data, 1, pid, retain, version=self.version))
+                    await self.send(pkt)
             async with asyncio.timeout(self.ack_timeout if timeout is None else timeout):
                 await asyncio.shield(fut)
         finally:

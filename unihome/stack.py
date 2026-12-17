@@ -925,66 +925,67 @@ class Stack:
 
     async def apply_account(self, snapshot: Any, session: Mapping[str, Any] | None = None) -> list[TransportKind]:
         """A cloud account sync finished: refresh tokens / cert / BLE keys and add new transports."""
-        upd = getattr(self.providers.tokens, "update", None)
-        if callable(upd):
-            upd(snapshot, session)
-        eff_session = (
-            session
-            if isinstance(session, Mapping)
-            else (
-                self.providers.tokens.cloud()
-                if self.providers.tokens is not None and callable(getattr(self.providers.tokens, "cloud", None))
-                else None
+        async with self._lock:
+            upd = getattr(self.providers.tokens, "update", None)
+            if callable(upd):
+                upd(snapshot, session)
+            eff_session = (
+                session
+                if isinstance(session, Mapping)
+                else (
+                    self.providers.tokens.cloud()
+                    if self.providers.tokens is not None and callable(getattr(self.providers.tokens, "cloud", None))
+                    else None
+                )
             )
-        )
-        new_oauth = eff_session.get("oauth") if isinstance(eff_session, Mapping) else None
-        for t in self.transports:
-            if t.kind is TransportKind.CLOUD_MQTT and callable(getattr(t, "update_oauth", None)):
-                await t.update_oauth(new_oauth)
-                if new_oauth is not None and self.started and getattr(t, "_stopped", False):
-                    await t.start()
-        if self.started:
-            self._seed_devices()
-        # running miio LAN transports learn new tokens / ips in place
-        tokens = self.providers.tokens
-        if tokens is not None:
-            miio_transports = [
-                t for t in self.transports
-                if t.kind is TransportKind.MIIO_LAN and callable(getattr(t, "add_device", None))
-            ]
-            if miio_transports:
-                fresh, subs = await _collect_miio_lan_devices(tokens.devices() or ())
-                for t in miio_transports:
-                    add = t.add_device
-                    for d in fresh:
-                        add(d)
-                    add_sub = getattr(t, "add_subdevice", None)
-                    if callable(add_sub):
-                        for s in subs:
-                            add_sub(s)
+            new_oauth = eff_session.get("oauth") if isinstance(eff_session, Mapping) else None
             for t in self.transports:
-                if t.kind is TransportKind.GATEWAY_ROOT:
-                    add_many = getattr(t, "add_devices", None)
-                    cfg = getattr(t, "config", None)
-                    if callable(add_many) and cfg is not None:
-                        from unihome.transports.gateway_root import _resolve_gateway_seed
+                if t.kind is TransportKind.CLOUD_MQTT and callable(getattr(t, "update_oauth", None)):
+                    await t.update_oauth(new_oauth)
+                    if new_oauth is not None and self.started and getattr(t, "_stopped", False):
+                        await t.start()
+            if self.started:
+                self._seed_devices()
+            # running miio LAN transports learn new tokens / ips in place
+            tokens = self.providers.tokens
+            if tokens is not None:
+                miio_transports = [
+                    t for t in self.transports
+                    if t.kind is TransportKind.MIIO_LAN and callable(getattr(t, "add_device", None))
+                ]
+                if miio_transports:
+                    fresh, subs = await _collect_miio_lan_devices(tokens.devices() or ())
+                    for t in miio_transports:
+                        add = t.add_device
+                        for d in fresh:
+                            add(d)
+                        add_sub = getattr(t, "add_subdevice", None)
+                        if callable(add_sub):
+                            for s in subs:
+                                add_sub(s)
+                for t in self.transports:
+                    if t.kind is TransportKind.GATEWAY_ROOT:
+                        add_many = getattr(t, "add_devices", None)
+                        cfg = getattr(t, "config", None)
+                        if callable(add_many) and cfg is not None:
+                            from unihome.transports.gateway_root import _resolve_gateway_seed
 
-                        gw_did, seeded = _resolve_gateway_seed(
-                            {"host": getattr(cfg, "host", ""), "gateway_did": getattr(cfg, "gateway_did", "")},
-                            self.providers,
-                        )
-                        if seeded or gw_did:
-                            add_many(seeded, gateway_did=gw_did)
-        if self.ble is not None and hasattr(self.ble, "forget_cache"):
-            self.ble.forget_cache()
-        for t in self.transports:
-            if t.kind is TransportKind.ESPHOME_MESH:
-                sync_fn = getattr(t, "sync_keys", None)
-                if callable(sync_fn):
-                    with contextlib.suppress(Exception):
-                        sync_fn()
-                self._backfill_esphome_mesh_formats(t)
-        return await self.rescan()
+                            gw_did, seeded = _resolve_gateway_seed(
+                                {"host": getattr(cfg, "host", ""), "gateway_did": getattr(cfg, "gateway_did", "")},
+                                self.providers,
+                            )
+                            if seeded or gw_did:
+                                add_many(seeded, gateway_did=gw_did)
+            if self.ble is not None and hasattr(self.ble, "forget_cache"):
+                self.ble.forget_cache()
+            for t in self.transports:
+                if t.kind is TransportKind.ESPHOME_MESH:
+                    sync_fn = getattr(t, "sync_keys", None)
+                    if callable(sync_fn):
+                        with contextlib.suppress(Exception):
+                            sync_fn()
+                    self._backfill_esphome_mesh_formats(t)
+            return await self._rescan_locked()
 
     async def _preload_modules(self, kinds: Iterable[TransportKind] = (), *, extra: Iterable[str] = ()) -> None:
         needed: list[str] = []
@@ -1017,34 +1018,38 @@ class Stack:
             if self.started:
                 return
             self.started = True
-            if self.hub is not None:
-                await _maybe_await(self.hub.start())     # subscribe before transports publish devices
-                on_spec = getattr(self.hub, "on_spec", None)
-                if callable(on_spec) and self._spec_unsub is None:
-                    self._spec_unsub = on_spec(self._on_hub_spec)
-                self._seed_devices()
-            if self.router is not None:
-                await _maybe_await(self.router.start())
-            for t in self.transports:
-                if t.kind is TransportKind.ESPHOME_MESH:
-                    self._backfill_esphome_mesh_formats(t)
-            if self.ble_source is not None:
-                try:
-                    await _maybe_await(self.ble_source.start())
-                except Exception as exc:
-                    self.warnings.append(f"local BLE radio not started: {type(exc).__name__}")
-                    _LOG.info("local BLE radio not started: %s", type(exc).__name__)
-                    self.ble_source = None
-            if self.mesh_pool is not None:
-                recheck = getattr(self.mesh_pool, "recheck_nearby_network_matches", None)
-                if callable(recheck):
-                    recheck()
-                if getattr(self.mesh_pool, "_candidates", None) and not getattr(
-                    self.mesh_pool, "has_active_gatt", False
-                ):
-                    wake = getattr(self.mesh_pool, "_gatt_wake", None)
-                    if wake is not None:
-                        wake.set()
+            try:
+                if self.hub is not None:
+                    await _maybe_await(self.hub.start())     # subscribe before transports publish devices
+                    on_spec = getattr(self.hub, "on_spec", None)
+                    if callable(on_spec) and self._spec_unsub is None:
+                        self._spec_unsub = on_spec(self._on_hub_spec)
+                    self._seed_devices()
+                if self.router is not None:
+                    await _maybe_await(self.router.start())
+                for t in self.transports:
+                    if t.kind is TransportKind.ESPHOME_MESH:
+                        self._backfill_esphome_mesh_formats(t)
+                if self.ble_source is not None:
+                    try:
+                        await _maybe_await(self.ble_source.start())
+                    except Exception as exc:
+                        self.warnings.append(f"local BLE radio not started: {type(exc).__name__}")
+                        _LOG.info("local BLE radio not started: %s", type(exc).__name__)
+                        self.ble_source = None
+                if self.mesh_pool is not None:
+                    recheck = getattr(self.mesh_pool, "recheck_nearby_network_matches", None)
+                    if callable(recheck):
+                        recheck()
+                    if getattr(self.mesh_pool, "_candidates", None) and not getattr(
+                        self.mesh_pool, "has_active_gatt", False
+                    ):
+                        wake = getattr(self.mesh_pool, "_gatt_wake", None)
+                        if wake is not None:
+                            wake.set()
+            except BaseException:
+                await self._stop_locked()
+                raise
 
     def _seed_devices(self) -> None:
         """Known devices (name, room, parent) from the token provider, before any transport speaks.
@@ -1062,79 +1067,85 @@ class Stack:
         if devices:
             merge(None, devices)
 
+    async def _stop_locked(self) -> None:
+        if not self.started:
+            return
+        self.started = False
+        if self._spec_unsub is not None:
+            with contextlib.suppress(Exception):
+                self._spec_unsub()
+            self._spec_unsub = None
+        for name, obj in (("ble_source", self.ble_source), ("router", self.router), ("hub", self.hub)):
+            if obj is None:
+                continue
+            try:
+                await _maybe_await(obj.stop())
+            except Exception:
+                _LOG.exception("stopping %s failed", name)
+
     async def stop(self) -> None:
         async with self._lock:
-            if not self.started:
-                return
-            self.started = False
-            if self._spec_unsub is not None:
-                with contextlib.suppress(Exception):
-                    self._spec_unsub()
-                self._spec_unsub = None
-            for name, obj in (("ble_source", self.ble_source), ("router", self.router), ("hub", self.hub)):
-                if obj is None:
-                    continue
-                try:
-                    await _maybe_await(obj.stop())
-                except Exception:
-                    _LOG.exception("stopping %s failed", name)
+            await self._stop_locked()
 
     async def rescan(self) -> list[TransportKind]:
         """Re-run detection (e.g. after a cloud login) and add newly available transports.
 
         Already running transports are left alone; switching one off needs a rebuild of the stack.
         """
-        added: list[TransportKind] = []
         async with self._lock:
-            new = await self._build_all(only_new=True)
-            for t in new:
-                self.transports.append(t)
-                if t.kind is TransportKind.ESPHOME_MESH:
-                    if self.mesh_pool is None:
-                        self.mesh_pool = getattr(t, "pool", None)
-                    if self.ble is None:
-                        self.ble = getattr(t, "adapter", None)
-                    elif getattr(t, "adapter", None) is not self.ble:
-                        if callable(getattr(t, "set_adapter", None)):
-                            t.set_adapter(self.ble)
-                        elif hasattr(t, "pool"):
-                            t.adapter = self.ble
-                            t.pool.adapter = self.ble
-                if self.router is not None:
-                    prio = self.instance_priority.get(id(t))
-                    if prio is None:
-                        self.router.add_transport(t)
-                    else:
-                        self.router.add_transport(t, priority=prio)
-                    if self.started:
-                        try:
-                            await t.start()
-                        except Exception as exc:   # keep it, like router.start does
-                            _LOG.warning("transport %s failed to start: %s", t.kind.value,
-                                         type(exc).__name__)
-                            self.warnings.append(f"{t.kind.value} failed to start: {type(exc).__name__}")
-                if t.kind is TransportKind.ESPHOME_MESH and self.started:
-                    sync_adapter_fn = getattr(t, "_sync_mesh_to_adapter", None)
-                    if callable(sync_adapter_fn):
-                        sync_adapter_fn()
-                    self._backfill_esphome_mesh_formats(t)
-                added.append(t.kind)
-            if self.ble is not None and hasattr(self.ble, "forget_cache"):
-                self.ble.forget_cache()
-            if TransportKind.ESPHOME_MESH in added:
-                replay_fn = getattr(self.ble_source, "replay_mesh_proxies", None) if self.ble_source is not None else None
-                if callable(replay_fn):
-                    replay_fn()
-                if self.mesh_pool is not None:
-                    recheck = getattr(self.mesh_pool, "recheck_nearby_network_matches", None)
-                    if callable(recheck):
-                        recheck()
-                    if getattr(self.mesh_pool, "_candidates", None) and not getattr(
-                        self.mesh_pool, "has_active_gatt", False
-                    ):
-                        wake = getattr(self.mesh_pool, "_gatt_wake", None)
-                        if wake is not None:
-                            wake.set()
+            return await self._rescan_locked()
+
+    async def _rescan_locked(self) -> list[TransportKind]:
+        added: list[TransportKind] = []
+        new = await self._build_all(only_new=True)
+        for t in new:
+            self.transports.append(t)
+            if t.kind is TransportKind.ESPHOME_MESH:
+                if self.mesh_pool is None:
+                    self.mesh_pool = getattr(t, "pool", None)
+                if self.ble is None:
+                    self.ble = getattr(t, "adapter", None)
+                elif getattr(t, "adapter", None) is not self.ble:
+                    if callable(getattr(t, "set_adapter", None)):
+                        t.set_adapter(self.ble)
+                    elif hasattr(t, "pool"):
+                        t.adapter = self.ble
+                        t.pool.adapter = self.ble
+            if self.router is not None:
+                prio = self.instance_priority.get(id(t))
+                if prio is None:
+                    self.router.add_transport(t)
+                else:
+                    self.router.add_transport(t, priority=prio)
+                if self.started:
+                    try:
+                        await t.start()
+                    except Exception as exc:   # keep it, like router.start does
+                        _LOG.warning("transport %s failed to start: %s", t.kind.value,
+                                     type(exc).__name__)
+                        self.warnings.append(f"{t.kind.value} failed to start: {type(exc).__name__}")
+            if t.kind is TransportKind.ESPHOME_MESH and self.started:
+                sync_adapter_fn = getattr(t, "_sync_mesh_to_adapter", None)
+                if callable(sync_adapter_fn):
+                    sync_adapter_fn()
+                self._backfill_esphome_mesh_formats(t)
+            added.append(t.kind)
+        if self.ble is not None and hasattr(self.ble, "forget_cache"):
+            self.ble.forget_cache()
+        if TransportKind.ESPHOME_MESH in added:
+            replay_fn = getattr(self.ble_source, "replay_mesh_proxies", None) if self.ble_source is not None else None
+            if callable(replay_fn):
+                replay_fn()
+            if self.mesh_pool is not None:
+                recheck = getattr(self.mesh_pool, "recheck_nearby_network_matches", None)
+                if callable(recheck):
+                    recheck()
+                if getattr(self.mesh_pool, "_candidates", None) and not getattr(
+                    self.mesh_pool, "has_active_gatt", False
+                ):
+                    wake = getattr(self.mesh_pool, "_gatt_wake", None)
+                    if wake is not None:
+                        wake.set()
         _link_gateway_peers(self.transports)
         return added
 

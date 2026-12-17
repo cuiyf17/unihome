@@ -153,9 +153,9 @@ def mac_to_bytes(mac: str) -> bytes:
 
 def mac_str_from_le(raw6: bytes) -> str:
     """Convert 6 little-endian MAC bytes into ``"AA:BB:CC:DD:EE:FF"`` using a bounded cache."""
-    mac = _MAC_LE_TO_STR.get(raw6)
+    key = raw6 if type(raw6) is bytes else bytes(raw6)
+    mac = _MAC_LE_TO_STR.get(key)
     if mac is None:
-        key = bytes(raw6)
         mac = key[::-1].hex(":").upper()
         if len(_MAC_LE_TO_STR) >= _MAX_MAC_CACHE:
             _MAC_LE_TO_STR.pop(next(iter(_MAC_LE_TO_STR)))
@@ -165,9 +165,9 @@ def mac_str_from_le(raw6: bytes) -> str:
 
 def mac_str_from_be(raw6: bytes) -> str:
     """Convert 6 big-endian MAC bytes into ``"AA:BB:CC:DD:EE:FF"`` using a bounded cache."""
-    mac = _MAC_BE_TO_STR.get(raw6)
+    key = raw6 if type(raw6) is bytes else bytes(raw6)
+    mac = _MAC_BE_TO_STR.get(key)
     if mac is None:
-        key = bytes(raw6)
         mac = key.hex(":").upper()
         if len(_MAC_BE_TO_STR) >= _MAX_MAC_CACHE:
             _MAC_BE_TO_STR.pop(next(iter(_MAC_BE_TO_STR)))
@@ -206,6 +206,7 @@ def _mac_str_and_le(fallback_mac: str) -> tuple[str, bytes]:
 
 def parse_frame(raw: bytes, fallback_mac: str = "") -> MiBeaconFrame:
     """Parse FE95 service data. Raises :class:`MiBeaconError` when malformed."""
+    raw = raw if type(raw) is bytes else bytes(raw)
     if len(raw) < 5 or len(raw) > _MAX_FRAME:
         raise MiBeaconError("bad length")
     fctrl, pid, cnt = _HDR_STRUCT.unpack_from(raw, 0)
@@ -268,6 +269,10 @@ def expand_legacy_key(key: bytes) -> bytes:
         raise MiBeaconError(str(exc)) from exc
 
 
+def _as_byteslike(raw: bytes | bytearray | memoryview) -> bytes | bytearray | memoryview:
+    return raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+
+
 def _ccm_keystream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
     """CCM payload encryption/decryption via Rust ``unihome_core`` (counter blocks start at 1)."""
     if len(nonce) != 13:
@@ -276,11 +281,7 @@ def _ccm_keystream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
         raise MiBeaconError("payload exceeds CCM 16-bit counter limit")
     if not data:
         return b""
-    return _DECRYPT_V2_CTR_FN(
-        key if isinstance(key, (bytes, bytearray)) else bytes(key),
-        nonce if isinstance(nonce, (bytes, bytearray)) else bytes(nonce),
-        data if isinstance(data, (bytes, bytearray)) else bytes(data),
-    )
+    return _DECRYPT_V2_CTR_FN(_as_byteslike(key), _as_byteslike(nonce), _as_byteslike(data))
 
 
 def is_placeholder_bindkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
@@ -310,7 +311,7 @@ def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
         nonce = _pc.build_mibeacon_v4_nonce(frame.mac_le, frame.product_id, frame.frame_cnt, e0, e1, e2)
         try:
             plain = _AES_CCM_DECRYPT_FN(
-                bindkey if isinstance(bindkey, (bytes, bytearray)) else bytes(bindkey),
+                _as_byteslike(bindkey),
                 nonce,
                 b"\x11",
                 p[:-7],
@@ -388,21 +389,21 @@ def build_frame(
         if capability & 0x20:
             head += b"\x00\x00" if version >= 4 else b"\x00"
     ext = (ext_cnt & 0xFFFFFF).to_bytes(3, "little")
-    body = objects
-    if bindkey is not None and objects:
+    body = objects if type(objects) is bytes else bytes(objects)
+    if bindkey is not None and body:
         if version >= 4:
             nonce = mac_le + head[2:5] + ext
             ct, tag = _AES_CCM_ENCRYPT_FN(
-                bindkey if isinstance(bindkey, (bytes, bytearray)) else bytes(bindkey),
+                _as_byteslike(bindkey),
                 nonce,
                 b"\x11",
-                objects,
+                body,
                 4,
             )
             body = ct + ext + tag
         else:
             key = expand_legacy_key(bindkey)
             nonce = head[0:5] + ext + mac_le[:5]
-            body = _ccm_keystream_xor(key, nonce, objects) + ext + b"\x00"
+            body = _ccm_keystream_xor(key, nonce, body) + ext + b"\x00"
     tail = _U16_LE.pack(mesh_info) if mesh_info is not None else b""
     return head + body + tail

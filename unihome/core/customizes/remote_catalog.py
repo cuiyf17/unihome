@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import os
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from unihome.core._io import atomic_write_bytes
 from unihome.net.jsonwire import loads as _json_loads
 
 CATALOG_REPO = "elvin-li/miot-catalog"
@@ -117,8 +120,10 @@ def _read_cached_json(cache_file: Path | None, ttl_s: float) -> dict[str, Any] |
 def _write_cached_bytes(cache_file: Path | None, raw: bytes) -> None:
     if cache_file is None:
         return
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_bytes(raw)
+    atomic_write_bytes(cache_file, raw, mode=0o644, fsync=False)
+    with contextlib.suppress(OSError):
+        now = time.time()
+        os.utime(cache_file, (now, now))
 
 
 async def _async_load_profiles(

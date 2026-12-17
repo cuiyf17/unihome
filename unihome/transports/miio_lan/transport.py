@@ -1004,7 +1004,18 @@ class MiioLanTransport(Transport):
                 dev = self._match_dev(addr, reply.did)
                 if dev is None:
                     cand = self._by_did_int.get(reply.did)
-                    if cand is not None and addr != cand.addr:
+                    if (
+                        cand is not None
+                        and addr != cand.addr
+                        and (addr[1] == cand.addr[1] or addr[1] == PORT)
+                        and (
+                            cand.last_seen == 0.0
+                            or cand.online is False
+                            or cand.fails > 0
+                            or cand.rpc_fails > 0
+                            or cand.dead_until > 0.0
+                        )
+                    ):
                         self._rehome_dev(cand, addr)
                         dev = cand
                 if dev is not None:
@@ -1055,7 +1066,10 @@ class MiioLanTransport(Transport):
             fut: asyncio.Future[Any] | None = None
             m = _CORRUPT_ID_RE.search(plain)
             if m:
-                fut = self._pending.get((addr, int(m.group(1))))
+                raw_id = m.group(1)
+                if len(raw_id) <= 20:
+                    with contextlib.suppress(ValueError):
+                        fut = self._pending.get((addr, int(raw_id)))
             if fut is None:
                 active = list(dict.fromkeys(
                     f for (p_addr, _), f in self._pending.items()
@@ -1071,16 +1085,16 @@ class MiioLanTransport(Transport):
         if type(mid) is not int:
             return  # ids are ints we chose; anything else is noise or spoofed
         now = time.monotonic()
+        need_rehello = False
         if hdr_did:
             if dev.hdr_did and hdr_did != dev.hdr_did:
                 dev.last_hello = None
+                need_rehello = True
             dev.hdr_did = hdr_did
         if dev_stamp > 0:
-            if dev.dev_stamp and dev_stamp < dev.dev_stamp:
-                dev.last_hello = None
             dev.dev_stamp = dev_stamp
             dev.stamp_base = now
-            if dev.hdr_did:
+            if dev.hdr_did and not need_rehello:
                 dev.last_hello = now
         dev.rpc_misses = 0
         if self.subscribe and PU.is_uplink(msg):
@@ -1634,7 +1648,7 @@ class MiioLanTransport(Transport):
                                 isinstance(params, dict)
                                 and params.get("did") not in (None, dev.info.did)
                             )
-                            if err_code == -9999 and attempt < self.retries and (dev.legacy is False or is_child_req):
+                            if retry and err_code == -9999 and attempt < self.retries and (dev.legacy is False or is_child_req):
                                 dev.next_id = (dev.next_id + 100) % 2_000_000_000 or 1
                                 if shared_fut is not None:
                                     self._detach_pending_keys(pending_keys, shared_fut)

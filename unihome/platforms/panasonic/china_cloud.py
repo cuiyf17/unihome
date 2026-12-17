@@ -172,6 +172,12 @@ class PanasonicChinaSession:
             self._session = None
             self._owns_session = False
 
+    async def __aenter__(self) -> PanasonicChinaSession:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.close()
+
     def request_headers(
         self,
         *,

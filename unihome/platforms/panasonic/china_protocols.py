@@ -777,7 +777,7 @@ def build_control_request(
     }
     safe_set = frozenset(protocol.safe_control_keys)
     allowed_wire = {k: v for k, v in wire_changes.items() if k in safe_set}
-    if wire_changes and not allowed_wire:
+    if not allowed_wire:
         raise ValueError(f"no writable control fields in {sorted(wire_changes)}")
 
     if protocol.sparse_control_payload:

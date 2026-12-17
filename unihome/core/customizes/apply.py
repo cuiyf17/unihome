@@ -17,7 +17,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
 
-from unihome.core.customizes.importer import _split as _as_list
+from unihome.core.customizes._normalize import _split as _as_list
 from unihome.core.customizes.names import (
     _ref,
     first_prop,
@@ -407,9 +407,12 @@ def _apply_entity_options(
 
 def _post(spec: DeviceSpec, plan: _Plan, ents: list[EntityDesc]) -> list[EntityDesc]:
     # re-point roles; drop generic entities that now duplicate the new property
+    moved: set[tuple[int, int]] = set()
     for platform, role, ref in plan.repoints:
+        adopted = False
         for ent in ents:
             if ent.primary and ent.platform is platform:
+                adopted = True
                 ent.props[role] = PropRef(*ref)
                 prop = spec.prop(*ref)
                 if prop and prop.value_range:
@@ -422,8 +425,9 @@ def _post(spec: DeviceSpec, plan: _Plan, ents: list[EntityDesc]) -> list[EntityD
                         ent.options["brightness_range"] = rng
                     elif role == "target_humidity":
                         ent.options["humidity_range"] = rng
-    if plan.repoints:
-        moved = {ref for _, _, ref in plan.repoints}
+        if adopted:
+            moved.add(ref)
+    if moved:
         ents = [e for e in ents if e.primary or _entity_refs(e).isdisjoint(moved)]
     for platform, role in plan.drop_roles:
         for ent in ents:

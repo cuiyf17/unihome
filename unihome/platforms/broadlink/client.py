@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import random
 from collections.abc import Callable, Iterable
@@ -98,6 +99,7 @@ class BroadlinkLanClient:
         "_authenticated",
         "_count",
         "_create_endpoint",
+        "_inbox",
         "_lock",
         "_mac_bytes",
         "_proto",
@@ -135,6 +137,7 @@ class BroadlinkLanClient:
         self._lock = asyncio.Lock()
         self._transport: asyncio.DatagramTransport | None = None
         self._proto: SingleWaiterDatagramProtocol | None = None
+        self._inbox: deque[bytes] = deque(maxlen=16)
 
     @property
     def authenticated(self) -> bool:
@@ -158,7 +161,8 @@ class BroadlinkLanClient:
         ):
             return self._transport, self._proto
         loop = asyncio.get_running_loop()
-        proto = SingleWaiterDatagramProtocol()
+        self._inbox.clear()
+        proto = SingleWaiterDatagramProtocol(on_push=lambda data, _addr: self._inbox.append(data))
         factory = self._create_endpoint or loop.create_datagram_endpoint
         transport, _ = await asyncio.wait_for(
             factory(lambda: proto, remote_addr=(self.cfg.host, int(self.cfg.port))),
@@ -172,6 +176,7 @@ class BroadlinkLanClient:
         """Close persistent UDP socket and reset session state."""
         transport, self._transport = self._transport, None
         proto, self._proto = self._proto, None
+        self._inbox.clear()
         self._authenticated = False
         if proto is not None and proto._waiter is not None and not proto._waiter.done():
             proto._waiter.cancel()
@@ -181,22 +186,47 @@ class BroadlinkLanClient:
     async def _udp_exchange(
         self,
         packet_fn: Callable[[str, int], bytes],
+        *,
+        expected_count: int | None = None,
     ) -> bytes:
         loop = asyncio.get_running_loop()
         transport, proto = await self._ensure_endpoint()
         sockname = transport.get_extra_info("sockname") or ("0.0.0.0", 0)
         payload = packet_fn(str(sockname[0]), int(sockname[1]))
-        fut: asyncio.Future[bytes] = loop.create_future()
-        proto.set_waiter(fut)
-        try:
-            transport.sendto(payload)
-            return await asyncio.wait_for(fut, timeout=max(0.1, float(self.cfg.timeout)))
-        except OSError:
-            await self.close()
-            raise
-        finally:
-            if proto._waiter is fut:
-                proto.set_waiter(None)
+        deadline = loop.time() + max(0.1, float(self.cfg.timeout))
+        self._inbox.clear()
+        sent = False
+        while True:
+            if sent and self._inbox:
+                resp = self._inbox.popleft()
+            else:
+                remaining = deadline - loop.time()
+                if remaining <= 0 and sent:
+                    raise TimeoutError
+                fut: asyncio.Future[bytes] = loop.create_future()
+                proto.set_waiter(fut)
+                try:
+                    if not sent:
+                        transport.sendto(payload)
+                        sent = True
+                    if self._inbox:
+                        resp = self._inbox.popleft()
+                    else:
+                        resp = await asyncio.wait_for(fut, timeout=max(0.001, remaining))
+                except OSError:
+                    await self.close()
+                    raise
+                finally:
+                    if proto._waiter is fut:
+                        proto.set_waiter(None)
+            if (
+                expected_count is not None
+                and len(resp) >= 0x38
+                and resp[:8] == P.PACKET_MAGIC
+                and int.from_bytes(resp[0x28:0x2A], "little") != expected_count
+            ):
+                continue
+            return resp
 
     async def _hello_locked(self) -> P.HelloResponse:
         resp = await self._udp_exchange(
@@ -222,17 +252,18 @@ class BroadlinkLanClient:
         self.session_id = 0
         self._session_key = P.INIT_KEY
         self._authenticated = False
+        auth_count = self._next_count()
         req = P.pack_packet(
             self.devtype,
             P.PACKET_AUTH,
-            self._next_count(),
+            auth_count,
             self._mac_bytes or self.mac,
             0,
             P.build_auth_payload(),
             key=P.INIT_KEY,
             iv=P.INIT_IV,
         )
-        resp = await self._udp_exchange(lambda _lip, _lport: req)
+        resp = await self._udp_exchange(lambda _lip, _lport: req, expected_count=auth_count)
         pkt = P.unpack_packet(resp, key=P.INIT_KEY, iv=P.INIT_IV)
         session = P.parse_auth_payload(pkt.payload)
         self.session_id = session.device_id
@@ -245,28 +276,37 @@ class BroadlinkLanClient:
         async with self._lock:
             return await self._auth_locked()
 
+    async def _send_cmd_locked(self, payload: bytes) -> P.BroadlinkPacket:
+        if not self._authenticated:
+            await self._auth_locked()
+        req_count = self._next_count()
+        req = P.pack_packet(
+            self.devtype,
+            P.PACKET_CMD,
+            req_count,
+            self._mac_bytes or self.mac,
+            self.session_id,
+            payload,
+            key=self._session_key,
+            iv=P.INIT_IV,
+        )
+        resp = await self._udp_exchange(lambda _lip, _lport: req, expected_count=req_count)
+        pkt = P.unpack_packet(resp, key=self._session_key, iv=P.INIT_IV)
+        if pkt.count != req_count:
+            raise P.BroadlinkProtocolError(
+                f"unexpected response count {pkt.count:#06x} != {req_count:#06x}"
+            )
+        return pkt
+
     async def _send_cmd(self, payload: bytes, *, retry_auth: bool = True) -> P.BroadlinkPacket:
-        try:
-            async with self._lock:
-                if not self._authenticated:
-                    await self._auth_locked()
-                req = P.pack_packet(
-                    self.devtype,
-                    P.PACKET_CMD,
-                    self._next_count(),
-                    self._mac_bytes or self.mac,
-                    self.session_id,
-                    payload,
-                    key=self._session_key,
-                    iv=P.INIT_IV,
-                )
-                resp = await self._udp_exchange(lambda _lip, _lport: req)
-                return P.unpack_packet(resp, key=self._session_key, iv=P.INIT_IV)
-        except P.BroadlinkProtocolError:
-            if not retry_auth:
-                raise
-            self._authenticated = False
-            return await self._send_cmd(payload, retry_auth=False)
+        async with self._lock:
+            try:
+                return await self._send_cmd_locked(payload)
+            except P.BroadlinkProtocolError:
+                if not retry_auth:
+                    raise
+                self._authenticated = False
+                return await self._send_cmd_locked(payload)
 
     # ------------------------------------------------------------------ AUX HVAC
 

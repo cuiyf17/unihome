@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import functools
 import ipaddress
+import math
 import socket
 import ssl
 import struct
@@ -16,7 +17,7 @@ from typing import Any, TypeVar
 from unihome.core.bus import AVAILABILITY, DEVICES, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
 from unihome.core.values import safe_bool
-from unihome.net.engine import cancel_task, cancel_tasks, make_lazy_getattr, record_connected
+from unihome.net.engine import cancel_task, cancel_tasks, record_connected
 from unihome.transports.base import NotSupported, Transport, TransportError
 
 RW: list[str] = ["read", "write", "notify"]
@@ -124,8 +125,13 @@ def opt_int(
     if raw is None or raw == "":
         return default
     try:
-        return round(float(raw)) if round_float else int(raw)
-    except (TypeError, ValueError):
+        if round_float:
+            fval = float(raw)
+            if not math.isfinite(fval):
+                return default
+            return round(fval)
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -426,25 +432,6 @@ def normalize_lan_device_entry(
             if sv:
                 entry[k] = sv
     return entry
-
-
-def make_platform_getattr(
-    pkg_name: str,
-    pkg_globals: dict[str, Any],
-    exports: Mapping[str, tuple[str, str]],
-    platform_cls_getter: Callable[[], type[Any]],
-) -> Callable[[str], Any]:
-    """Build a module ``__getattr__`` supporting lazy ``platform`` singleton and submodule exports."""
-    lazy = make_lazy_getattr(pkg_name, pkg_globals, exports)
-
-    def _getattr(name: str) -> Any:
-        if name == "platform":
-            val = platform_cls_getter()()
-            pkg_globals["platform"] = val
-            return val
-        return lazy(name)
-
-    return _getattr
 
 
 def resolve_lazy_export(
@@ -1448,10 +1435,15 @@ class BaseLanPlatformTransport(Transport):
             dev.timer = None
 
     def _schedule_bg(self, coro: Any) -> None:
-        with contextlib.suppress(RuntimeError):
+        try:
             task = asyncio.get_running_loop().create_task(coro)
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
+        except RuntimeError:
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+            return
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _poll_device(self, dev: ManagedLanDevice) -> None: ...
 
@@ -1669,6 +1661,8 @@ class BaseLanPlatformTransport(Transport):
                 code = per_prop.get(p) if isinstance(per_prop, Mapping) else 0
                 if code:
                     dev.pending.pop(p, None)
+                    if dev.shown(p) != pv.value and (p in dev.values or before[p] != pv.value):
+                        self._publish_prop(did, p, dev.shown(p))
                     codes[(did, p[0], p[1])] = int(code)
                 else:
                     codes[(did, p[0], p[1])] = 0
@@ -1703,6 +1697,8 @@ class BaseLanPlatformTransport(Transport):
                     for pv in group:
                         p = (pv.key.siid, pv.key.piid)
                         dev.pending.pop(p, None)
+                        if dev.shown(p) != pv.value:
+                            self._publish_prop(did, p, dev.shown(p))
                         codes[(did, p[0], p[1])] = CODE_TIMEOUT
         return [
             PropValue(

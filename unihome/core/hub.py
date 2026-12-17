@@ -32,6 +32,14 @@ from unihome.core.device_state import (
     DeviceControlAuthority,
     DeviceIdentity,
 )
+from unihome.core.scale_s400 import (
+    S400_EVENT_EIID,
+    S400_EVENT_SIID,
+    S400_VIRTUAL_SIID,
+    decode_s400_packed,
+    extract_s400_event_raw,
+    is_s400_model,
+)
 from unihome.core.spec import _PLACEHOLDER_SPEC_PREFIXES, INT_FORMATS, DeviceSpec, SpecError, SpecLoader
 from unihome.core.types import (
     DEFAULT_PRIORITY,
@@ -342,6 +350,7 @@ class Hub:
         self._unsubs = [
             self.bus.subscribe(topics.DEVICES, self._on_devices),
             self.bus.subscribe(topics.PROP, self._on_prop),
+            self.bus.subscribe(topics.EVENT, self._on_event),
             self.bus.subscribe(topics.AVAILABILITY, self._on_avail),
         ]
 
@@ -530,17 +539,25 @@ class Hub:
 
         changed |= rec.capabilities.merge(info, new, source)
 
-        if new.extra:
-            info_extra = info.extra
-            for k, v in new.extra.items():
-                if k in ("room", "home_id"):
-                    continue
-                if info_extra.get(k) != v:
-                    info_extra[k] = v
-                    changed = True
         if new.online is not None:
             changed |= self._set_avail(rec, source, new.online, origin=origin)
         rec.control.update_source(source, writable=writable_flag, availability=rec.availability)
+
+        if new.extra:
+            info_extra = info.extra
+            for k, v in new.extra.items():
+                if k in ("room", "home_id") or v is None:
+                    continue
+                if k == "urn":
+                    v_str = v.strip() if isinstance(v, str) else v
+                    if not v_str or (info.urn and v_str != info.urn):
+                        continue
+                elif k == "writable":
+                    if rec.control.writable_sources and not v:
+                        continue
+                if info_extra.get(k) != v:
+                    info_extra[k] = v
+                    changed = True
         return is_new, changed, info
 
     def _origin_key(self, source: TransportKind | None, origin: Any) -> Any:
@@ -649,13 +666,42 @@ class Hub:
         if self._set_avail(rec, source, bool(online), origin=origin) and self._device_listeners:
             self._emit_device(rec.info, False)
 
+    def _on_event(self, ev: Any) -> None:
+        did = getattr(ev, "did", None)
+        if not did:
+            return
+        if getattr(ev, "siid", None) != S400_EVENT_SIID or getattr(ev, "eiid", None) != S400_EVENT_EIID:
+            return
+        rec = self._devices.get(did)
+        if rec is None or not is_s400_model(rec.info.model):
+            return
+        raw = extract_s400_event_raw(getattr(ev, "args", None))
+        decoded = decode_s400_packed(raw)
+        if not decoded:
+            return
+        ts = getattr(ev, "ts", None)
+        eff_ts = time.monotonic() if ts is None else float(ts)
+        source = getattr(ev, "source", None)
+        origin = getattr(ev, "origin", None)
+        for piid, val in decoded.items():
+            pv = PropValue(
+                key=PropKey(did, S400_VIRTUAL_SIID, piid),
+                value=val,
+                code=0,
+                ts=eff_ts,
+                source=source,
+                origin=origin,
+            )
+            if not self._unsubs:
+                self._store(pv)
+            self.bus.publish(topics.PROP, pv)
+
     def _on_prop(self, pv: Any) -> None:
         if type(pv) is not PropValue and not isinstance(pv, PropValue):
             return
         if pv.code != 0:
             return
         key = pv.key
-        self._unconfirmed_writes.pop(key, None)
         if self._bridging and key in self._bridging:
             self._store(pv)
             return
@@ -714,6 +760,8 @@ class Hub:
             did_values[did] = {sp_key: pv}
         else:
             dmap[sp_key] = pv
+        if self._unconfirmed_writes:
+            self._unconfirmed_writes.pop(key, None)
 
     def _virtual_target(self, spec: DeviceSpec, vpiid: int) -> tuple[int, int, Any] | None:
         sid = id(spec)
@@ -892,7 +940,12 @@ class Hub:
         if task is None:
             task = asyncio.ensure_future(self._resolve_spec(did))
             tasks[did] = task
-            task.add_done_callback(lambda _t, d=did: tasks.pop(d, None))
+
+            def _cleanup(t: asyncio.Future[DeviceSpec | None], d: str = did) -> None:
+                if tasks.get(d) is t:
+                    tasks.pop(d, None)
+
+            task.add_done_callback(_cleanup)
         return await asyncio.shield(task)
 
     async def _resolve_spec(self, did: str) -> DeviceSpec | None:

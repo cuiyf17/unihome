@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
-from unihome.platforms._lan_common import RO, climate_spec_doc, parse_prefixed_did, spec_prop
+from unihome.platforms._lan_common import RO, RW, climate_spec_doc, parse_prefixed_did, spec_prop
 
 from . import protocol as P
 
@@ -27,7 +27,7 @@ FAULT = (2, 4)
 FAN = (3, 1)
 SWING = (3, 2)
 ROOM = (4, 1)
-ALL_PROPS: tuple[tuple[int, int], ...] = (ON, MODE, TARGET, FAULT, FAN, ROOM)
+ALL_PROPS: tuple[tuple[int, int], ...] = (ON, MODE, TARGET, FAULT, FAN, SWING, ROOM)
 WRITABLE: dict[tuple[int, int], int] = {
     ON: P.FN_POWER,
     MODE: P.FN_MODE,
@@ -72,6 +72,18 @@ SPEC_DOC: dict[str, Any] = climate_spec_doc(
             RO,
             "zhonghong-vrf",
             description="Device Fault",
+            **{"value-range": [0, 255, 1]},
+        ),
+    ),
+    extra_fan_props=(
+        spec_prop(
+            2,
+            "swing",
+            "00000018",
+            "uint8",
+            RW,
+            "zhonghong-vrf",
+            description="Swing Mode",
             **{"value-range": [0, 255, 1]},
         ),
     ),
@@ -177,6 +189,7 @@ def status_values(st: P.UnitStatus) -> dict[tuple[int, int], Any]:
         TARGET: st.target if st.target else None,
         FAULT: st.error,
         FAN: st.fan if st.fan in _FAN_TEXT else None,
+        SWING: st.swing,
         ROOM: _room_temp(st.room),
     }
 

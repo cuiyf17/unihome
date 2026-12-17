@@ -7,11 +7,12 @@ import json
 import secrets
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import aiohttp
 
 from .protocol import (
+    MAX_PROFILE_UPLOAD_BYTES,
     HomeConnectAuthError,
     HomeConnectProtocolError,
     _profile_record_from_json,
@@ -95,6 +96,16 @@ def decode_jwt_sub(token: str) -> str:
     return sub
 
 
+async def _read_json_mapping(resp: aiohttp.ClientResponse, label: str) -> Mapping[str, Any]:
+    try:
+        doc = await resp.json(content_type=None)
+    except (aiohttp.ContentTypeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise HomeConnectProtocolError(f"{label} returned invalid JSON: {exc}") from exc
+    if not isinstance(doc, Mapping):
+        raise HomeConnectProtocolError(f"{label} returned non-object JSON")
+    return doc
+
+
 async def _fetch_appliance_xml_features(
     session: aiohttp.ClientSession,
     asset_base: str,
@@ -102,7 +113,7 @@ async def _fetch_appliance_xml_features(
     headers: Mapping[str, str],
 ) -> dict[str, Any]:
     """Fetch per-appliance IDDF XML archive and return parsed feature table (or ``{}``)."""
-    url = f"{asset_base}/api/iddf/v1/iddf/{ha_id}"
+    url = f"{asset_base}/api/iddf/v1/iddf/{quote(ha_id, safe='')}"
     try:
         async with session.get(url, headers=headers) as resp:
             if resp.status != 200:
@@ -110,20 +121,26 @@ async def _fetch_appliance_xml_features(
             zip_bytes = await resp.read()
     except Exception:
         return {}
+    if not zip_bytes or len(zip_bytes) > MAX_PROFILE_UPLOAD_BYTES:
+        return {}
     try:
-        # Synthesize dummy JSON metadata inside a tiny zip only if needed; reuse xml extraction.
         import io
         import zipfile
         from .protocol import parse_feature_and_description_xml
 
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            total_uncomp = 0
             fxml = ""
             dxml = ""
-            for name in zf.namelist():
+            for info in zf.infolist():
+                total_uncomp += info.file_size
+                if total_uncomp > MAX_PROFILE_UPLOAD_BYTES * 4:
+                    return {}
+                name = info.filename
                 if name.endswith("_FeatureMapping.xml"):
-                    fxml = zf.read(name).decode("utf-8", errors="replace")
+                    fxml = zf.read(info).decode("utf-8", errors="replace")
                 elif name.endswith("_DeviceDescription.xml"):
-                    dxml = zf.read(name).decode("utf-8", errors="replace")
+                    dxml = zf.read(info).decode("utf-8", errors="replace")
         if fxml and dxml:
             return parse_feature_and_description_xml(fxml, dxml).get("features", {})
     except Exception:
@@ -163,7 +180,7 @@ async def async_fetch_cloud_profiles(
                 raise HomeConnectAuthError(f"OAuth token exchange rejected (HTTP {resp.status})")
             if resp.status != 200:
                 raise HomeConnectProtocolError(f"OAuth token exchange HTTP {resp.status}")
-            tok = await resp.json()
+            tok = await _read_json_mapping(resp, "OAuth token exchange")
 
         access_token = str(tok.get("access_token") or "").strip()
         if not access_token:
@@ -172,14 +189,14 @@ async def async_fetch_cloud_profiles(
         headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
 
         async with session.get(
-            f"{asset_base}/api/account/v2/accounts/{hc_id}/paired-appliances",
+            f"{asset_base}/api/account/v2/accounts/{quote(hc_id, safe='')}/paired-appliances",
             headers=headers,
         ) as resp:
             if resp.status == 401:
                 raise HomeConnectAuthError(f"Wrong Home Connect region ({reg})")
             if resp.status != 200:
                 raise HomeConnectProtocolError(f"paired-appliances HTTP {resp.status}")
-            app_doc = await resp.json()
+            app_doc = await _read_json_mapping(resp, "paired-appliances")
 
         appliances = [
             a for a in (app_doc.get("appliances") or ())
@@ -194,12 +211,12 @@ async def async_fetch_cloud_profiles(
             if not ha_id:
                 continue
             async with session.get(
-                f"{asset_base}/api/appliance/v2/appliances/{ha_id}/encryption-information",
+                f"{asset_base}/api/appliance/v2/appliances/{quote(ha_id, safe='')}/encryption-information",
                 headers=headers,
             ) as enc_resp:
                 if enc_resp.status != 200:
                     continue
-                enc_doc = await enc_resp.json()
+                enc_doc = await _read_json_mapping(enc_resp, "encryption-information")
             tls_info = enc_doc.get("tls") if isinstance(enc_doc.get("tls"), Mapping) else {}
             aes_info = enc_doc.get("aes") if isinstance(enc_doc.get("aes"), Mapping) else {}
             key = str(tls_info.get("key") or aes_info.get("key") or "").strip()

@@ -177,7 +177,7 @@ class YeelightLanClient:
                     await self._dispatch_props(msg["params"])
         except asyncio.CancelledError:
             raise
-        except (OSError, EOFError, ValueError) as exc:
+        except (OSError, EOFError, ValueError, OverflowError, asyncio.LimitOverrunError) as exc:
             _LOG.debug("yeelight reader stopped: %s", exc)
             notify = not self._closing
         finally:
@@ -191,33 +191,35 @@ class YeelightLanClient:
     async def call(self, method: str, params: Sequence[Any] = ()) -> Any:
         """Send one JSON-RPC request over the persistent socket and await its response."""
         await self.connect()
-        writer = self._writer
-        if writer is None:
-            raise ConnectionError("yeelight TCP writer unavailable")
-
         cmd_id = self._next_id
         self._next_id = (cmd_id % 0x7FFFFFFF) + 1
-        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self._pending[cmd_id] = fut
         frame = P.encode_command(cmd_id, method, params)
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        writer: asyncio.StreamWriter | None = None
 
         try:
             async with self._write_lock:
+                writer = self._writer
+                if writer is None or writer.is_closing() or not self.connected:
+                    raise ConnectionError("yeelight TCP writer unavailable")
+                self._pending[cmd_id] = fut
                 writer.write(frame)
                 await asyncio.wait_for(writer.drain(), timeout=self.cfg.timeout)
             return await asyncio.wait_for(fut, timeout=self.cfg.timeout)
         except (TimeoutError, OSError):
             self._pending.pop(cmd_id, None)
-            async with self._connect_lock:
-                task = self._reader_task
-                self._reader_task = None
-                if task is not None and not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await task
-                await self._cleanup_connection(notify_disconnect=not self._closing)
+            if writer is not None:
+                async with self._connect_lock:
+                    if self._writer is writer:
+                        task = self._reader_task
+                        self._reader_task = None
+                        if task is not None and not task.done():
+                            task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await task
+                        await self._cleanup_connection(notify_disconnect=not self._closing)
             raise
-        except Exception:
+        except BaseException:
             self._pending.pop(cmd_id, None)
             raise
 

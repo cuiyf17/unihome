@@ -17,6 +17,7 @@ from unihome.platforms._lan_common import (
     mdns_browse_ptr,
     norm_mac_colon,
     norm_mac_compact,
+    opt_int,
     parse_mdns_service_packet,
 )
 
@@ -82,10 +83,10 @@ def parse_shelly_info(doc: Mapping[str, Any]) -> dict[str, Any]:
     raw_gen = doc.get("gen")
     gen = 0
     if raw_gen is not None:
-        try:
-            gen = int(raw_gen)
-        except (TypeError, ValueError) as exc:
-            raise ShellyProtocolError(f"invalid Shelly gen field: {raw_gen!r}") from exc
+        parsed_gen = opt_int(raw_gen, allow_bool=False)
+        if parsed_gen is None:
+            raise ShellyProtocolError(f"invalid Shelly gen field: {raw_gen!r}")
+        gen = parsed_gen
 
     if gen >= 2:
         device_id = str(doc.get("id") or "").strip()
@@ -116,6 +117,15 @@ def parse_shelly_info(doc: Mapping[str, Any]) -> dict[str, Any]:
         auth_en = bool(doc.get("auth"))
         profile = str(doc.get("mode") or "").strip().lower()
 
+    raw_outputs = doc.get("num_outputs")
+    if raw_outputs is None or raw_outputs == "":
+        num_outputs = 1
+    else:
+        parsed_outputs = opt_int(raw_outputs, allow_bool=False)
+        if parsed_outputs is None:
+            raise ShellyProtocolError(f"invalid Shelly num_outputs field: {raw_outputs!r}")
+        num_outputs = parsed_outputs or 1
+
     kind = infer_shelly_kind(model=model, app=app, profile=profile)
     return {
         "gen": gen,
@@ -129,7 +139,7 @@ def parse_shelly_info(doc: Mapping[str, Any]) -> dict[str, Any]:
         "auth_en": auth_en,
         "profile": profile,
         "kind": kind,
-        "num_outputs": int(doc.get("num_outputs") or 1),
+        "num_outputs": num_outputs,
     }
 
 

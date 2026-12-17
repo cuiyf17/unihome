@@ -16,6 +16,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -50,6 +51,54 @@ def _hint_miot_type(model: str | None) -> str | None:
         if isinstance(mt, str) and mt.strip():
             return mt.strip()
     return None
+
+
+async def _async_hint_miot_type(model: str | None) -> str | None:
+    """Resolve ``miot_type`` override without blocking the event loop on uncached JSON reads."""
+    if not model:
+        return None
+    try:
+        from unihome.core.customizes import store as _store_mod
+    except Exception:
+        return None
+    if _store_mod._shipped_cached.cache_info().currsize > 0 or _store_mod._use_rodata():
+        return _hint_miot_type(model)
+    return await asyncio.to_thread(_hint_miot_type, model)
+
+
+def _user_hint_miot_type(model: str | None) -> str | None:
+    """Return user-configured ``miot_type`` override (excluding shipped defaults)."""
+    if not model:
+        return None
+    with contextlib.suppress(Exception):
+        from unihome.core.customizes import store as _store_mod
+
+        user = _store_mod.get_user_customizes()
+        if not user:
+            return None
+        from unihome.core.customizes.hints import device_hints
+
+        mt = getattr(device_hints(None, str(model), _store_mod.Customizes().with_user(user)), "miot_type", None)
+        if isinstance(mt, str) and mt.strip():
+            return mt.strip()
+    return None
+
+
+def _patches_equal(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    if hasattr(a, "patches") and hasattr(b, "patches"):
+        return (
+            a.patches == b.patches
+            and getattr(a, "_rodata_shipped", False) == getattr(b, "_rodata_shipped", False)
+            and getattr(a, "errors", None) == getattr(b, "errors", None)
+        )
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
 
 
 class SpecError(Exception):
@@ -512,28 +561,33 @@ def normalize_spec_descriptions(spec: DeviceSpec) -> DeviceSpec:
 _MAX_CENTIWATT_HINTS = 2048
 _CENTIWATT_COMMENT_TOKENS = ("0.01w", "0.01 w", "100倍", "0.01倍", "centiwatt")
 _PROP_CENTIWATT_HINTS: dict[tuple[str, int, int], bool] = {}
+_POOL_LOCK = threading.Lock()
 
 
 def is_centiwatt_comment_prop(dev_urn: str, siid: int, piid: int) -> bool:
     """Return True if ``(dev_urn, siid, piid)`` had a centiwatt ``comment`` hint when parsed."""
-    if not _PROP_CENTIWATT_HINTS:
-        return False
-    return bool(_PROP_CENTIWATT_HINTS.get((dev_urn, siid, piid), False))
+    with _POOL_LOCK:
+        if not _PROP_CENTIWATT_HINTS:
+            return False
+        return bool(_PROP_CENTIWATT_HINTS.get((dev_urn, siid, piid), False))
 
 
 def _record_centiwatt_hint(dev_urn_raw: str, siid: int, piid: int, comment: Any) -> None:
     if not comment or not isinstance(comment, str):
-        if _PROP_CENTIWATT_HINTS:
-            _PROP_CENTIWATT_HINTS.pop((dev_urn_raw, siid, piid), None)
+        with _POOL_LOCK:
+            if _PROP_CENTIWATT_HINTS:
+                _PROP_CENTIWATT_HINTS.pop((dev_urn_raw, siid, piid), None)
         return
     low = comment.lower()
-    if any(tok in low for tok in _CENTIWATT_COMMENT_TOKENS):
-        key = (dev_urn_raw, siid, piid)
-        if key not in _PROP_CENTIWATT_HINTS and len(_PROP_CENTIWATT_HINTS) >= _MAX_CENTIWATT_HINTS:
-            _PROP_CENTIWATT_HINTS.pop(next(iter(_PROP_CENTIWATT_HINTS)), None)
-        _PROP_CENTIWATT_HINTS[key] = True
-    elif _PROP_CENTIWATT_HINTS:
-        _PROP_CENTIWATT_HINTS.pop((dev_urn_raw, siid, piid), None)
+    is_cw = any(tok in low for tok in _CENTIWATT_COMMENT_TOKENS)
+    with _POOL_LOCK:
+        if is_cw:
+            key = (dev_urn_raw, siid, piid)
+            if key not in _PROP_CENTIWATT_HINTS and len(_PROP_CENTIWATT_HINTS) >= _MAX_CENTIWATT_HINTS:
+                _PROP_CENTIWATT_HINTS.pop(next(iter(_PROP_CENTIWATT_HINTS)), None)
+            _PROP_CENTIWATT_HINTS[key] = True
+        elif _PROP_CENTIWATT_HINTS:
+            _PROP_CENTIWATT_HINTS.pop((dev_urn_raw, siid, piid), None)
 
 
 def _parse_property(siid: int, sname: str, d: dict[str, Any], *, dev_urn_raw: str = "") -> SpecProperty:
@@ -553,12 +607,13 @@ def _parse_property(siid: int, sname: str, d: dict[str, Any], *, dev_urn_raw: st
         if lo > hi:
             lo, hi = hi, lo
         vr_key = (lo, hi, step)
-        rng = _VALUE_RANGE_POOL.get(vr_key)
-        if rng is None:
-            rng = ValueRange(lo, hi, step)
-            if len(_VALUE_RANGE_POOL) >= _MAX_VALUE_RANGE_POOL:
-                _VALUE_RANGE_POOL.pop(next(iter(_VALUE_RANGE_POOL)), None)
-            _VALUE_RANGE_POOL[vr_key] = rng
+        with _POOL_LOCK:
+            rng = _VALUE_RANGE_POOL.get(vr_key)
+            if rng is None:
+                rng = ValueRange(lo, hi, step)
+                if len(_VALUE_RANGE_POOL) >= _MAX_VALUE_RANGE_POOL:
+                    _VALUE_RANGE_POOL.pop(next(iter(_VALUE_RANGE_POOL)), None)
+                _VALUE_RANGE_POOL[vr_key] = rng
     raw_vl = _seq(d.get("value-list"), "value-list")
     vl = (
         tuple(
@@ -588,12 +643,13 @@ def _parse_property(siid: int, sname: str, d: dict[str, Any], *, dev_urn_raw: st
     raw_access = _seq(d.get("access"), "access")
     if raw_access:
         access_tup = tuple(sys.intern(a) if type(a) is str else str(a) for a in raw_access)
-        access = _ACCESS_POOL.get(access_tup)
-        if access is None:
-            if len(_ACCESS_POOL) >= _MAX_ACCESS_POOL:
-                _ACCESS_POOL.pop(next(iter(_ACCESS_POOL)), None)
-            _ACCESS_POOL[access_tup] = access_tup
-            access = access_tup
+        with _POOL_LOCK:
+            access = _ACCESS_POOL.get(access_tup)
+            if access is None:
+                if len(_ACCESS_POOL) >= _MAX_ACCESS_POOL:
+                    _ACCESS_POOL.pop(next(iter(_ACCESS_POOL)), None)
+                _ACCESS_POOL[access_tup] = access_tup
+                access = access_tup
     else:
         access = ()
     raw_transform = d.get("x-unihome-transform")
@@ -712,6 +768,7 @@ class SpecLoader:
 
     __slots__ = (
         "_dir",
+        "_direct_specs",
         "_fetcher",
         "_generation",
         "_has_disk_index",
@@ -720,12 +777,14 @@ class SpecLoader:
         "_index_lock",
         "_index_ttl",
         "_inflight",
+        "_inline_docs",
         "_loop",
         "_model_urn",
         "_specs",
         "_stale_index_doc",
         "_trans",
         "_trans_failed",
+        "_trans_gen",
         "_trans_inflight",
         "_trans_picked",
         "__dict__",
@@ -754,6 +813,8 @@ class SpecLoader:
             self._dir = None
         self._index_ttl = index_ttl
         self._specs: dict[str, DeviceSpec] = {}
+        self._inline_docs: dict[str, tuple[dict[str, Any], str | None]] = {}
+        self._direct_specs: dict[str, DeviceSpec] = {}
         self._inflight: dict[str, asyncio.Future[DeviceSpec]] = {}
         self._model_urn: dict[str, str] = {}
         self._index_loaded_at: float | None = None
@@ -764,6 +825,7 @@ class SpecLoader:
         self._trans: dict[str, Mapping[str, dict[str, str]]] = {}     # urn -> raw {lang: {tag: text}}
         self._trans_picked: dict[tuple[str, tuple[str, ...]], tuple[int, dict[str, str]]] = {}
         self._trans_failed: dict[str, float] = {}
+        self._trans_gen: dict[str, int] = {}
         self._trans_inflight: dict[str, asyncio.Future[dict[str, dict[str, str]]]] = {}
         self._generation = 0
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -772,11 +834,15 @@ class SpecLoader:
 
     def add(self, doc_or_spec: dict[str, Any] | DeviceSpec, model: str | None = None) -> DeviceSpec:
         """Register a spec directly (tests, bundled specs)."""
-        spec = (
-            normalize_spec_descriptions(doc_or_spec)
-            if isinstance(doc_or_spec, DeviceSpec)
-            else self._parse(doc_or_spec, model=model)
-        )
+        if isinstance(doc_or_spec, DeviceSpec):
+            spec = normalize_spec_descriptions(doc_or_spec)
+            self._direct_specs[spec.type] = spec
+            self._inline_docs.pop(spec.type, None)
+        else:
+            raw_doc = dict(doc_or_spec)
+            spec = self._parse(raw_doc, model=model)
+            self._inline_docs[spec.type] = (raw_doc, model)
+            self._direct_specs.pop(spec.type, None)
         self._specs[spec.type] = spec
         if model:
             self._model_urn[model] = spec.type
@@ -786,10 +852,11 @@ class SpecLoader:
         """Register a synthesized spec document for ``urn`` (idempotent if already cached)."""
         spec = self._specs.get(urn)
         if spec is None:
-            if not doc.get("type"):
-                doc = {**doc, "type": urn}
-            spec = self._parse(doc, urn=urn, model=model)
+            raw_doc = dict(doc) if doc.get("type") else {**doc, "type": urn}
+            spec = self._parse(raw_doc, urn=urn, model=model)
             self._specs[urn] = spec
+            self._inline_docs[urn] = (raw_doc, model)
+            self._direct_specs.pop(urn, None)
         if model:
             self._model_urn.setdefault(model, urn)
         return spec
@@ -803,8 +870,8 @@ class SpecLoader:
     ) -> DeviceSpec:
         if isinstance(doc, dict) and not str(doc.get("type") or "").strip():
             m = _extract_model(doc, model)
-            known_urn = self._model_urn.get(m) if m else None
-            resolved = _resolve_doc_urn(doc, urn=urn or known_urn, model=m or None)
+            resolved_hint = urn or (self._model_urn.get(m) if m else None)
+            resolved = _resolve_doc_urn(doc, urn=resolved_hint, model=m or None)
             if resolved:
                 doc = {**doc, "type": resolved}
         if self.patches is not None:
@@ -817,10 +884,20 @@ class SpecLoader:
     def set_patches(self, patches: Any) -> None:
         """New patch data (start, "refresh spec"); parsed instances are dropped so the next
         ``get`` re-parses them from the disk cache with the new patches."""
+        if _patches_equal(self.patches, patches):
+            self.patches = patches
+            return
         self.patches = patches
         self._generation += 1
         self._specs.clear()
         self._inflight.clear()
+        for urn, spec in self._direct_specs.items():
+            self._specs[urn] = spec
+        for urn, (raw_doc, model) in self._inline_docs.items():
+            try:
+                self._specs[urn] = self._parse(raw_doc, urn=urn, model=model)
+            except Exception:
+                _LOG.warning("re-parsing inline spec %s failed", urn, exc_info=True)
 
     def cached(self, urn: str) -> DeviceSpec | None:
         return self._specs.get(urn)
@@ -856,15 +933,18 @@ class SpecLoader:
         return await asyncio.shield(task)
 
     async def urn_for_model(self, model: str) -> str:
+        override_urn = await _async_hint_miot_type(model)
+        if override_urn:
+            if self._loop is None:
+                self._loop = asyncio.get_running_loop()
+            self._model_urn[model] = override_urn
+            return override_urn
+        return await self._urn_for_model_base(model)
+
+    async def _urn_for_model_base(self, model: str) -> str:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         urn = self._model_urn.get(model)
-        if urn and urn in self._specs:
-            return urn
-        override_urn = _hint_miot_type(model)
-        if override_urn:
-            self._model_urn[model] = override_urn
-            return override_urn
         if urn:
             return urn
 
@@ -874,7 +954,7 @@ class SpecLoader:
             async with self._index_lock:
                 if self._index_loaded_at is None and not self._index_disk_checked:
                     self._index_disk_checked = True
-                    cached = _index_doc(await asyncio.to_thread(_read_json, self._dir / "index.json"))
+                    cached = await asyncio.to_thread(_read_index_cached, self._dir / "index.json")
                     if cached is not None:
                         self._has_disk_index = True
                         if time.time() - cached["fetched_at"] < self._index_ttl:
@@ -906,14 +986,61 @@ class SpecLoader:
         return urn
 
     async def get_by_model(self, model: str) -> DeviceSpec:
+        override_urn = await _async_hint_miot_type(model)
+        if override_urn:
+            is_user = _user_hint_miot_type(model) == override_urn
+            if not is_user:
+                cached_urn = self._model_urn.get(model)
+                if cached_urn and cached_urn in self._specs:
+                    return self._specs[cached_urn]
+            try:
+                spec = await self.get(override_urn)
+                self._model_urn[model] = override_urn
+                return spec
+            except SpecError:
+                if is_user:
+                    raise
+        return await self._get_by_model_base(model)
+
+    async def _get_by_model_base(self, model: str) -> DeviceSpec:
         urn = self._model_urn.get(model)
         if urn is not None:
             spec = self._specs.get(urn)
             if spec is not None:
                 return spec
-        return await self.get(await self.urn_for_model(model))
+        return await self.get(await self._urn_for_model_base(model))
 
     async def resolve(self, urn: str | None, model: str | None) -> DeviceSpec:
+        override_urn = await _async_hint_miot_type(model)
+        if override_urn:
+            is_user = bool(model and _user_hint_miot_type(model) == override_urn)
+            if is_user:
+                assert model is not None
+                self._model_urn[model] = override_urn
+                spec = self._specs.get(override_urn)
+                if spec is not None:
+                    return spec
+                try:
+                    return await self.get(override_urn)
+                except SpecError:
+                    pass
+            else:
+                if urn:
+                    spec = self._specs.get(urn)
+                    if spec is not None:
+                        return spec
+                spec = self._specs.get(override_urn)
+                if spec is not None:
+                    if model:
+                        self._model_urn[model] = override_urn
+                    return spec
+                try:
+                    spec = await self.get(override_urn)
+                    if model:
+                        self._model_urn[model] = override_urn
+                    return spec
+                except SpecError:
+                    pass
         if urn:
             spec = self._specs.get(urn)
             if spec is not None:
@@ -924,14 +1051,10 @@ class SpecLoader:
                 spec = self._specs.get(cached_urn)
                 if spec is not None:
                     return spec
-        target_urn = _hint_miot_type(model) or urn
-        if target_urn:
-            spec = self._specs.get(target_urn)
-            if spec is not None:
-                return spec
-            return await self.get(target_urn)
+        if urn:
+            return await self.get(urn)
         if model:
-            return await self.get_by_model(model)
+            return await self._get_by_model_base(model)
         raise SpecError("need urn or model")
 
     # -- translations
@@ -999,9 +1122,13 @@ class SpecLoader:
             del self._trans_failed[u_old]
 
     async def _load_translations(self, urn: str) -> Mapping[str, dict[str, str]]:
+        gen = self._generation
+        tgen = self._trans_gen.get(urn, 0)
         path = self._lang_path(urn)
         if path is not None:
             doc = await asyncio.to_thread(_read_json, path)
+            if self._generation != gen or self._trans_gen.get(urn, 0) != tgen:
+                return MappingProxyType({})
             if isinstance(doc, dict):
                 cleaned = MappingProxyType(_clean_translations(doc))
                 self._trans[urn] = cleaned
@@ -1015,6 +1142,8 @@ class SpecLoader:
         try:
             data = await fetch(urn)
         except Exception as e:
+            if self._generation != gen or self._trans_gen.get(urn, 0) != tgen:
+                return MappingProxyType({})
             now = time.time()
             self._trans_failed[urn] = now
             if len(self._trans_failed) > 1024:
@@ -1024,6 +1153,8 @@ class SpecLoader:
                     for u_old, _ in sorted(self._trans_failed.items(), key=lambda kv: kv[1])[:drop_n]:
                         del self._trans_failed[u_old]
             _LOG.info("spec translations for %s not fetched: %s", urn, type(e).__name__)
+            return MappingProxyType({})
+        if self._generation != gen or self._trans_gen.get(urn, 0) != tgen:
             return MappingProxyType({})
         cleaned_data = _clean_translations(data)
         proxy = MappingProxyType(cleaned_data)
@@ -1089,10 +1220,15 @@ class SpecLoader:
         ``get`` / ``translations`` fetches them again."""
         self._generation += 1
         self._specs.pop(urn, None)
+        self._inline_docs.pop(urn, None)
+        self._direct_specs.pop(urn, None)
         self._inflight.pop(urn, None)
+        for m in [m for m, u in self._model_urn.items() if u == urn]:
+            del self._model_urn[m]
         self._trans.pop(urn, None)
         self._drop_trans_picked(urn)
         self._trans_failed.pop(urn, None)
+        self._trans_gen.pop(urn, None)
         self._trans_inflight.pop(urn, None)
         for path in (self._instance_path(urn), self._lang_path(urn)):
             if path is not None:
@@ -1102,6 +1238,7 @@ class SpecLoader:
         """Re-fetch one instance. The old copy stays when the fetch fails."""
         if self._fetcher is None:
             raise SpecError("no spec fetcher")
+        gen = self._generation
         try:
             doc = await self._fetcher.fetch_instance(urn)
         except SpecError:
@@ -1109,12 +1246,20 @@ class SpecLoader:
         except Exception as e:
             raise SpecError(f"fetch {urn!r} failed: {e}") from e
         spec = await asyncio.to_thread(self._parse, doc, urn=urn)
+        if self._generation != gen:
+            return spec
         path = self._instance_path(urn)
         if path is not None:
             old_doc = await asyncio.to_thread(_read_json, path)
+            if self._generation != gen:
+                return spec
             if old_doc != doc:
                 await asyncio.to_thread(_write_json, path, doc)
+        if self._generation != gen:
+            return spec
         self._specs[urn] = spec
+        self._trans_gen[urn] = self._trans_gen.get(urn, 0) + 1
+        self._trans_inflight.pop(urn, None)
         self._trans.pop(urn, None)
         self._drop_trans_picked(urn)
         self._trans_failed.pop(urn, None)
@@ -1129,6 +1274,7 @@ class SpecLoader:
     # -- internals
 
     async def _load(self, urn: str) -> DeviceSpec:
+        gen = self._generation
         path = self._instance_path(urn)
         if path is not None:
             doc = await asyncio.to_thread(_read_json, path)
@@ -1146,7 +1292,7 @@ class SpecLoader:
         except Exception as e:
             raise SpecError(f"fetch {urn!r} failed: {e}") from e
         spec = await asyncio.to_thread(self._parse, doc, urn=urn)
-        if path is not None:
+        if path is not None and self._generation == gen:
             await asyncio.to_thread(_write_json, path, doc)
         return spec
 
@@ -1163,7 +1309,7 @@ class SpecLoader:
             self._stale_index_doc = None
             if cached is None and index_path is not None and not self._index_disk_checked:
                 self._index_disk_checked = True
-                cached = _index_doc(await asyncio.to_thread(_read_json, index_path))
+                cached = await asyncio.to_thread(_read_index_cached, index_path)
                 if cached is not None:
                     self._has_disk_index = True
             elif index_path is not None:
@@ -1193,15 +1339,16 @@ class SpecLoader:
                             and cached["models"] == best_models
                         )
                         if same_models and await asyncio.to_thread(index_path.is_file):
+                            raw_fetched_at = cached.get("_raw_fetched_at", cached["fetched_at"]) if cached else 0.0
                             try:
-                                await asyncio.to_thread(os.utime, index_path, (now, now))
+                                await asyncio.to_thread(_touch_index_meta, index_path, now, float(raw_fetched_at))
                             except OSError:
                                 await asyncio.to_thread(
-                                    _write_json, index_path, {"fetched_at": now, "models": best_models}
+                                    _write_index_file, index_path, {"fetched_at": now, "models": best_models}
                                 )
                         else:
                             await asyncio.to_thread(
-                                _write_json, index_path, {"fetched_at": now, "models": best_models}
+                                _write_index_file, index_path, {"fetched_at": now, "models": best_models}
                             )
                         self._has_disk_index = True
                     return
@@ -1313,6 +1460,48 @@ def _write_json(path: Path, doc: Any) -> None:
         fsync=False,
         separators=(",", ":"),
     )
+
+
+def _read_index_cached(index_path: Path) -> dict[str, Any] | None:
+    cached = _index_doc(_read_json(index_path))
+    if cached is None:
+        return None
+    meta_path = index_path.with_name("index.meta.json")
+    meta = _read_json(meta_path) if meta_path.is_file() else None
+    if isinstance(meta, dict):
+        with contextlib.suppress(OSError):
+            st = index_path.stat()
+            eff = meta.get("fetched_at")
+            if (
+                isinstance(eff, (int, float))
+                and not isinstance(eff, bool)
+                and math.isfinite(eff)
+                and meta.get("json_fetched_at") == cached["fetched_at"]
+                and meta.get("mtime_ns") == st.st_mtime_ns
+                and meta.get("size") == st.st_size
+            ):
+                cached["_raw_fetched_at"] = cached["fetched_at"]
+                cached["fetched_at"] = float(eff)
+    return cached
+
+
+def _touch_index_meta(index_path: Path, now: float, raw_fetched_at: float) -> None:
+    os.utime(index_path, (now, now))
+    st = index_path.stat()
+    _write_json(
+        index_path.with_name("index.meta.json"),
+        {
+            "fetched_at": now,
+            "json_fetched_at": raw_fetched_at,
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+        },
+    )
+
+
+def _write_index_file(index_path: Path, doc: dict[str, Any]) -> None:
+    _write_json(index_path, doc)
+    _unlink(index_path.with_name("index.meta.json"))
 
 
 class HttpSpecFetcher:

@@ -19,6 +19,18 @@ DEFAULT_MATTERBRIDGE_URL = "http://127.0.0.1:8283"
 _SENSITIVE_FIELDS = frozenset({"auth_token", "token", "password", "secret", "passcode", "pin"})
 
 
+def _redact_sensitive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _redact_sensitive(v)
+            for k, v in obj.items()
+            if str(k).lower() not in _SENSITIVE_FIELDS
+        }
+    if isinstance(obj, list):
+        return [_redact_sensitive(item) for item in obj]
+    return obj
+
+
 class MatterBridgeClientError(RuntimeError):
     """Raised when a bridge API request fails or returns invalid data."""
 
@@ -121,7 +133,7 @@ def _normalize_bridge_record(raw: dict[str, Any], backend: str) -> dict[str, Any
             "qr_svg": qr_svg,
         },
         "filter": raw.get("filter") if isinstance(raw.get("filter"), dict) else {},
-        "raw": {k: v for k, v in raw.items() if str(k).lower() not in _SENSITIVE_FIELDS},
+        "raw": _redact_sensitive(raw),
     }
 
 
@@ -183,6 +195,17 @@ class MatterBridgeClient:
 
     async def __aexit__(self, *_exc: Any) -> None:
         await self.close()
+
+    def __del__(self) -> None:
+        sess = getattr(self, "_owned_session", None)
+        if sess is not None and not getattr(sess, "closed", False):
+            import warnings
+
+            warnings.warn(
+                "MatterBridgeClient had an unclosed aiohttp.ClientSession; use 'async with' or call 'await client.close()'",
+                ResourceWarning,
+                stacklevel=2,
+            )
 
     def _headers(self, *, has_body: bool = False) -> dict[str, str]:
         hdrs: dict[str, str] = {"Accept": "application/json"}

@@ -1160,6 +1160,9 @@ class HaierUssSession:
     def start(self) -> None:
         """Start background uSS v2 session supervisor without blocking."""
         self._stopped = False
+        self._last_error = None
+        if not self._attrs:
+            self._ready_ev.clear()
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._supervisor(), name=f"haier_uss:{self.host}")
 
@@ -1169,7 +1172,10 @@ class HaierUssSession:
         tasks = [t for t in (self._ka_task, self._task) if t is not None and not t.done()]
         for task in tasks:
             task.cancel()
-        self._fail_waiters(HaierProtocolError("haier uSS session closed"))
+        closed_err = HaierProtocolError("haier uSS session closed")
+        self._last_error = closed_err
+        self._fail_waiters(closed_err)
+        self._ready_ev.set()
         await self._close_writer()
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1188,12 +1194,16 @@ class HaierUssSession:
         """Wait for initial appliance status frame on this persistent session."""
         if self._attrs:
             return dict(self._attrs)
+        if self._stopped:
+            raise self._last_error or HaierProtocolError("haier uSS session closed")
         try:
             await asyncio.wait_for(self._ready_ev.wait(), timeout=max(0.1, float(timeout)))
         except TimeoutError as err:
             if self._last_error is not None:
                 raise self._last_error from err
             raise
+        if self._stopped and not self._attrs:
+            raise self._last_error or HaierProtocolError("haier uSS session closed")
         return dict(self._attrs)
 
     def _emit_state(self, up: bool, err: Exception | None) -> None:

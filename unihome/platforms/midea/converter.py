@@ -82,7 +82,7 @@ def _build_spec_doc_ac() -> dict[str, Any]:
         description="Midea Split/Cabinet Air Conditioner",
         modes=_AC_MODES,
         fans=_AC_FANS,
-        temp_min=12.0,
+        temp_min=13.0,
         temp_max=43.0,
         temp_step=0.5,
         extra_ac_props=(

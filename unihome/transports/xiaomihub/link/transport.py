@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import Iterable
 from typing import Any
@@ -138,7 +139,13 @@ class LinkedXiaomiHubTransport(Transport):
         return bool(fb and fb.has_pushed_key(did, siid, piid, max_age_s=max_age_s))
 
     async def start(self) -> None:
-        if self._tasks or not self.cfg.enabled:
+        if (
+            self._tasks
+            or self._unsub is not None
+            or self._fb_task is not None
+            or self._fallback is not None
+            or not self.cfg.enabled
+        ):
             return
         self._stopping = False
         self._state = "searching"
@@ -236,15 +243,20 @@ class LinkedXiaomiHubTransport(Transport):
     # ---- link session loop ---------------------------------------------
     def _endpoints(self) -> list[Endpoint]:
         lc = self.link_cfg
-        out = [Endpoint("unix", p) for p in lc.socket_paths if unix_socket_present(p)]
+        out = [
+            Endpoint("unix", p)
+            for p in lc.socket_paths
+            if len(p.encode("utf-8")) <= 103 and unix_socket_present(p)
+        ]
         hosts: list[str] = []
         if lc.tcp_port:
             if lc.tcp_loopback:
                 hosts.append("127.0.0.1")
-            if lc.host or self.cfg.host:
-                hosts.append(lc.host or self.cfg.host)
+            host_hint = (lc.host or self.cfg.host).strip("[]")
+            if host_hint:
+                hosts.append(host_hint)
             if lc.follow_mqtt_host and self._fallback is not None:
-                broker = (self._fallback.status().get("broker") or "").rpartition(":")[0]
+                broker = (self._fallback.status().get("broker") or "").rpartition(":")[0].strip("[]")
                 if broker:
                     hosts.append(broker)
         seen: set[str] = set()
@@ -616,6 +628,7 @@ class LinkedXiaomiHubTransport(Transport):
                         for r in readings:
                             if r.kind == "prop":
                                 ps, pp = r.spec_id
+                                self._cache_set(did, ps, pp, r.value, now)
                                 self.bus.publish(
                                     busmod.PROP,
                                     PropValue(
@@ -758,6 +771,9 @@ class LinkedXiaomiHubTransport(Transport):
         for i, (v, r) in enumerate(zip(vals, reals, strict=True)):
             val = v.value
             tv = type(val)
+            if tv is float and not math.isfinite(val):
+                out[i] = PropValue(v.key, val, P.ERR_INVALID, source=self.kind)
+                continue
             if not (
                 tv is bool
                 or tv is float

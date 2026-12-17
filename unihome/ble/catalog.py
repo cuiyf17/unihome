@@ -17,6 +17,7 @@ Lookup accepts the product id (``1371``, ``"1371"``) or the MIoT model
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
 from functools import lru_cache
@@ -178,11 +179,23 @@ def _rodata_ble_convs_map(model_key: str | int) -> dict[int, tuple[_cat.Conv, ..
     return {eid_k: tuple(v) for eid_k, v in idx.items()}
 
 
+def is_ble_catalog_ready() -> bool:
+    """Return True when BLE catalog lookups will not trigger synchronous gzip decompression."""
+    return _BLE_EID_TABLE is not None or _cat.is_loaded()
+
+
 def _ble_convs_map(model: str | int | None) -> dict[int, tuple[_cat.Conv, ...]] | None:
     if model is None or model == "":
         return None
     if _BLE_EID_TABLE is None and _cat._use_rodata():
         return _rodata_ble_convs_map(model)
+    if _BLE_EID_TABLE is None and not _cat.is_loaded():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            return None
     table = _ble_eid_table()
     hit = table.get(model)
     if hit is None and isinstance(model, str):
@@ -635,7 +648,7 @@ def entities_for(model: str | int | None, protocol: str = "") -> list[EntityDesc
         return ble_entities(model)
     if protocol == "mesh":
         return mesh_entities(model)
-    hit = _cat.load().lookup(model)
+    hit = _cat.lookup(model)
     if hit is None:
         return []
     kind = hit[1].kind

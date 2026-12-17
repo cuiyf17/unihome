@@ -28,7 +28,7 @@ _PROP_GET_CHUNK_CONCURRENCY = 4
 # MIoT spec profile suffix for BLE Mesh devices (e.g. :0000C801, :0000C802).
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
-_SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
+_SPLIT_DID_RE = re.compile(r"^(.+)\.s([0-9]{1,6})$")
 _PID_PROTOCOLS = {"6": "ble", "16": "mesh", "21": "mesh", "3": "zigbee", "0": "wifi"}
 _KEEP_CLOUD_EXTRA_KEYS = frozenset({
     "pid", "pdid", "uid", "owner", "fw_version", "split_names", "extra",
@@ -254,7 +254,12 @@ def fold_split_devices(devs: list[DeviceInfo]) -> list[DeviceInfo]:
             continue
         m = _SPLIT_DID_RE.match(d.did)
         if m:
-            parent_did, siid = m.group(1), int(m.group(2))
+            try:
+                siid = int(m.group(2))
+            except ValueError:
+                keep.append(d)
+                continue
+            parent_did = m.group(1)
             splits.setdefault(parent_did, {})[siid] = d.name
             continue
         keep.append(d)

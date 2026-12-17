@@ -418,14 +418,20 @@ class MeshStateStore:
                 used.update(range(dev.pri_address, min(0x8000, dev.pri_address + span)))
         return used
 
-    def ensure_rpl_isolation(self, *, extra_used: set[int] | None = None, persist: bool = True) -> int:
+    def ensure_rpl_isolation(
+        self,
+        *,
+        extra_used: set[int] | None = None,
+        persist: bool = True,
+        force_rotate: bool = False,
+    ) -> int:
         """Rotate controller address away from ``0x0001`` or colliding addresses onto ``0x7E88``."""
         with self._lock:
             if self._seq_corrupted or (self.path is not None and not self._loaded and os.path.lexists(self.path)):
                 return self.unicast_address
             used = self._used_unicast_locked(extra_used)
             cur = self.unicast_address
-            if cur != 1 and cur not in used and 1 <= cur <= 0x7FFF:
+            if not force_rotate and cur != 1 and cur not in used and 1 <= cur <= 0x7FFF:
                 return cur
             avoid = used | {cur, 1}
             if CONTROLLER_RPL_DEFAULT not in avoid:
@@ -450,9 +456,10 @@ class MeshStateStore:
             self._target_reserved_seq = 1
             self._seq_gen += 1
             self._seq_dirty = True
-            if persist:
-                self.save_seq(fsync=True)
-            return chosen
+            need_save = bool(persist)
+        if need_save:
+            self.save_seq(fsync=True)
+        return chosen
 
     def apply_startup_stride(self, stride: int = STARTUP_SEQ_STRIDE, *, persist: bool = True) -> int:
         """Advance SEQ by ``+stride`` at startup so unclean restarts never trigger node RPL drops."""
@@ -467,9 +474,10 @@ class MeshStateStore:
             self._target_reserved_seq = max(self._target_reserved_seq, bumped)
             self._seq_gen += 1
             self._seq_dirty = True
-            if persist:
-                self.save_seq(fsync=True)
-            return bumped
+            need_save = bool(persist)
+        if need_save:
+            self.save_seq(fsync=True)
+        return bumped
 
     def recover_corrupted_state(
         self,
@@ -540,8 +548,10 @@ class MeshStateStore:
             return self._reserved_seq if self.path is not None else 0xFFFFFF
         prev = self._save_task
         if prev is not None and not prev.done():
-            with contextlib.suppress(BaseException):
-                await prev
+            try:
+                await asyncio.shield(prev)
+            except Exception:
+                pass
         if self.has_reserved_seq(count):
             return self._reserved_seq
         return await asyncio.to_thread(self.reserve_seq, count, fsync=fsync)
@@ -573,16 +583,22 @@ class MeshStateStore:
                 self._target_reserved_seq = target if ctx_changed else max(self._target_reserved_seq, target)
                 self._seq_dirty = True
                 self._seq_paused = True
-                self._schedule_urgent_save()
-                raise MeshSeqUnavailableError(
+                err_msg = (
                     self._seq_write_error
                     or "mesh SEQ segment exhausted; waiting for durable persistence"
                 )
+            else:
+                err_msg = ""
+
+        if err_msg:
+            self._schedule_urgent_save()
+            raise MeshSeqUnavailableError(err_msg)
 
         if need_reserve:
             # No running event loop: persist durable reservation synchronously before issuing SEQ.
             self.reserve_seq(n, fsync=True)
 
+        schedule_mode = ""
         with self._lock:
             if self._seq_corrupted:
                 raise MeshSeqUnavailableError(
@@ -602,11 +618,15 @@ class MeshStateStore:
                 if refill > self._target_reserved_seq:
                     self._target_reserved_seq = refill
                 self._seq_dirty = True
-                self._schedule_urgent_save()
+                schedule_mode = "urgent"
             elif self.seq > self._persisted_seq and (self.seq - self._persisted_seq) >= SEQ_PERSIST_STEP:
                 self._seq_dirty = True
-                self._schedule_debounced_save()
-            return val
+                schedule_mode = "debounced"
+        if schedule_mode == "urgent":
+            self._schedule_urgent_save()
+        elif schedule_mode == "debounced":
+            self._schedule_debounced_save()
+        return val
 
     def next_tid(self) -> int:
         with self._lock:
@@ -615,6 +635,7 @@ class MeshStateStore:
             return val
 
     def update_iv_index(self, iv_index: int, *, iv_update: bool = False, persist: bool = True) -> None:
+        need_urgent = False
         with self._lock:
             new_iv = int(iv_index) & 0xFFFFFFFF
             if new_iv < self.iv_index or (self.iv_index > 0 and new_iv > self.iv_index + 42):
@@ -635,8 +656,9 @@ class MeshStateStore:
             if changed:
                 self._seq_gen += 1
                 self._seq_dirty = True
-                if persist:
-                    self._schedule_urgent_save()
+                need_urgent = bool(persist)
+        if need_urgent:
+            self._schedule_urgent_save()
 
     def update_proxy_health_seeds(
         self,
@@ -664,9 +686,9 @@ class MeshStateStore:
             self.proxy_health_seeds = cleaned
             self._meta_gen += 1
             self._meta_dirty = True
-            if schedule:
-                self._schedule_meta_debounced_save()
-            return True
+        if schedule:
+            self._schedule_meta_debounced_save()
+        return True
 
     def update_runtime_stats(self, stats: dict[str, Any], *, schedule: bool = True) -> bool:
         """Store volatile runtime stats in the metadata journal only (never triggers SEQ fsync)."""
@@ -677,11 +699,12 @@ class MeshStateStore:
             self.runtime_stats = cleaned
             self._meta_gen += 1
             self._meta_dirty = True
-            if schedule:
-                self._schedule_meta_debounced_save()
-            return True
+        if schedule:
+            self._schedule_meta_debounced_save()
+        return True
 
     def record_learned_rule(self, did: str, rule: MeshRule, *, learned_proto: str = "") -> None:
+        changed = False
         with self._lock:
             dev = self.devices.get(did)
             if dev is None:
@@ -710,7 +733,8 @@ class MeshStateStore:
             if changed:
                 self._meta_gen += 1
                 self._meta_dirty = True
-                self._schedule_meta_debounced_save()
+        if changed:
+            self._schedule_meta_debounced_save()
 
     def register_device(self, spec: MeshDeviceSpec) -> None:
         with self._lock:
@@ -1011,8 +1035,10 @@ class MeshStateStore:
 
         async def _run() -> None:
             if prev is not None and not prev.done():
-                with contextlib.suppress(BaseException):
-                    await prev
+                try:
+                    await asyncio.shield(prev)
+                except Exception:
+                    pass
             try:
                 await asyncio.to_thread(self.save_meta, fsync=False)
             except OSError as exc:
@@ -1042,12 +1068,16 @@ class MeshStateStore:
             mhandle.cancel()
         prev = self._save_task
         if prev is not None and not prev.done():
-            with contextlib.suppress(BaseException):
-                await prev
+            try:
+                await asyncio.shield(prev)
+            except Exception:
+                pass
         mprev = self._meta_save_task
         if mprev is not None and not mprev.done():
-            with contextlib.suppress(BaseException):
-                await mprev
+            try:
+                await asyncio.shield(mprev)
+            except Exception:
+                pass
         need_lexists_check = False
         with self._lock:
             if self._seq_corrupted:

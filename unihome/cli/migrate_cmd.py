@@ -32,7 +32,7 @@ from .migrate_model import (
 if TYPE_CHECKING:
     from .migrate_cli import _fmt_backups, _fmt_scan, register_parser, run_migrate
     from .migrate_offline import (
-        _find_offline_entity_row, _get_offline_occupant, _index_entity_rows,
+        _count_entity_ids, _find_offline_entity_row, _get_offline_occupant, _index_entity_rows,
         _load_offline_snapshots, _name_map, _park_entity_row, _plan_from_snapshots,
         _read_core_registries, _read_storage_doc, _read_storage_optional, _reassign_entity_id,
         _restore_indexed_rows, _rows_by, _write_offline_registries, offline_apply_migration,
@@ -87,6 +87,7 @@ __all__ = [
     "_canon_attr",
     "_collect_affected_snapshots",
     "_collect_scan_files",
+    "_count_entity_ids",
     "_extract_dids_from_token",
     "_find_offline_entity_row",
     "_fmt_backups",
@@ -161,6 +162,7 @@ __all__ = [
 ]
 
 _OFFLINE_EXPORTS = frozenset({
+    "_count_entity_ids",
     "_find_offline_entity_row",
     "_get_offline_occupant",
     "_index_entity_rows",

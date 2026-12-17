@@ -49,7 +49,7 @@ _PROBE_CMD = (
     "awk '/127\\.0\\.0\\.1:|0\\.0\\.0\\.0:|:::/ {print $4}' | tr '\\n' ','); "
     "echo SOCAT=$(command -v socat >/dev/null 2>&1 && echo 1 || echo 0); "
     "echo PYTHON3=$(command -v python3 >/dev/null 2>&1 && echo 1 || echo 0); "
-    "echo CENTRAL=$(pgrep -f 'central_service|miot_central|mosquitto' >/dev/null 2>&1 && echo 1 || echo 0)"
+    "echo CENTRAL=$(pgrep -f '[c]entral_service|[m]iot_central|[m]osquitto' >/dev/null 2>&1 && echo 1 || echo 0)"
 )
 
 
@@ -228,7 +228,12 @@ def lan_direct_command(lan_port: int, remote_port: int) -> str:
     return (
         'c="${SSH_CLIENT%% *}"; c="${c#::ffff:}"; '
         '[ -n "$c" ] || exit 97; '
-        'case "$c" in *:*) r="[$c]/128";; *) r="$c/32";; esac; '
+        'case "$c" in '
+        '*:*) c="${c%%%*}"; r="[$c]/128"; '
+        f"exec socat TCP6-LISTEN:{lp},reuseaddr,fork,nodelay,range=$r "
+        f"TCP:127.0.0.1:{rp},nodelay;; "
+        '*) r="$c/32";; '
+        "esac; "
         f"exec socat TCP-LISTEN:{lp},reuseaddr,fork,nodelay,range=$r "
         f"TCP:127.0.0.1:{rp},nodelay"
     )
@@ -505,6 +510,10 @@ class CentralSshBridge:
         remote_port = cfg.remote_port
         plaintext = cfg.plaintext
         mode = cfg.mode
+        if remote_port != 0 and remote_port not in _PLAINTEXT_PORTS:
+            plaintext = False
+        if not plaintext and mode == "lan_direct":
+            mode = "ssh_tunnel"
         if (
             mode == "lan_direct"
             and plaintext

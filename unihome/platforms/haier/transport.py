@@ -1319,20 +1319,27 @@ class HaierLanTransport(Transport):
                             )
                             continue
                         norm_val = _norm_mode_value(is_lhpa200, attr_name, value)
+                        if not (is_lhpa200 and attr_name in _USS_WRITABLE_ATTRS):
+                            if not spec.cloud_key or self._cloud_ws is None or not self._cloud_ws.connected:
+                                raise TransportError("haier cloud session not connected for digital-model control")
                         dev.pending[attr_name] = (norm_val, self._clock() + self._confirm_window)
                         opt_pv = PropValue(key=key, value=norm_val, code=0, source=self.kind)
                         self.bus.publish(PROP, opt_pv)
                         self._arm(dev)
                         if not (is_lhpa200 and attr_name in _USS_WRITABLE_ATTRS):
-                            if not spec.cloud_key or self._cloud_ws is None or not self._cloud_ws.connected:
-                                dev.pending.pop(attr_name, None)
-                                raise TransportError("haier cloud session not connected for digital-model control")
                             try:
                                 results[key] = await self._send_cloud_prop_locked(
                                     dev, key, spec, norm_val, cloud_id, publish=False
                                 )
                             except Exception as err:
                                 dev.pending.pop(attr_name, None)
+                                if attr_name in dev.attrs:
+                                    self.bus.publish(
+                                        PROP,
+                                        PropValue(
+                                            key=key, value=dev.attrs[attr_name], code=0, source=self.kind
+                                        ),
+                                    )
                                 self._record_error(err)
                                 raise TransportError(str(err)) from err
                             continue

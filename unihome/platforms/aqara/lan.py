@@ -20,6 +20,7 @@ import functools
 import logging
 import socket
 import struct
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -75,7 +76,7 @@ class LanSocket(Protocol):
 class _Proto(asyncio.DatagramProtocol):
     __slots__ = ("_transport", "owner")
 
-    def __init__(self, owner: UdpLanSocket) -> None:
+    def __init__(self, owner: Any) -> None:
         self.owner = owner
         self._transport: asyncio.DatagramTransport | None = None
 
@@ -85,9 +86,9 @@ class _Proto(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
         msg = decode(data)
-        if msg is not None and self.owner.handler is not None:
+        if msg is not None:
             try:
-                self.owner.handler(msg, (addr[0], addr[1]))
+                self.owner._dispatch_datagram(msg, (addr[0], addr[1]))
             except Exception as exc:
                 _LOG.debug("aqara lan datagram handler failed: %s", exc)
 
@@ -95,45 +96,142 @@ class _Proto(asyncio.DatagramProtocol):
         _LOG.debug("aqara lan socket error: %s", exc)
 
     def connection_lost(self, exc: Exception | None) -> None:
-        if self._transport is not None and self.owner._transport is self._transport:
-            self.owner._transport = None
+        self.owner._on_transport_lost(self._transport)
         if exc is not None:
             _LOG.debug("aqara lan socket closed: %s", exc)
+
+
+async def _open_udp_transport(
+    owner: Any, bind_host: str, port: int, *, join_multicast: bool
+) -> asyncio.DatagramTransport:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.bind((bind_host, port))
+        if join_multicast:
+            mreq = struct.pack("4s4s", socket.inet_aton(MULTICAST_GROUP), socket.inet_aton("0.0.0.0"))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        sock.setblocking(False)
+        loop = asyncio.get_running_loop()
+        transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(owner), sock=sock)
+        return transport
+    except BaseException:
+        sock.close()
+        raise
+
+
+class _SharedUdpPort:
+    """Process-local shared UDP socket multiplexing multiple hubs on the same port."""
+
+    __slots__ = ("_key", "_listeners", "_lock", "_pool", "_transport", "bind_host", "join_multicast", "port")
+
+    def __init__(
+        self,
+        pool: dict[tuple[str, int, bool], _SharedUdpPort],
+        key: tuple[str, int, bool],
+        bind_host: str,
+        port: int,
+        join_multicast: bool,
+    ) -> None:
+        self._pool = pool
+        self._key = key
+        self.bind_host = bind_host
+        self.port = port
+        self.join_multicast = join_multicast
+        self._lock = asyncio.Lock()
+        self._listeners: list[UdpLanSocket] = []
+        self._transport: asyncio.DatagramTransport | None = None
+
+    def _dispatch_datagram(self, msg: dict[str, Any], addr: Addr) -> None:
+        for listener in tuple(self._listeners):
+            if listener._peer_host is not None and addr[0] != listener._peer_host:
+                continue
+            listener._dispatch_datagram(msg, addr)
+
+    def _on_transport_lost(self, transport: asyncio.DatagramTransport | None) -> None:
+        if transport is not None and self._transport is transport:
+            self._transport = None
+            for listener in tuple(self._listeners):
+                if listener._transport is transport:
+                    listener._transport = None
+
+    async def acquire(self, listener: UdpLanSocket) -> asyncio.DatagramTransport:
+        async with self._lock:
+            if self._transport is None or self._transport.is_closing():
+                self._transport = await _open_udp_transport(
+                    self, self.bind_host, self.port, join_multicast=self.join_multicast
+                )
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+            return self._transport
+
+    async def release(self, listener: UdpLanSocket) -> None:
+        async with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+            if not self._listeners:
+                if self._pool.get(self._key) is self:
+                    self._pool.pop(self._key, None)
+                if self._transport is not None:
+                    self._transport.close()
+                    self._transport = None
+
+
+_SHARED_UDP_PORTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, int, bool], _SharedUdpPort]
+] = weakref.WeakKeyDictionary()
 
 
 class UdpLanSocket:
     """Real socket: bound to ``bind:9898`` and joined to the multicast group (receive only)."""
 
-    __slots__ = ("_transport", "bind_host", "handler", "join_multicast", "port")
+    __slots__ = ("_peer_host", "_shared", "_transport", "bind_host", "handler", "join_multicast", "port")
 
-    def __init__(self, bind_host: str = "0.0.0.0", port: int = LAN_PORT,
-                 *, join_multicast: bool = True) -> None:
+    def __init__(
+        self,
+        bind_host: str = "0.0.0.0",
+        port: int = LAN_PORT,
+        *,
+        join_multicast: bool = True,
+        peer_host: str | None = None,
+    ) -> None:
         self.bind_host = bind_host
         self.port = port
         self.join_multicast = join_multicast
+        self._peer_host = peer_host
         self.handler: LanHandler | None = None
         self._transport: asyncio.DatagramTransport | None = None
+        self._shared: _SharedUdpPort | None = None
+
+    def _dispatch_datagram(self, msg: dict[str, Any], addr: Addr) -> None:
+        if self.handler is not None:
+            self.handler(msg, addr)
+
+    def _on_transport_lost(self, transport: asyncio.DatagramTransport | None) -> None:
+        if transport is not None and self._transport is transport:
+            self._transport = None
 
     def on_message(self, handler: LanHandler) -> None:
         self.handler = handler
 
     async def open(self) -> None:
         await self.close()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if hasattr(socket, "SO_REUSEPORT"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            sock.bind((self.bind_host, self.port))
-            if self.join_multicast:
-                mreq = struct.pack("4s4s", socket.inet_aton(MULTICAST_GROUP), socket.inet_aton("0.0.0.0"))
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            sock.setblocking(False)
+        if self.port != 0:
             loop = asyncio.get_running_loop()
-            self._transport, _ = await loop.create_datagram_endpoint(lambda: _Proto(self), sock=sock)
-        except BaseException:
-            sock.close()
-            raise
+            pool = _SHARED_UDP_PORTS.setdefault(loop, {})
+            key = (self.bind_host, self.port, self.join_multicast)
+            shared = pool.get(key)
+            if shared is None:
+                shared = _SharedUdpPort(pool, key, self.bind_host, self.port, self.join_multicast)
+                pool[key] = shared
+            self._shared = shared
+            self._transport = await shared.acquire(self)
+            return
+        self._transport = await _open_udp_transport(
+            self, self.bind_host, self.port, join_multicast=self.join_multicast
+        )
 
     async def send(self, msg: Mapping[str, Any], addr: Addr) -> None:
         if self._transport is None:
@@ -141,6 +239,12 @@ class UdpLanSocket:
         self._transport.sendto(encode(msg), addr)
 
     async def close(self) -> None:
+        shared = self._shared
+        self._shared = None
+        if shared is not None:
+            self._transport = None
+            await shared.release(self)
+            return
         if self._transport is not None:
             self._transport.close()
             self._transport = None
@@ -171,7 +275,7 @@ class AqaraLanTransport(Transport):
             raise ValueError("aqara lan transport needs a host")
         self.config = config
         self.converter = converter or LAN_CONVERTER
-        self.sock: LanSocket = sock or UdpLanSocket()
+        self.sock: LanSocket = sock or UdpLanSocket(peer_host=config.host)
         self.devices: dict[str, DeviceInfo] = {}
         self.cache: dict[tuple[str, int, int], PropValue] = {}
         self.hub_sid: str | None = None
@@ -205,13 +309,19 @@ class AqaraLanTransport(Transport):
 
                 loop = asyncio.get_running_loop()
                 tasks = [loop.create_task(_read_initial(sid)) for sid in sids]
-                budget = min(0.8, max(0.05, float(self.config.timeout)))
-                _done, pending = await asyncio.wait(tasks, timeout=budget)
-                for task in pending:
+                for task in tasks:
                     self._bg_tasks.add(task)
                     task.add_done_callback(self._bg_tasks.discard)
+                budget = min(0.8, max(0.05, float(self.config.timeout)))
+                await asyncio.wait(tasks, timeout=budget)
         except BaseException as exc:
             self._started = False
+            bg = list(self._bg_tasks)
+            self._bg_tasks.clear()
+            for t in bg:
+                t.cancel()
+            if bg:
+                await asyncio.gather(*bg, return_exceptions=True)
             try:
                 await self.sock.close()
             finally:

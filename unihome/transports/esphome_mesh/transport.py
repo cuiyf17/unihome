@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import logging
 import math
 import struct
 import time
@@ -21,6 +22,7 @@ from unihome.core.types import (
     PropValue,
     TransportKind,
 )
+from unihome.net.engine import spawn_bg_task
 from unihome.transports._common import is_sleepy_mesh_model, mark_connected, mark_error
 from unihome.transports.base import DeviceOffline, NotSupported, Transport, TransportError
 
@@ -33,6 +35,7 @@ from .state import (
     normalize_single_light_sig_rules,
 )
 
+_LOG = logging.getLogger(__name__)
 DEFAULT_ACK_TIMEOUT_S = 3.0
 _BATCH_ACK_TIMEOUT_CAP_S = 0.8
 _GET_CONCURRENCY = 3
@@ -42,67 +45,6 @@ _ST_HB_LE = struct.Struct("<HB")
 _ST_HhB_LE = struct.Struct("<HhB")
 _ST_HHhB_LE = struct.Struct("<HHhB")
 _LIGHT_SET_NOTIFY = {1: "8204", 2: "824E", 3: "8266", 4: "8278"}
-_SLEEPY_MESH_CATEGORIES = frozenset({
-    "button",
-    "remote",
-    "wireless_switch",
-    "knob",
-    "sensor",
-    "binary_sensor",
-    "motion",
-    "motion_sensor",
-    "contact",
-    "door_sensor",
-    "magnet",
-    "water_leak",
-    "smoke",
-    "gas",
-    "temp_humi",
-    "thermometer",
-    "hygrometer",
-    "illuminance",
-    "occupancy",
-    "lock",
-    "door_lock",
-})
-_MAINS_MESH_SENSOR_MODELS = frozenset({
-    "linp.sensor_occupy.hb01",
-    "linp.sensor_occupy.es4b",
-    "yeelink.sensor_occupy.a",
-    "ainice.sensor_occupy.rd",
-    "izq.sensor_occupy.24",
-    "izq.sensor_occupy.24n",
-    "090615.sensor_occupy.mw",
-    "090615.sensor_occupy.xw",
-    "rhj.sensor_occupy.l730a",
-})
-_MAINS_MODEL_TOKENS = (
-    "light",
-    "bulb",
-    "lamp",
-    "ceiling",
-    "curtain",
-    "cover",
-    "blind",
-    "aircondition",
-    "thermostat",
-    "heater",
-    "climate",
-    "plug",
-    "outlet",
-    "relay",
-)
-_SLEEPY_MODEL_TOKENS = (
-    ".remote.",
-    ".button.",
-    ".knob.",
-    ".sensor",
-    ".magnet.",
-    ".motion.",
-    ".lock.",
-    "wireless_switch",
-    "door_lock",
-)
 
 
 def _pct_to_lightness(pct: int) -> int:
@@ -349,7 +291,9 @@ class EspHomeMeshTransport(Transport):
         )
         self.mesh_pool = self.pool
         if self.state.keys_ready:
-            self.state.ensure_rpl_isolation(persist=bool(getattr(self.state, "_loaded", False) or self.state.path is None))
+            self.state.ensure_rpl_isolation(persist=False)
+            if self.state._seq_dirty and getattr(self.state, "_loaded", False) and self.state.path is not None:
+                self.state._schedule_urgent_save()
             self.decoder = self._build_decoder()
             self.pool.decoder = self.decoder
         if self.state.proxy_health_seeds:
@@ -762,6 +706,14 @@ class EspHomeMeshTransport(Transport):
                 self.mark_device_unreachable(pending.did, emit=True)
         except asyncio.CancelledError:
             return
+        except Exception as exc:
+            _LOG.debug(
+                "esphome_mesh verify task failed for %s (%d,%d): %s",
+                pending.did,
+                pending.siid,
+                pending.piid,
+                exc,
+            )
         finally:
             if self._pending_cmd_verify.get(key) is pending:
                 self._pending_cmd_verify.pop(key, None)
@@ -834,10 +786,7 @@ class EspHomeMeshTransport(Transport):
             if self.state.keys_ready:
                 self.state.ensure_rpl_isolation(persist=False)
                 self.state.apply_startup_stride(persist=False)
-                if self.decoder is None:
-                    self.decoder = self._build_decoder()
-                    self.pool.decoder = self.decoder
-                    self._sync_mesh_to_adapter()
+                self._refresh_decoder()
             if self.state.keys_ready:
                 try:
                     await self.state.ensure_seq_reserved(1, fsync=True)
@@ -1301,13 +1250,14 @@ class EspHomeMeshTransport(Transport):
                         self._last_tx_meta.pop(dev.did, None)
                     else:
                         pending.already_waited = True
-                        vtask = asyncio.get_running_loop().create_task(
+                        vtask = spawn_bg_task(
+                            self._cmd_verify_tasks,
                             self._async_verify_command(pending),
                             name=f"unihome_mesh_verify_{dev.did}_{pv.key.siid}_{pv.key.piid}",
+                            log=_LOG,
+                            label="esphome_mesh verify",
                         )
                         pending.task = vtask
-                        self._cmd_verify_tasks.add(vtask)
-                        vtask.add_done_callback(self._cmd_verify_tasks.discard)
                         item["handoff"] = True
 
                 if code == 0:
@@ -1390,9 +1340,9 @@ class EspHomeMeshTransport(Transport):
 
     def rotate_src_addr(self) -> dict[str, Any]:
         """Rotate controller source unicast address for RPL isolation and rebuild decoder."""
-        prev = self.state.unicast_address
-        self.state.unicast_address = 0
-        new_addr = self.state.ensure_rpl_isolation(extra_used={prev} if prev else None)
+        new_addr = self.state.ensure_rpl_isolation(force_rotate=True, persist=False)
+        if self.state._seq_dirty and not self.state.seq_corrupted:
+            self.state._schedule_urgent_save()
         if self.state.keys_ready:
             self._refresh_decoder()
         return {"unicast_address": f"0x{new_addr:04X}", "seq": self.state.seq}

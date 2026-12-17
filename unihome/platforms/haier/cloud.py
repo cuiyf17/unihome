@@ -7,7 +7,9 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
+import logging
 import secrets
 import time
 from typing import Any
@@ -23,6 +25,7 @@ from unihome.platforms.haier.protocol import HaierProtocolError
 from unihome.platforms.haier.uss import CHINA_GW_HOST, CHINA_GW_PORT, fetch_china_local_key
 
 HAIER_ZJ_HOST = "https://zj.haier.net"
+_LOG = logging.getLogger(__name__)
 HAIER_OAUTH_HOST = "https://ha.haier.net"
 HAIER_UWS_HOST = "https://uws.haier.net"
 
@@ -646,6 +649,7 @@ class HaierCloudWsSession:
         "_last_cloud_attrs",
         "_last_fallback_fetch_at",
         "_on_attrs",
+        "_on_creds_updated",
         "_on_online",
         "_on_schema",
         "_schema_synced",
@@ -663,6 +667,7 @@ class HaierCloudWsSession:
         on_attrs: Callable[[str, dict[str, Any]], None] | None = None,
         on_schema: Callable[[str, list[dict[str, Any]]], None] | None = None,
         on_online: Callable[[str, bool], None] | None = None,
+        on_creds_updated: Callable[[HaierCredentials], Any] | None = None,
         heartbeat_s: float = 60.0,
     ) -> None:
         self._get_creds = get_creds
@@ -676,6 +681,7 @@ class HaierCloudWsSession:
         self._on_attrs = on_attrs
         self._on_schema = on_schema
         self._on_online = on_online
+        self._on_creds_updated = on_creds_updated
         self._heartbeat_s = max(5.0, float(heartbeat_s))
         self._stopped = False
         self._connected = False
@@ -845,12 +851,17 @@ class HaierCloudWsSession:
         client, creds = ctx
         if not creds.has_auth:
             return False
-        token, upd, _chg = await client.ensure_access_token(creds)
+        token, upd, chg = await client.ensure_access_token(creds)
+        if chg and self._on_creds_updated is not None:
+            with contextlib.suppress(Exception):
+                res = self._on_creds_updated(upd)
+                if inspect.isawaitable(res):
+                    await res
         cid = upd.client_id or f"unihome-{secrets.token_hex(8)}"
         self._client_id = cid
         dm_fetched = False
 
-        async def _sync_digital_models() -> None:
+        async def _sync_digital_models(*, mark_online: bool = True) -> None:
             nonlocal dm_fetched
             dm_fetched = True
             for did in self._device_ids:
@@ -863,8 +874,9 @@ class HaierCloudWsSession:
                                 with contextlib.suppress(Exception):
                                     self._on_schema(did, raw_attrs)
                         self._emit_raw_attrs(did, raw_attrs)
-                        if self._on_online is not None:
-                            self._on_online(did, True)
+                        if mark_online and self._on_online is not None:
+                            with contextlib.suppress(Exception):
+                                self._on_online(did, True)
 
         try:
             gw = await client.fetch_wss_gateway(upd)
@@ -903,7 +915,7 @@ class HaierCloudWsSession:
                 now_m = time.monotonic()
                 if now_m - self._last_fallback_fetch_at >= 60.0:
                     self._last_fallback_fetch_at = now_m
-                    await _sync_digital_models()
+                    await _sync_digital_models(mark_online=False)
             raise
         return True
 
@@ -919,8 +931,13 @@ class HaierCloudWsSession:
                         backoff = 5.0
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    pass
+                except HaierCloudError as err:
+                    if err.code == "haier_auth":
+                        _LOG.warning("Haier cloud WS auth failed; stopping reconnect loop: %s", err)
+                        break
+                    _LOG.debug("Haier cloud WS error (%s); retrying", err.code)
+                except Exception as err:
+                    _LOG.debug("Haier cloud WS connect error (%s); retrying", type(err).__name__)
                 finally:
                     self._connected = False
                     self._ws = None

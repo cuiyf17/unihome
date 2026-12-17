@@ -95,10 +95,17 @@ class MideaTransport(BaseLanPlatformTransport):
     ) -> dict[tuple[int, int], int | None]:
         client: MideaLanClient = dev.meta["client"]
         last_state = dev.meta.get("last_state")
+        requires_baseline = not (
+            client.device_type == P.DeviceType.COMMERCIAL_AC and bool(client.is_fe_format)
+        )
         if last_state is None and not dev.values:
-            with contextlib.suppress(Exception):
+            if requires_baseline:
                 last_state = await client.query_state()
                 dev.meta["last_state"] = last_state
+            else:
+                with contextlib.suppress(Exception):
+                    last_state = await client.query_state()
+                    dev.meta["last_state"] = last_state
 
         updates = {(pv.key.siid, pv.key.piid): pv.value for pv in items}
         base = last_state if last_state is not None else dev.values

@@ -238,6 +238,11 @@ class CloudMqttTransport(Transport):
     def _on_connect(self) -> None:
         self._auth_paused = False
         self._auth_retried_once = False
+        subs = getattr(self.client, "_subs", None)
+        if isinstance(subs, dict):
+            for did in self._known_dids - self._excluded - self._watched:
+                if all(t in subs for t in device_topics(did)):
+                    self._watched.add(did)
         record_connected(self.health, state="connected")
 
     def _on_disconnect(self, err: BaseException | None) -> None:
@@ -440,7 +445,14 @@ class CloudMqttTransport(Transport):
                             try:
                                 codes = await self.client.subscribe_many(new_subs)
                             except Exception as exc:
-                                self._drop_client_subs(list(new_subs))
+                                stale_topics = [
+                                    t
+                                    for d in batch_dids
+                                    if d not in self._known_dids or d in self._excluded
+                                    for t in device_topics(d)
+                                ]
+                                if stale_topics:
+                                    self._drop_client_subs(stale_topics)
                                 _LOG.debug(
                                     "cloud mqtt: batch subscribe deferred to reconnect (%s)",
                                     type(exc).__name__,

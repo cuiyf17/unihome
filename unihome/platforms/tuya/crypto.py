@@ -34,20 +34,30 @@ def coerce_local_key(key: str | bytes | bytearray) -> bytes:
     return raw
 
 
+def _validate_block_size(block_size: int) -> int:
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or not (1 <= block_size <= 255):
+        raise TuyaCryptoError(f"invalid PKCS#7 block_size: {block_size!r}")
+    return block_size
+
+
 def pkcs7_pad(data: bytes, block_size: int = AES_BLOCK_SIZE) -> bytes:
     """Apply PKCS#7 padding for *block_size*."""
-    pad_len = block_size - (len(data) % block_size)
-    return data + _PAD_BYTES[pad_len]
+    bs = _validate_block_size(block_size)
+    pad_len = bs - (len(data) % bs)
+    pad = _PAD_BYTES[pad_len] if pad_len <= 16 else bytes([pad_len]) * pad_len
+    return data + pad
 
 
 def pkcs7_unpad(data: bytes, block_size: int = AES_BLOCK_SIZE, *, verify: bool = True) -> bytes:
     """Strip and validate PKCS#7 padding."""
-    if not data or len(data) % block_size != 0:
+    bs = _validate_block_size(block_size)
+    if not data or len(data) % bs != 0:
         raise TuyaCryptoError(f"invalid padded length: {len(data)}")
     pad_len = data[-1]
-    if pad_len < 1 or pad_len > block_size:
+    if pad_len < 1 or pad_len > bs:
         raise TuyaCryptoError(f"invalid PKCS#7 padding length: {pad_len}")
-    if verify and not hmac.compare_digest(data[-pad_len:], _PAD_BYTES[pad_len]):
+    expected = _PAD_BYTES[pad_len] if pad_len <= 16 else bytes([pad_len]) * pad_len
+    if verify and not hmac.compare_digest(data[-pad_len:], expected):
         raise TuyaCryptoError("invalid PKCS#7 padding bytes")
     return data[:-pad_len]
 

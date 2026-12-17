@@ -1,9 +1,7 @@
 """Client transport for our local xiaomihub (MQTT push/control, read-only HTTP extras)."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from unihome.net.engine import make_lazy_getattr
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .config import XhubConfig
@@ -16,7 +14,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "XiaomiHubTransport": (".transport", "XiaomiHubTransport"),
 }
 
-__getattr__ = make_lazy_getattr(__name__, globals(), _LAZY_EXPORTS)
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    if mod_name == ".config":
+        from . import config as mod
+    else:
+        from . import transport as mod
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
 
 
 def __dir__() -> list[str]:

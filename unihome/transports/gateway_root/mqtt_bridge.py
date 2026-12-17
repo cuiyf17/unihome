@@ -724,7 +724,10 @@ class MqttBridge:
                 dev.extra["template_id"] = tpl
             elif isinstance(tpl, str):
                 s = tpl.strip()
-                dev.extra["template_id"] = int(s) if s.isdigit() else s
+                if s.isascii() and s.isdigit() and len(s) <= 20:
+                    dev.extra["template_id"] = int(s)
+                else:
+                    dev.extra["template_id"] = s
 
         _apply_meta(raw)
         data_sub = raw.get("data")
@@ -799,9 +802,12 @@ class MqttBridge:
                     self._emit_prop(PropValue(PropKey(pv.key.did, 3, 1), pv.value, source=pv.source))
             if rev_miot and pv.value is not None:
                 for m_siid, m_piid, mode in rev_miot.get((pv.key.siid, pv.key.piid), ()):
+                    decoded_val = zigbee_conv.decode_miot_lumi_val(mode, pv.value)
+                    if decoded_val is None:
+                        continue
                     self._emit_prop(PropValue(
                         PropKey(pv.key.did, m_siid, m_piid),
-                        zigbee_conv.decode_miot_lumi_val(mode, pv.value),
+                        decoded_val,
                         source=pv.source,
                     ))
             if is_miot_wleak and motion_lumi is not None and (pv.key.siid, pv.key.piid) == motion_lumi and pv.value is not None:

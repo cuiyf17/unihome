@@ -268,8 +268,7 @@ class MiioModelMap:
         return {f"{s}.{p}": r.prop for (s, p), r in self.rules.items()}
 
 
-@lru_cache(maxsize=1)
-def _data_cached() -> dict[str, Any]:
+def _load_data_raw() -> dict[str, Any]:
     try:
         try:
             with open(DATA, "rb") as fh:
@@ -285,6 +284,11 @@ def _data_cached() -> dict[str, Any]:
         return dict(models_obj) if isinstance(models_obj, dict) else {}
     except (OSError, ValueError, RecursionError):
         return {}
+
+
+@lru_cache(maxsize=1)
+def _data_cached() -> dict[str, Any]:
+    return _load_data_raw()
 
 
 def _data() -> dict[str, Any]:
@@ -387,6 +391,13 @@ def _entry(model: str, depth: int = 0) -> dict[str, Any] | None:
 
 
 def models() -> list[str]:
+    if _use_rodata():
+        from unihome.core.spec_store import get_spec_store
+
+        fn = getattr(get_spec_store(), "miio_models", None)
+        if callable(fn):
+            return sorted(str(k) for k in fn())
+        return sorted(k for k in _load_data_raw() if isinstance(k, str))
     return sorted(k for k in _data() if isinstance(k, str))
 
 

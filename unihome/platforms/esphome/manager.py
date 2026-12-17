@@ -353,7 +353,13 @@ def _info_to_meta(ikey: int, info: Any) -> dict[str, Any]:
 
 
 def _raw_state_scalar(raw_st: Any) -> Any:
-    return getattr(raw_st, "state", getattr(raw_st, "mode", None))
+    val = getattr(raw_st, "state", getattr(raw_st, "mode", None))
+    if val is not None:
+        return val
+    pos = getattr(raw_st, "position", None)
+    if pos is not None:
+        return pos
+    return getattr(raw_st, "current_operation", None)
 
 
 @dataclass(slots=True)
@@ -543,6 +549,7 @@ class _SimpleReconnectLoop:
 
     __slots__ = (
         "_client",
+        "_disconnect_ev",
         "_on_connect",
         "_on_connect_error",
         "_on_disconnect",
@@ -564,16 +571,36 @@ class _SimpleReconnectLoop:
 
         delay = max(0.05, float(retry_delay_s))
         self._client = client
+        self._disconnect_ev = asyncio.Event()
         self._on_connect = on_connect
         self._on_disconnect = on_disconnect
         self._on_connect_error = on_connect_error
         self._retry_delay_s = delay
+        self._bind_disconnect_hook()
         self._runner = ReconnectingRunner(
             self._session,
             backoff=Backoff(delay, max(delay, min(60.0, delay * 12.0)), jitter="spread"),
             name="esphome_reconnect",
             on_error=self._handle_error,
         )
+
+    def _bind_disconnect_hook(self) -> None:
+        if not hasattr(self._client, "_on_disconnect"):
+            return
+        prev_cb = getattr(self._client, "_on_disconnect", None)
+        if getattr(prev_cb, "_unihome_disconnect_hook", False):
+            return
+        ev = self._disconnect_ev
+
+        def _hook(*args: Any, **kwargs: Any) -> Any:
+            try:
+                if callable(prev_cb):
+                    return prev_cb(*args, **kwargs)
+            finally:
+                ev.set()
+
+        _hook._unihome_disconnect_hook = True  # type: ignore[attr-defined]
+        self._client._on_disconnect = _hook
 
     async def _handle_error(self, err: Exception) -> None:
         if self._on_connect_error is not None:
@@ -582,6 +609,7 @@ class _SimpleReconnectLoop:
             await self._client.disconnect()
 
     async def _session(self) -> None:
+        self._disconnect_ev.clear()
         await asyncio.wait_for(self._client.connect(login=True), timeout=CONNECT_TIMEOUT_S)
         try:
             await self._on_connect()
@@ -594,7 +622,11 @@ class _SimpleReconnectLoop:
                 if not backoff_reset and (time.monotonic() - t_up) >= stable_after:
                     self._runner.reset_backoff()
                     backoff_reset = True
-                await asyncio.sleep(self._retry_delay_s)
+                if not bool(getattr(self._client, "connected", True)):
+                    break
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._disconnect_ev.wait(), timeout=self._retry_delay_s)
+                self._disconnect_ev.clear()
             if self._runner.running:
                 await self._on_disconnect(False)
         finally:
@@ -605,6 +637,7 @@ class _SimpleReconnectLoop:
         await self._runner.start()
 
     async def stop(self) -> None:
+        self._disconnect_ev.set()
         await self._runner.stop()
         with contextlib.suppress(Exception):
             await self._client.disconnect()
@@ -819,10 +852,19 @@ class EspHomeManager:
         rt = self._nodes.get(node_id)
         return rt.spec if rt is not None else None
 
+    @staticmethod
+    def _client_is_alive(rt: _NodeRuntime) -> bool:
+        return (
+            rt.connected
+            and rt.client is not None
+            and bool(getattr(rt.client, "connected", True))
+            and getattr(rt.client, "_connection", True) is not None
+        )
+
     def get_client(self, node_id: str) -> Any | None:
         """Return the active connected client for *node_id*, or None if disconnected."""
         rt = self._nodes.get(node_id)
-        if rt is None or not rt.connected or rt.client is None or getattr(rt.client, "_connection", True) is None:
+        if rt is None or not self._client_is_alive(rt):
             return None
         return rt.client
 
@@ -877,7 +919,7 @@ class EspHomeManager:
             return {}
         return {
             "node_id": node_id,
-            "connected": rt.connected,
+            "connected": self._client_is_alive(rt),
             "bluetooth_proxy_feature_flags": int(
                 rt.device_info.get("bluetooth_proxy_feature_flags") or 0
             ),
@@ -1258,47 +1300,45 @@ class EspHomeManager:
         rt = self._nodes.get(node_id)
         if rt is None:
             raise KeyError(f"unknown_esphome_node:{node_id}")
-        if rt.reconnect_logic is not None or (self._persistent and not rt.spec.official_active):
+        if self._persistent and not rt.spec.official_active:
             if self.is_connected(node_id):
                 return self.snapshot_node(node_id)
             async with rt.lock:
                 if self.is_connected(node_id):
                     return self.snapshot_node(node_id)
-                rl = rt.reconnect_logic
-                rt.reconnect_logic = None
-                rt.connected = False
-                if rl is not None:
-                    await rl.stop()
-                if rt.client is not None:
-                    old_cli = rt.client
-                    rt.client = None
-                    with contextlib.suppress(Exception):
-                        await old_cli.disconnect()
-            if self._persistent:
                 self._persistent_started = True
                 rt.connected_event.clear()
+                if rt.reconnect_logic is not None:
+                    old_rl = rt.reconnect_logic
+                    rt.reconnect_logic = None
+                    with contextlib.suppress(Exception):
+                        await old_rl.stop()
                 if (
                     "start_persistent" in self.__dict__
                     or type(self).start_persistent is not EspHomeManager.start_persistent
                 ):
                     started = await self.start_persistent()
-                    ok = rt.reconnect_logic is not None and node_id in started
+                    ok = node_id in started
                 else:
-                    async with rt.lock:
-                        ok = await self._start_node_persistent(node_id, rt)
-                if ok:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            rt.connected_event.wait(),
-                            timeout=CONNECT_TIMEOUT_S,
-                        )
-                return self.snapshot_node(node_id)
+                    ok = await self._start_node_persistent(node_id, rt)
+            if ok:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        rt.connected_event.wait(),
+                        timeout=CONNECT_TIMEOUT_S,
+                    )
+            return self.snapshot_node(node_id)
 
         async with rt.lock:
             rt.last_active = time.monotonic()
-            if rt.connected and rt.client is not None:
+            if self._client_is_alive(rt):
                 self._ensure_reaper()
                 return self.snapshot_node(node_id)
+            if rt.reconnect_logic is not None:
+                old_rl = rt.reconnect_logic
+                rt.reconnect_logic = None
+                with contextlib.suppress(Exception):
+                    await old_rl.stop()
 
             if is_fake_ip(rt.spec.host):
                 rt.last_error = f"fake_ip_rejected:{rt.spec.host}"
@@ -1350,16 +1390,18 @@ class EspHomeManager:
         rt = self._nodes.get(node_id)
         if rt is None:
             raise KeyError(f"unknown_esphome_node:{node_id}")
-        if not (rt.connected and rt.client is not None):
+        if not self._client_is_alive(rt):
             if rt.reconnect_logic is not None:
                 raise RuntimeError(f"esphome_node_disconnected:{node_id}")
             await self.connect(node_id)
+            if not self._client_is_alive(rt):
+                raise RuntimeError(f"esphome_node_disconnected:{node_id}")
         return rt
 
     async def _run_client_cmd(self, node_id: str, fn: Callable[[Any], None]) -> None:
         rt = await self._ensure_connected_for_cmd(node_id)
         async with rt.lock:
-            if rt.client is None or not rt.connected:
+            if not self._client_is_alive(rt):
                 raise RuntimeError(f"esphome_node_disconnected:{node_id}")
             rt.last_active = time.monotonic()
             fn(rt.client)
@@ -1384,7 +1426,7 @@ class EspHomeManager:
                 raise PermissionError(f"switch_not_allowed:{entity_name}")
             if target_key is None:
                 raise KeyError(f"switch_entity_missing:{entity_name}")
-            if rt.client is None or not rt.connected:
+            if not self._client_is_alive(rt):
                 raise RuntimeError(f"esphome_node_disconnected:{node_id}")
             rt.client.switch_command(target_key, bool(state))
             rt.raw_states[target_key] = _RawStateValue(key=target_key, state=bool(state))
@@ -1408,7 +1450,7 @@ class EspHomeManager:
 
         async with rt.lock:
             client = rt.client
-            if client is None or not rt.connected:
+            if not self._client_is_alive(rt):
                 raise RuntimeError(f"esphome_node_disconnected:{node_id}")
             svc = rt.services.get(service_name)
             if svc is None:
@@ -1470,8 +1512,8 @@ class EspHomeManager:
 
         res = exec_fn(svc, payload)
         if asyncio.iscoroutine(res):
-            await res
-        return True
+            res = await res
+        return res if isinstance(res, bool) else True
 
     async def send_switch(self, node_id: str, key: int, state: bool) -> None:
         await self._run_client_cmd(node_id, lambda c: c.switch_command(int(key), bool(state)))
@@ -1681,7 +1723,7 @@ class EspHomeManager:
             "yaml_path": rt.spec.yaml_path,
             "ha_entry_id": rt.spec.ha_entry_id,
             "persistent": self._persistent,
-            "connected": rt.connected,
+            "connected": self._client_is_alive(rt),
             "last_error": rt.last_error,
             "entity_count": rt.entity_count(),
             "services": sorted(rt.services),

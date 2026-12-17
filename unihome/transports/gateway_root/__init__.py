@@ -13,8 +13,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from unihome.net.engine import make_lazy_getattr
-
 if TYPE_CHECKING:
     from .mqtt_bridge import GatewayRootConfig, GatewayRootTransport, MqttBridge
     from .root import RootManager, RootPlan, RootResult, RootStep
@@ -35,7 +33,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-__getattr__ = make_lazy_getattr(__name__, globals(), _LAZY_EXPORTS)
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    if mod_name == ".mqtt_bridge":
+        from . import mqtt_bridge as mod
+    elif mod_name == ".root":
+        from . import root as mod
+    else:
+        from . import shell as mod
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
 
 
 def __dir__() -> list[str]:
@@ -70,9 +81,12 @@ def _is_mesh_or_ble_device(d: Any) -> bool:
         return True
     model = str(getattr(d, "model", "") or "").strip().lower()
     if model:
-        from .converters.catalog import model_kind
+        from .converters.catalog import is_loaded, model_kind
 
-        if model_kind(model) in ("mesh", "ble"):
+        if is_loaded():
+            if model_kind(model) in ("mesh", "ble"):
+                return True
+        elif ".mesh" in model or ".ble" in model:
             return True
     return False
 

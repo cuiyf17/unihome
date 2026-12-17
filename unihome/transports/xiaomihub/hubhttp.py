@@ -9,6 +9,7 @@ ours to call.
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 from unihome.net.engine import read_bounded_response
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     import aiohttp
 
 _LOG = logging.getLogger(__name__)
+_STOK_PATH_RE = re.compile(r";stok=[^/]+")
 MAX_BODY = 1024 * 1024
 
 
@@ -31,18 +33,19 @@ class HubHttp:
         self.base = base.rstrip("/")
         self._timeout = aiohttp.ClientTimeout(total=timeout)
 
-    async def _get(self, path: str) -> dict[str, Any] | None:
+    async def _get(self, path: str, *, log_path: str | None = None) -> dict[str, Any] | None:
         import aiohttp
 
+        safe_path = log_path if log_path is not None else _STOK_PATH_RE.sub(";stok=***", path)
         try:
             async with self._s.get(self.base + path, timeout=self._timeout,
                                    allow_redirects=False) as resp:
                 if resp.status != 200:
-                    _LOG.debug("hubhttp GET %s -> HTTP %s", path, resp.status)
+                    _LOG.debug("hubhttp GET %s -> HTTP %s", safe_path, resp.status)
                     return None
                 raw = await read_bounded_response(resp, MAX_BODY) or b""
         except (aiohttp.ClientError, OSError, TimeoutError) as exc:
-            _LOG.debug("hubhttp GET %s failed: %s", path, type(exc).__name__)
+            _LOG.debug("hubhttp GET %s failed: %s", safe_path, type(exc).__name__)
             return None
         if len(raw) > MAX_BODY:
             return None
@@ -72,7 +75,10 @@ class HubHttp:
         return out
 
     async def devicelist(self, stok: str) -> list[dict[str, Any]]:
-        doc = await self._get(f"/cgi-bin/luci/;stok={stok}/api/misystem/devicelist")
+        doc = await self._get(
+            f"/cgi-bin/luci/;stok={stok}/api/misystem/devicelist",
+            log_path="/cgi-bin/luci/;stok=***/api/misystem/devicelist",
+        )
         if doc and doc.get("code") not in (None, 0):
             _LOG.debug("hubhttp devicelist rejected (code=%s)", doc.get("code"))
             return []

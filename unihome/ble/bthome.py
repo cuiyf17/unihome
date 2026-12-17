@@ -200,17 +200,22 @@ _NUMERIC_DECODERS: dict[int, tuple[str, int, Any, bool, float, str]] = {
 }
 
 
+def _as_byteslike(raw: bytes | bytearray | memoryview) -> bytes | bytearray | memoryview:
+    return raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+
+
 def _get_ccm(key: bytes) -> Any:
-    if len(key) != 16:
-        raise BTHomeError(f"BTHome encryption requires 16-byte key, got {len(key)}")
+    key_b = key if type(key) is bytes else bytes(key)
+    if len(key_b) != 16:
+        raise BTHomeError(f"BTHome encryption requires 16-byte key, got {len(key_b)}")
     if _AESCCM_CLS is None or sys.modules.get("cryptography.hazmat.primitives.ciphers.aead", True) is None:
         raise BTHomeError("cryptography library unavailable")
-    ccm = _CCM_CACHE.get(key)
+    ccm = _CCM_CACHE.get(key_b)
     if ccm is None:
         if len(_CCM_CACHE) >= 256:
             _CCM_CACHE.pop(next(iter(_CCM_CACHE)))
-        ccm = _AESCCM_CLS(key, tag_length=4)
-        _CCM_CACHE[key] = ccm
+        ccm = _AESCCM_CLS(key_b, tag_length=4)
+        _CCM_CACHE[key_b] = ccm
     return ccm
 
 
@@ -220,17 +225,22 @@ def _decrypt_ccm_parts(nonce: bytes, ciphertext: bytes, tag: bytes, key: bytes) 
     if sys.modules.get("cryptography.hazmat.primitives.ciphers.aead", True) is None:
         raise BTHomeError("cryptography library unavailable")
     if _NATIVE_AES_CCM_DECRYPT is not None:
-        key_b = key if isinstance(key, (bytes, bytearray)) else bytes(key)
-        nonce_b = nonce if isinstance(nonce, (bytes, bytearray)) else bytes(nonce)
-        ct_b = ciphertext if isinstance(ciphertext, (bytes, bytearray)) else bytes(ciphertext)
-        tag_b = tag if isinstance(tag, (bytes, bytearray)) else bytes(tag)
         try:
-            return _NATIVE_AES_CCM_DECRYPT(key_b, nonce_b, b"", ct_b, tag_b)
+            return _NATIVE_AES_CCM_DECRYPT(
+                _as_byteslike(key),
+                _as_byteslike(nonce),
+                b"",
+                _as_byteslike(ciphertext),
+                _as_byteslike(tag),
+            )
         except Exception as exc:
             raise BTHomeError("BTHome decryption failed") from exc
     ccm = _get_ccm(key)
     try:
-        return ccm.decrypt(nonce, ciphertext + tag, None)
+        nonce_b = nonce if type(nonce) is bytes else bytes(nonce)
+        ct_b = ciphertext if type(ciphertext) is bytes else bytes(ciphertext)
+        tag_b = tag if type(tag) is bytes else bytes(tag)
+        return ccm.decrypt(nonce_b, ct_b + tag_b, None)
     except Exception as exc:
         raise BTHomeError("BTHome decryption failed") from exc
 
@@ -246,7 +256,9 @@ def _decrypt_ccm(nonce: bytes, ciphertext_and_tag: bytes, key: bytes) -> bytes:
         return _decrypt_ccm_parts(nonce, ciphertext_and_tag[:-4], ciphertext_and_tag[-4:], key)
     ccm = _get_ccm(key)
     try:
-        return ccm.decrypt(nonce, ciphertext_and_tag, None)
+        nonce_b = nonce if type(nonce) is bytes else bytes(nonce)
+        ct_tag_b = ciphertext_and_tag if type(ciphertext_and_tag) is bytes else bytes(ciphertext_and_tag)
+        return ccm.decrypt(nonce_b, ct_tag_b, None)
     except Exception as exc:
         raise BTHomeError("BTHome decryption failed") from exc
 
@@ -383,6 +395,7 @@ def parse_bthome(
     bindkey: bytes | None = None,
 ) -> BTHomeFrame:
     """Parse a BTHome v1 (`0x181C`/`0x181E`) or v2 (`0xFCD2`) service data payload."""
+    payload = payload if type(payload) is bytes else bytes(payload)
     if len(payload) < 2:
         raise BTHomeError("empty BTHome payload")
     clean_mac, mac_be = resolve_mac_be(mac)

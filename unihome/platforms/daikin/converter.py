@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
@@ -283,20 +284,26 @@ def device_info(
 
 
 def _parse_float(raw: Any) -> float | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     text = str(raw).strip()
     if text in P._NUMERIC_SENTINELS:
         return None
     try:
-        return float(text)
-    except ValueError:
+        val = float(text)
+    except (ValueError, OverflowError):
         return None
+    return val if math.isfinite(val) else None
 
 
 def _parse_int(raw: Any) -> int | None:
     val = _parse_float(raw)
-    return None if val is None else round(val)
+    if val is None:
+        return None
+    try:
+        return round(val)
+    except (ValueError, OverflowError):
+        return None
 
 
 def decode_payload(

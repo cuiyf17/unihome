@@ -10,9 +10,9 @@ from unihome.platforms._lan_common import (
     SimpleLanPlatformMixin,
     expand_exports,
     extract_spec_loader,
-    make_platform_getattr,
     normalize_lan_device_entry,
     normalize_lan_platform_options,
+    resolve_lazy_export,
 )
 from unihome.platforms.base import (
     DiscoveredHub,
@@ -148,11 +148,22 @@ def entry_platform_options(options: Mapping[str, Any]) -> dict[str, Any] | None:
     return normalize_lan_platform_options(options, "daikin", _normalize_device_entry)
 
 
-def _platform_cls() -> type[Platform]:
-    return DaikinPlatform
+def _import_sub(sub: str) -> Any:
+    if sub == ".client":
+        from . import client as mod
+    elif sub == ".converter":
+        from . import converter as mod
+    elif sub == ".protocol":
+        from . import protocol as mod
+    elif sub == ".transport":
+        from . import transport as mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {sub!r}")
+    return mod
 
 
-__getattr__ = make_platform_getattr(__name__, globals(), _EXPORTS, _platform_cls)
+def __getattr__(name: str) -> Any:
+    return resolve_lazy_export(__name__, globals(), name, _EXPORTS, lambda: DaikinPlatform, _import_sub)
 
 
 def __dir__() -> list[str]:

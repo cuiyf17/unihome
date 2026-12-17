@@ -789,9 +789,9 @@ def water_purifier_summary(spec: DeviceSpec, values: Values) -> PurifierSummary:
                 elif n == "fault":
                     out.fault = describe(p, v) or str(v)
                 elif n == "tds_in":
-                    out.tds_in = float(v)
+                    out.tds_in = safe_float(v)
                 elif n == "tds_out":
-                    out.tds_out = float(v)
+                    out.tds_out = safe_float(v)
             if (
                 (svc.name in ("filter", "filter-life") or "filter" in n)
                 and (n.startswith("filter_life") or n.endswith("life_level") or n == "filter_left_time")

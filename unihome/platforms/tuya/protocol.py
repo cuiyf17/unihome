@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
@@ -457,7 +458,10 @@ def decode_command_frame(
         iv: bytes | None = frame.iv
     elif ver == "3.4":
         frame, consumed = unpack_frame(buf, hmac_key=key, has_retcode=has_retcode, _hdr=hdr)
-        plain = aes_ecb_decrypt(key, frame.payload, unpad=True) if frame.payload else b""
+        try:
+            plain = aes_ecb_decrypt(key, frame.payload, unpad=True) if frame.payload else b""
+        except (TuyaCryptoError, binascii.Error, ValueError) as exc:
+            raise TuyaProtocolError(str(exc)) from exc
         if plain.startswith((PROTOCOL_34_HEADER, b"3.4\x00")):
             plain = plain[len(PROTOCOL_34_HEADER) :]
         iv = None
@@ -468,10 +472,16 @@ def decode_command_frame(
         if ver == "3.3":
             if payload.startswith((PROTOCOL_33_HEADER, b"3.3\x00")):
                 payload = payload[len(PROTOCOL_33_HEADER) :]
-            plain = aes_ecb_decrypt(local_key, payload, unpad=True) if payload else b""
+            try:
+                plain = aes_ecb_decrypt(local_key, payload, unpad=True) if payload else b""
+            except (TuyaCryptoError, binascii.Error, ValueError) as exc:
+                raise TuyaProtocolError(str(exc)) from exc
         elif payload.startswith(b"3.1") and len(payload) > 19:
-            enc_raw = base64.b64decode(payload[19:])
-            plain = aes_ecb_decrypt(local_key, enc_raw, unpad=True)
+            try:
+                enc_raw = base64.b64decode(payload[19:], validate=True)
+                plain = aes_ecb_decrypt(local_key, enc_raw, unpad=True)
+            except (TuyaCryptoError, binascii.Error, ValueError) as exc:
+                raise TuyaProtocolError(str(exc)) from exc
         elif payload and not payload.lstrip().startswith(b"{") and len(payload) % 16 == 0:
             try:
                 plain = aes_ecb_decrypt(local_key, payload, unpad=True)

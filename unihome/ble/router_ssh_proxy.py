@@ -143,10 +143,16 @@ echo "ARCH=$(uname -m)"
 PID=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
 echo "MIIO_BT_PID=${PID:-0}"
 TTY=""
-if [ -n "$PID" ]; then
-  TTY=$(ls -l /proc/$PID/fd 2>/dev/null | awk '/\/dev\/tty/{print $NF; exit}')
+if [ -f /tmp/unihome_bt_tap.tty ]; then
+  SAVED_TTY=$(cat /tmp/unihome_bt_tap.tty 2>/dev/null)
+  if [ -n "$SAVED_TTY" ] && [ -L "$SAVED_TTY" ] && [ -e "${SAVED_TTY}.real" ]; then
+    TTY="$SAVED_TTY"
+  fi
 fi
-if [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
+if [ -z "$TTY" ] && [ -n "$PID" ]; then
+  TTY=$(ls -l /proc/$PID/fd 2>/dev/null | awk '$(NF-1)=="->" && $(NF-2)!~/^[012]$/ && $NF ~ /^\/dev\/tty/ && $NF !~ /^\/dev\/(tty|ttyS0)$/{print $NF; exit}')
+fi
+if [ -z "$TTY" ] && [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
   TTY=/dev/ttyMSM1
 elif [ -z "$TTY" ] && [ -e /dev/ttyMSM1 ]; then
   TTY=/dev/ttyMSM1
@@ -266,7 +272,7 @@ local function ad_is_relevant(buf, pos, ad_len)
     pos = pos + 1
     if not ln or ln == 0 or pos + ln - 1 > stop then break end
     local ad_type = buf:byte(pos)
-    if ad_type == 0x2A or ad_type == 0x2B then
+    if ad_type == 0x29 or ad_type == 0x2A or ad_type == 0x2B then
       if ln >= 2 then return true end
     elseif ad_type == 0x16 then
       if ln >= 3 then
@@ -448,12 +454,18 @@ while running do
   local n = p.poll(fds, 250)
   if n and n > 0 then
     local ur = fds[uart].revents
+    if ur and (ur.HUP or ur.NVAL) then running = false end
     if ur and ur.ERR then last_termios_at = 0 end
-    if ur and ur.IN then
+    if running and ur and ur.IN then
       local h4_chunks = {}
       while to_pty.len < 65536 do
         local chunk, _e, eno = p.read(uart, 4096)
-        if not chunk or #chunk == 0 then break end
+        if not chunk or #chunk == 0 then
+          if chunk == "" or (chunk == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then
+            running = false
+          end
+          break
+        end
         q_push(to_pty, chunk)
         h4_chunks[#h4_chunks + 1] = chunk
       end
@@ -464,23 +476,29 @@ while running do
         if not q_drain(m, to_pty) then running = false end
       end
     end
-    if ur and ur.OUT and to_uart.len > 0 then
+    if running and ur and ur.OUT and to_uart.len > 0 then
       if not q_drain(uart, to_uart) then running = false end
     end
 
     local mr = fds[m].revents
+    if mr and (mr.HUP or mr.NVAL) then running = false end
     if mr and mr.ERR then last_termios_at = 0 end
-    if mr and mr.IN then
+    if running and mr and mr.IN then
       while to_uart.len < 65536 do
-        local chunk = p.read(m, 4096)
-        if not chunk or #chunk == 0 then break end
+        local chunk, _e, eno = p.read(m, 4096)
+        if not chunk or #chunk == 0 then
+          if chunk == "" or (chunk == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then
+            running = false
+          end
+          break
+        end
         q_push(to_uart, chunk)
       end
       if to_uart.len > 0 then
         if not q_drain(uart, to_uart) then running = false end
       end
     end
-    if mr and mr.OUT and to_pty.len > 0 then
+    if running and mr and mr.OUT and to_pty.len > 0 then
       if not q_drain(m, to_pty) then running = false end
     end
 
@@ -585,8 +603,25 @@ local function ad_has_mesh(buf, pos, ad_len)
     pos = pos + 1
     if not ln or ln == 0 or pos + ln - 1 > stop then break end
     local ad_type = buf:byte(pos)
-    if (ad_type == 0x2A or ad_type == 0x2B) and ln >= 2 then
+    if (ad_type == 0x29 or ad_type == 0x2A or ad_type == 0x2B) and ln >= 2 then
       return true
+    elseif ad_type == 0x16 and ln >= 3 then
+      local lo, hi = buf:byte(pos + 1, pos + 2)
+      local u16 = lo + hi * 256
+      if u16 == 0x1827 or u16 == 0x1828 then
+        return true
+      end
+    elseif (ad_type == 0x02 or ad_type == 0x03) and ln >= 3 then
+      local end_pos = pos + ln - 1
+      local idx = pos + 1
+      while idx + 1 <= end_pos do
+        local lo, hi = buf:byte(idx, idx + 1)
+        local u16 = lo + hi * 256
+        if u16 == 0x1827 or u16 == 0x1828 then
+          return true
+        end
+        idx = idx + 2
+      end
     end
     pos = pos + ln
   end
@@ -682,12 +717,15 @@ local function parse_frames(chunk)
   end
 end
 
+local cli_closed = false
 while true do
   fds[1].events.OUT = (#active + out.len > 0)
   local n = p.poll(fds, 1000)
   if n and n > 0 then
+    local r1 = fds[1].revents
+    if r1 and (r1.ERR or r1.HUP or r1.NVAL) then break end
     local r0 = fds[0].revents
-    if r0 and (r0.HUP or r0.ERR) then break end
+    if r0 and (r0.HUP or r0.ERR or r0.NVAL) then break end
     if r0 and r0.IN then
       local eof0 = false
       while true do
@@ -714,7 +752,7 @@ while true do
       end
       if eof0 then break end
     end
-    local rc = fds[cli].revents
+    local rc = (not cli_closed) and fds[cli] and fds[cli].revents
     if rc and rc.IN then
       local rx_chunks = {}
       local eof = false
@@ -732,11 +770,19 @@ while true do
         parse_frames(table.concat(rx_chunks))
       end
       if eof then
+        cli_closed = true
+        fds[cli] = nil
         pcall(p.close, cli)
-        os.exit(0)
+        if (#active + out.len) == 0 then break end
       end
     end
-    if rc and (rc.HUP or rc.ERR) and (#active + out.len) == 0 then break end
+    if not cli_closed and rc and (rc.HUP or rc.ERR or rc.NVAL) then
+      cli_closed = true
+      fds[cli] = nil
+      pcall(p.close, cli)
+      if (#active + out.len) == 0 then break end
+    end
+    local write_err = false
     while #active > 0 or out.head <= out.tail do
       if #active == 0 then
         active = out.parts[out.head]
@@ -759,12 +805,16 @@ while true do
       elseif eno == p.EAGAIN or eno == p.EINTR then
         break
       else
-        os.exit(0)
+        write_err = true
+        break
       end
     end
+    if write_err or (cli_closed and (#active + out.len) == 0) then break end
   end
 end
-pcall(p.close, cli)
+if not cli_closed then
+  pcall(p.close, cli)
+end
 '''.strip()
 
 
@@ -774,6 +824,7 @@ def _build_ensure_tap_sh() -> str:
         r'''
 SOCK=/tmp/unihome_bt_tap.sock
 PIDF=/tmp/unihome_bt_tap.pid
+SHPIDF=/tmp/unihome_bt_tap.sh.pid
 VERF=/tmp/unihome_bt_tap.ver
 LUAF=/tmp/unihome_bt_tap.lua
 RUNF=/tmp/unihome_bt_tap_run.sh
@@ -789,10 +840,16 @@ fi
 
 MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
 TTY=""
-if [ -n "$MP" ]; then
-  TTY=$(ls -l /proc/$MP/fd 2>/dev/null | awk '/\/dev\/tty/{print $NF; exit}')
+if [ -f /tmp/unihome_bt_tap.tty ]; then
+  SAVED_TTY=$(cat /tmp/unihome_bt_tap.tty 2>/dev/null)
+  if [ -n "$SAVED_TTY" ] && [ -L "$SAVED_TTY" ] && [ -e "${SAVED_TTY}.real" ]; then
+    TTY="$SAVED_TTY"
+  fi
 fi
-if [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
+if [ -z "$TTY" ] && [ -n "$MP" ]; then
+  TTY=$(ls -l /proc/$MP/fd 2>/dev/null | awk '$(NF-1)=="->" && $(NF-2)!~/^[012]$/ && $NF ~ /^\/dev\/tty/ && $NF !~ /^\/dev\/(tty|ttyS0)$/{print $NF; exit}')
+fi
+if [ -z "$TTY" ] && [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
   TTY=/dev/ttyMSM1
 elif [ -z "$TTY" ] && [ -e /dev/ttyMSM1 ]; then
   TTY=/dev/ttyMSM1
@@ -813,16 +870,18 @@ cat > "$LUAF" <<'__UH_TAP_LUA__'
         + r'''
 {
   echo '#!/bin/sh'
-  printf "TTY='%s'\nSOCK='%s'\nPIDF='%s'\nVERF='%s'\nLUAF='%s'\nINIT_CFLAG='%s'\nTAP_VER='%s'\n" \
-    "$TTY" "$SOCK" "$PIDF" "$VERF" "$LUAF" "$INIT_CFLAG" "$TAP_VER"
+  printf "TTY='%s'\nSOCK='%s'\nPIDF='%s'\nSHPIDF='%s'\nVERF='%s'\nLUAF='%s'\nINIT_CFLAG='%s'\nTAP_VER='%s'\n" \
+    "$TTY" "$SOCK" "$PIDF" "$SHPIDF" "$VERF" "$LUAF" "$INIT_CFLAG" "$TAP_VER"
   cat <<'__UH_TAP_RUN__'
 trap '' PIPE
+echo "$$" > "$SHPIDF"
 restore_tty() {
+  [ "$(cat "$SHPIDF" 2>/dev/null)" = "$$" ] || return 0
   if [ -e "${TTY}.real" ]; then
     [ -L "$TTY" ] && rm -f "$TTY"
     [ ! -e "$TTY" ] && mv "${TTY}.real" "$TTY"
   fi
-  rm -f "$SOCK" "$PIDF"
+  rm -f "$SOCK" "$PIDF" "$SHPIDF"
   /etc/init.d/miio_bt start >/dev/null 2>&1 || true
 }
 trap restore_tty EXIT INT TERM
@@ -857,6 +916,7 @@ __UH_TAP_RUN__
 } > "$RUNF"
 chmod 700 "$RUNF"
 
+OLDSHP=$(cat "$SHPIDF" 2>/dev/null)
 if [ -f "$PIDF" ]; then
   OLDP=$(cat "$PIDF" 2>/dev/null)
   if [ -n "$OLDP" ]; then
@@ -869,7 +929,21 @@ if [ -f "$PIDF" ]; then
     kill -9 "$OLDP" 2>/dev/null || true
   fi
 fi
-rm -f "$SOCK"
+if [ -n "$OLDSHP" ]; then
+  w=0
+  while [ $w -lt 30 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill "$OLDSHP" 2>/dev/null || true
+  w=0
+  while [ $w -lt 10 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill -9 "$OLDSHP" 2>/dev/null || true
+fi
+rm -f "$SOCK" "$PIDF" "$SHPIDF"
 ( trap '' HUP PIPE; exec sh "$RUNF" </dev/null >/tmp/unihome_bt_tap.log 2>&1 ) &
 
 k=0
@@ -928,6 +1002,8 @@ while [ $i -lt 30 ] && pidof miio_bt >/dev/null 2>&1; do
   i=$((i+1))
 done
 killall -9 miio_bt >/dev/null 2>&1 || true
+OLDSHP=$(cat /tmp/unihome_bt_tap.sh.pid 2>/dev/null)
+rm -f /tmp/unihome_bt_tap.sh.pid
 if [ -f /tmp/unihome_bt_tap.pid ]; then
   TP=$(cat /tmp/unihome_bt_tap.pid 2>/dev/null)
   if [ -n "$TP" ]; then
@@ -937,7 +1013,22 @@ if [ -f /tmp/unihome_bt_tap.pid ]; then
       usleep 100000 2>/dev/null || sleep 1
       w=$((w+1))
     done
+    kill -9 "$TP" 2>/dev/null || true
   fi
+fi
+if [ -n "$OLDSHP" ]; then
+  w=0
+  while [ $w -lt 30 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill "$OLDSHP" 2>/dev/null || true
+  w=0
+  while [ $w -lt 10 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill -9 "$OLDSHP" 2>/dev/null || true
 fi
 RESTORE_TTYS=""
 if [ -f /tmp/unihome_bt_tap.tty ]; then
@@ -950,7 +1041,7 @@ for dev in $RESTORE_TTYS/dev/ttyMSM1 /dev/ttyMSM0; do
     [ ! -e "$dev" ] && mv "${dev}.real" "$dev"
   fi
 done
-rm -f /tmp/unihome_bt_tap.sock /tmp/unihome_bt_tap.pid /tmp/unihome_bt_tap.ver /tmp/unihome_bt_tap.tty /tmp/unihome_bt_tap.lua /tmp/unihome_bt_tap_run.sh /tmp/unihome_bt_stream.lua /tmp/unihome_bt_tap.log
+rm -f /tmp/unihome_bt_tap.sock /tmp/unihome_bt_tap.pid /tmp/unihome_bt_tap.sh.pid /tmp/unihome_bt_tap.ver /tmp/unihome_bt_tap.tty /tmp/unihome_bt_tap.lua /tmp/unihome_bt_tap_run.sh /tmp/unihome_bt_stream.lua /tmp/unihome_bt_tap.log
 /etc/init.d/miio_bt start >/dev/null 2>&1 || true
 sleep 1
 MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
@@ -1318,6 +1409,18 @@ class RouterBleProxyClient:
         except Exception:
             return ()
 
+    def _resolve_tracked_macs_or_none(self) -> tuple[str, ...] | None:
+        src = self._tracked_macs
+        if src is None:
+            return None
+        try:
+            raw = src() if callable(src) else src
+            if raw is None:
+                return None
+            return _normalize_mac_filter(raw)
+        except Exception:
+            return None
+
     def push_tracked_macs(self, *, force: bool = False) -> bool:
         """Push updated tracked-MAC allowlist over live SSH stdin when changed."""
         if self._native_tap_id and self._io_hub is not None:
@@ -1354,23 +1457,39 @@ class RouterBleProxyClient:
     async def stop(self, *, restore_router: bool = False) -> None:
         self._stop_ev.set()
         task, self._task = self._task, None
-        await self._kill_proc()
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        self.connected = False
         ap, self._askpass = self._askpass, None
         if ap:
-            await asyncio.to_thread(_remove_askpass, ap)
-        if restore_router:
-            with contextlib.suppress(Exception):
-                await self._restore_fn(self.config)
+            _remove_askpass(ap)
+        try:
+            await self._kill_proc()
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await finish_cleanup(task, grace=2.5)
+            self.connected = False
+            if restore_router:
+                with contextlib.suppress(Exception):
+                    await self._restore_fn(self.config)
 
     async def _kill_proc(self) -> None:
         proc, self._proc = self._proc, None
         if proc is not None:
             await finish_cleanup(kill_process(proc))
+
+    @staticmethod
+    async def _reap_proc_and_err(proc: Any, err_task: asyncio.Task[None] | None) -> None:
+        try:
+            if proc is not None:
+                await kill_process(proc)
+        finally:
+            if err_task is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(err_task, timeout=0.5)
+                if not err_task.done():
+                    err_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await err_task
 
     async def _drain_stderr(self, stream: Any) -> None:
         with contextlib.suppress(Exception):
@@ -1563,7 +1682,7 @@ class RouterBleProxyClient:
                             on_adv=_on_native_adv,
                             on_hb=_on_native_hb,
                             on_closed=_on_native_closed,
-                            tracked_provider=self._resolve_tracked_macs,
+                            tracked_provider=self._resolve_tracked_macs_or_none,
                         )
                     except Exception:
                         with contextlib.suppress(Exception):
@@ -1628,18 +1747,12 @@ class RouterBleProxyClient:
         finally:
             self.connected = False
             self._last_pushed_macs = ()
-            await self._kill_proc()
-            if err_task is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(err_task, timeout=0.5)
-                if not err_task.done():
-                    err_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await err_task
             ap = self._askpass or (askpass_holder[0] if askpass_holder else None)
             self._askpass = None
             if ap:
-                await asyncio.to_thread(_remove_askpass, ap)
+                _remove_askpass(ap)
+            proc, self._proc = self._proc, None
+            await finish_cleanup(self._reap_proc_and_err(proc, err_task), grace=2.5)
 
     async def _run_loop(self) -> None:
         attempt = 0
@@ -1699,6 +1812,7 @@ class RouterBleProxyManager:
         self._configs: dict[str, RouterBleProxyConfig] = {}
         self._clients: dict[str, RouterBleProxyClient] = {}
         self._stop_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_stop_by_pid: dict[str, asyncio.Task[Any]] = {}
         self._running = False
 
     def set_tracked_macs(self, tracked_macs: Callable[[], Iterable[str]] | Iterable[str] | None) -> None:
@@ -1735,8 +1849,20 @@ class RouterBleProxyManager:
         if self._running:
             self._reconcile_sync_hint()
 
+    def _track_pid_task(self, pid: str, task: asyncio.Task[Any]) -> None:
+        self._stop_tasks.add(task)
+        self._pending_stop_by_pid[pid] = task
+
+        def _done(done_task: asyncio.Task[Any]) -> None:
+            self._stop_tasks.discard(done_task)
+            if self._pending_stop_by_pid.get(pid) is done_task:
+                self._pending_stop_by_pid.pop(pid, None)
+
+        task.add_done_callback(_done)
+
     def _reconcile_sync_hint(self) -> None:
         # Remove/stop any proxy removed or disabled while running, then start newly enabled ones.
+        to_stop: list[tuple[str, RouterBleProxyClient, bool]] = []
         to_restart: list[tuple[str, RouterBleProxyConfig, RouterBleProxyClient, bool]] = []
         for pid in list(self._clients):
             cfg = self._configs.get(pid)
@@ -1746,16 +1872,32 @@ class RouterBleProxyManager:
                 if cfg is not None and cfg.enabled:
                     to_restart.append((pid, cfg, old, do_restore))
                 else:
-                    t = asyncio.create_task(old.stop(restore_router=do_restore))
-                    self._stop_tasks.add(t)
-                    t.add_done_callback(self._stop_tasks.discard)
+                    to_stop.append((pid, old, do_restore))
             else:
                 self._clients[pid].config = cfg
 
-        async def _swap_and_start(
-            pid: str, cfg: RouterBleProxyConfig, old: RouterBleProxyClient, do_restore: bool
+        async def _stop_after_prev(
+            prev: asyncio.Task[Any] | None,
+            old: RouterBleProxyClient,
+            do_restore: bool,
         ) -> None:
+            if prev is not None and not prev.done():
+                with contextlib.suppress(Exception):
+                    await prev
             await old.stop(restore_router=do_restore)
+
+        async def _swap_and_start(
+            pid: str,
+            cfg: RouterBleProxyConfig,
+            prev: asyncio.Task[Any] | None,
+            old: RouterBleProxyClient | None,
+            do_restore: bool,
+        ) -> None:
+            if prev is not None and not prev.done():
+                with contextlib.suppress(Exception):
+                    await prev
+            if old is not None:
+                await old.stop(restore_router=do_restore)
             if self._running and pid not in self._clients and self._configs.get(pid) == cfg:
                 cli = RouterBleProxyClient(
                     cfg,
@@ -1767,21 +1909,32 @@ class RouterBleProxyManager:
                 self._clients[pid] = cli
                 cli.start()
 
+        for pid, old, do_restore in to_stop:
+            prev = self._pending_stop_by_pid.get(pid)
+            t = asyncio.create_task(_stop_after_prev(prev, old, do_restore))
+            self._track_pid_task(pid, t)
+
         for pid, cfg, old, do_restore in to_restart:
-            t = asyncio.create_task(_swap_and_start(pid, cfg, old, do_restore))
-            self._stop_tasks.add(t)
-            t.add_done_callback(self._stop_tasks.discard)
+            prev = self._pending_stop_by_pid.get(pid)
+            t = asyncio.create_task(_swap_and_start(pid, cfg, prev, old, do_restore))
+            self._track_pid_task(pid, t)
+
         for pid, cfg in self._configs.items():
             if cfg.enabled and pid not in self._clients and not any(p == pid for p, *_ in to_restart):
-                cli = RouterBleProxyClient(
-                    cfg,
-                    self._on_adv,
-                    spawn_fn=self._spawn_fn,
-                    restore_fn=self._restore_fn,
-                    tracked_macs=self._tracked_macs,
-                )
-                self._clients[pid] = cli
-                cli.start()
+                prev = self._pending_stop_by_pid.get(pid)
+                if prev is not None and not prev.done():
+                    t = asyncio.create_task(_swap_and_start(pid, cfg, prev, None, False))
+                    self._track_pid_task(pid, t)
+                else:
+                    cli = RouterBleProxyClient(
+                        cfg,
+                        self._on_adv,
+                        spawn_fn=self._spawn_fn,
+                        restore_fn=self._restore_fn,
+                        tracked_macs=self._tracked_macs,
+                    )
+                    self._clients[pid] = cli
+                    cli.start()
 
     async def async_apply(
         self,

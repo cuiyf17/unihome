@@ -18,6 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from unihome.core.scale_s400 import S400_SENSOR_DEFS, S400_VIRTUAL_SIID, is_s400_model
 from unihome.core.spec import (
     _CENTIWATT_COMMENT_TOKENS,
     INT_FORMATS,
@@ -260,6 +261,15 @@ _PRIMARY_SENSING_PROPS = frozenset({
     "submersion-state",
     "smoke-status",
     "gas-status",
+})
+_PRIMARY_ON_SERVICES = frozenset({
+    "dishwasher",
+    "washer",
+    "dryer",
+    "fridge",
+    "hood",
+    "oven",
+    "microwave-oven",
 })
 _DIAGNOSTIC_PROPS = frozenset({
     "fault",
@@ -1315,10 +1325,14 @@ class _Builder:
                 )
             else:
                 ent.options.update(min=r.min, max=r.max, step=r.step or 1)
-        if (
-            platform in (Platform.BINARY_SENSOR, Platform.SENSOR)
-            and p_norm in _PRIMARY_SENSING_PROPS
-            and not self._has_primary
+        if not self._has_primary and (
+            (platform in (Platform.BINARY_SENSOR, Platform.SENSOR) and p_norm in _PRIMARY_SENSING_PROPS)
+            or (
+                platform is Platform.SWITCH
+                and p_norm == "on"
+                and default_cat is None
+                and svc.name in _PRIMARY_ON_SERVICES
+            )
         ):
             ent.primary = True
         if default_cat is not None:
@@ -1713,6 +1727,35 @@ def _finalize_entities(spec: DeviceSpec, model: str, ents: list[EntityDesc]) -> 
     return ents
 
 
+def _append_s400_entities(model: str, ents: list[EntityDesc]) -> list[EntityDesc]:
+    """Append virtual S400 body composition scale sensors without duplicating existing ones."""
+    if not is_s400_model(model):
+        return ents
+    existing_keys = {e.key for e in ents}
+    existing_refs = {(r.siid, r.piid) for e in ents for r in e.props.values()}
+    has_primary = any(e.primary for e in ents)
+    for piid, name, unit, dc, sc in S400_SENSOR_DEFS:
+        key = f"sensor_{S400_VIRTUAL_SIID}_{piid}"
+        ref = (S400_VIRTUAL_SIID, piid)
+        if key in existing_keys or ref in existing_refs:
+            continue
+        is_primary = (piid == 31) and not has_primary
+        if is_primary:
+            has_primary = True
+        ents.append(EntityDesc(
+            platform=Platform.SENSOR,
+            key=key,
+            name=name,
+            siid=S400_VIRTUAL_SIID,
+            props={"value": PropRef(S400_VIRTUAL_SIID, piid)},
+            device_class=dc,
+            unit=unit,
+            options={"state_class": sc},
+            primary=is_primary,
+        ))
+    return ents
+
+
 def build_entities(
     spec: DeviceSpec,
     model: str = "",
@@ -1740,13 +1783,15 @@ def build_entities(
                 if not hide_non_standard:
                     for e in ents:
                         e.disabled = False
-                    return _finalize_entities(spec, model, ents)
-                return ents
+                    return _append_s400_entities(model, _finalize_entities(spec, model, ents))
+                return _append_s400_entities(model, ents)
         ents = _Builder(spec, _merge(hand), hide_non_standard, model).build()
-        return _finalize_entities(spec, model, ents) if _is_router_device(spec, model) else ents
+        ents = _finalize_entities(spec, model, ents) if _is_router_device(spec, model) else ents
+        return _append_s400_entities(model, ents)
     ovs = _matching_overrides(model, overrides) if (model and overrides) else []
     ents = _Builder(spec, _merge(ovs), hide_non_standard, model).build()
-    return _finalize_entities(spec, model, ents) if _is_router_device(spec, model) else ents
+    ents = _finalize_entities(spec, model, ents) if _is_router_device(spec, model) else ents
+    return _append_s400_entities(model, ents)
 
 
 def _with_customizes(spec: DeviceSpec, model: str) -> list[EntityDesc] | None:

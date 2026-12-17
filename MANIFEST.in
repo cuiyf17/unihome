@@ -1,0 +1,5 @@
+include LICENSE
+include third_party/miot/LICENSE
+include third_party/miot/NOTICE.md
+include third_party/xg3/LICENSE.md
+include third_party/xg3/NOTICE.md

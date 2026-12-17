@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from unihome.net.engine import configure_tcp_socket, kill_process, safe_close_writer, validate_host
+from unihome.net.engine import configure_tcp_socket, finish_cleanup, kill_process, safe_close_writer, validate_host
 from unihome.transports._common import coerce_int, is_valid_port
 
 _LOG = logging.getLogger(__name__)
@@ -66,13 +66,19 @@ class ShellRunner(Protocol):
     async def close(self) -> None: ...
 
 
-def _strip_telnet(buf: bytearray) -> tuple[bytes, bytearray]:
-    """Pull plain bytes out of a telnet stream, dropping IAC negotiations.
+def _validate_telnet_creds(username: str, password: str) -> None:
+    if not isinstance(username, str) or any(ch in username for ch in ("\r", "\n", "\x00")):
+        raise ValueError("bad username")
+    if username:
+        validate_username(username)
+    if not isinstance(password, str) or any(ch in password for ch in ("\r", "\n", "\x00")):
+        raise ValueError("bad password")
 
-    Returns (clean_bytes, leftover) where leftover holds an incomplete trailing
-    IAC sequence to be prepended to the next chunk.
-    """
+
+def _scan_telnet(buf: bytes | bytearray) -> tuple[bytes, bytearray, list[tuple[int, int]]]:
+    """Extract plain bytes, trailing incomplete IAC bytes, and option negotiations."""
     out = bytearray()
+    negs: list[tuple[int, int]] = []
     i = 0
     n = len(buf)
     while i < n:
@@ -82,25 +88,42 @@ def _strip_telnet(buf: bytearray) -> tuple[bytes, bytearray]:
             i += 1
             continue
         if i + 1 >= n:
-            return bytes(out), buf[i:]
+            return bytes(out), bytearray(buf[i:]), negs
         cmd = buf[i + 1]
         if cmd == _IAC:  # escaped literal 0xFF
             out.append(_IAC)
             i += 2
         elif cmd in (_DO, _DONT, _WILL, _WONT):
             if i + 2 >= n:
-                return bytes(out), buf[i:]
+                return bytes(out), bytearray(buf[i:]), negs
+            negs.append((cmd, buf[i + 2]))
             i += 3  # option byte follows; we answer elsewhere
         elif cmd == _SB:  # sub-negotiation until IAC SE
             j = i + 2
-            while j + 1 < n and not (buf[j] == _IAC and buf[j + 1] == _SE):
+            while j + 1 < n:
+                if buf[j] == _IAC:
+                    if buf[j + 1] == _SE:
+                        break
+                    if buf[j + 1] == _IAC:
+                        j += 2
+                        continue
                 j += 1
             if j + 1 >= n:
-                return bytes(out), buf[i:]
+                return bytes(out), bytearray(buf[i:]), negs
             i = j + 2
         else:
             i += 2
-    return bytes(out), bytearray()
+    return bytes(out), bytearray(), negs
+
+
+def _strip_telnet(buf: bytearray) -> tuple[bytes, bytearray]:
+    """Pull plain bytes out of a telnet stream, dropping IAC negotiations.
+
+    Returns (clean_bytes, leftover) where leftover holds an incomplete trailing
+    IAC sequence to be prepended to the next chunk.
+    """
+    clean, leftover, _ = _scan_telnet(buf)
+    return clean, leftover
 
 
 class TelnetShell:
@@ -143,12 +166,7 @@ class TelnetShell:
             raise ValueError("bad port")
         assert port_i is not None
         self.port = port_i
-        if not isinstance(username, str) or any(ch in username for ch in ("\r", "\n", "\x00")):
-            raise ValueError("bad username")
-        if username:
-            validate_username(username)
-        if not isinstance(password, str) or any(ch in password for ch in ("\r", "\n", "\x00")):
-            raise ValueError("bad password")
+        _validate_telnet_creds(username, password)
         self.username = username
         self._password = password
         self._login_prompt = login_prompt
@@ -164,6 +182,8 @@ class TelnetShell:
         return f"TelnetShell(host={self.host!r}, port={self.port!r})"
 
     async def connect(self) -> None:
+        self.host = validate_host(self.host)
+        _validate_telnet_creds(self.username, self._password)
         self._buf.clear()
         self._pending.clear()
         self._reader, self._writer = await asyncio.wait_for(
@@ -238,16 +258,17 @@ class TelnetShell:
         if self._writer is None:
             raise RuntimeError("TelnetShell.connect() must be awaited first")
         sentinel = "__uh_done__"
-        await self._send_line(f"{command}; echo {sentinel} $?")
+        cmd_sentinel = '__uh_""done__'
+        await self._send_line(f"{command}; echo {cmd_sentinel} $?")
         before = await self._read_until(sentinel.encode(), timeout=timeout)
         tail = await self._read_until(b"\n", timeout=timeout)
         code_str = tail.decode("utf-8", "replace").strip()
-        code = int(code_str) if code_str.lstrip("-").isdigit() else None
+        code = int(code_str) if code_str.isascii() and code_str.lstrip("-").isdigit() and len(code_str) <= 12 else None
         body = before.decode("utf-8", "replace").splitlines()
         # drop the final sentinel line and the echoed command line if present
         if body and sentinel in body[-1]:
             body = body[:-1]
-        if body and command in body[0]:
+        if body and (command in body[0] or cmd_sentinel in body[0]):
             body = body[1:]
         return ShellResult(stdout="\n".join(body).strip(), exit_code=code)
 
@@ -276,13 +297,9 @@ class TelnetShell:
         await self._writer.drain()
 
     async def _handle_negotiation(self, raw: bytes) -> None:
-        i = 0
-        while i + 2 < len(raw):
-            if raw[i] == _IAC and raw[i + 1] in (_DO, _WILL, _DONT, _WONT):
-                await self._refuse(raw[i + 1], raw[i + 2])
-                i += 3
-            else:
-                i += 1
+        _, _, negs = _scan_telnet(raw)
+        for cmd, opt in negs:
+            await self._refuse(cmd, opt)
 
     async def _read_chunk(self, timeout: float) -> None:
         assert self._reader is not None
@@ -290,8 +307,9 @@ class TelnetShell:
         if not chunk:
             raise ConnectionError("telnet connection closed")
         raw = bytes(self._pending) + chunk
-        await self._handle_negotiation(raw)
-        clean, self._pending = _strip_telnet(bytearray(raw))
+        clean, self._pending, negs = _scan_telnet(raw)
+        for cmd, opt in negs:
+            await self._refuse(cmd, opt)
         if len(self._buf) + len(clean) > 1 << 20:
             raise ConnectionError("telnet output exceeded buffer limit")
         self._buf.extend(clean)
@@ -382,13 +400,14 @@ class SshShell:
         ]
         proc = await asyncio.create_subprocess_exec(
             *argv,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except (TimeoutError, asyncio.CancelledError):
-            await kill_process(proc)
+            await finish_cleanup(kill_process(proc))
             raise
         return ShellResult(
             stdout=out.decode("utf-8", "replace").strip(),

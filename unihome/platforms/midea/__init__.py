@@ -9,9 +9,9 @@ from unihome.platforms._lan_common import (
     SimpleLanPlatformMixin,
     expand_exports,
     extract_spec_loader,
-    make_platform_getattr,
     normalize_lan_device_entry,
     normalize_lan_platform_options,
+    resolve_lazy_export,
 )
 from unihome.platforms.base import (
     DeviceModel,
@@ -150,10 +150,17 @@ class MideaPlatform(SimpleLanPlatformMixin, Platform):
         raw_is_fe = opts.get("is_fe")
         is_fe = None if raw_is_fe is None else bool(raw_is_fe)
 
+        raw_did = opts.get("device_id")
+        device_id = (
+            int(raw_did.strip(), 0)
+            if isinstance(raw_did, str) and raw_did.strip()
+            else int(raw_did or 0)
+        )
+
         cfg = MideaConfig(
             host=str(opts["host"]).strip(),
             port=port,
-            device_id=int(opts.get("device_id") or 0),
+            device_id=device_id,
             device_type=_parse_device_type(opts.get("device_type")),
             version=version,
             token=str(opts.get("token") or "").strip(),
@@ -187,11 +194,24 @@ def entry_platform_options(options: Mapping[str, Any]) -> dict[str, Any] | None:
     return normalize_lan_platform_options(options, "midea", _normalize_device_entry)
 
 
-def _platform_cls() -> type[Platform]:
-    return MideaPlatform
+def _import_sub(sub: str) -> Any:
+    if sub == ".client":
+        from . import client as mod
+    elif sub == ".converter":
+        from . import converter as mod
+    elif sub == ".protocol":
+        from . import protocol as mod
+    elif sub == ".security":
+        from . import security as mod
+    elif sub == ".transport":
+        from . import transport as mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {sub!r}")
+    return mod
 
 
-__getattr__ = make_platform_getattr(__name__, globals(), _EXPORTS, _platform_cls)
+def __getattr__(name: str) -> Any:
+    return resolve_lazy_export(__name__, globals(), name, _EXPORTS, lambda: MideaPlatform, _import_sub)
 
 
 def __dir__() -> list[str]:

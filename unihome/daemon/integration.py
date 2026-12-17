@@ -38,6 +38,7 @@ TRANSPORT_MODULES: dict[TransportKind, str] = {
     TransportKind.MIIO_LAN: "unihome.transports.miio_lan",
     TransportKind.CLOUD_MQTT: "unihome.transports.cloud",
     TransportKind.CLOUD_HTTP: "unihome.transports.cloud",
+    TransportKind.ESPHOME_MESH: "unihome.transports.esphome_mesh",
 }
 
 
@@ -173,9 +174,11 @@ class _HubAdapter:
         if not self.started:
             return
         self.started = False
-        if hasattr(self.router, "stop"):
-            await _maybe_await(self.router.stop())
-        await _maybe_await(self.hub.stop())
+        try:
+            if hasattr(self.router, "stop"):
+                await _maybe_await(self.router.stop())
+        finally:
+            await _maybe_await(self.hub.stop())
 
     async def list_devices(self) -> list[DeviceInfo]:
         return list(self.hub.devices.values())
@@ -225,7 +228,12 @@ async def default_stack_factory(cfg: Config) -> tuple[EventBus, HubLike]:
     for kind, tc in cfg.transports.items():
         if not tc.enabled:
             continue
-        create = _load(TRANSPORT_MODULES[kind], "create_transport")
+        mod_name = TRANSPORT_MODULES.get(kind)
+        if not mod_name:
+            raise StackUnavailable(
+                f"transport {kind.value} is not available as a standalone daemon transport"
+            )
+        create = _load(mod_name, "create_transport")
         options = dict(tc.options)
         try:
             if _accepts_fourth_positional(create):

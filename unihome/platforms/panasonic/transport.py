@@ -387,9 +387,18 @@ class PanasonicLanTransport(BaseLanPlatformTransport):
         self._apply_reported(dev, reported)
 
     def _switch_device_model(self, dev: ManagedLanDevice, new_model: str) -> None:
+        new_urn = URN_BY_MODEL.get(new_model, URN_BY_MODEL[MODEL_AC_LAN])
+        if dev.info.model == new_model and dev.info.urn == new_urn:
+            return
         dev.info.model = new_model
+        dev.info.urn = new_urn
         dev.meta["converter"] = CONVERTERS.get(new_model, PanasonicConverter(new_model))
         self._ensure_model_spec(new_model)
+        if self._started:
+            self.bus.publish(
+                DEVICES,
+                DevicesEvent(self.kind, [d.info for d in self._devices.values()], origin=self),
+            )
 
     async def _write_props(
         self,
@@ -505,6 +514,9 @@ class PanasonicChinaCloudTransport(Transport):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._poll_task
             self._poll_task = None
+        if self._static_session is not None and getattr(self._static_session, "_owns_session", False):
+            with contextlib.suppress(Exception):
+                await self._static_session.close()
         for md in self._devs.values():
             md.online = None
         self.health.state = "disabled"
@@ -512,7 +524,12 @@ class PanasonicChinaCloudTransport(Transport):
 
     async def _poll_loop(self) -> None:
         while self._started:
-            await self.poll_once()
+            try:
+                await self.poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._record_error(exc, disconnect=False)
             if not self._started:
                 break
             await asyncio.sleep(self._poll_interval)
@@ -533,13 +550,13 @@ class PanasonicChinaCloudTransport(Transport):
             tok = md.token or str(tokens.get(md.cfg.device_id) or "")
             if not tok:
                 continue
-            proto = resolve_protocol(
-                md.cfg.device_id,
-                None if md.subtype == DEVICE_SUBTYPE_AUTO else md.subtype,
-                {"devSubTypeId": md.cfg.dev_sub_type_id},
-            )
             t0 = time.monotonic()
             try:
+                proto = resolve_protocol(
+                    md.cfg.device_id,
+                    None if md.subtype == DEVICE_SUBTYPE_AUTO else md.subtype,
+                    {"devSubTypeId": md.cfg.dev_sub_type_id},
+                )
                 raw = await sess.async_fetch_device_status(
                     md.cfg.device_id,
                     tok,
@@ -547,31 +564,31 @@ class PanasonicChinaCloudTransport(Transport):
                     dev_sub_type_id=md.cfg.dev_sub_type_id,
                     device_name=md.info.name,
                 )
+                self._record_rtt((time.monotonic() - t0) * 1000.0)
+                any_ok = True
+                md.token = tok
+                md.raw_state = raw
+                md.command_cache.clear()
+                if md.subtype == DEVICE_SUBTYPE_AUTO:
+                    md.subtype = detect_device_subtype(
+                        md.cfg.device_id,
+                        {"devSubTypeId": md.cfg.dev_sub_type_id, **raw},
+                    )
+                    md.info.extra["subtype"] = md.subtype
+                self._set_dev_online(md, True)
+                conv = CONVERTERS.get(md.info.model, PanasonicConverter(md.info.model))
+                pvs, _ = conv.decode(raw, device=md.info)
+                for pv in pvs:
+                    k = (pv.key.siid, pv.key.piid)
+                    if md.values.get(k) != pv.value:
+                        md.values[k] = pv.value
+                        self.bus.publish(PROP, pv)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._set_dev_online(md, False)
                 self._record_error(exc, disconnect=False)
                 continue
-
-            self._record_rtt((time.monotonic() - t0) * 1000.0)
-            any_ok = True
-            md.token = tok
-            md.raw_state = raw
-            if md.subtype == DEVICE_SUBTYPE_AUTO:
-                md.subtype = detect_device_subtype(
-                    md.cfg.device_id,
-                    {"devSubTypeId": md.cfg.dev_sub_type_id, **raw},
-                )
-                md.info.extra["subtype"] = md.subtype
-            self._set_dev_online(md, True)
-            conv = CONVERTERS.get(md.info.model, PanasonicConverter(md.info.model))
-            pvs, _ = conv.decode(raw, device=md.info)
-            for pv in pvs:
-                k = (pv.key.siid, pv.key.piid)
-                if md.values.get(k) != pv.value:
-                    md.values[k] = pv.value
-                    self.bus.publish(PROP, pv)
 
         if any_ok:
             self.health.connected = True
@@ -619,14 +636,14 @@ class PanasonicChinaCloudTransport(Transport):
                 for pv in group:
                     codes[(did, pv.key.siid, pv.key.piid)] = CODE_TIMEOUT
                 continue
-            conv = CONVERTERS.get(md.info.model, PanasonicConverter(md.info.model))
-            changes = conv.encode_set(did, group, device=md.info)
-            proto = resolve_protocol(
-                md.cfg.device_id,
-                None if md.subtype == DEVICE_SUBTYPE_AUTO else md.subtype,
-                {"devSubTypeId": md.cfg.dev_sub_type_id},
-            )
             try:
+                conv = CONVERTERS.get(md.info.model, PanasonicConverter(md.info.model))
+                changes = conv.encode_set(did, group, device=md.info)
+                proto = resolve_protocol(
+                    md.cfg.device_id,
+                    None if md.subtype == DEVICE_SUBTYPE_AUTO else md.subtype,
+                    {"devSubTypeId": md.cfg.dev_sub_type_id},
+                )
                 applied = await sess.async_send_device_command(
                     md.cfg.device_id,
                     tok,

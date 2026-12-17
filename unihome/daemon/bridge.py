@@ -195,6 +195,16 @@ class _RichEntity:
         return keys
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _to_hvac_mode(label: str) -> str | None:
     low = label.strip().lower()
     if low in _HA_HVAC_MODES:
@@ -499,15 +509,23 @@ def _build_rich_entity(
             step = float(sr[2]) if len(sr) > 2 and sr[2] is not None else (
                 float(sp_prop.value_range.step) if sp_prop and sp_prop.value_range and sp_prop.value_range.step else 1.0
             )
+            if not math.isfinite(step) or step <= 0:
+                raise EntityError("speed_range step must be > 0")
             ent.speed_range = (float(sr[0]), float(sr[1]), step)
         elif sp_prop is not None and sp_prop.value_range is not None:
             vr = sp_prop.value_range
-            ent.speed_range = (float(vr.min), float(vr.max), float(vr.step or 1.0))
+            vr_step = float(vr.step) if vr.step is not None else 1.0
+            if not math.isfinite(vr_step) or vr_step <= 0:
+                vr_step = 1.0
+            ent.speed_range = (float(vr.min), float(vr.max), vr_step)
         elif sp_ref is not None:
+            step = float(options.get("speed_step", 1))
+            if not math.isfinite(step) or step <= 0:
+                raise EntityError("speed_step must be > 0")
             ent.speed_range = (
                 float(options.get("speed_min", 1)),
                 float(options.get("speed_max", 100)),
-                float(options.get("speed_step", 1)),
+                step,
             )
 
         mode_opts = _spec_prop_options(dev_spec, props.get("mode")) or _options_from_raw(
@@ -1088,8 +1106,7 @@ class MqttBridge:
         pl: dict[str, Any] = {
             "name": spec.name or spec.object_id.replace("_", " ").title(),
             "unique_id": f"{self.cfg.node_id}_{tdid}_{spec.object_id}",
-            "object_id": f"{tdid}_{spec.object_id}",
-            "has_entity_name": True,
+            "default_entity_id": f"{spec.component}.{tdid}_{spec.object_id}",
             "device": device,
             "origin": origin,
             "availability": availability,
@@ -1135,20 +1152,16 @@ class MqttBridge:
         elif c == "select":
             pl["options"] = list(spec.options.values())
         elif c == "light":
-            modes = ["onoff"]
             if spec.bright_siid is not None and spec.bright_piid is not None:
-                modes = ["brightness"]
                 pl["brightness_state_topic"] = f"{ent_base}/brightness"
                 pl["brightness_command_topic"] = f"{ent_base}/brightness/set"
                 pl["brightness_scale"] = spec.bright_max
             if spec.ct_siid is not None and spec.ct_piid is not None:
-                modes = ["color_temp"]
                 pl["color_temp_state_topic"] = f"{ent_base}/color_temp"
                 pl["color_temp_command_topic"] = f"{ent_base}/color_temp/set"
                 pl["color_temp_kelvin"] = True
                 pl["min_kelvin"] = spec.ct_min
                 pl["max_kelvin"] = spec.ct_max
-            pl["supported_color_modes"] = modes
         return pl
 
     def discovery_payload(self, dev: DeviceInfo, spec: EntitySpec | _RichEntity) -> dict[str, Any]:
@@ -1397,15 +1410,15 @@ class MqttBridge:
             if on_val is not None and _is_false_value(on_val, spec.off_value):
                 return "0"
         if "speed" in spec.props and spec.speed_range is not None:
-            sp = self._prop_val(did, spec, "speed")
-            if sp is None or isinstance(sp, bool):
+            fsp = _finite_float(self._prop_val(did, spec, "speed"))
+            if fsp is None:
                 return None
             lo, hi, _step = spec.speed_range
-            fsp = float(sp)
             if fsp <= 0 and lo <= 0:
                 return "0"
             if lo > 0:
-                pct = max(1, min(100, round(100 * (fsp - lo + 1) / (hi - lo + 1))))
+                denom = hi - lo + 1
+                pct = 100 if denom <= 0 else max(1, min(100, round(100 * (fsp - lo + 1) / denom)))
             else:
                 pct = max(0, min(100, round(_scale(fsp, (lo, hi), (0.0, 100.0)))))
             return str(pct)
@@ -1419,14 +1432,14 @@ class MqttBridge:
         return None
 
     def _cover_position(self, did: str, spec: _RichEntity) -> int | None:
-        pos_val = self._prop_val(did, spec, "position")
-        if pos_val is not None and not isinstance(pos_val, bool):
-            pct = round(_scale(float(pos_val), spec.pos_range, (0.0, 100.0)))
+        pos_f = _finite_float(self._prop_val(did, spec, "position"))
+        if pos_f is not None:
+            pct = round(_scale(pos_f, spec.pos_range, (0.0, 100.0)))
         else:
-            tgt_val = self._prop_val(did, spec, "target_position")
-            if tgt_val is None or isinstance(tgt_val, bool):
+            tgt_f = _finite_float(self._prop_val(did, spec, "target_position"))
+            if tgt_f is None:
                 return None
-            pct = round(_scale(float(tgt_val), spec.target_pos_range, (0.0, 100.0)))
+            pct = round(_scale(tgt_f, spec.target_pos_range, (0.0, 100.0)))
         pct = max(0, min(100, pct))
         return (100 - pct) if spec.position_reverse else pct
 
@@ -1841,6 +1854,8 @@ class MqttBridge:
             if pct > 0:
                 if "speed" in spec.props and spec.speed_range is not None:
                     lo, hi, step = spec.speed_range
+                    if not math.isfinite(step) or step <= 0:
+                        raise EntityError("invalid speed_range step")
                     steps = max(1.0, (hi - lo) / step + 1.0)
                     raw = min(hi, max(lo, lo + (math.ceil(pct / 100.0 * steps) - 1) * step))
                     raw_val: Any = round(raw) if float(step).is_integer() and float(lo).is_integer() else round(raw, 2)

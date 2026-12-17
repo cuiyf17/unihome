@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
@@ -390,18 +391,15 @@ def _as_float(val: Any) -> float | None:
     if isinstance(val, bool):
         return None
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        fval = float(val)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return fval if math.isfinite(fval) else None
 
 
 def _as_int(val: Any) -> int | None:
-    if isinstance(val, bool):
-        return None
-    try:
-        return round(float(val))
-    except (TypeError, ValueError):
-        return None
+    fval = _as_float(val)
+    return None if fval is None else round(fval)
 
 
 def _decode_enum(val: Any, str_map: Mapping[str, int], valid_ints: Container[int]) -> int | None:

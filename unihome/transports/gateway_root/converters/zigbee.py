@@ -28,12 +28,14 @@ a model; with one, the catalog's action name is added.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from typing import Any
 
 from unihome.core.types import ActionCall, Event, PropKey, PropValue, TransportKind
 from unihome.net.jsonwire import dumps_bytes, loads_object
+from unihome.transports._common import coerce_int
 
 from . import catalog as _catalog
 from . import semantics as _sem
@@ -49,11 +51,13 @@ def _decode_single_report(did: str, data: dict, *, res_map: ResMap | None = None
     for item in _dicts(data, "mi_spec"):
         if "eiid" in item:
             continue
-        try:
-            key = PropKey(did=did, siid=int(item["siid"]), piid=int(item["piid"]))
-            code = int(item.get("code", 0))
-        except _BAD_INT:
+        siid = coerce_int(item.get("siid"))
+        piid = coerce_int(item.get("piid"))
+        raw_code = item.get("code", 0)
+        code = 0 if raw_code is None else coerce_int(raw_code)
+        if siid is None or piid is None or code is None:
             continue
+        key = PropKey(did=did, siid=siid, piid=piid)
         val = item.get("value")
         if isinstance(val, str):
             val = val.rstrip("\x00\x08")
@@ -189,24 +193,23 @@ def decode_event(payload: bytes | str | dict, *, res_map: ResMap | None = None,
         return []
     out: list[Event] = []
     for item in _dicts(data, "mi_spec_event"):
-        if isinstance(item.get("siid"), bool) or isinstance(item.get("eiid"), bool):
+        siid = coerce_int(item.get("siid"))
+        eiid = coerce_int(item.get("eiid"))
+        if siid is None or eiid is None:
             continue
         raw_args = item.get("args")
-        try:
-            out.append(
-                Event(did=did, siid=int(item["siid"]), eiid=int(item["eiid"]),
-                      args=list(raw_args) if isinstance(raw_args, list) else [],
-                      source=TransportKind.GATEWAY_ROOT)
-            )
-        except _BAD_INT:
-            continue
+        out.append(
+            Event(did=did, siid=siid, eiid=eiid,
+                  args=list(raw_args) if isinstance(raw_args, list) else [],
+                  source=TransportKind.GATEWAY_ROOT)
+        )
     prof = _catalog.profile(model) if model else None
     for item in _dicts(data, "mi_spec"):
         if "eiid" not in item:
             continue
-        try:
-            siid, eiid = int(item["siid"]), int(item["eiid"])
-        except _BAD_INT:
+        siid = coerce_int(item.get("siid"))
+        eiid = coerce_int(item.get("eiid"))
+        if siid is None or eiid is None:
             continue
         if item.get("code", 0):
             continue
@@ -315,10 +318,31 @@ def lumi_miot_reverse_map(model: str | None) -> dict[tuple[int, int], tuple[tupl
     return {k: tuple(v) for k, v in out.items()}
 
 
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        return f if math.isfinite(f) else None
+    return None
+
+
 def _encode_u8_power_on(val: Any) -> int:
     if isinstance(val, str):
         return 1 if val.strip().lower() in ("1", "previous", "default", "on") else 0
-    return 1 if int(val) else 0
+    if isinstance(val, bool):
+        return int(val)
+    fv = _finite_float(val)
+    return 1 if fv is not None and fv != 0 else 0
 
 
 def _encode_miot_lumi_val(mode: str, val: Any) -> Any:
@@ -327,13 +351,17 @@ def _encode_miot_lumi_val(mode: str, val: Any) -> Any:
     if mode == "u8_power_on":
         return _encode_u8_power_on(val)
     if mode == "u8_1_100":
-        return max(1, min(100, round(float(val))))
+        fv = _finite_float(val)
+        return max(1, min(100, round(fv))) if fv is not None else val
     if mode == "u8_0_100":
-        return max(0, min(100, round(float(val))))
+        fv = _finite_float(val)
+        return max(0, min(100, round(fv))) if fv is not None else val
     if mode == "curtain_motor":
         if isinstance(val, str):
             return {"close": 0, "open": 1, "pause": 2, "stop": 2}.get(val.strip().lower(), 2)
-        iv = int(val)
+        iv = coerce_int(val)
+        if iv is None:
+            return val
         return {0: 2, 1: 1, 2: 0}.get(iv, iv)
     return val
 
@@ -347,22 +375,30 @@ def decode_miot_lumi_val(mode: str, val: Any) -> Any:
     if mode == "u8_power_on":
         return _encode_u8_power_on(val)
     if mode == "u8_1_100":
-        return max(1, min(100, round(float(val) * 100.0 / 255.0)))
+        fv = _finite_float(val)
+        return max(1, min(100, round(fv * 100.0 / 255.0))) if fv is not None else None
     if mode in ("u8_0_100", "u8_0_100_ro"):
-        return max(0, min(100, round(float(val))))
+        fv = _finite_float(val)
+        return max(0, min(100, round(fv))) if fv is not None else None
     if mode == "hpa_to_pa":
-        return round(float(val) * 100.0, 2)
+        fv = _finite_float(val)
+        return round(fv * 100.0, 2) if fv is not None else None
     if mode == "smoke_status":
         return 2 if bool(val) else 1
     if mode == "curtain_motor":
         if isinstance(val, str):
             return {"pause": 0, "stop": 0, "open": 1, "close": 2}.get(val.strip().lower(), val)
-        iv = int(val)
+        iv = coerce_int(val)
+        if iv is None:
+            return None
         return {0: 2, 1: 1, 2: 0}.get(iv, iv)
     if mode == "curtain_status":
         if isinstance(val, str):
             return {"opening": 1, "closing": 2, "stop": 4}.get(val.strip().lower(), 4)
-        return {1: 1, 0: 2, 2: 4}.get(int(val), 4)
+        iv = coerce_int(val)
+        if iv is None:
+            return 4
+        return {1: 1, 0: 2, 2: 4}.get(iv, 4)
     return val
 
 

@@ -365,6 +365,7 @@ class PinningCertProvider:
         self._lock = asyncio.Lock()
         self._known_ca: bytes | None = None
         self._root_miss_until: float = 0.0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     async def _bundle(self) -> Any:
         from unihome.transports.central_mips import CertsUnavailable
@@ -602,13 +603,27 @@ class PinningCertProvider:
         if removed and self._persist is not None:
             res = self._persist("central_pins", dict(self.pins))
             if res is not None and inspect.isawaitable(res):
+                async def _run_persist(aw: Any) -> None:
+                    await aw
+
                 try:
-                    asyncio.get_running_loop().create_task(res)
+                    loop = asyncio.get_running_loop()
                 except RuntimeError:
                     close = getattr(res, "close", None)
                     if callable(close):
                         close()
+                else:
+                    task = loop.create_task(_run_persist(res))
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._on_persist_done)
         return removed
+
+    def _on_persist_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _LOG.warning("persisting central_pins failed: %s", type(exc).__name__)
 
     def report_auth_failure(self) -> Any:
         """The hub refused the client cert: let the cert's owner renew it."""

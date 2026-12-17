@@ -20,7 +20,7 @@ from . import protocol as P
 from .crypto import coerce_local_key, derive_session_key, hmac_sha256
 
 _LOG = logging.getLogger(__name__)
-MAX_RECV_BUF = 65536
+MAX_RECV_BUF = 131072
 
 _EXPECT_NEG_RESP = frozenset({P.SESS_KEY_NEG_RESP})
 _EXPECT_NONE: frozenset[int] = frozenset()
@@ -471,12 +471,12 @@ class TuyaLanClient:
         timeout: float | None = None,
         wait_response: bool = True,
     ) -> P.TuyaFrame | None:
-        if self._writer is None:
+        if self._writer is None or self._writer.is_closing():
             raise ConnectionError("Tuya TCP client is not connected")
         loop = asyncio.get_running_loop()
         wait_timeout = self.cfg.read_timeout if timeout is None else float(timeout)
         async with self._cmd_lock:
-            if self._writer is None:
+            if self._writer is None or self._writer.is_closing():
                 raise ConnectionError("Tuya TCP client is not connected")
             seqno = self._next_seq()
             wire = P.encode_command_frame(
@@ -603,8 +603,19 @@ class TuyaLanClient:
                 await self.heartbeat()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                await safe_close_writer(self._writer)
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                self.connected = False
+                self._ready_event.clear()
+                if self._hb_task is asyncio.current_task():
+                    self._hb_task = None
+                writer, self._writer = self._writer, None
+                self._reader = None
+                rd = self._read_task
+                if rd is not None and not rd.done():
+                    rd.cancel()
+                await safe_close_writer(writer)
+                self._fail_waiters(err or "heartbeat failed")
                 break
             await asyncio.sleep(interval)
 

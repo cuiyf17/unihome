@@ -76,7 +76,7 @@ def _extract_dids_from_token(token: str) -> tuple[set[str], set[str], set[str]]:
             dids.add(candidate)
         elif candidate.startswith("lumi."):
             dids.add(candidate.lower())
-            ieee = candidate[5:].lower().lstrip("0x")
+            ieee = candidate[5:].lower().removeprefix("0x")
             if ieee:
                 dids.add(ieee)
         elif candidate.startswith("0x") and len(candidate) >= 10:

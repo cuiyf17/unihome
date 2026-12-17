@@ -21,6 +21,7 @@ from typing import Any
 from unihome.core.entities import EntityDesc, Platform, PropRef
 from unihome.core.types import Event, PropKey, PropValue, TransportKind
 from unihome.net.jsonwire import dumps_bytes, loads_object
+from unihome.transports._common import coerce_int
 
 MGL03_MODELS: tuple[str, ...] = ("lumi.gateway.mgl03",)
 GATEWAY_MODEL_PREFIXES: tuple[str, ...] = (
@@ -122,11 +123,11 @@ def decode_miio_props(payload: bytes | str | dict[str, Any], *, default_did: str
         did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
-        try:
-            siid = int(item["siid"])
-            piid = int(item["piid"])
-            code = int(item.get("code", 0) or 0)
-        except _BAD_INT:
+        siid = coerce_int(item["siid"])
+        piid = coerce_int(item["piid"])
+        raw_code = item.get("code", 0)
+        code = 0 if raw_code is None else coerce_int(raw_code)
+        if siid is None or piid is None or code is None:
             continue
         # ``set_properties`` acks in ``result`` carry code without value; decode_miio_write_acks handles them.
         if is_result and "value" not in item and code == 0:
@@ -155,11 +156,11 @@ def decode_miio_write_acks(
         did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
-        try:
-            siid = int(item["siid"])
-            piid = int(item["piid"])
-            code = int(item.get("code", 0) or 0)
-        except _BAD_INT:
+        siid = coerce_int(item["siid"])
+        piid = coerce_int(item["piid"])
+        raw_code = item.get("code", 0)
+        code = 0 if raw_code is None else coerce_int(raw_code)
+        if siid is None or piid is None or code is None:
             continue
         out.append((did, siid, piid, code))
     return out
@@ -211,10 +212,9 @@ def decode_miio_events(
         did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
-        try:
-            siid = int(item["siid"])
-            eiid = int(item["eiid"])
-        except _BAD_INT:
+        siid = coerce_int(item["siid"])
+        eiid = coerce_int(item["eiid"])
+        if siid is None or eiid is None:
             continue
         args = item.get("arguments")
         out.append(Event(

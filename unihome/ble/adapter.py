@@ -54,7 +54,7 @@ from .bthome import (
     bthome_to_updates,
     parse_bthome,
 )
-from .catalog import decode_convs, resolve_ble_convs
+from .catalog import decode_convs, is_ble_catalog_ready, resolve_ble_convs
 from .mibeacon import (
     MiBeaconError,
     MiBeaconObject,
@@ -210,8 +210,56 @@ class _Dev:
     last_seen: float = 0.0
     reboot_cnt: int | None = None
     reboot_hits: int = 0
+    bt_max_cnt: int | None = None
+    bt_cnt_mask: int = 0
+    bt_last_seen: float = 0.0
+    bt_reboot_cnt: int | None = None
+    bt_reboot_hits: int = 0
     proxy_obs: dict[str, ProxyObs] = field(default_factory=dict)
     _eid_convs: dict[tuple[int, int | None], tuple[Any, ...]] | None = None
+
+
+def _advance_u32_window(
+    max_cnt: int | None,
+    cnt_mask: int,
+    last_seen: float,
+    reboot_cnt: int | None,
+    reboot_hits: int,
+    cnt: int,
+    now: float,
+) -> tuple[bool, bool, int, int, float, int | None, int]:
+    """Advance a wrap-safe 64-bit sliding replay window with reboot recovery.
+
+    Returns ``(accepted, did_reset, max_cnt, cnt_mask, last_seen, reboot_cnt, reboot_hits)``.
+    """
+    if max_cnt is None:
+        return True, False, cnt, 1, now, None, 0
+    fwd = (cnt - max_cnt) & 0xFFFFFFFF
+    if 1 <= fwd <= _U32_HALF:
+        new_mask = ((cnt_mask << fwd) | 1) & _U64_MASK if fwd < 64 else 1
+        return True, False, cnt, new_mask, now, None, 0
+    bwd = (max_cnt - cnt) & 0xFFFFFFFF
+    in_window = bwd < 64 and cnt != 0
+    next_after_reboot = reboot_cnt is not None and cnt == reboot_cnt + 1
+    seen_in_window = in_window and bool(cnt_mask & (1 << bwd))
+    if (fwd == 0 or seen_in_window) and not next_after_reboot:
+        return False, False, max_cnt, cnt_mask, last_seen, reboot_cnt, reboot_hits
+    if in_window and reboot_cnt is None:
+        return True, False, max_cnt, cnt_mask | (1 << bwd), now, reboot_cnt, reboot_hits
+    reset_ok = False
+    if last_seen > 0.0 and (now - last_seen) >= _REBOOT_SILENCE_S and (cnt < max_cnt or cnt in (0, 1)):
+        reset_ok = True
+    elif reboot_cnt is not None and cnt > reboot_cnt and (not in_window or next_after_reboot):
+        reboot_hits += 1
+        reboot_cnt = cnt
+        if reboot_hits >= 2:
+            reset_ok = True
+    elif not in_window and cnt < max_cnt:
+        reboot_cnt = cnt
+        reboot_hits = 1
+    if not reset_ok:
+        return False, False, max_cnt, cnt_mask, last_seen, reboot_cnt, reboot_hits
+    return True, True, cnt, 1, now, None, 0
 
 
 class BleAdapter:
@@ -803,55 +851,39 @@ class BleAdapter:
 
     def _accept_v4_counter(self, dev: _Dev, cnt: int, now: float) -> bool:
         """Wrap-safe 64-bit sliding replay window for multi-proxy MiBeacon v4/v5."""
-        if dev.max_cnt is None:
-            dev.max_cnt = cnt
-            dev.cnt_mask = 1
-            dev.last_seen = now
-            dev.reboot_cnt = None
-            dev.reboot_hits = 0
-            return True
-        fwd = (cnt - dev.max_cnt) & 0xFFFFFFFF
-        if 1 <= fwd <= _U32_HALF:
-            dev.cnt_mask = ((dev.cnt_mask << fwd) | 1) & _U64_MASK if fwd < 64 else 1
-            dev.max_cnt = cnt
-            dev.last_seen = now
-            dev.reboot_cnt = None
-            dev.reboot_hits = 0
-            return True
-        bwd = (dev.max_cnt - cnt) & 0xFFFFFFFF
-        in_window = bwd < 64 and cnt != 0
-        next_after_reboot = dev.reboot_cnt is not None and cnt == dev.reboot_cnt + 1
-        seen_in_window = in_window and bool(dev.cnt_mask & (1 << bwd))
-        if (fwd == 0 or seen_in_window) and not next_after_reboot:
-            return False
-        if in_window and dev.reboot_cnt is None:
-            dev.cnt_mask |= 1 << bwd
-            dev.last_seen = now
-            return True
-        reset_ok = False
-        if dev.last_seen > 0.0 and (now - dev.last_seen) >= _REBOOT_SILENCE_S and (
-            cnt < dev.max_cnt or cnt in (0, 1)
-        ):
-            reset_ok = True
-        elif dev.reboot_cnt is not None and cnt > dev.reboot_cnt and (not in_window or next_after_reboot):
-            dev.reboot_hits += 1
-            dev.reboot_cnt = cnt
-            if dev.reboot_hits >= 2:
-                reset_ok = True
-        elif not in_window and cnt < dev.max_cnt:
-            dev.reboot_cnt = cnt
-            dev.reboot_hits = 1
-        if not reset_ok:
-            return False
-        dev.recent.clear()
-        if dev.auth_payloads is not None:
-            dev.auth_payloads.clear()
-        dev.reboot_cnt = None
-        dev.reboot_hits = 0
-        dev.max_cnt = cnt
-        dev.cnt_mask = 1
-        dev.last_seen = now
-        return True
+        (
+            accepted,
+            did_reset,
+            dev.max_cnt,
+            dev.cnt_mask,
+            dev.last_seen,
+            dev.reboot_cnt,
+            dev.reboot_hits,
+        ) = _advance_u32_window(
+            dev.max_cnt, dev.cnt_mask, dev.last_seen, dev.reboot_cnt, dev.reboot_hits, cnt, now
+        )
+        if did_reset:
+            dev.recent.clear()
+            if dev.auth_payloads is not None:
+                dev.auth_payloads.clear()
+        return accepted
+
+    def _accept_bthome_counter(self, dev: _Dev, cnt: int, now: float) -> bool:
+        """Wrap-safe 64-bit sliding replay window for encrypted BTHome v1/v2."""
+        (
+            accepted,
+            did_reset,
+            dev.bt_max_cnt,
+            dev.bt_cnt_mask,
+            dev.bt_last_seen,
+            dev.bt_reboot_cnt,
+            dev.bt_reboot_hits,
+        ) = _advance_u32_window(
+            dev.bt_max_cnt, dev.bt_cnt_mask, dev.bt_last_seen, dev.bt_reboot_cnt, dev.bt_reboot_hits, cnt, now
+        )
+        if did_reset:
+            dev.recent.clear()
+        return accepted
 
     def _record_duplicate(self, dev: _Dev, source_node: str, rssi: int, now: float) -> int:
         if source_node:
@@ -1037,10 +1069,11 @@ class BleAdapter:
             convs = cache.get(ckey) if cache is not None else None
             if convs is None:
                 convs = resolve_ble_convs(dev.model, pdid, eid)
-                if cache is None:
-                    dev._eid_convs = cache = {}
-                if len(cache) < 64:
-                    cache[ckey] = convs
+                if convs or is_ble_catalog_ready():
+                    if cache is None:
+                        dev._eid_convs = cache = {}
+                    if len(cache) < 64:
+                        cache[ckey] = convs
             if convs:
                 return decode_convs(convs, data)
         return decode_object(eid, data, model=dev.model or "")
@@ -1120,15 +1153,16 @@ class BleAdapter:
         if not self.settings.enabled:
             return 0
         self.stats["frames"] += 1
-        if uuid16 == BTHOME_V2_UUID16 and len(raw) >= 7 and (raw[0] & 0x02):
-            norm_mac = mac_str_from_le(raw[1:7])
+        raw_b = raw if type(raw) is bytes else bytes(raw)
+        if uuid16 == BTHOME_V2_UUID16 and len(raw_b) >= 7 and (raw_b[0] & 0x02):
+            norm_mac = mac_str_from_le(raw_b[1:7])
         elif mac:
             norm_mac = try_normalize_mac(mac)
         else:
             norm_mac = ""
         info = self.keys.lookup(norm_mac) if norm_mac else None
         try:
-            frame = parse_bthome(uuid16, raw, mac=norm_mac, bindkey=info.bindkey if info else None)
+            frame = parse_bthome(uuid16, raw_b, mac=norm_mac, bindkey=info.bindkey if info else None)
         except BTHomeError as exc:
             msg = str(exc)
             if "bindkey" in msg:
@@ -1162,13 +1196,17 @@ class BleAdapter:
                 force_key=bool(info.bindkey and info.bindkey != dev.key),
                 fresh=info,
             )
-        cnt = frame.counter if frame.counter is not None else frame.packet_id
         now = time.monotonic()
-        if cnt is not None:
-            dedup_key: Any = ("bt", cnt)
-            if dedup_key in dev.recent:
+        if frame.encrypted:
+            if frame.counter is None or not self._accept_bthome_counter(dev, frame.counter, now):
                 return self._record_duplicate(dev, source_node, rssi, now)
-            dev.recent.append(dedup_key)
+        else:
+            cnt = frame.counter if frame.counter is not None else frame.packet_id
+            if cnt is not None:
+                dedup_key: Any = ("bt", cnt)
+                if dedup_key in dev.recent:
+                    return self._record_duplicate(dev, source_node, rssi, now)
+                dev.recent.append(dedup_key)
         if source_node:
             self._record_proxy_obs(dev.mac, source_node, rssi, now=now, won_dedup=True, table=dev.proxy_obs)
 
@@ -1214,6 +1252,8 @@ class BleAdapter:
         )
         if dev is None:
             return 0
+        if dev.did.startswith("ble_"):
+            dev = self._refresh_dev_from_keys(dev)
         now = time.monotonic()
         if frame.frame_cnt is not None:
             dedup_key: Any = (frame.protocol, frame.frame_cnt)

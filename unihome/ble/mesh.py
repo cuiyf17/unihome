@@ -1082,6 +1082,7 @@ class MeshDecoder:
         "device_keys",
         "identity_key",
         "iv_index",
+        "iv_update",
         "net_key",
         "network_id",
         "own_address",
@@ -1094,6 +1095,7 @@ class MeshDecoder:
         app_key: bytes,
         *,
         iv_index: int = 0,
+        iv_update: bool = False,
         device_keys: dict[int, bytes] | None = None,
         own_address: int = 0,
         controller_addr: int = 0,
@@ -1106,6 +1108,7 @@ class MeshDecoder:
 
         self.net_key, self.app_key = net_key, app_key
         self.iv_index = iv_index
+        self.iv_update = bool(iv_update)
         self.device_keys = dict(device_keys or {})
         self.own_address = own_address
         self.controller_addr = int(controller_addr or own_address or 0)
@@ -1192,14 +1195,22 @@ class MeshDecoder:
             known_addresses=self.device_keys.keys(),
         )
 
+    @property
+    def tx_iv_index(self) -> int:
+        """SIG Mesh transmit IV index (uses ``iv_index - 1`` while IV Update is in progress)."""
+        if self.iv_update and self.iv_index > 0:
+            return self.iv_index - 1
+        return self.iv_index
+
     def ingest_beacon(self, beacon: bytes) -> dict[str, Any] | None:
-        """Track the IV index from a verified Secure Network Beacon."""
+        """Track the IV index and IV Update state from a verified Secure Network Beacon."""
         info = verify_secure_beacon(beacon, self.network_id, self._beacon_key)
         if info is not None and info["iv_index"] >= self.iv_index:
             if info["iv_index"] > self.iv_index:
                 self._raw_pdu_dedup.clear()
                 self._net_dedup.clear()
             self.iv_index = info["iv_index"]
+            self.iv_update = bool(info.get("iv_update"))
         return info
 
     def _is_fresh_candidate(self, src: int, iv: int, seq: int) -> bool:
@@ -1287,7 +1298,7 @@ class MeshDecoder:
                     mask = sum(1 << i for i in seg.parts)
                     ack_pdu = build_segment_ack_pdu(
                         net_key=self.net_key,
-                        iv_index=self.iv_index,
+                        iv_index=seg.iv_index,
                         seq=seq,
                         src=self.own_address,
                         dst=seg.src,
@@ -1342,7 +1353,7 @@ class MeshDecoder:
         """Build encrypted TX Network PDUs using this decoder's derived network/app keys."""
         if not self.own_address:
             return [], 0
-        eff_iv = self.iv_index if iv_index is None else iv_index
+        eff_iv = self.tx_iv_index if iv_index is None else iv_index
         eff_dev = False if is_group_address(dst) else is_dev_key
         dkey = dev_key if dev_key is not None else self.device_keys.get(dst)
         pdus, used = build_access_pdus(
@@ -1491,7 +1502,7 @@ class MeshDecoder:
                     block_ack = (1 << (s.seg_n + 1)) - 1
                     ack_pdu = build_segment_ack_pdu(
                         net_key=self.net_key,
-                        iv_index=self.iv_index,
+                        iv_index=s.iv_index,
                         seq=seq,
                         src=self.own_address,
                         dst=s.src,

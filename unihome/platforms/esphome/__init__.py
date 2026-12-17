@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unihome.net.engine import make_lazy_getattr
+from typing import Any
 
 from .manager import (
     DEFAULT_IDLE_TTL_S,
@@ -55,7 +55,20 @@ __all__ = [
     "validate_yaml_config",
 ]
 
-__getattr__ = make_lazy_getattr(__name__, globals(), _LAZY_EXPORTS)
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    if mod_name == ".config_manager":
+        from . import config_manager as mod
+    elif mod_name == ".updater":
+        from . import updater as mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
 
 
 def __dir__() -> list[str]:

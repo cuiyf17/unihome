@@ -13,10 +13,7 @@ from unihome.core.customizes.names import has_glob, pattern_specificity
 from unihome.net.jsonwire import loads as _json_loads
 
 
-def _norm_opts(opts: dict[str, Any]) -> dict[str, Any]:
-    from unihome.core.customizes.importer import _norm_opts as _impl
-
-    return _impl(opts)
+from unihome.core.customizes._normalize import _norm_opts  # noqa: F401
 
 DATA_FILE = Path(__file__).with_name("data") / "miot_customizes.json"
 _DEFAULT_DATA_FILE = DATA_FILE
@@ -275,11 +272,11 @@ class Customizes:
             if not isinstance(opts, Mapping):
                 continue
             model, sep, prop = str(key).partition(":")
-            clean = _norm_opts(dict(opts))
+            clean = _norm_opts(_clone(opts))
             if sep:
                 _merge_opts(u_entities.setdefault(model, {}).setdefault(prop, {}), clean)
             else:
-                u_models.setdefault(model, {}).update(_clone(clean))
+                _merge_opts(u_models.setdefault(model, {}), clean)
         if not u_models and not u_entities:
             return self
         return _LayeredCustomizes(self, u_models, u_entities)
@@ -325,7 +322,26 @@ class _RodataCustomizes(Customizes):
     def _hydrate(self) -> Customizes:
         with self._lock:
             if self._hydrated is None:
-                self._hydrated = _shipped_cached()
+                models = _clone(self._glob_models)
+                entities = _clone(self._glob_entities)
+                for m in self.known_models():
+                    low = m.lower()
+                    mb = self._store.customizes_model(low)
+                    if isinstance(mb, dict):
+                        for pat, opts in mb.items():
+                            if isinstance(opts, dict):
+                                models[pat] = opts
+                    eb = self._store.customizes_entities(low)
+                    if isinstance(eb, dict):
+                        for pat, tbl in eb.items():
+                            if isinstance(tbl, dict):
+                                entities[pat] = tbl
+                self._hydrated = Customizes(
+                    models=models,
+                    entities=entities,
+                    global_converters=_clone(self.global_converters),
+                    meta=_clone(self.meta),
+                )
             return self._hydrated
 
     @property
@@ -426,6 +442,7 @@ class _RodataCustomizes(Customizes):
         with self._lock:
             self._model_exact_cache.clear()
             self._ent_exact_cache.clear()
+            self._hydrated = None
 
 
 class _LayeredCustomizes(Customizes):
@@ -562,13 +579,14 @@ class _LayeredCustomizes(Customizes):
     def with_user(self, user: Mapping[str, Mapping[str, Any]] | None) -> Customizes:
         if not user:
             return self
-        merged_user: dict[str, dict[str, Any]] = {k: dict(v) for k, v in self._u_models.items()}
+        merged_user: dict[str, dict[str, Any]] = {k: _clone(v) for k, v in self._u_models.items()}
         for m, props in self._u_entities.items():
             for p, opts in props.items():
-                merged_user[f"{m}:{p}"] = dict(opts)
+                merged_user[f"{m}:{p}"] = _clone(opts)
         for k, v in user.items():
             if isinstance(v, Mapping):
-                merged_user[str(k)] = dict(v)
+                clean = _norm_opts(_clone(v))
+                _merge_opts(merged_user.setdefault(str(k), {}), clean)
         return self._base.with_user(merged_user)
 
 
@@ -627,14 +645,14 @@ def set_user_customizes(user: Mapping[str, Mapping[str, Any]] | None) -> dict[st
         if isinstance(user, Mapping):
             for k, v in user.items():
                 if isinstance(v, Mapping):
-                    _USER_OVERRIDES[str(k)] = dict(v)
-        return {k: dict(v) for k, v in _USER_OVERRIDES.items()}
+                    _USER_OVERRIDES[str(k)] = _clone(v)
+        return _clone(_USER_OVERRIDES)
 
 
 def get_user_customizes() -> dict[str, dict[str, Any]]:
-    """Return a shallow copy of current user customization overrides."""
+    """Return a deep copy of current user customization overrides."""
     with _SHIPPED_LOCK:
-        return {k: dict(v) for k, v in _USER_OVERRIDES.items()}
+        return _clone(_USER_OVERRIDES)
 
 
 def shipped_summary() -> dict[str, Any]:

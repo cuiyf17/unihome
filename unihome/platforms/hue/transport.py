@@ -38,7 +38,6 @@ class HueTransport(BaseLanPlatformTransport):
         )
         self._converter = C.CONVERTER
         self._register_spec(C.URN, C.get_spec_doc, C.MODEL)
-        self._sync_lock = asyncio.Lock()
         self._bridge_locks: list[asyncio.Lock] = []
         self._last_sync_at = 0.0
         self._external_session = session
@@ -107,12 +106,15 @@ class HueTransport(BaseLanPlatformTransport):
                         self._set_online(dev, False)
                     continue
                 dev = self._devices.get(did)
-                if dev is None:
-                    self._upsert_light(cfg, client, item)
-                else:
-                    reported = self._converter.decode_map(item, device=dev.info)
-                    if reported:
-                        self._apply_reported(dev, reported)
+                try:
+                    if dev is None:
+                        self._upsert_light(cfg, client, item)
+                    else:
+                        reported = self._converter.decode_map(item, device=dev.info)
+                        if reported:
+                            self._apply_reported(dev, reported)
+                except Exception as exc:
+                    self._record_error(exc, disconnect=False)
 
     async def _sync_bridge(self, cfg: HueConfig, client: HueBridgeClient) -> None:
         t0 = self._clock()
@@ -121,7 +123,12 @@ class HueTransport(BaseLanPlatformTransport):
         record_connected(self.health, clock=self._clock)
         for light in lights:
             self._upsert_light(cfg, client, light)
-        if self._started and client.api_version == "v2" and not client.listening:
+        if (
+            self._started
+            and client.api_version == "v2"
+            and client.sse_supported is not False
+            and not client.listening
+        ):
             client.start_eventstream(
                 lambda evs, _cfg=cfg, _cli=client: self._on_bridge_events(_cfg, _cli, evs)
             )

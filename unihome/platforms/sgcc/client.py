@@ -632,13 +632,16 @@ class SGCCApi:
         info = data.get("userInfo")
         self.user_info = info if isinstance(info, dict) else {}
         self.access_token = str(data.get("accessToken") or "")
-        self.bearer_deadline = float(data.get("bearerDeadline") or 0)
-        self.cooldown_until = float(data.get("cooldownUntil") or 0)
+        for attr, key in (
+            ("bearer_deadline", "bearerDeadline"),
+            ("cooldown_until", "cooldownUntil"),
+            ("token_at", "tokenAt"),
+        ):
+            try:
+                setattr(self, attr, float(data.get(key) or 0))
+            except (TypeError, ValueError):
+                setattr(self, attr, 0.0)
         self.bad_digest_mark = str(data.get("badDigestMark") or "")
-        try:
-            self.token_at = float(data.get("tokenAt") or 0)
-        except (TypeError, ValueError):
-            self.token_at = 0.0
         self._saved_state = self._state_tuple()
 
     def save_state(self) -> None:
@@ -834,8 +837,9 @@ class SGCCApi:
             return False
         ts = int(self._clock() * 1000)
         auth, url = self._authorize(snap, ts)
-        at = url.find("code=")
-        if at < 0:
+        codes = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("code")
+        code = codes[0] if codes else ""
+        if not code:
             self._log(f"authorize missing code: {auth.get('code')}")
             return False
         tok = self._post(
@@ -848,7 +852,7 @@ class SGCCApi:
                 "key_code": snap.key_code,
                 "client_id": APP_KEY,
                 "timestamp": ts,
-                "code": url[at + 5 : at + 37],
+                "code": code,
             },
             ts,
             wrap=False,

@@ -225,16 +225,14 @@ class GreeTransport(BaseLanPlatformTransport):
         client: GreeLanClient = dev.meta["client"]
         target_mac: str = dev.meta["target_mac"]
         if not client.bound:
-            async with client._connect_lock:
-                if not client.bound:
-                    t0 = self._clock()
-                    devs = await self._connect_client(client)
-                    self._record_rtt_since(t0)
-                    self._apply_initial_statuses(client, devs)
-                    for real_dev in devs:
-                        if real_dev.online is not True:
-                            self._apply_reported(real_dev, {})
-                    return
+            t0 = self._clock()
+            devs = await self._connect_client(client)
+            self._record_rtt_since(t0)
+            self._apply_initial_statuses(client, devs)
+            for real_dev in devs:
+                if real_dev.online is not True:
+                    self._apply_reported(real_dev, {})
+            return
         t0 = self._clock()
         raw = await client.get_status(target_mac)
         self._record_rtt_since(t0)

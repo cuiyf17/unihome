@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
+import struct
 import time
 from typing import Any
 
@@ -1089,15 +1090,19 @@ class EspHomeNativeClient(EspHomeProxyClient):
             success = True
             err_msg = ""
             resp_data = b""
-            for fnum, wtype, val in pb_iter_views(payload):
-                if fnum == 1 and wtype == 0:
-                    call_id = int(val)  # type: ignore[arg-type]
-                elif fnum == 2 and wtype == 0:
-                    success = bool(val)
-                elif fnum == 3 and wtype == 2:
-                    err_msg = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
-                elif fnum == 4 and wtype == 2:
-                    resp_data = bytes(val)  # type: ignore[arg-type]
+            try:
+                for fnum, wtype, val in pb_iter_views(payload):
+                    if fnum == 1 and wtype == 0:
+                        call_id = int(val)  # type: ignore[arg-type]
+                    elif fnum == 2 and wtype == 0:
+                        success = bool(val)
+                    elif fnum == 3 and wtype == 2:
+                        err_msg = bytes(val).decode("utf-8", "replace")  # type: ignore[arg-type]
+                    elif fnum == 4 and wtype == 2:
+                        resp_data = bytes(val)  # type: ignore[arg-type]
+            except (ValueError, struct.error) as exc:
+                _LOG.warning("esphome %s: dropping malformed EXECUTE_SERVICE_RESP: %s", self.name, exc)
+                return
             fut = self._pending_exec_resp.pop(call_id, None)
             if fut is not None and not fut.done():
                 if not success:

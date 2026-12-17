@@ -105,7 +105,7 @@ class HomeConnectPlatform(SimpleLanPlatformMixin, Platform):
             {conv.name: conv},
             transport_desc="Bosch / Siemens Home Connect local WebSocket (TLS-PSK :443 / AES :80)",
             discovery=(HomeConnectMdnsDiscovery(),),
-            requires=("host", "psk"),
+            requires=("host",),
             models=(
                 DeviceModel(
                     model=MODEL,
@@ -128,6 +128,8 @@ class HomeConnectPlatform(SimpleLanPlatformMixin, Platform):
 
         iv = str(opts.get("iv") or "").strip()
         psk = str(opts.get("psk") or opts.get("key") or "").strip()
+        if not psk:
+            raise ValueError("homeconnect requires 'psk' or 'key'")
         tls = bool(opts.get("tls", not bool(iv)))
         port = int(opts.get("port") or (DEFAULT_TLS_PORT if tls and not iv else DEFAULT_AES_PORT))
         cfg = HomeConnectConfig(
