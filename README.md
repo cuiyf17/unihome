@@ -1,19 +1,213 @@
-# UniHome — 全屋多生态本地统一控制 / Local Multi-Ecosystem Smart Home
+# UniHome — Local Multi-Ecosystem Smart Home / 全屋多生态本地统一控制
 
 [![Version](https://img.shields.io/github/v/release/elvin-li/unihome?style=flat-square&label=Release)](https://github.com/elvin-li/unihome/releases)
 [![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2026.9.0%2B-41BDF5?style=flat-square&logo=home-assistant)](https://www.home-assistant.io/)
 [![License](https://img.shields.io/badge/License-Personal%20Non--Commercial-orange?style=flat-square)](LICENSE)
 
-[![Open Marketplace Repository on My Home Assistant](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=elvin-li&repository=unihome&category=integration)
+[![Open HACS Repository on My Home Assistant](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=elvin-li&repository=unihome&category=integration)
 [![Add Integration to My Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=unihome)
 
-[简体中文](#中文) · [English](#english) · [安装手册](docs/INSTALL.md) · [实战教程](docs/TUTORIAL.md) · [常见问题 FAQ](docs/FAQ.md) · [更新日志](CHANGELOG.md)
+[English](#english) · [简体中文](#中文) · [Install Guide](docs/INSTALL.md) · [Tutorials](docs/TUTORIAL.md) · [FAQ](docs/FAQ.md) · [Changelog](CHANGELOG.md)
 
-> 下列界面截图均基于 **UniHome `v0.5.0`** 前端面板与脱敏演示数据生成，**不含任何真实设备 DID、账号、IP、MAC、电表户号、供电单位、桥接端口或自定义接口地址**。
->
 > All screenshots below are rendered from the **UniHome `v0.5.0`** panel using sanitized demo data—**no real device DIDs, accounts, IPs, MACs, meter IDs, utility offices, bridge ports, or private endpoints are included**.
+>
+> 下列界面截图均基于 **UniHome `v0.5.0`** 前端面板与脱敏演示数据生成，**不含任何真实设备 DID、账号、IP、MAC、电表户号、供电单位、桥接端口或自定义接口地址**。
 
-![UniHome 设备控制面板 / Devices View](docs/ui/devices.png)
+![UniHome Devices View / 设备控制面板](docs/ui/devices.png)
+
+---
+
+## English
+
+A **local-first, sub-5ms, zero third-party library** multi-ecosystem Home Assistant integration powered by the pure-Rust **`unihome_core`** microkernel (requires Home Assistant 2026.9.0 or newer) covering **16+ native brands & protocols**—**Xiaomi / MIoT**, **Aqara**, **Gree** (including bidirectional commercial ducted wired sync), **Midea** (including `171PNL01` VRF), **Daikin**, **Panasonic** (China SmartApp + Overseas ECHONET Lite / TaiSEIA 101), **AUX / Broadlink**, **Tuya Local**, **Haier / Casarte uSS v2**, **Bosch / Siemens Home Connect**, **ZhongHong VRF**, **TP-Link Kasa & Tapo**, **Shelly**, **Yeelight**, **WiZ**, and **Philips Hue**—plus **SmartCore native Rust HomeKit Bridge takeover, pure-Rust Matter 1.3 Bridge & Gemini Home**, **zero-idle-overhead lossless WebRTC video**, **local light groups with Flex-switch sync**, **BLE Mesh self-healing & nearest-room auto-join**, **SGCC / CSG grid energy**, **built-in AI control**, and **SHA-256 verified migration**.
+
+### Table of Contents
+
+* [Companion Ecosystem Projects](#companion-ecosystem-projects)
+* [Key Features](#key-features)
+* [Installation and One-QR Setup](#installation-and-one-qr-setup)
+* [Local-First Routing and Central Hub Fast-Link](#local-first-routing-and-central-hub-fast-link)
+* [4-Tab Device Modal and Function Settings](#4-tab-device-modal-and-function-settings)
+* [Multi-Ecosystem Hub and Local Appliances](#multi-ecosystem-hub-and-local-appliances)
+* [Grid Energy, AI Control & Zero-Hassle Migration](#grid-energy-ai-control--zero-hassle-migration)
+* [Dark Mode, Mobile & Verified Performance](#dark-mode-mobile--verified-performance)
+* [Quick FAQ (English)](#quick-faq-english)
+* [Safety, Documentation, and License](#safety-documentation-and-license)
+
+### Companion Ecosystem Projects
+
+| Project | Role | When to Choose |
+| --- | --- | --- |
+| **[UniHome](https://github.com/elvin-li/unihome)** *(this repo)* | Unified multi-ecosystem HA integration (15+ LAN brands, WebRTC, BLE Mesh, Energy, AI, Migration) | **Primary whole-home entry**: install this alone if you run HA `2026.9+` and want everything in one panel |
+| **[XiaomiHub](https://github.com/elvin-li/xiaomihub)** | Standby Xiaomi Central Hub, failover & local BLE/Mesh 2.0 gateway | Add high-availability central-hub failover, Geek UI auto-login, or Link-TCP `:18089` acceleration for UniHome |
+| **[ESPHome Xiaomi Mesh](https://github.com/elvin-li/esphome-xiaomi-mesh)** | Standalone Xiaomi BLE Mesh 1.0/2.0 & passive BLE bridge via stock ESP32 proxies | **Mesh-only / standalone Docker/HAOS/N1** deployments; unnecessary alongside UniHome |
+| **[ESPHome Daikin BRY88AB151K](https://github.com/elvin-li/esphome-daikin-bry88ab151k)** | Solder-free wireless ESPHome firmware for Daikin BRY88AB151K air monitor | Low-cost CO₂ + PM2.5 + TVOC + T/H monitor acting as an Active BLE Proxy + `0x2A` Mesh TX node for UniHome |
+| **[ZhongHong Local VRF](https://github.com/elvin-li/zhonghong-local)** | Zero-dependency `<1 ms` ZhongHong VRF AC integration (`UDP 43708` / `TCP 9999`) | **ZhongHong-only** setups without installing UniHome |
+| **[BE6500 Panel](https://github.com/elvin-li/be6500-panel)** | OpenWrt `:7777` panel for Xiaomi BE6500/BE6500Pro (ShellCrash + `runc` hub unpack) | Manage ShellCrash, persist SSH, and save 50–70 MB RAM on your Xiaomi router before pairing with UniHome `<5 ms` LAN Direct |
+
+### Key Features
+
+| Area | Highlights |
+| --- | --- |
+| **Multi-Path MIoT Router** | Dynamically picks the lowest `p50` healthy route across `xiaomihub`, dual rooted gateways (`local_standby`), dual Xiaomi central hubs, `miio LAN`, and cloud standby with per-path circuit breakers |
+| **Sub-5ms Central Fast-Link** | Router SSH RAM relay (`<5 ms`) or zero-config SSH tunnel to bypass external mTLS without touching router flash |
+| **4-Tab Modal & Local Light Groups** | Compact cards with **Control / Feature Settings / Status & Logs / Device Settings** modal, multi-home `Home - Room` assignment & sorting, and local light groups featuring `sync_on_off` Flex-switch reconciliation & `hide_members` |
+| **Multi-Brand LAN & HVAC** | Zero-dependency native **Gree**, **Midea (`171PNL01` VRF)**, **Daikin**, **Panasonic (SmartApp + Overseas ECHONET Lite / TaiSEIA 101)**, **AUX / Broadlink**, **Tuya Local**, **Haier uSS v2**, **Bosch / Siemens Home Connect (`EI v2` + cloud merge)**, **ZhongHong VRF**, **Aqara**, **TP-Link Kasa/Tapo**, **Shelly**, **Yeelight**, **WiZ**, and **Philips Hue (`CLIP v2 SSE`)** |
+| **SmartCore Rust Bridges (HomeKit + Matter 1.3 + Gemini)** | In-process pure-Rust **HomeKit Bridge zero-re-pairing takeover (`smartcore-hap`)**, **Matter 1.3 Dynamic Bridge (`smartcore-matter`)** (no Node.js / `python-matter-server`, Multi-Admin up to 5 Fabrics + one-click `home-assistant-matter-hub` migrator), and **Gemini Home (`smartcore-gemini`)** synchronized via `OmniSwitchboard` with loop suppression |
+| **Lossless WebRTC Video & Locks** | On-demand 60 s hibernating `go2rtc` (immune to Clash Verge Fake-IP / TUN) + WebSocket fallback: **Aqara G2H** RAM `:8554` RTSP + `940nm` IR switch + reboot auto-heal, **G2H Pro/G3**, **EZVIZ / Hikvision / Dahua**, **Xiaomi P2P** 2FA & wakeup retries, and **ONVIF / Tapo** |
+| **BLE Mesh Self-Heal, Rooms & Color** | Automatic factory-reset self-healing for BLE Mesh switches/breakers, nearest-room auto-join by RSSI, plus ESP32 proxy Xiaomi Mesh 1.0/2.0 (`Light HSL`) & multi-brand passive BLE |
+| **ESPHome Seamless Takeover** | Zero-overhead ESPHome node/YAML/OTA management plus race-free entity ID handover (no `_2` suffixes) |
+| **Energy, AI & Migration** | Multi-account **SGCC 95598** & **CSG** billing sync, natural-language AI + deterministic HA rule compilation, XiaoAI voice bridge, and SHA-256 snapshot migration/rollback across 6 legacy integrations |
+
+### Installation and One-QR Setup
+
+> Full instructions: **[docs/INSTALL.md](docs/INSTALL.md)** · Step-by-step guides: **[docs/TUTORIAL.md](docs/TUTORIAL.md)** · Complete FAQ: **[docs/FAQ.md](docs/FAQ.md)**
+
+#### Via Marketplace / HACS (Recommended)
+
+With **HACS** or **Home Assistant 2026.11+ Marketplace**, open the repository with one click:
+
+[![Open Marketplace Repository on My Home Assistant](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=elvin-li&repository=unihome&category=integration)
+
+1. In Home Assistant **Settings -> Marketplace** or **HACS** -> top-right menu -> **Custom repositories**, add `https://github.com/elvin-li/unihome` as **Integration**.
+2. Search **UniHome**, download it, and restart Home Assistant (Home Assistant 2026.9.0 or newer required).
+3. Go to **Settings -> Devices & services -> Add integration -> UniHome**, or click the quick-add button below:
+
+[![Add Integration to My Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=unihome)
+
+> Manual install: extract `unihome.zip` from [GitHub Releases](https://github.com/elvin-li/unihome/releases) into `config/custom_components/unihome/` and restart HA.
+
+#### One QR Code Scan
+
+1. Choose **Cloud + Local** or **Local only** during config flow.
+2. Open **UniHome -> Advanced -> Cloud account** in the sidebar, pick your region (default `cn`), and scan the QR code with the **Mi Home** app (OAuth URL fallback is also provided).
+3. Devices, rooms (synced as HA areas), `miio` tokens, BLE bindkeys, and central hub certificates are imported automatically.
+
+![QR Login](docs/ui/cloud-qr.png)
+
+### Local-First Routing and Central Hub Fast-Link
+
+The cloud account is only required during onboarding and optional standby failover. Runtime control selects the fastest healthy local path automatically and unsubscribes excluded devices from upstream transports immediately.
+
+| Priority | Path Label | Transport | Scope |
+| --- | --- | --- | --- |
+| 1 | `xiaomihub` | Local standby hub / Link-TCP / BLE Mesh 2.0 | Local (~1–2 ms) |
+| 2 | `gateway_root` | Rooted Xiaomi gateway / router internal MQTT & Zigbee/BLE (`local_standby` hot standby) | Local (<10 ms) |
+| 3 | `central_mips` | Xiaomi central hub local link (RAM relay / SSH tunnel / mTLS & dual-hub standby) | Local (~1–5 ms) |
+| 4 | `miio_lan` / `multi-brand LAN & HVAC` | Batched `miio` UDP, Gree / Midea / Daikin / AUX·Broadlink / Tuya / Aqara, Haier uSS v2, Home Connect, ZhongHong VRF, TP-Link/Tapo, Shelly, Yeelight, WiZ, Hue | Local LAN |
+| 5 | `cloud_mqtt` / `cloud_http` | Authenticated cloud push standby & HTTP fallback | Cloud fallback |
+
+![Path Health Overview](docs/ui/overview.png)
+
+Under **Advanced -> Hubs & Gateways**, users with router SSH access can switch between pure-RAM **LAN Direct (`<5 ms`)** and **SSH Tunneling** without touching router flash; manual central hub IP entry without SSH is also supported.
+
+![Hubs & Central Fast-Link](docs/ui/hubs.png)
+
+### 4-Tab Device Modal and Function Settings
+
+The devices page supports **All / Local / Cloud / Offline** filters, room and category tabs, dark mode, seamless EN/ZH switching, and a **Config** modal for **Default Home**, **Light Group Display**, **Hide Switches**, and **Custom Room Order (`Home - Room`)** persisted locally. Clicking any device card opens a 4-tab modal (**Device Control / Function Settings / Status & Logs / Device Settings**).
+
+| Device Control | Function Settings |
+| :---: | :---: |
+| ![Device Control Modal](docs/ui/device-dialog.png) | ![Function Settings Tab](docs/ui/device-settings.png) |
+
+### Multi-Ecosystem Hub and Local Appliances
+
+The **Ecosystems** hub reuses Home Assistant's in-memory registries with zero background polling overhead (on-demand probes only when triggered): native **Gree / Midea / Daikin / AUX·Broadlink / Tuya Local / Aqara**, **Haier uSS v2**, **ZhongHong VRF**, **Bosch / Siemens Home Connect (`EI v2` + cloud merge)**, **TP-Link Kasa & Tapo / Shelly / Yeelight / WiZ / Philips Hue**, **Zero-Idle-Overhead Lossless WebRTC Video** (Aqara G2H RAM RTSP + `940nm` IR LED switch, EZVIZ/Hikvision/Dahua, G2H Pro/G3, Xiaomi P2P, ONVIF/Tapo), and **BLE Mesh Self-Healing, Nearest-Room Auto-Join & Passive BLE**.
+
+![Multi-Ecosystem Hub](docs/ui/ecosystems.png)
+
+The **Apple / Google / Matter Bridges** sub-tab provides **Multi-Ecosystem Smart Curator & Independent Room Systems**, using HA areas as the single source of truth while managing per-ecosystem room naming and entity filtering independently across HomeKit, Google·Gemini Home, and Matter Bridge.
+
+![Multi-Ecosystem Smart Curator & Independent Room Systems](docs/ui/curator.png)
+
+#### SmartCore Pure-Rust Bridges: Zero-Re-Pairing HomeKit & Matter 1.3 Takeover
+
+Starting in `v0.6.0`, the single zero-GIL `unihome_core` native module embeds three native gateway engines with zero external daemons, no Node.js, and no `python-matter-server`:
+
+* **Native Rust HomeKit Bridge Takeover (`smartcore-hap`)**:
+  * Pure-Rust HAP R2 accessory server (`SRP-6a`, `Ed25519`, `X25519`, ChaCha20-Poly1305 AEAD, TLV8, and 20 ms `EVENT/1.0` coalescing).
+  * Dynamically resolves `hass.config.path(".storage", ...)` (`homekit.*`) or Homebridge `persist/`, clones the virtual MAC, Ed25519 keypair, `paired_clients`, and deterministic `aid`/`iid` table, disables the legacy Python `homekit` ConfigEntry, and binds the same port in place—**zero re-pairing in Apple Home, 100% rooms/scenes/automations preserved**, with SHA-256 backup and one-click rollback.
+* **Native Rust Matter 1.3 Dynamic Bridge (`smartcore-matter`)**:
+  * Runs standard Matter 1.3 Aggregator (`0x000E`) + Bridged Node (`0x0013`) directly on dual-stack IPv4/IPv6 UDP `:5540` with SPAKE2+ `PASE`, Sigma `CASE`, AES-128-CCM, **Multi-Admin up to 5 concurrent Fabrics** (scan once per ecosystem to join Google Home / Gemini for Home, Apple Home, etc.), SVG QR + 11-digit manual code + `MT:` Base38 payload.
+  * Includes a built-in **`home-assistant-matter-hub` (HAMH) storage auto-scanner & one-click migrator** (imports bridge names and include/exclude domain/entity/area/label rules) plus UDP `:5540` conflict detection & takeover.
+* **Gemini Home Semantic Hub & `OmniSwitchboard` (`smartcore-gemini`)**:
+  * Maintains a compact room-device graph in Rust with `< 1 ms` local fast-intent bypass, `rustls` Gemini tool-calling, a native `SmartCore Gemini Home` HA `conversation` entity, and `origin_source_tag` loop suppression keeping Apple Home, Google Home, and HA in lockstep.
+
+### Grid Energy, AI Control & Zero-Hassle Migration
+
+* **Grid Energy Dashboard**: Multi-account **SGCC 95598** & **CSG** billing/TOU tariff sync feeding Home Assistant's native **Energy** statistics.
+* **Built-in AI & XiaoAI Bridge**: Natural-language control with explicit confirmation, deterministic local HA rule compilation, and contextual TTS via XiaoAI speakers.
+* **Zero-Hassle Migration**: Matches devices/entities from 6 legacy Xiaomi/Aqara integrations, audits split `!include` YAML & dashboards, and creates SHA-256 snapshots for lossless rollback.
+
+| Grid Energy | AI Control | Migration Assistant |
+| :---: | :---: | :---: |
+| ![Grid Energy View](docs/ui/energy.png) | ![AI Control View](docs/ui/ai.png) | ![Migration Assistant](docs/ui/migrate.png) |
+
+### Dark Mode, Mobile & Verified Performance
+
+| Desktop Dark (English) | Mobile Dark (`390px`) |
+| :---: | :---: |
+| ![Desktop Dark English](docs/ui/devices-dark-en.png) | ![Mobile Dark](docs/ui/mobile-dark.png) |
+
+Measured via `python -m bench.gate` (`44/44` gates passing) and verified against the release package:
+
+* **Startup & Memory**: `startup.imports_ms ~31.4 ms`; `500` devices / `2,500` entities idle RSS **`~49.0 MB`**.
+* **Latency & Rendering**: `500`-entity fanout `p99 ~1.5 ms`; panel first render `~12.6 ms`; incremental HA state update **`~0.6 ms`**.
+* **SmartCore Bridges (`v0.6.0`)**: `150`-device HAP registration **`3.29 ms`**, Matter 1.3 registration **`18.76 ms`**, `OmniSwitchboard` dispatch **`1.23 ms`**; dual-bridge `150`-device incremental RSS **`+8.62 MB`**; Gemini context compression **`88.34%`** (**`89.21%`** measured on a live 537-device HA instance) with **`216.6 µs`** average fast-intent match.
+* **Compact Bundles & Native Rust Core**: Feature-gated zero-GIL `unihome_core` `.abi3.so` (embedding `.rodata` catalogs, BLE Mesh, Crypto, Media, HAP, Matter, and Gemini) ships both per-architecture slim zips (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, etc.) and the universal HACS/Marketplace `unihome.zip` backed by **`4,788+`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
+
+### Quick FAQ (English)
+
+<details>
+<summary><strong>1. Can UniHome coexist with official <code>xiaomi_home</code> without MQTT client-ID collisions?</strong></summary>
+
+Yes. UniHome derives its own dedicated per-install `mqtt_client_uuid` so both integrations do not kick each other off the Xiaomi cloud MQTT broker. Once verified, you can migrate seamlessly using **Advanced -> Migrate**.
+</details>
+
+<details>
+<summary><strong>2. Do I need <code>esphome-xiaomi-mesh</code> or <code>zhonghong-local</code> if I already run UniHome?</strong></summary>
+
+No. UniHome bundles both the ESPHome BLE Mesh proxy pool and the ZhongHong VRF LAN stack natively. Those companion repositories are only needed for standalone deployments without UniHome.
+</details>
+
+<details>
+<summary><strong>3. Why did WebRTC spin forever when Clash Verge / TUN / Fake-IP is active?</strong></summary>
+
+`v0.3.7+` strips proxy env vars when launching `go2rtc`, filters out `198.18.0.0/15` Fake-IP and `utun*`/`tun*` ICE candidates, binds physical LAN IPv4 addresses, and retries cold-start timeouts transparently.
+</details>
+
+<details>
+<summary><strong>4. How do I avoid duplicate rooms across multiple homes or assign Haier/LAN devices to a home?</strong></summary>
+
+Use the **`Home - Room`** selector in Device Settings (and explicit Home assignment for multi-ecosystem devices), then set your **Default Home** and **`Home - Room`** sort order in the Devices toolbar **Config** modal.
+</details>
+
+### Safety, Documentation, and License
+
+#### Safety Principles
+
+* **Explicit Confirmation for Rooting**: Device rooting never runs automatically; dry-run plans are shown first and require typing a confirmation word.
+* **No Network Impersonation**: UniHome never broadcasts mDNS advertisements posing as a Xiaomi hub.
+* **End-to-End Credential Redaction**: Logs, diagnostics bundles, and UI exports strip tokens, keys, passwords, and BLE bindkeys.
+
+#### Documentation & References
+
+* [Installation Guide](docs/INSTALL.md) · [Tutorials](docs/TUTORIAL.md) · [FAQ](docs/FAQ.md)
+* [Architecture](docs/ARCHITECTURE.md) · [Panel Spec](docs/ui.md) · [Performance](docs/perf.md) · [vs `ha_xiaomi_home`](docs/VS_XIAOMI_HOME.md) · [Feature Parity](docs/PARITY.md)
+* [XiaoAI Bridge](docs/xiaoai-bridge.md) · [Standalone Daemon](unihome/daemon/README.md) · [Changelog](CHANGELOG.md) · [Issue Tracker](https://github.com/elvin-li/unihome/issues)
+
+#### Credits & License
+
+| Upstream / Reference | Usage in UniHome | License |
+| --- | --- | --- |
+| [AlexxIT/XiaomiGateway3](https://github.com/AlexxIT/XiaomiGateway3) | Rooted gateway & Zigbee/BLE/Mesh converters | MIT (`third_party/xg3/`) |
+| [al-one/hass-xiaomi-miot](https://github.com/al-one/hass-xiaomi-miot) | MIoT spec & customize mapping | Apache-2.0 (`third_party/miot/`) |
+| [XiaoMi/ha_xiaomi_home](https://github.com/XiaoMi/ha_xiaomi_home) | Cloud OAuth/MQTT & central hub protocol specs | Clean-room; no code copied |
+| [enapt/haismart-local](https://github.com/enapt/haismart-local) / [heyuhang0/haier-local](https://github.com/heyuhang0/haier-local) | Haier uSS v2 / UDISCOVERY / `devLocalkey` protocol specs | MIT protocol reference; clean-room in `unihome/platforms/haier/` |
+| [elvin-li/xiaomihub](https://github.com/elvin-li/xiaomihub) | Local standby hub & BLE/Mesh 2.0 | Author's own |
+
+**License**: All Rights Reserved — Personal Non-Commercial Use Only; unauthorized copying, modification, redistribution, or commercial use is prohibited (see [LICENSE](LICENSE)). Third-party files under `third_party/` keep their respective open-source licenses.
 
 ---
 
@@ -267,197 +461,3 @@
 | [elvin-li/xiaomihub](https://github.com/elvin-li/xiaomihub) | 本地备用中枢与 BLE / Mesh 2.0 网关联动 | 自有 |
 
 **许可协议**：本项目保留所有权利，仅限个人非商业使用，未经授权禁止复制、修改、再分发或商业使用（详见 [LICENSE](LICENSE)）；`third_party/` 目录下的第三方组件沿用其原开源许可。
-
----
-
-## English
-
-A **local-first, sub-5ms, zero third-party library** multi-ecosystem Home Assistant integration powered by the pure-Rust **`unihome_core`** microkernel (requires Home Assistant 2026.9.0 or newer) covering **16+ native brands & protocols**—**Xiaomi / MIoT**, **Aqara**, **Gree** (including bidirectional commercial ducted wired sync), **Midea** (including `171PNL01` VRF), **Daikin**, **Panasonic** (China SmartApp + Overseas ECHONET Lite / TaiSEIA 101), **AUX / Broadlink**, **Tuya Local**, **Haier / Casarte uSS v2**, **Bosch / Siemens Home Connect**, **ZhongHong VRF**, **TP-Link Kasa & Tapo**, **Shelly**, **Yeelight**, **WiZ**, and **Philips Hue**—plus **SmartCore native Rust HomeKit Bridge takeover, pure-Rust Matter 1.3 Bridge & Gemini Home**, **zero-idle-overhead lossless WebRTC video**, **local light groups with Flex-switch sync**, **BLE Mesh self-healing & nearest-room auto-join**, **SGCC / CSG grid energy**, **built-in AI control**, and **SHA-256 verified migration**.
-
-### Table of Contents
-
-* [Companion Ecosystem Projects](#companion-ecosystem-projects)
-* [Key Features](#key-features)
-* [Installation and One-QR Setup](#installation-and-one-qr-setup)
-* [Local-First Routing and Central Hub Fast-Link](#local-first-routing-and-central-hub-fast-link)
-* [4-Tab Device Modal and Function Settings](#4-tab-device-modal-and-function-settings)
-* [Multi-Ecosystem Hub and Local Appliances](#multi-ecosystem-hub-and-local-appliances)
-* [Grid Energy, AI Control & Zero-Hassle Migration](#grid-energy-ai-control--zero-hassle-migration)
-* [Dark Mode, Mobile & Verified Performance](#dark-mode-mobile--verified-performance)
-* [Quick FAQ (English)](#quick-faq-english)
-* [Safety, Documentation, and License](#safety-documentation-and-license)
-
-### Companion Ecosystem Projects
-
-| Project | Role | When to Choose |
-| --- | --- | --- |
-| **[UniHome](https://github.com/elvin-li/unihome)** *(this repo)* | Unified multi-ecosystem HA integration (15+ LAN brands, WebRTC, BLE Mesh, Energy, AI, Migration) | **Primary whole-home entry**: install this alone if you run HA `2026.9+` and want everything in one panel |
-| **[XiaomiHub](https://github.com/elvin-li/xiaomihub)** | Standby Xiaomi Central Hub, failover & local BLE/Mesh 2.0 gateway | Add high-availability central-hub failover, Geek UI auto-login, or Link-TCP `:18089` acceleration for UniHome |
-| **[ESPHome Xiaomi Mesh](https://github.com/elvin-li/esphome-xiaomi-mesh)** | Standalone Xiaomi BLE Mesh 1.0/2.0 & passive BLE bridge via stock ESP32 proxies | **Mesh-only / standalone Docker/HAOS/N1** deployments; unnecessary alongside UniHome |
-| **[ESPHome Daikin BRY88AB151K](https://github.com/elvin-li/esphome-daikin-bry88ab151k)** | Solder-free wireless ESPHome firmware for Daikin BRY88AB151K air monitor | Low-cost CO₂ + PM2.5 + TVOC + T/H monitor acting as an Active BLE Proxy + `0x2A` Mesh TX node for UniHome |
-| **[ZhongHong Local VRF](https://github.com/elvin-li/zhonghong-local)** | Zero-dependency `<1 ms` ZhongHong VRF AC integration (`UDP 43708` / `TCP 9999`) | **ZhongHong-only** setups without installing UniHome |
-| **[BE6500 Panel](https://github.com/elvin-li/be6500-panel)** | OpenWrt `:7777` panel for Xiaomi BE6500/BE6500Pro (ShellCrash + `runc` hub unpack) | Manage ShellCrash, persist SSH, and save 50–70 MB RAM on your Xiaomi router before pairing with UniHome `<5 ms` LAN Direct |
-
-### Key Features
-
-| Area | Highlights |
-| --- | --- |
-| **Multi-Path MIoT Router** | Dynamically picks the lowest `p50` healthy route across `xiaomihub`, dual rooted gateways (`local_standby`), dual Xiaomi central hubs, `miio LAN`, and cloud standby with per-path circuit breakers |
-| **Sub-5ms Central Fast-Link** | Router SSH RAM relay (`<5 ms`) or zero-config SSH tunnel to bypass external mTLS without touching router flash |
-| **4-Tab Modal & Local Light Groups** | Compact cards with **Control / Feature Settings / Status & Logs / Device Settings** modal, multi-home `Home - Room` assignment & sorting, and local light groups featuring `sync_on_off` Flex-switch reconciliation & `hide_members` |
-| **Multi-Brand LAN & HVAC** | Zero-dependency native **Gree**, **Midea (`171PNL01` VRF)**, **Daikin**, **Panasonic (SmartApp + Overseas ECHONET Lite / TaiSEIA 101)**, **AUX / Broadlink**, **Tuya Local**, **Haier uSS v2**, **Bosch / Siemens Home Connect (`EI v2` + cloud merge)**, **ZhongHong VRF**, **Aqara**, **TP-Link Kasa/Tapo**, **Shelly**, **Yeelight**, **WiZ**, and **Philips Hue (`CLIP v2 SSE`)** |
-| **SmartCore Rust Bridges (HomeKit + Matter 1.3 + Gemini)** | In-process pure-Rust **HomeKit Bridge zero-re-pairing takeover (`smartcore-hap`)**, **Matter 1.3 Dynamic Bridge (`smartcore-matter`)** (no Node.js / `python-matter-server`, Multi-Admin up to 5 Fabrics + one-click `home-assistant-matter-hub` migrator), and **Gemini Home (`smartcore-gemini`)** synchronized via `OmniSwitchboard` with loop suppression |
-| **Lossless WebRTC Video & Locks** | On-demand 60 s hibernating `go2rtc` (immune to Clash Verge Fake-IP / TUN) + WebSocket fallback: **Aqara G2H** RAM `:8554` RTSP + `940nm` IR switch + reboot auto-heal, **G2H Pro/G3**, **EZVIZ / Hikvision / Dahua**, **Xiaomi P2P** 2FA & wakeup retries, and **ONVIF / Tapo** |
-| **BLE Mesh Self-Heal, Rooms & Color** | Automatic factory-reset self-healing for BLE Mesh switches/breakers, nearest-room auto-join by RSSI, plus ESP32 proxy Xiaomi Mesh 1.0/2.0 (`Light HSL`) & multi-brand passive BLE |
-| **ESPHome Seamless Takeover** | Zero-overhead ESPHome node/YAML/OTA management plus race-free entity ID handover (no `_2` suffixes) |
-| **Energy, AI & Migration** | Multi-account **SGCC 95598** & **CSG** billing sync, natural-language AI + deterministic HA rule compilation, XiaoAI voice bridge, and SHA-256 snapshot migration/rollback across 6 legacy integrations |
-
-### Installation and One-QR Setup
-
-> Full instructions: **[docs/INSTALL.md](docs/INSTALL.md)** · Step-by-step guides: **[docs/TUTORIAL.md](docs/TUTORIAL.md)** · Complete FAQ: **[docs/FAQ.md](docs/FAQ.md)**
-
-#### Via Marketplace / HACS (Recommended)
-
-With **HACS** or **Home Assistant 2026.11+ Marketplace**, open the repository with one click:
-
-[![Open Marketplace Repository on My Home Assistant](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=elvin-li&repository=unihome&category=integration)
-
-1. In Home Assistant **Settings -> Marketplace** or **HACS** -> top-right menu -> **Custom repositories**, add `https://github.com/elvin-li/unihome` as **Integration**.
-2. Search **UniHome**, download it, and restart Home Assistant (Home Assistant 2026.9.0 or newer required).
-3. Go to **Settings -> Devices & services -> Add integration -> UniHome**, or click the quick-add button below:
-
-[![Add Integration to My Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=unihome)
-
-> Manual install: extract `unihome.zip` from [GitHub Releases](https://github.com/elvin-li/unihome/releases) into `config/custom_components/unihome/` and restart HA.
-
-#### One QR Code Scan
-
-1. Choose **Cloud + Local** or **Local only** during config flow.
-2. Open **UniHome -> Advanced -> Cloud account** in the sidebar, pick your region (default `cn`), and scan the QR code with the **Mi Home** app (OAuth URL fallback is also provided).
-3. Devices, rooms (synced as HA areas), `miio` tokens, BLE bindkeys, and central hub certificates are imported automatically.
-
-![QR Login](docs/ui/cloud-qr.png)
-
-### Local-First Routing and Central Hub Fast-Link
-
-The cloud account is only required during onboarding and optional standby failover. Runtime control selects the fastest healthy local path automatically and unsubscribes excluded devices from upstream transports immediately.
-
-| Priority | Path Label | Transport | Scope |
-| --- | --- | --- | --- |
-| 1 | `xiaomihub` | Local standby hub / Link-TCP / BLE Mesh 2.0 | Local (~1–2 ms) |
-| 2 | `gateway_root` | Rooted Xiaomi gateway / router internal MQTT & Zigbee/BLE (`local_standby` hot standby) | Local (<10 ms) |
-| 3 | `central_mips` | Xiaomi central hub local link (RAM relay / SSH tunnel / mTLS & dual-hub standby) | Local (~1–5 ms) |
-| 4 | `miio_lan` / `multi-brand LAN & HVAC` | Batched `miio` UDP, Gree / Midea / Daikin / AUX·Broadlink / Tuya / Aqara, Haier uSS v2, Home Connect, ZhongHong VRF, TP-Link/Tapo, Shelly, Yeelight, WiZ, Hue | Local LAN |
-| 5 | `cloud_mqtt` / `cloud_http` | Authenticated cloud push standby & HTTP fallback | Cloud fallback |
-
-![Path Health Overview](docs/ui/overview.png)
-
-Under **Advanced -> Hubs & Gateways**, users with router SSH access can switch between pure-RAM **LAN Direct (`<5 ms`)** and **SSH Tunneling** without touching router flash; manual central hub IP entry without SSH is also supported.
-
-![Hubs & Central Fast-Link](docs/ui/hubs.png)
-
-### 4-Tab Device Modal and Function Settings
-
-The devices page supports **All / Local / Cloud / Offline** filters, room and category tabs, dark mode, seamless EN/ZH switching, and a **Config** modal for **Default Home**, **Light Group Display**, **Hide Switches**, and **Custom Room Order (`Home - Room`)** persisted locally. Clicking any device card opens a 4-tab modal (**Device Control / Function Settings / Status & Logs / Device Settings**).
-
-| Device Control | Function Settings |
-| :---: | :---: |
-| ![Device Control Modal](docs/ui/device-dialog.png) | ![Function Settings Tab](docs/ui/device-settings.png) |
-
-### Multi-Ecosystem Hub and Local Appliances
-
-The **Ecosystems** hub reuses Home Assistant's in-memory registries with zero background polling overhead (on-demand probes only when triggered): native **Gree / Midea / Daikin / AUX·Broadlink / Tuya Local / Aqara**, **Haier uSS v2**, **ZhongHong VRF**, **Bosch / Siemens Home Connect (`EI v2` + cloud merge)**, **TP-Link Kasa & Tapo / Shelly / Yeelight / WiZ / Philips Hue**, **Zero-Idle-Overhead Lossless WebRTC Video** (Aqara G2H RAM RTSP + `940nm` IR LED switch, EZVIZ/Hikvision/Dahua, G2H Pro/G3, Xiaomi P2P, ONVIF/Tapo), and **BLE Mesh Self-Healing, Nearest-Room Auto-Join & Passive BLE**.
-
-![Multi-Ecosystem Hub](docs/ui/ecosystems.png)
-
-The **Apple / Google / Matter Bridges** sub-tab provides **Multi-Ecosystem Smart Curator & Independent Room Systems**, using HA areas as the single source of truth while managing per-ecosystem room naming and entity filtering independently across HomeKit, Google·Gemini Home, and Matter Bridge.
-
-![Multi-Ecosystem Smart Curator & Independent Room Systems](docs/ui/curator.png)
-
-#### SmartCore Pure-Rust Bridges: Zero-Re-Pairing HomeKit & Matter 1.3 Takeover
-
-Starting in `v0.6.0`, the single zero-GIL `unihome_core` native module embeds three native gateway engines with zero external daemons, no Node.js, and no `python-matter-server`:
-
-* **Native Rust HomeKit Bridge Takeover (`smartcore-hap`)**:
-  * Pure-Rust HAP R2 accessory server (`SRP-6a`, `Ed25519`, `X25519`, ChaCha20-Poly1305 AEAD, TLV8, and 20 ms `EVENT/1.0` coalescing).
-  * Dynamically resolves `hass.config.path(".storage", ...)` (`homekit.*`) or Homebridge `persist/`, clones the virtual MAC, Ed25519 keypair, `paired_clients`, and deterministic `aid`/`iid` table, disables the legacy Python `homekit` ConfigEntry, and binds the same port in place—**zero re-pairing in Apple Home, 100% rooms/scenes/automations preserved**, with SHA-256 backup and one-click rollback.
-* **Native Rust Matter 1.3 Dynamic Bridge (`smartcore-matter`)**:
-  * Runs standard Matter 1.3 Aggregator (`0x000E`) + Bridged Node (`0x0013`) directly on dual-stack IPv4/IPv6 UDP `:5540` with SPAKE2+ `PASE`, Sigma `CASE`, AES-128-CCM, **Multi-Admin up to 5 concurrent Fabrics** (scan once per ecosystem to join Google Home / Gemini for Home, Apple Home, etc.), SVG QR + 11-digit manual code + `MT:` Base38 payload.
-  * Includes a built-in **`home-assistant-matter-hub` (HAMH) storage auto-scanner & one-click migrator** (imports bridge names and include/exclude domain/entity/area/label rules) plus UDP `:5540` conflict detection & takeover.
-* **Gemini Home Semantic Hub & `OmniSwitchboard` (`smartcore-gemini`)**:
-  * Maintains a compact room-device graph in Rust with `< 1 ms` local fast-intent bypass, `rustls` Gemini tool-calling, a native `SmartCore Gemini Home` HA `conversation` entity, and `origin_source_tag` loop suppression keeping Apple Home, Google Home, and HA in lockstep.
-
-### Grid Energy, AI Control & Zero-Hassle Migration
-
-* **Grid Energy Dashboard**: Multi-account **SGCC 95598** & **CSG** billing/TOU tariff sync feeding Home Assistant's native **Energy** statistics.
-* **Built-in AI & XiaoAI Bridge**: Natural-language control with explicit confirmation, deterministic local HA rule compilation, and contextual TTS via XiaoAI speakers.
-* **Zero-Hassle Migration**: Matches devices/entities from 6 legacy Xiaomi/Aqara integrations, audits split `!include` YAML & dashboards, and creates SHA-256 snapshots for lossless rollback.
-
-| Grid Energy | AI Control | Migration Assistant |
-| :---: | :---: | :---: |
-| ![Grid Energy View](docs/ui/energy.png) | ![AI Control View](docs/ui/ai.png) | ![Migration Assistant](docs/ui/migrate.png) |
-
-### Dark Mode, Mobile & Verified Performance
-
-| Desktop Dark (English) | Mobile Dark (`390px`) |
-| :---: | :---: |
-| ![Desktop Dark English](docs/ui/devices-dark-en.png) | ![Mobile Dark](docs/ui/mobile-dark.png) |
-
-Measured via `python -m bench.gate` (`44/44` gates passing) and verified against the release package:
-
-* **Startup & Memory**: `startup.imports_ms ~31.4 ms`; `500` devices / `2,500` entities idle RSS **`~49.0 MB`**.
-* **Latency & Rendering**: `500`-entity fanout `p99 ~1.5 ms`; panel first render `~12.6 ms`; incremental HA state update **`~0.6 ms`**.
-* **SmartCore Bridges (`v0.6.0`)**: `150`-device HAP registration **`3.29 ms`**, Matter 1.3 registration **`18.76 ms`**, `OmniSwitchboard` dispatch **`1.23 ms`**; dual-bridge `150`-device incremental RSS **`+8.62 MB`**; Gemini context compression **`88.34%`** (**`89.21%`** measured on a live 537-device HA instance) with **`216.6 µs`** average fast-intent match.
-* **Compact Bundles & Native Rust Core**: Feature-gated zero-GIL `unihome_core` `.abi3.so` (embedding `.rodata` catalogs, BLE Mesh, Crypto, Media, HAP, Matter, and Gemini) ships both per-architecture slim zips (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, etc.) and the universal HACS/Marketplace `unihome.zip` backed by **`4,788+`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
-
-### Quick FAQ (English)
-
-<details>
-<summary><strong>1. Can UniHome coexist with official <code>xiaomi_home</code> without MQTT client-ID collisions?</strong></summary>
-
-Yes. UniHome derives its own dedicated per-install `mqtt_client_uuid` so both integrations do not kick each other off the Xiaomi cloud MQTT broker. Once verified, you can migrate seamlessly using **Advanced -> Migrate**.
-</details>
-
-<details>
-<summary><strong>2. Do I need <code>esphome-xiaomi-mesh</code> or <code>zhonghong-local</code> if I already run UniHome?</strong></summary>
-
-No. UniHome bundles both the ESPHome BLE Mesh proxy pool and the ZhongHong VRF LAN stack natively. Those companion repositories are only needed for standalone deployments without UniHome.
-</details>
-
-<details>
-<summary><strong>3. Why did WebRTC spin forever when Clash Verge / TUN / Fake-IP is active?</strong></summary>
-
-`v0.3.7+` strips proxy env vars when launching `go2rtc`, filters out `198.18.0.0/15` Fake-IP and `utun*`/`tun*` ICE candidates, binds physical LAN IPv4 addresses, and retries cold-start timeouts transparently.
-</details>
-
-<details>
-<summary><strong>4. How do I avoid duplicate rooms across multiple homes or assign Haier/LAN devices to a home?</strong></summary>
-
-Use the **`Home - Room`** selector in Device Settings (and explicit Home assignment for multi-ecosystem devices), then set your **Default Home** and **`Home - Room`** sort order in the Devices toolbar **Config** modal.
-</details>
-
-### Safety, Documentation, and License
-
-#### Safety Principles
-
-* **Explicit Confirmation for Rooting**: Device rooting never runs automatically; dry-run plans are shown first and require typing a confirmation word.
-* **No Network Impersonation**: UniHome never broadcasts mDNS advertisements posing as a Xiaomi hub.
-* **End-to-End Credential Redaction**: Logs, diagnostics bundles, and UI exports strip tokens, keys, passwords, and BLE bindkeys.
-
-#### Documentation & References
-
-* [Installation Guide](docs/INSTALL.md) · [Tutorials](docs/TUTORIAL.md) · [FAQ](docs/FAQ.md)
-* [Architecture](docs/ARCHITECTURE.md) · [Panel Spec](docs/ui.md) · [Performance](docs/perf.md) · [vs `ha_xiaomi_home`](docs/VS_XIAOMI_HOME.md) · [Feature Parity](docs/PARITY.md)
-* [XiaoAI Bridge](docs/xiaoai-bridge.md) · [Standalone Daemon](unihome/daemon/README.md) · [Changelog](CHANGELOG.md) · [Issue Tracker](https://github.com/elvin-li/unihome/issues)
-
-#### Credits & License
-
-| Upstream / Reference | Usage in UniHome | License |
-| --- | --- | --- |
-| [AlexxIT/XiaomiGateway3](https://github.com/AlexxIT/XiaomiGateway3) | Rooted gateway & Zigbee/BLE/Mesh converters | MIT (`third_party/xg3/`) |
-| [al-one/hass-xiaomi-miot](https://github.com/al-one/hass-xiaomi-miot) | MIoT spec & customize mapping | Apache-2.0 (`third_party/miot/`) |
-| [XiaoMi/ha_xiaomi_home](https://github.com/XiaoMi/ha_xiaomi_home) | Cloud OAuth/MQTT & central hub protocol specs | Clean-room; no code copied |
-| [enapt/haismart-local](https://github.com/enapt/haismart-local) / [heyuhang0/haier-local](https://github.com/heyuhang0/haier-local) | Haier uSS v2 / UDISCOVERY / `devLocalkey` protocol specs | MIT protocol reference; clean-room in `unihome/platforms/haier/` |
-| [elvin-li/xiaomihub](https://github.com/elvin-li/xiaomihub) | Local standby hub & BLE/Mesh 2.0 | Author's own |
-
-**License**: All Rights Reserved — Personal Non-Commercial Use Only; unauthorized copying, modification, redistribution, or commercial use is prohibited (see [LICENSE](LICENSE)). Third-party files under `third_party/` keep their respective open-source licenses.
