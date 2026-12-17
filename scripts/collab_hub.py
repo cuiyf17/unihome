@@ -244,7 +244,7 @@ def init_hub(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         matrix_path = root / "ownership_matrix.json"
         findings_path = root / "findings.jsonl"
         cursors_path = root / "cursors.json"
-        atomic_write_json(matrix_path, _matrix_payload(), fsync=False)
+        atomic_write_json(matrix_path, _matrix_payload(root), fsync=False)
         if not findings_path.exists():
             findings_path.write_text("", encoding="utf-8")
         if not cursors_path.exists():

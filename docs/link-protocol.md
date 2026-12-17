@@ -34,8 +34,8 @@ frame  = varint(len) | type:u8 | varint(seq) | body?
 ```
 
 * `len` counts the bytes after the length prefix: `type`, `seq` and `body`.
-  `1 <= len <= 1 MiB`; anything else is a protocol error and closes the stream.
-* `varint` is unsigned LEB128 (7 bits per byte, low group first, high bit = more).
+  `1 <= len <= 4 MiB` (`MAX_FRAME`); anything else is a protocol error and closes the stream.
+* `varint` is unsigned LEB128 (7 bits per byte, low group first, high bit = more, at most 10 bytes / 64-bit unsigned range).
 * `seq` is chosen by the sender of a request, `1..2^28-1`, wrapping. An answer
   (`RESULT`, `PONG`, or `ERROR`) carries the `seq` of its request. Pushes and
   handshake frames use `seq = 0`.
@@ -59,7 +59,7 @@ One tag byte, then data. Big-endian where fixed width.
 | `0x08` | map | varint count, then count (string key, value) pairs |
 | `0x40..0x7F` | small int | value `0..63` in the low 6 bits |
 
-Limits: nesting depth 16, at most 65536 items per list or map. Decoders reject
+Limits: nesting depth 16, at most 262144 items per list or map (`MAX_ITEMS`). Decoders reject
 unknown tags, truncated data, invalid UTF-8, non-string map keys and trailing
 bytes.
 
@@ -82,7 +82,7 @@ bytes.
 | `0x16` | BRIDGE | S->C push | `[online]`: the hub's own radio/mesh side is up |
 | `0x20` | GET | C->S | `[[dev, siid, piid], ...]` -> RESULT `[[value, code], ...]` |
 | `0x21` | SET | C->S | `[[dev, siid, piid, value], ...]` -> RESULT `[code, ...]` |
-| `0x22` | ACTION | C->S | `[dev, siid, aiid, [in...]]` -> RESULT `{"code": int, "out": [...]}` |
+| `0x22` | ACTION | C->S | `[dev, siid, aiid, [in...]]` -> RESULT `{"code": int, "out": [...]}` (or frame `ERROR` code 5 / `E_BAD_REQUEST` on invalid args) |
 | `0x7E` | RESULT | S->C | answer body, depends on the request |
 | `0x7F` | ERROR | both | `[code, message]`; `seq` of the failed request, or 0 = fatal, then close |
 
@@ -145,7 +145,7 @@ eavesdropping. TLS can be layered later without changing frames.
 ## 6. Liveness and channel switching
 
 * Keepalive: when nothing arrived for `keepalive_s / 2` (default 15 s), the
-  client sends PING. After `2 x keepalive_s` of silence it closes and reconnects.
+  client sends PING. After `1.5 x keepalive_s` of silence it closes and reconnects.
 * Reconnect backoff: 0.2 s doubling to 30 s, with jitter.
 * Start: the link gets `first_wait_s` (0.5 s). If no link is up by then, the
   MQTT fallback starts and the link keeps retrying in the background.

@@ -1,4 +1,4 @@
-"""``python -m bench [--quick] [--json FILE] [--profile] [transports router routing proposals fanout startup scale panel]``"""
+"""``python -m bench [--quick] [--json FILE] [--profile] [transports router routing fanout startup scale panel]``"""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,9 @@ import time
 
 from .common import best_of, env_info, loopback_only, peak_rss_mb
 
-GROUPS = ("transports", "router", "routing", "proposals", "fanout", "startup", "scale", "panel")
+GROUPS = ("transports", "router", "routing", "fanout", "startup", "scale", "panel")
+OPTIONAL_GROUPS = ("proposals",)
+ALL_GROUPS = GROUPS + OPTIONAL_GROUPS
 
 
 async def amain(args: argparse.Namespace) -> dict:
@@ -53,16 +55,16 @@ async def amain(args: argparse.Namespace) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="bench", description=__doc__)
-    ap.add_argument("groups", nargs="*", metavar="group", help=" | ".join(GROUPS))
+    ap.add_argument("groups", nargs="*", metavar="group", help=" | ".join(ALL_GROUPS))
     ap.add_argument("--quick", action="store_true", help="tiny sample counts (smoke test)")
     ap.add_argument("--profile", action="store_true", help="add cProfile tables for the router and the fan-out path")
     ap.add_argument("--best-of", type=int, default=1, metavar="N",
-                    help="repeat transports/router/proposals N times, keep the least disturbed run")
+                    help="repeat transports/router N times, keep the least disturbed run")
     ap.add_argument("--json", metavar="FILE", help="write results here (default: stdout)")
     args = ap.parse_args()
-    bad = [g for g in args.groups if g not in GROUPS]
+    bad = [g for g in args.groups if g not in ALL_GROUPS]
     if bad:
-        ap.error(f"unknown group(s) {bad}; choose from {GROUPS}")
+        ap.error(f"unknown group(s) {bad}; choose from {ALL_GROUPS}")
     res = asyncio.run(amain(args))
     text = json.dumps(res, indent=1)
     if args.json:

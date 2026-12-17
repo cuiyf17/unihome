@@ -3,7 +3,7 @@
 
 Usage::
 
-    python scripts/port_miot_miio2miot.py <hass-xiaomi-miot clone> > third_party/miot/miio2miot.json
+    python scripts/port_miot_miio2miot.py <hass-xiaomi-miot clone> > unihome/core/customizes/data/miio2miot.json
 
 The source is a Python dict literal. It is read with ``ast`` (never imported or executed).
 Values that are code (callbacks) become ``{"__code__": "<source text>"}`` so the data keeps

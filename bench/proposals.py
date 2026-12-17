@@ -9,7 +9,8 @@ Fix B: happy-path fast route. With no hedging, try the first healthy candidate i
 
 Since R3 both fixes are in the router itself (H2: ``PathStats`` sort cache, H3: inline route
 without hedging), so ``baseline`` already includes them and the patched variants should measure
-about the same. The group is kept so a regression shows up as a gap again.
+about the same. Archived from the default ``bench`` group; run explicitly with
+``python -m bench proposals`` if checking for a regression.
 """
 from __future__ import annotations
 

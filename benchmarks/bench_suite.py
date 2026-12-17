@@ -2,7 +2,7 @@
 """Standalone benchmark suite for UniHome memory footprint and hot-path throughput.
 
 Works without a live Home Assistant instance by putting ``tests/ha/stubs`` on ``sys.path``.
-Supports saving JSON snapshots and comparing Baseline vs Pure-Python vs Rust-Native runs.
+Supports saving JSON snapshots and comparing current Rust-Native runs against a baseline.
 """
 from __future__ import annotations
 
@@ -208,7 +208,6 @@ def _worker_spec_mount_50() -> dict[str, Any]:
     snap_before = tracemalloc.take_snapshot()
 
     bound_slots: list[tuple[str, str | None, tuple[tuple[int, int], ...], bool, int, str]] = []
-    retained_docs: list[dict[str, Any]] = []
 
     if use_compact:
         # All-in Rust path: .rodata CatalogEngine queries + Rust slot extraction + zero AST retention.
@@ -217,6 +216,7 @@ def _worker_spec_mount_50() -> dict[str, Any]:
         for idx, model in enumerate(_SAMPLE_MODELS[:50]):
             urn = catalog.bundled_model_urn(model)
             mopts = store.customizes_model(model)
+            eopts = store.customizes_entities(model)
             miio_map = miio2miot.for_model(model)
             pname = product_names.product_name(model)
             doc = _sample_spec_doc(idx, model)
@@ -224,16 +224,12 @@ def _worker_spec_mount_50() -> dict[str, Any]:
                 doc["type"] = urn
                 doc = patches.apply(doc)
             slots = tuple((int(s[0]), int(s[1])) for s in store.extract_entity_slots(doc))
-            bound_slots.append((model, urn, slots, bool(mopts), len(miio_map.rules) if miio_map else 0, pname))
-        # Post-setup debounced trim equivalent: drop transient caches & keep slim slots only.
-        loader.trim_caches()
-        if hasattr(cust_store, "clear_shipped_cache"):
-            cust_store.clear_shipped_cache()
-        store.clear_cache()
+            bound_slots.append((model, urn, slots, bool(mopts) or bool(eopts), len(miio_map.rules) if miio_map else 0, pname))
+        del patches
     else:
-        # Baseline eager JSON path: load full customizes, miio2miot, patches, model index & parsed specs.
+        # Baseline eager JSON path: same logical work & post-setup cache trim for fair parity.
         cust = cust_store.load_customizes()
-        patches = spec_patch.load_patches(shipped=True)
+        patches = spec_patch.load_patches(shipped=True, lazy_shipped=False)
         zh_names, _en_names = product_names.load_product_names()
         for idx, model in enumerate(_SAMPLE_MODELS[:50]):
             urn = catalog.bundled_model_urn(model)
@@ -245,15 +241,22 @@ def _worker_spec_mount_50() -> dict[str, Any]:
             if urn:
                 doc["type"] = urn
                 doc = patches.apply(doc)
-            retained_docs.append(doc)
             spec = loader._parse(doc, urn=urn or doc["type"])
-            loader._specs[spec.type] = spec
             slots = tuple(
                 (int(siid), int(piid))
                 for siid, svc in spec.services.items()
                 for piid in svc.properties
             )
-            bound_slots.append((model, urn, slots, (mopts, eopts), miio_map, pname))
+            bound_slots.append((model, urn, slots, bool(mopts) or bool(eopts), len(miio_map.rules) if miio_map else 0, pname))
+        del cust, patches, zh_names, _en_names
+
+    # Post-setup debounced trim equivalent: drop transient caches & keep slim slots only.
+    loader.trim_caches()
+    if hasattr(cust_store, "clear_shipped_cache"):
+        cust_store.clear_shipped_cache()
+    spec_patch.clear_cache()
+    if store is not None:
+        store.clear_cache()
 
     gc.collect()
     snap_after = tracemalloc.take_snapshot()
@@ -261,16 +264,16 @@ def _worker_spec_mount_50() -> dict[str, Any]:
     tracemalloc.stop()
 
     diff = snap_after.compare_to(snap_before, "filename")
-    net_bytes = sum(s.size_diff for s in diff)
+    net_bytes = sum(max(0, s.size_diff) for s in diff)
     # Keep live refs until measurement completes.
-    _keep = (len(bound_slots), len(retained_docs))
+    _keep = len(bound_slots)
     return {
         "spec_mount_50_devices_kb": round(max(cur_b, net_bytes) / 1024.0, 2),
         "spec_mount_50_devices_peak_kb": round(peak_b / 1024.0, 2),
         "spec_mode": "rust-rodata" if use_compact else "json-eager",
         "spec_rodata_bytes": int(st_meta.get("rodata_bytes", 0)),
         "spec_cache_entries": int(store.stats().get("cached_entries", 0)) if use_compact and store is not None else 0,
-        "bound_count": _keep[0],
+        "bound_count": _keep,
     }
 
 
@@ -412,11 +415,19 @@ def _worker_annexb() -> dict[str, Any]:
     }
 
 
+def _prewarm_pyc() -> None:
+    import compileall
+
+    for target in (ROOT / "unihome", ROOT / "custom_components" / "unihome", STUBS):
+        if target.is_dir():
+            compileall.compile_dir(str(target), quiet=1)
+
+
 def run_suite() -> dict[str, Any]:
+    _prewarm_pyc()
     results: dict[str, Any] = {
         "python": platform.python_version(),
         "platform": f"{sys.platform}-{platform.machine()}",
-        "force_pure_python": os.environ.get("FORCE_PURE_PYTHON", ""),
     }
     for mode in ("cold_import", "spec_mount_50", "ble_storm", "miio_crypto", "annexb"):
         results.update(_run_subprocess(mode))

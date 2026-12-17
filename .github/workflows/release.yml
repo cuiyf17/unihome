@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-native:
@@ -63,7 +63,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Configure git credentials for private smarthome-core
+      - name: Verify SMARTHOME_CORE_TOKEN is configured
         env:
           SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
         run: |
@@ -71,7 +71,6 @@ jobs:
             echo "::error::SMARTHOME_CORE_TOKEN secret is required to fetch elvin-li/smarthome-core" >&2
             exit 1
           fi
-          git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -86,6 +85,9 @@ jobs:
       - name: Build release abi3 library & PEP 427 wheel
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: "url.https://x-access-token:${{ secrets.SMARTHOME_CORE_TOKEN }}@github.com/elvin-li/smarthome-core.git.insteadOf"
+          GIT_CONFIG_VALUE_0: "https://github.com/elvin-li/smarthome-core.git"
           TAG: ${{ github.ref_name }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
@@ -163,9 +165,85 @@ jobs:
           path: _dist_wheels/*.whl
           if-no-files-found: error
 
+  build-addon:
+    name: Build & push add-on image (${{ matrix.ha_arch }})
+    needs: [build-native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ha_arch: amd64
+            platform: linux/amd64
+            build_from: ghcr.io/home-assistant/amd64-base:3.20
+            native_tag: linux_x86_64_musl
+          - ha_arch: aarch64
+            platform: linux/arm64
+            build_from: ghcr.io/home-assistant/aarch64-base:3.20
+            native_tag: linux_aarch64_musl
+          - ha_arch: armv7
+            platform: linux/arm/v7
+            build_from: ghcr.io/home-assistant/armv7-base:3.20
+            native_tag: linux_armv7l_musl
+    steps:
+      - name: Checkout UniHome
+        uses: actions/checkout@v7
+
+      - name: Download musl native binary (${{ matrix.native_tag }})
+        uses: actions/download-artifact@v8
+        with:
+          name: unihome-native-${{ matrix.native_tag }}
+          path: _dist_native
+
+      - name: Verify staged musl native binary
+        run: |
+          test -f "_dist_native/${{ matrix.native_tag }}.abi3.so"
+          chmod 755 "_dist_native/${{ matrix.native_tag }}.abi3.so"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/unihome-${{ matrix.ha_arch }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push Home Assistant add-on image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: addon/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_FROM=${{ matrix.build_from }}
+
   release:
     needs: [build-native]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 

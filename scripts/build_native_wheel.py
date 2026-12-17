@@ -31,6 +31,7 @@ ARCH_TO_WHEEL_TAG: dict[str, str] = {
     "linux_x86_64_gnu": "cp312-abi3-manylinux_2_28_x86_64",
     "linux_aarch64_gnu": "cp312-abi3-manylinux_2_28_aarch64",
     "darwin_arm64": "cp312-abi3-macosx_11_0_arm64",
+    "darwin_x86_64": "cp312-abi3-macosx_11_0_x86_64",
 }
 
 

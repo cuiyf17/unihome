@@ -41,9 +41,9 @@ jobs:
             exit 1
           fi
           if [ -n "${SMARTHOME_CORE_TOKEN}" ]; then
-            git config --global url."https://x-access-token:${SMARTHOME_CORE_TOKEN}@github.com/elvin-li/smarthome-core.git".insteadOf "https://github.com/elvin-li/smarthome-core.git"
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
+            echo "::notice::SMARTHOME_CORE_TOKEN is unavailable on pull_request; native-core pytest will be skipped in favor of pure-Python/lint/i18n verification."
             echo "available=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Install Rust toolchain
@@ -54,6 +54,9 @@ jobs:
         working-directory: rust/unihome_core
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: "url.https://x-access-token:${{ secrets.SMARTHOME_CORE_TOKEN }}@github.com/elvin-li/smarthome-core.git.insteadOf"
+          GIT_CONFIG_VALUE_0: "https://github.com/elvin-li/smarthome-core.git"
         run: |
           PYO3_PYTHON="$(which python3)" cargo build --locked --release
           mkdir -p ../../_dist_native
@@ -87,3 +90,37 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install pytest pytest-asyncio pytest-cov pytest-xdist hypothesis cryptography aiohttp orjson
       - run: python -m pytest -n auto --dist loadfile -q
+
+  pure-python-i18n:
+    name: Pure-Python, packaging & i18n checks (fork PRs without native token)
+    needs: build-native
+    if: needs.build-native.outputs.available != 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install pytest pytest-asyncio pytest-xdist cryptography aiohttp orjson ruff==0.17.6
+      - name: Verify lint and i18n/translation assets
+        run: |
+          echo "::notice::Running pure-Python, lint, and i18n verification only (SMARTHOME_CORE_TOKEN unavailable; native-core pytest skipped)."
+          ruff check .
+          python -c '
+          import json, pathlib
+          cc = pathlib.Path("custom_components/unihome")
+          strings = json.loads((cc / "strings.json").read_text(encoding="utf-8"))
+          assert strings, "strings.json must not be empty"
+          tr_files = sorted((cc / "translations").glob("*.json"))
+          assert tr_files, "translations/*.json missing"
+          for p in tr_files:
+              data = json.loads(p.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and data, f"invalid translation file {p}"
+          print(f"Validated strings.json + {len(tr_files)} translation files")
+          '
+      - name: Run pure-Python, packaging, panel/i18n, and CLI tests
+        run: python -m pytest -n auto --dist loadfile -q tests/pkg tests/panel tests/scripts tests/cli tests/ha/test_strings.py

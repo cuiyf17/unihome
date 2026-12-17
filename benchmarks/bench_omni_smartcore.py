@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Benchmark SmartCore HAP + Matter + Gemini Home and write benchmarks/omni_smartcore_results.json."""
+"""Benchmark SmartCore HAP + Matter + Gemini Home (prints JSON; pass --save or --out to write a file)."""
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import resource
@@ -13,7 +14,20 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "custom_components"))
 sys.path.insert(0, str(ROOT))
 
+from bench.common import loopback_only  # noqa: E402
 from unihome.core.native import get_native_core  # noqa: E402
+
+DEFAULT_OUT = ROOT / "benchmarks" / "omni_smartcore_results.json"
+_COMPARE_KEYS = (
+    "hap_150_devices_register_ms",
+    "matter_150_devices_register_ms",
+    "matter_pairing_qr_ms",
+    "omni_150_dispatch_ms",
+    "gemini_compact_compression_pct",
+    "gemini_fast_intent_us",
+    "rss_after_mb",
+    "rss_delta_mb",
+)
 
 
 def _rss_mb() -> float:
@@ -21,7 +35,7 @@ def _rss_mb() -> float:
     return raw / (1024 * 1024) if sys.platform == "darwin" else raw / 1024.0
 
 
-def main() -> None:
+def _run_bench() -> dict:
     nat = get_native_core()
     rooms = ["客厅", "主卧", "次卧", "书房", "厨房", "餐厅", "阳台", "走廊", "卫生间", "玄关"]
     devs = [
@@ -155,10 +169,38 @@ def main() -> None:
         gem.stop()
         sb.shutdown()
 
-    out_path = ROOT / "benchmarks" / "omni_smartcore_results.json"
-    out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    return results
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Benchmark SmartCore HAP + Matter + Gemini Home")
+    parser.add_argument("--save", action="store_true", help=f"Write results to {DEFAULT_OUT}")
+    parser.add_argument("--out", type=Path, help="Write JSON results to this file path")
+    parser.add_argument("--compare", type=Path, help="Compare against baseline JSON")
+    args = parser.parse_args()
+
+    with loopback_only():
+        results = _run_bench()
+
+    out_path = args.out or (DEFAULT_OUT if args.save else None)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+
+    if args.compare and args.compare.is_file():
+        base = json.loads(args.compare.read_text(encoding="utf-8"))
+        deltas: dict[str, str] = {}
+        for k in _COMPARE_KEYS:
+            bval = float(base.get(k, 0) or 0)
+            cval = float(results.get(k, 0) or 0)
+            if bval > 0:
+                pct = ((cval - bval) / bval) * 100.0
+                deltas[k] = f"{bval:.2f} -> {cval:.2f} ({pct:+.1f}%)"
+        results["deltas_vs_baseline"] = deltas
+
     print(json.dumps(results, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

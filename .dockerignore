@@ -4,5 +4,7 @@
 .pytest_cache
 tests
 docs
+rust/target
+rust/unihome_core/target
 *.local.json
 secrets*
