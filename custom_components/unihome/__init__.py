@@ -289,6 +289,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
 
         rt = rt_mod.UniHomeRuntime(hass, entry, stack, bus, account=account)
         rt.applied_mode = options[CONF_MODE]
+        if _has_smartcore_enabled(options):
+            with contextlib.suppress(Exception):
+                _ = rt.smartcore.switchboard
         rt.start()
         entry.runtime_data = rt
         try:
@@ -324,11 +327,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         await rt.async_add_all(background_threshold=64)
         rt.apply_pins()
         rt.start_polling()
-        sc_opt = options.get("smartcore")
-        if isinstance(sc_opt, Mapping) and any(
-            isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
-            for k in ("hap", "matter", "gemini")
-        ):
+        if _has_smartcore_enabled(options):
             rt.smartcore.start_enabled()
         ai_opt = options.get("ai")
         if isinstance(ai_opt, Mapping) and ai_opt.get("enabled"):
@@ -432,6 +431,14 @@ def _canonical_stack_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "platforms": options.get("platforms"),
     }).get("aqara")
     return opts
+
+
+def _has_smartcore_enabled(options: Mapping[str, Any] | None) -> bool:
+    sc_opt = options.get("smartcore") if isinstance(options, Mapping) else None
+    return isinstance(sc_opt, Mapping) and any(
+        isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
+        for k in ("hap", "matter", "gemini")
+    )
 
 
 def _smartcore_gemini_enabled(options: Mapping[str, Any] | None) -> bool:

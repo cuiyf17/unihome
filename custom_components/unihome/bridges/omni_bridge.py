@@ -203,13 +203,20 @@ class SmartCoreOmniManager:
         self._did_to_eids = {did: tuple(eids) for did, eids in by_did.items()}
 
     @staticmethod
-    def _bridge_only_eid(did: str, desc: Any) -> str | None:
+    def _bridge_only_eid(did: str, desc: Any, ent_reg: Any = None) -> str | None:
+        from ..const import DOMAIN
         from ..entity import effective_platform
 
         domain = effective_platform(desc)
         if domain is None:
             return None
         key = str(getattr(desc, "key", "") or "state")
+        get_eid = getattr(ent_reg, "async_get_entity_id", None) if ent_reg is not None else None
+        if callable(get_eid):
+            with suppress(Exception):
+                existing = get_eid(domain, DOMAIN, f"{did}_{key}")
+                if isinstance(existing, str) and existing:
+                    return existing
         slug = re.sub(r"[^a-z0-9_]+", "_", f"{did}_{key}".lower()).strip("_")
         return f"{domain}.unihome_bo_{slug}"
 
@@ -449,8 +456,11 @@ class SmartCoreOmniManager:
                     domain = effective_platform(desc)
                     if domain is None or getattr(desc, "disabled", False):
                         continue
-                    eid = self._bridge_only_eid(did, desc)
+                    eid = self._bridge_only_eid(did, desc, ent_reg=ent_reg)
                     if not eid or eid in seen_eids:
+                        continue
+                    entry = get_entity_entry(ent_reg, eid) if ent_reg is not None else None
+                    if self._is_entry_filtered(entry):
                         continue
                     seen_eids.add(eid)
                     new_bo_map[eid] = (did, desc)
@@ -459,29 +469,37 @@ class SmartCoreOmniManager:
                     state_str, attrs_raw = self._bridge_only_state_attrs(did, info, desc)
                     attrs_safe = _json_safe_dict(attrs_raw)
                     room = str(getattr(info, "room", "") or "").strip()
-                    name = str(attrs_raw.get("friendly_name") or eid)
-                    meta = {
-                        "did": did,
-                        "name": name,
-                        "room": room,
-                        "area_id": "",
-                        "area_name": room,
-                        "aliases": [],
-                        "labels": [],
-                        "platform": "unihome",
-                    }
+                    if entry is not None:
+                        meta = self._meta_from_sources(
+                            eid, attrs_raw, entry, area_names, dev_areas, did
+                        )
+                        if not meta["room"] and room:
+                            meta["room"] = room
+                            meta["area_name"] = room
+                    else:
+                        name = str(attrs_raw.get("friendly_name") or eid)
+                        meta = {
+                            "did": did,
+                            "name": name,
+                            "room": room,
+                            "area_id": "",
+                            "area_name": room,
+                            "aliases": [],
+                            "labels": [],
+                            "platform": "unihome",
+                        }
                     new_meta[eid] = meta
                     snapshots.append({
                         "entity_id": eid,
                         "did": did,
-                        "name": name,
-                        "room": room,
-                        "area_id": "",
-                        "area_name": room,
+                        "name": meta["name"],
+                        "room": meta["room"],
+                        "area_id": meta["area_id"],
+                        "area_name": meta["area_name"],
                         "domain": domain,
-                        "aliases": [],
-                        "labels": [],
-                        "platform": "unihome",
+                        "aliases": list(meta["aliases"]),
+                        "labels": list(meta["labels"]),
+                        "platform": meta["platform"] or "unihome",
                         "state": state_str,
                         "attributes": attrs_safe,
                         "ranges": {},
@@ -976,13 +994,20 @@ class SmartCoreOmniManager:
                 if b_did == did:
                     eids.append(eid)
             if not eids:
+                ent_reg = None
+                with suppress(Exception):
+                    ent_reg = self._get_entity_registry()
                 for desc in (getattr(mgr, "descs", None) or {}).get(did, ()) or ():
                     if getattr(desc, "disabled", False):
                         continue
-                    eid = self._bridge_only_eid(did, desc)
-                    if eid:
-                        self._bridge_only_desc_map[eid] = (did, desc)
-                        eids.append(eid)
+                    eid = self._bridge_only_eid(did, desc, ent_reg=ent_reg)
+                    if not eid:
+                        continue
+                    entry = get_entity_entry(ent_reg, eid) if ent_reg is not None else None
+                    if self._is_entry_filtered(entry):
+                        continue
+                    self._bridge_only_desc_map[eid] = (did, desc)
+                    eids.append(eid)
         res = tuple(eids)
         if res:
             self._did_to_eids[did] = res

@@ -559,3 +559,185 @@ async def test_async_io_hub_allow_discovery_ads_toggle_and_runtime_wiring(harnes
         assert hub._last_allow_discovery_ads is True
     finally:
         await async_close_io_hub()
+
+
+async def test_bridge_only_preserves_existing_entity_id_and_metadata(
+    harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unihome.core.entities import EntityDesc, Platform
+    from unihome.net.io_hub import async_close_io_hub
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(
+        TransportKind.XIAOMIHUB,
+        [light_info(did="bo.existing.1", name="右台灯")],
+    )
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup(options={"filters": {"bridge_only": ["bo.existing.1"]}})
+    rt = entry.runtime_data
+
+    active_desc = next(
+        d for d in rt.manager.descs["bo.existing.1"] if not getattr(d, "disabled", False)
+    )
+    disabled_desc = EntityDesc(
+        platform=Platform.SENSOR,
+        key="diag_hidden_power",
+        siid=99,
+        name="Disabled Reg Prop",
+        disabled=False,
+    )
+    rt.manager.descs["bo.existing.1"] = [active_desc, disabled_desc]
+
+    existing_eid = "light.shu_fang_you_tai_deng"
+    disabled_eid = "sensor.shu_fang_diag_hidden_power"
+    uid_active = f"bo.existing.1_{active_desc.key}"
+    uid_disabled = f"bo.existing.1_{disabled_desc.key}"
+
+    fake_entries = {
+        existing_eid: SimpleNamespace(
+            entity_id=existing_eid,
+            domain="light",
+            platform="unihome",
+            unique_id=uid_active,
+            name="书房右台灯",
+            original_name="右台灯",
+            area_id="area_study",
+            device_id=None,
+            aliases=["右台灯别名"],
+            labels=["desk"],
+            disabled_by=None,
+            hidden_by=None,
+            entity_category=None,
+        ),
+        disabled_eid: SimpleNamespace(
+            entity_id=disabled_eid,
+            domain="sensor",
+            platform="unihome",
+            unique_id=uid_disabled,
+            name="禁用传感器",
+            original_name="禁用传感器",
+            area_id="area_study",
+            device_id=None,
+            aliases=[],
+            labels=[],
+            disabled_by="user",
+            hidden_by=None,
+            entity_category=None,
+        ),
+    }
+
+    class _FakeEntReg:
+        entities = fake_entries
+
+        @staticmethod
+        def async_get_entity_id(domain: str, platform: str, unique_id: str) -> str | None:
+            for e in fake_entries.values():
+                if e.domain == domain and e.platform == platform and e.unique_id == unique_id:
+                    return e.entity_id
+            return None
+
+        @staticmethod
+        def async_get(entity_id: str) -> Any:
+            return fake_entries.get(entity_id)
+
+    from custom_components.unihome.bridges.omni_bridge import SmartCoreOmniManager
+
+    monkeypatch.setattr(SmartCoreOmniManager, "_get_entity_registry", lambda _self: _FakeEntReg())
+    monkeypatch.setattr(
+        SmartCoreOmniManager,
+        "_load_registries",
+        lambda _self: ({"area_study": "书房"}, {}, _FakeEntReg()),
+    )
+
+    try:
+        snaps = rt.smartcore.build_entity_snapshots()
+        bo_snaps = [s for s in snaps if s["did"] == "bo.existing.1"]
+        assert [s["entity_id"] for s in bo_snaps] == [existing_eid]
+        snap = bo_snaps[0]
+        assert snap["name"] == "书房右台灯"
+        assert snap["area_id"] == "area_study"
+        assert snap["room"] == "书房"
+        assert snap["aliases"] == ["右台灯别名"]
+        assert snap["labels"] == ["desk"]
+
+        rt.smartcore._bridge_only_desc_map.clear()
+        rt.smartcore._did_to_eids.pop("bo.existing.1", None)
+        resolved = rt.smartcore._resolve_eids_for_did("bo.existing.1")
+        assert resolved == (existing_eid,)
+    finally:
+        await async_close_io_hub()
+
+
+async def test_smartcore_switchboard_binds_before_runtime_start(
+    harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_components.unihome.bridges.omni_bridge import SmartCoreOmniManager
+    from custom_components.unihome.runtime import UniHomeRuntime
+    from unihome.net.io_hub import async_close_io_hub
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+
+    events: list[str] = []
+    orig_ensure_core = SmartCoreOmniManager._ensure_rust_core
+
+    def _tracked_ensure_core(self: Any) -> Any:
+        events.append("bind_switchboard")
+        return orig_ensure_core(self)
+
+    orig_start = UniHomeRuntime.start
+
+    def _tracked_start(self: Any) -> None:
+        events.append("rt.start")
+        return orig_start(self)
+
+    monkeypatch.setattr(SmartCoreOmniManager, "_ensure_rust_core", _tracked_ensure_core)
+    monkeypatch.setattr(UniHomeRuntime, "start", _tracked_start)
+
+    try:
+        await harness.setup(options={"smartcore": {"hap": {"enabled": True}}})
+        assert "bind_switchboard" in events
+        assert "rt.start" in events
+        assert events.index("bind_switchboard") < events.index("rt.start")
+    finally:
+        await async_close_io_hub()
+
+
+async def test_smartcore_switchboard_not_bound_when_disabled(
+    harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_components.unihome.bridges.omni_bridge import SmartCoreOmniManager
+    from custom_components.unihome.runtime import UniHomeRuntime
+    from unihome.net.io_hub import async_close_io_hub
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+
+    events: list[str] = []
+    orig_ensure_core = SmartCoreOmniManager._ensure_rust_core
+    orig_start = UniHomeRuntime.start
+
+    def _tracked_ensure_core(self: Any) -> Any:
+        events.append("bind_switchboard")
+        return orig_ensure_core(self)
+
+    def _tracked_start(self: Any) -> None:
+        events.append("rt.start")
+        return orig_start(self)
+
+    monkeypatch.setattr(SmartCoreOmniManager, "_ensure_rust_core", _tracked_ensure_core)
+    monkeypatch.setattr(UniHomeRuntime, "start", _tracked_start)
+
+    try:
+        await harness.setup(options={})
+        assert events == ["rt.start"]
+    finally:
+        await async_close_io_hub()
