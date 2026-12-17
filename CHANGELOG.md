@@ -7,6 +7,14 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-18
+
+### Fixed
+
+- **Router SSH BLE Proxy Dropbear Compatibility (`855bb2c`)**: Upload the router stream Lua script via `sh -s` stdin on `STREAM_NOT_READY` and push initial tracked MACs over live stdin (`M <csv>\n`), shrinking the SSH `exec` command line from `8,054` to `659` bytes under Dropbear `v2017.75`'s `9000`-byte `MAX_CMD_LEN`; increased the Lua `in_buf` cap to `262144` and added a separator in `ecosystems-view.js`.
+- **Single Shared `smartcore-omni-rt` Tokio Thread**: Eagerly bind `SmartCoreOmniManager.switchboard` before `rt.start()` / `stack.start()` when HAP, Matter, or Gemini is enabled so `SmartCoreIoHub` shares its Tokio runtime instead of spawning a duplicate `smartcore-omni-rt` thread (`custom_components/unihome/__init__.py`).
+- **`bridge_only` Original `entity_id` & Metadata Preservation**: Resolve existing `entity_registry` `entity_id` (plus `name`, `area_id`, `aliases`, `labels`, and disabled/hidden/category filtering) for `bridge_only` devices before falling back to `unihome_bo_*`, preserving HomeKit/Matter `include_entities` allowlists and `aid` stability (`custom_components/unihome/bridges/omni_bridge.py`).
+
 ## [0.6.5] - 2026-12-17
 
 ### Added
