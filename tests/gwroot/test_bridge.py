@@ -199,6 +199,43 @@ async def test_set_excluded_skips_can_reach_and_push_decoding(bus, fake_mqtt):
     await t.stop()
 
 
+async def test_bad_template_id_and_bad_rev_miot_value_do_not_drop_zigbee_frame(bus, fake_mqtt):
+    dev = DeviceInfo(did="lumi.dim1", model="lumi.light.aqcn02")
+    t = _transport(bus, fake_mqtt, devices=[dev])
+    props = []
+    bus.subscribe(PROP, props.append)
+    await t.start()
+    for bad_tpl in ("\u00b2", "9" * 4301):
+        await fake_mqtt.feed("zigbee/send", {
+            "cmd": "report",
+            "did": "lumi.dim1",
+            "template_id": bad_tpl,
+            "params": [{"res_name": "14.1.85", "value": "bad"}],
+        })
+        assert t.bridge.devices["lumi.dim1"].extra["template_id"] == bad_tpl
+    await fake_mqtt.feed("zigbee/send", {
+        "cmd": "report",
+        "did": "lumi.dim1",
+        "mi_spec": [{"siid": 2, "piid": 1, "value": True}],
+    })
+    assert any(p.key == PropKey("lumi.dim1", 2, 1) and p.value is True for p in props)
+    await t.stop()
+
+
+def test_is_mesh_or_ble_device_does_not_load_unloaded_catalog(monkeypatch):
+    from unihome.transports.gateway_root import _is_mesh_or_ble_device
+    from unihome.transports.gateway_root.converters import catalog
+
+    monkeypatch.setattr(catalog, "is_loaded", lambda: False)
+
+    def _boom(_model):
+        raise AssertionError("catalog.model_kind must not be called when catalog is unloaded")
+
+    monkeypatch.setattr(catalog, "model_kind", _boom)
+    assert _is_mesh_or_ble_device(DeviceInfo(did="123", model="yeelink.light.mesh1")) is True
+    assert _is_mesh_or_ble_device(DeviceInfo(did="456", model="lumi.sensor_ht")) is False
+
+
 async def test_bridge_open_disconnects_on_subscribe_failure(bus):
     class _SubFailClient:
         def __init__(self):

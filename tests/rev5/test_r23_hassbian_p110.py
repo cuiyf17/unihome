@@ -91,7 +91,7 @@ def test_esphome_adopts_disabled_official_entity_ids_and_restores_on_reenable(ha
         name="客厅总电流",
         icon="mdi:current-ac",
         area_id="living_room",
-        aliases={"主电流"},
+        aliases=["主电流"],
         labels={"energy"},
     )
 
@@ -126,7 +126,7 @@ def test_esphome_adopts_disabled_official_entity_ids_and_restores_on_reenable(ha
     assert new_reg.name == "客厅总电流"
     assert new_reg.icon == "mdi:current-ac"
     assert new_reg.area_id == "living_room"
-    assert new_reg.aliases == {"主电流"}
+    assert new_reg.aliases == ["主电流"]
     assert new_reg.labels == {"energy"}
 
     # Re-enabling official esphome cleans UniHome entity & allows official entry to restore its exact ID

@@ -100,3 +100,37 @@ def test_mac_helpers():
     assert mb.normalize_mac("a4-c1-38-11-22-33") == MAC
     assert mb.normalize_mac("a4c138112233") == MAC
     assert not mb.is_mac("zz")
+
+
+@pytest.mark.parametrize("wrap", [bytearray, lambda b: memoryview(bytearray(b))])
+def test_mibeacon_accepts_bytearray_and_writable_memoryview(wrap):
+    mac_be = bytes.fromhex("A4C138112233")
+    mac_le = mac_be[::-1]
+    assert mb.mac_str_from_le(wrap(mac_le)) == MAC
+    assert mb.mac_str_from_be(wrap(mac_be)) == MAC
+
+    raw_v5 = build_frame(
+        version=5,
+        product_id=0x0A83,
+        frame_cnt=9,
+        mac=MAC,
+        objects=wrap(TH),
+        bindkey=wrap(KEY),
+        ext_cnt=0x010203,
+    )
+    frame = parse_frame(wrap(raw_v5))
+    assert frame.mac == MAC
+    plain, cnt = decrypt_payload(frame, wrap(KEY))
+    assert plain == TH and cnt == (9 | (0x010203 << 8))
+    assert [(o.eid, o.data) for o in parse_objects(wrap(plain))] == [(0x100D, struct.pack("<hH", 254, 482))]
+
+    raw_v3 = build_frame(
+        version=3,
+        product_id=0x01AA,
+        frame_cnt=3,
+        mac=MAC,
+        objects=wrap(TH),
+        bindkey=wrap(KEY),
+        ext_cnt=1,
+    )
+    assert decrypt_payload(parse_frame(wrap(raw_v3)), wrap(KEY))[0] == TH

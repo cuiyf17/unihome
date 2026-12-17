@@ -51,9 +51,19 @@ def _agent(harness, entry):
 
 async def _say(harness, entry, text, lang):
     from homeassistant.components.conversation import ConversationInput
+    from homeassistant.core import Context
 
-    res = await _agent(harness, entry).async_process(ConversationInput(text=text, language=lang,
-                                                                       conversation_id="c1"))
+    res = await _agent(harness, entry).async_process(
+        ConversationInput(
+            text=text,
+            context=Context(),
+            conversation_id="c1",
+            device_id=None,
+            satellite_id=None,
+            language=lang,
+            agent_id="conversation.unihome_ai",
+        )
+    )
     assert res.conversation_id == "c1"
     return res.response.speech["plain"]["speech"]
 
@@ -266,6 +276,7 @@ def test_conversation_agent_shape():
 
 async def test_conversation_when_not_ready():
     from homeassistant.components.conversation import ConversationInput
+    from homeassistant.core import Context
 
     from custom_components.unihome.conversation import UniHomeConversationAgent
 
@@ -273,8 +284,17 @@ async def test_conversation_when_not_ready():
         entry_id = "e1"
         runtime_data = None
 
-    res = await UniHomeConversationAgent(E()).async_process(ConversationInput(text="x",
-                                                                              language="en"))
+    res = await UniHomeConversationAgent(E()).async_process(
+        ConversationInput(
+            text="x",
+            context=Context(),
+            conversation_id=None,
+            device_id=None,
+            satellite_id=None,
+            language="en",
+            agent_id="conversation.unihome_ai",
+        )
+    )
     assert res.response.speech["plain"]["speech"] == "UniHome is not ready."
 
 

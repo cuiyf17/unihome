@@ -304,9 +304,128 @@ def test_wave2a_rust_and_adapter_bugfixes() -> None:
     assert adapter.ingest_mibeacon(f2, -58, source_node="proxy1") == 1
     assert seen_dids == ["blt.3.upgraded"]
 
-    # 5. RC4 stateful multi-chunk streaming parity.
-    r_stream = RC4(b"stream-key-123")
+    # 5. RC4 stateful multi-chunk streaming parity + bytearray FFI compatibility.
+    r_stream = RC4(bytearray(b"stream-key-123"))
     r_stream.drop(1024)
-    c1 = r_stream.crypt(b"hello ")
-    c2 = r_stream.crypt(b"world!")
-    assert c1 + c2 == native.rc4_drop(b"stream-key-123", 1024, b"hello world!")
+    c1 = r_stream.crypt(bytearray(b"hello "))
+    c2 = r_stream.crypt(bytearray(b"world!"))
+    assert c1 + c2 == native.rc4_drop(bytearray(b"stream-key-123"), 1024, bytearray(b"hello world!"))
+
+    # 6. Bytearray accepted across ble/crypto/annexb FFI boundaries; 12-byte legacy key never unlocks v5.
+    assert native.has_relevant_ble_ad(bytearray(b"\x02\x01\x06\x04\x16\x95\xfe\x01")) is True
+    assert native.aes_ecb(bytearray(16), bytearray(16)) == native.aes_ecb(bytes(16), bytes(16))
+    assert native.split_annexb_nalus(bytearray(b"\x00\x00\x00\x01\x67\x42")) == [b"\x67\x42"]
+    assert isinstance(native.decrypt_mibeacon_v2_ctr(bytearray(16), bytearray(13), bytearray(b"abc")), bytes)
+
+    assert native.MeshPduCodec(b"\x11" * 16, b"\x22" * 16, 0, 1) is not None
+    assert not hasattr(native, "MeshRuntimeCore")  # gated behind optional Cargo feature
+
+    legacy12 = b"\x33" * 12
+    eng2 = native.BleMeshEngine(64)
+    assert eng2.register_mibeacon_key(mac_u64, legacy12, 8) is True
+    # ingest_mibeacon_fast returns None for 12-byte legacy token on v5 frames (no 16B expansion mismatch).
+    assert eng2.ingest_mibeacon_fast(1, f1, 0, -60, 1000) is None
+    # Registering 16-byte key overwrites legacy flag cleanly.
+    assert eng2.register_mibeacon_key(mac_u64, bkey, 8) is True
+    res_16 = eng2.ingest_mibeacon_fast(1, f1, 0, -60, 1000)
+    assert res_16 is not None and res_16[0] == 1
+
+
+def test_r3_rc4_concurrent_gil_release_and_drop_bounds() -> None:
+    """R3[11] & R3[66]: shared Rc4Cipher never AB-BA deadlocks across GIL release, and drop_bytes is bounded."""
+    import threading
+
+    native = get_native_core()
+    cipher = native.Rc4Cipher(b"secret-key-12345")
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def _worker_large() -> None:
+        try:
+            buf = b"A" * 16384  # >= GIL_RELEASE_MIN_BYTES (4096)
+            for _ in range(150):
+                if stop.is_set():
+                    return
+                out = cipher.crypt(buf)
+                assert len(out) == len(buf)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            stop.set()
+
+    def _worker_small() -> None:
+        try:
+            buf = b"B" * 16  # < 4096 (GIL held)
+            for _ in range(300):
+                if stop.is_set():
+                    return
+                out = cipher.crypt(buf)
+                assert len(out) == len(buf)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            stop.set()
+
+    def _worker_drop() -> None:
+        try:
+            for i in range(100):
+                if stop.is_set():
+                    return
+                cipher.drop(4096 if i % 2 == 0 else 64)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            stop.set()
+
+    threads = [
+        threading.Thread(target=_worker_large, daemon=True),
+        threading.Thread(target=_worker_small, daemon=True),
+        threading.Thread(target=_worker_drop, daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive(), "Rc4Cipher AB-BA deadlock detected"
+    assert not errors
+
+    # R3[66]: drop_bytes bounds & chunked stateful drop parity (including GIL-release size >= 4096).
+    max_drop = 1_048_576
+    for bad in (max_drop + 1, 2**63 - 1):
+        with pytest.raises(ValueError):
+            native.rc4_drop(b"k", bad, b"x")
+        with pytest.raises(ValueError):
+            native.Rc4Cipher(b"k").drop(bad)
+
+    c_state = native.Rc4Cipher(b"parity-key")
+    c_state.drop(0)
+    c_state.drop(4096)
+    c_state.drop(max_drop)
+    # Advancing by 4096 then max_drop: verify chunked drop matches two sequential rc4_drop calls vs single stream.
+    c_ref = native.Rc4Cipher(b"parity-key")
+    _ = c_ref.crypt(b"\x00" * 4096)
+    _ = c_ref.crypt(b"\x00" * max_drop)
+    assert c_state.crypt(b"payload") == c_ref.crypt(b"payload")
+
+    c_cap = native.Rc4Cipher(b"parity-key")
+    c_cap.drop(max_drop)
+    assert c_cap.crypt(b"payload") == native.rc4_drop(b"parity-key", max_drop, b"payload")
+
+
+def test_r3_link_encode_frame_byteslike_views() -> None:
+    """R3[96]: link_encode_frame uses BytesLike for bytes/bytearray/memoryview and rejects non-byte views."""
+    native = get_native_core()
+    expected = native.link_encode_frame(1, 0, b"abcd", True)
+
+    assert native.link_encode_frame(1, 0, bytearray(b"abcd"), True) == expected
+    assert native.link_encode_frame(1, 0, memoryview(b"abcd"), True) == expected
+    assert native.link_encode_frame(1, 0, memoryview(b"abcd").cast("B", shape=(2, 2)), True) == expected
+    assert native.link_encode_frame(1, 0, memoryview(b"aXbXcXdX")[::2], True) == expected
+    assert native.link_encode_frame(1, 0, {"k": memoryview(b"abcd")}, True) == native.link_encode_frame(
+        1, 0, {"k": b"abcd"}, True
+    )
+
+    for bad_view in (
+        memoryview(b"\x01\x00\x02\x00").cast("H"),
+        memoryview(b"abcd").cast("H"),
+        memoryview(b"\xff\x01").cast("b"),
+    ):
+        with pytest.raises(TypeError):
+            native.link_encode_frame(1, 0, bad_view, True)

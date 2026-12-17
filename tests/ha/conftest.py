@@ -22,7 +22,7 @@ for p in (str(HERE / "stubs"), str(ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from homeassistant.config_entries import ConfigEntry  # noqa: E402
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
 
 from unihome.core import bus as topics  # noqa: E402
@@ -136,6 +136,12 @@ class FakeConfigEntries:
     def async_get_entry(self, entry_id: str) -> ConfigEntry | None:
         return self.entries.get(entry_id)
 
+    def async_get_known_entry(self, entry_id: str) -> ConfigEntry:
+        entry = self.entries.get(entry_id)
+        if entry is None:
+            raise ValueError(f"Config entry {entry_id} not found")
+        return entry
+
     def async_update_entry(self, entry: ConfigEntry, *, options: dict | None = None,
                            data: dict | None = None, **kw: Any) -> bool:
         changed = False
@@ -160,9 +166,9 @@ class FakeConfigEntries:
         if not self.hass.data.get("_setup_done"):
             await integ.async_setup(self.hass, {})
             self.hass.data["_setup_done"] = True
-        entry.state = "setup_in_progress"
+        entry.state = ConfigEntryState.SETUP_IN_PROGRESS
         ok = await integ.async_setup_entry(self.hass, entry)
-        entry.state = "loaded" if ok else "setup_error"
+        entry.state = ConfigEntryState.LOADED if ok else ConfigEntryState.SETUP_ERROR
         await self.hass.async_block_till_done()
         return ok
 
@@ -173,7 +179,7 @@ class FakeConfigEntries:
         for f in list(entry._on_unload):
             f()
         entry._on_unload.clear()
-        entry.state = "not_loaded"
+        entry.state = ConfigEntryState.NOT_LOADED
         return ok
 
     async def async_reload(self, entry_id: str) -> bool:
@@ -200,11 +206,11 @@ class FakeConfigEntries:
         if entry.disabled_by == disabled_by:
             return False
         entry.disabled_by = disabled_by
-        if disabled_by is not None and getattr(entry, "state", "") == "loaded":
+        if disabled_by is not None and getattr(entry, "state", "") == ConfigEntryState.LOADED:
             if entry.domain == DOMAIN:
                 await self.async_unload(entry_id)
             else:
-                entry.state = "not_loaded"
+                entry.state = ConfigEntryState.NOT_LOADED
         return True
 
     async def async_unload_platforms(self, entry: ConfigEntry, platforms: Iterable[str]) -> bool:
@@ -375,12 +381,19 @@ def ws(hass):
     counter = iter(range(1, 10_000))
 
     async def call(msg_type: str, admin: bool = True, conn: FakeConnection | None = None, **payload):
+        import voluptuous as vol
         from homeassistant.exceptions import Unauthorized
 
         conn = conn or FakeConnection(admin)
         handler = hass.data["_ws"][msg_type]
         iden = next(counter)
         msg = {"id": iden, "type": msg_type, **payload}
+        compiled = getattr(handler, "_ws_compiled_schema", None)
+        if compiled is not None:
+            try:
+                msg = compiled(msg)
+            except vol.Invalid as err:
+                return conn, iden, ("invalid_format", str(err))
         try:
             handler(hass, conn, msg)
         except Unauthorized:

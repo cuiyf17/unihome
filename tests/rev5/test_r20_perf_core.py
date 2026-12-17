@@ -269,7 +269,7 @@ async def test_spec_loader_urn_and_norm_caching() -> None:
 
     assert _norm("  Cool_Mode - High\t") == "coolmodehigh"
     assert _norm("Mode\u00a0One") == "modeone"
-    assert _safe_name(u_str) == _safe_name(u_str)
+    assert _safe_name(u_str) == "urn_miot-spec-v2_property_on_00000006_fake_1"
 
     doc = {
         "type": "urn:miot-spec-v2:device:switch:0000A003:fake-sw:1",
@@ -292,5 +292,6 @@ async def test_spec_loader_urn_and_norm_caching() -> None:
     assert await loader.resolve(spec.type, None) is spec
     assert await loader.translations(spec.type, "en-US") == {}
 
-    loader.set_patches(None)
-    assert loader.cached(spec.type) is None
+    loader.set_patches({"other.model": {}})
+    reparsed = loader.cached(spec.type)
+    assert reparsed is not None and reparsed is not spec

@@ -1339,6 +1339,13 @@ def test_ha_bluetooth_source_subscribes_mesh_mac_and_ingests_raw_0x2a(monkeypatc
     fake_bt.BluetoothScanningMode = SimpleNamespace(PASSIVE="passive")
     fake_bt.async_register_callback = fake_register_cb
     fake_bt.async_register_advertisement_callback = fake_register_adv
+    if "homeassistant" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "homeassistant", types.ModuleType("homeassistant"))
+    if "homeassistant.components" not in sys.modules:
+        monkeypatch.setitem(
+            sys.modules, "homeassistant.components", types.ModuleType("homeassistant.components")
+        )
+    monkeypatch.setattr(sys.modules["homeassistant.components"], "bluetooth", fake_bt, raising=False)
     monkeypatch.setitem(sys.modules, "homeassistant.components.bluetooth", fake_bt)
 
     bus = EventBus()

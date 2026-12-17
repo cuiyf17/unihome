@@ -1,17 +1,18 @@
 """P0-1: an expired cloud session starts HA's reauth with a QR code; local paths never stop."""
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 
+import pytest
 from homeassistant.helpers import issue_registry as ir
 
-from custom_components.unihome.core.cloud import LiveCloudApi, is_auth_error
+from custom_components.unihome.core.cloud import LiveCloudApi, LoginError, is_auth_error
 from custom_components.unihome.config_flow import UniHomeConfigFlow
 from unihome.core.types import TransportKind
 from unihome.transports.base import TransportError
 from unihome.transports.cloud import AccountSnapshot, AuthError
 
+from tests.helpers import wait_until
 from tests.ha.conftest import light_info
 from .conftest import DOMAIN, ApiCloudTransport, FakeSessionApi, cloud_plug, stored_account
 
@@ -115,10 +116,9 @@ async def test_expired_session_reauth_with_qr_resumes_cloud_without_reload(hass,
     assert hass.data["_reauth"] == [{"entry_id": entry.entry_id}]
     assert (DOMAIN, "login_expired") in ir.issues(hass)
     assert rt.account.summary()["needs_reauth"] is True
-    try:
+    with pytest.raises(TransportError) as err:
         await rt.hub.get("2001", 2, 1)
-    except Exception:
-        pass
+    assert is_auth_error(err.value)
     assert len(hass.data["_reauth"]) == 1
     # local paths keep going
     hub_t = harness.transports[TransportKind.XIAOMIHUB]
@@ -136,15 +136,18 @@ async def test_expired_session_reauth_with_qr_resumes_cloud_without_reload(hass,
     QrLogin.last.state = "done"
     res = await flow.async_step_reauth_confirm({})
     assert res == {"type": "abort", "reason": "reauth_successful"}
+    new = QrLogin.new_api
+    await wait_until(
+        lambda: "/miotspec/prop/get" in new.calls and "2001" in rt.supervisor.reads.last_read,
+        timeout=5.0,
+    )
     await hass.async_block_till_done()
-    await asyncio.sleep(0.7)      # the re-read after the session came back
 
     assert hass.config_entries.reloads == 0
     assert entry.runtime_data is rt and hub_t.started
     assert (DOMAIN, "login_expired") not in ir.issues(hass)
     assert rt.account.summary()["needs_reauth"] is False
     assert old.closed
-    new = QrLogin.new_api
     assert "/home/device_list" in new.calls          # cloud transport resumed on the new session
     assert "/miotspec/prop/get" in new.calls         # and re-read the cloud device
     assert "2001" in rt.supervisor.reads.last_read
@@ -177,8 +180,7 @@ async def test_account_sync_auth_failure_also_reauths(hass, harness):
         raise AuthError("STS step returned no serviceToken")
 
     rt.account._sync = bad_sync
-    try:
+    with pytest.raises(LoginError, match="account sync failed") as sync_err:
         await rt.account.async_renew()
-    except Exception:
-        pass
+    assert isinstance(sync_err.value.__cause__, AuthError)
     assert hass.data["_reauth"] == [{"entry_id": entry.entry_id}]

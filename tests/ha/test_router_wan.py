@@ -1,149 +1,14 @@
 """Tests for P1-5 UPnP IGD router WAN coordinator, entities, and entity adoption."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import sys
 import threading
-import types
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
-
-def _ensure_router_wan_ha_stubs() -> None:
-    """Populate minimal HA classes absent in tests/ha/stubs without affecting real HA."""
-    import homeassistant.components.binary_sensor as ha_bs
-    import homeassistant.components.sensor as ha_s
-    import homeassistant.const as ha_const
-    import homeassistant.helpers as ha_helpers
-    import homeassistant.helpers.device_registry as ha_dr
-    import homeassistant.helpers.entity_registry as ha_er
-
-    if not hasattr(ha_bs.BinarySensorDeviceClass, "CONNECTIVITY"):
-        ha_bs.BinarySensorDeviceClass.CONNECTIVITY = "connectivity"  # type: ignore[attr-defined]
-    if not hasattr(ha_bs, "BinarySensorEntityDescription"):
-        @dataclass(frozen=True)
-        class BinarySensorEntityDescription:
-            key: str
-            translation_key: str | None = None
-            device_class: Any = None
-            entity_category: Any = None
-            entity_registry_enabled_default: bool = True
-
-        ha_bs.BinarySensorEntityDescription = BinarySensorEntityDescription  # type: ignore[attr-defined]
-
-    if not hasattr(ha_s, "SensorEntityDescription"):
-        @dataclass(frozen=True)
-        class SensorEntityDescription:
-            key: str
-            translation_key: str | None = None
-            icon: str | None = None
-            native_unit_of_measurement: str | None = None
-            device_class: Any = None
-            state_class: Any = None
-            entity_category: Any = None
-            entity_registry_enabled_default: bool = True
-
-        ha_s.SensorEntityDescription = SensorEntityDescription  # type: ignore[attr-defined]
-    if not hasattr(ha_s.SensorDeviceClass, "DURATION"):
-        ha_s.SensorDeviceClass.DURATION = "duration"  # type: ignore[attr-defined]
-    if not hasattr(ha_s.SensorDeviceClass, "DATA_SIZE"):
-        ha_s.SensorDeviceClass.DATA_SIZE = "data_size"  # type: ignore[attr-defined]
-    if not hasattr(ha_const, "UnitOfTime"):
-        class UnitOfTime:
-            SECONDS = "s"
-
-        ha_const.UnitOfTime = UnitOfTime  # type: ignore[attr-defined]
-    if not hasattr(ha_const, "UnitOfInformation"):
-        class UnitOfInformation:
-            BYTES = "B"
-
-        ha_const.UnitOfInformation = UnitOfInformation  # type: ignore[attr-defined]
-    if not hasattr(ha_dr, "CONNECTION_NETWORK_MAC"):
-        ha_dr.CONNECTION_NETWORK_MAC = "mac"  # type: ignore[attr-defined]
-
-    if not hasattr(ha_er.EntityRegistry, "async_update_entity_platform"):
-        def async_update_entity_platform(
-            self: Any,
-            entity_id: str,
-            new_platform: str,
-            *,
-            new_config_entry_id: str | None = None,
-            new_unique_id: str | None = None,
-            **_kw: Any,
-        ) -> Any:
-            if entity_id in getattr(self, "_loaded_sources", set()):
-                raise ValueError("Only entities that haven't been loaded can be migrated")
-            ent = self.entities[entity_id]
-            if new_unique_id is not None:
-                ent.unique_id = new_unique_id
-            if new_config_entry_id is not None:
-                ent.config_entry_id = new_config_entry_id
-            ent.platform = new_platform
-            return ent
-
-        ha_er.EntityRegistry.async_update_entity_platform = async_update_entity_platform  # type: ignore[attr-defined]
-
-    if "homeassistant.helpers.update_coordinator" not in sys.modules:
-        try:
-            from homeassistant.helpers import update_coordinator as _uc  # noqa: F401
-        except ImportError:
-            uc_mod = types.ModuleType("homeassistant.helpers.update_coordinator")
-
-            class UpdateFailed(Exception):
-                pass
-
-            class DataUpdateCoordinator:
-                def __init__(
-                    self,
-                    hass: Any,
-                    logger: Any,
-                    *,
-                    config_entry: Any = None,
-                    name: str = "",
-                    update_interval: timedelta | None = None,
-                ) -> None:
-                    self.hass = hass
-                    self.logger = logger
-                    self.config_entry = config_entry
-                    self.name = name
-                    self.update_interval = update_interval
-                    self.data: Any = None
-                    self.last_update_success = True
-
-                async def async_refresh(self) -> None:
-                    self.data = await self._async_update_data()
-
-                async def _async_update_data(self) -> Any:
-                    raise NotImplementedError
-
-                def __class_getitem__(cls, _item: Any) -> Any:
-                    return cls
-
-            class CoordinatorEntity:
-                def __init__(self, coordinator: Any, context: Any = None) -> None:
-                    self.coordinator = coordinator
-                    self.coordinator_context = context
-
-                @property
-                def available(self) -> bool:
-                    return getattr(self.coordinator, "last_update_success", True)
-
-                def __class_getitem__(cls, _item: Any) -> Any:
-                    return cls
-
-            uc_mod.UpdateFailed = UpdateFailed  # type: ignore[attr-defined]
-            uc_mod.DataUpdateCoordinator = DataUpdateCoordinator  # type: ignore[attr-defined]
-            uc_mod.CoordinatorEntity = CoordinatorEntity  # type: ignore[attr-defined]
-            sys.modules["homeassistant.helpers.update_coordinator"] = uc_mod
-            ha_helpers.update_coordinator = uc_mod  # type: ignore[attr-defined]
-
-
-_ensure_router_wan_ha_stubs()
 
 from homeassistant.helpers import entity_registry as er  # noqa: E402
 from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
@@ -467,3 +332,31 @@ async def test_adopt_upnp_router_entities_preserves_entity_ids(hass: Any) -> Non
     assert ereg.async_get("sensor.miwifi_router_external_ip").unique_id == "router_wan_192.168.31.1_external_ip"
     # Unrelated UPnP entities remain untouched.
     assert ereg.async_get("sensor.miwifi_router_packets_received").platform == "upnp"
+
+
+async def test_router_wan_coordinator_update_interval_scheduling(hass: Any) -> None:
+    """Exercise real DataUpdateCoordinator _schedule_refresh/_unschedule_refresh via apply_options()."""
+    entry = _make_entry(options={"router_wan": {"host": "192.168.31.1", "enabled": True, "scan_interval_s": 45}})
+    coord = RouterWanCoordinator(hass, entry)
+    assert coord.update_interval == timedelta(seconds=45)
+
+    unsub = coord.async_add_listener(lambda: None)
+    assert coord._unsub_refresh is not None
+
+    # Disabling via apply_options must both clear update_interval AND unschedule the timer.
+    entry.options = {"router_wan": {"host": "192.168.31.1", "enabled": False, "scan_interval_s": 45}}
+    res_off = coord.apply_options()
+    assert res_off["enabled"] is False
+    assert coord.update_interval is None
+    assert coord._unsub_refresh is None
+
+    # Re-enabling reschedules the timer cleanly.
+    entry.options = {"router_wan": {"host": "192.168.31.1", "enabled": True, "scan_interval_s": 30}}
+    res_on = coord.apply_options()
+    assert res_on["enabled"] is True
+    assert coord.update_interval == timedelta(seconds=30)
+    assert coord._unsub_refresh is not None
+
+    unsub()
+    await coord.async_shutdown()
+    assert coord._unsub_refresh is None

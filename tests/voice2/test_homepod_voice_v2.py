@@ -83,7 +83,15 @@ async def test_conversation_handle_message_chat_log_and_continue_conversation(ha
         )
         fake_ai.reply({"actions": [], "reply": "你想打开哪一盏灯？"})
         res_q = await agent._async_handle_message(
-            ConversationInput(text="开灯", language="zh-Hans", conversation_id="conv-q"),
+            ConversationInput(
+                text="开灯",
+                context=Context(),
+                conversation_id="conv-q",
+                device_id=None,
+                satellite_id=None,
+                language="zh-Hans",
+                agent_id="conversation.unihome_ai",
+            ),
             chat_log,
         )
         assert res_q.continue_conversation is True
@@ -91,7 +99,15 @@ async def test_conversation_handle_message_chat_log_and_continue_conversation(ha
 
         fake_ai.reply({"actions": [{"device": "d1", "prop": "light.on", "value": True}], "reply": "ok"})
         res_ok = await agent._async_handle_message(
-            ConversationInput(text="打开台灯", language="zh-Hans", conversation_id="conv-q"),
+            ConversationInput(
+                text="打开台灯",
+                context=Context(),
+                conversation_id="conv-q",
+                device_id=None,
+                satellite_id=None,
+                language="zh-Hans",
+                agent_id="conversation.unihome_ai",
+            ),
             chat_log,
         )
         assert res_ok.continue_conversation is False
@@ -115,7 +131,15 @@ async def test_conversation_pending_confirm_sets_continue_conversation(harness, 
 
     monkeypatch.setattr(rt.ai, "command", fake_cmd)
     res = await agent._async_handle_message(
-        ConversationInput(text="开锁", language="zh-Hans", conversation_id="c2"),
+        ConversationInput(
+            text="开锁",
+            context=Context(),
+            conversation_id="c2",
+            device_id=None,
+            satellite_id=None,
+            language="zh-Hans",
+            agent_id="conversation.unihome_ai",
+        ),
         None,
     )
     assert res.continue_conversation is True

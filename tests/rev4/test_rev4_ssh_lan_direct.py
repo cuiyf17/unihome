@@ -33,8 +33,9 @@ def _run(tmp_path: Path, ssh_client: str | None) -> subprocess.CompletedProcess[
 def test_relay_listens_only_for_the_ssh_client(tmp_path, client, allowed):
     res = _run(tmp_path, client)
     assert res.returncode == 0, res.stderr
+    proto = "TCP6-LISTEN" if allowed.startswith("[") else "TCP-LISTEN"
     assert res.stdout.splitlines() == [
-        f"TCP-LISTEN:18889,reuseaddr,fork,nodelay,range={allowed}",
+        f"{proto}:18889,reuseaddr,fork,nodelay,range={allowed}",
         "TCP:127.0.0.1:1883,nodelay",
     ]
 

@@ -278,12 +278,20 @@ async def test_service_authorization_enforces_entity_and_admin_permissions(hass,
     # Missing user -> Unauthorized before transport
     with pytest.raises(Unauthorized):
         await hass.services.async_call(
-            DOMAIN, "get_property", {"did": "1001", "siid": 2, "piid": 1}, context=Context(user_id="ghost")
+            DOMAIN,
+            "get_property",
+            {"did": "1001", "siid": 2, "piid": 1},
+            context=Context(user_id="ghost"),
+            return_response=True,
         )
 
     # Read-only user can read 1001, cannot control 1001, cannot read 1002
     r = await hass.services.async_call(
-        DOMAIN, "get_property", {"did": "1001", "siid": 2, "piid": 1}, context=Context(user_id="reader_a")
+        DOMAIN,
+        "get_property",
+        {"did": "1001", "siid": 2, "piid": 1},
+        context=Context(user_id="reader_a"),
+        return_response=True,
     )
     assert r["value"] is False
     writes_before = len(t.writes)
@@ -296,7 +304,11 @@ async def test_service_authorization_enforces_entity_and_admin_permissions(hass,
 
     with pytest.raises(Unauthorized):
         await hass.services.async_call(
-            DOMAIN, "get_property", {"did": "1002", "siid": 2, "piid": 1}, context=Context(user_id="reader_a")
+            DOMAIN,
+            "get_property",
+            {"did": "1002", "siid": 2, "piid": 1},
+            context=Context(user_id="reader_a"),
+            return_response=True,
         )
 
     # User authorized for A can control A and call A actions, but cannot control B or speaker 1003

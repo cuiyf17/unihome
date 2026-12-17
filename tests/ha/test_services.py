@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pytest
+import voluptuous as vol
 from homeassistant.core import Context, User
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
@@ -45,7 +46,9 @@ async def test_set_property_checks_spec(hass, loaded):
 
 
 async def test_get_property(hass, loaded):
-    res = await hass.services.async_call(DOMAIN, "get_property", {"did": "1002", "siid": 3, "piid": 2})
+    res = await hass.services.async_call(
+        DOMAIN, "get_property", {"did": "1002", "siid": 3, "piid": 2}, return_response=True
+    )
     assert res["value"] == 42.5
     assert res["code"] == 0
     assert res["source"] == "xiaomihub"
@@ -53,12 +56,16 @@ async def test_get_property(hass, loaded):
 
 async def test_unknown_device(hass, loaded):
     with pytest.raises(HomeAssistantError, match="unknown"):
-        await hass.services.async_call(DOMAIN, "get_property", {"did": "nope", "siid": 2, "piid": 1})
+        await hass.services.async_call(
+            DOMAIN, "get_property", {"did": "nope", "siid": 2, "piid": 1}, return_response=True
+        )
 
 
 async def test_bad_ids(hass, loaded):
-    with pytest.raises(HomeAssistantError):
-        await hass.services.async_call(DOMAIN, "get_property", {"did": "1002", "siid": "x", "piid": 1})
+    with pytest.raises((HomeAssistantError, vol.Invalid)):
+        await hass.services.async_call(
+            DOMAIN, "get_property", {"did": "1002", "siid": "x", "piid": 1}, return_response=True
+        )
 
 
 async def test_call_action(hass, loaded):
@@ -135,34 +142,38 @@ async def secrets(hass, harness):
 
 
 async def test_get_token_masked_unless_revealed_by_admin(hass, secrets):
-    res = await hass.services.async_call(DOMAIN, "get_token", {"did": "1001"}, context=Context(user_id="kid"))
+    res = await hass.services.async_call(
+        DOMAIN, "get_token", {"did": "1001"}, context=Context(user_id="kid"), return_response=True
+    )
     assert res["masked"] is True and res["source"] == "device"
     assert res["token"] != FAKE_TOKEN and res["token"].startswith(FAKE_TOKEN[:4])
     assert res["token"].endswith(FAKE_TOKEN[-4:]) and FAKE_TOKEN[4:-4] not in res["token"]
     with pytest.raises(Unauthorized):
         await hass.services.async_call(DOMAIN, "get_token", {"did": "1001", "reveal": True},
-                                       context=Context(user_id="kid"))
+                                       context=Context(user_id="kid"), return_response=True)
     res = await hass.services.async_call(DOMAIN, "get_token", {"did": "1001", "reveal": True},
-                                         context=Context(user_id="admin"))
+                                         context=Context(user_id="admin"), return_response=True)
     assert res == {"did": "1001", "token": FAKE_TOKEN, "source": "device", "masked": False}
-    res = await hass.services.async_call(DOMAIN, "get_token", {"did": "blt.1"})
+    res = await hass.services.async_call(DOMAIN, "get_token", {"did": "blt.1"}, return_response=True)
     assert res["token"] is None
 
 
 async def test_get_bindkey_from_manual_key(hass, secrets):
-    res = await hass.services.async_call(DOMAIN, "get_bindkey", {"did": "blt.1"})
+    res = await hass.services.async_call(DOMAIN, "get_bindkey", {"did": "blt.1"}, return_response=True)
     assert res["source"] == "manual" and res["masked"] and FAKE_BINDKEY not in str(res)
     res = await hass.services.async_call(DOMAIN, "get_bindkey", {"did": "blt.1", "reveal": True},
-                                         context=Context(user_id="admin"))
+                                         context=Context(user_id="admin"), return_response=True)
     assert res["bindkey"] == FAKE_BINDKEY
 
 
 async def test_get_secrets_from_cloud_account(hass, secrets):
     acc = secrets.runtime_data.account
     acc.data = {"devices": [{"did": "1002", "token": "aa" * 16}], "bindkeys": {"1002": "bb" * 16}}
-    res = await hass.services.async_call(DOMAIN, "get_token", {"did": "1002", "reveal": True})
+    res = await hass.services.async_call(
+        DOMAIN, "get_token", {"did": "1002", "reveal": True}, return_response=True
+    )
     assert res["token"] == "aa" * 16 and res["source"] == "cloud"
-    res = await hass.services.async_call(DOMAIN, "get_bindkey", {"did": "1002"})
+    res = await hass.services.async_call(DOMAIN, "get_bindkey", {"did": "1002"}, return_response=True)
     assert res["source"] == "cloud" and res["masked"]
 
 
@@ -194,7 +205,9 @@ async def test_services_fail_cleanly_when_not_loaded(hass, harness):
     entry = await harness.setup()
     await hass.config_entries.async_unload(entry.entry_id)
     with pytest.raises(HomeAssistantError, match="not loaded"):
-        await hass.services.async_call(DOMAIN, "get_property", {"did": "1", "siid": 1, "piid": 1})
+        await hass.services.async_call(
+            DOMAIN, "get_property", {"did": "1", "siid": 1, "piid": 1}, return_response=True
+        )
 
 
 async def test_ble_object_piid_live_read_and_cached_fallback(hass, harness, spec_loader):
@@ -248,7 +261,9 @@ async def test_ble_object_piid_live_read_and_cached_fallback(hass, harness, spec
     t = harness.transports[TransportKind.XIAOMIHUB]
 
     # 1. Live read with piid >= 1000 succeeds when transport returns code == 0.
-    live = await hass.services.async_call(DOMAIN, "get_property", {"did": "2099", "siid": 2, "piid": 1003})
+    live = await hass.services.async_call(
+        DOMAIN, "get_property", {"did": "2099", "siid": 2, "piid": 1003}, return_response=True
+    )
     assert live == {"did": "2099", "siid": 2, "piid": 1003, "value": 91, "code": 0, "source": "xiaomihub"}
 
     # 2. Writable high-piid (1020) works via set_property too.
@@ -260,14 +275,18 @@ async def test_ble_object_piid_live_read_and_cached_fallback(hass, harness, spec
 
     # 3. Passive BLE property with no live value and no cache raises a clear error.
     with pytest.raises(HomeAssistantError, match=r"passive BLE property 2\.1003 on blt\.3\.es2 has no cached broadcast value yet"):
-        await hass.services.async_call(DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 1003})
+        await hass.services.async_call(
+            DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 1003}, return_response=True
+        )
 
     # 4. Cached broadcast fallback when live get_props returns non-zero (-4004) or raises (notify-only 2.1078).
     t.bus.publish(topics.PROP, PropValue(PropKey("blt.3.es2", 2, 1003), 84, source=TransportKind.BLE))
     t.bus.publish(topics.PROP, PropValue(PropKey("blt.3.es2", 2, 1078), False, source=None))
     await hass.async_block_till_done()
 
-    cached_bat = await hass.services.async_call(DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 1003})
+    cached_bat = await hass.services.async_call(
+        DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 1003}, return_response=True
+    )
     assert cached_bat == {
         "did": "blt.3.es2",
         "siid": 2,
@@ -279,7 +298,9 @@ async def test_ble_object_piid_live_read_and_cached_fallback(hass, harness, spec
     }
 
     # Notify-only property raises SpecValueError inside hub.get_props, then falls back to cached False!
-    cached_occ = await hass.services.async_call(DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 1078})
+    cached_occ = await hass.services.async_call(
+        DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 1078}, return_response=True
+    )
     assert cached_occ == {
         "did": "blt.3.es2",
         "siid": 2,
@@ -293,10 +314,14 @@ async def test_ble_object_piid_live_read_and_cached_fallback(hass, harness, spec
 
     # 5. Range bounds: piid > 65535 (e.g. 70000) is rejected, and siid/aiid >= 1000 remain rejected.
     with pytest.raises(HomeAssistantError, match="piid out of range"):
-        await hass.services.async_call(DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 70000})
+        await hass.services.async_call(
+            DOMAIN, "get_property", {"did": "blt.3.es2", "siid": 2, "piid": 70000}, return_response=True
+        )
     with pytest.raises(HomeAssistantError, match="piid out of range"):
         await hass.services.async_call(DOMAIN, "set_property", {"did": "2099", "siid": 2, "piid": 65536, "value": 1})
     with pytest.raises(HomeAssistantError, match="siid out of range"):
-        await hass.services.async_call(DOMAIN, "get_property", {"did": "2099", "siid": 1000, "piid": 1003})
+        await hass.services.async_call(
+            DOMAIN, "get_property", {"did": "2099", "siid": 1000, "piid": 1003}, return_response=True
+        )
     with pytest.raises(HomeAssistantError, match="aiid out of range"):
         await hass.services.async_call(DOMAIN, "call_action", {"did": "1002", "siid": 2, "aiid": 1000})

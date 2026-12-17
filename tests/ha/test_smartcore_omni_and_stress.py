@@ -106,7 +106,10 @@ async def test_omni_anti_echo_stagger_ws_options_and_diagnostics(harness, ws, tm
     assert secret_key not in diag_txt
 
     # 3. OptionsFlow SmartCore step navigation
+    harness.hass.config_entries.entries[entry.entry_id] = entry
     flow = UniHomeConfigFlow.async_get_options_flow(entry)
+    flow.hass = harness.hass
+    flow.handler = entry.entry_id
     step = await flow.async_step_init({"section": "smartcore_matter"})
     assert step["type"] == "form" and step["step_id"] == "smartcore_matter"
     saved = await flow.async_step_smartcore_matter(
@@ -252,7 +255,7 @@ async def test_omni_zero_disk_io_nan_safety_and_options_restart(
         "light.nan_lamp",
         area_id=area.id,
         labels={"main", "warm"},
-        aliases={"吸顶灯"},
+        aliases=["吸顶灯"],
     )
     ereg.async_get_or_create(
         "sensor",
@@ -378,4 +381,85 @@ async def test_smartcore_homeassistant_started_refreshes_filtered_bridges(harnes
     assert rt.smartcore.matter.status()["metrics"]["bridged_devices"] == 1
     assert rt.smartcore.matter._server.endpoint_id_for("cover.late_curtain") is not None
     assert rt.smartcore.matter._server.endpoint_id_for("light.unmatched_lamp") is None
+    await rt.smartcore.async_stop()
+
+
+async def test_smartcore_tracked_filter_dedup_and_jsonwire_utf8(harness, tmp_path: Path, monkeypatch) -> None:
+    """Verify O(1) tracked-entity gating, duplicate state suppression, and multi-kwarg orjson UTF-8."""
+    from unihome.net.jsonwire import dumps_compact
+
+    raw = dumps_compact(
+        {"room": "客厅", "ok": True, "val": 1},
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+        default=str,
+    )
+    assert raw == '{"ok":true,"room":"客厅","val":1}'
+
+    harness.hass.config.config_dir = str(tmp_path)
+    if getattr(harness.hass, "states", None) is None:
+        harness.hass.states = _FakeStates()
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    harness.hass.states.async_set("cover.tracked_one", "open", {"friendly_name": "Tracked"})
+    harness.hass.states.async_set("sensor.unbridged_noise", "42", {"friendly_name": "Noise"})
+
+    await rt.smartcore.matter.async_start(
+        {"listen_port": 0, "filter": {"domains": ["cover"]}}
+    )
+    assert rt.smartcore._tracked_eids == frozenset({"cover.tracked_one"})
+
+    push_calls: list[tuple[str, str]] = []
+    cls = type(rt.smartcore)
+    orig_push = cls._push_snapshot_to_switchboard
+    orig_batch = cls._push_snapshots_to_switchboard
+
+    def _spy_one(self_mgr, sb, snap, origin):
+        push_calls.append((origin, snap["entity_id"]))
+        return orig_push(self_mgr, sb, snap, origin)
+
+    def _spy_batch(self_mgr, sb, snaps, origin):
+        for s in snaps:
+            push_calls.append((origin, s["entity_id"]))
+        return orig_batch(self_mgr, sb, snaps, origin)
+
+    monkeypatch.setattr(cls, "_push_snapshot_to_switchboard", _spy_one)
+    monkeypatch.setattr(cls, "_push_snapshots_to_switchboard", _spy_batch)
+
+    # 1. Unbridged entity change must be dropped in O(1) without pushing to Rust switchboard
+    rt.smartcore._on_ha_state_changed(
+        type(
+            "_Ev",
+            (),
+            {
+                "context": None,
+                "data": {
+                    "entity_id": "sensor.unbridged_noise",
+                    "new_state": _FakeState("sensor.unbridged_noise", "43", {"friendly_name": "Noise"}),
+                },
+            },
+        )()
+    )
+    assert push_calls == []
+
+    # 2. Bridged entity state change pushes once, then identical repeat is suppressed
+    ev_closed = type(
+        "_Ev",
+        (),
+        {
+            "context": None,
+            "data": {
+                "entity_id": "cover.tracked_one",
+                "new_state": _FakeState("cover.tracked_one", "closed", {"friendly_name": "Tracked"}),
+            },
+        },
+    )()
+    rt.smartcore._on_ha_state_changed(ev_closed)
+    rt.smartcore._on_ha_state_changed(ev_closed)
+    assert push_calls == [("ha", "cover.tracked_one")]
+
     await rt.smartcore.async_stop()

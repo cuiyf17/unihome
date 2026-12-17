@@ -131,6 +131,97 @@ async def test_miio_lan_rehomes_device_when_hello_arrives_from_new_ip() -> None:
         assert d.ip == "127.0.0.1"
         res = await t.get_props([PropKey("698502632", 2, 1)])
         assert res[0].value == 25
+
+        # Once healthy and online, an unauthenticated HELLO from a rogue IP must NOT rehome it.
+        rogue_hdr = struct.pack(">HHIII", 0x2131, 32, 0, 698502632, int(time.time())) + (b"\xff" * 16)
+        t._on_datagram(rogue_hdr, ("198.51.100.44", fake.port))
+        assert t._devs["698502632"].addr == ("127.0.0.1", fake.port)
+    finally:
+        await t.stop()
+        fake.close()
+
+
+@pytest.mark.asyncio
+async def test_call_action_does_not_retry_on_minus_9999_when_retry_false() -> None:
+    from unihome.transports.base import NotSupported
+
+    bus = EventBus()
+    fake = await FakeDevice.create(did=698502633)
+    action_calls = 0
+
+    def handle(method: str, params):
+        nonlocal action_calls
+        if method == "action":
+            action_calls += 1
+            return {"error": {"code": -9999, "message": "transient"}}
+        return {"result": []}
+
+    fake.handle = handle
+    d = DeviceInfo(
+        did="698502633",
+        model="fake.miot.v1",
+        ip="127.0.0.1",
+        token=FAKE_TOKEN,
+        extra={"miio_port": fake.port},
+    )
+    t = MiioLanTransport(bus, [d], timeout=0.4, retries=2, retry_delay=0.01)
+    await t.start()
+    try:
+        t._devs["698502633"].legacy = False
+        with pytest.raises(NotSupported):
+            await t.call_action(ActionCall(did="698502633", siid=2, aiid=1))
+        assert action_calls == 1
+    finally:
+        await t.stop()
+        fake.close()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_reply_with_oversized_id_and_lower_stamp_are_safe() -> None:
+    from unihome.transports.miio_lan.transport import _InvalidJsonReplyError
+
+    bus = EventBus()
+    fake = await FakeDevice.create(did=698502634)
+    d = DeviceInfo(
+        did="698502634",
+        model="fake.miot.v1",
+        ip="127.0.0.1",
+        token=FAKE_TOKEN,
+        extra={"miio_port": fake.port},
+    )
+    t = MiioLanTransport(bus, [d], timeout=0.4, retries=0)
+    await t.start()
+    try:
+        dev = t._devs["698502634"]
+        dev.hdr_did = 698502634
+        dev.dev_stamp = 1000
+        dev.last_hello = 100.0
+
+        # Valid reply with lower dev_stamp (device reboot) updates stamp and keeps last_hello refreshed
+        pkt_ok = dev.codec.pack(698502634, 5, b'{"id": 10, "result": []}')
+        fut_ok = asyncio.get_running_loop().create_future()
+        t._pending[(dev.addr, 10)] = fut_ok
+        t._on_datagram(pkt_ok, dev.addr)
+        assert fut_ok.done()
+        assert dev.dev_stamp == 5
+        assert dev.last_hello is not None and dev.last_hello > 100.0
+
+        # Changed hdr_did keeps last_hello=None instead of overwriting it
+        pkt_hdr = dev.codec.pack(698502999, 6, b'{"id": 11, "result": []}')
+        fut_hdr = asyncio.get_running_loop().create_future()
+        t._pending[(dev.addr, 11)] = fut_hdr
+        t._on_datagram(pkt_hdr, dev.addr)
+        assert fut_hdr.done()
+        assert dev.last_hello is None
+
+        # Corrupt JSON with >4300-digit ID does not raise ValueError and wakes active pending future
+        fut_corrupt = asyncio.get_running_loop().create_future()
+        t._pending[(dev.addr, 12)] = fut_corrupt
+        corrupt_pkt = dev.codec.pack(698502999, 7, b'{"id":' + b"9" * 4305)
+        t._on_datagram(corrupt_pkt, dev.addr)
+        assert fut_corrupt.done()
+        with pytest.raises(_InvalidJsonReplyError):
+            fut_corrupt.result()
     finally:
         await t.stop()
         fake.close()

@@ -157,3 +157,16 @@ async def test_s3_execute_rejects_bad_token():
 async def test_detect_bad_host_does_not_raise():
     out = await panel.detect("1.2.3.4;id", model="lumi.gateway.mgl03")
     assert out["recognised"] is False and "error" in out
+
+
+async def test_execute_empty_host_and_bad_credentials_return_noop():
+    res_empty = await panel.execute("", "multimode_gw1", CONFIRM_TOKEN, token=FAKE_TOKEN)
+    assert res_empty["executed"] is False and "ip" in res_empty["message"].lower()
+
+    for kw in (
+        {"username": "root\r\nid"},
+        {"password": "pw\nid"},
+        {"username": "root\x00"},
+    ):
+        res = await panel.execute("10.0.0.5", "multimode_gw1", CONFIRM_TOKEN, token=FAKE_TOKEN, **kw)
+        assert res["executed"] is False and res["results"] == []

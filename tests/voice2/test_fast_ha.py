@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from homeassistant.components.conversation import ConversationInput
+from homeassistant.core import Context
 
 from tests.voice2.conftest import (  # noqa: F401  (fixtures)
     ai_on,
@@ -24,7 +25,16 @@ def _agent(harness, entry):
 
 async def _say(harness, entry, text, lang):
     res = await _agent(harness, entry).async_process(
-        ConversationInput(text=text, language=lang, conversation_id="c1"))
+        ConversationInput(
+            text=text,
+            context=Context(),
+            conversation_id="c1",
+            device_id=None,
+            satellite_id=None,
+            language=lang,
+            agent_id="conversation.unihome_ai",
+        )
+    )
     return res.response.speech["plain"]["speech"]
 
 

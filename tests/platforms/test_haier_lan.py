@@ -299,3 +299,170 @@ def test_casarte_cyzw2267yyu1_dishwasher_classification() -> None:
     assert stale_prof.title == "海尔/卡萨帝洗碗机"
     assert any(a.key == "dish_wash_prog_sel" and a.platform == "select" for a in stale_prof.attrs)
 
+
+async def test_fetch_china_local_key_tls_loopback_and_errors(tmp_path, monkeypatch) -> None:
+    import base64
+    import datetime as dt
+    import ipaddress
+    import json
+    import ssl
+    import struct
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    from unihome.platforms.haier import uss as uss_mod
+    from unihome.platforms.haier.uss import _mqtt_encode_len, fetch_china_local_key
+
+    def _make_cert(san_hosts: tuple[str, ...], cn: str):
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+        now = dt.datetime.now(dt.UTC)
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(priv.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5))
+            .not_valid_after(now + dt.timedelta(days=1))
+        )
+        if san_hosts:
+            sans: list[x509.GeneralName] = []
+            for h in san_hosts:
+                try:
+                    sans.append(x509.IPAddress(ipaddress.ip_address(h)))
+                except ValueError:
+                    sans.append(x509.DNSName(h))
+            builder = builder.add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        cert = builder.sign(priv, hashes.SHA256())
+        cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+        key_pem = priv.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+        return cert_pem, key_pem
+
+    def _mqtt_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("!H", len(b)) + b
+
+    async def _run_tls_server(cert_pem: bytes, key_pem: bytes, handler):
+        cert_file = tmp_path / "srv.pem"
+        key_file = tmp_path / "srv.key"
+        cert_file.write_bytes(cert_pem)
+        key_file.write_bytes(key_pem)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+        cli_ctx = ssl.create_default_context(cadata=cert_pem.decode("ascii"))
+        cli_ctx.check_hostname = False
+        cli_ctx.verify_mode = ssl.CERT_REQUIRED
+        server = await asyncio.start_server(handler, "127.0.0.1", 0, ssl=srv_ctx)
+        port = server.sockets[0].getsockname()[1]
+        return server, port, cli_ctx
+
+    # 1. Happy path: QoS 1 PUBLISH with >127 byte Remaining Length delivered in small chunks.
+    cert_pem, key_pem = _make_cert(("localhost", "127.0.0.1"), "localhost")
+
+    async def _ok_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            # Read CONNECT
+            hdr = await reader.readexactly(2)
+            assert hdr[0] == 0x10
+            rem = hdr[1] & 0x7F
+            if hdr[1] & 0x80:
+                b2 = await reader.readexactly(1)
+                rem += (b2[0] & 0x7F) * 128
+            await reader.readexactly(rem)
+            writer.write(b"\x20\x02\x00\x00")
+            await writer.drain()
+            # Read SUBSCRIBE + PUBLISH
+            for _ in range(2):
+                await reader.readexactly(1)
+                rlen, mult = 0, 1
+                while True:
+                    b = (await reader.readexactly(1))[0]
+                    rlen += (b & 0x7F) * mult
+                    if not (b & 0x80):
+                        break
+                    mult *= 128
+                await reader.readexactly(rlen)
+            inner = json.dumps({"key": "0123456789abcdef0123456789abcdef", "vers": 2, "errNo": 0, "pad": "x" * 120}).encode("utf-8")
+            outer = json.dumps({"type": "devLocalkey", "data": base64.b64encode(inner).decode("ascii")}).encode("utf-8")
+            pub_body = _mqtt_str("Client/c/Business/Down") + b"\x00\x07" + outer
+            frame = b"\x32" + _mqtt_encode_len(len(pub_body)) + pub_body
+            # Send fragmented so multi-byte varint reader exercises partial reads.
+            for idx in range(0, len(frame), 7):
+                writer.write(frame[idx : idx + 7])
+                await writer.drain()
+                await asyncio.sleep(0.002)
+        finally:
+            writer.close()
+
+    srv, port, cli_ctx = await _run_tls_server(cert_pem, key_pem, _ok_handler)
+    try:
+        monkeypatch.setattr(uss_mod, "_CHINA_GW_SSL_CTX", cli_ctx)
+        key, vers = await fetch_china_local_key("tok_1", "AA11BB22CC33", host="127.0.0.1", port=port, sni="localhost", timeout=3.0)
+        assert key == "0123456789abcdef0123456789abcdef" and vers == 2
+    finally:
+        srv.close()
+        await srv.wait_closed()
+
+    # 2. CONNACK rejected
+    async def _connack_rej(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(512)
+        writer.write(b"\x20\x02\x00\x05")
+        await writer.drain()
+        writer.close()
+
+    srv2, port2, cli_ctx2 = await _run_tls_server(cert_pem, key_pem, _connack_rej)
+    try:
+        monkeypatch.setattr(uss_mod, "_CHINA_GW_SSL_CTX", cli_ctx2)
+        with pytest.raises(HaierProtocolError, match="CONNACK rejected"):
+            await fetch_china_local_key("tok_1", "AA11BB22CC33", host="127.0.0.1", port=port2, sni="localhost", timeout=2.0)
+    finally:
+        srv2.close()
+        await srv2.wait_closed()
+
+    # 3. Hostname mismatch
+    bad_cert, bad_key = _make_cert(("wrong.example.com",), "wrong.example.com")
+    srv3, port3, cli_ctx3 = await _run_tls_server(bad_cert, bad_key, _connack_rej)
+    try:
+        monkeypatch.setattr(uss_mod, "_CHINA_GW_SSL_CTX", cli_ctx3)
+        with pytest.raises(HaierProtocolError, match="hostname mismatch"):
+            await fetch_china_local_key("tok_1", "AA11BB22CC33", host="127.0.0.1", port=port3, sni="localhost", timeout=2.0)
+    finally:
+        srv3.close()
+        await srv3.wait_closed()
+
+    # 4. Non-zero errNo rejected
+    async def _err_no_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.read(512)
+            writer.write(b"\x20\x02\x00\x00")
+            await writer.drain()
+            await reader.read(512)
+            inner = json.dumps({"errNo": 4001}).encode("utf-8")
+            outer = json.dumps({"type": "devLocalkey", "data": base64.b64encode(inner).decode("ascii")}).encode("utf-8")
+            pub_body = _mqtt_str("Client/c/Business/Down") + outer
+            writer.write(b"\x30" + _mqtt_encode_len(len(pub_body)) + pub_body)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    srv4, port4, cli_ctx4 = await _run_tls_server(cert_pem, key_pem, _err_no_handler)
+    try:
+        monkeypatch.setattr(uss_mod, "_CHINA_GW_SSL_CTX", cli_ctx4)
+        with pytest.raises(HaierProtocolError, match="errNo=4001"):
+            await fetch_china_local_key("tok_1", "AA11BB22CC33", host="127.0.0.1", port=port4, sni="localhost", timeout=2.0)
+    finally:
+        srv4.close()
+        await srv4.wait_closed()
+
+    # 5. Empty access_token rejected before connecting
+    with pytest.raises(HaierProtocolError, match="access_token"):
+        await fetch_china_local_key("", "AA11BB22CC33")
+
+

@@ -249,7 +249,7 @@ async def test_hassbian_140_1_rebind_helper_and_adopt_cand_none_tombstone_purge(
         suggested_object_id="power_meter_meter_reset_2",
         original_name="Meter Reset",
     )
-    ent_reg.async_update_entity(cur.entity_id, icon="mdi:restart", aliases={"清零"})
+    ent_reg.async_update_entity(cur.entity_id, icon="mdi:restart", aliases=["清零"])
 
     meta_src = SimpleNamespace(name="清零按钮", area_id="garage", icon=None, aliases=set(), labels={"power"})
     ok, bound = _rebind_entity_id_clean(
@@ -270,7 +270,7 @@ async def test_hassbian_140_1_rebind_helper_and_adopt_cand_none_tombstone_purge(
     assert bound.name == "清零按钮"
     assert bound.area_id == "garage"
     assert bound.icon == "mdi:restart"
-    assert bound.aliases == {"清零"}
+    assert bound.aliases == ["清零"]
     assert bound.labels == {"power"}
     assert rename_calls == []
 

@@ -192,7 +192,7 @@ async def test_no_link_uses_mqtt_then_upgrades_without_flap(world):
 async def test_link_drop_fails_over_to_mqtt_and_back(world):
     broker, hub, rig, make, serve_unix, _ = world
     srv = await serve_unix()
-    t = await make()
+    t = await make(link_kw={"failover_grace_s": 0.1})
     assert t.channel == "link-unix"
     await srv.stop()
     assert await until(lambda: t.channel == "mqtt")
@@ -204,7 +204,7 @@ async def test_link_drop_fails_over_to_mqtt_and_back(world):
     assert await until(lambda: any(p.key == PropKey("5001", 2, 1) for p in rig.props))
     res = await t.set_props([PropValue(PropKey("5001", 2, 1), False)])
     assert res[0].code == 0 and hub.commands[-1]["did"] == "5001"
-    await asyncio.sleep(0.6)                                   # past the grace window
+    await asyncio.sleep(0.15)                                  # past the grace window
     assert not [a for a in rig.avail if a[1] is False]
     srv2 = await serve_unix()
     assert await until(lambda: t.channel == "link-unix")
@@ -387,3 +387,28 @@ async def test_graceful_bye_failover_does_not_increment_errors(world):
         await sess.w.drain()
     assert await until(lambda: t.channel == "mqtt")
     assert t.health.errors == err_before
+
+
+async def test_link_siid0_eid_updates_has_pushed_key(world):
+    _, _, rig, make, serve_unix, _ = world
+    srv = await serve_unix()
+    t = await make()
+    srv.add("blt.3.temp1", "miaomiaoce.sensor_ht.t2", name="Temp", protocol="ble", writable=False)
+    srv.inject_devices()
+    assert await until(lambda: t.can_reach("blt.3.temp1"))
+    # EID 0x1004 = temperature 22.8 C (little-endian int16 228 -> e400) -> decoded (2, 1)
+    srv.inject_props("blt.3.temp1", {(0, 0x1004): "e400"})
+    assert await until(lambda: any(p.key == PropKey("blt.3.temp1", 2, 1) and p.value == 22.8 for p in rig.props))
+    assert t.has_pushed_key("blt.3.temp1", 2, 1) is True
+
+
+async def test_start_idempotent_when_link_disabled(world):
+    _, _, _, make, _, _ = world
+    t = await make(link_kw={"enabled": False})
+    unsub_first = t._unsub
+    fb_first = t._fb_task
+    assert unsub_first is not None
+    assert await until(lambda: t.channel == "mqtt")
+    await t.start()
+    assert t._unsub is unsub_first
+    assert t._fb_task is fb_first

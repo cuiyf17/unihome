@@ -640,7 +640,8 @@ async def test_import_xh_multi_entry_and_login_reauth_flow_fixes(hass, tmp_path:
     rform = await rflow.async_step_reauth()
     assert rform["type"] == "form" and rform["description_placeholders"]["url"] == "https://oauth.example/auth"
     assert rflow._reauth_method == "oauth"
-    await rflow.async_remove()
+    rflow.async_remove()
+    await hass.async_block_till_done()
     assert "reauth-f1" in cancelled
 
     # OAuth reauth submits code_or_url directly and aborts reauth_successful

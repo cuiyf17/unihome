@@ -149,3 +149,37 @@ def test_gateway_ble_event_with_model_uses_virtual_spec():
     # no model: unchanged legacy mapping
     _, legacy = gw_ble.decode_ble_event(frame)
     assert (legacy[0].siid, legacy[0].eiid) == (8, 1)
+
+
+async def test_catalog_skips_sync_load_in_event_loop_when_unloaded(monkeypatch):
+    from unihome.transports.gateway_root.converters import catalog as xg3_cat
+
+    monkeypatch.setattr(catalog, "_BLE_EID_TABLE", None)
+    monkeypatch.setattr(xg3_cat, "_use_rodata", lambda: False)
+    monkeypatch.setattr(xg3_cat, "is_loaded", lambda: False)
+
+    def _boom():
+        raise AssertionError("must not synchronously load catalog inside running event loop")
+
+    monkeypatch.setattr(xg3_cat, "load", _boom)
+    assert catalog.resolve_ble_convs("miaomiaoce.sensor_ht.t2", 1371, 0x100D) == ()
+
+    # Adapter falls back cleanly to generic decode_object without poisoning _eid_convs
+    bus = EventBus()
+    props = []
+    bus.subscribe(busmod.PROP, props.append)
+    ad = BleAdapter(bus, CachedKeyProvider([BleKeyInfo(mac=MAC, did="ble_th", model="miaomiaoce.sensor_ht.t2")]))
+    assert ad.ingest_mibeacon(_frame(1371, [(0x100D, bytes.fromhex("e4001b02"))], 4)) == 2
+    dev = ad._devs[MAC]
+    assert dev._eid_convs is None
+
+
+def test_entities_for_uses_lookup_not_load(monkeypatch):
+    from unihome.transports.gateway_root.converters import catalog as xg3_cat
+
+    def _boom():
+        raise AssertionError("entities_for must use _cat.lookup(), not _cat.load()")
+
+    monkeypatch.setattr(xg3_cat, "load", _boom)
+    if xg3_cat._use_rodata():
+        assert catalog.entities_for(1371)

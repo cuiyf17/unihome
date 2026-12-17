@@ -375,5 +375,11 @@ def test_urllib_transport_against_loopback_server() -> None:
 
 
 def test_close_tolerates_transport_without_close() -> None:
-    api = SGCCApi("a", "b", transport=lambda *a: (200, "{}"))
+    def _transport(*_a: Any) -> tuple[int, str]:
+        return (200, "{}")
+
+    api = SGCCApi("a", "b", transport=_transport)
+    assert getattr(api._transport, "close", None) is None
     api.close()
+    assert api._transport is _transport
+    assert api.requests_sent == 0

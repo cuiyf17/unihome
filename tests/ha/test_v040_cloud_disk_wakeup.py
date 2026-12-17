@@ -368,8 +368,13 @@ async def test_self_heal_backoff_gatt_cap_deduped_saves_and_idle_zero_scans(monk
     await healer.async_check_and_heal(force=False)
     assert gatt_attempts == 5
 
-    # Fresh unprovisioned BLE beacon unlocks retry cap
+    # Repeated passive beacon without reset_backoff=True preserves hard GATT cap (S4a#57)
     healer.note_reset_detected(mac)
+    await healer.async_check_and_heal(force=False)
+    assert gatt_attempts == 5
+
+    # Explicit reset_backoff=True unlocks retry cap
+    healer.note_reset_detected(mac, reset_backoff=True)
     await healer.async_check_and_heal(force=False)
     assert gatt_attempts == 6
 

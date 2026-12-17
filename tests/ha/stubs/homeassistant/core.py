@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import enum
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+from homeassistant.exceptions import ServiceNotFound, ServiceValidationError
 
 
 def callback(func):
@@ -22,6 +26,33 @@ class SupportsResponse(enum.StrEnum):
 @dataclass
 class Context:
     user_id: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"user_id": self.user_id}
+
+
+class State:
+    """Minimal HA State matching core.State attributes."""
+
+    def __init__(
+        self,
+        entity_id: str,
+        state: str,
+        attributes: Mapping[str, Any] | None = None,
+        last_changed: dt.datetime | None = None,
+        last_reported: dt.datetime | None = None,
+        last_updated: dt.datetime | None = None,
+        context: Context | None = None,
+    ) -> None:
+        self.entity_id = entity_id
+        self.state = state if type(state) is str else str(state)
+        self.attributes = dict(attributes or {})
+        now = dt.datetime.now(dt.UTC)
+        self.last_reported = last_reported or now
+        self.last_updated = last_updated or self.last_reported
+        self.last_changed = last_changed or self.last_updated
+        self.context = context or Context()
+        self.domain, _, self.object_id = entity_id.partition(".")
 
 
 @dataclass
@@ -41,23 +72,70 @@ class ServiceRegistry:
     def has_service(self, domain: str, service: str) -> bool:
         return (domain, service) in self.services
 
-    def async_register(self, domain: str, service: str, func, schema=None,
-                       supports_response: SupportsResponse = SupportsResponse.NONE) -> None:
-        self.services[(domain, service)] = {"func": func, "schema": schema, "supports_response": supports_response}
+    def async_register(
+        self,
+        domain: str,
+        service: str,
+        func,
+        schema=None,
+        supports_response: SupportsResponse = SupportsResponse.NONE,
+    ) -> None:
+        self.services[(domain, service)] = {
+            "func": func,
+            "schema": schema,
+            "supports_response": supports_response,
+        }
 
     def async_remove(self, domain: str, service: str) -> None:
         self.services.pop((domain, service), None)
 
-    async def async_call(self, domain: str, service: str, data: dict | None = None, *,
-                         blocking: bool = True, return_response: bool = False,
-                         context: Context | None = None) -> Any:
-        svc = self.services[(domain, service)]
-        if svc["supports_response"] == SupportsResponse.ONLY:
-            return_response = True
-        if return_response and svc["supports_response"] == SupportsResponse.NONE:
-            raise ValueError("service does not return a response")
-        call = ServiceCall(domain, service, dict(data or {}), context or Context(), return_response)
-        return await svc["func"](call)
+    async def async_call(
+        self,
+        domain: str,
+        service: str,
+        data: dict | None = None,
+        *,
+        blocking: bool = True,
+        target: dict | None = None,
+        return_response: bool = False,
+        context: Context | None = None,
+    ) -> Any:
+        key = (domain, service)
+        if key not in self.services:
+            key = (domain.lower(), service.lower())
+        if key not in self.services:
+            raise ServiceNotFound(domain, service)
+        svc = self.services[key]
+        supports = svc["supports_response"]
+
+        if return_response:
+            if not blocking:
+                raise ServiceValidationError(
+                    "Service call with return_response=True requires blocking=True"
+                )
+            if supports == SupportsResponse.NONE:
+                raise ServiceValidationError("service does not return a response")
+        elif supports == SupportsResponse.ONLY:
+            raise ServiceValidationError(
+                "Service requires return_response=True"
+            )
+
+        raw_data = dict(data or {})
+        if target:
+            raw_data.update(target)
+
+        if svc["schema"] is not None:
+            processed_data = svc["schema"](raw_data)
+        else:
+            processed_data = raw_data
+
+        call = ServiceCall(
+            key[0], key[1], processed_data, context or Context(), return_response
+        )
+        res = await svc["func"](call)
+        if not return_response:
+            return None
+        return res
 
 
 @dataclass

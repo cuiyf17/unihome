@@ -1,10 +1,18 @@
-"""Stand-in for homeassistant.helpers.entity_registry (only what the integration uses)."""
+"""Stand-in for homeassistant.helpers.entity_registry matching HA 2026.12 contracts."""
 from __future__ import annotations
 
 import enum
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+
+class ComputedNameType(enum.Enum):
+    _singleton = 0
+
+
+COMPUTED_NAME = ComputedNameType._singleton
+_UNDEFINED = object()
 
 
 class RegistryEntryDisabler(enum.StrEnum):
@@ -33,7 +41,7 @@ class RegistryEntry:
     original_icon: str | None = None
     disabled_by: RegistryEntryDisabler | str | None = None
     hidden_by: RegistryEntryHider | str | None = None
-    aliases: set[str] = field(default_factory=set)
+    aliases: list[str | ComputedNameType] = field(default_factory=lambda: [COMPUTED_NAME])
     labels: set[str] = field(default_factory=set)
     options: dict[str, Any] = field(default_factory=dict)
     entity_category: Any | None = None
@@ -45,6 +53,12 @@ class RegistryEntry:
     @property
     def domain(self) -> str:
         return self.entity_id.split(".", 1)[0]
+
+
+def _validate_aliases_list(aliases: Any) -> list[str | ComputedNameType]:
+    if not isinstance(aliases, list):
+        raise TypeError(f"RegistryEntry.aliases must be list, got {type(aliases).__name__}")
+    return list(aliases)
 
 
 class EntityRegistry:
@@ -72,7 +86,12 @@ class EntityRegistry:
         entity_category: Any | None = None,
         capabilities: dict[str, Any] | None = None,
         supported_features: int | None = None,
+        aliases: list[str | ComputedNameType] | None = None,
     ) -> RegistryEntry:
+        if aliases is not None:
+            validated_aliases = _validate_aliases_list(aliases)
+        else:
+            validated_aliases = None
         eid = self.async_get_entity_id(domain, platform, unique_id)
         if eid is not None:
             return self.entities[eid]
@@ -100,7 +119,7 @@ class EntityRegistry:
                 original_icon=original_icon if original_icon is not None else deleted.original_icon,
                 disabled_by=eff_disabled,
                 hidden_by=deleted.hidden_by if hidden_by is None else hidden_by,
-                aliases=set(deleted.aliases),
+                aliases=validated_aliases if validated_aliases is not None else list(deleted.aliases),
                 labels=set(deleted.labels),
                 options=dict(deleted.options),
                 entity_category=entity_category if entity_category is not None else deleted.entity_category,
@@ -122,6 +141,7 @@ class EntityRegistry:
             original_icon=original_icon,
             disabled_by=disabled_by,
             hidden_by=hidden_by,
+            aliases=validated_aliases if validated_aliases is not None else [COMPUTED_NAME],
             original_device_class=original_device_class,
             entity_category=entity_category,
             capabilities=dict(capabilities or {}),
@@ -145,6 +165,10 @@ class EntityRegistry:
         **kw: Any,
     ) -> RegistryEntry:
         e = self.entities[entity_id]
+        if "aliases" in kw:
+            validated_aliases = _validate_aliases_list(kw["aliases"])
+        else:
+            validated_aliases = None
         if new_unique_id is not None and new_unique_id != e.unique_id:
             if self.async_get_entity_id(e.domain, e.platform, new_unique_id) is not None:
                 raise ValueError("unique id taken")
@@ -158,11 +182,39 @@ class EntityRegistry:
             e.entity_id = new_entity_id
             self.entities[new_entity_id] = e
         for k, v in kw.items():
-            if k in ("aliases", "labels"):
-                setattr(e, k, set(v) if isinstance(v, Iterable) and not isinstance(v, (str, bytes)) else set())
+            if k == "aliases":
+                e.aliases = validated_aliases  # type: ignore[assignment]
+            elif k == "labels":
+                e.labels = set(v) if isinstance(v, Iterable) and not isinstance(v, (str, bytes)) else set()
             else:
                 setattr(e, k, v)
         return e
+
+    def async_update_entity_platform(
+        self,
+        entity_id: str,
+        new_platform: str,
+        *,
+        new_config_entry_id: Any = _UNDEFINED,
+        new_config_subentry_id: Any = _UNDEFINED,
+        new_unique_id: Any = _UNDEFINED,
+        new_device_id: Any = _UNDEFINED,
+    ) -> RegistryEntry:
+        if entity_id in getattr(self, "_loaded_sources", set()):
+            raise ValueError("Only entities that haven't been loaded can be migrated")
+        old = self.entities[entity_id]
+        if new_config_entry_id is _UNDEFINED and old.config_entry_id is not None:
+            raise ValueError(
+                f"new_config_entry_id required because {entity_id} is already linked to a config entry"
+            )
+        updates: dict[str, Any] = {"platform": new_platform}
+        if new_unique_id is not _UNDEFINED and new_unique_id is not None:
+            updates["new_unique_id"] = new_unique_id
+        if new_config_entry_id is not _UNDEFINED:
+            updates["config_entry_id"] = new_config_entry_id
+        if new_device_id is not _UNDEFINED:
+            updates["device_id"] = new_device_id
+        return self.async_update_entity(entity_id, **updates)
 
     def async_update_entity_options(
         self,

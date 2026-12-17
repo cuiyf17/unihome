@@ -803,3 +803,82 @@ console.log(renderEcosystems(payload));
         assert needle in out.stdout
         assert 'data-fn="panasonic_login"' in out.stdout
         assert "10.0.0.61" in out.stdout
+
+
+def test_panasonic_cloud_converter_all_models_roundtrip() -> None:
+    from unihome.core.types import DeviceInfo, PropKey, PropValue
+    from unihome.platforms.panasonic.converter import (
+        CONVERTERS,
+        MODEL_AC_CLOUD,
+        MODEL_DRYER_CLOUD,
+        MODEL_ERV_CLOUD,
+        MODEL_FRIDGE_CLOUD,
+        MODEL_HUMIDIFIER_CLOUD,
+        MODEL_KNOB_CLOUD,
+        MODEL_PURIFIER_CLOUD,
+        MODEL_WASHER_CLOUD,
+        MODEL_YUBA_CLOUD,
+    )
+
+    def _pvs(model: str, payload: dict, *, subtype: str = "") -> dict[tuple[int, int], object]:
+        dev = DeviceInfo(did=f"panasonic:{model}", model=model, name=model, extra={"subtype": subtype})
+        pvs, _ = CONVERTERS[model].decode(payload, device=dev)
+        return {(pv.key.siid, pv.key.piid): pv.value for pv in pvs}
+
+    def _enc(model: str, kv: dict[tuple[int, int], object], *, subtype: str = "") -> dict:
+        dev = DeviceInfo(did=f"panasonic:{model}", model=model, name=model, extra={"subtype": subtype})
+        vals = [PropValue(PropKey(dev.did, s, p), v) for (s, p), v in kv.items()]
+        return CONVERTERS[model].encode_set(dev.did, vals, device=dev)
+
+    # AC split & ducted (including windSet)
+    assert _pvs(MODEL_AC_CLOUD, {"runStatus": 48, "runMode": 67, "setTemperature": 47, "windSet": 52, "inhaleTemperature": 50, "outsideTemperature": 16, "insideHumidity": 55, "nanoe": 1}, subtype="AC_SPLIT_0900") == {
+        (2, 1): True, (2, 2): 4, (2, 3): 23.5, (3, 1): 3, (4, 1): 25.0, (4, 3): 8.0, (4, 2): 55.0, (5, 1): True,
+    }
+    assert _enc(MODEL_AC_CLOUD, {(2, 1): False, (2, 2): 4, (2, 3): 23.5, (3, 1): 3, (5, 1): True}, subtype="AC_SPLIT_0900") == {
+        "runStatus": 49, "runMode": 67, "setTemperature": 47, "windSet": 52, "nanoe": 1,
+    }
+    assert _pvs(MODEL_AC_CLOUD, {"runStatus": 1, "runMode": 3, "setTemperature": 52, "windSet": 10}, subtype="AC_DUCTED_0900") == {
+        (2, 1): True, (2, 2): 1, (2, 3): 26.0, (3, 1): 0,
+    }
+    assert _enc(MODEL_AC_CLOUD, {(2, 1): True, (2, 2): 1, (2, 3): 26.0, (3, 1): 0}, subtype="AC_DUCTED_0900") == {
+        "runStatus": 1, "runMode": 3, "setTemperature": 52, "windSet": 10,
+    }
+
+    # ERV & Purifier
+    assert _pvs(MODEL_ERV_CLOUD, {"runSta": 1, "airVo": 3, "runM": 2, "raPMC": 18, "raHumC": 48.5, "raTeC": 22.0}) == {
+        (2, 1): True, (2, 2): 3, (2, 3): 2, (4, 1): 18, (4, 2): 48.5, (4, 3): 22.0,
+    }
+    assert _enc(MODEL_ERV_CLOUD, {(2, 1): True, (2, 2): 4, (2, 3): 1}) == {"runSta": 1, "airVo": 4, "runM": 1}
+    assert _pvs(MODEL_PURIFIER_CLOUD, {"runningStatus": 1, "airVolume": 2, "runningMode": 5, "PM25Cur": 12}) == {
+        (2, 1): True, (2, 2): 2, (2, 3): 5, (4, 1): 12,
+    }
+
+    # Humidifier
+    assert _pvs(MODEL_HUMIDIFIER_CLOUD, {"runSta": 1, "humidSet": 4, "windVoSet": 3, "raHumC": 51}) == {
+        (2, 1): True, (2, 2): 50, (2, 3): 3, (4, 1): 51.0,
+    }
+    assert _enc(MODEL_HUMIDIFIER_CLOUD, {(2, 1): True, (2, 2): 55, (2, 3): 2}) == {"runSta": 1, "humidSet": 5, "windVoSet": 2}
+
+    # Fridge
+    assert _pvs(MODEL_FRIDGE_CLOUD, {"PCTempSet": 4, "FCTempSet": -18, "PCTempCur": 5, "FCTempCur": -17}) == {
+        (2, 1): 4.0, (2, 2): -18.0, (2, 3): 5.0, (2, 4): -17.0,
+    }
+    assert _enc(MODEL_FRIDGE_CLOUD, {(2, 1): 3.0, (2, 2): -20.0}) == {"PCTempSet": 3, "FCTempSet": -20}
+
+    # Yuba (default & YUBA_54BA1C)
+    assert _pvs(MODEL_YUBA_CLOUD, {"runM": 32, "warmTempset": 36, "lightSet": 1}) == {
+        (2, 1): False, (2, 2): 32, (2, 3): 36.0, (3, 1): True,
+    }
+    assert _enc(MODEL_YUBA_CLOUD, {(2, 1): True, (2, 3): 38, (3, 1): False}, subtype="YUBA_54BA1C") == {
+        "runM": 37, "warmTempset": 38, "lightSet": 0,
+    }
+    assert _enc(MODEL_YUBA_CLOUD, {(2, 1): False, (2, 2): 38}) == {"runM": 38}
+
+    # Washer, Dryer, Knob
+    assert _pvs(MODEL_WASHER_CLOUD, {"powerStatus": 1, "runingStage": 2, "remainTimeInMin": 45}) == {
+        (2, 1): True, (2, 2): 2, (2, 3): 45,
+    }
+    assert _enc(MODEL_DRYER_CLOUD, {(2, 1): False}) == {"powerStatus": 0}
+    assert _pvs(MODEL_KNOB_CLOUD, {"findStatus": 1, "electricity": 88}) == {(2, 1): True, (2, 2): 88}
+    assert _enc(MODEL_KNOB_CLOUD, {(2, 1): True}) == {"findStatus": 1}
+

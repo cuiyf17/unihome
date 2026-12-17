@@ -19,7 +19,9 @@ from unihome.core.bus import AVAILABILITY, PROP, EventBus
 from unihome.core.types import PropKey
 from unihome.platforms.haier import HaierLanConfig, HaierLanTransport, HaierUssSession
 from unihome.transports.base import NotSupported, TransportError
+from tests.stab1.vclock import run as run_vclock
 from unihome.transports.miio_lan import push as PU
+from unihome.transports.miio_lan.protocol import FrameError
 from unihome.transports.miio_lan.transport import HELLO_MAX_AGE, MiioLanTransport
 
 
@@ -325,7 +327,7 @@ async def test_transient_miio_sub_timeout_retries_without_permanent_lockout() ->
                     fake.sub_drops -= 1
                     fake.sub_calls += 1
                     return
-            except Exception:
+            except (FrameError, json.JSONDecodeError):
                 pass
         orig_dg(data, addr)
 
@@ -408,44 +410,39 @@ async def test_haier_9s_keepalive_and_seamless_transient_drop() -> None:
         await server.wait_closed()
 
 
-async def test_slow_uart_device_adapts_past_250ms_and_keeps_late_reply() -> None:
+def test_slow_uart_device_adapts_past_250ms_and_keeps_late_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     """Slow 9600-baud UART devices (>250ms) must adapt Attempt 0 timeout instead of retrying every poll."""
-    bus = EventBus()
-    fake = await FakeDevice.create()
-    fake.props = {(2, 1): 55}
-    fake.delay = 0.36
-    t = await make(bus, info(fake), timeout=1.0, retries=2, retry_delay=0.05)
-    try:
-        for _ in range(2):
-            res = await t.get_props([PropKey(DID, 2, 1)])
-            assert res[0].value == 55
+    async def main(_loop):
+        bus = EventBus()
+        fake = await FakeDevice.create()
+        fake.props = {(2, 1): 55}
+        fake.delay = 0.36
+        t = await make(bus, info(fake), timeout=1.0, retries=2, retry_delay=0.05)
+        try:
+            for _ in range(2):
+                res = await t.get_props([PropKey(DID, 2, 1)])
+                assert res[0].value == 55
 
-        dev = t._devs[DID]
-        assert dev.rpc_ok >= 2 and dev.rpc_rtt_ms_ewma is not None and dev.rpc_rtt_ms_ewma >= 300.0
-        reqs_before = len(fake.requests)
-        t0 = time.monotonic()
-        res2 = await t.get_props([PropKey(DID, 2, 1)])
-        elapsed = time.monotonic() - t0
-        assert res2[0].value == 55
-        assert len(fake.requests) == reqs_before + 1
-        assert elapsed < 0.65
-    finally:
-        await t.stop()
-        fake.close()
+            dev = t._devs[DID]
+            assert dev.rpc_ok >= 2 and dev.rpc_rtt_ms_ewma is not None and dev.rpc_rtt_ms_ewma >= 300.0
+            reqs_before = len(fake.requests)
+            t0 = time.monotonic()
+            res2 = await t.get_props([PropKey(DID, 2, 1)])
+            elapsed = time.monotonic() - t0
+            assert res2[0].value == 55
+            assert len(fake.requests) == reqs_before + 1
+            assert elapsed < 0.65
+        finally:
+            await t.stop()
+            fake.close()
+
+    run_vclock(main, monkeypatch=monkeypatch)
 
 
 async def test_late_attempt0_reply_resolves_shared_retry_future() -> None:
     """Keeping Attempt 0's mid in _pending lets a slightly late reply resolve the shared future immediately."""
-    class _LateAttempt0Fake(FakeDevice):
-        def handle(self, method: str, params):
-            if len(self.requests) == 2:
-                self.delay = 0.22
-            elif len(self.requests) >= 3:
-                self.delay = 2.0  # blackhole retry so only Attempt 0's late reply can win
-            return super().handle(method, params)
-
     bus = EventBus()
-    fake = await _LateAttempt0Fake.create()
+    fake = await FakeDevice.create()
     fake.props = {(2, 1): 77}
     t = await make(bus, info(fake), timeout=1.0, retries=2, retry_delay=0.05)
     try:
@@ -454,12 +451,16 @@ async def test_late_attempt0_reply_resolves_shared_retry_future() -> None:
         dev = t._devs[DID]
         dev.rpc_ok = 2
         dev.rpc_rtt_ms_ewma = 50.0
-        t0 = time.monotonic()
-        res = await t.get_props([PropKey(DID, 2, 1)])
-        elapsed = time.monotonic() - t0
+
+        fake.hold = True
+        task = asyncio.create_task(t.get_props([PropKey(DID, 2, 1)]))
+        await _wait_until(lambda: len(fake.requests) == 3, timeout=2.0)
+        assert len(fake.held) == 2
+        fake.release(1)  # release only Attempt 0's reply; Attempt 1 stays held
+        res = await asyncio.wait_for(task, timeout=1.0)
         assert res[0].value == 77
         assert len(fake.requests) == 3
-        assert elapsed < 0.35
+        assert len(fake.held) == 1
     finally:
         await t.stop()
         fake.close()

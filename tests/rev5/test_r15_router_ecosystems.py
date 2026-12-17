@@ -637,6 +637,8 @@ async def test_esphome_bridge_defers_update_until_mac_and_manager_awaits_event()
     await mgr.connect("n1")
     rt = mgr._nodes["n1"]
     rt.connected = False
+    rt.client.connected = False
+    rt.connected_event.clear()
     snap = await mgr.connect("n1")
     assert snap["connected"] is True and snap["mac"] == "AA:BB:CC:DD:EE:01"
     assert len(added) == 1

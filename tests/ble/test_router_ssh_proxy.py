@@ -303,3 +303,200 @@ def test_tap_and_restore_scripts_preserve_tty_across_exit() -> None:
     assert "/tmp/unihome_bt_tap.pid" in _ROUTER_RESTORE_SH
     assert "sleep 1" in _ROUTER_RESTORE_SH
 
+
+async def test_router_ble_remote_mac_filter_script_and_live_push() -> None:
+    from unihome.ble.router_ssh_proxy import (
+        RouterBleProxyClient,
+        RouterBleProxyConfig,
+        RouterBleProxyManager,
+        _ROUTER_STREAM_LUA,
+        _build_stream_sh,
+        _normalize_mac_filter,
+    )
+
+    assert _normalize_mac_filter(["aa:bb:cc:dd:ee:ff", "11-22-33-44-55-66", "bad", "AA:BB:CC:DD:EE:FF"]) == (
+        "112233445566",
+        "AABBCCDDEEFF",
+    )
+    sh_plain = _build_stream_sh()
+    assert "exec lua /tmp/unihome_bt_stream.lua \"$SOCK\" \"reused=1 pid=$TP miio_bt=${MP:-0}\"\n" in sh_plain
+
+    sh_filtered = _build_stream_sh(["aa:bb:cc:dd:ee:ff", "11:22:33:44:55:66"])
+    assert "112233445566,AABBCCDDEEFF" in sh_filtered
+    assert "set_mac_filter" in _ROUTER_STREAM_LUA
+    assert "frame_matches_filter" in _ROUTER_STREAM_LUA
+
+    class _FakeStdin:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+
+        def is_closing(self) -> bool:
+            return False
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdin()
+            self.stdout = asyncio.StreamReader()
+            self.stderr = None
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdout.feed_eof()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self.stdout.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
+
+    proc = _FakeProc()
+    cli = RouterBleProxyClient(
+        RouterBleProxyConfig(host="10.0.0.38"),
+        lambda _a, _p: None,
+        tracked_macs=["aa:bb:cc:dd:ee:ff"],
+    )
+    cli._proc = proc
+    cli.connected = True
+    assert cli.push_tracked_macs() is True
+    assert proc.stdin.writes == [b"M AABBCCDDEEFF\n"]
+    # Calling again with identical MACs is a no-op
+    assert cli.push_tracked_macs() is False
+
+    cur = ["aa:bb:cc:dd:ee:ff", "11:22:33:44:55:66"]
+    mgr = RouterBleProxyManager(lambda _a, _p: None, tracked_macs=lambda: list(cur))
+    mgr._clients["rn01"] = cli
+    mgr.set_tracked_macs(lambda: list(cur))
+    assert proc.stdin.writes[-1] == b"M 112233445566,AABBCCDDEEFF\n"
+
+
+def test_ensure_tap_sh_tracks_wrapper_pid_and_guards_restore_tty() -> None:
+    from unihome.ble.router_ssh_proxy import _ROUTER_RESTORE_SH, _build_ensure_tap_sh
+
+    tap_sh = _build_ensure_tap_sh()
+    assert "SHPIDF=/tmp/unihome_bt_tap.sh.pid" in tap_sh
+    assert 'echo "$$" > "$SHPIDF"' in tap_sh
+    assert '[ "$(cat "$SHPIDF" 2>/dev/null)" = "$$" ] || return 0' in tap_sh
+    assert 'while [ $w -lt 30 ] && kill -0 "$OLDSHP" 2>/dev/null' in tap_sh
+    assert "/tmp/unihome_bt_tap.sh.pid" in _ROUTER_RESTORE_SH
+
+
+async def test_router_ble_proxy_manager_serializes_rapid_disable_then_reenable() -> None:
+    from unihome.ble.router_ssh_proxy import RouterBleProxyManager
+
+    events: list[str] = []
+    restore_started = asyncio.Event()
+    allow_restore_finish = asyncio.Event()
+
+    class _Proc:
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"TAP_READY reused=0 pid=1 miio_bt=2\n")
+            self.stderr = None
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdout.feed_eof()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self.stdout.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _spawn(_argv, _env):
+        events.append("spawn")
+        return _Proc()
+
+    async def _restore(_cfg):
+        events.append("restore_start")
+        restore_started.set()
+        await allow_restore_finish.wait()
+        events.append("restore_done")
+        return {"ok": True}
+
+    mgr = RouterBleProxyManager(lambda _a, _p: None, spawn_fn=_spawn, restore_fn=_restore)
+    await mgr.async_apply([{"proxy_id": "rn01", "host": "10.0.0.38", "enabled": True}])
+    await mgr.start()
+    await asyncio.sleep(0.02)
+    assert events == ["spawn"]
+
+    # Disable via synchronous set_proxies, wait for restore to start, then re-enable immediately
+    mgr.set_proxies([{"proxy_id": "rn01", "host": "10.0.0.38", "enabled": False}])
+    await asyncio.wait_for(restore_started.wait(), timeout=2.0)
+    mgr.set_proxies([{"proxy_id": "rn01", "host": "10.0.0.38", "enabled": True}])
+    await asyncio.sleep(0.02)
+    # New client must NOT have spawned before restore_done!
+    assert events == ["spawn", "restore_start"]
+
+    allow_restore_finish.set()
+    pending = list(mgr._stop_tasks)
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    await asyncio.sleep(0.02)
+    assert events == ["spawn", "restore_start", "restore_done", "spawn"]
+    await mgr.stop(restore_router=False)
+
+
+async def test_router_ble_proxy_client_run_once_cleans_askpass_and_err_task_on_cancel(tmp_path, monkeypatch) -> None:
+    import os
+    import tempfile
+    from unihome.ble.router_ssh_proxy import RouterBleProxyClient, RouterBleProxyConfig
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    class _BlockedStdout:
+        async def readline(self) -> bytes:
+            await asyncio.sleep(5.0)
+            return b""
+
+    class _BlockedStderr:
+        async def read(self, _n: int) -> bytes:
+            await asyncio.sleep(5.0)
+            return b""
+
+    class _SlowKillProc:
+        def __init__(self) -> None:
+            self.stdout = _BlockedStdout()
+            self.stderr = _BlockedStderr()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            await asyncio.sleep(0.05)
+            return 0
+
+    spawned = asyncio.Event()
+
+    async def _spawn(_argv, _env):
+        spawned.set()
+        return _SlowKillProc()
+
+    cli = RouterBleProxyClient(
+        RouterBleProxyConfig(host="10.0.0.38", password="secret-password"),
+        lambda _a, _p: None,
+        spawn_fn=_spawn,
+    )
+    run_task = asyncio.create_task(cli._run_once())
+    await asyncio.wait_for(spawned.wait(), timeout=2.0)
+    await asyncio.sleep(0.01)
+    ap = cli._askpass
+    assert ap is not None and os.path.exists(ap)
+
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+    assert not os.path.exists(ap) and not os.path.exists(ap + ".pw")
+

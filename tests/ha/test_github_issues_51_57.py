@@ -123,6 +123,7 @@ async def test_issue_57_cloud_stale_updatetime_filtered_and_motion_timer_resets(
         manager=SimpleNamespace(device_info_for=lambda info: {"identifiers": {(DOMAIN, info.did)}}),
         value=lambda _did, s, p: state_map.get((s, p)),
         subscribe=lambda _did, cb: (listeners.append(cb) or (lambda: listeners.remove(cb))),
+        available=lambda _did: True,
         is_online=lambda _did: True,
     )
     info = DeviceInfo(did="lumi.158d000111", model="lumi.sensor_motion.v2", name="玄关人体")

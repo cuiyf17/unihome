@@ -238,7 +238,7 @@ async def test_gateway_drop_reconnects_with_backoff_and_marks_offline(gw) -> Non
         with pytest.raises(TransportError):
             await t.set_props([PropValue(PropKey(DID11, *C.ON), False)])
         await until(lambda: (DID11, False) in {(a[0], a[1]) for a in rec.avail}, timeout=2.0)
-        await asyncio.sleep(0.6)
+        await until(lambda: t.health.errors >= 2, timeout=3.0)
         attempts = t.health.errors
         assert 2 <= attempts <= 20                   # bounded backoff, no busy loop
         # gateway comes back on the same port
@@ -425,6 +425,9 @@ async def test_tcp_strict_single_frame_delayed_rs485_gateway() -> None:
     bus_bytes = bus_frame(1, [unit])
     status_bytes = status_frame(1, P.ST_ALL, [unit])
 
+    bus_seen = asyncio.Event()
+    release_bus = asyncio.Event()
+
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             while True:
@@ -435,11 +438,11 @@ async def test_tcp_strict_single_frame_delayed_rs485_gateway() -> None:
                 if len(chunk) != 7:
                     continue
                 if chunk == P.query_bus(1):
-                    await asyncio.sleep(0.48)
+                    bus_seen.set()
+                    await release_bus.wait()
                     writer.write(bus_bytes)
                     await writer.drain()
                 elif chunk == P.query_all(1):
-                    await asyncio.sleep(0.10)
                     writer.write(status_bytes)
                     await writer.drain()
         except (ConnectionError, OSError):
@@ -455,9 +458,14 @@ async def test_tcp_strict_single_frame_delayed_rs485_gateway() -> None:
     did11 = C.make_did("127.0.0.1_1", 1, 1)
     await t.start()
     try:
+        await asyncio.wait_for(bus_seen.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)  # client must wait for ST_BUS before sending ST_ALL
+        assert writes_seen == [P.query_bus(1)]
+        release_bus.set()
         await until(lambda: t.client.connected and rec.last(did11, C.TARGET) == 25, timeout=2.5)
         assert writes_seen and all(len(w) == 7 for w in writes_seen)
     finally:
+        release_bus.set()
         await t.stop()
         server.close()
         await server.wait_closed()
@@ -529,3 +537,23 @@ async def test_dropped_bus_reply_recovers_newly_added_unit_on_status_queries() -
     finally:
         await tu.stop()
         await fake_udp.stop()
+
+
+async def test_swing_write_confirm_and_revert(gw) -> None:
+    t, _bus, rec = await started(gw, confirm_window=0.2)
+    try:
+        res = await t.set_props([PropValue(PropKey(DID11, *C.SWING), 0x0F)])
+        assert res[0].code == 0
+        await until(lambda: not t._units[(1, 1)].pending)
+        assert (await t.get_props([PropKey(DID11, *C.SWING)]))[0].value == 0x0F
+
+        gw.apply_writes = False
+        gw.echo = False
+        gw.push_on_write = False
+        res2 = await t.set_props([PropValue(PropKey(DID11, *C.SWING), 0x03)])
+        assert res2[0].code == CODE_NO_ECHO
+        assert rec.last(DID11, C.SWING) == 0x0F
+        assert not t._units[(1, 1)].pending
+    finally:
+        await t.stop()
+

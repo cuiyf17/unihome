@@ -311,11 +311,11 @@ async def test_esphome_entity_removal_hiding_and_firmware_uid(hass) -> None:
     await ent.async_added_to_hass()
     ent.notify_state()
     assert writes == 1
-    ent.enabled = False
+    ent.registry_entry = SimpleNamespace(disabled_by="user")
     state_obj.state = False
     ent.notify_state()
     assert writes == 1
-    ent.enabled = True
+    ent.registry_entry = None
     ent.add_to_platform_abort()
     state_obj.state = True
     ent.notify_state()

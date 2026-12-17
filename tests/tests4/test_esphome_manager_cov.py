@@ -494,8 +494,10 @@ async def test_start_persistent_with_injected_reconnect_cls(monkeypatch: pytest.
     kw = made[0]
     assert kw["zeroconf_instance"] == "zc" and kw["name"] == "n1"
     # drive the callbacks the way a reconnect runner would
+    rt.client.connected = True
     await kw["on_connect"]()
     assert mgr.snapshot_node("n1")["connected"] is True
+    rt.client.connected = False
     await kw["on_disconnect"](False)
     assert mgr.snapshot_node("n1")["connected"] is False
     await kw["on_connect_error"](RuntimeError("tls"))
@@ -515,9 +517,12 @@ async def test_connect_restarts_a_stalled_persistent_node(monkeypatch: pytest.Mo
     rt = mgr._nodes["n1"]
     old = _RL()
     rt.reconnect_logic = old
-    rt.connected, rt.client = True, FakeClient()
+    rt.client = FakeClient()
+    rt.client.connected = True
+    rt.connected = True
     assert (await mgr.connect("n1"))["connected"] is True       # healthy persistent node: returned as is
     rt.connected = False
+    rt.client.connected = False
     restarted: list[int] = []
 
     async def fake_start() -> list[str]:
@@ -535,7 +540,9 @@ async def test_connect_restarts_a_stalled_persistent_node(monkeypatch: pytest.Mo
     async with rt.lock:
         waiter = asyncio.get_running_loop().create_task(mgr.connect("n1"))
         await asyncio.sleep(0)
-        rt.connected, rt.client = True, FakeClient()
+        rt.client = FakeClient()
+        rt.client.connected = True
+        rt.connected = True
     assert (await waiter)["connected"] is True and rt.reconnect_logic.stopped == 0
 
     # not persistent any more: falls back to an on-demand connection

@@ -86,3 +86,53 @@ def test_decode_rejects_int_outside_64bit_range():
     raw = bytes([C.T_INT]) + C.enc_uvarint(1 << 64)
     with pytest.raises(C.CodecError, match="64-bit"):
         C.decode_value(raw)
+
+
+def test_enc_subclass_variants_and_errors():
+    from collections import UserString
+    from enum import IntEnum
+
+    class _Mode(IntEnum):
+        OFF = 0
+        ON = 1
+        BIG = 300
+
+    class _SubInt(int):
+        pass
+
+    class _SubFloat(float):
+        pass
+
+    class _SubStr(str):
+        pass
+
+    class _SubBytes(bytes):
+        pass
+
+    class _SubList(list):
+        pass
+
+    class _SubDict(dict):
+        pass
+
+    assert C.decode_value(C.encode_value(_Mode.ON)) == 1
+    assert C.decode_value(C.encode_value(_Mode.BIG)) == 300
+    assert C.decode_value(C.encode_value(_SubInt(-5))) == -5
+    assert C.decode_value(C.encode_value(_SubFloat(2.5))) == 2.5
+    assert C.decode_value(C.encode_value(_SubStr("sub"))) == "sub"
+    assert C.decode_value(C.encode_value(_SubBytes(b"\x01\x02"))) == b"\x01\x02"
+    assert C.decode_value(C.encode_value(bytearray(b"ab"))) == b"ab"
+    assert C.decode_value(C.encode_value(memoryview(b"cd"))) == b"cd"
+    assert C.decode_value(C.encode_value(_SubList([1, _SubStr("x")]))) == [1, "x"]
+    assert C.decode_value(C.encode_value(_SubDict({"k": _Mode.BIG}))) == {"k": 300}
+
+    with pytest.raises(C.CodecError, match="64-bit"):
+        C.encode_value(_SubInt(1 << 63))
+    with pytest.raises(C.CodecError, match="list too long"):
+        C.encode_value(_SubList([0] * (C.MAX_ITEMS + 1)))
+    with pytest.raises(C.CodecError, match="map too long"):
+        C.encode_value(_SubDict({str(i): i for i in range(C.MAX_ITEMS + 1)}))
+    with pytest.raises(C.CodecError, match="map keys must be str"):
+        C.encode_value(_SubDict({1: "v"}))
+    with pytest.raises(C.CodecError, match="cannot encode"):
+        C.encode_value(UserString("unsupported"))

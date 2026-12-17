@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -155,6 +156,54 @@ async def test_async_io_hub_hci_tap_fd_heartbeat_and_close() -> None:
         reason = await asyncio.wait_for(closed_fut, timeout=2.0)
         assert reason == "eof"
         hub.close_hci_tap(tap_id)  # idempotent after TapClosed
+
+        # Error during attach_hci_tap_fd (e.g. negative heartbeat) must still close caller's fd_int.
+        r2, w2 = os.pipe()
+        try:
+            with pytest.raises(ValueError):
+                hub.attach_hci_tap_fd(
+                    r2,
+                    None,
+                    -5,
+                    on_adv=lambda _adv: None,
+                    on_closed=lambda _r: None,
+                )
+            with pytest.raises(OSError):
+                os.fstat(r2)
+        finally:
+            os.close(w2)
+
+        # Native drain_events skips empty HciAdv and keeps refilling real events, and allow_untracked toggles.
+        r3, w3 = os.pipe()
+        seen_real: list[tuple[Any, ...]] = []
+        closed3: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        tid3 = hub.attach_hci_tap_fd(
+            r3,
+            b"",
+            5000,
+            on_adv=lambda adv: seen_real.append(adv),
+            on_closed=lambda r: closed3.done() or closed3.set_result(r),
+            tracked_provider=None,
+        )
+        assert hub._last_allow_untracked is True
+        try:
+            # Subevent 0x02, num_reports=1, evt_type=0, addr_type=0, mac=66:55:44:33:22:11, MiBeacon 0xFE95
+            ad = bytes([0x09, 0x16, 0x95, 0xFE, 0x50, 0x30, 0x01, 0x00, 0x00, 0x02])
+            hci = bytes([0x02, 0x01, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, len(ad)]) + ad + bytes([(-52) & 0xFF])
+            frame = b"UH" + len(hci).to_bytes(2, "little") + hci
+            os.write(w3, frame)
+            os.close(w3)
+            w3 = -1
+            for _ in range(40):
+                if seen_real:
+                    break
+                await asyncio.sleep(0.02)
+            assert seen_real
+            await asyncio.wait_for(closed3, timeout=2.0)
+        finally:
+            if w3 >= 0:
+                os.close(w3)
+            hub.close_hci_tap(tid3)
     finally:
         if w_fd >= 0:
             os.close(w_fd)

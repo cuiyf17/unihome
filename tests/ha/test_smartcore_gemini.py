@@ -117,9 +117,18 @@ async def test_smartcore_gemini_conversation_agent_registered_when_enabled(hass,
     assert gem_st["metrics"]["graph_devices"] >= 1
 
     from homeassistant.components.conversation import ConversationInput
+    from homeassistant.core import Context
 
     res = await agent.async_process(
-        ConversationInput(text="打开客厅主灯", language="zh", conversation_id="g1")
+        ConversationInput(
+            text="打开客厅主灯",
+            context=Context(),
+            conversation_id="g1",
+            device_id=None,
+            satellite_id=None,
+            language="zh",
+            agent_id="conversation.smartcore_gemini",
+        )
     )
     speech = res.response.speech["plain"]["speech"]
     assert "客厅主灯" in speech or "打开" in speech

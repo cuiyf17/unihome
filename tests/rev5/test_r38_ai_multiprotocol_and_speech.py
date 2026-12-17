@@ -137,6 +137,7 @@ async def test_anthropic_ollama_and_image_protocols(session, caplog) -> None:  #
 
 async def test_memory_context_and_assist_conversation(harness, session, fake_ai) -> None:  # noqa: F811
     from homeassistant.components.conversation import ConversationInput
+    from homeassistant.core import Context
     from homeassistant.helpers import area_registry as ar, device_registry as dr
 
     entry, rt = await setup_home(
@@ -162,7 +163,13 @@ async def test_memory_context_and_assist_conversation(harness, session, fake_ai)
                      if type(e).__name__ == "UniHomeConversationAgent")
         fake_ai.reply({"actions": [], "reply": "你好💡"})
         r1 = await agent.async_process(ConversationInput(
-            text="你好", language="zh-Hans", conversation_id="conv-1", device_id=sat.id
+            text="你好",
+            context=Context(),
+            conversation_id="conv-1",
+            device_id=sat.id,
+            satellite_id=None,
+            language="zh-Hans",
+            agent_id="conversation.unihome_ai",
         ))
         assert r1.response.speech["plain"]["speech"] == "你好"
         sys_msg = fake_ai.requests[0]["messages"][0]["content"]
@@ -172,7 +179,13 @@ async def test_memory_context_and_assist_conversation(harness, session, fake_ai)
 
         fake_ai.reply({"actions": [], "reply": "明白"})
         await agent.async_process(ConversationInput(
-            text="那现在呢", language="zh-Hans", conversation_id="conv-1", device_id=sat.id
+            text="那现在呢",
+            context=Context(),
+            conversation_id="conv-1",
+            device_id=sat.id,
+            satellite_id=None,
+            language="zh-Hans",
+            agent_id="conversation.unihome_ai",
         ))
         msgs = fake_ai.requests[1]["messages"]
         assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]

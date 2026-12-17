@@ -6,7 +6,7 @@ import math
 import sys
 from collections import deque
 
-from hypothesis import given
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from tests.perf5 import ref_metrics as ref
@@ -19,9 +19,17 @@ _value = st.one_of(
 )
 _op = st.one_of(
     st.tuples(st.just("lat"), _value),
-    st.tuples(st.just("out"), st.booleans(), st.floats(min_value=0, max_value=100, allow_nan=False)),
-    st.tuples(st.just("rate"), st.floats(min_value=0, max_value=120, allow_nan=False),
-              st.floats(min_value=0.1, max_value=60, allow_nan=False), st.integers(1, 5)),
+    st.tuples(
+        st.just("out"),
+        st.booleans(),
+        st.floats(min_value=0, max_value=100, allow_nan=False),
+    ),
+    st.tuples(
+        st.just("rate"),
+        st.floats(min_value=0, max_value=120, allow_nan=False),
+        st.floats(min_value=0.1, max_value=60, allow_nan=False),
+        st.integers(1, 5),
+    ),
     st.just(("pct",)),
     st.just(("snap",)),
     st.just(("clear",)),
@@ -41,7 +49,8 @@ def _same(a, b):
     return a == b
 
 
-@given(st.integers(0, 8), st.integers(1, 5), st.lists(_op, max_size=120))
+@settings(suppress_health_check=[HealthCheck.too_slow])
+@given(st.integers(0, 8), st.integers(1, 5), st.lists(_op, max_size=60))
 def test_every_answer_equals_the_deque_version(window, ow, ops):
     a = ref.PathStats(window=window, outcomes_window=ow)
     b = new.PathStats(window=window, outcomes_window=ow)

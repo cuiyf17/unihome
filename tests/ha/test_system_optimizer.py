@@ -1,6 +1,7 @@
 """Tests for universal System Optimizer (HAOS/Container/Native) and Issues #111 & #115."""
 from __future__ import annotations
 
+from collections import UserDict
 import json
 import sys
 from pathlib import Path
@@ -107,7 +108,8 @@ async def test_system_optimizer_scan_and_apply_protects_refs_and_purges_orphans(
     ent_reg = er.async_get(hass)
     ent_reg.async_get_or_create("media_player", "apple_tv", "atv_1", config_entry=atv_entry, suggested_object_id="ke_ting")
 
-    # Inject orphaned + active deleted entities/devices into registries (defensive stub compat).
+    # Inject orphaned + active + YAML/manual (config_entry_id=None) deleted entries
+    # using a UserDict container for _deleted_devices (matching HA Core DeletedDeviceRegistryItems).
     if hasattr(ent_reg, "deleted_entities"):
         ent_reg.deleted_entities[("sensor", "old", "orphan_1")] = SimpleNamespace(
             config_entry_id="missing_entry",
@@ -117,15 +119,24 @@ async def test_system_optimizer_scan_and_apply_protects_refs_and_purges_orphans(
             config_entry_id="e_uh",
             orphaned_timestamp=None,
         )
+        ent_reg.deleted_entities[("sensor", "yaml", "manual_1")] = SimpleNamespace(
+            config_entry_id=None,
+            orphaned_timestamp=None,
+        )
     ent_reg.async_schedule_save = MagicMock()
 
     dev_reg = dr.async_get(hass)
     if not hasattr(dev_reg, "_deleted_devices"):
-        dev_reg._deleted_devices = {}
+        dev_reg._deleted_devices = UserDict()
     dev_reg._deleted_devices["dev_orphan_1"] = SimpleNamespace(
         id="dev_orphan_1",
-        config_entries={"missing_entry"},
+        config_entry_id="missing_entry",
         orphaned_timestamp=100.0,
+    )
+    dev_reg._deleted_devices["dev_manual_1"] = SimpleNamespace(
+        id="dev_manual_1",
+        config_entry_id=None,
+        orphaned_timestamp=None,
     )
     dev_reg.async_schedule_save = MagicMock()
 
@@ -182,6 +193,8 @@ async def test_system_optimizer_scan_and_apply_protects_refs_and_purges_orphans(
     assert res["purge_deleted_registry"]["purged_entities"] == 1
     assert res["purge_deleted_registry"]["purged_devices"] == 1
     assert ("sensor", "unihome", "keep_1") in ent_reg.deleted_entities
+    assert ("sensor", "yaml", "manual_1") in ent_reg.deleted_entities
+    assert "dev_manual_1" in dev_reg._deleted_devices
     ent_reg.async_schedule_save.assert_called()
     dev_reg.async_schedule_save.assert_called()
     assert hass.config_entries.entries["e_uh"].disabled_by is None

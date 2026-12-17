@@ -286,3 +286,92 @@ async def test_ha_init_allows_native_macos_ble_without_bluetooth_component(
     src = parts.ble_source_factory(BleAdapter(EventBus()))
     assert isinstance(src, NativeMacosBleSource)
     await integ.async_unload_entry(hass, entry)
+
+
+async def test_native_macos_source_start_lock_prevents_concurrent_double_spawn() -> None:
+    calls = 0
+
+    def _slow_factory(**kw: Any) -> _FakeMacosScanner:
+        nonlocal calls
+        calls += 1
+        import time
+
+        time.sleep(0.03)
+        return _FakeMacosScanner(timeout_ms=kw.get("timeout_ms", 5000))
+
+    src = NativeMacosBleSource(BleAdapter(EventBus()), scanner_factory=_slow_factory)
+    await asyncio.gather(src.start(), src.start())
+    assert calls == 1
+    assert src.running is True
+    await src.stop()
+    assert src.running is False
+
+
+def test_corebluetooth_service_data_filter_and_ha_is_tracked_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    import unihome.ble.sources as src_mod
+    from unihome.ble.sources import HaBluetoothSource
+
+    # _cb_target_uuids with mocked CoreBluetooth module on darwin
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(src_mod, "_CB_UUIDS", None)
+    fake_cb = SimpleNamespace(
+        CBUUID=SimpleNamespace(UUIDWithString_=lambda u: f"CBUUID<{u}>")
+    )
+    monkeypatch.setitem(sys.modules, "CoreBluetooth", fake_cb)
+    uuids = src_mod._cb_target_uuids()
+    assert uuids == tuple(f"CBUUID<{u}>" for u in src_mod._CB_FILTER_UUID_STRS)
+
+    # _install_cb_service_data_filter._dispatch for both NSDictionary and dict callbacks
+    received: list[Any] = []
+
+    def _orig_cb(p: Any, a: Any, r: Any) -> str:
+        received.append((p, a, r))
+        return "ok"
+
+    cb_map: dict[str, Any] = {"didDiscover": _orig_cb}
+    fake_scanner = SimpleNamespace(_backend=SimpleNamespace(_manager=SimpleNamespace(callbacks=cb_map)))
+    monkeypatch.setattr(src_mod, "_macos_autorelease_pool", lambda: None)
+    src_mod._install_cb_service_data_filter(fake_scanner)
+    filtered = cb_map["didDiscover"]
+    assert getattr(filtered, "_uh_sd_filtered", False) is True
+
+    class _NSDict:
+        def __init__(self, d: dict[str, Any]) -> None:
+            self._d = d
+
+        def objectForKey_(self, k: Any) -> Any:
+            return self._d.get(k)
+
+    # NSDictionary path: empty dropped, unrelated dropped, FE95 & 1827 service UUID allowed
+    assert filtered("p", _NSDict({}), -60) is None
+    assert filtered("p", _NSDict({"kCBAdvDataServiceData": _NSDict({"CBUUID<FFFF>": b"\x01"})}), -60) is None
+    assert filtered("p", _NSDict({"kCBAdvDataServiceData": _NSDict({"CBUUID<FE95>": b"\x01"})}), -60) == "ok"
+    assert filtered("p", _NSDict({"kCBAdvDataServiceUUIDs": ["00001827-0000-1000-8000-00805f9b34fb"]}), -60) == "ok"
+
+    # dict path: FCD2 allowed, unrelated dropped, 1828 allowed
+    assert filtered("p", {}, -60) is None
+    assert filtered("p", {"kCBAdvDataServiceData": {"FFFF": b"\x01"}}, -60) is None
+    assert filtered("p", {"kCBAdvDataServiceData": {"0000fcd2-0000-1000-8000-00805f9b34fb": b"\x40"}}, -60) == "ok"
+    assert filtered("p", {"kCBAdvDataServiceUUIDs": ["1828"]}, -60) == "ok"
+    assert len(received) == 4
+
+    # NativeMacosBleSource._resolve_factory error paths
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(SourceUnavailable, match="only supported on macOS"):
+        NativeMacosBleSource(BleAdapter(EventBus()))._resolve_factory()
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    import unihome.core.native as nat
+
+    monkeypatch.setattr(nat, "get_native_core", lambda: SimpleNamespace(has_macos_ble=lambda: False))
+    with pytest.raises(SourceUnavailable, match="MacosBleScanner is unavailable"):
+        NativeMacosBleSource(BleAdapter(EventBus()))._resolve_factory()
+
+    # HaBluetoothSource._is_tracked_mac
+    adp = BleAdapter(EventBus(), CachedKeyProvider([BleKeyInfo(mac=MAC, did="d1")]))
+    ha_src = HaBluetoothSource(adp, hass=None)
+    assert ha_src._is_tracked_mac("") is False
+    assert ha_src._is_tracked_mac(MAC) is True
+    assert ha_src._is_tracked_mac("11:22:33:44:55:66") is False
+    adp._devs["11:22:33:44:55:66"] = object()  # type: ignore[assignment]
+    assert ha_src._is_tracked_mac("11:22:33:44:55:66") is True

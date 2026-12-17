@@ -318,18 +318,34 @@ async def test_default_config_zero_config_on_default_ports():
         FakeHub(broker).availability(True)
         rig = Rig()
         t = XiaomiHubTransport(rig.bus, XhubConfig(http_timeout_s=0.3, probe_window_s=0.5))
-        s = socket.socket()
-        try:
-            s.bind(("127.0.0.1", 18088))   # keep the HTTP probe away from anything real
-            s.listen(1)
-        except OSError:
-            pytest.skip("loopback 18088 in use")
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", 18088))   # keep the HTTP probe away from anything real
+                s.listen(1)
+            except OSError:
+                pytest.skip("loopback 18088 in use")
+            try:
+                await t.start()
+                assert t.status()["state"] == "connected" and t.status()["broker"] == "127.0.0.1:1883"
+            finally:
+                await t.stop()
+    finally:
+        await broker.stop()
+
+
+async def test_zero_config_port_probing_with_injected_ephemeral_ports():
+    broker = await FakeBroker().start(0)
+    try:
+        FakeHub(broker).availability(True)
+        rig = Rig()
+        cfg = XhubConfig(mqtt_ports=(broker.port,), http_ports=(1,), http_timeout_s=0.2, probe_window_s=0.5)
+        t = XiaomiHubTransport(rig.bus, cfg)
         try:
             await t.start()
-            assert t.status()["state"] == "connected" and t.status()["broker"] == "127.0.0.1:1883"
+            assert await until(lambda: t.status()["state"] == "connected")
+            assert t.status()["broker"] == f"127.0.0.1:{broker.port}"
         finally:
             await t.stop()
-            s.close()
     finally:
         await broker.stop()
 
@@ -384,3 +400,58 @@ async def test_hub_http_guards_deeply_nested_json():
     assert isinstance(http, HubHttp)
     assert await http.ha_bridge() is None
     assert isinstance(aiohttp.ClientTimeout(total=1.0), aiohttp.ClientTimeout)
+
+
+async def test_hub_http_devicelist_redacts_stok_in_debug_logs(caplog):
+    import logging
+    from unihome.transports.xiaomihub.hubhttp import HubHttp
+
+    class _ErrResp:
+        status = 403
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _Session:
+        def __init__(self, fail: bool = False):
+            self.fail = fail
+
+        def get(self, *_a, **_kw):
+            if self.fail:
+                raise TimeoutError("boom")
+            return _ErrResp()
+
+    secret = "supersecretstok999"
+    with caplog.at_level(logging.DEBUG, logger="unihome.transports.xiaomihub.hubhttp"):
+        assert await HubHttp(_Session(False), "http://127.0.0.1:18088").devicelist(secret) == []  # type: ignore[arg-type]
+        assert await HubHttp(_Session(True), "http://127.0.0.1:18088").devicelist(secret) == []  # type: ignore[arg-type]
+    assert secret not in caplog.text
+    assert ";stok=***" in caplog.text
+
+
+async def test_set_props_cleans_earlier_inflight_writes_on_publish_error(world, monkeypatch):
+    from unihome.transports.xiaomihub.mqtt import MqttError
+
+    _, _, _, make = world
+    t = await make(confirm_timeout_s=5.0)
+    assert await until(lambda: t.can_reach("5001") and t.can_reach("5002"))
+    orig_publish = type(t._client).publish
+    calls = 0
+
+    async def fail_second(client_self, topic, payload):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise MqttError("disconnect mid-batch")
+        return await orig_publish(client_self, topic, payload)
+
+    monkeypatch.setattr(type(t._client), "publish", fail_second)
+    with pytest.raises(TransportError):
+        await t.set_props([
+            PropValue(PropKey("5001", 2, 1), True),
+            PropValue(PropKey("5001", 2, 2), False),
+        ])
+    assert t._inflight == {}

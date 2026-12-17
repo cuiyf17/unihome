@@ -162,3 +162,42 @@ def test_parse_discovery_hw_version_pdid_suggested_area_and_event_args():
     assert st is not None and st.mesh
     assert st.events == [(4, 1)]
     assert st.event_args[(4, 1)] == [{"piid": 1, "value": 2}]
+
+
+@pytest.mark.parametrize("bad_pdid,bad_hw", [
+    ("\u00b2", ""),
+    ("9" * 4305, ""),
+    ("", "PDID " + "9" * 4305),
+])
+def test_parse_discovery_handles_unicode_or_huge_pdid_without_valueerror(bad_pdid, bad_hw):
+    t = P.Topics()
+    nid = nid_of("9003")
+    topic = f"homeassistant/sensor/{nid}/temp/config"
+    payload = json.dumps({
+        "unique_id": f"{nid}_temp",
+        "device": {
+            "identifiers": [nid],
+            "via_device": P.BRIDGE_DEVICE_ID,
+            "model": "lumi.sensor_ht",
+            "hw_version": bad_hw,
+            "pdid": bad_pdid,
+        },
+    }).encode()
+    entry = P.parse_discovery(t, topic, payload)
+    assert entry is not None and entry.pdid == 0
+
+
+def test_transport_packages_use_static_lazy_getattr_without_import_module():
+    import importlib
+
+    for pkg_name, attr_name in (
+        ("unihome.transports.gateway_root", "RootManager"),
+        ("unihome.transports.miio_lan", "Codec"),
+        ("unihome.transports.xiaomihub", "XhubConfig"),
+        ("unihome.transports.xiaomihub.link", "LinkConfig"),
+    ):
+        mod = importlib.import_module(pkg_name)
+        assert getattr(mod, attr_name) is not None
+        assert "make_lazy_getattr" not in vars(mod)
+        with pytest.raises(AttributeError):
+            _ = mod.__nonexistent_symbol__

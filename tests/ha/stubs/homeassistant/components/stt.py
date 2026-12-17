@@ -1,6 +1,7 @@
-"""Stand-in for homeassistant.components.stt (entity + metadata/result types)."""
+"""Stand-in for homeassistant.components.stt matching HA 2026.12."""
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Any
@@ -63,6 +64,36 @@ class SpeechResult:
     result: SpeechResultState
 
 
-class SpeechToTextEntity(Entity):
+class SpeechToTextEntity(Entity, ABC):
+    @property
+    @abstractmethod
+    def supported_languages(self) -> list[str]:
+        """Return a list of supported languages."""
+
+    @property
+    @abstractmethod
+    def supported_formats(self) -> list[AudioFormats]:
+        """Return a list of supported formats."""
+
+    @property
+    @abstractmethod
+    def supported_codecs(self) -> list[AudioCodecs]:
+        """Return a list of supported codecs."""
+
+    @property
+    @abstractmethod
+    def supported_bit_rates(self) -> list[AudioBitRates]:
+        """Return a list of supported bit rates."""
+
+    @property
+    @abstractmethod
+    def supported_sample_rates(self) -> list[AudioSampleRates]:
+        """Return a list of supported sample rates."""
+
+    @property
+    @abstractmethod
+    def supported_channels(self) -> list[AudioChannels]:
+        """Return a list of supported channels."""
+
     async def async_process_audio_stream(self, metadata: SpeechMetadata, stream: Any) -> SpeechResult:
         raise NotImplementedError

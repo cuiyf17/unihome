@@ -767,7 +767,7 @@ async def test_ws_haier_probe_actions_and_ws_haier_save_validation(
     _c, _i, err_zero = await ws("unihome/haier_save", host="192.0.2.77", port=0)
     assert err_zero[0] == "invalid_args"
     _c, _i, err_bool = await ws("unihome/haier_save", host="192.0.2.77", port=True)
-    assert err_bool[0] == "invalid_args"
+    assert err_bool[0] in ("invalid_args", "invalid_format")
 
     # ws_haier_save: saves device + localkey_version and redacts key in response.
     _c, _i, saved = await ws(

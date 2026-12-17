@@ -251,7 +251,7 @@ async def test_switch_as_x_scan_dry_run_duplicates_and_migrate(hass: HomeAssista
     ent_a = ent_reg.async_get_or_create(
         "light", "switch_as_x", "sax_a_uid", suggested_object_id="hall_lamp", config_entry=sax_a
     )
-    ent_reg.async_update_entity(ent_a.entity_id, area_id="living", labels={"ceiling"}, aliases={"Hall Lamp"})
+    ent_reg.async_update_entity(ent_a.entity_id, area_id="living", labels={"ceiling"}, aliases=["Hall Lamp"])
     ent_reg.async_update_entity_options(ent_a.entity_id, "switch_as_x", {"entity_id": src_sw.entity_id})
 
     ent_reg.async_get_or_create(

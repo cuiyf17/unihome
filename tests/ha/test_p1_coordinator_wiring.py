@@ -96,9 +96,6 @@ def test_router_wan_stays_dormant_when_disabled_and_diag_redacts() -> None:
 
 @pytest.mark.asyncio
 async def test_router_wan_post_setup_hooks_instantiate_entities() -> None:
-    from tests.ha.test_router_wan import _ensure_router_wan_ha_stubs
-
-    _ensure_router_wan_ha_stubs()
     from custom_components.unihome import binary_sensor as bs_mod, sensor as sensor_mod
 
     coord = SimpleNamespace(

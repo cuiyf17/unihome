@@ -12,6 +12,7 @@ import pytest
 from custom_components.unihome.climate import UniHomeClimate
 from custom_components.unihome.core.supervisor import Supervisor
 from custom_components.unihome.ecosystems.haier_cloud import HaierAccountManager
+from tests.helpers import wait_until
 from tests.ha.conftest import harness, hass, spec_loader, ws  # noqa: E402, F401
 from unihome.core.bus import EventBus
 from unihome.core.entities import EntityDesc, Platform, PropRef
@@ -201,7 +202,7 @@ async def test_supervisor_local_path_back_overrides_cloud_bootstrap_immediately(
 
     t_lan = SimpleNamespace(kind=TransportKind.MIIO_LAN, can_reach=lambda did: True)
     sup.on_path_back(t_lan, boot=True)
-    await asyncio.sleep(0.75)
+    await wait_until(lambda: "bhf1" in re_read and not sup.reads._deadlines, timeout=5.0)
 
     assert "bhf1" in re_read
     assert "sw1" not in re_read

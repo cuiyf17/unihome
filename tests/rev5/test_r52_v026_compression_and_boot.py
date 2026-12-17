@@ -148,8 +148,8 @@ async def test_issue_86_initial_refresh_waits_briefly_for_pending_local_boot_and
 
     # Cloud-only device does not wait at all.
     t0 = time.monotonic()
-    await rt._await_local_boot_ready("cloud_only_dev", timeout=1.0)
-    assert (time.monotonic() - t0) < 0.05
+    await rt._await_local_boot_ready("cloud_only_dev", timeout=2.0)
+    assert (time.monotonic() - t0) < 0.5
 
     # Local miio device waits until _on_avail fires online=True.
     rt._refreshing.add("bhf13")

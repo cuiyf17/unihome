@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
+import struct
 from pathlib import Path
 
 import pytest
@@ -126,9 +129,19 @@ def test_mibeacon_vectors() -> None:
         assert [[o.eid, o.data.hex()] for o in mibeacon.parse_objects(plain)] == fvec["expected_objects"]
 
 
+def _sibling_repo_root(env_var: str, repo_name: str) -> Path:
+    explicit = os.environ.get(env_var, "").strip()
+    if explicit:
+        return Path(explicit)
+    sibling_root = os.environ.get("UNIHOME_SIBLING_ROOT", "").strip()
+    if sibling_root:
+        return Path(sibling_root) / repo_name
+    return _REPO_ROOT.parent / repo_name
+
+
 def test_shared_protocol_core_and_vectors_byte_identical_across_local_repos() -> None:
-    esphome_root = Path("/Users/a0000/Services/esphome-xiaomi-mesh")
-    xiaomihub_root = Path("/Users/a0000/Services/xiaomihub")
+    esphome_root = _sibling_repo_root("UNIHOME_ESPHOME_ROOT", "esphome-xiaomi-mesh")
+    xiaomihub_root = _sibling_repo_root("UNIHOME_XIAOMIHUB_ROOT", "xiaomihub")
     if not (esphome_root.is_dir() and xiaomihub_root.is_dir()):
         pytest.skip("sibling repos not present locally")
 
@@ -152,3 +165,100 @@ def test_shared_protocol_core_and_vectors_byte_identical_across_local_repos() ->
         )
     }
     assert len(vec_hashes) == 1
+
+
+@pytest.mark.parametrize(
+    ("fmt", "value", "expected"),
+    [
+        ("bool", True, b"\x01"),
+        ("bool", False, b"\x00"),
+        ("uint8", 200, b"\xc8"),
+        ("int8", -5, b"\xfb"),
+        ("uint16", 1000, struct.pack("<H", 1000)),
+        ("int16", -1234, struct.pack("<h", -1234)),
+        ("uint32", 70000, struct.pack("<I", 70000)),
+        ("int32", -70000, struct.pack("<i", -70000)),
+        ("float", 12.5, struct.pack("<f", 12.5)),
+        ("string", "hello", b"hello"),
+        ("string", "a" * 80, b"a" * 64),
+    ],
+)
+def test_encode_miot_value_strict_and_clamping(fmt: str, value: object, expected: bytes) -> None:
+    assert protocol_core.encode_miot_value(fmt, value, strict=True) == expected
+    assert protocol_core.encode_miot_value(fmt, value, strict=False) == expected
+
+
+def test_encode_miot_value_edge_cases_and_inference() -> None:
+    # strict=True error branches
+    with pytest.raises(KeyError):
+        protocol_core.encode_miot_value("hex", "0102", strict=True)
+    with pytest.raises(struct.error):
+        protocol_core.encode_miot_value("uint8", 300, strict=True)
+
+    # Auto-inference when fmt=""
+    assert protocol_core.encode_miot_value("", True) == b"\x01"
+    assert protocol_core.encode_miot_value("", 42) == b"\x2a"
+    assert protocol_core.encode_miot_value("", 1000) == struct.pack("<H", 1000)
+    assert protocol_core.encode_miot_value("", -5) == struct.pack("<i", -5)
+    assert protocol_core.encode_miot_value("", 1.5) == struct.pack("<f", 1.5)
+    assert protocol_core.encode_miot_value("", "hi") == b"hi"
+
+    # Clamping in non-strict mode
+    assert protocol_core.encode_miot_value("uint8", -5) == b"\x00"
+    assert protocol_core.encode_miot_value("uint8", 999) == b"\xff"
+    assert protocol_core.encode_miot_value("int8", -999) == b"\x80"
+    assert protocol_core.encode_miot_value("int8", 999) == b"\x7f"
+    assert protocol_core.encode_miot_value("uint16", 99999) == b"\xff\xff"
+    assert protocol_core.encode_miot_value("int16", -99999) == struct.pack("<h", -32768)
+
+    # Non-finite float & hex & error handling
+    assert protocol_core.encode_miot_value("float", float("nan")) is None
+    assert protocol_core.encode_miot_value("float", float("inf")) is None
+    assert protocol_core.encode_miot_value("float", float("-inf")) is None
+    assert protocol_core.encode_miot_value("hex", " 0a0b ") == b"\x0a\x0b"
+    assert protocol_core.encode_miot_value("hex", "ff" * 70) == b"\xff" * 64
+    assert protocol_core.encode_miot_value("hex", "zz") is None
+    assert protocol_core.encode_miot_value("uint8", "not-an-int") is None
+    assert protocol_core.encode_miot_value("unknown_fmt", 1) is None
+    assert math.isfinite(struct.unpack("<f", protocol_core.encode_miot_value("float", "3.25"))[0])
+
+
+@pytest.mark.parametrize("as_view", [False, True])
+def test_protocol_core_accepts_bytearray_and_writable_memoryview(as_view: bool) -> None:
+    def wrap(b: bytes) -> bytearray | memoryview:
+        ba = bytearray(b)
+        return memoryview(ba) if as_view else ba
+
+    key = bytes(range(16))
+    blk = bytes(range(16, 32))
+    assert protocol_core.aes_ecb(wrap(key), wrap(blk)) == protocol_core.aes_ecb(key, blk)
+    assert protocol_core.aes_cmac(wrap(key), wrap(blk)) == protocol_core.aes_cmac(key, blk)
+    assert protocol_core.s1(wrap(b"smk2")) == protocol_core.s1(b"smk2")
+    assert protocol_core.k1(wrap(key), wrap(blk), wrap(b"id128")) == protocol_core.k1(key, blk, b"id128")
+    assert protocol_core.k2(wrap(key), wrap(b"\x00")) == protocol_core.k2(key, b"\x00")
+    assert protocol_core.k3(wrap(key)) == protocol_core.k3(key)
+    assert protocol_core.k4(wrap(key)) == protocol_core.k4(key)
+    assert protocol_core.derive_identity_key(wrap(key)) == protocol_core.derive_identity_key(key)
+    assert protocol_core.derive_beacon_key(wrap(key)) == protocol_core.derive_beacon_key(key)
+    assert protocol_core.verify_secure_network_beacon(wrap(bytes(22)), wrap(bytes(8)), wrap(key)) is None
+    assert protocol_core.sar_encode(0, wrap(blk), 23) == protocol_core.sar_encode(0, blk, 23)
+    assert protocol_core.is_placeholder_beaconkey(wrap(bytes(16))) is True
+    assert protocol_core.expand_legacy_beaconkey(wrap(bytes(12))) == protocol_core.expand_legacy_beaconkey(bytes(12))
+    assert protocol_core.parse_mibeacon_objects(wrap(b"\x04\x10\x02\x01\x00")) == [(0x1004, b"\x01\x00")]
+    assert protocol_core.build_mibeacon_v4_nonce(wrap(bytes(6)), 1, 2, 3, 4, 5) == protocol_core.build_mibeacon_v4_nonce(
+        bytes(6), 1, 2, 3, 4, 5
+    )
+    assert protocol_core.build_mibeacon_v2_nonce(0x3000, 1, 2, 3, 4, 5, wrap(bytes(6))) == (
+        protocol_core.build_mibeacon_v2_nonce(0x3000, 1, 2, 3, 4, 5, bytes(6))
+    )
+    assert protocol_core.decode_miot_value("string", wrap(b"ok\x00")) == "ok"
+    assert protocol_core.encode_miot_typed_value("hex", wrap(b"\x01\x02")) == (
+        b"\x01\x02\x00\x00",
+        protocol_core.MIOT_TYPE_STRING,
+    )
+    assert protocol_core.encode_miot_set_property(2, 1, wrap(b"\x01")) == protocol_core.encode_miot_set_property(
+        2, 1, b"\x01"
+    )
+    assert protocol_core.encode_miot_action(2, 1, 7, wrap(b"\xaa")) == protocol_core.encode_miot_action(
+        2, 1, 7, b"\xaa"
+    )
