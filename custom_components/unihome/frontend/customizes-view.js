@@ -118,6 +118,21 @@ const CUS_CSS = `
 @media (max-width:640px){.cus-page .card>h2{flex-wrap:wrap;row-gap:6px}.cus-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.cus-page .row{flex-wrap:wrap;gap:8px}.cus-page .row .acts{width:100%}.cus-page .btn,.cus-page .pill{white-space:nowrap}.cus-page .form-grid{grid-template-columns:minmax(0,1fr)}}
 `;
 
+const _FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function _sanitizePlain(val) {
+  if (Array.isArray(val)) return val.map(_sanitizePlain);
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const k of Object.keys(val)) {
+      if (_FORBIDDEN_KEYS.has(k)) continue;
+      out[k] = _sanitizePlain(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
 const loc = (lang) => pickLocale(L, lang);
 
 export function fmtCategory(cat, isZh) {
@@ -130,8 +145,10 @@ const asCsv = (v) => (Array.isArray(v) ? v.join(", ") : v ? String(v) : "");
 
 function renderRow(m, s, esc, selModel, isZh) {
   const title = m.name ? `${esc(m.name)}${m.count ? ` <span class="muted num">×${esc(m.count)}</span>` : ""}` : `<code>${esc(m.model)}</code>`;
-  const spec = m.spec_url
-    ? `<a class="speclnk" href="${esc(m.spec_url)}" target="_blank" rel="noopener noreferrer"><code>${esc(m.model)}</code> · ${esc(s.spec)}</a>`
+  const rawSpecUrl = String(m.spec_url || "").trim();
+  const safeSpecUrl = /^https:\/\//i.test(rawSpecUrl) ? rawSpecUrl : "";
+  const spec = safeSpecUrl
+    ? `<a class="speclnk" href="${esc(safeSpecUrl)}" target="_blank" rel="noopener noreferrer"><code>${esc(m.model)}</code> · ${esc(s.spec)}</a>`
     : `<code>${esc(m.model)}</code>`;
   const cat = m.category ? ` <span class="cat-tag">${esc(fmtCategory(m.category, isZh))}</span>` : "";
   const isSel = !!selModel && m.model === selModel;
@@ -160,7 +177,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const marketItems = searchRes && Array.isArray(searchRes.items) ? searchRes.items : [];
   const user = data.user || {};
   const selModel = d.model ?? (scope === "market" ? (marketItems[0]?.model ?? "") : (loaded[0]?.model ?? ""));
-  const curRule = user[selModel] || {};
+  const curRule = Object.hasOwn(user, selModel) ? user[selModel] : {};
   const excludeVal = d.exclude !== undefined ? d.exclude : asCsv(curRule.exclude_properties);
   const sensorVal = d.sensors !== undefined ? d.sensors : asCsv(curRule.sensor_properties);
   const switchVal = d.switches !== undefined ? d.switches : asCsv(curRule.switch_properties);
@@ -212,7 +229,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   </div>
   <div class="card-foot">
     <button type="button" class="btn sm pri" data-a="lazy" data-mod="customizes" data-fn="save" ${isBusy || !selModel ? "disabled" : ""}>${isBusy ? icon("refresh", 14, "spin") : icon("check", 15)}${esc(s.save)}</button>
-    <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="customizes" data-fn="remove" ${isBusy || !selModel || !(selModel in user) ? "disabled" : ""}>${esc(s.reset)}</button>
+    <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="customizes" data-fn="remove" ${isBusy || !selModel || !Object.hasOwn(user, selModel) ? "disabled" : ""}>${esc(s.reset)}</button>
   </div>
 </article></div>`;
 }
@@ -247,11 +264,14 @@ export async function handleAction({ fn, ds, panel, WS }) {
   const marketItems = d.searchRes?.items || [];
   const model = (d.model ?? (scope === "market" ? (marketItems[0]?.model ?? "") : (loaded[0]?.model ?? ""))).trim();
   if (!model) return;
-  const next = { ...(data.user || {}) };
+  if (_FORBIDDEN_KEYS.has(model)) {
+    throw new Error("invalid model key");
+  }
+  const next = _sanitizePlain(data.user || {});
   if (fn === "remove") {
     delete next[model];
   } else if (fn === "save") {
-    const rule = { ...(next[model] || {}) };
+    const rule = _sanitizePlain(Object.hasOwn(next, model) ? next[model] : {});
     const split = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
     if (d.exclude !== undefined) rule.exclude_properties = split(d.exclude);
     if (d.sensors !== undefined) rule.sensor_properties = split(d.sensors);
@@ -261,7 +281,10 @@ export async function handleAction({ fn, ds, panel, WS }) {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error("extra must be a JSON object");
       }
-      Object.assign(rule, parsed);
+      const safeExtra = _sanitizePlain(parsed);
+      for (const k of Object.keys(safeExtra)) {
+        if (!_FORBIDDEN_KEYS.has(k)) rule[k] = safeExtra[k];
+      }
     }
     for (const k of ["exclude_properties", "sensor_properties", "switch_properties"]) {
       if (Array.isArray(rule[k]) && !rule[k].length) delete rule[k];

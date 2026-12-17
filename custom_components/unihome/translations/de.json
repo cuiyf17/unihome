@@ -12,7 +12,10 @@
       },
       "reauth_confirm": {
         "title": "Erneut bei Xiaomi anmelden",
-        "description": "Die Xiaomi-Cloud hat die gespeicherte Anmeldung abgelehnt. Scannen Sie diesen Code mit der Mi Home-App, bestätigen Sie in der App und klicken Sie auf Absenden. Lokale Geräte funktionieren weiterhin.\n\n![QR-Code]({qr})\n\nKeine Kamera zur Hand? Öffnen Sie {url} auf dem Smartphone mit der Mi Home-App."
+        "description": "Die Xiaomi-Cloud hat die gespeicherte Anmeldung abgelehnt. Scannen Sie diesen Code mit der Mi Home-App, bestätigen Sie in der App und klicken Sie auf Absenden. Lokale Geräte funktionieren weiterhin.\n\n![QR-Code]({qr})\n\nKeine Kamera zur Hand? Öffnen Sie {url} auf dem Smartphone mit der Mi Home-App.",
+        "data": {
+          "code_or_url": "Bestätigungscode oder Weiterleitungs-URL"
+        }
       },
       "cloud_qr": {
         "title": "Mit Mi Home anmelden",
@@ -23,18 +26,18 @@
         }
       },
       "cloud_xh_pick": {
-        "title": "Choose Mi Home account",
-        "description": "Found {count} existing xiaomi_home account(s). Pick which account to import, or scan a QR code for a separate Mi Home session.\n\nIf xiaomi_home stays active alongside UniHome, scanning a separate QR code isolates OAuth refresh_token rotation so neither integration invalidates the other.",
+        "title": "Mi-Home-Konto auswählen",
+        "description": "{count} vorhandene xiaomi_home-Konten gefunden. Wählen Sie ein Konto für den Import aus oder scannen Sie einen QR-Code für eine separate Mi-Home-Sitzung.\n\nWenn xiaomi_home parallel zu UniHome aktiv bleibt, isoliert ein separater QR-Code die OAuth-refresh_token-Rotation, sodass sich die Integrationen nicht gegenseitig abmelden.",
         "data": {
-          "xh_account": "Mi Home account"
+          "xh_account": "Mi-Home-Konto"
         }
       },
       "cloud_homes": {
-        "title": "Choose homes & devices",
-        "description": "Synced {count} devices across homes ({homes}). Select which homes UniHome should load now (you can change filters anytime in the UniHome panel).",
+        "title": "Zuhause & Geräte auswählen",
+        "description": "{count} Geräte über die Zuhause ({homes}) synchronisiert. Wählen Sie aus, welche Zuhause UniHome jetzt laden soll (Filter lassen sich jederzeit im UniHome-Panel ändern).",
         "data": {
-          "homes": "Homes to load",
-          "defer_entities": "Defer entity creation (choose devices manually in the UniHome panel)"
+          "homes": "Zu ladende Zuhause",
+          "defer_entities": "Entitätserstellung verzögern (Geräte manuell im UniHome-Panel auswählen)"
         }
       }
     },
@@ -84,7 +87,7 @@
         }
       },
       "smartcore_gemini": {
-        "title": "SmartCore Gemini Home Engine",
+        "title": "SmartCore Gemini Home-Engine",
         "description": "Nativen Rust-Semantik-Home-Graph und lokalen Fast-Intent konfigurieren.",
         "data": {
           "enabled": "SmartCore Gemini Home-Konversationsagent aktivieren",
@@ -94,6 +97,10 @@
           "local_fast_intent": "Lokalen <0,5-ms-Fast-Intent-Bypass aktivieren"
         }
       }
+    },
+    "error": {
+      "invalid_port": "Geben Sie eine gültige Portnummer zwischen 1 und 65535 ein.",
+      "invalid_protocol": "Wählen Sie auto, gemini oder openai."
     }
   },
   "selector": {
@@ -268,7 +275,7 @@
           "description": "Geräte-ID des Lautsprechers"
         },
         "text": {
-          "name": "Text",
+          "name": "Textinhalt",
           "description": "Text zum Vorlesen oder Ausführen (für wake_up nicht nötig)"
         },
         "mode": {
@@ -290,7 +297,7 @@
           "description": "MIoT-Geräte-ID des Lautsprechers"
         },
         "text": {
-          "name": "Text",
+          "name": "Textinhalt",
           "description": "Zu sprechender Text (1..500 Zeichen)"
         }
       }
@@ -304,7 +311,7 @@
           "description": "pair = Zigbee-Kopplung öffnen, pair_stop = Kopplung schließen, remove = Zigbee-Untergerät entfernen, reboot = Gateway neu starten"
         },
         "gateway": {
-          "name": "Gateway",
+          "name": "Gateway-Gerät",
           "description": "Host oder did des gerooteten Gateways (bei einem Gateway optional)"
         },
         "device": {
@@ -334,36 +341,36 @@
       "description": "Unterstützte Xiaomi/Aqara-Integrationen scannen und Entity-IDs sowie Metadaten an UniHome übergeben (standardmäßig Probelauf).",
       "fields": {
         "sources": {
-          "name": "Sources",
-          "description": "Optional source domain list"
+          "name": "Quell-Domains",
+          "description": "Optionale Liste von Quell-Domains"
         },
         "backup": {
-          "name": "Create backup",
-          "description": "Create SHA-256 backup before applying"
+          "name": "Backup erstellen",
+          "description": "Vor dem Anwenden ein SHA-256-Backup erstellen"
         },
         "rename_entity_ids": {
-          "name": "Preserve entity IDs",
-          "description": "Rename UniHome entities to original entity_ids"
+          "name": "Entitäts-IDs beibehalten",
+          "description": "UniHome-Entitäten auf die ursprünglichen entity_ids umbenennen"
         },
         "copy_metadata": {
-          "name": "Copy metadata",
-          "description": "Copy areas, labels, aliases, names, icons, and options"
+          "name": "Metadaten kopieren",
+          "description": "Bereiche, Labels, Aliase, Namen, Symbole und Optionen kopieren"
         },
         "disable_source_entities": {
-          "name": "Disable source entities",
-          "description": "Disable migrated source entities"
+          "name": "Quell-Entitäten deaktivieren",
+          "description": "Migrierte Quell-Entitäten deaktivieren"
         },
         "disable_source_entries": {
-          "name": "Disable source config entries",
-          "description": "Disable source integration config entries"
+          "name": "Quell-Konfigurationseinträge deaktivieren",
+          "description": "Konfigurationseinträge der Quell-Integration deaktivieren"
         },
         "dry_run": {
-          "name": "Dry run",
-          "description": "Preview only (default)"
+          "name": "Testlauf",
+          "description": "Nur Vorschau anzeigen (Standard)"
         },
         "tag": {
-          "name": "Backup tag",
-          "description": "Optional label for the backup snapshot"
+          "name": "Backup-Bezeichnung",
+          "description": "Optionale Bezeichnung für den Backup-Schnappschuss"
         }
       }
     },
@@ -372,8 +379,8 @@
       "description": "SHA-256-Prüfsumme verifizieren und einen Migrationsschnappschuss verlustfrei wiederherstellen.",
       "fields": {
         "backup_id": {
-          "name": "Backup ID",
-          "description": "Identifier of the stored migration snapshot"
+          "name": "Backup-ID",
+          "description": "Kennung des gespeicherten Migrations-Schnappschusses"
         }
       }
     },
@@ -382,7 +389,7 @@
       "description": "Nur für Admins: gib der UniHome-KI einen Befehl in einfachen Worten. Sie handelt nur bei Geräten, die du für die KI erlaubt hast; Schlösser, Türen, Ventile, Heizgeräte, Kochgeräte, Alarmanlagen und Kameras warten auf eine Bestätigung im UniHome-Panel. Gibt den Plan zurück.",
       "fields": {
         "text": {
-          "name": "Text",
+          "name": "Befehlstext",
           "description": "Was zu tun ist, in einfachen Worten"
         },
         "dry_run": {
@@ -408,12 +415,12 @@
       }
     },
     "optimize_memory": {
-      "name": "Optimize system memory",
-      "description": "Admins only: trim UniHome transient caches, ask the OS allocator (jemalloc/glibc/darwin) to release free pages, and optionally purge orphaned deleted entity/device registry entries.",
+      "name": "Systemspeicher optimieren",
+      "description": "Nur Administratoren: flüchtige UniHome-Caches verkleinern, den OS-Allocator (jemalloc/glibc/darwin) zum Freigeben ungenutzter Speicherseiten auffordern und optional verwaiste gelöschte Entitäts-/Geräteregister-Einträge bereinigen.",
       "fields": {
         "purge_deleted_registry": {
-          "name": "Purge orphaned deleted registry entries",
-          "description": "Remove orphaned deleted_entities and deleted_devices tombstones while keeping active integration history."
+          "name": "Verwaiste gelöschte Registereinträge bereinigen",
+          "description": "Verwaiste deleted_entities- und deleted_devices-Tombstones entfernen und aktive Integrationshistorie behalten."
         }
       }
     }
@@ -443,14 +450,14 @@
       "description": "UniHome konnte das Client-Zertifikat für den Xiaomi-Zentralhub nicht erneuern ({error}). Nach Ablauf des aktuellen Zertifikats lehnt der Hub Verbindungen ab. Stellen Sie sicher, dass die Xiaomi-Anmeldung gültig ist; die Meldung verschwindet nach erfolgreicher Erneuerung von selbst."
     },
     "esphome_ble_conflict": {
-      "title": "ESPHome Bluetooth proxy subscription conflict",
-      "description": "ESPHome proxy node(s) ({proxies}) did not confirm BLE advertisement subscription. ESPHome bluetooth_proxy allows only one active advertisement subscriber per node. Disconnect overlapping integrations or rely on UniHome's shared ESPHome bridge, then reload."
+      "title": "Konflikt bei ESPHome-Bluetooth-Proxy-Abonnement",
+      "description": "ESPHome-Proxy-Knoten ({proxies}) haben das BLE-Advertisement-Abonnement nicht bestätigt. ESPHome bluetooth_proxy erlaubt nur einen aktiven Advertisement-Abonnenten pro Knoten. Trennen Sie konkurrierende Integrationen oder nutzen Sie die gemeinsame ESPHome-Brücke von UniHome und laden Sie neu."
     }
   },
   "system_health": {
     "info": {
       "loaded": "Geladen",
-      "version": "Version",
+      "version": "Integrationsversion",
       "cloud": "Xiaomi-Cloud",
       "paths_up": "Aktive Pfade",
       "paths": "Verbundene Pfade",
@@ -459,12 +466,29 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "Router-WAN-Status"
+      }
+    },
     "conversation": {
       "smartcore_gemini": {
         "name": "SmartCore Gemini Home"
       }
     },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "Externe Router-IP"
+      },
+      "router_wan_uptime": {
+        "name": "Router-WAN-Betriebszeit"
+      },
+      "router_wan_bytes_received": {
+        "name": "Router-WAN-Empfangsdaten"
+      },
+      "router_wan_bytes_sent": {
+        "name": "Router-WAN-Sendedaten"
+      },
       "sgcc_balance": {
         "name": "Stromguthaben"
       },

@@ -32,10 +32,19 @@
 import "./unihome-panel.js";
 
 const qs = new URLSearchParams(location.search);
-if (qs.get("frame")) {
+const frameRaw = qs.get("frame");
+if (frameRaw) {
   // phone-size preview: reload this page inside an iframe of that width
-  const w = qs.get("frame"); qs.delete("frame");
-  document.body.innerHTML = `<iframe src="?${qs}" style="width:${w}px;height:100vh;border:0;display:block"></iframe>`;
+  const parsed = Number.parseInt(frameRaw, 10);
+  const w = Math.max(200, Math.min(2000, Number.isFinite(parsed) && parsed > 0 ? parsed : 390));
+  qs.delete("frame");
+  const iframe = document.createElement("iframe");
+  iframe.src = `?${qs}`;
+  iframe.style.width = `${w}px`;
+  iframe.style.height = "100vh";
+  iframe.style.border = "0";
+  iframe.style.display = "block";
+  document.body.replaceChildren(iframe);
   throw new Error("framed");
 }
 const theme = qs.get("theme") || "light";

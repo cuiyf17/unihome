@@ -75,4 +75,5 @@ export default {
  ssh_plaintext: "Preferir texto plano loopback", ssh_probe: "Sondear", ssh_enable: "Guardar y activar", ssh_clear: "Borrar",
  ssh_probe_ok: "Accesible", ch_ssh_tunnel: "Túnel SSH", ch_lan_direct: "LAN directo", ch_mtls: "mTLS",
  cloud_oauth_paste: "Pega la URL redirigida o el code", cloud_oauth_submit: "Completar OAuth", central_add_ip: "IP manual del hub (sin SSH)",
+ type_alarm_control_panel: "Panel de alarma", type_number: "Número", type_select: "Selector",
 };

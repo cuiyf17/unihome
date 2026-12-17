@@ -12,7 +12,10 @@
       },
       "reauth_confirm": {
         "title": "Повторный вход в Xiaomi",
-        "description": "Облако Xiaomi отклонило сохранённую сессию. Отсканируйте этот код в приложении Mi Home, подтвердите вход и нажмите Отправить. Локальные устройства при этом продолжают работать.\n\n![QR-код]({qr})\n\nНет камеры под рукой? Откройте {url} на телефоне с установленным Mi Home."
+        "description": "Облако Xiaomi отклонило сохранённую сессию. Отсканируйте этот код в приложении Mi Home, подтвердите вход и нажмите Отправить. Локальные устройства при этом продолжают работать.\n\n![QR-код]({qr})\n\nНет камеры под рукой? Откройте {url} на телефоне с установленным Mi Home.",
+        "data": {
+          "code_or_url": "Код подтверждения или URL перенаправления"
+        }
       },
       "cloud_qr": {
         "title": "Вход через Mi Home",
@@ -23,18 +26,18 @@
         }
       },
       "cloud_xh_pick": {
-        "title": "Choose Mi Home account",
-        "description": "Found {count} existing xiaomi_home account(s). Pick which account to import, or scan a QR code for a separate Mi Home session.\n\nIf xiaomi_home stays active alongside UniHome, scanning a separate QR code isolates OAuth refresh_token rotation so neither integration invalidates the other.",
+        "title": "Выберите аккаунт Mi Home",
+        "description": "Найдено существующих аккаунтов xiaomi_home: {count}. Выберите аккаунт для импорта или отсканируйте QR-код для отдельной сессии Mi Home.\n\nЕсли xiaomi_home продолжает работать вместе с UniHome, сканирование отдельного QR-кода изолирует ротацию OAuth refresh_token, чтобы интеграции не сбрасывали авторизацию друг друга.",
         "data": {
-          "xh_account": "Mi Home account"
+          "xh_account": "Аккаунт Mi Home"
         }
       },
       "cloud_homes": {
-        "title": "Choose homes & devices",
-        "description": "Synced {count} devices across homes ({homes}). Select which homes UniHome should load now (you can change filters anytime in the UniHome panel).",
+        "title": "Выберите дома и устройства",
+        "description": "Синхронизировано устройств: {count} по домам ({homes}). Выберите дома для загрузки в UniHome сейчас (фильтры можно изменить в любое время на панели UniHome).",
         "data": {
-          "homes": "Homes to load",
-          "defer_entities": "Defer entity creation (choose devices manually in the UniHome panel)"
+          "homes": "Дома для загрузки",
+          "defer_entities": "Отложить создание сущностей (выбрать устройства вручную в панели UniHome)"
         }
       }
     },
@@ -94,6 +97,10 @@
           "local_fast_intent": "Включить локальный fast-intent <0,5 мс"
         }
       }
+    },
+    "error": {
+      "invalid_port": "Введите корректный номер порта от 1 до 65535.",
+      "invalid_protocol": "Выберите auto, gemini или openai."
     }
   },
   "selector": {
@@ -133,11 +140,11 @@
         },
         "siid": {
           "name": "ID сервиса",
-          "description": "MIoT siid."
+          "description": "Идентификатор сервиса MIoT (siid)."
         },
         "piid": {
           "name": "ID свойства",
-          "description": "MIoT piid."
+          "description": "Идентификатор свойства MIoT (piid)."
         },
         "value": {
           "name": "Значение",
@@ -155,11 +162,11 @@
         },
         "siid": {
           "name": "ID сервиса",
-          "description": "MIoT siid."
+          "description": "Идентификатор сервиса MIoT (siid)."
         },
         "piid": {
           "name": "ID свойства",
-          "description": "MIoT piid."
+          "description": "Идентификатор свойства MIoT (piid)."
         }
       }
     },
@@ -173,11 +180,11 @@
         },
         "siid": {
           "name": "ID сервиса",
-          "description": "MIoT siid."
+          "description": "Идентификатор сервиса MIoT (siid)."
         },
         "aiid": {
           "name": "ID действия",
-          "description": "MIoT aiid."
+          "description": "Идентификатор действия MIoT (aiid)."
         },
         "params": {
           "name": "Параметры",
@@ -334,36 +341,36 @@
       "description": "Сканирует поддерживаемые интеграции Xiaomi/Aqara и передает entity_id и метаданные в UniHome (по умолчанию пробный запуск).",
       "fields": {
         "sources": {
-          "name": "Sources",
-          "description": "Optional source domain list"
+          "name": "Источники",
+          "description": "Необязательный список исходных доменов"
         },
         "backup": {
-          "name": "Create backup",
-          "description": "Create SHA-256 backup before applying"
+          "name": "Создать резервную копию",
+          "description": "Создать резервную копию SHA-256 перед применением"
         },
         "rename_entity_ids": {
-          "name": "Preserve entity IDs",
-          "description": "Rename UniHome entities to original entity_ids"
+          "name": "Сохранить ID сущностей",
+          "description": "Переименовать сущности UniHome в исходные entity_ids"
         },
         "copy_metadata": {
-          "name": "Copy metadata",
-          "description": "Copy areas, labels, aliases, names, icons, and options"
+          "name": "Копировать метаданные",
+          "description": "Копировать области, метки, псевдонимы, имена, значки и параметры"
         },
         "disable_source_entities": {
-          "name": "Disable source entities",
-          "description": "Disable migrated source entities"
+          "name": "Отключить исходные сущности",
+          "description": "Отключить перенесённые исходные сущности"
         },
         "disable_source_entries": {
-          "name": "Disable source config entries",
-          "description": "Disable source integration config entries"
+          "name": "Отключить исходные записи конфигурации",
+          "description": "Отключить записи конфигурации исходной интеграции"
         },
         "dry_run": {
-          "name": "Dry run",
-          "description": "Preview only (default)"
+          "name": "Пробный запуск",
+          "description": "Только предпросмотр (по умолчанию)"
         },
         "tag": {
-          "name": "Backup tag",
-          "description": "Optional label for the backup snapshot"
+          "name": "Тег резервной копии",
+          "description": "Необязательная метка для снимка резервной копии"
         }
       }
     },
@@ -372,8 +379,8 @@
       "description": "Проверяет SHA-256 и без потерь восстанавливает снимок миграции.",
       "fields": {
         "backup_id": {
-          "name": "Backup ID",
-          "description": "Identifier of the stored migration snapshot"
+          "name": "ID резервной копии",
+          "description": "Идентификатор сохранённого снимка миграции"
         }
       }
     },
@@ -408,12 +415,12 @@
       }
     },
     "optimize_memory": {
-      "name": "Optimize system memory",
-      "description": "Admins only: trim UniHome transient caches, ask the OS allocator (jemalloc/glibc/darwin) to release free pages, and optionally purge orphaned deleted entity/device registry entries.",
+      "name": "Оптимизировать память системы",
+      "description": "Только администраторы: очищает временные кэши UniHome, запрашивает у аллокатора ОС (jemalloc/glibc/darwin) освобождение свободных страниц и при необходимости удаляет осиротевшие удалённые записи реестра сущностей/устройств.",
       "fields": {
         "purge_deleted_registry": {
-          "name": "Purge orphaned deleted registry entries",
-          "description": "Remove orphaned deleted_entities and deleted_devices tombstones while keeping active integration history."
+          "name": "Очистить осиротевшие удалённые записи реестра",
+          "description": "Удалить осиротевшие записи deleted_entities и deleted_devices, сохранив активную историю интеграции."
         }
       }
     }
@@ -443,8 +450,8 @@
       "description": "UniHome не смог продлить клиентский сертификат для центрального хаба Xiaomi ({error}). После истечения текущего сертификата хаб отклонит подключение. Проверьте актуальность входа в Xiaomi; сообщение исчезнет после успешного продления."
     },
     "esphome_ble_conflict": {
-      "title": "ESPHome Bluetooth proxy subscription conflict",
-      "description": "ESPHome proxy node(s) ({proxies}) did not confirm BLE advertisement subscription. ESPHome bluetooth_proxy allows only one active advertisement subscriber per node. Disconnect overlapping integrations or rely on UniHome's shared ESPHome bridge, then reload."
+      "title": "Конфликт подписки Bluetooth-прокси ESPHome",
+      "description": "Прокси-узлы ESPHome ({proxies}) не подтвердили подписку на BLE-объявления. ESPHome bluetooth_proxy допускает только одного активного подписчика на узел. Отключите пересекающиеся интеграции или используйте общий мост ESPHome в UniHome и перезагрузите."
     }
   },
   "system_health": {
@@ -459,12 +466,29 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "Статус WAN роутера"
+      }
+    },
     "conversation": {
       "smartcore_gemini": {
         "name": "SmartCore Gemini Home"
       }
     },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "Внешний IP роутера"
+      },
+      "router_wan_uptime": {
+        "name": "Время работы WAN роутера"
+      },
+      "router_wan_bytes_received": {
+        "name": "Получено по WAN роутера"
+      },
+      "router_wan_bytes_sent": {
+        "name": "Отправлено по WAN роутера"
+      },
       "sgcc_balance": {
         "name": "Баланс электроэнергии"
       },

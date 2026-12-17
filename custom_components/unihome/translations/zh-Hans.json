@@ -12,7 +12,10 @@
       },
       "reauth_confirm": {
         "title": "重新登录小米账号",
-        "description": "小米云不再接受已保存的登录。请用米家 App 扫描下面的二维码并在 App 里确认，然后点提交。这期间本地设备照常工作。\n\n![二维码]({qr})\n\n手边没有摄像头？在装了米家的手机上打开 {url}。"
+        "description": "小米云不再接受已保存的登录。请用米家 App 扫描下面的二维码并在 App 里确认，然后点提交。这期间本地设备照常工作。\n\n![二维码]({qr})\n\n手边没有摄像头？在装了米家的手机上打开 {url}。",
+        "data": {
+          "code_or_url": "验证码或重定向链接"
+        }
       },
       "cloud_qr": {
         "title": "用米家扫码登录",
@@ -94,6 +97,10 @@
           "local_fast_intent": "启用本地 <0.5ms 快筛直通"
         }
       }
+    },
+    "error": {
+      "invalid_port": "请输入 1 到 65535 之间的有效端口号。",
+      "invalid_protocol": "请选择 auto、gemini 或 openai。"
     }
   },
   "selector": {
@@ -459,12 +466,29 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "路由器 WAN 状态"
+      }
+    },
     "conversation": {
       "smartcore_gemini": {
         "name": "SmartCore Gemini 智家"
       }
     },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "路由器公网 IP"
+      },
+      "router_wan_uptime": {
+        "name": "路由器 WAN 在线时长"
+      },
+      "router_wan_bytes_received": {
+        "name": "路由器 WAN 下行流量"
+      },
+      "router_wan_bytes_sent": {
+        "name": "路由器 WAN 上行流量"
+      },
       "sgcc_balance": {
         "name": "电费余额"
       },

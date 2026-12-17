@@ -224,8 +224,8 @@ function boolOpt(draft, key, fallback) {
 }
 
 function sameSourceList(a, b) {
-  const sa = new Set(Array.isArray(a) && a.length ? a : SOURCES);
-  const sb = new Set(Array.isArray(b) && b.length ? b : SOURCES);
+  const sa = new Set(Array.isArray(a) ? a : SOURCES);
+  const sb = new Set(Array.isArray(b) ? b : SOURCES);
   if (sa.size !== sb.size) return false;
   for (const v of sa) if (!sb.has(v)) return false;
   return true;
@@ -635,13 +635,14 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const refPreserved = refState.items.length ? refState.preservedCount : (counts.references_preserved ?? 0);
   const refWarn = refState.items.length ? refState.needsManualCount : (counts.references_warn ?? 0);
 
+  const noSources = Array.isArray(d.sources) && d.sources.length === 0;
   const pendingMatches = Number(counts.matched_entities || 0);
   return `${cssHtml}<div class="mig-page">${tabBar}
 <article class="card">
   <h2>${icon("swap-horizontal", 20)}<span>${esc(s.title)}</span><span class="sp"></span>
     <span class="acts">
-      <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="scan" ${isBusy ? "disabled" : ""}>${icon("refresh", 14, busy && busy.has("migration_scan") ? "spin" : "")}${esc(s.scan)}</button>
-      <button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="backup" ${isBusy || !plan ? "disabled" : ""}>${icon("shield-key-outline", 14)}${esc(s.backup_now)}</button>
+      <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="scan" ${isBusy || noSources ? "disabled" : ""}>${icon("refresh", 14, busy && busy.has("migration_scan") ? "spin" : "")}${esc(s.scan)}</button>
+      <button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="backup" ${isBusy || noSources || !plan ? "disabled" : ""}>${icon("shield-key-outline", 14)}${esc(s.backup_now)}</button>
     </span>
   </h2>
   <p class="muted">${esc(s.hint)}</p>
@@ -687,7 +688,7 @@ function downloadJson(filename, obj) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function handleAction({ fn, ds, panel, WS }) {
@@ -782,7 +783,8 @@ export async function handleAction({ fn, ds, panel, WS }) {
     return;
   }
 
-  const sources = Array.isArray(d.sources) && d.sources.length ? d.sources : null;
+  const noSources = Array.isArray(d.sources) && d.sources.length === 0;
+  const sources = Array.isArray(d.sources) ? (d.sources.length ? d.sources : []) : null;
 
   if (fn === "src_all") {
     delete d.sources;
@@ -817,6 +819,7 @@ export async function handleAction({ fn, ds, panel, WS }) {
   };
 
   if (fn === "scan") {
+    if (noSources) return;
     return busyCall(panel, "migration_scan", async () => {
       cur.plan = await panel._ws(wsCmd(WS, "MIGRATION_SCAN", "unihome/migration_scan"), { sources });
       cur.backups = await panel._ws(wsCmd(WS, "MIGRATION_BACKUPS", "unihome/migration_backups"), {});
@@ -827,6 +830,7 @@ export async function handleAction({ fn, ds, panel, WS }) {
   }
 
   if (fn === "backup") {
+    if (noSources) return;
     return busyCall(panel, "migration_apply", async () => {
       await panel._ws(wsCmd(WS, "MIGRATION_BACKUP", "unihome/migration_backup"), {
         plan: activePlan,
@@ -839,6 +843,7 @@ export async function handleAction({ fn, ds, panel, WS }) {
   }
 
   if (fn === "dry_run" || fn === "apply") {
+    if (noSources) return;
     return busyCall(panel, "migration_apply", async () => {
       const res = await panel._ws(wsCmd(WS, "MIGRATION_APPLY", "unihome/migration_apply"), {
         ...optionsPayload,

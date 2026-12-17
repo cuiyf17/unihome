@@ -26,6 +26,8 @@ import {
   openMoreInfo,
   opt,
   pickLocale,
+  safeHrefUrl,
+  safeImgSrc,
   safeSvgImg,
   startHaWebRtc,
   stopAllHaWebRtc,
@@ -1382,7 +1384,7 @@ function buildUnifiedCameras(data) {
   return unified;
 }
 
-function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "", rtcSt = "", rtcErr = "", unified = null }) {
+function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "", rtcSt = "", rtcErr = "", unified = null, panel = null }) {
   const vid = data.video || {};
   const eng = vid.engine || {};
   const xm = vid.xiaomi_auth || {};
@@ -1406,8 +1408,8 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
     </span>
   </div>`;
 
-  const xmQrImg = hd.xm_qr_img || "";
-  const xmLoginUrl = hd.xm_login_url || "";
+  const xmQrImg = safeImgSrc(hd.xm_qr_img);
+  const xmLoginUrl = safeHrefUrl(hd.xm_login_url);
   const xmErr = hd.xm_qr_err || "";
   const xmVerifyId = hd.xm_verify_id || "";
   const xmDrawer = xmOpen ? `<div class="sub-card mb12" style="padding:12px">
@@ -1535,7 +1537,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
       (isG2h || isPro) ? esc(isZh ? "Apple HomeKit 共存" : "HomeKit Safe") : "",
     ]);
 
-    if (isPlaying) syncHaWebRtcVideo(`eco:${activeEid}`);
+    if (isPlaying) syncHaWebRtcVideo(`eco:${activeEid}`, undefined, panel);
     const rtcBadge = rtcSt === "live" ? "" : (rtcSt === "error" ? (rtcErr || "Error") : (isZh ? "WebRTC 连接中…" : "Connecting WebRTC…"));
     const liveBox = isPlaying
       ? `<div style="position:relative;border-radius:12px;overflow:hidden;border:1px solid var(--uh-div);background:#0b1220;aspect-ratio:16/9;margin:8px 0">
@@ -1703,7 +1705,8 @@ function renderProtocolCard(pid, proto, s, { busy, draft, protoProbe, esc, icon,
   const pr = protoProbe && protoProbe[pid];
 
   const devRow = (dv) => {
-    const sub = [dv.brand || dv.domain, dv.model ? `<code>${esc(dv.model)}</code>` : ""].filter(Boolean).join(" · ");
+    const brandOrDom = dv.brand || dv.domain;
+    const sub = [brandOrDom ? esc(brandOrDom) : "", dv.model ? `<code>${esc(dv.model)}</code>` : ""].filter(Boolean).join(" · ");
     return `<div class="kv"><span>${esc(dv.name || "–")}${sub ? ` <small class="muted">(${sub})</small>` : ""}</span><span class="num muted">${dv.entity_count ? `${esc(dv.entity_count)} ${esc(s.entities)}` : "–"}</span></div>`;
   };
 
@@ -3377,7 +3380,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
     </div>`;
 
     const hcBusy = busy && busy.has("hc_lan");
-    const hcOauthUrl = hd.hc_oauth_url || "";
+    const hcOauthUrl = safeHrefUrl(hd.hc_oauth_url);
     const hcRes = hd.hc_res || null;
     const hcLanSec = ecoBox(icon, "lan-connect", 15, esc(s.hc_lan_title), `
         <div class="form-grid my10">
@@ -3413,7 +3416,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
   const unifiedCams = buildUnifiedCameras(data);
   const camCard = show("cameras") ? (() => {
     const hkGuide = subBox(icon, false, `${icon("information-outline", 16)}<span>${esc(s.hk_guide_title)}</span>`, `<ul style="margin:0;padding-inline-start:18px;font-size:12.5px;display:grid;gap:6px">${(s.hk_guide_steps || []).map((step) => `<li>${esc(step)}</li>`).join("")}</ul>`, "", "margin-top:12px");
-    const camGrid = renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid: hd.eco_rtc_eid || "", rtcSt: hd.eco_rtc_st || "", rtcErr: hd.eco_rtc_err || "", unified: unifiedCams });
+    const camGrid = renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid: hd.eco_rtc_eid || "", rtcSt: hd.eco_rtc_st || "", rtcErr: hd.eco_rtc_err || "", unified: unifiedCams, panel });
     return `
 <article class="card mt">
   <h2>${icon("camera-outline", 20)}<span>${esc(s.cameras_title)}</span><span class="sp"></span><span class="pill pri num">${unifiedCams.length}</span></h2>
@@ -3508,7 +3511,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
         s.haierProbe = null;
       }
       if (!keep("cameras")) {
-        stopAllHaWebRtc("eco:");
+        stopAllHaWebRtc("eco:", panel);
         if (panel._xmQrTimer) { clearInterval(panel._xmQrTimer); panel._xmQrTimer = 0; }
         delete d.xm_login_id; delete d.xm_qr_img;
         delete d.eco_rtc_eid; delete d.eco_rtc_st; delete d.eco_rtc_err;
@@ -3536,7 +3539,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   if (fn === "open_entity") {
     const eid = (ds && ds.eid) || (el && el.dataset && el.dataset.eid) || "";
     if (d.eco_rtc_eid && eid.startsWith("camera.")) {
-      stopAllHaWebRtc("eco:");
+      stopAllHaWebRtc("eco:", panel);
       d.eco_rtc_eid = "";
       d.eco_rtc_st = "";
       d.eco_rtc_err = "";
@@ -3547,7 +3550,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   if (fn === "vid_rtc_start") {
     const eid = (ds && ds.eid) || "";
     if (!eid) return;
-    stopAllHaWebRtc("eco:");
+    stopAllHaWebRtc("eco:", panel);
     d.eco_rtc_eid = eid;
     d.eco_rtc_st = "connecting";
     d.eco_rtc_err = "";
@@ -3576,7 +3579,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   }
   if (fn === "vid_rtc_stop") {
     const eid = (ds && ds.eid) || d.eco_rtc_eid || "";
-    stopHaWebRtc(`eco:${eid}`);
+    stopHaWebRtc(`eco:${eid}`, {}, panel);
     d.eco_rtc_eid = ""; d.eco_rtc_st = ""; d.eco_rtc_err = "";
     return panel._render();
   }
@@ -3612,8 +3615,8 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     let deadline = Math.min(maxDeadline, Date.now() + Math.max(30, Number(d.xm_expires_in) || 240) * 1000);
     let errCount = 0;
     panel._xmQrTimer = setInterval(async () => {
-      if (panel.isConnected === false || !d.xm_login_id || panel._xmQrPolling) {
-        if (!d.xm_login_id || panel.isConnected === false) stopXmQrPoll();
+      if (panel._dc || panel.isConnected === false || !d.xm_login_id || panel._xmQrPolling) {
+        if (!d.xm_login_id || panel._dc || panel.isConnected === false) stopXmQrPoll();
         return;
       }
       if (Date.now() > deadline) {
@@ -3626,6 +3629,10 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       panel._xmQrPolling = true;
       try {
         const pr = await ecoWs("video", "xm_qr_poll", { config: { login_id: d.xm_login_id } });
+        if (panel._dc || panel.isConnected === false || !d.xm_login_id) {
+          stopXmQrPoll();
+          return;
+        }
         errCount = 0;
         if (pr && pr.video) eco.video = pr.video;
         if (pr && pr.status === "pending") {
@@ -3646,6 +3653,10 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           panel._render(1);
         }
       } catch (err) {
+        if (panel._dc || panel.isConnected === false || !d.xm_login_id) {
+          stopXmQrPoll();
+          return;
+        }
         errCount += 1;
         if (errCount >= 5) {
           stopXmQrPoll();
@@ -3784,7 +3795,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     return busyCall(panel, "hc_lan", async () => {
       try {
         const r = await ecoWs("lan_brands", "hc_oauth_start", { config: { region: d.hc_region || "cn" } });
-        const authUrl = (r && (r.authorize_url || r.url)) || "";
+        const authUrl = safeHrefUrl(r && (r.authorize_url || r.url));
         if (authUrl) {
           d.hc_oauth_url = authUrl;
           d.hc_state = r.state || "";

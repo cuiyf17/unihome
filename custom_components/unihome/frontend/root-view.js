@@ -1,5 +1,5 @@
 // Lazy-loaded root wizard, logs, import filters, keys, settings, and cloud views.
-import { bannerHtml, copyText, esc as _esc, handleRouterBleAction, isZhLang, NO_AUTO, useCss } from "./view-utils.js";
+import { bannerHtml, copyText, esc as _esc, handleRouterBleAction, isZhLang, NO_AUTO, safeHrefUrl, safeImgSrc, useCss } from "./view-utils.js";
 
 const ROOT_CSS = `.steps{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:16px}.steps span{font-size:13px;color:var(--uh-sec);border-radius:999px;padding:6px 12px;background:var(--um)}.steps span.on{background:var(--uh-pri);color:#fff}.steps span.done{background:var(--us);color:var(--uh-pri)}ol.plan{display:grid;margin:0;padding-left:22px;gap:10px}ol.plan li{padding-left:4px}.subcard{background:color-mix(in oklab,var(--uh-s2) 36%,var(--uh-s1))}`;
 const LOGS_CSS = `.logs{font-family:var(--code-font-family,monospace);font-size:12.5px;scrollbar-width:thin;scrollbar-color:color-mix(in oklab,var(--uh-sec) 40%,transparent) transparent;line-height:1.55;max-height:calc(100dvh - 300px);min-height:300px;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;overscroll-behavior:contain;padding:8px 0}.logs div{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:1px 12px;white-space:pre-wrap;word-break:break-word}.logs div:hover{background:var(--um)}.logs .lv{font-weight:600;width:58px}.lv.INFO{color:var(--uh-pri)}.lv.DEBUG{color:var(--uh-sec)}.lv.WARNING{color:var(--uh-warn)}.lv.ERROR{color:var(--uh-err)}.log-diag{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px;font-size:12px}.log-diag .pill{font-size:11.5px}`;
@@ -99,18 +99,21 @@ export function renderImport({ t, s, eq, opt, icon, esc = _esc, bn, panel }) {
     for (const x of scoped) if (x[key]) m.set(x[key], (m.get(x[key]) || 0) + 1);
     return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([value, count]) => ({ value, count }));
   };
+  const devOpts = (selSet) => {
+    const devs = useHome ? allDevs.filter((x) => !x.home || selHomes.has(x.home) || selSet.has(x.did)) : allDevs;
+    const seen = new Set(devs.map((x) => x.did));
+    return devs
+      .map((x) => ({
+        value: x.did,
+        label: `${x.name}${x.room ? " · " + x.room : ""}${homes.length > 1 && x.home ? ` [${x.home}]` : ""}`,
+      }))
+      .concat([...selSet].filter((id) => !seen.has(id)).map((id) => ({ value: id, label: id })));
+  };
   const cat = (c) => {
     const sel = new Set(d[c].items || []);
     let opts;
     if (c === "devices") {
-      const devs = useHome ? allDevs.filter((x) => !x.home || selHomes.has(x.home) || sel.has(x.did)) : allDevs;
-      const seen = new Set(devs.map((x) => x.did));
-      opts = devs
-        .map((x) => ({
-          value: x.did,
-          label: `${x.name}${x.room ? " · " + x.room : ""}${homes.length > 1 && x.home ? ` [${x.home}]` : ""}`,
-        }))
-        .concat([...sel].filter((id) => !seen.has(id)).map((id) => ({ value: id, label: id })));
+      opts = devOpts(sel);
     } else {
       const base = useHome ? countMap(c === "rooms" ? "room" : c === "models" ? "model" : "connection") : ch[c] || [];
       const seen = new Set(base.map((x) => x.value));
@@ -124,13 +127,9 @@ export function renderImport({ t, s, eq, opt, icon, esc = _esc, bn, panel }) {
     return `<div class="flt-sec"><div class="flt-hd"><b>${t["flt_" + c]}</b><select data-bind="flt.${c}.mode">${opt("exclude", t.flt_exclude, d[c].mode === "exclude")}${opt("include", t.flt_include, d[c].mode === "include")}</select></div><div class="chips">${opts.length ? opts.map((o) => chip(`flt.${c}.item`, o.value, o.label, sel.has(o.value))).join("") : `<span class="muted">–</span>`}</div></div>`;
   };
   const boSel = new Set(d.bridge_only || []);
-  const boChips = allDevs.length
-    ? allDevs.map((x) => chip(
-        "flt.bridge_only",
-        x.did,
-        `${x.name}${x.room ? " · " + x.room : ""}${homes.length > 1 && x.home ? ` [${x.home}]` : ""}`,
-        boSel.has(x.did),
-      )).join("")
+  const boOpts = devOpts(boSel);
+  const boChips = boOpts.length
+    ? boOpts.map((o) => chip("flt.bridge_only", o.value, o.label, boSel.has(o.value))).join("")
     : `<span class="muted">–</span>`;
   return (
     useCss(panel, "data-uh-root-sub-css", SUB_CSS) +
@@ -387,9 +386,11 @@ export function renderCloud({ t, s, busy, opt, icon, esc = _esc, bn, zh, panel }
   let flow = "";
   if (f) {
     const left = Math.max(0, Math.round((f.expires_in || 0) - (Date.now() - f.t0) / 1000));
-    const lnk = f.url ? `<p><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">${t.cloud_open_link}</a></p>` : "";
+    const safeUrl = safeHrefUrl(f.url);
+    const safeQr = safeImgSrc(f.qr_image_url);
+    const lnk = safeUrl ? `<p><a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${t.cloud_open_link}</a></p>` : "";
     if (f.state === "pending" && f.method !== "oauth") {
-      flow = `<div class="qr">${f.qr_image_url ? `<img src="${esc(f.qr_image_url)}" alt="QR" referrerpolicy="no-referrer">` : `<div class="ph">${icon("qrcode", 80)}</div>`}<div><p><b>${t.cloud_scan}</b></p><p class="muted">${icon("refresh", 16, "spin")} ${t.cloud_waiting}${left ? ` <span class="num">${left}s</span>` : ""}</p>${lnk}<button class="btn sm" data-a="cloud_cancel">${t.cancel}</button></div></div>`;
+      flow = `<div class="qr">${safeQr ? `<img src="${esc(safeQr)}" alt="QR" referrerpolicy="no-referrer">` : `<div class="ph">${icon("qrcode", 80)}</div>`}<div><p><b>${t.cloud_scan}</b></p><p class="muted">${icon("refresh", 16, "spin")} ${t.cloud_waiting}${left ? ` <span class="num">${left}s</span>` : ""}</p>${lnk}<button class="btn sm" data-a="cloud_cancel">${t.cancel}</button></div></div>`;
     } else if (f.state === "pending") {
       flow = `<p class="muted">${icon("refresh", 16, "spin")} ${t.cloud_oauth_hint}</p>${lnk}<div class="form"><input data-bind="oauthCode" value="${esc(s.oauthCode || "")}" placeholder="${esc(t.cloud_oauth_paste)}" autocomplete="off" spellcheck="false"><div class="acts"><button class="btn pri sm" data-a="cloud_oauth_submit" ${busy ? "disabled" : ""}>${esc(t.cloud_oauth_submit)}</button><button class="btn sm" data-a="cloud_cancel">${t.cancel}</button></div></div>`;
     } else if (f.state === "done") {
@@ -469,7 +470,8 @@ export async function handleRootAction({ a, el, ds, panel, WS, eq, clone, csshAr
       const r = await bws("cloud", WS.CLOUD_START, { method, region: s.cloudRegion || s.status?.cloud?.region || "cn" });
       s.cloud = { ...r, state: "pending", t0: Date.now() };
       s.oauthCode = "";
-      if (method === "oauth" && r.url) window.open(r.url, "_blank", "noopener");
+      const safeOpenUrl = safeHrefUrl(r.url);
+      if (method === "oauth" && safeOpenUrl) window.open(safeOpenUrl, "_blank", "noopener");
       panel._render();
       panel._pc();
       return false;

@@ -1,5 +1,5 @@
 // Lazy-loaded device control and settings dialog view.
-import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openMoreInfo, opt, pickLocale, rangeSlider, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
+import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openMoreInfo, opt, pickLocale, rangeSlider, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
 
 export { fmtBytes, fmtScaledValUnit, fmtUnit, fmtUptime };
 
@@ -872,7 +872,7 @@ export function initDialog(dlg, panel) {
   dlg._uhInit = true;
   dlg.addEventListener("close", () => {
     if (dlg.open || dlg.hasAttribute?.("open") || dlg._opening) return;
-    stopAllHaWebRtc("dlg:");
+    stopAllHaWebRtc("dlg:", panel);
     if (panel._s.devDid || panel._s.devCfg) { panel._s.devDid = ""; panel._s.devTab = ""; panel._s.devCfg = 0; }
     if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
     if (panel._scrim) panel._scrim.hidden = true;
@@ -1075,6 +1075,10 @@ function entIcon(e) {
 
 const db = (fn, lbl, { cls = "btn sm", dis = "", attrs = "" } = {}) =>
   `<button type="button" class="${cls}" ${dis} data-a="lazy" data-mod="device" data-fn="${fn}"${attrs ? ` ${attrs}` : ""}>${lbl}</button>`;
+const entDomain = (e) => {
+  const eid = String(e?.entity_id || "");
+  return e?.domain || (eid.includes(".") ? eid.split(".")[0] : "") || e?.platform || "";
+};
 const sb = (dom, svc, eid, lbl, { cls = "btn sm", dis = "", attrs = "" } = {}, esc = _esc) =>
   `<button type="button" class="${cls}" ${dis} data-a="svc" data-domain="${esc(dom)}" data-svc="${esc(svc)}" data-eid="${esc(eid)}"${attrs ? ` ${attrs}` : ""}>${lbl}</button>`;
 const togSvc = (on, dom, eid, dis = "", esc = _esc) =>
@@ -1189,14 +1193,18 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       const brRow = hasBr ? srow({ min: 0, max: 100, value: brDisp, pct: sliderPct(brDisp, 0, 100), unit: "%", mode: "light_br", dis: disHa, attrs: eidAttr, escFn: esc }, `${brDisp}%`) : "";
       return wrap(togSvc(on, "light", eid, disHa, esc), brRow);
     }
-    case "switch": case "valve": case "siren": case "remote":
-      return wrap(togSvc(st.state === "on", e.platform, eid, disHa, esc));
+    case "valve": {
+      const isOpen = st.state === "open" || st.state === "opening";
+      return wrap(`<button type="button" class="tog ${isOpen ? "on" : ""}" ${disHa} aria-pressed="${isOpen}" data-a="svc" data-domain="${esc(entDomain(e))}" data-svc="${isOpen ? "close_valve" : "open_valve"}" data-eid="${esc(eid)}"></button>`);
+    }
+    case "switch": case "input_boolean": case "siren": case "remote":
+      return wrap(togSvc(st.state === "on", entDomain(e), eid, disHa, esc));
     case "select": {
       const opts = Array.isArray(a.options) && a.options.length ? a.options : (Array.isArray(e.choices) ? e.choices.map((c) => c.l) : []);
       return wrap(opts.length ? `<select ${disHa} data-ch="dev_ctl" data-mode="sel_opt" ${eidAttr}>${opts.map((v) => opt(v, optFmt(v), String(v) === String(st.state), false, esc)).join("")}</select>` : `<span class="dev-val">${esc(optFmt(st.state))}</span>`);
     }
     case "number": {
-      const mn = a.min ?? (e.vrange ? e.vrange[0] : 0), mx = a.max ?? (e.vrange ? e.vrange[1] : 100), step = a.step ?? (e.vrange ? e.vrange[2] : 1);
+      const mn = safeNum(a.min ?? (e.vrange ? e.vrange[0] : 0), 0), mx = safeNum(a.max ?? (e.vrange ? e.vrange[1] : 100), 100), step = safeNum(a.step ?? (e.vrange ? e.vrange[2] : 1), 1);
       const hasKnown = hasValState(st.state) && !isNaN(Number(st.state)), val = hasKnown ? Number(st.state) : mn;
       const u = fmtUnit(a.unit_of_measurement || e.unit, isZh), uTxt = u ? ` ${esc(u)}` : "";
       const dispTxt = hasKnown ? `${esc(fmtStep(val, step))}${uTxt}` : esc(fmtState(st.state, isZh) || "–");
@@ -1208,7 +1216,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       const canTemp = a.supported_features == null || Boolean(a.supported_features & 1);
       const canOp = opList.length > 0 && (a.supported_features == null || Boolean(a.supported_features & 2));
       const canOnOff = a.supported_features == null || Boolean(a.supported_features & 8);
-      const minT = a.min_temp ?? 30, maxT = a.max_temp ?? 75, step = a.target_temp_step ?? 1;
+      const minT = safeNum(a.min_temp, 30), maxT = safeNum(a.max_temp, 75), step = safeNum(a.target_temp_step, 1);
       const hasT = a.temperature != null && !isNaN(Number(a.temperature)), tv = hasT ? Number(a.temperature) : minT, tvTxt = fmtStep(tv, step);
       const infoTxt = [a.current_temperature != null ? `${fmtState(a.current_temperature, isZh)}°C` : "", hasT ? `→ ${tvTxt}°C` : (on && st.state !== "on" ? fmtWhMode(st.state, isZh) : "")].filter(Boolean).join(" ");
       const togBtn = canOnOff ? togSvc(on, "water_heater", eid, disHa, esc) : `<button type="button" class="tog ${on ? "on" : ""}" ${disHa} aria-pressed="${on}" data-a="lazy" data-mod="device" data-fn="wh_mode" ${eidAttr} data-mode="${esc(on ? "off" : (opList.find((m) => m !== "off") || "on"))}"></button>`;
@@ -1219,7 +1227,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
     case "climate": {
       const on = hasValState(st.state) && st.state !== "off";
       const hvacModes = Array.isArray(a.hvac_modes) ? a.hvac_modes : [];
-      const mn = a.min_temp ?? 16, mx = a.max_temp ?? 30, step = a.target_temp_step ?? 0.5;
+      const mn = safeNum(a.min_temp, 16), mx = safeNum(a.max_temp, 30), step = safeNum(a.target_temp_step, 0.5);
       const hasT = a.temperature != null && !isNaN(Number(a.temperature)), tv = hasT ? Number(a.temperature) : mn;
       const tvTxt = hasT ? `${fmtStep(tv, step)}°C` : fmtHvacMode(st.state, isZh);
       const tRow = srow({ min: mn, max: mx, step, value: tv, pct: hasT ? sliderPct(tv, mn, mx) : 0, unit: "°C", mode: "clim_temp", dis: disHa, attrs: eidAttr, escFn: esc }, esc(tvTxt));
@@ -1228,7 +1236,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
     }
     case "fan": {
       const on = st.state === "on", hasPct = a.percentage != null || ((a.supported_features || 0) & 1);
-      const pctVal = a.percentage != null ? Number(a.percentage) : (on ? 50 : 0), step = a.percentage_step || 1;
+      const pctVal = a.percentage != null ? safeNum(a.percentage, 0) : (on ? 50 : 0), step = safeNum(a.percentage_step, 1) || 1;
       const pctRow = hasPct ? srow({ min: 0, max: 100, step, value: pctVal, pct: sliderPct(pctVal, 0, 100), unit: "%", mode: "fan_pct", dis: disHa, attrs: eidAttr, escFn: esc }, `${fmtStep(pctVal, step)}%`) : "";
       return wrap(togSvc(on, "fan", eid, disHa, esc), pctRow);
     }
@@ -1247,7 +1255,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       return wrap(cmds, hasPos ? srow({ min: 0, max: 100, value: pos, pct: sliderPct(pos, 0, 100), unit: "%", mode: "cover_pos", dis: disHa, attrs: eidAttr, escFn: esc }, `${pos}%`) : "");
     }
     case "humidifier": {
-      const on = st.state === "on", mn = a.min_humidity ?? 30, mx = a.max_humidity ?? 80, hv = a.humidity ?? 55;
+      const on = st.state === "on", mn = safeNum(a.min_humidity, 30), mx = safeNum(a.max_humidity, 80), hv = safeNum(a.humidity, 55);
       return wrap(togSvc(on, "humidifier", eid, disHa, esc), srow({ min: mn, max: mx, value: hv, pct: sliderPct(hv, mn, mx), unit: "%", mode: "hum_pct", dis: disHa, attrs: eidAttr, escFn: esc }, `${hv}%`));
     }
     case "time": {
@@ -1255,7 +1263,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       const m = /^(\d{1,2}:\d{2})/.exec(rawT);
       return wrap(`<input type="time" value="${esc(m ? m[1].padStart(5, "0") : "")}" ${disHa} data-ch="dev_ctl" data-mode="time_val" ${eidAttr}>`);
     }
-    case "button": return wrap(sb("button", "press", eid, `${icon("gesture-tap-button", 15)}${esc(s.press)}`, { dis: disHa }, esc));
+    case "button": case "input_button": return wrap(sb(entDomain(e), "press", eid, `${icon("gesture-tap-button", 15)}${esc(s.press)}`, { dis: disHa }, esc));
     case "text":
       return wrap(`<span class="dev-val">${esc(fmtState(st.state, isZh))}</span>`, `<div class="dev-srow"><input type="text" data-bind="lazy.device.txt_${esc(e.key)}" value="${esc(st.state === "unknown" || st.state === "unavailable" ? "" : st.state)}" style="flex:1">${db("text_set", esc(s.apply), { dis: disHa, attrs: `${eidAttr} data-key="${esc(e.key)}"` })}</div>`);
     default: {
@@ -1320,7 +1328,7 @@ function buildCamProxyUrl(panel, camEid, ts) {
   const camSt = panel?._hass?.states?.[camEid];
   const attrs = camSt?.attributes || {};
   const tok = String(attrs.access_token || "").trim();
-  const ep = String(attrs.entity_picture || "").trim();
+  const ep = safeImgSrc(attrs.entity_picture);
   const base = tok
     ? `/api/camera_proxy/${encodeURIComponent(camEid)}?token=${encodeURIComponent(tok)}`
     : (ep || `/api/camera_proxy/${encodeURIComponent(camEid)}`);
@@ -1340,7 +1348,7 @@ function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
   const camSrc = effTs ? buildCamProxyUrl(panel, camEid, effTs) : "";
   const muted = draft.rtc_muted !== false;
   const camBusy = !!draft.cam_busy;
-  if (isRtc) syncHaWebRtcVideo(`dlg:${camEid}`, muted);
+  if (isRtc) syncHaWebRtcVideo(`dlg:${camEid}`, muted, panel);
   return `<div class="mi-cam-wrap">
     <span class="mi-cam-badge"${badgeTxt ? "" : " hidden"}>${esc(badgeTxt)}</span>
     ${isRtc
@@ -1449,7 +1457,7 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
   if (prim.platform === "climate") {
     const on = st.state !== "off" && st.state !== "unavailable" && st.state !== "unknown";
     const hvacModes = Array.isArray(a.hvac_modes) ? a.hvac_modes : [];
-    const minT = a.min_temp ?? 16, maxT = a.max_temp ?? 30, step = a.target_temp_step ?? 0.5;
+    const minT = safeNum(a.min_temp, 16), maxT = safeNum(a.max_temp, 30), step = safeNum(a.target_temp_step, 0.5);
     const hasT = a.temperature != null && !isNaN(Number(a.temperature));
     const tv = hasT ? Number(a.temperature) : minT;
     const tvTxt = fmtStep(tv, step);
@@ -1479,7 +1487,7 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
         return ctlBlock({ ic: icon(ic, 15), title: esc(lbl), out: cur != null ? `<output>${esc(fmtFn(cur, isZh, panel, eid))}</output>` : "", body: `<div class="dev-presets mi-seg-grid" role="group" aria-label="${esc(lbl)}">${segButtons({ items: a[lk], cur, disHa, fn, eid, dv: fn, fmt: (v) => fmtFn(v, isZh, panel, eid), esc })}</div>` });
       }).join("");
     const canHum = (((a.supported_features || 0) & 4) || a.humidity != null || a.target_humidity != null) && (a.min_humidity != null || a.max_humidity != null || a.humidity != null || a.target_humidity != null);
-    const mnH = a.min_humidity ?? 30, mxH = a.max_humidity ?? 80, hv = Number(a.humidity ?? a.target_humidity ?? 50);
+    const mnH = safeNum(a.min_humidity, 30), mxH = safeNum(a.max_humidity, 80), hv = safeNum(a.humidity ?? a.target_humidity, 50);
     const humBlock = canHum ? ctlBlock({ ic: icon("water-percent", 15), title: esc(s.humidity), out: `<output>${hv}%</output>`, body: rangeSlider({ min: mnH, max: mxH, step: 1, value: hv, pct: sliderPct(hv, mnH, mxH), unit: "%", mode: "clim_hum", dis: disHa, attrs: `data-eid="${esc(eid)}"`, escFn: esc }) }) : "";
     const acChips = ctlEnts.filter((ce) => ce !== prim && !ce.disabled && ce.platform === "switch" && ce.entity_id && /^(eco|heater|dryer|sleep|soft_wind|screen)/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const acChipsHtml = acChips.length ? `<div class="mi-chip-row">${acChips.map((ce) => { const cst = entState(panel, ce), cOn = cst.state === "on"; return `<button type="button" class="btn sm mi-seg-btn ${cOn ? "pri on" : ""}" aria-pressed="${cOn}" data-a="svc" data-domain="switch" data-svc="${cOn ? "turn_off" : "turn_on"}" data-eid="${esc(ce.entity_id)}">${esc(cleanEntName(ce, isZh, dev.name))}</button>`; }).join("")}</div>` : "";
@@ -1583,9 +1591,9 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const isPur = isFan && /purifier|净化器/i.test(`${dev.model || ""} ${dev.name || ""}`);
     const isDeh = !isFan && (a.device_class === "dehumidifier" || /derh|dehumidif|除湿/i.test(`${dev.model || ""} ${dev.name || ""}`));
     const hasSpeed = !isFan || a.percentage != null || Boolean(sf & 1);
-    const val = isFan ? (a.percentage ?? (on ? 50 : 0)) : (a.humidity ?? 55);
-    const mn = isFan ? 0 : (a.min_humidity ?? 30), mx = isFan ? 100 : (a.max_humidity ?? 80);
-    const step = isFan ? (a.percentage_step || 1) : 1;
+    const val = isFan ? (a.percentage != null ? safeNum(a.percentage, on ? 50 : 0) : (on ? 50 : 0)) : safeNum(a.humidity, 55);
+    const mn = isFan ? 0 : safeNum(a.min_humidity, 30), mx = isFan ? 100 : safeNum(a.max_humidity, 80);
+    const step = isFan ? (safeNum(a.percentage_step, 1) || 1) : 1;
     const pct = sliderPct(val, mn, mx);
     const valTxt = fmtStep(val, step);
     const modeList = isFan ? a.preset_modes : a.available_modes;
@@ -1743,13 +1751,27 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     </section>`;
   }
 
-  if (prim.platform === "switch") {
+  if (prim.platform === "switch" || prim.platform === "input_boolean") {
     const on = st.state === "on";
+    const dom = entDomain(prim);
     return `<section class="mi-stage ${on ? "lit" : ""}">
       <div class="mi-stage-top">
         <div class="mi-lamp-orb ${on ? "on" : ""}">${icon(deviceIcon ? deviceIcon(dev, on) : "power-socket-eu", 32)}</div>
         <div class="mi-stage-kpi"><div class="big">${esc(on ? s.power_on : s.power_off)}</div><div class="sub">${esc(cleanEntName(prim, isZh, dev && dev.name))}</div></div>
-        <button type="button" class="mi-pwr ${on ? "on" : ""}" ${disHa} aria-pressed="${on}" data-a="svc" data-domain="switch" data-svc="${on ? "turn_off" : "turn_on"}" data-eid="${esc(eid)}">⏻</button>
+        <button type="button" class="mi-pwr ${on ? "on" : ""}" ${disHa} aria-pressed="${on}" data-a="svc" data-domain="${esc(dom)}" data-svc="${on ? "turn_off" : "turn_on"}" data-eid="${esc(eid)}">⏻</button>
+      </div>
+      ${stripHtml}
+    </section>`;
+  }
+
+  if (prim.platform === "valve") {
+    const isOpen = st.state === "open" || st.state === "opening";
+    const dom = entDomain(prim);
+    return `<section class="mi-stage ${isOpen ? "lit" : ""}">
+      <div class="mi-stage-top">
+        <div class="mi-lamp-orb ${isOpen ? "on" : ""}">${icon(deviceIcon ? deviceIcon(dev, isOpen) : "toggle-switch", 32)}</div>
+        <div class="mi-stage-kpi"><div class="big">${esc(fmtState(st.state, isZh))}</div><div class="sub">${esc(cleanEntName(prim, isZh, dev && dev.name))}</div></div>
+        <button type="button" class="mi-pwr ${isOpen ? "on" : ""}" ${disHa} aria-pressed="${isOpen}" data-a="svc" data-domain="${esc(dom)}" data-svc="${isOpen ? "close_valve" : "open_valve"}" data-eid="${esc(eid)}">⏻</button>
       </div>
       ${stripHtml}
     </section>`;
@@ -3079,7 +3101,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const isZh = isZhLang(lang);
   const d = draft || lazyDraft(panel, "device");
   if (d._did && d._did !== dev.did) {
-    stopAllHaWebRtc("dlg:");
+    stopAllHaWebRtc("dlg:", panel);
     d.rtc_eid = "";
     d.rtc_state = "";
     d.rtc_err = "";
@@ -3095,7 +3117,22 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const children = devs.filter((x) => x.parent_did === dev.did);
   const parent = dev.parent_did ? devs.find((x) => x.did === dev.parent_did) : null;
 
-  const prim = ctlEnts.find((e) => e.primary && !e.disabled) || ctlEnts.find((e) => !e.disabled) || ctlEnts[0] || null;
+  const _HERO_PLATS = new Set([
+    "light", "climate", "water_heater", "cover", "fan", "humidifier",
+    "vacuum", "lock", "media_player", "alarm_control_panel", "switch", "input_boolean", "valve",
+  ]);
+  const _isPwrSw = (e) => (e.platform === "switch" || e.platform === "input_boolean") && !e.disabled && (
+    /^(?:power|on|on_off|on_off_status|power_status|power_switch|main_switch|switch)$/i.test(e.key || "")
+    || (/电源|开关|on_?off|power/i.test(`${e.key || ""} ${e.name || ""}`)
+      && !/lock|童锁|alarm|报警|door|开门|light|灯|mute|静音|beep|蜂鸣|appoint|预约|resn|heat|烘干|dry|uv|杀菌|steriliz|dispense|投放/i.test(`${e.key || ""} ${e.name || ""}`))
+  );
+  const prim = ctlEnts.find((e) => e.primary && !e.disabled && _HERO_PLATS.has(e.platform))
+    || ctlEnts.find(_isPwrSw)
+    || ctlEnts.find((e) => e.primary && !e.disabled)
+    || ctlEnts.find((e) => !e.disabled && _HERO_PLATS.has(e.platform))
+    || ctlEnts.find((e) => !e.disabled)
+    || ctlEnts[0]
+    || null;
   const primSt = prim ? entState(panel, prim) : { state: "unknown", attributes: {} };
   const active = dev.online && !(prim && prim.platform === "cover" && primSt.attributes?.assumed_state) && (prim && (prim.platform === "climate" || prim.platform === "water_heater")
     ? !["off", "unavailable", "unknown", ""].includes(primSt.state)
@@ -3987,7 +4024,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
 }
 
 function closeDlg(panel) {
-  stopAllHaWebRtc("dlg:");
+  stopAllHaWebRtc("dlg:", panel);
   panel._s.devDid = "";
   if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
   panel._tsC = null;
@@ -4057,20 +4094,20 @@ export async function handleAction({ fn, el, ds, panel }) {
   const draft = lazyDraft(panel, "device");
   const renderDlg = () => (panel._renderDlg ? panel._renderDlg() : panel._render(1));
   const clearRtc = (eid) => {
-    if (eid) stopHaWebRtc(`dlg:${eid}`); else stopAllHaWebRtc("dlg:");
+    if (eid) stopHaWebRtc(`dlg:${eid}`, {}, panel); else stopAllHaWebRtc("dlg:", panel);
     draft.rtc_eid = ""; draft.rtc_state = ""; draft.rtc_err = "";
   };
   const actSpec = _ACT_SVC[fn];
   if (actSpec) return panel._hass.callService(actSpec[0], actSpec[1], { entity_id: ds.eid, ...actSpec[2](ds) });
   switch (fn) {
     case "tab": {
-      stopAllHaWebRtc("dlg:"); draft.rtc_eid = ""; panel._s.devTab = ds.tab || "control";
+      stopAllHaWebRtc("dlg:", panel); draft.rtc_eid = ""; panel._s.devTab = ds.tab || "control";
       const b = panel._dlg?.querySelector?.(".dlg-body"); if (b) b.scrollTop = 0;
       return renderDlg();
     }
     case "open_did":
       if (ds.did) {
-        stopAllHaWebRtc("dlg:"); panel._s.lazyDraft.device = {}; panel._s.devDid = ds.did; panel._s.devTab = "";
+        stopAllHaWebRtc("dlg:", panel); panel._s.lazyDraft.device = {}; panel._s.devDid = ds.did; panel._s.devTab = "";
         const b = panel._dlg?.querySelector?.(".dlg-body"); if (b) b.scrollTop = 0;
         const ts = panel._dlg?.querySelector?.(".dev-tabs"); if (ts) ts.scrollLeft = 0;
         return renderDlg();
@@ -4095,7 +4132,7 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "rtc_start": {
       const camEid = ds.eid || "";
       if (!camEid) return;
-      stopAllHaWebRtc("dlg:");
+      stopAllHaWebRtc("dlg:", panel);
       const openDid = panel._s?.devDid;
       draft._did = openDid; draft.rtc_eid = camEid; draft.rtc_state = "connecting"; draft.rtc_err = "";
       renderDlg();
@@ -4121,7 +4158,7 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "rtc_mute": {
       const camEid = ds.eid || draft.rtc_eid || "";
       draft.rtc_muted = !(draft.rtc_muted !== false);
-      setHaWebRtcMuted(`dlg:${camEid}`, draft.rtc_muted);
+      setHaWebRtcMuted(`dlg:${camEid}`, draft.rtc_muted, panel);
       if (el && panel._dlg?.contains?.(el) && el.lastChild?.nodeType === 3) {
         el.lastChild.nodeValue = draft.rtc_muted ? s.cam_unmute : s.cam_mute;
         panel._dlg._lastHtml = panel._dlg.innerHTML;
@@ -4461,7 +4498,7 @@ export async function handleAction({ fn, el, ds, panel }) {
             draft: _cloneLgDraft(draft),
           }
         : null;
-      stopAllHaWebRtc("dlg:");
+      stopAllHaWebRtc("dlg:", panel);
       if (!panel._s.lazyDraft) panel._s.lazyDraft = {};
       panel._s.lazyDraft.device = retCtx ? { _did: targetDid, lg_return: retCtx } : { _did: targetDid };
       panel._s.devCfg = 0;
@@ -4484,7 +4521,7 @@ export async function handleAction({ fn, el, ds, panel }) {
           return renderDlg();
         }
       }
-      stopAllHaWebRtc("dlg:");
+      stopAllHaWebRtc("dlg:", panel);
       if (!panel._s.lazyDraft) panel._s.lazyDraft = {};
       panel._s.lazyDraft.device = _cloneLgDraft(ret.draft);
       panel._s.devCfg = ret.devCfg ? 1 : 0;

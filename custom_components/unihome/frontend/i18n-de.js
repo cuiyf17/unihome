@@ -75,4 +75,5 @@ export default {
  ssh_plaintext: "Loopback-Klartext bevorzugen", ssh_probe: "Nur-Lese-Test", ssh_enable: "Speichern & aktivieren", ssh_clear: "Löschen",
  ssh_probe_ok: "Erreichbar", ch_ssh_tunnel: "SSH-Tunnel", ch_lan_direct: "LAN direkt", ch_mtls: "mTLS",
  cloud_oauth_paste: "Weiterleitungs-URL oder Code einfügen", cloud_oauth_submit: "OAuth abschließen", central_add_ip: "Hub-IP manuell (ohne SSH)",
+ type_alarm_control_panel: "Alarmanlage", type_number: "Zahl", type_select: "Auswahl",
 };

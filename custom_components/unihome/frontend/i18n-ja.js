@@ -75,4 +75,5 @@ export default {
  ssh_plaintext: "ループバック平文を優先", ssh_probe: "読取専用テスト", ssh_enable: "保存して有効化", ssh_clear: "クリア",
  ssh_probe_ok: "接続可能", ch_ssh_tunnel: "SSH トンネル", ch_lan_direct: "LAN 直結", ch_mtls: "mTLS",
  cloud_oauth_paste: "リダイレクト先URLまたはcodeを貼付", cloud_oauth_submit: "OAuth 完了", central_add_ip: "SSH なしでハブ IP を追加",
+ type_alarm_control_panel: "アラームパネル", type_number: "数値", type_select: "選択",
 };

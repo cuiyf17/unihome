@@ -12,7 +12,10 @@
       },
       "reauth_confirm": {
         "title": "Sign in to Xiaomi again",
-        "description": "The Xiaomi cloud rejected the saved login. Scan this code with the Mi Home app, confirm in the app, then press Submit. Local devices keep working meanwhile.\n\n![QR code]({qr})\n\nNo camera at hand? Open {url} on the phone that has Mi Home."
+        "description": "The Xiaomi cloud rejected the saved login. Scan this code with the Mi Home app, confirm in the app, then press Submit. Local devices keep working meanwhile.\n\n![QR code]({qr})\n\nNo camera at hand? Open {url} on the phone that has Mi Home.",
+        "data": {
+          "code_or_url": "Verification code or redirect URL"
+        }
       },
       "cloud_qr": {
         "title": "Sign in with Mi Home",
@@ -94,6 +97,10 @@
           "local_fast_intent": "Enable local <0.5ms fast-intent bypass"
         }
       }
+    },
+    "error": {
+      "invalid_port": "Enter a valid port number between 1 and 65535.",
+      "invalid_protocol": "Choose auto, gemini, or openai."
     }
   },
   "selector": {
@@ -459,12 +466,29 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "Router WAN Status"
+      }
+    },
     "conversation": {
       "smartcore_gemini": {
         "name": "SmartCore Gemini Home"
       }
     },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "Router External IP"
+      },
+      "router_wan_uptime": {
+        "name": "Router WAN Uptime"
+      },
+      "router_wan_bytes_received": {
+        "name": "Router WAN Downloaded"
+      },
+      "router_wan_bytes_sent": {
+        "name": "Router WAN Uploaded"
+      },
       "sgcc_balance": {
         "name": "Electricity Balance"
       },
