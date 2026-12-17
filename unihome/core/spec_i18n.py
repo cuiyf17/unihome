@@ -455,7 +455,7 @@ def localize(spec: DeviceSpec, descs: Iterable[Any], tr: Mapping[str, str],
                         name = prefix + el_tr
                     else:
                         name = f"{prefix} {el_tr}"
-        labels = _value_labels(spec, d, tr) if tr else {}
+        labels = _value_labels(spec, d, tr, lang=lang)
         if name == orig_name and not labels:
             out.append(d)
             continue
@@ -467,16 +467,53 @@ def localize(spec: DeviceSpec, descs: Iterable[Any], tr: Mapping[str, str],
     return out
 
 
-def _value_labels(spec: DeviceSpec, d: Any, tr: Mapping[str, str]) -> dict[Any, str]:
+_ZH_MODE_FALLBACK = {
+    "None": "自定义",
+    "Reading": "阅读",
+    "Lighting": "明亮",
+    "Leisure": "休闲",
+    "Night Light": "夜灯",
+    "Tv": "电视",
+    "Hospitality": "会客",
+    "Night": "夜灯",
+    "Computer": "电脑",
+}
+
+
+def _zh_mode_fallback(spec: DeviceSpec, ref: Any, lang: str) -> dict[Any, str]:
+    """Chinese labels for the `mode` value-list of light services (no cloud i18n needed)."""
+    if not str(lang or "").lower().startswith("zh"):
+        return {}
+    try:
+        svc = spec.service(int(ref.siid))
+        p = spec.prop(int(ref.siid), int(ref.piid))
+    except Exception:
+        return {}
+    if svc is None or p is None or not getattr(p, "value_list", None):
+        return {}
+    if str(getattr(p, "name", "") or "") != "mode" or "light" not in str(getattr(svc, "name", "") or ""):
+        return {}
+    out = {}
+    for item in p.value_list:
+        t = _ZH_MODE_FALLBACK.get(str(getattr(item, "description", "") or "").strip())
+        if t:
+            out[item.value] = t
+    return out
+
+
+def _value_labels(spec: DeviceSpec, d: Any, tr: Mapping[str, str], *, lang: str = "") -> dict[Any, str]:
     ref = (getattr(d, "props", None) or {}).get("value")
     if ref is None:
         return {}
     p = spec.prop(int(ref.siid), int(ref.piid))
     if p is None or not p.value_list:
         return {}
+    fb = _zh_mode_fallback(spec, ref, lang)
     out = {}
     for idx, item in enumerate(p.value_list):
-        t = tr.get(f"v:{p.siid}:{p.piid}:{idx}")
+        t = tr.get(f"v:{p.siid}:{p.piid}:{idx}") if tr else None
+        if not t and fb:
+            t = fb.get(item.value)
         if t:
             out[item.value] = t
     return out
