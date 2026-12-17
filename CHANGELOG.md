@@ -7,6 +7,22 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-17
+
+### Added
+
+- **SmartCore Tokio `io-hub`, `bridge_only` Mode & UI Rework**: Added Rust/Python Tokio `io-hub` (`rust/unihome_core/src/io_hub.rs`, `unihome/net/io_hub.py`), `bridge_only` entity offload mode, universal auto-takeover, reorganized settings tabs, and the device dialog race fix (`4b5d93a`).
+- **Xiaomi Body Composition Scale S400 (`11.1022`, `#116`)**: Added `unihome/core/scale_s400.py` decoder and wired it into `unihome/core/entities.py` and `unihome/core/hub.py`.
+- **Real HA Import Smoke & Packaging Manifest**: Added `tests/ha/test_real_ha_import_smoke.py` (verifying full-module imports and 0 `@final` overrides against Home Assistant `2026.12`), `MANIFEST.in`, and regression tests covering all three audit rounds.
+
+### Fixed & Improved
+
+- **Rust Kernel (`smarthome-core@b5c23ab26d7c`)**: Bumped `smarthome-core` dependencies to `b5c23ab26d7cb9e8658020efb19f2471640ffc02` (42 Round 3 fixes across `mesh-core`, `media-core`, `protocols-core`, `smartcore-gemini`, `smartcore-omni`, `smartcore-hap`, and `smartcore-matter`) and resolved Round 3 findings in `rust/unihome_core`.
+- **Three-Round Audit Remediation (402 Findings)**: Resolved security, stability, concurrency, protocol, CI/Docker, and packaging findings across Round 1 (230/231 fixed; only `R1[212]` frontend large-file split remains deferred, with `spec_url` HTTPS allowlist applied), Round 2 (63/63 fixed), and Round 3 (103 fixed, 5 already fixed).
+- **Sleepy Wi-Fi Cat-Eye Lock Polling (`#117`)**: Adjusted `cloud_http` polling for sleepy Wi-Fi devices such as `loock.cateye.v01` to `600` seconds in `custom_components/unihome/runtime.py`.
+- **Haier Dishwasher Toggle & Translations**: Updated frontend primary toggle selection (`unihome-panel.js`, `device-view.js`) and `unihome/platforms/haier/profiles.py` to prefer the controllable power `switch` over a read-only status `sensor`; updated `strings.json` and translations (including `reauth_confirm.data.code_or_url`).
+- **Home Assistant `2026.12` Compatibility**: Aligned `EntityRegistry` `aliases` to `list`, sync `@callback` `ConfigFlow.async_remove()`, `ConversationInput` required fields, `CameraWebRTCProvider` inheritance, and `hass is None` guards in `custom_components/unihome/sensor.py` (`UniHomeSensor` / `UniHomeLinkStat`).
+
 ## [0.6.4] - 2026-12-17
 
 ### Fixed
