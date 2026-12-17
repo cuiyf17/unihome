@@ -1281,21 +1281,28 @@ def _build_ensure_direct_sh(lan_port: int, token: str) -> str:
         'TP=$(cat "$PIDF" 2>/dev/null)\n'
         '[ -n "$TP" ] && kill -0 "$TP" 2>/dev/null || { echo TAP_NOT_READY; exit 2; }\n'
         '[ -f "$SLUA" ] && [ "$(cat "$SVERF" 2>/dev/null)" = "$SVER" ] || { echo STREAM_NOT_READY; exit 4; }\n'
+        'DIRECT_PIDS=""\n'
         'if [ -f "$DPIDF" ]; then\n'
         '  OLDD=$(cat "$DPIDF" 2>/dev/null)\n'
-        '  if [ -n "$OLDD" ]; then\n'
-        '    kill "$OLDD" 2>/dev/null || true\n'
-        "    w=0\n"
-        '    while [ $w -lt 10 ] && kill -0 "$OLDD" 2>/dev/null; do usleep 100000 2>/dev/null || sleep 1; w=$((w+1)); done\n'
-        '    kill -9 "$OLDD" 2>/dev/null || true\n'
-        "  fi\n"
-        '  rm -f "$DPIDF"\n'
+        '  [ -n "$OLDD" ] && DIRECT_PIDS="$OLDD "\n'
         "fi\n"
+        'PS_PIDS=$(ps w 2>/dev/null | awk -v p="--tcp $PORT " \'index($0, "lua /tmp/unihome_bt_stream.lua") > 0 && index($0, p) > 0 {print $1}\')\n'
+        'for OP in $DIRECT_PIDS$PS_PIDS; do\n'
+        '  case "$OP" in ""|*[!0-9]*) continue ;; esac\n'
+        '  [ "$OP" = "$$" ] || [ "$OP" = "${PPID:-0}" ] && continue\n'
+        '  if [ -r "/proc/$OP/cmdline" ] && ! tr \'\\0\' \' \' < "/proc/$OP/cmdline" 2>/dev/null | grep -q unihome_bt_stream; then continue; fi\n'
+        '  kill "$OP" 2>/dev/null || true\n'
+        "  w=0\n"
+        '  while [ $w -lt 10 ] && kill -0 "$OP" 2>/dev/null; do usleep 100000 2>/dev/null || sleep 1; w=$((w+1)); done\n'
+        '  kill -9 "$OP" 2>/dev/null || true\n'
+        "done\n"
+        'rm -f "$DPIDF"\n'
         'printf "%s\\n" "$TOK" > "$TOKF"\n'
         'chmod 600 "$TOKF" 2>/dev/null || true\n'
         'MP=$(pidof miio_bt 2>/dev/null | awk \'{print $1}\')\n'
-        '( trap \'\' HUP PIPE; echo $$ > "$DPIDF"; exec lua "$SLUA" --tcp "$PORT" "$TOKF" "$SOCK" "reused=1 pid=$TP miio_bt=${MP:-0}" </dev/null >"$DLOG" 2>&1 ) &\n'
-        "usleep 200000 2>/dev/null || sleep 1\n"
+        '( trap \'\' HUP PIPE; exec lua "$SLUA" --tcp "$PORT" "$TOKF" "$SOCK" "reused=1 pid=$TP miio_bt=${MP:-0}" </dev/null >"$DLOG" 2>&1 ) &\n'
+        'echo "$!" > "$DPIDF"\n'
+        "usleep 300000 2>/dev/null || sleep 1\n"
         'DP=$(cat "$DPIDF" 2>/dev/null)\n'
         'if [ -n "$DP" ] && kill -0 "$DP" 2>/dev/null; then\n'
         '  echo "DIRECT_READY port=$PORT"\n'
@@ -1354,18 +1361,24 @@ for dev in $RESTORE_TTYS/dev/ttyMSM1 /dev/ttyMSM0; do
     [ ! -e "$dev" ] && mv "${dev}.real" "$dev"
   fi
 done
+DIRECT_PIDS=""
 if [ -f /tmp/unihome_bt_direct.pid ]; then
   DP=$(cat /tmp/unihome_bt_direct.pid 2>/dev/null)
-  if [ -n "$DP" ]; then
-    kill "$DP" 2>/dev/null || true
-    w=0
-    while [ $w -lt 10 ] && kill -0 "$DP" 2>/dev/null; do
-      usleep 100000 2>/dev/null || sleep 1
-      w=$((w+1))
-    done
-    kill -9 "$DP" 2>/dev/null || true
-  fi
+  [ -n "$DP" ] && DIRECT_PIDS="$DP "
 fi
+PS_DPIDS=$(ps w 2>/dev/null | awk 'index($0, "lua /tmp/unihome_bt_stream.lua --tcp ") > 0 {print $1}')
+for DP in $DIRECT_PIDS$PS_DPIDS; do
+  case "$DP" in ""|*[!0-9]*) continue ;; esac
+  [ "$DP" = "$$" ] || [ "$DP" = "${PPID:-0}" ] && continue
+  if [ -r "/proc/$DP/cmdline" ] && ! tr '\0' ' ' < "/proc/$DP/cmdline" 2>/dev/null | grep -q unihome_bt_stream; then continue; fi
+  kill "$DP" 2>/dev/null || true
+  w=0
+  while [ $w -lt 10 ] && kill -0 "$DP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill -9 "$DP" 2>/dev/null || true
+done
 rm -f /tmp/unihome_bt_tap.sock /tmp/unihome_bt_tap.pid /tmp/unihome_bt_tap.sh.pid /tmp/unihome_bt_tap.ver /tmp/unihome_bt_tap.tty /tmp/unihome_bt_tap.lua /tmp/unihome_bt_tap_run.sh /tmp/unihome_bt_stream.lua /tmp/unihome_bt_stream.ver /tmp/unihome_bt_stream.lua.tmp /tmp/unihome_bt_tap.log /tmp/unihome_bt_direct.pid /tmp/unihome_bt_direct.tok /tmp/unihome_bt_direct.log
 /etc/init.d/miio_bt start >/dev/null 2>&1 || true
 sleep 1

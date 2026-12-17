@@ -597,6 +597,9 @@ def test_lan_direct_config_and_lua_structure() -> None:
     assert "DIRECT_READY" in direct_sh
     assert 'exec lua "$SLUA" --tcp "$PORT" "$TOKF"' in direct_sh
     assert 'lua "$SLUA" --tcp "$PORT" "$TOK"' not in direct_sh
+    assert 'echo "$!" > "$DPIDF"' in direct_sh
+    assert 'echo $$ > "$DPIDF"' not in direct_sh
+    assert "unihome_bt_stream" in direct_sh
 
     assert '--tcp' in rsp._ROUTER_STREAM_LUA
     assert "eq_const" in rsp._ROUTER_STREAM_LUA

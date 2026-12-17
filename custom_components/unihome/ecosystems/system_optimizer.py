@@ -578,17 +578,16 @@ def _build_guides(
             "title": "Slim Assist / Voice Pipeline (~27 MB)",
             "title_zh": "精简 Assist / 语音对话管线（可再省 ~27 MB）",
             "description": (
-                "assist_pipeline / conversation / hassil preload numpy, micro_vad_cpp, speex_noise_cpp, "
-                "and intent catalogs. On HA 2026.12+, bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) and "
-                "helpers/service.py _base_components() eagerly load assist_satellite, conversation, and ai_task "
-                "(while stream/core.py eagerly imports numpy), so removing configuration.yaml entries alone "
-                "will not unload the ~21+ MB voice stack."
+                "assist_pipeline / conversation / hassil preload micro_vad_cpp, speex_noise_cpp, "
+                "and intent catalogs (numpy is pulled separately by camera/img_util via turbojpeg). "
+                "On HA 2026.12+, bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) and helpers/service.py "
+                "_base_components() eagerly load assist_satellite, conversation, and ai_task, so removing "
+                "configuration.yaml entries alone will not unload the ~21+ MB voice stack."
             ),
             "description_zh": (
-                "assist_pipeline / conversation / hassil 会常驻加载 numpy、VAD 与意图词库。"
+                "assist_pipeline / conversation / hassil 会常驻加载 VAD 与意图词库（若启用摄像头，numpy 另由 camera/img_util 经 turbojpeg 引入）。"
                 "注意 HA 2026.12+ 的 bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) 与 helpers/service.py 的 "
-                "_base_components() 会无条件预加载语音平台（stream/core.py 也会顶层引入 numpy），"
-                "仅从 configuration.yaml 移除条目无法真正卸载这 ~21+ MB 语音栈。"
+                "_base_components() 会无条件预加载语音平台，仅从 configuration.yaml 移除条目无法真正卸载这 ~21+ MB 语音栈。"
             ),
             "applicable": True,
             "snippet": "# In configuration.yaml (replace default_config: and omit assist_pipeline:/conversation:)\n# HA 2026.12+: also exclude assist_satellite, conversation, ai_task, stt, tts, wake_word\n# from BASE_PLATFORMS in homeassistant/bootstrap.py and lazy-load helpers/service.py _base_components(), then restart HA.",
