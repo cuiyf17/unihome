@@ -579,17 +579,19 @@ def _build_guides(
             "title_zh": "精简 Assist / 语音对话管线（可再省 ~27 MB）",
             "description": (
                 "assist_pipeline / conversation / hassil preload numpy, micro_vad_cpp, speex_noise_cpp, "
-                "and intent catalogs. On HA 2026.12+, bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) "
-                "unconditionally loads assist_satellite, conversation, ai_task, stt, tts, and wake_word, "
-                "so removing configuration.yaml entries alone will not unload the ~21+ MB voice stack."
+                "and intent catalogs. On HA 2026.12+, bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) and "
+                "helpers/service.py _base_components() eagerly load assist_satellite, conversation, and ai_task "
+                "(while stream/core.py eagerly imports numpy), so removing configuration.yaml entries alone "
+                "will not unload the ~21+ MB voice stack."
             ),
             "description_zh": (
                 "assist_pipeline / conversation / hassil 会常驻加载 numpy、VAD 与意图词库。"
-                "注意 HA 2026.12+ 的 bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) 会无条件加载语音平台，"
-                "仅从 configuration.yaml 移除条目无法真正卸载这 ~21+ MB 语音栈（需同步在 bootstrap.py 中排除）。"
+                "注意 HA 2026.12+ 的 bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) 与 helpers/service.py 的 "
+                "_base_components() 会无条件预加载语音平台（stream/core.py 也会顶层引入 numpy），"
+                "仅从 configuration.yaml 移除条目无法真正卸载这 ~21+ MB 语音栈。"
             ),
             "applicable": True,
-            "snippet": "# In configuration.yaml (replace default_config: and omit assist_pipeline:/conversation:)\n# HA 2026.12+: also exclude assist_satellite, conversation, ai_task, stt, tts, wake_word\n# from BASE_PLATFORMS in homeassistant/bootstrap.py, then restart HA.",
+            "snippet": "# In configuration.yaml (replace default_config: and omit assist_pipeline:/conversation:)\n# HA 2026.12+: also exclude assist_satellite, conversation, ai_task, stt, tts, wake_word\n# from BASE_PLATFORMS in homeassistant/bootstrap.py and lazy-load helpers/service.py _base_components(), then restart HA.",
         })
 
     if "mcp_server" in active_domains or "mcp" in sys.modules:

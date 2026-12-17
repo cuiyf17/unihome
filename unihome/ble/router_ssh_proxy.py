@@ -562,8 +562,76 @@ pcall(p.close, uart)
 _ROUTER_STREAM_LUA = r'''
 local p = require("posix")
 local OUT_CAP = 65536
+local COALESCE_MS = 80
+local BATCH_BYTES = 1360
+local DEDUP_TTL_MS = 1200
+local DEDUP_URGENT_MS = 1000
+local DEDUP_MAX = 512
 local allow_macs = {}
 local filter_on = false
+local dedup = {}
+local dedup_n = 0
+
+local has_subsec = false
+local now_ms
+do
+  local ok_cg, s1 = pcall(p.clock_gettime, p.CLOCK_MONOTONIC)
+  if ok_cg and s1 ~= nil then
+    has_subsec = true
+    now_ms = function()
+      local a, b = p.clock_gettime(p.CLOCK_MONOTONIC)
+      if type(a) == "table" then
+        return (a.tv_sec or a.sec or 0) * 1000 + math.floor((a.tv_nsec or a.nsec or 0) / 1000000)
+      end
+      return (a or 0) * 1000 + math.floor((b or 0) / 1000000)
+    end
+  else
+    local ok_gt, g1 = pcall(p.gettimeofday)
+    if ok_gt and g1 ~= nil then
+      has_subsec = true
+      now_ms = function()
+        local a, b = p.gettimeofday()
+        if type(a) == "table" then
+          return (a.tv_sec or a.sec or 0) * 1000 + math.floor((a.tv_usec or a.usec or 0) / 1000)
+        end
+        return (a or 0) * 1000 + math.floor((b or 0) / 1000)
+      end
+    else
+      now_ms = function()
+        return os.time() * 1000
+      end
+    end
+  end
+end
+
+local function dedup_seen(key, ts, ttl)
+  if not key then return false end
+  local exp = dedup[key]
+  if exp and exp > ts and (exp - ts) <= 5000 then
+    return true
+  end
+  if exp == nil then
+    if dedup_n >= DEDUP_MAX then
+      local fresh = {}
+      local n = 0
+      for k, v in pairs(dedup) do
+        if v > ts and (v - ts) <= 5000 then
+          fresh[k] = v
+          n = n + 1
+        end
+      end
+      dedup = fresh
+      dedup_n = n
+      if dedup_n >= DEDUP_MAX then
+        dedup = {}
+        dedup_n = 0
+      end
+    end
+    dedup_n = dedup_n + 1
+  end
+  dedup[key] = ts + ttl
+  return false
+end
 
 local function eq_const(a, b)
   local la, lb = #a, #b
@@ -579,6 +647,8 @@ end
 
 local function set_mac_filter(csv)
   allow_macs = {}
+  dedup = {}
+  dedup_n = 0
   local count = 0
   if csv and #csv > 0 then
     for hex in csv:gmatch("([0-9A-Fa-f]+)") do
@@ -604,18 +674,25 @@ local function ad_has_mesh(buf, pos, ad_len)
   if stop >= pos + 2 and buf:byte(pos) == 2 and buf:byte(pos + 1) == 0x01 then
     pos = pos + 3
   end
+  local mesh = false
+  local urgent = false
   while pos <= stop do
     local ln = buf:byte(pos)
     pos = pos + 1
     if not ln or ln == 0 or pos + ln - 1 > stop then break end
     local ad_type = buf:byte(pos)
-    if (ad_type == 0x29 or ad_type == 0x2A or ad_type == 0x2B) and ln >= 2 then
-      return true
+    if (ad_type == 0x29 or ad_type == 0x2A) and ln >= 2 then
+      return true, true
+    elseif ad_type == 0x2B and ln >= 2 then
+      mesh = true
+      if buf:byte(pos + 1) == 0x00 then
+        urgent = true
+      end
     elseif ad_type == 0x16 and ln >= 3 then
       local lo, hi = buf:byte(pos + 1, pos + 2)
       local u16 = lo + hi * 256
       if u16 == 0x1827 or u16 == 0x1828 then
-        return true
+        mesh = true
       end
     elseif (ad_type == 0x02 or ad_type == 0x03) and ln >= 3 then
       local end_pos = pos + ln - 1
@@ -624,23 +701,27 @@ local function ad_has_mesh(buf, pos, ad_len)
         local lo, hi = buf:byte(idx, idx + 1)
         local u16 = lo + hi * 256
         if u16 == 0x1827 or u16 == 0x1828 then
-          return true
+          mesh = true
+          break
         end
         idx = idx + 2
       end
     end
     pos = pos + ln
   end
-  return false
+  return mesh, urgent
 end
 
 local function frame_matches_filter(frame, plen)
-  if not filter_on or plen == 0 then return true end
-  if plen < 2 then return false end
+  if plen == 0 then return true, true, nil end
+  if plen < 2 then return (not filter_on), false, nil end
   local end_f = 4 + plen
   local sub = frame:byte(5)
   local num = frame:byte(6)
-  if num == 0 then return false end
+  if num == 0 then return false, false, nil end
+  local matched = not filter_on
+  local urgent = false
+  local dkey = nil
   if sub == 0x02 then
     local off = 7
     for _ = 1, num do
@@ -649,12 +730,20 @@ local function frame_matches_filter(frame, plen)
       local nxt = off + 10 + dlen
       if nxt - 1 > end_f then break end
       local mac6 = frame:sub(off + 2, off + 7)
-      if allow_macs[mac6] or (dlen > 0 and ad_has_mesh(frame, off + 9, dlen)) then
-        return true
+      local m, u = false, false
+      if dlen > 0 then
+        m, u = ad_has_mesh(frame, off + 9, dlen)
+      end
+      if (not filter_on) or allow_macs[mac6] or m then
+        matched = true
+        if u then urgent = true end
+        if num == 1 then
+          dkey = frame:sub(off + 1, off + 8 + dlen)
+        end
       end
       off = nxt
     end
-    return false
+    return matched, urgent, dkey
   elseif sub == 0x0D then
     local off = 7
     for _ = 1, num do
@@ -663,17 +752,25 @@ local function frame_matches_filter(frame, plen)
       local nxt = off + 24 + dlen
       if nxt - 1 > end_f then break end
       local mac6 = frame:sub(off + 3, off + 8)
-      if allow_macs[mac6] or (dlen > 0 and ad_has_mesh(frame, off + 24, dlen)) then
-        return true
+      local m, u = false, false
+      if dlen > 0 then
+        m, u = ad_has_mesh(frame, off + 24, dlen)
+      end
+      if (not filter_on) or allow_macs[mac6] or m then
+        matched = true
+        if u then urgent = true end
+        if num == 1 then
+          dkey = frame:sub(off + 2, off + 8) .. frame:sub(off + 23, off + 23 + dlen)
+        end
       end
       off = nxt
     end
-    return false
+    return matched, urgent, dkey
   end
-  return false
+  return false, false, nil
 end
 
-local function parse_frames(st, chunk)
+local function parse_frames(st, chunk, ts)
   st.rx = st.rx .. chunk
   local out = st.out
   while #st.rx >= 4 do
@@ -695,7 +792,14 @@ local function parse_frames(st, chunk)
       if #st.rx < total then break end
       local frame = st.rx:sub(1, total)
       st.rx = st.rx:sub(total + 1)
-      if frame_matches_filter(frame, plen) then
+      local ok_f, urgent, dkey = frame_matches_filter(frame, plen)
+      if ok_f and not dedup_seen(dkey, ts, urgent and DEDUP_URGENT_MS or DEDUP_TTL_MS) then
+        if #st.active == 0 and out.len == 0 then
+          st.flush_at = ts + COALESCE_MS
+        end
+        if urgent then
+          st.urgent = true
+        end
         out.tail = out.tail + 1
         out.parts[out.tail] = frame
         out.len = out.len + total
@@ -737,7 +841,15 @@ local function serve_stream(in_fd, out_fd, cli, initial_in_buf)
   if out_fd ~= in_fd then
     p.fcntl(out_fd, p.F_SETFL, p.O_NONBLOCK)
   end
-  local st = {rx = "", active = "", out = {parts = {}, head = 1, tail = 0, len = 0}}
+  dedup = {}
+  dedup_n = 0
+  local st = {
+    rx = "",
+    active = "",
+    urgent = false,
+    flush_at = 0,
+    out = {parts = {}, head = 1, tail = 0, len = 0},
+  }
   local in_buf = consume_cmd_lines(initial_in_buf or "")
   local fds
   if in_fd == out_fd then
@@ -755,8 +867,21 @@ local function serve_stream(in_fd, out_fd, cli, initial_in_buf)
 
   local cli_closed = false
   while true do
-    fds[out_fd].events.OUT = (#st.active + st.out.len > 0)
-    local n = p.poll(fds, 1000)
+    local out = st.out
+    local pending = #st.active + out.len
+    local ts = now_ms()
+    local due = pending > 0 and (
+      #st.active > 0 or st.urgent or cli_closed or (not has_subsec)
+      or out.len >= BATCH_BYTES or ts >= st.flush_at or (st.flush_at - ts) > COALESCE_MS
+    )
+    fds[out_fd].events.OUT = due
+    local wait_ms = 1000
+    if pending > 0 and not due then
+      local rem = st.flush_at - ts
+      if rem < 1 then rem = 1 end
+      if rem < wait_ms then wait_ms = rem end
+    end
+    local n = p.poll(fds, wait_ms)
     if n and n > 0 then
       if out_fd ~= in_fd then
         local r1 = fds[out_fd].revents
@@ -797,50 +922,62 @@ local function serve_stream(in_fd, out_fd, cli, initial_in_buf)
           rx_chunks[#rx_chunks + 1] = chunk
         end
         if #rx_chunks > 0 then
-          parse_frames(st, table.concat(rx_chunks))
+          parse_frames(st, table.concat(rx_chunks), now_ms())
         end
         if eof then
           cli_closed = true
           fds[cli] = nil
           pcall(p.close, cli)
-          if (#st.active + st.out.len) == 0 then break end
+          if (#st.active + out.len) == 0 then break end
         end
       end
       if not cli_closed and rc and (rc.HUP or rc.ERR or rc.NVAL) then
         cli_closed = true
         fds[cli] = nil
         pcall(p.close, cli)
-        if (#st.active + st.out.len) == 0 then break end
+        if (#st.active + out.len) == 0 then break end
       end
-      local write_err = false
-      local out = st.out
-      while #st.active > 0 or out.head <= out.tail do
-        if #st.active == 0 then
-          st.active = out.parts[out.head]
-          out.parts[out.head] = nil
-          out.head = out.head + 1
-          out.len = out.len - #st.active
-          if out.head > out.tail then
+    end
+    local pending_now = #st.active + out.len
+    if pending_now > 0 then
+      local ts2 = now_ms()
+      local flush_now = (
+        #st.active > 0 or st.urgent or cli_closed or (not has_subsec)
+        or out.len >= BATCH_BYTES or ts2 >= st.flush_at or (st.flush_at - ts2) > COALESCE_MS
+      )
+      if flush_now then
+        st.urgent = false
+        local write_err = false
+        while #st.active > 0 or out.head <= out.tail do
+          if #st.active == 0 then
+            if out.head == out.tail then
+              st.active = out.parts[out.head]
+            else
+              st.active = table.concat(out.parts, "", out.head, out.tail)
+            end
+            out.parts = {}
             out.head = 1
             out.tail = 0
             out.len = 0
           end
-        end
-        local w, _e, eno = p.write(out_fd, st.active)
-        if w and w > 0 then
-          if w >= #st.active then
-            st.active = ""
+          local w, _e, eno = p.write(out_fd, st.active)
+          if w and w > 0 then
+            if w >= #st.active then
+              st.active = ""
+            else
+              st.active = st.active:sub(w + 1)
+            end
+          elseif eno == p.EAGAIN or eno == p.EINTR then
+            break
           else
-            st.active = st.active:sub(w + 1)
+            write_err = true
+            break
           end
-        elseif eno == p.EAGAIN or eno == p.EINTR then
-          break
-        else
-          write_err = true
-          break
         end
+        if write_err or (cli_closed and (#st.active + out.len) == 0) then break end
       end
-      if write_err or (cli_closed and (#st.active + st.out.len) == 0) then break end
+    elseif cli_closed then
+      break
     end
   end
   if not cli_closed then

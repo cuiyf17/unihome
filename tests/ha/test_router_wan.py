@@ -360,3 +360,73 @@ async def test_router_wan_coordinator_update_interval_scheduling(hass: Any) -> N
     unsub()
     await coord.async_shutdown()
     assert coord._unsub_refresh is None
+
+
+async def test_router_wan_skips_cfg_soap_when_byte_counters_disabled(
+    hass: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip WANCommonInterfaceConfig SOAP calls when both byte-counter sensors are disabled."""
+    import asyncio
+
+    if not hasattr(hass, "async_add_executor_job"):
+        hass.async_add_executor_job = asyncio.to_thread
+
+    seen_cfg_urls: list[str | None] = []
+
+    class _FakeCore:
+        @staticmethod
+        def upnp_igd_discover(timeout_ms: int = 1500, target_host: str | None = None) -> list[str]:
+            return ["http://192.168.31.1:5351/rootDesc.xml"]
+
+        @staticmethod
+        def upnp_igd_fetch_description(location_url: str, timeout_ms: int = 3000) -> dict[str, Any]:
+            return {
+                "friendly_name": "MiWiFi",
+                "manufacturer": "Xiaomi",
+                "model_name": "RD08",
+                "udn": "uuid:router-1",
+                "wan_conn_service_type": "urn:schemas-upnp-org:service:WANIPConnection:1",
+                "wan_conn_control_url": "http://192.168.31.1:5351/ctl/IPConn",
+                "wan_cfg_control_url": "http://192.168.31.1:5351/ctl/CmnIfCfg",
+            }
+
+        @staticmethod
+        def upnp_igd_poll_status(
+            wan_conn_control_url: str,
+            wan_conn_service_type: str,
+            wan_cfg_control_url: str | None = None,
+            timeout_ms: int = 3000,
+        ) -> dict[str, Any]:
+            seen_cfg_urls.append(wan_cfg_control_url)
+            return {"connected": True, "external_ip": "198.51.100.9"}
+
+        @staticmethod
+        def miwifi_fetch_init_info(host: str, timeout_ms: int = 2000) -> str:
+            return "{}"
+
+    monkeypatch.setattr(
+        "custom_components.unihome.ecosystems.router_wan.get_native_core",
+        lambda: _FakeCore,
+    )
+
+    ereg = er.async_get(hass)
+    uh_entry = _make_entry(
+        options={"router_wan": {"host": "192.168.31.1", "location": "http://192.168.31.1:5351/rootDesc.xml"}}
+    )
+    e_rx = ereg.async_get_or_create("sensor", DOMAIN, "router_wan_192.168.31.1_bytes_received", config_entry=uh_entry)
+    e_tx = ereg.async_get_or_create("sensor", DOMAIN, "router_wan_192.168.31.1_bytes_sent", config_entry=uh_entry)
+    e_rx.disabled_by = "integration"
+    e_tx.disabled_by = "integration"
+
+    coord = RouterWanCoordinator(hass, uh_entry)
+    assert coord._location_url == "http://192.168.31.1:5351/rootDesc.xml"
+    assert coord._wants_wan_cfg() is False
+    await coord._async_update_data()
+    assert seen_cfg_urls[-1] is None
+
+    e_rx.disabled_by = None
+    assert coord._wants_wan_cfg() is True
+    await coord._async_update_data()
+    assert seen_cfg_urls[-1] == "http://192.168.31.1:5351/ctl/CmnIfCfg"
+

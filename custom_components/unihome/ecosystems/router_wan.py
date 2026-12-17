@@ -107,7 +107,7 @@ def _default_location_url(entry: ConfigEntry, host: str) -> str:
     opts = getattr(entry, "options", None) or {}
     rw = opts.get("router_wan")
     if isinstance(rw, Mapping):
-        loc = str(rw.get("location_url") or "").strip()
+        loc = str(rw.get("location_url") or rw.get("location") or "").strip()
         if loc:
             return loc
     if host:
@@ -298,12 +298,40 @@ class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._mac and meta.get("mac"):
             self._mac = meta["mac"]
 
+    def _wants_wan_cfg(self) -> bool:
+        """Skip extra UPnP WANCommonInterfaceConfig SOAP calls when all byte counters are disabled."""
+        reg_fn = getattr(er, "async_get", None)
+        if not callable(reg_fn):
+            return True
+        try:
+            ent_reg = reg_fn(self.hass)
+            get_eid = getattr(ent_reg, "async_get_entity_id", None)
+            get_entry = getattr(ent_reg, "async_get", None)
+            if not (callable(get_eid) and callable(get_entry)):
+                return True
+            found = 0
+            enabled = 0
+            for key in ("bytes_received", "bytes_sent"):
+                eid = get_eid("sensor", DOMAIN, f"router_wan_{self.device_key}_{key}")
+                if not eid:
+                    continue
+                ent = get_entry(eid)
+                if ent is None:
+                    continue
+                found += 1
+                if getattr(ent, "disabled_by", None) is None:
+                    enabled += 1
+            return True if found == 0 else enabled > 0
+        except Exception:
+            return True
+
     async def _poll_with_description(self, core: Any, desc: Mapping[str, Any]) -> dict[str, Any]:
+        wan_cfg_url = desc.get("wan_cfg_control_url") if self._wants_wan_cfg() else None
         status = await self.hass.async_add_executor_job(
             core.upnp_igd_poll_status,
             desc["wan_conn_control_url"],
             desc["wan_conn_service_type"],
-            desc.get("wan_cfg_control_url"),
+            wan_cfg_url,
             _POLL_TIMEOUT_MS,
         )
         return dict(status)

@@ -670,3 +670,17 @@ async def test_lan_direct_auto_fallbacks_to_ssh_on_connect_failure(
     await cli.stop(restore_router=False)
 
 
+def test_router_stream_lua_batching_and_dedup_invariants() -> None:
+    """Verify Lua 5.1 stream batching/dedup script order and safe syntax invariants."""
+    from unihome.ble import router_ssh_proxy as rsp
+
+    lua = rsp._ROUTER_STREAM_LUA
+    for token in ("COALESCE_MS", "BATCH_BYTES", "dedup_seen", "table.concat", "now_ms", "CLOCK_MONOTONIC", "gettimeofday"):
+        assert token in lua
+    assert lua.index("local dedup = {}") < lua.index("local function set_mac_filter")
+    assert " ~ " not in lua
+    assert "goto " not in lua
+    assert "table.unpack" not in lua
+
+
+
