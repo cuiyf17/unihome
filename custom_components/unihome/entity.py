@@ -822,6 +822,13 @@ class UniHomeEntity(Entity):
             return []
         lst = self.rt.value_list(self.did, *ref)
         if lst:
+            labels = self.desc_opts.get("value_labels")
+            if isinstance(labels, Mapping):
+                out = []
+                for v, d in lst:
+                    t = labels.get(v)
+                    out.append((v, str(t) if t else str(d)))
+                return out
             return lst
         vals = self.desc_opts.get("values")
         if role == "value" and isinstance(vals, Mapping):
