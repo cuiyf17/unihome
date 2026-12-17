@@ -25,6 +25,25 @@ from ._platform_helpers import (
 from .entity import UniHomeEntity
 
 
+_ZH_MODE_LABELS = {
+    "None": "自定义",
+    "Reading": "阅读",
+    "Lighting": "明亮",
+    "Leisure": "休闲",
+    "Night Light": "夜灯",
+    "Tv": "电视",
+    "Hospitality": "会客",
+    "Night": "夜灯",
+    "Computer": "电脑",
+}
+
+
+def _zh_mode_label(label: Any) -> Any:
+    if not isinstance(label, str):
+        return label
+    return _ZH_MODE_LABELS.get(label.strip(), label)
+
+
 def to_ha_brightness(v: Any, lo: float, hi: float) -> int | None:
     fv = safe_float(v)
     if fv is None:
@@ -90,7 +109,13 @@ class UniHomeLight(UniHomeEntity, LightEntity):
         "_last_mode",
     )
 
-    effect = role_describe_prop("mode")
+    @property
+    def effect(self) -> str | None:
+        v = self.pv("mode")
+        if v is None:
+            return None
+        d = self.describe("mode", v)
+        return _zh_mode_label(d) if isinstance(d, str) else d
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
@@ -139,7 +164,7 @@ class UniHomeLight(UniHomeEntity, LightEntity):
         self._attr_supported_color_modes = modes
         self._last_mode = ColorMode.COLOR_TEMP if ColorMode.COLOR_TEMP in modes else next(iter(modes))
         feat = LightEntityFeature(0)
-        effects = self.vlist_descriptions("mode") if self.has("mode") else []
+        effects = [_zh_mode_label(e) for e in self.vlist_descriptions("mode")] if self.has("mode") else []
         if effects:
             self._attr_effect_list = effects
             feat |= LightEntityFeature.EFFECT
@@ -247,7 +272,15 @@ class UniHomeLight(UniHomeEntity, LightEntity):
             values["color"] = rgb_to_int(kwargs[ATTR_RGB_COLOR])
             self._last_mode = ColorMode.RGB
         if ATTR_EFFECT in kwargs and self.has("mode"):
-            values["mode"] = self.lookup("mode", kwargs[ATTR_EFFECT])
+            eff = kwargs[ATTR_EFFECT]
+            v = None
+            for value, desc in self.vlist("mode"):
+                if desc == eff or _zh_mode_label(desc) == eff:
+                    v = value
+                    break
+            if v is None:
+                raise ValueError(f"{eff!r} is not a valid option")
+            values["mode"] = v
         if not values:
             values["on"] = True
         await self.async_set_roles(values)
