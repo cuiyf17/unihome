@@ -65,8 +65,11 @@ def _orjson_bytes(obj: Any, kw: dict[str, Any]) -> bytes | None:
                 return None
     opt = _orjson.OPT_SORT_KEYS if kw.get("sort_keys") is True else 0
     require_ascii = kw.get("ensure_ascii", True) is not False
-    if kw.get("allow_nan") is False:
-        _check_finite(obj)
+    if "allow_nan" in kw:
+        if kw["allow_nan"] is False:
+            _check_finite(obj)
+        else:
+            return None
     default_fn = kw.get("default")
     if default_fn is not None and not callable(default_fn):
         return None

@@ -21,12 +21,12 @@ S400_HEART_RATE_PIID = 32
 S400_IMPEDANCE_HIGH_PIID = 33
 S400_IMPEDANCE_LOW_PIID = 34
 
-# (piid, name, unit, device_class, state_class)
-S400_SENSOR_DEFS: tuple[tuple[int, str, str, str | None, str], ...] = (
-    (S400_WEIGHT_PIID, "Weight", "kg", "weight", "measurement"),
-    (S400_HEART_RATE_PIID, "Heart Rate", "bpm", None, "measurement"),
-    (S400_IMPEDANCE_HIGH_PIID, "Impedance High", "Ω", None, "measurement"),
-    (S400_IMPEDANCE_LOW_PIID, "Impedance Low", "Ω", None, "measurement"),
+# (piid, name, unit, device_class, state_class, precision)
+S400_SENSOR_DEFS: tuple[tuple[int, str, str, str | None, str, int], ...] = (
+    (S400_WEIGHT_PIID, "Weight", "kg", "weight", "measurement", 1),
+    (S400_HEART_RATE_PIID, "Heart Rate", "bpm", None, "measurement", 0),
+    (S400_IMPEDANCE_HIGH_PIID, "Impedance High", "Ω", None, "measurement", 1),
+    (S400_IMPEDANCE_LOW_PIID, "Impedance Low", "Ω", None, "measurement", 1),
 )
 
 

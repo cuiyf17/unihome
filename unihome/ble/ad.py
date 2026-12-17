@@ -267,10 +267,12 @@ def uuid_to_u16(text: Any) -> int | None:
     if hit is not None:
         return hit
     try:
-        if len(t) == 4:
+        if len(t) == 4 and all(c in "0123456789abcdefABCDEF" for c in t):
             return int(t, 16)
         if len(t) == 36 and t.startswith("0000") and t.endswith("-0000-1000-8000-00805f9b34fb"):
-            return int(t[4:8], 16)
+            h = t[4:8]
+            if all(c in "0123456789abcdefABCDEF" for c in h):
+                return int(h, 16)
     except ValueError:
         return None
     return None

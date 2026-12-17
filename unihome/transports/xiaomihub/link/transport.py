@@ -79,6 +79,7 @@ class LinkedXiaomiHubTransport(Transport):
         self._excluded: set[str] = set()
         self._excluded_nids: set[str] = set()
         self._cache: dict[tuple[str, int, int], tuple[Any, float]] = {}
+        self._virtual_cache_keys: set[tuple[str, int, int]] = set()
         self._bridge_online: bool | None = None
         self._online: dict[str, bool] = {}   # availability as last published on the outer bus
         self._grace: asyncio.TimerHandle | None = None
@@ -159,10 +160,10 @@ class LinkedXiaomiHubTransport(Transport):
                         await self._link_ready.wait()
             if not self._link_ready.is_set():
                 # MQTT first sweep is bounded by the fallback; a link that comes up meanwhile wins
-                self._spawn_fallback()
+                fb_task = self._spawn_fallback()
                 waiter = asyncio.ensure_future(self._link_ready.wait())
                 try:
-                    await asyncio.wait({self._fb_task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait({fb_task, waiter}, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     waiter.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -341,6 +342,8 @@ class LinkedXiaomiHubTransport(Transport):
             if not self._is_excluded(did):
                 self._publish_avail(did, self._link_online(info))
         for (did, siid, piid), (val, ts) in list(self._cache.items()):
+            if siid == 0:
+                continue
             if not self._is_excluded(did):
                 self._publish_link_prop(did, siid, piid, val, ts)
         self._retire_missing()
@@ -380,9 +383,12 @@ class LinkedXiaomiHubTransport(Transport):
                 self._publish_avail(did, False)
 
     # ---- fallback management ------------------------------------------
-    def _spawn_fallback(self) -> None:
-        if self._fb_task is None or self._fb_task.done():
-            self._fb_task = asyncio.create_task(self._ensure_fallback(), name="xhub-fallback")
+    def _spawn_fallback(self) -> asyncio.Task[None]:
+        task = self._fb_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._ensure_fallback(), name="xhub-fallback")
+            self._fb_task = task
+        return task
 
     async def _ensure_fallback(self) -> None:
         async with self._fb_lock:
@@ -520,6 +526,7 @@ class LinkedXiaomiHubTransport(Transport):
         if len(self._cache) > 65536:
             for old_k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][1])[:32768]:
                 self._cache.pop(old_k, None)
+                self._virtual_cache_keys.discard(old_k)
 
     def _apply_snapshot(self, snap: Any) -> None:
         if not isinstance(snap, dict):
@@ -535,6 +542,16 @@ class LinkedXiaomiHubTransport(Transport):
             if isinstance(rec, (list, tuple)) and len(rec) >= 4:
                 did = self._did_by_ref.get(rec[0]) if isinstance(rec[0], int) else None
                 if did and isinstance(rec[1], int) and isinstance(rec[2], int):
+                    if rec[1] == 0:
+                        if 0 < rec[2] <= 0xFFFF:
+                            readings = self._decode_siid0(did, rec[2], rec[3])
+                            if readings:
+                                for r in readings:
+                                    if r.kind == "prop":
+                                        ps, pp = r.spec_id
+                                        self._virtual_cache_keys.add((did, ps, pp))
+                                        self._cache_set(did, ps, pp, r.value, now)
+                        continue
                     self._cache_set(did, rec[1], rec[2], rec[3], now)
 
     def _on_push(self, ftype: int, body: Any) -> None:
@@ -557,7 +574,8 @@ class LinkedXiaomiHubTransport(Transport):
                 did = self._did(rec[0])
                 if did is None or self._is_excluded(did):
                     continue
-                self._cache_set(did, rec[1], rec[2], rec[3], now)
+                if rec[1] != 0:
+                    self._cache_set(did, rec[1], rec[2], rec[3], now)
                 self._publish_link_prop(did, rec[1], rec[2], rec[3], now)
             self.health.last_ok = now
         elif ftype == C.EVENT and isinstance(body, list) and len(body) >= 3:
@@ -593,63 +611,82 @@ class LinkedXiaomiHubTransport(Transport):
                     self._publish_avail(did, self._link_online(info))
             self._retire_missing()
 
+    def _decode_siid0(self, did: str, piid: int, val: Any) -> list[Any] | None:
+        raw: bytes | None = None
+        if isinstance(val, (bytes, bytearray)):
+            raw = bytes(val)
+        elif isinstance(val, str):
+            s = val.strip()
+            if len(s) >= 2 and len(s) % 2 == 0:
+                try:
+                    raw = bytes.fromhex(s)
+                except ValueError:
+                    raw = None
+        if not raw:
+            return None
+        try:
+            from unihome.ble.catalog import decode_convs, resolve_ble_convs
+            from unihome.ble.objects import decode_object
+
+            dev = self._devs.get(did)
+            model = dev.model if dev is not None else ""
+            extra = dev.extra if (dev is not None and isinstance(dev.extra, dict)) else None
+            raw_pdid = extra.get("pdid") if extra is not None else None
+            pdid = (
+                int(raw_pdid)
+                if isinstance(raw_pdid, int) and not isinstance(raw_pdid, bool) and raw_pdid > 0
+                else None
+            )
+            convs = resolve_ble_convs(model, pdid, piid) if (model or pdid) else ()
+            readings = decode_convs(convs, raw) if convs else []
+            if not readings:
+                readings = decode_object(piid, raw, model=model)
+            return readings or None
+        except Exception:
+            _LOG.debug("link siid=0 EID decode failed for %s eid=0x%04x", did, piid, exc_info=True)
+            return None
+
     def _publish_link_prop(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
         if siid == 0 and 0 < piid <= 0xFFFF:
-            raw: bytes | None = None
-            if isinstance(val, (bytes, bytearray)):
-                raw = bytes(val)
-            elif isinstance(val, str):
-                s = val.strip()
-                if len(s) >= 2 and len(s) % 2 == 0:
-                    try:
-                        raw = bytes.fromhex(s)
-                    except ValueError:
-                        raw = None
-            if raw:
+            readings = self._decode_siid0(did, piid, val)
+            if readings:
                 try:
                     from unihome.ble.adapter import BLE_VIRTUAL_ORIGIN
-                    from unihome.ble.catalog import decode_convs, resolve_ble_convs
-                    from unihome.ble.objects import decode_object, event_args
+                    from unihome.ble.objects import event_args
 
-                    dev = self._devs.get(did)
-                    model = dev.model if dev is not None else ""
-                    extra = dev.extra if (dev is not None and isinstance(dev.extra, dict)) else None
-                    raw_pdid = extra.get("pdid") if extra is not None else None
-                    pdid = (
-                        int(raw_pdid)
-                        if isinstance(raw_pdid, int) and not isinstance(raw_pdid, bool) and raw_pdid > 0
-                        else None
-                    )
-                    convs = resolve_ble_convs(model, pdid, piid) if (model or pdid) else ()
-                    readings = decode_convs(convs, raw) if convs else []
-                    if not readings:
-                        readings = decode_object(piid, raw, model=model)
-                    if readings:
-                        for r in readings:
-                            if r.kind == "prop":
-                                ps, pp = r.spec_id
-                                self._cache_set(did, ps, pp, r.value, now)
-                                self.bus.publish(
-                                    busmod.PROP,
-                                    PropValue(
-                                        PropKey(did, ps, pp),
-                                        r.value,
-                                        0,
-                                        now,
-                                        self.kind,
-                                        origin=BLE_VIRTUAL_ORIGIN,
-                                    ),
-                                )
-                            else:
-                                es, ee = r.spec_id
-                                self.bus.publish(
-                                    busmod.EVENT,
-                                    Event(did, es, ee, event_args(r.value, r.key), now, self.kind),
-                                )
-                        return
+                    for r in readings:
+                        if r.kind == "prop":
+                            ps, pp = r.spec_id
+                            self._cache_set(did, ps, pp, r.value, now)
+                            self.bus.publish(
+                                busmod.PROP,
+                                PropValue(
+                                    PropKey(did, ps, pp),
+                                    r.value,
+                                    0,
+                                    now,
+                                    self.kind,
+                                    origin=BLE_VIRTUAL_ORIGIN,
+                                ),
+                            )
+                        else:
+                            es, ee = r.spec_id
+                            self.bus.publish(
+                                busmod.EVENT,
+                                Event(did, es, ee, event_args(r.value, r.key), now, self.kind),
+                            )
+                    return
                 except Exception:
                     _LOG.debug("link siid=0 EID decode failed for %s eid=0x%04x", did, piid, exc_info=True)
-        self.bus.publish(busmod.PROP, PropValue(PropKey(did, siid, piid), val, 0, now, self.kind))
+        if (did, siid, piid) in self._virtual_cache_keys:
+            from unihome.ble.adapter import BLE_VIRTUAL_ORIGIN
+
+            self.bus.publish(
+                busmod.PROP,
+                PropValue(PropKey(did, siid, piid), val, 0, now, self.kind, origin=BLE_VIRTUAL_ORIGIN),
+            )
+        else:
+            self.bus.publish(busmod.PROP, PropValue(PropKey(did, siid, piid), val, 0, now, self.kind))
 
     def _did(self, ref: Any) -> str | None:
         if is_strict_int(ref):

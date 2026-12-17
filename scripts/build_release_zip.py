@@ -1299,7 +1299,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--native",
         default="all",
-        help="native binaries to include: 'all', 'none', or comma-separated arch tags",
+        help=(
+            "native binaries to include: 'all', 'none' (unbundled zip requiring "
+            "UNIHOME_NATIVE_DIR or a preinstalled unihome-core wheel, unlike "
+            "--slim-universal with --wheel-req), or comma-separated arch tags"
+        ),
     )
     ap.add_argument(
         "--split-dir",

@@ -217,8 +217,10 @@ async def async_fetch_cloud_profiles(
                 if enc_resp.status != 200:
                     continue
                 enc_doc = await _read_json_mapping(enc_resp, "encryption-information")
-            tls_info = enc_doc.get("tls") if isinstance(enc_doc.get("tls"), Mapping) else {}
-            aes_info = enc_doc.get("aes") if isinstance(enc_doc.get("aes"), Mapping) else {}
+            tls_raw = enc_doc.get("tls")
+            aes_raw = enc_doc.get("aes")
+            tls_info: Mapping[str, Any] = tls_raw if isinstance(tls_raw, Mapping) else {}
+            aes_info: Mapping[str, Any] = aes_raw if isinstance(aes_raw, Mapping) else {}
             key = str(tls_info.get("key") or aes_info.get("key") or "").strip()
             iv = str(aes_info.get("iv") or "").strip() if not tls_info.get("key") else ""
             if not key:

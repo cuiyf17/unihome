@@ -20,7 +20,7 @@ from unihome.net.engine import spawn_bg_task
 from unihome.platforms._lan_common import norm_mac_compact
 from unihome.transports.base import NotSupported, Transport, TransportError
 
-from .cloud import HaierCloudWsSession
+from .cloud import HaierCloudWsSession, HaierCredentials
 from .profiles import (
     HaierAttrSpec,
     HaierProfile,
@@ -501,6 +501,7 @@ class HaierLanTransport(Transport):
         key_refresher: Callable[[str], Any] | None = None,
         cloud_bridge: Callable[[], Any] | None = None,
         persist: Callable[[str, Any], Any] | None = None,
+        on_creds_updated: Callable[[HaierCredentials], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(bus)
@@ -510,6 +511,7 @@ class HaierLanTransport(Transport):
         self._key_refresher = key_refresher
         self._cloud_bridge = cloud_bridge
         self._persist = persist
+        self._on_creds_updated = on_creds_updated
         self._cloud_ws: HaierCloudWsSession | None = None
         self._cloud_online: dict[str, bool] = {}
         self._lock_enforce_at: dict[str, float] = {}
@@ -1042,6 +1044,7 @@ class HaierLanTransport(Transport):
                     on_attrs=self._on_cloud_attrs,
                     on_schema=self._on_cloud_schema,
                     on_online=self._on_cloud_online,
+                    on_creds_updated=self._on_creds_updated,
                 )
                 self._cloud_ws.start()
         self.health.state = "connecting" if has_sessions else ("connected" if self._devs else "idle")

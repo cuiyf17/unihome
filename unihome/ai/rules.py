@@ -658,6 +658,8 @@ class RuleEngine:
                                 self._wrote[k] = prev
         finally:
             self._running.discard(rid)
+        if res is None:
+            return {"ran": False, "why": "execution failed"}
         return {"ran": True, **res.to_dict()}
 
     def _fight(self, rid: str, steps: list, now: float) -> str:

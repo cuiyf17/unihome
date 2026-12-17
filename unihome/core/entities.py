@@ -1734,7 +1734,7 @@ def _append_s400_entities(model: str, ents: list[EntityDesc]) -> list[EntityDesc
     existing_keys = {e.key for e in ents}
     existing_refs = {(r.siid, r.piid) for e in ents for r in e.props.values()}
     has_primary = any(e.primary for e in ents)
-    for piid, name, unit, dc, sc in S400_SENSOR_DEFS:
+    for piid, name, unit, dc, sc, prec in S400_SENSOR_DEFS:
         key = f"sensor_{S400_VIRTUAL_SIID}_{piid}"
         ref = (S400_VIRTUAL_SIID, piid)
         if key in existing_keys or ref in existing_refs:
@@ -1750,7 +1750,7 @@ def _append_s400_entities(model: str, ents: list[EntityDesc]) -> list[EntityDesc
             props={"value": PropRef(S400_VIRTUAL_SIID, piid)},
             device_class=dc,
             unit=unit,
-            options={"state_class": sc},
+            options={"state_class": sc, "precision": prec},
             primary=is_primary,
         ))
     return ents

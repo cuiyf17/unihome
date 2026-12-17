@@ -1305,7 +1305,10 @@ class CentralMipsTransport(Transport):
             if countable_errs:
                 first_msg = str(countable_errs[0])
                 self._record_error(f"{P.M_GET} timeout" if "timed out" in first_msg else first_msg)
-            raise TransportError(f"get_props failed: {results[0]}") from results[0]
+            first_err = results[0]
+            if isinstance(first_err, BaseException):
+                raise TransportError(f"get_props failed: {first_err}") from first_err
+            raise TransportError(f"get_props failed: {first_err}")
         out = [
             r if isinstance(r, PropValue)
             else PropValue(key=k, value=None, code=CODE_TIMEOUT, source=self.kind)

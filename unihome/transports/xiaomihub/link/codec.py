@@ -98,6 +98,8 @@ def dec_uvarint(
             raise CodecError("truncated varint")
         b = buf[pos]
         pos += 1
+        if shift == 63 and b > 1:
+            raise CodecError("varint overflow")
         n |= (b & 0x7F) << shift
         if not b & 0x80:
             return n, pos

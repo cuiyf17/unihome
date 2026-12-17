@@ -87,6 +87,9 @@ class AsyncIoHub:
         self._tracked_providers: dict[tuple[str, int], TrackedProvider] = {}
         self._last_tracked_macs: frozenset[int] | None = None
         self._last_allow_untracked: bool | None = None
+        self._last_allow_discovery_ads: bool | None = False
+        if _allow_discovery_ads:
+            self.set_allow_discovery_ads(True)
         if self._wakeup_fd is not None and self._wakeup_fd >= 0:
             loop.add_reader(self._wakeup_fd, self._on_wakeup)
 
@@ -334,6 +337,17 @@ class AsyncIoHub:
         with contextlib.suppress(Exception):
             self._native.set_tracked_macs(merged)
 
+    def set_allow_discovery_ads(self, allow: bool) -> None:
+        """Allow or drop untracked BLE discovery ads (BTHome, MiBeacon, SwitchBot)."""
+        if self._closed:
+            return
+        flag = bool(allow)
+        if flag == getattr(self, "_last_allow_discovery_ads", None):
+            return
+        self._last_allow_discovery_ads = flag
+        with contextlib.suppress(Exception):
+            self._native.set_allow_discovery_ads(flag)
+
     def metrics(self) -> dict[str, int]:
         if self._closed:
             return {}
@@ -357,6 +371,7 @@ class AsyncIoHub:
         self._tracked_providers.clear()
         self._last_tracked_macs = None
         self._last_allow_untracked = None
+        self._last_allow_discovery_ads = None
         if shutdown_native:
             with contextlib.suppress(Exception):
                 self._native.shutdown()
@@ -364,6 +379,16 @@ class AsyncIoHub:
 
 _bound_switchboard: Any = None
 _singleton: AsyncIoHub | None = None
+_allow_discovery_ads: bool = False
+
+
+def set_allow_discovery_ads(allow: bool) -> None:
+    """Configure whether untracked BLE discovery ads pass ``SmartCoreIoHub`` filtering."""
+    global _allow_discovery_ads
+    _allow_discovery_ads = bool(allow)
+    cur = _singleton
+    if cur is not None and not cur._closed:
+        cur.set_allow_discovery_ads(_allow_discovery_ads)
 
 
 def bind_switchboard(switchboard: Any | None) -> None:
@@ -407,7 +432,8 @@ def get_io_hub() -> AsyncIoHub | None:
 
 async def async_close_io_hub(*, switchboard: Any = None) -> None:
     """Shut down and discard the singleton ``AsyncIoHub`` cleanly."""
-    global _singleton
+    global _singleton, _allow_discovery_ads
+    _allow_discovery_ads = False
     if switchboard is not None:
         unbind_switchboard(switchboard)
     hub, _singleton = _singleton, None

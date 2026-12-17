@@ -908,6 +908,13 @@ def profile_from_digital_model(
                 )
         elif vtype == "TIME" and writable:
             attrs.append(HaierAttrSpec(key, desc, "time", writable=True, cloud_key=ckey))
+        elif vtype == "BOOLEAN":
+            if not readable and not writable:
+                known_cloud.add(ckey)
+                known_keys.add(key)
+                continue
+            plat = "switch" if writable else "binary_sensor"
+            attrs.append(HaierAttrSpec(key, desc, plat, writable=writable, cloud_key=ckey))
         known_cloud.add(ckey)
         known_keys.add(key)
 
@@ -963,6 +970,15 @@ def profile_descriptors(model: str) -> list[dict[str, Any]]:
         for a in prof.attrs
     ]
 
+
+_POWER_MIOT_KEYS: frozenset[str] = frozenset({
+    "power",
+    "on",
+    "on_off",
+    "on_off_status",
+    "power_status",
+    "power_switch",
+})
 
 _MIOT_PROP_MAP: dict[str, tuple[str, str]] = {
     "power": ("on", "00000006"),
@@ -1045,6 +1061,8 @@ def profile_spec_doc(model_or_profile: str | HaierProfile) -> dict[str, Any]:
     props: list[dict[str, Any]] = []
     for idx, attr in enumerate(prof.attrs):
         if attr.key == "scour_target_temp" and has_primary_target:
+            prop_name, prop_code = attr.key.replace("_", "-"), f"{0x00001000 + idx:08X}"
+        elif attr.key in _POWER_MIOT_KEYS and attr.platform != "switch":
             prop_name, prop_code = attr.key.replace("_", "-"), f"{0x00001000 + idx:08X}"
         else:
             prop_name, prop_code = _MIOT_PROP_MAP.get(

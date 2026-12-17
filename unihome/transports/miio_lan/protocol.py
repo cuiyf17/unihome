@@ -81,14 +81,16 @@ def build_hello_reply(did: int, stamp: int) -> bytes:
     return header16(did, stamp) + _FF16
 
 
-def token_bytes(token: str | bytes) -> bytes:
-    if isinstance(token, (bytes, bytearray)):
+def token_bytes(token: str | bytes | bytearray | memoryview) -> bytes:
+    if isinstance(token, (bytes, bytearray, memoryview)):
         raw = bytes(token)
-    else:
+    elif isinstance(token, str):
         try:
             raw = bytes.fromhex(token.strip())
         except ValueError:
             raise ValueError("miio token is not hex") from None
+    else:
+        raise ValueError("miio token must be hex string or 16 bytes")
     if len(raw) != 16:
         raise ValueError("miio token must be 16 bytes")
     return raw
