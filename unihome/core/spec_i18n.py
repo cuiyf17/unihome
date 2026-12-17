@@ -473,6 +473,8 @@ _ZH_MODE_FALLBACK = {
     "Lighting": "明亮",
     "Leisure": "休闲",
     "Night Light": "夜灯",
+    "Wake Up": "唤醒",
+    "Sleep Aid": "助眠",
     "Tv": "电视",
     "Hospitality": "会客",
     "Night": "夜灯",
