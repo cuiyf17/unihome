@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import shlex
@@ -737,7 +738,7 @@ while true do
           break
         end
         in_buf = in_buf .. d
-        if #in_buf > 32768 then
+        if #in_buf > 262144 then
           in_buf = in_buf:sub(-8192)
         end
       end
@@ -816,6 +817,8 @@ if not cli_closed then
   pcall(p.close, cli)
 end
 '''.strip()
+
+STREAM_VERSION = hashlib.sha256(_ROUTER_STREAM_LUA.encode("utf-8")).hexdigest()[:12]
 
 
 def _build_ensure_tap_sh() -> str:
@@ -976,21 +979,39 @@ def _normalize_mac_filter(macs: Iterable[str] | None) -> tuple[str, ...]:
     return tuple(sorted(out))
 
 
+def _build_upload_stream_sh() -> str:
+    return (
+        f"SVER={shlex.quote(STREAM_VERSION)}\n"
+        "umask 077\n"
+        "cat > /tmp/unihome_bt_stream.lua.tmp <<'__UH_STREAM_LUA__'\n"
+        + _ROUTER_STREAM_LUA
+        + "\n__UH_STREAM_LUA__\n"
+        "mv -f /tmp/unihome_bt_stream.lua.tmp /tmp/unihome_bt_stream.lua\n"
+        'printf "%s" "$SVER" > /tmp/unihome_bt_stream.ver\n'
+        "echo STREAM_UPLOADED\n"
+    )
+
+
 def _build_stream_sh(tracked_macs: Sequence[str] = ()) -> str:
     macs = _normalize_mac_filter(tracked_macs)
     mac_arg = f" {shlex.quote(','.join(macs))}" if macs else ""
+    if len(mac_arg) > 1024:
+        mac_arg = ""
     return (
         f"TAP_VER={shlex.quote(TAP_VERSION)}\n"
+        f"SVER={shlex.quote(STREAM_VERSION)}\n"
         "SOCK=/tmp/unihome_bt_tap.sock\n"
         "PIDF=/tmp/unihome_bt_tap.pid\n"
         "VERF=/tmp/unihome_bt_tap.ver\n"
+        "SLUA=/tmp/unihome_bt_stream.lua\n"
+        "SVERF=/tmp/unihome_bt_stream.ver\n"
         'if [ ! -S "$SOCK" ] || [ ! -f "$PIDF" ] || [ "$(cat "$VERF" 2>/dev/null)" != "$TAP_VER" ]; then echo TAP_NOT_READY; exit 2; fi\n'
         'TP=$(cat "$PIDF" 2>/dev/null)\n'
         '[ -n "$TP" ] && kill -0 "$TP" 2>/dev/null || { echo TAP_NOT_READY; exit 2; }\n'
+        '[ -f "$SLUA" ] && [ "$(cat "$SVERF" 2>/dev/null)" = "$SVER" ] || { echo STREAM_NOT_READY; exit 4; }\n'
         'MP=$(pidof miio_bt 2>/dev/null | awk \'{print $1}\')\n'
-        "umask 077\ncat > /tmp/unihome_bt_stream.lua <<'__UH_STREAM_LUA__'\n"
-        + _ROUTER_STREAM_LUA
-        + f'\n__UH_STREAM_LUA__\ntrap \'\' PIPE\nexec lua /tmp/unihome_bt_stream.lua "$SOCK" "reused=1 pid=$TP miio_bt=${{MP:-0}}"{mac_arg}\n'
+        "trap '' PIPE\n"
+        f'exec lua /tmp/unihome_bt_stream.lua "$SOCK" "reused=1 pid=$TP miio_bt=${{MP:-0}}"{mac_arg}\n'
     )
 
 
@@ -1041,7 +1062,7 @@ for dev in $RESTORE_TTYS/dev/ttyMSM1 /dev/ttyMSM0; do
     [ ! -e "$dev" ] && mv "${dev}.real" "$dev"
   fi
 done
-rm -f /tmp/unihome_bt_tap.sock /tmp/unihome_bt_tap.pid /tmp/unihome_bt_tap.sh.pid /tmp/unihome_bt_tap.ver /tmp/unihome_bt_tap.tty /tmp/unihome_bt_tap.lua /tmp/unihome_bt_tap_run.sh /tmp/unihome_bt_stream.lua /tmp/unihome_bt_tap.log
+rm -f /tmp/unihome_bt_tap.sock /tmp/unihome_bt_tap.pid /tmp/unihome_bt_tap.sh.pid /tmp/unihome_bt_tap.ver /tmp/unihome_bt_tap.tty /tmp/unihome_bt_tap.lua /tmp/unihome_bt_tap_run.sh /tmp/unihome_bt_stream.lua /tmp/unihome_bt_stream.ver /tmp/unihome_bt_stream.lua.tmp /tmp/unihome_bt_tap.log
 /etc/init.d/miio_bt start >/dev/null 2>&1 || true
 sleep 1
 MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
@@ -1526,17 +1547,33 @@ class RouterBleProxyClient:
         msg = (err or out or f"tap setup exited {rc}").strip().splitlines()[-1][:240]
         raise ConnectionError(msg)
 
+    async def _upload_stream_oneshot(self) -> None:
+        rc, out, err, legacy = await _run_ssh_oneshot(
+            self.config,
+            "sh -s",
+            stdin_bytes=_build_upload_stream_sh().encode("utf-8"),
+            timeout=self.config.connect_timeout + 10.0,
+            legacy_rsa=self._legacy_rsa,
+        )
+        if legacy:
+            self._legacy_rsa = True
+        for line in (out or "").splitlines():
+            if line.strip() == "STREAM_UPLOADED":
+                return
+        msg = (err or out or f"stream upload exited {rc}").strip().splitlines()[-1][:240]
+        raise ConnectionError(msg)
+
     async def _run_once(self) -> None:
         cfg = self.config
         ssh_cfg = cfg.to_ssh_config()
         askpass_holder: list[str] = []
         env: dict[str, str] | None = None
-        initial_macs = self._resolve_tracked_macs()
-        stream_cmd = _build_stream_sh(initial_macs)
+        stream_cmd = _build_stream_sh()
         err_task: asyncio.Task[None] | None = None
         ensured_tap = False
+        uploaded_stream = False
         try:
-            for _phase in range(3):
+            for _phase in range(4):
                 if self._stop_ev.is_set():
                     return
                 if (cfg.password or cfg.known_hosts) and not askpass_holder:
@@ -1568,6 +1605,7 @@ class RouterBleProxyClient:
                 ready = False
                 need_retry_rsa = False
                 need_ensure_tap = False
+                need_upload_stream = False
                 banner_deadline = time.monotonic() + cfg.connect_timeout + 10.0
                 while not self._stop_ev.is_set():
                     rem = banner_deadline - time.monotonic()
@@ -1589,12 +1627,17 @@ class RouterBleProxyClient:
                             need_ensure_tap = True
                             break
                         raise RuntimeError(text)
+                    if text == "STREAM_NOT_READY":
+                        if not uploaded_stream:
+                            need_upload_stream = True
+                            break
+                        raise RuntimeError(text)
                     if self._parse_ready_line(text):
                         ready = True
                         break
                     if text in ("NO_TTY", "TAP_START_TIMEOUT") or text.startswith("ERR"):
                         raise RuntimeError(text)
-                if need_retry_rsa or need_ensure_tap:
+                if need_retry_rsa or need_ensure_tap or need_upload_stream:
                     await self._kill_proc()
                     if err_task is not None:
                         if not err_task.done():
@@ -1605,6 +1648,9 @@ class RouterBleProxyClient:
                     if need_ensure_tap:
                         await self._ensure_tap_oneshot()
                         ensured_tap = True
+                    if need_upload_stream:
+                        await self._upload_stream_oneshot()
+                        uploaded_stream = True
                     continue
                 if not ready:
                     return
@@ -1620,7 +1666,7 @@ class RouterBleProxyClient:
                 askpass_holder.clear()
 
             self.connected = True
-            self._last_pushed_macs = initial_macs
+            self._last_pushed_macs = ()
             self.last_error = ""
             self.last_heartbeat_ts = time.monotonic()
             self.push_tracked_macs()

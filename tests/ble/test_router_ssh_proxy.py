@@ -500,3 +500,77 @@ async def test_router_ble_proxy_client_run_once_cleans_askpass_and_err_task_on_c
         await run_task
     assert not os.path.exists(ap) and not os.path.exists(ap + ".pw")
 
+
+async def test_stream_upload_avoids_dropbear_cmd_len_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_build_stream_sh stays <1024B and uploads stream Lua via stdin on STREAM_NOT_READY."""
+    from unihome.ble import router_ssh_proxy as rsp
+
+    macs200 = [f"AA:00:00:00:{i >> 8:02X}:{i & 0xFF:02X}" for i in range(200)]
+    assert len(rsp._build_stream_sh().encode("utf-8")) < 1024
+    assert len(rsp._build_stream_sh(macs200).encode("utf-8")) < 1024
+    assert rsp.STREAM_VERSION in rsp._build_upload_stream_sh()
+
+    spawns: list[str] = []
+    uploads: list[str] = []
+    stdin_writes: list[bytes] = []
+
+    class _FakeStdin:
+        def is_closing(self) -> bool:
+            return False
+
+        def write(self, data: bytes) -> None:
+            stdin_writes.append(data)
+
+    class _FakeStderr:
+        async def read(self, _n: int) -> bytes:
+            return b""
+
+    class _FakeProc:
+        def __init__(self, banner: bytes, *, close_on_eof: bool = False) -> None:
+            self.stdin = _FakeStdin()
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(banner)
+            if close_on_eof:
+                self.stdout.feed_eof()
+            self.stderr = _FakeStderr()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdout.feed_eof()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self.stdout.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_spawn(argv, _env):
+        spawns.append(argv[-1])
+        if len(spawns) == 1:
+            return _FakeProc(b"STREAM_NOT_READY\n", close_on_eof=True)
+        return _FakeProc(b"TAP_READY reused=1 pid=10 miio_bt=20\n")
+
+    async def _fake_oneshot(_cfg, cmd, *, stdin_bytes=None, timeout=10.0, legacy_rsa=False):
+        assert cmd == "sh -s"
+        uploads.append((stdin_bytes or b"").decode("utf-8"))
+        return 0, "STREAM_UPLOADED\n", "", legacy_rsa
+
+    monkeypatch.setattr(rsp, "_run_ssh_oneshot", _fake_oneshot)
+    cli = rsp.RouterBleProxyClient(
+        rsp.RouterBleProxyConfig(host="10.0.0.38"),
+        lambda _a, _p: None,
+        spawn_fn=_fake_spawn,
+        tracked_macs=lambda: macs200,
+    )
+    cli.start()
+    await asyncio.sleep(0.05)
+    assert cli.connected is True
+    assert len(spawns) == 2
+    assert all(len(cmd.encode("utf-8")) < 1024 for cmd in spawns)
+    assert len(uploads) == 1 and rsp.STREAM_VERSION in uploads[0]
+    assert len(stdin_writes) == 1 and stdin_writes[0].startswith(b"M ")
+    assert len(stdin_writes[0].decode("ascii").strip().split(",")) == 200
+    await cli.stop(restore_router=False)
+

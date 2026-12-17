@@ -2928,7 +2928,7 @@ function renderRouterBleSubSection(pool, d, mpBusy, s, esc, icon) {
     icon,
     rbProbe.ok ? "ok" : "err",
     rbProbe.ok
-      ? `<b>${esc(s.probe_ok)}</b> <code>${esc(rbProbe.host || "")}</code>${rbProbe.model ? ` · ${esc(rbProbe.model)}` : ""}${rbProbe.tty_device ? ` · <code>${esc(rbProbe.tty_device)}</code>` : ""}${rbProbe.miio_bt_pid ? ` · miio_bt #${esc(rbProbe.miio_bt_pid)}` : ""}${rbProbe.miio_rpc_ok ? " · RPC :54322 ✓" : ""}`
+      ? `<b>${esc(s.probe_ok)}</b> · <code>${esc(rbProbe.host || "")}</code>${rbProbe.model ? ` · ${esc(rbProbe.model)}` : ""}${rbProbe.tty_device ? ` · <code>${esc(rbProbe.tty_device)}</code>` : ""}${rbProbe.miio_bt_pid ? ` · miio_bt #${esc(rbProbe.miio_bt_pid)}` : ""}${rbProbe.miio_rpc_ok ? " · RPC :54322 ✓" : ""}`
       : `<b>${esc(s.probe_fail)}</b> ${esc(rbProbe.error || "")}`,
     { style: "margin:0 0 8px" },
   ) : "";
