@@ -125,13 +125,11 @@ def _resolve_entity_room(hass: Any, entity_id: str, cfg_room: str) -> str:
     return ""
 
 
-def _card_platform(domain: str) -> str:
-    if domain == "input_boolean":
+def _card_category(domain: str) -> str:
+    if domain in ("input_boolean", "valve"):
         return "switch"
     if domain == "input_button":
         return "button"
-    if domain == "valve":
-        return "switch"
     return domain
 
 
@@ -147,7 +145,7 @@ def build_ha_entity_card_row(
     if not eid:
         raise ValueError(f"unsupported HA entity_id: {entity_id!r}")
     domain, _, obj_id = eid.partition(".")
-    platform = _card_platform(domain)
+    card_category = _card_category(domain)
     item = cfg if isinstance(cfg, Mapping) else {}
     cfg_name = str(item.get("name") or "").strip()[:128]
     cfg_room = str(item.get("room") or "").strip()[:64]
@@ -172,8 +170,8 @@ def build_ha_entity_card_row(
         "model": f"ha.{domain}",
         "model_name": type_label,
         "protocol": "ha_entity",
-        "type": platform,
-        "category": platform,
+        "type": card_category,
+        "category": card_category,
         "room": room,
         "home": cfg_home,
         "online": online,
@@ -199,7 +197,8 @@ def build_ha_entity_card_row(
         "entities": [
             {
                 "entity_id": eid,
-                "platform": platform,
+                "platform": domain,
+                "domain": domain,
                 "key": obj_id,
                 "name": display_name,
                 "primary": True,

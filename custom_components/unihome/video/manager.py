@@ -1711,6 +1711,22 @@ class VideoManager:
                 timeout=1.2,
                 method="DESCRIBE",
             )
+            eff_row: Mapping[str, Any] = row
+            if not probe.get("ok") and probe.get("status") == 404 and (fb_path := ezviz_fallback_path(chan)):
+                fb_probe = await async_probe_rtsp(
+                    build_rtsp_url(
+                        host=host,
+                        port=cfg_port,
+                        path=fb_path,
+                        username=str(row.get("username") or ""),
+                        password=str(row.get("password") or ""),
+                    ),
+                    timeout=1.2,
+                    method="DESCRIBE",
+                )
+                if fb_probe.get("ok"):
+                    probe = fb_probe
+                    eff_row = {**row, "path": fb_path, "sub_path": infer_rtsp_sub_path(fb_path)}
             if host and not self._is_stopped(stop_epoch):
                 if probe.get("ok") or probe.get("status"):
                     self._record_host_ports(host, {cfg_port}, invalidate_still=False)
@@ -1720,7 +1736,7 @@ class VideoManager:
                 if self._direct_still_result_valid(source_id, stop_epoch=stop_epoch, gen=gen):
                     self._cache_direct_still(source_id, None, time.monotonic())
                 return None
-            urls = self.build_source_stream_urls(row)
+            urls = self.build_source_stream_urls(eff_row)
         if not urls or self._is_stopped(stop_epoch):
             if self._direct_still_result_valid(source_id, stop_epoch=stop_epoch, gen=gen):
                 self._cache_direct_still(source_id, None, time.monotonic())
@@ -2009,7 +2025,7 @@ class VideoManager:
                 has_img = bool(getattr(img, "content", None))
                 return {"ok": has_img, "entity_id": cam_eid, "has_image": has_img}
             except Exception as err:
-                return {"ok": False, "entity_id": cam_eid, "has_image": False, "error": str(err)}
+                return {"ok": False, "entity_id": cam_eid, "has_image": False, "error": scrub_media_url(str(err))}
 
         if action == "scan":
             await self.async_scan(timeout=1.8)
@@ -2147,7 +2163,12 @@ class VideoManager:
             path = str(raw_cfg.get("path") or base_src.get("path") or _default_path(kind))
             user = str(raw_cfg.get("username") if "username" in raw_cfg else base_src.get("username") or "")
             raw_pw = str(raw_cfg.get("password") or "")
-            pw = str(existing.get("password") or base_src.get("password") or "") if (not raw_pw or raw_pw == MASK) else raw_pw
+            saved_host = _norm_host(str(base_src.get("host") or ""))
+            same_host = not saved_host or host == saved_host
+            if same_host and (raw_pw == MASK or (not raw_pw and bool(raw_cfg.get("keep_password", True)))):
+                pw = str(existing.get("password") or base_src.get("password") or "")
+            else:
+                pw = "" if raw_pw == MASK else raw_pw
             url = build_rtsp_url(host=host, port=port, path=path, username=user, password=pw)
             res = await async_probe_rtsp(url, timeout=3.0, method="DESCRIBE")
             if res.get("status") == 404 and (fb_path := ezviz_fallback_path(path)):

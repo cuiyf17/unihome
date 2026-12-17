@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 import ipaddress
-import json
 import logging
 import os
 from pathlib import Path
@@ -12,6 +11,8 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
+
+from unihome.net.jsonwire import dumps_compact as _json_dumps
 
 from .._util import run_blocking
 from ..native import get_native_core
@@ -77,6 +78,7 @@ class SmartCoreMatterManager:
     """Native Rust Matter Bridge supporting Google Home (Gemini Home), Apple Home, & HAMH migration."""
 
     __slots__ = (
+        "_bridged_eids",
         "_config",
         "_last_port_conflict",
         "_last_saved_json",
@@ -97,6 +99,7 @@ class SmartCoreMatterManager:
         self._server: Any = None
         self._mdns_handles: list[tuple[Any, Any]] = []
         self._running = False
+        self._bridged_eids: frozenset[str] | None = None
         self._last_port_conflict: dict[str, Any] | None = None
         self._pairing_cache: dict[tuple[int, int, int, int], dict[str, Any]] = {}
         self._last_saved_json: str | None = None
@@ -111,13 +114,13 @@ class SmartCoreMatterManager:
             self._config = {**defaults, **loaded}
             if not self._config.get("storage_path"):
                 self._config["storage_path"] = defaults["storage_path"]
-            self._last_saved_json = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            self._last_saved_json = _json_dumps(self._config, sort_keys=True, ensure_ascii=False)
         else:
             self._config = defaults
         return self._config
 
     async def _async_save_store(self) -> None:
-        serialized = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        serialized = _json_dumps(self._config, sort_keys=True, ensure_ascii=False)
         if serialized == self._last_saved_json:
             return
         await self._store.async_save(self._config)
@@ -243,13 +246,21 @@ class SmartCoreMatterManager:
             extra_paths=extras,
             installations=installs,
         )
-        matched = self.filter_snapshots(self.omni.build_entity_snapshots())
+        all_snaps = self.omni.build_entity_snapshots()
+        matched = self.filter_snapshots(all_snaps)
         if self._server is not None and self._running:
-            await run_blocking(
-                self.hass,
-                self._server.set_devices_json,
-                json.dumps(matched, allow_nan=False),
+            await self._async_sync_srv_devices(
+                self._server, self._config.get("filter"), all_snaps
             )
+        self.omni.update_module_options(
+            "matter",
+            {
+                "enabled": bool(self._config.get("enabled", False)),
+                "listen_port": self._config["listen_port"],
+                "node_label": self._config["node_label"],
+                "strip_global_ipv6": bool(self._config.get("strip_global_ipv6", True)),
+            },
+        )
         return {
             "ok": True,
             "imported_bridge": self._config["imported_from_hamh"],
@@ -257,6 +268,13 @@ class SmartCoreMatterManager:
             "matched_entity_count": len(matched),
             "port_conflict": port_status,
         }
+
+    def matches_entity(self, snap: Mapping[str, Any]) -> bool:
+        """Return True if *snap* matches the active Matter filter."""
+        flt = self._config.get("filter") or {}
+        if not flt:
+            return True
+        return bool(compile_hamh_filter(flt)(snap))
 
     def filter_snapshots(self, snaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         flt = self._config.get("filter") or {}
@@ -275,15 +293,18 @@ class SmartCoreMatterManager:
         if flt:
             matcher = compile_hamh_filter(flt)
             filtered = [s for s in all_snaps if matcher(s)]
+            self._bridged_eids = frozenset(str(s["entity_id"]) for s in filtered if s.get("entity_id"))
         else:
             filtered = all_snaps
+            self._bridged_eids = None
+        self.omni.recompute_tracked_entities()
         if hasattr(srv, "sync_from_switchboard"):
             if snapshots is None and filtered:
                 self.omni._push_snapshots_to_switchboard(self.omni.switchboard, filtered, "ha")
             eids = [str(s["entity_id"]) for s in filtered if s.get("entity_id")] if flt else None
             await run_blocking(self.hass, srv.sync_from_switchboard, eids)
             return len(filtered)
-        await run_blocking(self.hass, srv.set_devices_json, json.dumps(filtered, allow_nan=False))
+        await run_blocking(self.hass, srv.set_devices_json, _json_dumps(filtered, allow_nan=False, ensure_ascii=False))
         return len(filtered)
 
     async def async_update_filter(self, flt: Mapping[str, Any]) -> dict[str, Any]:
@@ -388,7 +409,7 @@ class SmartCoreMatterManager:
         srv = await run_blocking(
             self.hass,
             nat.MatterBridgeServer,
-            json.dumps(rust_cfg),
+            _json_dumps(rust_cfg, ensure_ascii=False),
             self.omni.switchboard,
         )
         bridged_count = await self._async_sync_srv_devices(
@@ -401,6 +422,7 @@ class SmartCoreMatterManager:
         self._config["enabled"] = True
         self._server = srv
         self._running = True
+        self.omni.recompute_tracked_entities()
         await self._async_save_store()
 
         self.omni.update_module_options(
@@ -535,6 +557,8 @@ class SmartCoreMatterManager:
             with suppress(Exception):
                 await run_blocking(self.hass, srv.stop)
         self._running = False
+        self._bridged_eids = None
+        self.omni.recompute_tracked_entities()
 
     def _cached_offline_pairing(
         self, passcode: int, discriminator: int, vendor_id: int, product_id: int

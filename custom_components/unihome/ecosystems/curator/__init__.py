@@ -169,10 +169,12 @@ async def async_curate_apply(
             "include_safety_sensors": opts.include_safety_sensors,
             "include_climate_sensors": opts.include_climate_sensors,
             "include_security_domains": opts.include_security_domains,
+            "include_cameras": opts.include_cameras,
             "include_media_players": opts.include_media_players,
             "include_appliance_switches": opts.include_appliance_switches,
             "critical_power_guard": opts.critical_power_guard,
             "bilingual_aliases": opts.bilingual_aliases,
+            "name_prefix_policy": opts.name_prefix_policy,
             "overrides": clean_overrides,
         })
     if opts.target == "google_assistant":

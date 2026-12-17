@@ -22,7 +22,7 @@ class UniHomeTracker(UniHomeEntity, TrackerEntity):
     __slots__ = ("_pos_cache",)
 
     _attr_source_type = SourceType.GPS
-    _unrecorded_attributes = frozenset({"address"})
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({"address"})
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)

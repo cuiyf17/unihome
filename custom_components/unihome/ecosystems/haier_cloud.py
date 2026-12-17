@@ -32,6 +32,10 @@ def _norm_did(raw: Any) -> str:
     return str(raw or "").replace(":", "").replace("-", "").strip().upper()
 
 
+def _is_legacy_flat_haier(raw: Mapping[str, Any]) -> bool:
+    return any(k in raw for k in ("access_token", "refresh_token", "username"))
+
+
 def _extract_external_haier_creds(hass: HomeAssistant) -> HaierCredentials | None:
     """Read tokens/account hint from an installed or disabled ``haier`` config entry."""
     ce = getattr(hass, "config_entries", None)
@@ -82,7 +86,7 @@ async def async_apply_live_haier_profile(
     fallback_loader: Any = None,
 ) -> None:
     """Prime *rt*'s SpecLoader with the registered profile for *model* and rebuild live HA entities."""
-    with contextlib.suppress(Exception):
+    try:
         from unihome.platforms.haier.profiles import profile_for
         from unihome.platforms.haier.transport import _prime_spec
 
@@ -125,6 +129,10 @@ async def async_apply_live_haier_profile(
             rebuilt_any = True
         if rebuilt_any:
             rt.panel_push("devices", rt.devices_payload())
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _LOG.debug("async_apply_live_haier_profile failed for %s", model, exc_info=True)
 
 
 class HaierAccountManager:
@@ -133,12 +141,18 @@ class HaierAccountManager:
     def __init__(self, hass: HomeAssistant, entry: Any) -> None:
         self.hass = hass
         self.entry = entry
-        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
+        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY, private=True)
         self._loaded = False
         self._creds: HaierCredentials | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._cloud_client_session: Any = None
         self._cloud_client: HaierCloudClient | None = None
+
+    def _get_store_lock(self) -> asyncio.Lock:
+        locks = getattr(self, "_locks", None)
+        if locks is None:
+            locks = self._locks = {}
+        return locks.setdefault("_store", asyncio.Lock())
 
     def _cache_bucket(self) -> dict[str, Any]:
         return self.hass.data.setdefault(DOMAIN, {}).setdefault("_haier_account", {})
@@ -167,39 +181,68 @@ class HaierAccountManager:
             self._creds = bucket[eid]
             self._loaded = True
             return self._creds
-        raw = await self._store.async_load()
-        entry_raw = raw.get(eid) if isinstance(raw, Mapping) else raw
-        creds = HaierCredentials.from_store(entry_raw)
-        if not creds.detached_external:
-            ext = _extract_external_haier_creds(self.hass)
-            if ext is not None:
-                if not creds.has_auth:
-                    creds = ext
-                    if persist_external:
-                        await self._save_creds(creds, existing_raw=raw)
-                        return creds
-                elif (
-                    ext.expires_at > creds.expires_at
-                    and (ext.access_token != creds.access_token or ext.refresh_token != creds.refresh_token)
-                ):
-                    creds = HaierCredentials(
-                        access_token=ext.access_token or creds.access_token,
-                        refresh_token=ext.refresh_token or creds.refresh_token,
-                        client_id=ext.client_id or creds.client_id,
-                        app_source=ext.app_source or creds.app_source,
-                        expires_at=ext.expires_at,
-                        account_hint=creds.account_hint or ext.account_hint,
-                        username=creds.username or ext.username,
-                        password=creds.password or ext.password,
-                        detached_external=False,
-                    )
-                    if persist_external:
-                        await self._save_creds(creds, existing_raw=raw)
-                        return creds
-        bucket[eid] = creds
+        async with self._get_store_lock():
+            if eid in bucket:
+                self._creds = bucket[eid]
+                self._loaded = True
+                return self._creds
+            raw = await self._store.async_load()
+            is_legacy = isinstance(raw, Mapping) and _is_legacy_flat_haier(raw)
+            entry_raw = raw if is_legacy else (raw.get(eid) if isinstance(raw, Mapping) else raw)
+            creds = HaierCredentials.from_store(entry_raw)
+            migrated = False
+            if not creds.detached_external:
+                ext = _extract_external_haier_creds(self.hass)
+                if ext is not None:
+                    if not creds.has_auth:
+                        creds = ext
+                        migrated = persist_external
+                    elif (
+                        ext.expires_at > creds.expires_at
+                        and (ext.access_token != creds.access_token or ext.refresh_token != creds.refresh_token)
+                    ):
+                        creds = HaierCredentials(
+                            access_token=ext.access_token or creds.access_token,
+                            refresh_token=ext.refresh_token or creds.refresh_token,
+                            client_id=ext.client_id or creds.client_id,
+                            app_source=ext.app_source or creds.app_source,
+                            expires_at=ext.expires_at,
+                            account_hint=creds.account_hint or ext.account_hint,
+                            username=creds.username or ext.username,
+                            password=creds.password or ext.password,
+                            detached_external=False,
+                        )
+                        migrated = persist_external
+            if is_legacy and (creds.has_auth or creds.detached_external):
+                migrated = True
+            if migrated:
+                await self._save_creds_locked(creds, eid=eid)
+                return creds
+            bucket[eid] = creds
+            self._creds = creds
+            self._loaded = True
+            return creds
+
+    async def _save_creds_locked(
+        self,
+        creds: HaierCredentials,
+        *,
+        eid: str | None = None,
+    ) -> None:
+        eff_eid = eid or str(getattr(self.entry, "entry_id", DOMAIN))
+        self._cache_bucket()[eff_eid] = creds
         self._creds = creds
         self._loaded = True
-        return creds
+        new_store = creds.to_store()
+        raw = await self._store.async_load()
+        is_legacy = isinstance(raw, Mapping) and _is_legacy_flat_haier(raw)
+        data = dict(raw) if isinstance(raw, Mapping) and not is_legacy else {}
+        if is_legacy and isinstance(raw.get("_digital_models"), Mapping):
+            data["_digital_models"] = dict(raw["_digital_models"])
+        if not is_legacy and data.get(eff_eid) == new_store:
+            return
+        data[eff_eid] = new_store
+        await self._store.async_save(data)
 
     async def _save_creds(
         self,
@@ -207,17 +250,9 @@ class HaierAccountManager:
         *,
         existing_raw: Any = None,
     ) -> None:
-        eid = str(getattr(self.entry, "entry_id", DOMAIN))
-        self._cache_bucket()[eid] = creds
-        self._creds = creds
-        self._loaded = True
-        new_store = creds.to_store()
-        raw = existing_raw if existing_raw is not None else await self._store.async_load()
-        data = dict(raw) if isinstance(raw, Mapping) and "access_token" not in raw else {}
-        if data.get(eid) == new_store:
-            return
-        data[eid] = new_store
-        await self._store.async_save(data)
+        del existing_raw  # Always re-read inside store lock to avoid RMW lost updates.
+        async with self._get_store_lock():
+            await self._save_creds_locked(creds)
 
     async def async_save_digital_model(
         self, model: str, title: str, raw_attrs: Sequence[Mapping[str, Any]]
@@ -230,10 +265,17 @@ class HaierAccountManager:
         if not attrs_list:
             return
         new_rec = {"title": str(title or m), "attrs": attrs_list}
-        lock = self._locks.setdefault("_store_dm", asyncio.Lock())
-        async with lock:
+        eid = str(getattr(self.entry, "entry_id", DOMAIN))
+        async with self._get_store_lock():
             raw = await self._store.async_load()
-            data = dict(raw) if isinstance(raw, Mapping) and "access_token" not in raw else {}
+            if isinstance(raw, Mapping) and _is_legacy_flat_haier(raw):
+                data: dict[str, Any] = {eid: dict(raw)}
+                if isinstance(raw.get("_digital_models"), Mapping):
+                    data["_digital_models"] = dict(raw["_digital_models"])
+            elif isinstance(raw, Mapping):
+                data = dict(raw)
+            else:
+                data = {}
             dms = dict(data.get("_digital_models") or {}) if isinstance(data.get("_digital_models"), Mapping) else {}
             if dms.get(m) == new_rec:
                 return

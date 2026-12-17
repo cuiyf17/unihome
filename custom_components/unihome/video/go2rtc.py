@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
 from homeassistant.components.camera import (
+    CameraWebRTCProvider,
     WebRTCAnswer as HAWebRTCAnswer,
     WebRTCCandidate as HAWebRTCCandidate,
     WebRTCError,
@@ -525,6 +526,7 @@ class Go2RtcSupervisor:
         self._started_at: float | None = None
         self._stop_unsub: Callable[[], None] | None = None
         self._registered_streams: dict[str, tuple[str, ...]] = {}
+        self._snapshot_seq: int = 0
         self._blocked_webrtc_ips: frozenset[str] = frozenset()
         self._preferred_webrtc_ips: tuple[str, ...] = ()
         self._net_profile_cache: tuple[float, list[str], frozenset[str]] | None = None
@@ -804,12 +806,21 @@ class Go2RtcSupervisor:
     async def async_get_snapshot(self, stream_id: str, sources: list[str]) -> bytes | None:
         session, base_url = await self.ensure_started()
         self.acquire_stream_ref()
+        self._snapshot_seq += 1
+        snap_stream_id = f"{stream_id}__snap_{self._snapshot_seq}"
         try:
-            await self.async_set_stream(stream_id, sources)
-            return await self._read_frame_jpeg(session, base_url, stream_id)
+            await self.async_set_stream(snap_stream_id, sources)
+            return await self._read_frame_jpeg(session, base_url, snap_stream_id)
         finally:
-            await self.async_delete_stream(stream_id)
-            self.release_stream_ref()
+            try:
+                delete_task = asyncio.create_task(self.async_delete_stream(snap_stream_id))
+                try:
+                    await asyncio.shield(delete_task)
+                except asyncio.CancelledError:
+                    delete_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                    raise
+            finally:
+                self.release_stream_ref()
 
     async def _cleanup_process(
         self,
@@ -867,7 +878,7 @@ class Go2RtcSupervisor:
         }
 
 
-class UniHomeWebRTCProvider:
+class UniHomeWebRTCProvider(CameraWebRTCProvider):
     """Home Assistant CameraWebRTCProvider delegating only live sessions to on-demand go2rtc."""
 
     def __init__(
@@ -911,10 +922,6 @@ class UniHomeWebRTCProvider:
         if scheme not in _STANDARD_SCHEMES:
             return False
         try:
-            from homeassistant.components.camera import async_register_webrtc_provider as _reg  # noqa: F401
-        except ImportError:
-            return False
-        try:
             from homeassistant.components.camera.webrtc import DATA_WEBRTC_PROVIDERS
 
             providers = self._hass.data.get(DATA_WEBRTC_PROVIDERS) or ()
@@ -924,6 +931,15 @@ class UniHomeWebRTCProvider:
         except Exception:
             pass
         return True
+
+    async def async_register_camera(self, camera: Camera) -> None:
+        """Handle HA CameraWebRTCProvider camera registration."""
+
+    async def async_unregister_camera(self, camera: Camera) -> None:
+        """Handle HA CameraWebRTCProvider camera unregistration."""
+
+    async def async_on_camera_prefs_update(self, camera: Camera) -> None:
+        """Handle HA CameraWebRTCProvider camera preference updates."""
 
     def _stream_in_use(self, stream_id: str, *, exclude_session_id: str | None = None) -> bool:
         """Return True while any other active or non-aborted inflight session targets *stream_id*."""
@@ -1178,6 +1194,13 @@ class UniHomeWebRTCProvider:
                         send_message(cand_msg)
                 except asyncio.CancelledError:
                     return
+                except Exception as err:
+                    _LOG.debug("UniHome WebRTC candidate flush failed for %s: %s", session_id, err)
+
+            def _spawn_flush_task() -> None:
+                task = asyncio.create_task(_flush_candidates())
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                active_sess.flush_task = task
 
             @callback
             def on_messages(message: Any) -> None:
@@ -1191,14 +1214,14 @@ class UniHomeWebRTCProvider:
                     if active_sess.pending_candidates is not None:
                         active_sess.pending_candidates.append(cand_msg)
                         if active_sess.answer_sent_at > 0.0 and active_sess.flush_task is None:
-                            active_sess.flush_task = asyncio.create_task(_flush_candidates())
+                            _spawn_flush_task()
                         return
                     send_message(cand_msg)
                 elif isinstance(message, Go2RtcAnswer):
                     active_sess.answer_sent_at = time.monotonic()
                     send_message(AnsCls(message.sdp))
                     if active_sess.pending_candidates is not None and active_sess.flush_task is None:
-                        active_sess.flush_task = asyncio.create_task(_flush_candidates())
+                        _spawn_flush_task()
                 elif isinstance(message, WsError):
                     send_message(ErrCls("unihome_webrtc_offer_failed", scrub_media_url(message.error)))
 
@@ -1232,7 +1255,8 @@ class UniHomeWebRTCProvider:
             raise
         except HomeAssistantError as err:
             if session_id in self._aborted_sessions:
-                await _cleanup_if_needed(ws_client)
+                if not session_registered:
+                    await _cleanup_if_needed(ws_client)
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
@@ -1250,7 +1274,8 @@ class UniHomeWebRTCProvider:
             send_message(ErrCls("unihome_webrtc_offer_failed", scrub_media_url(str(err))))
         except Exception as err:
             if session_id in self._aborted_sessions:
-                await _cleanup_if_needed(ws_client)
+                if not session_registered:
+                    await _cleanup_if_needed(ws_client)
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
@@ -1348,7 +1373,9 @@ class UniHomeWebRTCProvider:
 
     async def async_close_all_sessions(self) -> None:
         """Abort inflight offers and tear down all active WebRTC sessions cleanly."""
-        self._aborted_sessions.update(self._inflight_sessions)
+        for sid in self._inflight_sessions:
+            if sid not in self._sessions:
+                self._aborted_sessions.add(sid)
         self._inflight_candidates.clear()
         sessions = list(self._sessions.values())
         self._sessions.clear()

@@ -618,7 +618,8 @@ def bridges_summary(
     """Build synchronous, zero-network summary of HomeKit Bridges & HA exposure for payload."""
     hk_bridges = inspect_homekit_bridges(hass)
     exposure = inspect_native_exposure(hass)
-    overlaps = detect_cross_bridge_overlaps(hass, hk_bridges)
+    mb_summary = matter_bridge_summary(hass, entry, cached_summary=matter_bridge)
+    overlaps = detect_cross_bridge_overlaps(hass, hk_bridges, mb_summary, exposure=exposure)
     return {
         "homekit": {
             "count": len(hk_bridges),
@@ -627,7 +628,7 @@ def bridges_summary(
             "over_budget": any(b["accessory_count"] >= HOMEKIT_MAX_ACCESSORIES for b in hk_bridges),
             "bridges": hk_bridges,
         },
-        "matter_bridge": matter_bridge_summary(hass, entry, cached_summary=matter_bridge),
+        "matter_bridge": mb_summary,
         "exposure": exposure,
         "overlap_count": len(overlaps),
     }

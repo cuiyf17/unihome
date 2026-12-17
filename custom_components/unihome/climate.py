@@ -151,9 +151,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
         return str((opts or {}).get("temp_sensor") or "").strip().lower()
 
     def _native_unit(self) -> str:
-        unit = getattr(self, "_attr_native_temperature_unit", None) or getattr(
-            self, "_attr_temperature_unit", None
-        )
+        unit = getattr(self, "_attr_native_temperature_unit", None)
         return str(unit or UnitOfTemperature.CELSIUS)
 
     @property
@@ -274,7 +272,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
         if cur == self._last_bound_temp:
             return
         self._last_bound_temp = cur
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     @property
     def hvac_mode(self) -> HVACMode | None:

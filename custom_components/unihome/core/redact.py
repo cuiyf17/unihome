@@ -27,16 +27,38 @@ def _scrub_patterns() -> tuple[re.Pattern[str], ...]:
         pem,
         # ``scheme://user:password@host``: keep the user name, drop the password.
         re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]*:)[^\s/]+(@)"),
-        # OAuth callback URL query/fragment credentials.
-        re.compile(r"(?i)([?&#](?:code|state|access_token|refresh_token|oauth_token|client_secret|token)=)([^&#\s\"']+)"),
+        # OAuth callback / URL query/fragment credentials.
+        re.compile(
+            r"(?i)([?&#](?:code|state|access_token|refresh_token|oauth_token|client_secret|token"
+            r"|password|passwd|ssecurity|api[_-]?key|apikey|service[_-]?token|servicetoken"
+            r"|pass[_-]?token|passtoken|cookie|psk|authorization)=)([^&#\s\"']+)"
+        ),
         bearer,
-        re.compile(r"(?i)(?<![?&#])\b(token|access_token|refresh_token|oauth_token|client_secret|local_key|password|bindkey|key|secret|ssecurity|cookie)(\W{1,3})(\S+)"),
+        re.compile(
+            r"(?i)(?<![?&#])\b(token|access_token|refresh_token|oauth_token|client_secret"
+            r"|local_key|localkey|password|passwd|bindkey|beaconkey|api[_-]?key|apikey"
+            r"|service[_-]?token|servicetoken|pass[_-]?token|passtoken|encryption[_-]?key"
+            r"|noise_psk|psk|authorization|key|secret|ssecurity|cookie)(\W{1,3})(\S+)"
+        ),
         re.compile(r"\b[0-9a-fA-F]{24,}\b"),
     )
 
 
-_KV_HINTS = ("token", "key", "secret", "password", "ssecurity", "cookie")
-_QS_HINTS = ("code=", "state=", "token=", "secret=")
+_KV_HINTS = ("token", "key", "secret", "pass", "ssecurity", "cookie", "psk", "authorization")
+_QS_HINTS = (
+    "code=",
+    "state=",
+    "token=",
+    "secret=",
+    "password=",
+    "passwd=",
+    "ssecurity=",
+    "key=",
+    "apikey=",
+    "cookie=",
+    "psk=",
+    "authorization=",
+)
 
 
 def scrub(text: str) -> str:
@@ -83,7 +105,9 @@ def mask_ip(v: str) -> str:
 
 def mask_middle(value: str, keep: int, min_stars: int) -> str:
     """``keep`` characters at each end, at least ``min_stars`` stars between them.
-    Callers decide what a value too short for this becomes."""
+    Falls back to full masking when ``keep <= 0`` or ``len(value) <= 2 * keep``."""
+    if keep <= 0 or len(value) <= 2 * keep:
+        return "*" * max(min_stars, len(value))
     return value[:keep] + "*" * max(min_stars, len(value) - 2 * keep) + value[-keep:]
 
 

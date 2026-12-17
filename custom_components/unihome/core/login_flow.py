@@ -332,7 +332,6 @@ class CloudLoginSteps:
         if state == "pending":
             return self._login_form({"base": "scan_pending"})
         if state != "done":
-            self._login_flow = None
             if not await self._login_new_qr():
                 return self._login_form({"base": "cannot_connect"})
             return self._login_form({"base": "qr_expired" if state == "expired" else "login_failed"})

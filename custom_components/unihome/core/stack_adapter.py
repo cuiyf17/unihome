@@ -158,17 +158,19 @@ def to_stack_options(
     from .settings import router_overrides
 
     transports: dict[str, Any] = {}
-    for kind, body in (options.get("transports") or {}).items():
-        if not isinstance(body, Mapping):
-            transports[kind] = {"enabled": None}
-            continue
-        enabled = body.get("enabled")
-        row: dict[str, Any] = {"enabled": enabled if isinstance(enabled, bool) else None}
-        if isinstance(body.get("priority"), int) and not isinstance(body.get("priority"), bool):
-            row["priority"] = body["priority"]
-        if isinstance(body.get("options"), Mapping):
-            row["options"] = dict(body["options"])
-        transports[kind] = row
+    raw_transports = options.get("transports")
+    if isinstance(raw_transports, Mapping):
+        for kind, body in raw_transports.items():
+            if not isinstance(body, Mapping):
+                transports[kind] = {"enabled": None}
+                continue
+            enabled = body.get("enabled")
+            row: dict[str, Any] = {"enabled": enabled if isinstance(enabled, bool) else None}
+            if isinstance(body.get("priority"), int) and not isinstance(body.get("priority"), bool):
+                row["priority"] = body["priority"]
+            if isinstance(body.get("options"), Mapping):
+                row["options"] = dict(body["options"])
+            transports[kind] = row
     # miio LAN push subscription; subscriber id uses the persistent install id
     lan = transports.setdefault("miio_lan", {"enabled": None})
     lan_opts = dict(lan.get("options") or {})
@@ -248,7 +250,8 @@ def to_stack_options(
         mesh_opts.setdefault("allow_shared_manager", True)
         mesh_tr = transports.setdefault("esphome_mesh", {"enabled": None})
         mesh_tr["options"] = mesh_opts
-    xh = options.get("xiaomihub") or {}
+    raw_xh = options.get("xiaomihub")
+    xh = raw_xh if isinstance(raw_xh, Mapping) else {}
     gateways = [dict(g) for g in options.get("gateways") or () if isinstance(g, Mapping) and g.get("host")]
     raw_pins = options.get("central_pins")
     central_pins = (
@@ -381,7 +384,13 @@ class DiscoveredCentralHubs:
                 discovered: list[str] = list(existing)
                 seen_disc = set(existing)
 
-                def _on_state(_zc: Any, _stype: str, name: str, state_change: Any) -> None:
+                def _on_state(
+                    zeroconf: Any,
+                    service_type: str,
+                    name: str,
+                    state_change: Any,
+                    **_kwargs: Any,
+                ) -> None:
                     if state_change in (ServiceStateChange.Added, ServiceStateChange.Updated):
                         if name not in seen_disc:
                             seen_disc.add(name)
@@ -453,7 +462,7 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         miio_on = True
     else:
         esp = options.get("esphome")
-        esp_on = isinstance(esp, Mapping) and bool(esp.get("enabled", True))
+        esp_on = True if esp is None else (isinstance(esp, Mapping) and bool(esp.get("enabled", True)))
         tr = options.get("transports") if isinstance(options.get("transports"), Mapping) else {}
 
         def _tr_enabled(kind: str) -> Any:
@@ -544,9 +553,14 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
                         seen_subs.add(sub)
                         with contextlib.suppress(Exception):
                             importlib.import_module(sub, mod)
+                for exp_name in lazy:
+                    with contextlib.suppress(Exception):
+                        getattr(loaded, exp_name)
     if load_esphome_api:
         with contextlib.suppress(ImportError):
             importlib.import_module("unihome.platforms.esphome.native_client")
+        with contextlib.suppress(Exception):
+            importlib.import_module("custom_components.unihome.bridges.esphome")
     try:
         from unihome.core.spec_store import get_spec_store
 
@@ -612,6 +626,37 @@ def default_spec_loader(
     return loader
 
 
+def _patches_equal(cur: Any, new: Any) -> bool:
+    if cur is None:
+        return False
+    if cur is new:
+        return True
+    return (
+        getattr(cur, "patches", None) == getattr(new, "patches", None)
+        and getattr(cur, "_rodata_shipped", None) == getattr(new, "_rodata_shipped", None)
+        and getattr(cur, "errors", None) == getattr(new, "errors", None)
+    )
+
+
+def _apply_patches_preserving_unreloadable(loader: Any, patches: Any) -> None:
+    if _patches_equal(getattr(loader, "patches", None), patches):
+        return
+    specs_map = getattr(loader, "_specs", None)
+    preserved: dict[str, Any] = {}
+    if (
+        isinstance(specs_map, dict)
+        and specs_map
+        and getattr(loader, "_fetcher", None) is None
+        and getattr(loader, "_dir", None) is None
+    ):
+        # Offline/memory-only loaders (no fetcher or disk cache) cannot re-load specs added via add()/prime().
+        preserved = dict(specs_map)
+    loader.set_patches(patches)
+    if preserved and isinstance(getattr(loader, "_specs", None), dict):
+        for urn, spec in preserved.items():
+            loader._specs.setdefault(urn, spec)
+
+
 def reload_spec_patches(loader: Any) -> int | None:
     """Read the patch files again (setup and "refresh spec"); number of patched urns."""
     if not hasattr(loader, "set_patches") or not hasattr(loader, "patch_paths"):
@@ -619,21 +664,19 @@ def reload_spec_patches(loader: Any) -> int | None:
     from unihome.core.customizes.spec_patch import load_patches
 
     patches = load_patches(*loader.patch_paths, lazy_shipped=True)
-    loader.set_patches(patches)
+    _apply_patches_preserving_unreloadable(loader, patches)
     return len(patches)
 
 
 async def async_reload_spec_patches(loader: Any) -> int | None:
     """:func:`reload_spec_patches` with the file reads off the event loop."""
-    import asyncio
-
-    patch_paths = getattr(loader, "patch_paths", None)
-    if not hasattr(loader, "set_patches") or not patch_paths:
+    if not hasattr(loader, "set_patches") or not hasattr(loader, "patch_paths"):
         return None
+    patch_paths = tuple(loader.patch_paths or ())
     from unihome.core.customizes.spec_patch import load_patches
 
     patches = await asyncio.to_thread(load_patches, *patch_paths, lazy_shipped=True)
-    loader.set_patches(patches)
+    _apply_patches_preserving_unreloadable(loader, patches)
     return len(patches)
 
 

@@ -16,6 +16,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from .._util import accepts_kw as _accepts_kw
 from ..const import ROOT_CONFIRM_WORD
 from .redact import scrub
 
@@ -111,8 +112,22 @@ class RootWizard:
 
         if known is _MISSING:
             known = self._known(host)
-        if known is not None and (not model or known.model == model):
-            return known
+        if known is not None:
+            if (not model or known.model == model) and (not did or known.did == did):
+                return known
+            return DeviceInfo(
+                did=did or getattr(known, "did", "") or f"gwroot:{host}",
+                model=model or getattr(known, "model", ""),
+                name=str(getattr(known, "name", "") or ""),
+                urn=str(getattr(known, "urn", "") or ""),
+                token=getattr(known, "token", None),
+                ip=host,
+                mac=getattr(known, "mac", None),
+                parent_did=getattr(known, "parent_did", None),
+                protocol=str(getattr(known, "protocol", "") or ""),
+                online=getattr(known, "online", None),
+                extra=dict(getattr(known, "extra", None) or {}),
+            )
         return DeviceInfo(did=did or f"gwroot:{host}", model=model, ip=host)
 
     async def detect(self, host: Any, model: Any = None, *, probe_mqtt: bool = False) -> dict[str, Any]:
@@ -164,19 +179,38 @@ class RootWizard:
         host = _check_host(host)
         if confirm != ROOT_CONFIRM_WORD:
             raise WizardError("confirm_required", f"type {ROOT_CONFIRM_WORD} to run the plan")
-        model = _str(plan.get("model")) or CLASS_MODEL.get(_str(plan.get("model_class")), "")
+        model_class = _str(plan.get("model_class")) or None
+        model = _str(plan.get("model")) or (CLASS_MODEL.get(model_class, "") if model_class else "")
         device = self._device(host, model, _str(plan.get("did")))
         mgr = self._manager_factory()
-        built = mgr.plan(device)
+        plan_kw = {"model_class": model_class} if (model_class and _accepts_kw(mgr.plan, "model_class")) else {}
+        built = mgr.plan(device, **plan_kw)
         if not built.auto_runnable:
             raise WizardError("manual_only", "this plan has no automatic steps; follow it by hand")
         runner = self._runner_factory(built.method, host)
         if runner is None:
             raise WizardError("manual_only", "this plan has no automatic steps; follow it by hand")
         _LOG.warning("root plan execution confirmed by the user (%s)", built.model_class)
-        res = await mgr.enable(device, dry_run=False, confirm=confirm, runner=runner,
-                               host_runner=self._host_runner_factory())
-        steps = [s for s in res.plan.steps if s.command and not s.manual]
+        enable_kw = {"model_class": model_class} if (model_class and _accepts_kw(mgr.enable, "model_class")) else {}
+        res = await mgr.enable(
+            device,
+            dry_run=False,
+            confirm=confirm,
+            runner=runner,
+            host_runner=self._host_runner_factory(),
+            **enable_kw,
+        )
+        host_steps = [
+            s
+            for s in res.plan.steps
+            if getattr(s, "where", None) == "host" and not s.manual and (getattr(s, "argv", None) or s.command)
+        ]
+        dev_steps = [
+            s
+            for s in res.plan.steps
+            if getattr(s, "where", None) != "host" and not s.manual and s.command
+        ]
+        steps = host_steps + dev_steps
         results = []
         for i, r in enumerate(res.results):
             results.append({

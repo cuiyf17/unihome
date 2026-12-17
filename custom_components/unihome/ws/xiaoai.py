@@ -14,7 +14,6 @@ import logging
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
 
 from .common import _answer, _fail as _common_fail, _need_ident, _need_rt, make_ws_cmd
@@ -117,10 +116,4 @@ async def ws_xiaoai_speaker_set(hass: HomeAssistant, connection: Any, msg: dict)
 XIAOAI_COMMANDS = (ws_xiaoai_status, ws_xiaoai_speakers, ws_xiaoai_settings_set,
                    ws_xiaoai_speaker_set)
 
-
-def async_register(hass: HomeAssistant) -> None:
-    for cmd in XIAOAI_COMMANDS:
-        websocket_api.async_register_command(hass, cmd)
-
-
-__all__ = ["XIAOAI_COMMANDS", "async_register"]
+__all__ = ["XIAOAI_COMMANDS"]

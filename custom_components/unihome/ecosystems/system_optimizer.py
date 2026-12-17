@@ -16,7 +16,8 @@ import resource
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Iterable, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -250,7 +251,7 @@ def read_process_memory_info() -> dict[str, Any]:
     elif sys.platform == "darwin":
         with contextlib.suppress(Exception):
             proc = subprocess.run(
-                ["ps", "-o", "rss=,thcount=", "-p", str(os.getpid())],
+                ["ps", "-o", "rss=", "-p", str(os.getpid())],
                 capture_output=True,
                 text=True,
                 timeout=_SUBPROCESS_TIMEOUT_S,
@@ -258,10 +259,22 @@ def read_process_memory_info() -> dict[str, Any]:
             )
             if proc.returncode == 0:
                 cols = proc.stdout.strip().split()
-                if len(cols) >= 1:
+                if cols:
                     rss_mb = round(float(cols[0]) / 1024.0, 1)
-                if len(cols) >= 2:
-                    threads = int(cols[1])
+        with contextlib.suppress(Exception):
+            proc_m = subprocess.run(
+                ["ps", "-M", "-p", str(os.getpid())],
+                capture_output=True,
+                text=True,
+                timeout=_SUBPROCESS_TIMEOUT_S,
+                check=False,
+            )
+            if proc_m.returncode == 0:
+                lines = [ln for ln in proc_m.stdout.splitlines() if ln.strip()]
+                if len(lines) > 1:
+                    threads = len(lines) - 1
+        if threads is None:
+            threads = threading.active_count()
 
     if rss_mb is None:
         with contextlib.suppress(Exception):
@@ -876,13 +889,20 @@ def _is_orphaned_deleted_entity(item: Any, all_entry_ids: set[str]) -> bool:
     if getattr(item, "orphaned_timestamp", None) is not None:
         return True
     ceid = getattr(item, "config_entry_id", None)
-    return ceid not in all_entry_ids
+    return bool(ceid) and str(ceid) not in all_entry_ids
 
 
 def _is_orphaned_deleted_device(item: Any, all_entry_ids: set[str]) -> bool:
     if getattr(item, "orphaned_timestamp", None) is not None:
         return True
-    cids = set(getattr(item, "config_entries", ()) or ())
+    if hasattr(item, "config_entry_id"):
+        ceid = getattr(item, "config_entry_id", None)
+        if ceid is not None:
+            return str(ceid) != "" and str(ceid) not in all_entry_ids
+        return False
+    cids = {str(c) for c in (getattr(item, "config_entries", ()) or ()) if c}
+    if not cids:
+        return False
     return not bool(cids & all_entry_ids)
 
 
@@ -928,11 +948,11 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
         1 for item in del_ent_iter if _is_orphaned_deleted_entity(item, all_entry_ids)
     )
 
-    deleted_devices = (
-        getattr(dev_reg, "_deleted_devices", None)
-        or getattr(dev_reg, "deleted_devices", None)
-        or {}
-    )
+    deleted_devices = getattr(dev_reg, "_deleted_devices", None)
+    if deleted_devices is None:
+        deleted_devices = getattr(dev_reg, "deleted_devices", None)
+    if deleted_devices is None:
+        deleted_devices = {}
     deleted_devices_total = len(deleted_devices)
     del_dev_iter: Iterable[Any] = (
         deleted_devices.values() if isinstance(deleted_devices, Mapping) else deleted_devices
@@ -1466,7 +1486,7 @@ async def async_apply_ha_optimization(
 
         purged_entities = 0
         deleted_entities = getattr(ent_reg, "deleted_entities", None)
-        if isinstance(deleted_entities, dict):
+        if isinstance(deleted_entities, MutableMapping):
             ent_keys = [
                 k for k, item in list(deleted_entities.items())
                 if _is_orphaned_deleted_entity(item, all_entry_ids)
@@ -1481,7 +1501,9 @@ async def async_apply_ha_optimization(
 
         purged_devices = 0
         deleted_devices = getattr(dev_reg, "_deleted_devices", None)
-        if isinstance(deleted_devices, dict):
+        if deleted_devices is None:
+            deleted_devices = getattr(dev_reg, "deleted_devices", None)
+        if isinstance(deleted_devices, MutableMapping):
             dev_keys = [
                 k for k, item in list(deleted_devices.items())
                 if _is_orphaned_deleted_device(item, all_entry_ids)

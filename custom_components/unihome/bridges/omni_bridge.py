@@ -44,6 +44,7 @@ class SmartCoreOmniManager:
     __slots__ = (
         "_bg_tasks",
         "_bridge_only_desc_map",
+        "_bridge_refresh_pending",
         "_bus_unsubs",
         "_did_to_eids",
         "_drain_pending",
@@ -91,6 +92,7 @@ class SmartCoreOmniManager:
         self._entity_meta: dict[str, dict[str, Any]] = {}
         self._did_to_eids: dict[str, tuple[str, ...]] = {}
         self._bridge_only_desc_map: dict[str, tuple[str, Any]] = {}
+        self._bridge_refresh_pending = False
         self._last_pushed: dict[str, tuple[str, dict[str, Any]]] = {}
         self._tracked_eids: frozenset[str] | None = None
         self._er_mod: Any = None
@@ -629,7 +631,11 @@ class SmartCoreOmniManager:
         if mat_en:
             self._spawn_bg(self.matter.async_ensure_started(snapshots=snaps))
         if gem_en:
-            self._spawn_bg(self.gemini.async_start(sync_snapshots=False))
+            self._spawn_bg(
+                self.gemini.async_apply_module_options(
+                    opts.get("gemini") or {}, enabled=True, sync_snapshots=False
+                )
+            )
         if not getattr(self.hass, "is_running", True) and self._ha_started_unsub is None:
             ha_bus = getattr(self.hass, "bus", None)
             listen_once = getattr(ha_bus, "async_listen_once", None)
@@ -692,9 +698,7 @@ class SmartCoreOmniManager:
                 self._matter._config["enabled"] = False
                 await self._matter._async_save_store()
             if self._gemini is not None:
-                await self._gemini._async_load_store()
-                self._gemini._config["enabled"] = False
-                await self._gemini._store.async_save(self._gemini._config)
+                await self._gemini.async_apply_module_options({}, enabled=False)
             await self.async_stop()
             return
 
@@ -704,7 +708,7 @@ class SmartCoreOmniManager:
 
         if hap_en:
             hap_mgr = self.hap
-            await hap_mgr._async_load_store()
+            await hap_mgr._async_load_store(need_import_state=True)
             hap_patch: dict[str, Any] = {}
             if hap_opt.get("bridge_name"):
                 hap_patch["bridge_name"] = str(hap_opt["bridge_name"]).strip()
@@ -746,29 +750,14 @@ class SmartCoreOmniManager:
             await self._matter.async_stop()
 
         if gem_en:
-            gem_mgr = self.gemini
-            await gem_mgr._async_load_store()
-            for k in ("protocol", "base_url", "model", "local_fast_intent"):
-                if k in gem_opt and gem_opt[k] is not None:
-                    gem_mgr._config[k] = gem_opt[k]
-            gem_mgr._config["enabled"] = True
-            await gem_mgr._async_save_store()
-            if gem_mgr._engine is not None:
-                gem_mgr._engine.update_config_json(_json_dumps(gem_mgr._config, ensure_ascii=False))
-            if not gem_mgr._running:
-                await gem_mgr.async_start()
-            else:
-                await gem_mgr.async_sync_graph()
+            await self.gemini.async_apply_module_options(gem_opt, enabled=True)
         elif self._gemini is not None:
-            await self._gemini._async_load_store()
-            self._gemini._config["enabled"] = False
-            await self._gemini._async_save_store()
-            await self._gemini.async_stop()
+            await self._gemini.async_apply_module_options({}, enabled=False)
 
-    def _spawn_bg(self, coro: Any) -> None:
+    def _spawn_bg(self, coro: Any) -> bool:
         if self._stopped:
             coro.close()
-            return
+            return False
         create_bg = getattr(self.hass, "async_create_background_task", None)
         if callable(create_bg):
             task = create_bg(coro, name="unihome_smartcore_init")
@@ -779,6 +768,7 @@ class SmartCoreOmniManager:
         if isinstance(task, asyncio.Task):
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
+        return True
 
     def smartcore_options(self) -> dict[str, Any]:
         opts = getattr(self.rt, "options", None)
@@ -793,6 +783,96 @@ class SmartCoreOmniManager:
     def _prune_self_ctx(self, now: float) -> None:
         if len(self._self_ctx) >= _PRUNE_SELF_CONTEXTS_AT:
             self._self_ctx = {k: v for k, v in self._self_ctx.items() if v >= now}
+
+    def _gemini_exposed_allowlist(self) -> frozenset[str] | None:
+        gem = self._gemini
+        if gem is None:
+            return None
+        cfg_exp = getattr(gem, "_config", {}).get("exposed_entities")
+        target = cfg_exp if cfg_exp is not None else getattr(gem, "_resolved_exposed", None)
+        if target is None:
+            return None
+        return frozenset(str(e).strip() for e in target if str(e).strip())
+
+    def _schedule_bridge_refresh(self) -> None:
+        if self._bridge_refresh_pending or self._stopped:
+            return
+        self._bridge_refresh_pending = True
+
+        async def _refresh() -> None:
+            try:
+                await asyncio.sleep(0)
+                if self._stopped:
+                    return
+                if self._hap is not None and self._hap._running:
+                    await self._hap.async_refresh_devices()
+                if self._matter is not None and self._matter._running:
+                    await self._matter.async_refresh_devices()
+            finally:
+                self._bridge_refresh_pending = False
+
+        if not self._spawn_bg(_refresh()):
+            self._bridge_refresh_pending = False
+
+    def _admit_untracked_entity(
+        self,
+        eid: str,
+        *,
+        state_obj: Any = None,
+        meta: Mapping[str, Any] | None = None,
+        entry: Any = None,
+    ) -> bool:
+        """Dynamically admit a newly appearing entity if it matches any running bridge filter."""
+        if not eid or "." not in eid:
+            return False
+        if entry is None:
+            with suppress(Exception):
+                ent_reg = self._get_entity_registry()
+                entry = get_entity_entry(ent_reg, eid)
+        if self._is_entry_filtered(entry):
+            return False
+        if meta is None:
+            meta = self._entity_meta.get(eid)
+        if meta is None:
+            attrs = getattr(state_obj, "attributes", None) or {}
+            area_names, dev_areas, _ = self._load_registries()
+            unihome_did = self._unihome_did_map().get(eid, "")
+            meta = self._meta_from_sources(eid, attrs, entry, area_names, dev_areas, unihome_did)
+        domain = eid.split(".", 1)[0].lower()
+        cand_snap = {
+            "entity_id": eid,
+            "domain": domain,
+            "room": meta.get("room", ""),
+            "area_id": meta.get("area_id", ""),
+            "area_name": meta.get("area_name", ""),
+            "labels": list(meta.get("labels") or ()),
+            "platform": meta.get("platform", ""),
+        }
+        admitted = False
+        need_refresh = False
+        if (
+            self._hap is not None
+            and getattr(self._hap, "_running", False)
+            and getattr(self._hap, "_bridged_eids", None) is not None
+            and self._hap.matches_entity(cand_snap)
+        ):
+            self._hap._bridged_eids = self._hap._bridged_eids | {eid}
+            admitted = True
+            need_refresh = True
+        if (
+            self._matter is not None
+            and getattr(self._matter, "_running", False)
+            and getattr(self._matter, "_bridged_eids", None) is not None
+            and self._matter.matches_entity(cand_snap)
+        ):
+            self._matter._bridged_eids = self._matter._bridged_eids | {eid}
+            admitted = True
+            need_refresh = True
+        if admitted:
+            self.recompute_tracked_entities()
+            if need_refresh:
+                self._schedule_bridge_refresh()
+        return admitted
 
     @callback
     def _on_ha_state_changed(self, event: Any) -> None:
@@ -819,7 +899,8 @@ class SmartCoreOmniManager:
             return
         tracked = self._tracked_eids
         if tracked is not None and eid not in tracked:
-            return
+            if not self._admit_untracked_entity(eid, state_obj=new_st):
+                return
 
         ent_reg: Any = None
         entry: Any = None
@@ -929,7 +1010,9 @@ class SmartCoreOmniManager:
             now_ms = int(time.time() * 1000)
             for eid in eids:
                 if tracked is not None and eid not in tracked:
-                    continue
+                    if not self._admit_untracked_entity(eid):
+                        continue
+                    tracked = self._tracked_eids
                 bo_entry = self._bridge_only_desc_map.get(eid)
                 if bo_entry is not None:
                     bo_did, bo_desc = bo_entry
@@ -983,7 +1066,13 @@ class SmartCoreOmniManager:
         if self._drain_running:
             self._drain_pending = True
             return
-        self._spawn_bg(self._drain_until_empty())
+        self._drain_running = True
+        try:
+            if not self._spawn_bg(self._drain_until_empty()):
+                self._drain_running = False
+        except BaseException:
+            self._drain_running = False
+            raise
 
     async def _drain_once(self) -> bool:
         sb = self._switchboard
@@ -1000,8 +1089,19 @@ class SmartCoreOmniManager:
                     cmds = _json_loads(raw)
         if not cmds:
             return False
+        if len(cmds) == 1:
+            await self._execute_outbound_command(cmds[0])
+            return True
+        groups: dict[str, list[Mapping[str, Any]]] = {}
         for cmd in cmds:
-            await self._execute_outbound_command(cmd)
+            key = str(cmd.get("did") or cmd.get("entity_id") or "")
+            groups.setdefault(key, []).append(cmd)
+
+        async def _run_group(items: list[Mapping[str, Any]]) -> None:
+            for item in items:
+                await self._execute_outbound_command(item)
+
+        await asyncio.gather(*(_run_group(g) for g in groups.values()), return_exceptions=True)
         return True
 
     async def _drain_until_empty(self) -> None:
@@ -1117,8 +1217,11 @@ class SmartCoreOmniManager:
         try:
             await hub.set_props(did, {(siid, piid): val})
             return True
-        except Exception:
+        except NotImplementedError:
             return False
+        except Exception as err:
+            _LOG.debug("Fast-path set_props error for %s (%s): %s", eid, did, type(err).__name__)
+            return True
 
     async def _execute_outbound_command(self, cmd: Mapping[str, Any]) -> None:
         eid = str(cmd.get("entity_id") or "").strip()
@@ -1128,6 +1231,12 @@ class SmartCoreOmniManager:
         params = dict(cmd.get("params") or {}) if isinstance(cmd.get("params"), Mapping) else {}
         if not eid or not domain or not service:
             return
+        origin = str(cmd.get("origin") or "").strip().lower()
+        if origin == "gemini":
+            allowlist = self._gemini_exposed_allowlist()
+            if allowlist is not None and eid not in allowlist:
+                _LOG.debug("Blocked Gemini outbound command for unexposed entity %s", eid)
+                return
 
         if await self._try_hub_fast_path(did, eid, service, params):
             return
@@ -1160,6 +1269,17 @@ class SmartCoreOmniManager:
         *,
         origin: str = "ha",
     ) -> dict[str, Any]:
+        if self._stopped:
+            return {"dispatched": False, "error": "smartcore_stopped", "entity_id": entity_id}
+        if str(origin or "").strip().lower() == "gemini":
+            allowlist = self._gemini_exposed_allowlist()
+            if allowlist is not None and entity_id not in allowlist:
+                return {
+                    "dispatched": False,
+                    "blocked": True,
+                    "error": "entity_not_exposed",
+                    "entity_id": entity_id,
+                }
         self._ensure_listeners()
         payload = {
             "id": 0,
@@ -1173,7 +1293,7 @@ class SmartCoreOmniManager:
             "fast_path": False,
             "ts_ms": int(time.time() * 1000),
         }
-        res_raw = self._switchboard.dispatch_command_json(_json_dumps(payload, allow_nan=False, ensure_ascii=False))
+        res_raw = self.switchboard.dispatch_command_json(_json_dumps(payload, allow_nan=False, ensure_ascii=False))
         return dict(_json_loads(res_raw))
 
     async def async_stop(self) -> None:

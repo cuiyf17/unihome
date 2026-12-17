@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+from pathlib import Path
 import sys
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
@@ -12,7 +13,8 @@ from typing import TYPE_CHECKING, Any
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
 
-from .._util import accepts_kw, maybe_await, update_entry_options
+from .._util import accepts_kw, ha_config_dir, maybe_await, update_entry_options
+from ..core.redact import scrub
 from ..core.stack_adapter import central_ssh_known_hosts
 from ..ecosystems.payload import find_mesh_pool_and_transport as _find_mesh_pool_and_transport
 from .common import _answer, _fail, _is_valid_port, _LOG, _resolve_masked_secret, make_ws_cmd
@@ -35,6 +37,30 @@ def __getattr__(name: str) -> Any:
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _scrub_err_msg(err: BaseException) -> str:
+    """Scrub secrets/tokens from exception messages before returning to WebSocket clients."""
+    return scrub(str(err))[:200]
+
+
+async def _answer_scrubbed(
+    connection: Any,
+    msg: dict,
+    work: Any,
+    errors: tuple[tuple[type[BaseException], str | None], ...] = (),
+) -> None:
+    """Run ``await work()`` and scrub mapped exception messages before sending WS errors."""
+    try:
+        res = await work()
+    except Exception as err:
+        for etype, code in errors:
+            if isinstance(err, etype):
+                connection.send_error(msg["id"], code or getattr(err, "code", "failed"), _scrub_err_msg(err))
+                return
+        _fail(connection, msg, err)
+        return
+    connection.send_result(msg["id"], res)
 
 
 def _first_callable(obj: Any, *names: str) -> Any:
@@ -258,7 +284,7 @@ async def ws_ecosystem_action(hass: HomeAssistant, connection: Any, msg: dict, r
         try:
             res = await async_probe_protocol(hass, protocol, probe_cfg, rt_opts)
         except (ValueError, TypeError) as err:
-            connection.send_error(msg["id"], "invalid_args", str(err))
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
             return
         except Exception as err:
             _fail(connection, msg, err)
@@ -290,7 +316,7 @@ async def ws_ecosystem_action(hass: HomeAssistant, connection: Any, msg: dict, r
             else:
                 next_opts = dict(rt.entry.options)
     except (ValueError, TypeError) as err:
-        connection.send_error(msg["id"], "invalid_args", str(err))
+        connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
         return
     except Exception as err:
         _fail(connection, msg, err)
@@ -713,7 +739,7 @@ async def _handle_esphome_proxy_or_mesh(
                 allow_empty_host=(action in ("update_proxy", "enable_proxy", "remove_proxy")),
             )
         except ValueError as err:
-            connection.send_error(msg["id"], "invalid_args", str(err))
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
             return True
         pid = str(
             msg.get("proxy_id")
@@ -856,7 +882,7 @@ async def _handle_esphome_proxy_or_mesh(
         try:
             host = _clean_host(host_raw, "proxy host")
         except ValueError as err:
-            connection.send_error(msg["id"], "invalid_args", str(err))
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
             return True
         if not host:
             connection.send_error(msg["id"], "invalid_args", "host or known proxy_id is required")
@@ -987,14 +1013,14 @@ async def _handle_esphome_proxy_or_mesh(
             }
             connection.send_result(msg["id"], {"ok": True, **(res if isinstance(res, dict) else {})})
         except Exception as err:
-            connection.send_result(msg["id"], {"ok": False, "error": str(err)})
+            _fail(connection, msg, err)
         return True
 
     if action == "ble_self_heal":
         try:
             connection.send_result(msg["id"], await _ble_self_heal_result(rt))
         except Exception as err:
-            connection.send_result(msg["id"], {"ok": False, "error": str(err)})
+            _fail(connection, msg, err)
         return True
 
     if action == "mesh_rotate_addr":
@@ -1190,6 +1216,68 @@ _ESPHOME_PROXY_MESH_ACTIONS = frozenset({
 })
 
 
+_HA_CORE_CONFIG_NAMES = frozenset({
+    "configuration.yaml",
+    "automations.yaml",
+    "scripts.yaml",
+    "scenes.yaml",
+    "customize.yaml",
+    "secrets.yaml",
+    "secrets.yml",
+    "known_devices.yaml",
+    "ui-lovelace.yaml",
+})
+_HA_RESERVED_SUBDIRS = frozenset({
+    ".storage",
+    "custom_components",
+    "blueprints",
+    "deps",
+    "tts",
+    "www",
+})
+
+
+def _validate_esphome_yaml_dir(hass: HomeAssistant, raw_dir: str) -> str:
+    raw = str(raw_dir or "").strip()
+    if not raw:
+        return ""
+    cfg_dir = ha_config_dir(hass)
+    if cfg_dir is None:
+        raise ValueError("ha_config_dir_unavailable")
+    root_resolved = cfg_dir.resolve()
+    cand = Path(raw)
+    resolved = cand.resolve() if cand.is_absolute() else (root_resolved / cand).resolve()
+    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+        raise ValueError("yaml_dir_outside_config_dir")
+    rel = resolved.relative_to(root_resolved)
+    if rel.parts and rel.parts[0] in _HA_RESERVED_SUBDIRS:
+        raise ValueError("yaml_dir_reserved_ha_dir")
+    return str(resolved)
+
+
+def _resolve_esphome_yaml_action_dir(hass: HomeAssistant, esp_opt: Mapping[str, Any], raw_msg_dir: str) -> str:
+    raw_saved = str(esp_opt.get("yaml_dir") or "").strip()
+    saved_dir = _validate_esphome_yaml_dir(hass, raw_saved) if raw_saved else ""
+    req_raw = str(raw_msg_dir or "").strip()
+    if saved_dir:
+        if not req_raw:
+            return saved_dir
+        req_dir = _validate_esphome_yaml_dir(hass, req_raw)
+        if not Path(req_dir).resolve().is_relative_to(Path(saved_dir).resolve()):
+            raise ValueError("yaml_dir_outside_configured_dir")
+        return req_dir
+    yaml_dir = _validate_esphome_yaml_dir(hass, req_raw)
+    if not yaml_dir:
+        raise ValueError("yaml_dir_missing")
+    return yaml_dir
+
+
+def _reject_ha_core_yaml_filename(filename: str) -> None:
+    name = Path(str(filename or "").strip()).name.lower()
+    if name in _HA_CORE_CONFIG_NAMES:
+        raise ValueError("ha_core_config_forbidden")
+
+
 @make_ws_cmd("unihome/esphome_action", {
     vol.Required("action"): vol.In((
         "connect",
@@ -1271,7 +1359,7 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
         try:
             await _handle_esphome_proxy_or_mesh(hass, connection, msg, rt, action)
         except (ValueError, TypeError) as err:
-            connection.send_error(msg["id"], "invalid_args", str(err))
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
         except Exception as err:
             _fail(connection, msg, err)
         return
@@ -1282,7 +1370,11 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
         esp_opt = dict(rt.option("esphome") or {})
         if "enabled" in msg:
             esp_opt["enabled"] = bool(msg["enabled"])
-        esp_opt["yaml_dir"] = str(msg.get("yaml_dir") or "").strip()
+        try:
+            esp_opt["yaml_dir"] = _validate_esphome_yaml_dir(hass, str(msg.get("yaml_dir") or "").strip())
+        except ValueError as err:
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
+            return
         if "idle_ttl_s" in msg:
             raw_ttl = msg["idle_ttl_s"]
             if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, (int, float)) or not math.isfinite(raw_ttl):
@@ -1305,7 +1397,7 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
                     await rt.esphome.start_persistent()
             payload = await _ecosystems_payload(hass, rt, next_opts)
         except (ValueError, TypeError) as err:
-            connection.send_error(msg["id"], "invalid_args", str(err))
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
             return
         except Exception as err:
             _fail(connection, msg, err)
@@ -1351,13 +1443,15 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
 
     if action in ("yaml_list", "yaml_read", "yaml_save", "yaml_validate", "yaml_delete"):
         esp_opt = rt.option("esphome") or {}
-        yaml_dir = str(msg.get("yaml_dir") or esp_opt.get("yaml_dir") or "").strip()
+        raw_msg_dir = str(msg.get("yaml_dir") or "").strip()
         filename = str(msg.get("filename") or "").strip()
         try:
+            yaml_dir = _resolve_esphome_yaml_action_dir(hass, esp_opt, raw_msg_dir)
             if action == "yaml_list":
                 files = await list_yaml_configs(yaml_dir)
                 connection.send_result(msg["id"], {"ok": True, "yaml_dir": yaml_dir, "files": files})
                 return
+            _reject_ha_core_yaml_filename(filename)
             if action == "yaml_read":
                 res = await read_yaml_config(yaml_dir, filename)
                 connection.send_result(msg["id"], res)
@@ -1389,14 +1483,19 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
                 if not res.get("ok"):
                     connection.send_result(msg["id"], res)
                     return
-            await _sync_esphome_and_attach(hass, rt, str(esp_opt.get("yaml_dir") or yaml_dir), rt.options)
+            sync_dir = yaml_dir
+            raw_saved_dir = str(esp_opt.get("yaml_dir") or "").strip()
+            if raw_saved_dir:
+                with contextlib.suppress(ValueError):
+                    sync_dir = _validate_esphome_yaml_dir(hass, raw_saved_dir) or yaml_dir
+            await _sync_esphome_and_attach(hass, rt, sync_dir, rt.options)
             files = await list_yaml_configs(yaml_dir)
             payload = await _ecosystems_payload(hass, rt)
             connection.send_result(
                 msg["id"], {**res, "files": files, "payload": payload}
             )
         except (ValueError, FileNotFoundError) as err:
-            connection.send_error(msg["id"], "invalid_args", str(err))
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
         except Exception as err:
             _fail(connection, msg, err)
         return
@@ -1415,7 +1514,7 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
         try:
             host, port = _parse_esphome_host_port(msg, raw_cfg, "esphome host")
         except ValueError as err:
-            connection.send_error(msg["id"], "invalid_args", str(err))
+            connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
             return
         friendly = str(msg.get("friendly_name") or raw_cfg.get("friendly_name") or msg.get("name") or "").strip()
         nid = str(msg.get("node_id") or raw_cfg.get("node_id") or _node_id_slug(friendly or host)).strip()
@@ -1517,7 +1616,7 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
         connection.send_error(msg["id"], "forbidden", str(err))
         return
     except Exception as err:
-        connection.send_error(msg["id"], "esphome_failed", str(err))
+        _fail(connection, msg, err)
         return
 
     connection.send_result(msg["id"], {"ok": True, "node": node})
@@ -1537,7 +1636,7 @@ async def ws_sgcc_status(hass: HomeAssistant, connection: Any, msg: dict, rt: An
     vol.Optional("keep_password", default=False): bool,
     vol.Optional("sgcc_session", default=""): str,
     vol.Optional("auth_token", default=""): str,
-    vol.Optional("keep_token", default=False): bool,
+    vol.Optional("keep_token"): bool,
     vol.Optional("tariff_override", default=""): str,
     vol.Optional("daily_budget"): int,
     vol.Optional("fresh_hours", default=8): int,
@@ -1592,7 +1691,7 @@ async def ws_sgcc_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
             await rt.sgcc.async_clear_bad_password_cache()
         status = await rt.sgcc.async_status_payload()
     except (ValueError, TypeError) as err:
-        connection.send_error(msg["id"], "invalid_args", str(err))
+        connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
         return
     except Exception as err:
         _fail(connection, msg, err)
@@ -1603,11 +1702,13 @@ async def ws_sgcc_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
 @make_ws_cmd("unihome/sgcc_sync", {vol.Optional("force", default=False): bool}, pass_rt=True)
 async def ws_sgcc_sync(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Trigger an in-process State Grid / CSG sync and import HA Energy statistics."""
-    await _answer(
+    from unihome.platforms.sgcc.client import ApiError
+
+    await _answer_scrubbed(
         connection,
         msg,
         lambda: rt.sgcc.async_sync(force=bool(msg.get("force", False))),
-        ((Exception, "sgcc_sync_failed"),),
+        ((ApiError, "sgcc_sync_failed"),),
     )
 
 
@@ -1624,21 +1725,28 @@ def _save_csg_token(hass: HomeAssistant, rt: Any, token: str) -> None:
 }, pass_rt=True)
 async def ws_csg_qr_start(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Start China Southern Power Grid QR login flow."""
-    await _answer(
+    from unihome.platforms.sgcc.client import ApiError
+
+    await _answer_scrubbed(
         connection,
         msg,
         lambda: rt.sgcc.async_csg_qr_start(str(msg.get("channel") or "app")),
-        ((Exception, "csg_auth_failed"),),
+        ((ApiError, "csg_auth_failed"),),
     )
 
 
 @make_ws_cmd("unihome/csg_qr_poll", {vol.Required("login_id"): str}, pass_rt=True)
 async def ws_csg_qr_poll(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Poll CSG QR login status and store auth_token once confirmed."""
+    from unihome.platforms.sgcc.client import ApiError
+
     try:
         done, token = await rt.sgcc.async_csg_qr_poll(str(msg["login_id"]))
+    except ApiError as err:
+        connection.send_error(msg["id"], "csg_auth_failed", _scrub_err_msg(err))
+        return
     except Exception as err:
-        connection.send_error(msg["id"], "csg_auth_failed", str(err))
+        _fail(connection, msg, err)
         return
     if not done:
         connection.send_result(msg["id"], {"done": False})
@@ -1655,10 +1763,12 @@ async def ws_csg_qr_poll(hass: HomeAssistant, connection: Any, msg: dict, rt: An
 @make_ws_cmd("unihome/csg_sms_send", {vol.Required("phone"): str}, pass_rt=True)
 async def ws_csg_sms_send(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Send CSG SMS verification code."""
+    from unihome.platforms.sgcc.client import ApiError
+
     async def _work() -> dict[str, Any]:
         return {"ok": bool(await rt.sgcc.async_csg_sms_send(str(msg["phone"])))}
 
-    await _answer(connection, msg, _work, ((Exception, "csg_auth_failed"),))
+    await _answer_scrubbed(connection, msg, _work, ((ApiError, "csg_auth_failed"),))
 
 
 @make_ws_cmd("unihome/csg_sms_login", {
@@ -1668,14 +1778,19 @@ async def ws_csg_sms_send(hass: HomeAssistant, connection: Any, msg: dict, rt: A
 }, pass_rt=True)
 async def ws_csg_sms_login(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Complete CSG SMS (or password+SMS) login and store auth_token."""
+    from unihome.platforms.sgcc.client import ApiError
+
     try:
         token = await rt.sgcc.async_csg_sms_login(
             str(msg["phone"]),
             str(msg["code"]),
             str(msg.get("password") or ""),
         )
+    except ApiError as err:
+        connection.send_error(msg["id"], "csg_auth_failed", _scrub_err_msg(err))
+        return
     except Exception as err:
-        connection.send_error(msg["id"], "csg_auth_failed", str(err))
+        _fail(connection, msg, err)
         return
     try:
         _save_csg_token(hass, rt, token)
@@ -1689,11 +1804,13 @@ async def ws_csg_sms_login(hass: HomeAssistant, connection: Any, msg: dict, rt: 
 @make_ws_cmd("unihome/sgcc_sms_send", {vol.Required("phone"): str}, pass_rt=True)
 async def ws_sgcc_sms_send(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Send 95598 native App SMS verification code."""
+    from unihome.platforms.sgcc.client import ApiError
+
     async def _work() -> dict[str, Any]:
         res = await rt.sgcc.async_sgcc_sms_send(str(msg["phone"]))
         return {"ok": True, **res}
 
-    await _answer(connection, msg, _work, ((Exception, "sgcc_auth_failed"),))
+    await _answer_scrubbed(connection, msg, _work, ((ApiError, "sgcc_auth_failed"),))
 
 
 @make_ws_cmd("unihome/sgcc_sms_login", {
@@ -1704,6 +1821,8 @@ async def ws_sgcc_sms_send(hass: HomeAssistant, connection: Any, msg: dict, rt: 
 }, pass_rt=True)
 async def ws_sgcc_sms_login(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
     """Verify 95598 native App SMS OTP and persist session token."""
+    from unihome.platforms.sgcc.client import ApiError
+
     phone = str(msg["phone"]).strip()
     try:
         res = await rt.sgcc.async_sgcc_sms_login(
@@ -1712,8 +1831,11 @@ async def ws_sgcc_sms_login(hass: HomeAssistant, connection: Any, msg: dict, rt:
             code_key=str(msg.get("code_key") or ""),
             business_type=str(msg.get("business_type") or ""),
         )
+    except ApiError as err:
+        connection.send_error(msg["id"], "sgcc_auth_failed", _scrub_err_msg(err))
+        return
     except Exception as err:
-        connection.send_error(msg["id"], "sgcc_auth_failed", str(err))
+        _fail(connection, msg, err)
         return
     try:
         stored = dict(rt.option("sgcc") or {})
@@ -2040,7 +2162,7 @@ async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: An
                             "haier_lan": redact_haier_devices(cur_devs),
                             "discovered": [],
                             "cloud_devices": [],
-                            "sync_error": str(sync_err)[:200],
+                            "sync_error": _scrub_err_msg(sync_err),
                             "sync_error_code": getattr(sync_err, "code", type(sync_err).__name__),
                         },
                     )
@@ -2049,7 +2171,7 @@ async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: An
             else:
                 connection.send_result(msg["id"], await mgr.async_sync_devices(rt))
         except HaierCloudError as err:
-            connection.send_error(msg["id"], err.code, str(err)[:200])
+            connection.send_error(msg["id"], err.code, _scrub_err_msg(err))
         except Exception as err:
             _fail(connection, msg, err)
         return
@@ -2060,7 +2182,7 @@ async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: An
     try:
         host = _clean_host(msg.get("host"), "haier host")
     except ValueError as err:
-        connection.send_error(msg["id"], "invalid_args", str(err))
+        connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
         return
     port = msg.get("port", 56800)
     if not _is_valid_port(port):
@@ -2119,7 +2241,7 @@ def ws_haier_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> N
     try:
         host = _clean_host(msg.get("host"), "haier host")
     except ValueError as err:
-        connection.send_error(msg["id"], "invalid_args", str(err))
+        connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
         return
     port = msg.get("port", 56800)
     if not _is_valid_port(port):

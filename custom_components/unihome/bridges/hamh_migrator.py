@@ -321,12 +321,17 @@ def _parse_hamh_storage_dir(
             port_i = int(doc.get("port") or 5540)
         except (TypeError, ValueError):
             port_i = 5540
+        raw_dev_count = doc.get("deviceCount")
+        try:
+            dev_count = int(raw_dev_count) if raw_dev_count not in (None, "") else len(anchors)
+        except (TypeError, ValueError):
+            dev_count = len(anchors)
         rec: dict[str, Any] = {
             "id": bid,
             "name": str(doc.get("name") or f"Matter Hub {bid[:8]}"),
             "port": port_i,
             "status": str(doc.get("status") or "unknown"),
-            "device_count": int(doc.get("deviceCount") or len(anchors)),
+            "device_count": dev_count,
             "filter": flt,
             "feature_flags": dict(ff),
             "basic_information": dict(basic),
@@ -502,6 +507,19 @@ def _probe_pid_alive(pid: int | None) -> bool:
         return False
 
 
+def _probe_pid_command(pid: int) -> str:
+    with suppress(Exception):
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        return out.stdout.strip()
+    return ""
+
+
 def check_matter_port_conflict(
     port: int = 5540,
     http_port: int = 8482,
@@ -514,12 +532,12 @@ def check_matter_port_conflict(
     inst_list = list(installations) if installations is not None else []
     detected_http = int(http_port)
     launchd_label = ""
-    pid: int | None = None
+    pid_hint: int | None = None
     for inst in inst_list:
         if not launchd_label and inst.get("launchd_label"):
             launchd_label = str(inst["launchd_label"])
-        if not pid and isinstance(inst.get("pid"), int) and _probe_pid_alive(inst["pid"]):
-            pid = inst["pid"]
+        if pid_hint is None and isinstance(inst.get("pid"), int) and _probe_pid_alive(inst["pid"]):
+            pid_hint = inst["pid"]
         if inst.get("http_port"):
             detected_http = int(inst["http_port"])
 
@@ -527,8 +545,9 @@ def check_matter_port_conflict(
     ipv6_busy = _probe_udp_busy(socket.AF_INET6, "::", port) if probe_sockets else False
     http_alive = _probe_tcp_listening(detected_http) if probe_sockets else False
 
+    pid: int | None = None
     process_name = ""
-    if probe_sockets and (ipv4_busy or ipv6_busy) and pid is None:
+    if probe_sockets and (ipv4_busy or ipv6_busy):
         with suppress(Exception):
             out = subprocess.run(
                 ["lsof", "-nP", f"-iUDP:{int(port)}"],
@@ -544,8 +563,15 @@ def check_matter_port_conflict(
                     pid = int(cols[1])
                     break
 
-    if pid and not process_name:
-        process_name = "home-assistant-matter-hub"
+    if pid is None and pid_hint is not None:
+        hint_cmd = _probe_pid_command(pid_hint)
+        if hint_cmd:
+            if any(tok in hint_cmd.lower() for tok in ("matter", "node", "hamh")):
+                pid = pid_hint
+                process_name = Path(hint_cmd).name or hint_cmd
+        elif not probe_sockets:
+            pid = pid_hint
+            process_name = "home-assistant-matter-hub"
 
     uid_str = str(os.getuid()) if hasattr(os, "getuid") else "$(id -u)"
     user_name = getpass.getuser() or "user"

@@ -5,14 +5,18 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
+import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from unihome.platforms._lan_common import ipv4_broadcast_addrs, norm_mac_colon
 
 from .._util import norm_mac_hex, update_entry_options, valid_port
 from ..core.redact import MASK
+from .config import _clean_host
 
 _MAX_SCAN_CACHE = 64
 
@@ -974,8 +978,7 @@ def _build_stored_device(
         host = prev_host
     else:
         host = cfg_host or prev_host
-    if not host:
-        raise ValueError("host is required")
+    host = _clean_host(host, "host", allow_empty=False)
     port = _valid_port(cfg.get("port") or prev.get("port"), DEFAULT_PORTS.get(brand, 80))
     rec: dict[str, Any] = {
         "host": host,
@@ -1062,13 +1065,37 @@ def _build_stored_device(
 
 
 def _cfg_int(cfg: Mapping[str, Any], prev: Mapping[str, Any], key: str, default: int) -> int:
-    raw = cfg.get(key, prev.get(key, default))
+    raw = cfg.get(key)
+    if raw in (None, ""):
+        raw = prev.get(key, default)
+    if isinstance(raw, bool):
+        return default
     if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return default
         try:
-            return int(raw, 0) if raw else default
+            return int(s, 0)
         except ValueError:
             return default
-    return int(raw or default)
+    try:
+        return int(raw) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _scan_timeout(raw_val: Any) -> float:
+    if raw_val in (None, ""):
+        return 1.6
+    if isinstance(raw_val, bool):
+        raise ValueError("invalid scan timeout")
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid scan timeout") from exc
+    if not math.isfinite(val) or val < 0.2 or val > 15.0:
+        raise ValueError("scan timeout must be between 0.2 and 15.0 seconds")
+    return val
 
 
 async def _probe_single_brand_device(
@@ -1083,9 +1110,7 @@ async def _probe_single_brand_device(
 
     def sec(k: str) -> str:
         return _resolve_secret(cfg.get(k), prev.get(k))
-    host = op("host")
-    if not host:
-        raise ValueError("host is required")
+    host = _clean_host(op("host"), "host", allow_empty=False)
     port = _valid_port(cfg.get("port") or prev.get("port"), DEFAULT_PORTS.get(brand, 80))
 
     if brand in ("gree", "yeelight", "wiz"):
@@ -1151,10 +1176,11 @@ async def _probe_single_brand_device(
     elif brand == "panasonic":
         from unihome.platforms.panasonic import probe_panasonic_lan
 
-        raw_p = cfg.get("port") or prev.get("port")
+        raw_p = cfg.get("port") if cfg.get("port") not in (None, "") else prev.get("port")
+        pana_port = (_valid_port(raw_p, 0) or None) if raw_p not in (None, "") else None
         res = await probe_panasonic_lan(
             host=host,
-            port=int(raw_p) if raw_p not in (None, "") else None,
+            port=pana_port,
             protocol=op("protocol", "auto"),
             timeout=2.5,
         )
@@ -1343,6 +1369,7 @@ async def async_handle_lan_brands_action(
             runtime._hc_oauth_flow = {
                 "code_verifier": flow["code_verifier"],
                 "region": flow["region"],
+                "state": flow["state"],
                 "ts": time.monotonic(),
             }
         return {
@@ -1357,11 +1384,27 @@ async def async_handle_lan_brands_action(
         from unihome.platforms.homeconnect import async_fetch_cloud_profiles
 
         flow = getattr(runtime, "_hc_oauth_flow", None) if runtime is not None else None
+        if isinstance(flow, Mapping) and flow.get("ts") is not None:
+            if time.monotonic() - float(flow["ts"]) > 600.0:
+                if runtime is not None:
+                    runtime._hc_oauth_flow = None
+                raise ValueError("OAuth login session expired, please restart OAuth login")
         verifier = _opt_str(raw_cfg.get("code_verifier") or (flow or {}).get("code_verifier"))
         region = _opt_str(raw_cfg.get("region") or (flow or {}).get("region") or _default_hc_region(hass))
         code_or_url = _opt_str(raw_cfg.get("code_or_url") or raw_cfg.get("code") or raw_cfg.get("url"))
         if not verifier or not code_or_url:
             raise ValueError("Please start OAuth login first and paste the redirected code/URL")
+        expected_state = _opt_str((flow or {}).get("state") if isinstance(flow, Mapping) else "")
+        if expected_state:
+            url_state = ""
+            if "://" in code_or_url or code_or_url.startswith("?"):
+                url_state = _opt_str((parse_qs(urlsplit(code_or_url).query).get("state") or [""])[0])
+            cfg_state = _opt_str(raw_cfg.get("state"))
+            if url_state and cfg_state and not secrets.compare_digest(url_state, cfg_state):
+                raise ValueError("OAuth state mismatch; please restart OAuth login")
+            provided_state = url_state or cfg_state
+            if not provided_state or not secrets.compare_digest(provided_state, expected_state):
+                raise ValueError("OAuth state mismatch; please restart OAuth login")
         profiles = await async_fetch_cloud_profiles(code_or_url, verifier, region=region)
         if runtime is not None:
             runtime._hc_oauth_flow = None
@@ -1390,9 +1433,7 @@ async def async_handle_lan_brands_action(
     if action == "hue_pair":
         from unihome.platforms.hue import async_pair_hue_bridge
 
-        host = _opt_str(raw_cfg.get("host"))
-        if not host:
-            raise ValueError("host is required for hue_pair")
+        host = _clean_host(raw_cfg.get("host"), "host", allow_empty=False)
         port = _valid_port(raw_cfg.get("port"), DEFAULT_PORTS["hue"])
         pair_res = await async_pair_hue_bridge(
             host,
@@ -1463,7 +1504,11 @@ async def async_handle_lan_brands_action(
 
     if action == "scan":
         req_brands = raw_cfg.get("brands")
-        timeout = float(raw_cfg.get("timeout") or 1.6)
+        if req_brands is not None and (
+            isinstance(req_brands, (str, bytes)) or not isinstance(req_brands, Sequence)
+        ):
+            raise ValueError("brands must be a list of brand identifiers")
+        timeout = _scan_timeout(raw_cfg.get("timeout"))
         scan = await async_scan_lan_brands(hass, opts, brands=req_brands, timeout=timeout)
         if runtime is not None:
             runtime._lan_scan_cache = list(scan["discovered"])[:_MAX_SCAN_CACHE]
@@ -1508,10 +1553,10 @@ async def async_handle_lan_brands_action(
             dkey = _device_match_key(brand, dev)
             dhost = _opt_str(dev.get("host")).lower()
             ddid = _opt_str(dev.get("device_id")).lower()
-            matched = dkey == target_key or (
-                target_did and ddid == target_did
-            ) or (
-                not target_did and target_host and dhost == target_host
+            matched = (
+                dkey == target_key
+                or (bool(target_did) and ddid == target_did)
+                or (bool(target_host) and dhost == target_host and (not target_did or not ddid))
             )
             if not matched:
                 kept.append(dev)
@@ -1546,7 +1591,7 @@ async def async_handle_lan_brands_action(
         return {"ok": True, "lan_brands": build_lan_brands_summary(hass, opts, runtime)}
 
     if action == "connect_ready":
-        scan = await async_scan_lan_brands(hass, opts, brands=LAN_BRANDS, timeout=float(raw_cfg.get("timeout") or 1.6))
+        scan = await async_scan_lan_brands(hass, opts, brands=LAN_BRANDS, timeout=_scan_timeout(raw_cfg.get("timeout")))
         if runtime is not None:
             runtime._lan_scan_cache = list(scan["discovered"])[:_MAX_SCAN_CACHE]
         changed_brands: set[str] = set()

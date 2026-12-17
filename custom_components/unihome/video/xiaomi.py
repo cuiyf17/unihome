@@ -18,7 +18,13 @@ from ..core.cloud import StoreTokenStore, make_qr_fetcher
 from ._still_cache import StillImageCache
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.api import AuthError, CloudError, TwoFactorRequired
-from unihome.transports.cloud.legacy import LegacyApi, LegacyAuth, _strip
+from unihome.transports.cloud.legacy import (
+    LegacyApi,
+    LegacyAuth,
+    _extract_sts_cookies,
+    _is_allowed_xiaomi_url,
+    _strip,
+)
 from unihome.transports.cloud.regions import CloudEndpoints
 
 _LOG = logging.getLogger(__name__)
@@ -29,6 +35,7 @@ _EVENT_STILL_NEG_TTL_S = 60.0
 _EVENT_STILL_MAX_ENTRIES = 12
 _EVENT_STILL_MAX_BYTES = 4 * 1024 * 1024
 _MAX_AUTH_SESSIONS = 4
+_CONFIRMED_QR_GRACE_S = 60.0
 _VENDOR_NAMES = {
     1: "tutk",
     3: "agora",
@@ -45,6 +52,7 @@ class _QrFlow:
     login_url: str = ""
     state: str = "pending"
     error: str = ""
+    confirmed_at: float | None = None
     task: asyncio.Task[Any] | None = None
 
 
@@ -365,7 +373,11 @@ class XiaomiVideoAuth:
         now = time.monotonic()
         for lid, entry in list(self._qr_sessions.items()):
             if isinstance(entry, _QrFlow):
-                stale = entry.state in ("expired", "error") or now >= entry.deadline
+                if entry.state == "confirmed":
+                    grace_until = max(entry.deadline, entry.confirmed_at or entry.deadline) + _CONFIRMED_QR_GRACE_S
+                    stale = now >= grace_until
+                else:
+                    stale = entry.state in ("expired", "error") or now >= entry.deadline
                 if only_done and not stale:
                     continue
             else:
@@ -409,6 +421,7 @@ class XiaomiVideoAuth:
             await _close_obj(flow.auth)
         else:
             flow.state = "confirmed"
+            flow.confirmed_at = time.monotonic()
 
     async def async_qr_start(self, region: str = "cn") -> dict[str, Any]:
         """Start an isolated Mi Home QR login with background long-polling for Xiaomi P2P video."""
@@ -486,6 +499,7 @@ class XiaomiVideoAuth:
         self._api = LegacyApi(entry.auth)
         self._loaded = True
         self._no_dedicated_token = False
+        self.clear_still_cache()
         return {"ok": True, "status": "confirmed", **(await self.async_status())}
 
     async def async_password_login(self, username: str, password: str, region: str = "cn") -> dict[str, Any]:
@@ -523,6 +537,7 @@ class XiaomiVideoAuth:
         self._api = LegacyApi(auth)
         self._loaded = True
         self._no_dedicated_token = False
+        self.clear_still_cache()
         return {"ok": True, "status": "confirmed", **(await self.async_status())}
 
     async def _start_2fa(self, auth: LegacyAuth, notification_url: str) -> dict[str, Any]:
@@ -605,81 +620,113 @@ class XiaomiVideoAuth:
         hdr = {"User-Agent": flow.auth.user_agent}
         cookies = {"identity_session": flow.identity_session} if flow.identity_session else {}
         base = flow.auth.endpoints.account_base
-        async with sess.post(
-            f"{base}/identity/auth/verify{vname}?_flag={flow.flag}&ticket={quote(ticket)}&trust=false&_json=true",
-            headers=hdr,
-            cookies=cookies,
-        ) as r:
-            v1 = _strip(await r.text())
-        if int(v1.get("code") or 0) != 0 or not v1.get("location"):
-            return {"ok": False, "status": "error", "error": f"验证码校验失败 ({v1.get('desc') or v1.get('code')})"}
+        adopted_auth = False
+        try:
+            async with sess.post(
+                f"{base}/identity/auth/verify{vname}?_flag={flow.flag}&ticket={quote(ticket)}&trust=false&_json=true",
+                headers=hdr,
+                cookies=cookies,
+            ) as r:
+                v1 = _strip(await r.text())
+            if int(v1.get("code") or 0) != 0 or not v1.get("location"):
+                return {"ok": False, "status": "error", "error": f"验证码校验失败 ({v1.get('desc') or v1.get('code')})"}
 
-        url = str(v1["location"])
-        user_id = c_user_id = pass_token = service_token = ssecurity = ""
-        followed_skip = False
-        for _ in range(8):
-            parsed = urlparse(url)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                break
-            async with sess.get(url, headers=hdr, allow_redirects=False) as r:
-                for ck_name in ("userId", "cUserId", "passToken", "serviceToken"):
-                    ck = r.cookies.get(ck_name)
-                    if ck is None or not ck.value:
+            url = str(v1["location"])
+            api_host = (urlparse(flow.auth.endpoints.legacy_api_base).hostname or "").strip().lower()
+            preferred_hosts = (
+                (api_host, "api.io.mi.com") if api_host and api_host != "api.io.mi.com" else ("api.io.mi.com",)
+            )
+            best_token: tuple[int, int, str] | None = None
+            seq = 0
+            user_id = c_user_id = pass_token = ssecurity = ""
+            followed_skip = False
+            for _ in range(8):
+                parsed = urlparse(url)
+                if not _is_allowed_xiaomi_url(url, flow.auth.endpoints):
+                    self._2fa_sessions.pop(verify_id, None)
+                    await _close_obj(flow.auth)
+                    return {"ok": False, "status": "error", "error": "二次验证跳转地址不受信任"}
+                async with sess.get(url, headers=hdr, allow_redirects=False) as r:
+                    cands, pt, uid_ck, cuid_ck = _extract_sts_cookies(
+                        r, parsed.hostname or "", preferred_hosts
+                    )
+                    if pt:
+                        pass_token = pt
+                    if uid_ck:
+                        user_id = uid_ck
+                    if cuid_ck:
+                        c_user_id = cuid_ck
+                    for tier, val in cands:
+                        seq += 1
+                        cand = (tier, seq, val)
+                        if best_token is None or (cand[0], cand[1]) > (best_token[0], best_token[1]):
+                            best_token = cand
+                    ext = r.headers.get("Extension-Pragma")
+                    if ext and not ssecurity:
+                        with contextlib.suppress(ValueError, TypeError):
+                            ssecurity = str(json.loads(ext).get("ssecurity") or "")
+                    if ssecurity and best_token is not None and best_token[0] >= 3:
+                        break
+                    loc = r.headers.get("Location")
+                    if 300 <= r.status < 400 and loc:
+                        next_url = urljoin(url, loc)
+                        if not _is_allowed_xiaomi_url(next_url, flow.auth.endpoints):
+                            self._2fa_sessions.pop(verify_id, None)
+                            await _close_obj(flow.auth)
+                            return {"ok": False, "status": "error", "error": "二次验证跳转地址不受信任"}
+                        url = next_url
                         continue
-                    if ck_name == "userId":
-                        user_id = ck.value
-                    elif ck_name == "cUserId":
-                        c_user_id = ck.value
-                    elif ck_name == "passToken":
-                        pass_token = ck.value
-                    elif ck_name == "serviceToken":
-                        service_token = ck.value
-                ext = r.headers.get("Extension-Pragma")
-                if ext and not ssecurity:
-                    with contextlib.suppress(ValueError, TypeError):
-                        ssecurity = str(json.loads(ext).get("ssecurity") or "")
-                loc = r.headers.get("Location")
-                if 300 <= r.status < 400 and loc:
-                    url = urljoin(url, loc)
-                    continue
-                if not followed_skip:
-                    skip_vals = parse_qs(parsed.query).get("skipUrl")
-                    if skip_vals and skip_vals[0]:
-                        followed_skip = True
-                        url = urljoin(url, skip_vals[0])
-                        continue
-                break
+                    if not followed_skip:
+                        skip_vals = parse_qs(parsed.query).get("skipUrl")
+                        if skip_vals and skip_vals[0]:
+                            followed_skip = True
+                            next_url = urljoin(url, skip_vals[0])
+                            if not _is_allowed_xiaomi_url(next_url, flow.auth.endpoints):
+                                self._2fa_sessions.pop(verify_id, None)
+                                await _close_obj(flow.auth)
+                                return {"ok": False, "status": "error", "error": "二次验证跳转地址不受信任"}
+                            url = next_url
+                            continue
+                    break
 
-        self._2fa_sessions.pop(verify_id, None)
-        if ssecurity and service_token:
-            tok: dict[str, Any] = {
-                "kind": "legacy",
-                "user_id": user_id,
-                "c_user_id": c_user_id,
-                "ssecurity": ssecurity,
-                "service_token": service_token,
-            }
-            if pass_token:
-                tok["pass_token"] = pass_token
-            flow.auth._token = tok
-            flow.auth._loaded = True
-            await flow.auth.store.save(tok)
-        elif user_id and pass_token:
-            ok = await flow.auth._login_with_pass_token(user_id, pass_token)
-            if not ok:
+            service_token = best_token[2] if best_token is not None else ""
+            self._2fa_sessions.pop(verify_id, None)
+            if ssecurity and service_token:
+                tok: dict[str, Any] = {
+                    "kind": "legacy",
+                    "user_id": user_id,
+                    "c_user_id": c_user_id,
+                    "ssecurity": ssecurity,
+                    "service_token": service_token,
+                }
+                if pass_token:
+                    tok["pass_token"] = pass_token
+                flow.auth._token = tok
+                flow.auth._loaded = True
+                await flow.auth.store.save(tok)
+            elif user_id and pass_token:
+                ok = await flow.auth._login_with_pass_token(user_id, pass_token)
+                if not ok:
+                    await _close_obj(flow.auth)
+                    return {"ok": False, "status": "error", "error": "二次验证通过但换取视频令牌失败"}
+            else:
                 await _close_obj(flow.auth)
-                return {"ok": False, "status": "error", "error": "二次验证通过但换取视频令牌失败"}
-        else:
-            await _close_obj(flow.auth)
-            return {"ok": False, "status": "error", "error": "二次验证未返回完整视频会话凭据"}
+                return {"ok": False, "status": "error", "error": "二次验证未返回完整视频会话凭据"}
 
-        await _close_obj(self._api)
-        await _close_obj(self._auth)
-        self._auth = flow.auth
-        self._api = LegacyApi(flow.auth)
-        self._loaded = True
-        self._no_dedicated_token = False
-        return {"ok": True, "status": "confirmed", **(await self.async_status())}
+            await _close_obj(self._api)
+            await _close_obj(self._auth)
+            self._auth = flow.auth
+            self._api = LegacyApi(flow.auth)
+            adopted_auth = True
+            self._loaded = True
+            self._no_dedicated_token = False
+            self.clear_still_cache()
+            return {"ok": True, "status": "confirmed", **(await self.async_status())}
+        except BaseException:
+            if not adopted_auth:
+                self._2fa_sessions.pop(verify_id, None)
+                await _close_obj(flow.auth)
+            raise
 
     async def _cancel_and_await_background_tasks(self) -> None:
         pending: list[asyncio.Task[Any]] = list(self._still.drain_tasks())

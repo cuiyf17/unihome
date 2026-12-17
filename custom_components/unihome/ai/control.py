@@ -316,7 +316,7 @@ class AiManager:
                                    interval_s=int(self.cfg.get("steward_interval_s") or 900))
         raw_rules = (getattr(self.rt.entry, "options", None) or {}).get("ai_rules")
         stored = fast_copy(raw_rules) if raw_rules else list(DEFAULT_OPTIONS["ai_rules"])
-        if self.enabled and stored:
+        if stored:
             if stored != self.book.to_store():
                 self.book.load(stored)
         elif self._book is not None and self._book.rules:
@@ -779,18 +779,26 @@ class AiManager:
         self._save_rules()
         return rule
 
+    def _ensure_book_loaded(self) -> RuleBook:
+        if self._book is None:
+            raw = (getattr(self.rt.entry, "options", None) or {}).get("ai_rules")
+            stored = fast_copy(raw) if raw else list(DEFAULT_OPTIONS["ai_rules"])
+            if stored:
+                self.book.load(stored)
+        return self.book
+
     def approve_rule(self, rid: str) -> dict[str, Any]:
-        r = self.book.approve(rid)
+        r = self._ensure_book_loaded().approve(rid)
         self._save_rules()
         return r
 
     def disable_rule(self, rid: str) -> dict[str, Any]:
-        r = self.book.disable(rid)
+        r = self._ensure_book_loaded().disable(rid)
         self._save_rules()
         return r
 
     def delete_rule(self, rid: str) -> None:
-        self.book.delete(rid)
+        self._ensure_book_loaded().delete(rid)
         self._save_rules()
 
     def _save_rules(self) -> None:
@@ -883,7 +891,7 @@ class AiManager:
             "key_set": bool(self.cfg.get("api_key")),
             "allowed": self.allowed,
             "steward": steward_st,
-            "rules": len(self._book.rules) if self._book is not None else 0,
+            "rules": len(self.rule_rows()),
             "pending": len(self._service.pending()) if self._service is not None else 0,
             "privacy": dict(PRIVACY),
         }

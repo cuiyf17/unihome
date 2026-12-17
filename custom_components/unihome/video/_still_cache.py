@@ -70,6 +70,8 @@ class StillImageCache:
         """Store *data* (or negative ``None`` marker) under *key*, evicting oldest entries as needed."""
         self.prune(now)
         self.drop(key)
+        if self.max_entries <= 0:
+            return
         if data is not None and ((reject_empty and len(data) <= 0) or len(data) > self.max_bytes):
             return
         data_len = len(data) if data is not None else 0

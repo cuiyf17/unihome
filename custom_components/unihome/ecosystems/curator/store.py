@@ -40,9 +40,9 @@ def _normalize_room_entry(raw: Mapping[str, Any], area_id: str) -> dict[str, str
         policy = "strip_for_hk_keep_for_voice"
     return {
         "ha_name": ha_name,
-        "google_room": str(raw.get("google_room") or ha_name).strip() or ha_name,
-        "homekit_room": str(raw.get("homekit_room") or ha_name).strip() or ha_name,
-        "matter_room": str(raw.get("matter_room") or ha_name).strip() or ha_name,
+        "google_room": str(raw.get("google_room") or "").strip(),
+        "homekit_room": str(raw.get("homekit_room") or "").strip(),
+        "matter_room": str(raw.get("matter_room") or "").strip(),
         "name_prefix_policy": policy,
     }
 
@@ -150,22 +150,16 @@ class CuratorStore:
                 if row.get("ha_name") or not merged.get("ha_name"):
                     merged["ha_name"] = row.get("ha_name") or prev.get("ha_name") or key
                 if sc == "homekit":
-                    if row.get("homekit_room"):
-                        merged["homekit_room"] = row.get("homekit_room")
+                    if "homekit_room" in row:
+                        merged["homekit_room"] = str(row.get("homekit_room") or "").strip()
                     if row.get("name_prefix_policy"):
                         merged["name_prefix_policy"] = row.get("name_prefix_policy")
-                    merged.setdefault("google_room", row.get("google_room") or merged["ha_name"])
-                    merged.setdefault("matter_room", row.get("matter_room") or merged["ha_name"])
                 elif sc == "google_assistant":
-                    if row.get("google_room"):
-                        merged["google_room"] = row.get("google_room")
-                    merged.setdefault("homekit_room", row.get("homekit_room") or merged["ha_name"])
-                    merged.setdefault("matter_room", row.get("matter_room") or merged["ha_name"])
+                    if "google_room" in row:
+                        merged["google_room"] = str(row.get("google_room") or "").strip()
                 elif sc == "matter_bridge":
-                    if row.get("matter_room"):
-                        merged["matter_room"] = row.get("matter_room")
-                    merged.setdefault("homekit_room", row.get("homekit_room") or merged["ha_name"])
-                    merged.setdefault("google_room", row.get("google_room") or merged["ha_name"])
+                    if "matter_room" in row:
+                        merged["matter_room"] = str(row.get("matter_room") or "").strip()
                 rm[key] = _normalize_room_entry(merged, key)
             self._data["room_mapping"] = rm
             await self._async_save_locked()

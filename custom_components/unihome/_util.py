@@ -202,10 +202,11 @@ def _iter_registry_entries(reg: Any, attr: str) -> Iterator[Any]:
     if type(collection) is dict:
         yield from collection.values()
         return
-    data = getattr(collection, "data", None)
-    if isinstance(data, dict):
-        yield from data.values()
-        return
+    if isinstance(collection, Mapping):
+        data = collection.__dict__.get("data")
+        if isinstance(data, dict):
+            yield from data.values()
+            return
     getter = getattr(reg, "async_get", None)
     for item in collection:
         if isinstance(item, str):
@@ -280,9 +281,6 @@ def entries_for_config_entry(reg: Any, entry_id: str) -> list[Any]:
         return [e for e in iter_entity_entries(reg) if getattr(e, "config_entry_id", None) == entry_id]
     devices_obj = getattr(reg, "devices", None)
     if devices_obj is not None:
-        get_for_ce = getattr(devices_obj, "get_entries_for_config_entry_id", None)
-        if callable(get_for_ce):
-            return list(get_for_ce(entry_id) or ())
         try:
             from homeassistant.helpers import device_registry as dr
 
@@ -291,6 +289,10 @@ def entries_for_config_entry(reg: Any, entry_id: str) -> list[Any]:
                 return list(fn(reg, entry_id) or ())
         except Exception:
             pass
+        if isinstance(devices_obj, Mapping):
+            get_for_ce = getattr(devices_obj, "get_entries_for_config_entry_id", None)
+            if callable(get_for_ce):
+                return list(get_for_ce(entry_id) or ())
         return [d for d in iter_device_entries(reg) if entry_id in device_config_entry_ids(d)]
     return []
 
@@ -308,6 +310,51 @@ def area_name_map(areg: Any) -> dict[str, str]:
     return out
 
 
+def get_device(
+    dev_reg: Any,
+    *,
+    identifiers: set[tuple[str, str]] | None = None,
+    connections: set[tuple[str, str]] | None = None,
+    config_entry_id: str | None = None,
+) -> Any:
+    """Resolve a HA DeviceEntry without invoking deprecated ``async_get_device`` when modern APIs exist."""
+    if dev_reg is None or (not identifiers and not connections):
+        return None
+    if config_entry_id and identifiers and len(identifiers) == 1:
+        by_ident = getattr(dev_reg, "async_get_device_by_identifier", None)
+        if callable(by_ident):
+            hit = by_ident(next(iter(identifiers)), config_entry_id)
+            if hit is not None:
+                return hit
+    get_devs = getattr(dev_reg, "async_get_devices", None)
+    if callable(get_devs):
+        rows = get_devs(identifiers=identifiers, connections=connections) or ()
+        fallback = None
+        for d in rows:
+            ceids = device_config_entry_ids(d)
+            if not config_entry_id or config_entry_id in ceids:
+                return d
+            if fallback is None:
+                fallback = d
+        if fallback is not None:
+            return fallback
+        return None
+    fn = getattr(dev_reg, "async_get_device", None)
+    if callable(fn):
+        hit = fn(identifiers=identifiers, connections=connections)
+        if hit is not None:
+            return hit
+    if getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
+        id_set = set(identifiers or ())
+        conn_set = set(connections or ())
+        for d in iter_device_entries(dev_reg):
+            if id_set and (id_set & set(getattr(d, "identifiers", ()) or ())):
+                return d
+            if conn_set and (conn_set & set(getattr(d, "connections", ()) or ())):
+                return d
+    return None
+
+
 def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None) -> Any:
     """Resolve a HA DeviceEntry for ``(DOMAIN, did)`` by identifier."""
     if dev_reg is None or not did:
@@ -317,6 +364,17 @@ def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None
         hit = by_ident((DOMAIN, did), config_entry_id)
         if hit is not None:
             return hit
+    get_devs = getattr(dev_reg, "async_get_devices", None)
+    if callable(get_devs):
+        rows = get_devs(identifiers={(DOMAIN, did)}) or ()
+        fallback = None
+        for d in rows:
+            ceids = device_config_entry_ids(d)
+            if not config_entry_id or config_entry_id in ceids:
+                return d
+            if fallback is None:
+                fallback = d
+        return fallback
     fallback_hit = None
     fn = getattr(dev_reg, "async_get_device", None)
     if callable(fn):
@@ -332,13 +390,8 @@ def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None
             fallback_hit = hit
         elif is_indexed:
             return None
-    get_devs = getattr(dev_reg, "async_get_devices", None)
-    rows: Any = None
-    if callable(get_devs):
-        rows = get_devs(identifiers={(DOMAIN, did)}) or ()
-    elif getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
+    if getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
         rows = (d for d in iter_device_entries(dev_reg) if (DOMAIN, did) in (getattr(d, "identifiers", None) or ()))
-    if rows is not None:
         fallback = None
         for d in rows:
             ceids = device_config_entry_ids(d)

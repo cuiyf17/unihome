@@ -1,9 +1,12 @@
 """Sidebar panel: the single UniHome UI (vanilla web component, no build step)."""
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import logging
+import shutil
+import tempfile
 from pathlib import Path
 
 from homeassistant.core import HomeAssistant
@@ -26,6 +29,50 @@ _ASSET_FILES = (
     "ai-i18n-pt.js", "ai-i18n-pt-BR.js", "ai-i18n-ru.js", "ai-i18n-tr.js", "ai-i18n-zh-Hant.js",
 )
 _VERSION: str | None = None
+_STATIC_ROOT: Path | None = None
+_ALLOWED_ASSET_SET = frozenset(_ASSET_FILES)
+
+
+def _get_static_root() -> Path:
+    global _STATIC_ROOT
+    if _STATIC_ROOT is None or not _STATIC_ROOT.is_dir():
+        root = Path(tempfile.mkdtemp(prefix="unihome_static_"))
+        atexit.register(shutil.rmtree, root, ignore_errors=True)
+        _STATIC_ROOT = root
+    return _STATIC_ROOT
+
+
+def _sync_asset_dir(target_dir: Path) -> Path:
+    """Populate target_dir exclusively with allowlisted files from _ASSET_FILES."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for existing in list(target_dir.iterdir()):
+        if existing.name not in _ALLOWED_ASSET_SET or not existing.is_file() or existing.is_symlink():
+            if existing.is_dir() and not existing.is_symlink():
+                shutil.rmtree(existing, ignore_errors=True)
+            else:
+                existing.unlink(missing_ok=True)
+    for fname in _ASSET_FILES:
+        src = FRONTEND_DIR / fname
+        dst = target_dir / fname
+        if src.is_file():
+            try:
+                if dst.is_file() and not dst.is_symlink():
+                    s_st, d_st = src.stat(), dst.stat()
+                    if s_st.st_size == d_st.st_size and s_st.st_mtime_ns == d_st.st_mtime_ns:
+                        continue
+            except OSError:
+                pass
+            shutil.copy2(src, dst)
+        else:
+            dst.unlink(missing_ok=True)
+    return target_dir
+
+
+def _prepare_static_dirs(ver: str, need_base: bool, need_ver: bool) -> tuple[Path | None, Path | None]:
+    root = _get_static_root()
+    base_dir = _sync_asset_dir(root / "live") if need_base else None
+    ver_dir = _sync_asset_dir(root / f"v_{ver}") if need_ver else None
+    return base_dir, ver_dir
 
 
 def _version() -> str:
@@ -54,14 +101,17 @@ async def async_register_panel(hass: HomeAssistant) -> None:
     if data.get("static_registered"):
         static_paths.add(PANEL_STATIC_URL)
     ver_path = f"{PANEL_STATIC_URL}/{ver}"
+    need_base = PANEL_STATIC_URL not in static_paths
+    need_ver = ver_path not in static_paths
     to_register = []
-    if PANEL_STATIC_URL not in static_paths or ver_path not in static_paths:
+    if need_base or need_ver:
         from homeassistant.components.http import StaticPathConfig
 
-        if PANEL_STATIC_URL not in static_paths:
-            to_register.append(StaticPathConfig(PANEL_STATIC_URL, str(FRONTEND_DIR), False))
-        if ver_path not in static_paths:
-            to_register.append(StaticPathConfig(ver_path, str(FRONTEND_DIR), True))
+        base_dir, ver_dir = await _util.run_blocking(hass, _prepare_static_dirs, ver, need_base, need_ver)
+        if base_dir is not None:
+            to_register.append(StaticPathConfig(PANEL_STATIC_URL, str(base_dir), False))
+        if ver_dir is not None:
+            to_register.append(StaticPathConfig(ver_path, str(ver_dir), True))
     if to_register:
         await hass.http.async_register_static_paths(to_register)
         static_paths.update(cfg.url_path for cfg in to_register)

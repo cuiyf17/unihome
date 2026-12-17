@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
 import ssl
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+_LOG = logging.getLogger(__name__)
+_MAX_PROBE_BYTES = 262144
 
 if TYPE_CHECKING:
     from unihome.platforms.esphome import EspHomeManager, EspHomeNodeSpec, scan_yaml_dir
@@ -23,9 +27,11 @@ if TYPE_CHECKING:
         PROTOCOL_IDS,
         _PROBE_TIMEOUT_S,
         _clean_host,
+        _clean_url,
         is_protocol_enabled,
         normalize_ecosystems_config,
         split_host_list,
+        validate_protocol_config,
     )
     from .lan_brands import async_discover_aqara_whois
     from .payload import build_ecosystems_payload, is_esphome_enabled, sync_esphome_specs
@@ -195,7 +201,7 @@ async def _tcp_probe(host: str, port: int, timeout: float | None = None) -> tupl
     from unihome.net.engine import tcp_probe as _engine_tcp_probe
 
     _ensure("_clean_host", "_PROBE_TIMEOUT_S")
-    _clean_host(host, "probe host")
+    _clean_host(host, "probe host", allow_empty=False)
     eff_timeout = _PROBE_TIMEOUT_S if timeout is None else timeout
     t0 = time.monotonic()
     try:
@@ -208,6 +214,7 @@ async def _tcp_probe(host: str, port: int, timeout: float | None = None) -> tupl
 
 
 async def _default_ssl_context() -> ssl.SSLContext:
+    # Keep ImportError fallback because tests/ha/stubs lacks homeassistant.util.ssl.
     try:
         from homeassistant.util import ssl as ssl_util
 
@@ -216,20 +223,119 @@ async def _default_ssl_context() -> ssl.SSLContext:
         return await asyncio.to_thread(ssl.create_default_context)
 
 
+def _chunked_body_complete(data: bytes) -> bool:
+    pos = 0
+    n = len(data)
+    while True:
+        line_end = data.find(b"\r\n", pos)
+        if line_end < 0:
+            return False
+        size_tok = data[pos:line_end].split(b";", 1)[0].strip()
+        try:
+            size = int(size_tok, 16)
+        except ValueError:
+            return True
+        pos = line_end + 2
+        if size == 0:
+            return data.find(b"\r\n", pos) >= 0 or data[pos:] == b""
+        if pos + size + 2 > n:
+            return False
+        pos += size + 2
+
+
+def _decode_chunked_body(data: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(data)
+    while pos < n:
+        line_end = data.find(b"\r\n", pos)
+        if line_end < 0:
+            break
+        size_tok = data[pos:line_end].split(b";", 1)[0].strip()
+        try:
+            size = int(size_tok, 16)
+        except ValueError:
+            return data
+        pos = line_end + 2
+        if size == 0:
+            break
+        out.extend(data[pos : pos + size])
+        pos += size + 2
+    return bytes(out)
+
+
+def _parse_http_headers(raw_head: bytes) -> tuple[int, dict[str, str]]:
+    lines = raw_head.decode("iso-8859-1", errors="replace").split("\r\n")
+    status_parts = (lines[0] if lines else "").split()
+    status = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+    return status, headers
+
+
+async def _read_http_response(reader: Any, timeout: float) -> bytes:
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    is_stream = isinstance(reader, asyncio.StreamReader) or hasattr(reader, "at_eof")
+    while len(buf) < _MAX_PROBE_BYTES:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        chunk = await asyncio.wait_for(reader.read(4096), timeout=rem)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        sep_idx = buf.find(b"\r\n\r\n")
+        if sep_idx < 0:
+            continue
+        _, hdrs = _parse_http_headers(bytes(buf[:sep_idx]))
+        body_bytes = bytes(buf[sep_idx + 4 :])
+        if "chunked" in hdrs.get("transfer-encoding", "").lower():
+            if _chunked_body_complete(body_bytes):
+                break
+            continue
+        if "content-length" in hdrs:
+            try:
+                cl = int(hdrs["content-length"])
+            except ValueError:
+                cl = -1
+            if cl >= 0 and len(body_bytes) >= cl:
+                break
+            continue
+        if not is_stream:
+            break
+    return bytes(buf[:_MAX_PROBE_BYTES])
+
+
 async def _http_get_probe(url: str, path_suffix: str = "", timeout: float | None = None) -> dict[str, Any]:
     from unihome.net.engine import safe_close_writer
 
     _ensure("_clean_host", "_PROBE_TIMEOUT_S")
     eff_timeout = _PROBE_TIMEOUT_S if timeout is None else timeout
-    parsed = urlsplit(url.strip())
+    raw_url = str(url or "").strip()
+    if not raw_url or any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in raw_url):
+        raise ValueError("invalid probe url")
+    if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in path_suffix):
+        raise ValueError("invalid probe url path")
+    parsed = urlsplit(raw_url)
     scheme = parsed.scheme.lower()
-    host = _clean_host(parsed.hostname, "probe url host")
+    if scheme not in ("http", "https"):
+        raise ValueError("invalid probe url scheme")
+    host = _clean_host(parsed.hostname, "probe url host", allow_empty=False)
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError("invalid probe url port")
     port = parsed.port or (443 if scheme == "https" else 80)
     base_path = parsed.path.rstrip("/")
     path = f"{base_path}{path_suffix}" or "/"
     if parsed.query and not path_suffix:
         path = f"{path}?{parsed.query}"
-    host_hdr = f"{host}:{port}" if parsed.port else host
+    if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in path):
+        raise ValueError("invalid probe url path")
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    host_hdr = f"{host_fmt}:{port}" if parsed.port else host_fmt
 
     use_tls = scheme == "https"
     t0 = time.monotonic()
@@ -243,15 +349,17 @@ async def _http_get_probe(url: str, path_suffix: str = "", timeout: float | None
         req = f"GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\nUser-Agent: UniHome/1.0\r\n\r\n"
         writer.write(req.encode("ascii"))
         await asyncio.wait_for(writer.drain(), timeout=eff_timeout)
-        raw = await asyncio.wait_for(reader.read(4096), timeout=eff_timeout)
+        raw = await _read_http_response(reader, eff_timeout)
         rtt = _elapsed_ms(t0)
-        head, _, body = raw.decode("utf-8", errors="replace").partition("\r\n\r\n")
-        parts = (head.splitlines()[0] if head else "").split()
-        status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        raw_head, _, raw_body = raw.partition(b"\r\n\r\n")
+        status, hdrs = _parse_http_headers(raw_head)
+        if "chunked" in hdrs.get("transfer-encoding", "").lower():
+            raw_body = _decode_chunked_body(raw_body)
+        body = raw_body.decode("utf-8", errors="replace").strip()
         return {
             "reachable": 200 <= status < 500,
             "status": status,
-            "body": body.strip(),
+            "body": body,
             "rtt_ms": rtt,
             "error": "" if 200 <= status < 400 else f"HTTP {status or 'invalid'}",
         }
@@ -340,8 +448,10 @@ async def async_probe_protocol(
         "PROTOCOL_IDS",
         "normalize_ecosystems_config",
         "is_protocol_enabled",
+        "validate_protocol_config",
         "_collect_ha_ecosystem_data",
         "_clean_host",
+        "_clean_url",
         "split_host_list",
         "known_hubs",
         "async_discover_aqara_whois",
@@ -351,7 +461,11 @@ async def async_probe_protocol(
     eco_cfg = normalize_ecosystems_config(options)
     cur = dict(eco_cfg.get(protocol) or {})
     if isinstance(config, Mapping):
-        cur.update({k: v for k, v in config.items() if v not in (None, "")})
+        patch = {k: v for k, v in config.items() if v not in (None, "")}
+        if protocol != "aqara" and patch:
+            cur = validate_protocol_config(protocol, patch, options)
+        else:
+            cur.update(patch)
 
     if not is_protocol_enabled(protocol, cur):
         return {"protocol": protocol, "reachable": False, "error": "protocol_disabled"}
@@ -362,7 +476,7 @@ async def async_probe_protocol(
     dev_count = len(collected["proto_devices"][protocol])
 
     if protocol == "thread":
-        url = str(cur.get("otbr_url") or hints.get("otbr_url") or "").strip()
+        url = _clean_url(cur.get("otbr_url") or hints.get("otbr_url"), ("http", "https"), "otbr_url")
         if not url:
             return _probe_fallback("thread", entries, dev_count, "no_otbr_url")
         res = await _http_get_probe(url, "/node/state")
@@ -382,7 +496,7 @@ async def async_probe_protocol(
         }
 
     if protocol == "zigbee":
-        url = str(cur.get("z2m_url") or "").strip()
+        url = _clean_url(cur.get("z2m_url"), ("http", "https"), "z2m_url")
         if url:
             res = await _http_get_probe(url)
             return _probe_tcp_result(
@@ -402,7 +516,7 @@ async def async_probe_protocol(
                 hosts = [str(w["host"]) for w in whois_found if w.get("host")]
         if not hosts:
             return _probe_fallback("aqara", entries, dev_count, "no_aqara_hub")
-        target = _clean_host(hosts[0], "aqara host")
+        target = _clean_host(hosts[0], "aqara host", allow_empty=False)
         (ok_mqtt, rtt_mqtt, _), (ok_miio, rtt_miio, _), (ok_udp, rtt_udp) = await asyncio.gather(
             _tcp_probe(target, 1883, 1.5),
             _tcp_probe(target, 54321, 1.5),
@@ -421,19 +535,31 @@ async def async_probe_protocol(
         }
 
     if protocol == "matter":
-        url = str(cur.get("server_url") or hints.get("server_url") or "").strip()
+        url = _clean_url(
+            cur.get("server_url") or hints.get("server_url"),
+            ("ws", "wss", "http", "https"),
+            "server_url",
+        )
         if not url:
             return _probe_fallback("matter", entries, dev_count, "no_matter_server")
         parsed = urlsplit(url)
-        host = _clean_host(parsed.hostname, "matter server_url")
-        port = parsed.port or (443 if parsed.scheme.lower() == "wss" else 5580)
+        host = _clean_host(parsed.hostname, "matter server_url", allow_empty=False)
+        port = parsed.port or (443 if parsed.scheme.lower() in ("wss", "https") else 5580)
         return _probe_tcp_result("matter", f"{host}:{port}", dev_count, await _tcp_probe(host, port))
 
     if protocol in {"homekit", "ble"}:
         return _probe_fallback(protocol, entries, dev_count, f"no_{protocol}_detected", include_rtt=True)
 
-    mqtt_host = str(cur.get("mqtt_host") or hints.get("mqtt_host") or "").strip()
-    mqtt_port = int(cur.get("mqtt_port") or hints.get("mqtt_port") or 1883)
+    mqtt_host = _clean_host(cur.get("mqtt_host") or hints.get("mqtt_host"), "mqtt_host")
+    raw_mp = cur.get("mqtt_port") if cur.get("mqtt_port") not in (None, "") else hints.get("mqtt_port", 1883)
+    if isinstance(raw_mp, bool):
+        raise ValueError("invalid mqtt_port")
+    try:
+        mqtt_port = int(raw_mp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid mqtt_port") from exc
+    if not (1 <= mqtt_port <= 65535):
+        raise ValueError("invalid mqtt_port")
     if mqtt_host:
         return _probe_tcp_result(
             "lan_iot", f"MQTT {mqtt_host}:{mqtt_port}", dev_count, await _tcp_probe(mqtt_host, mqtt_port)
@@ -629,16 +755,23 @@ async def async_build_ecosystems_payload(
                 coros.append(matter_bridge_manager(hass, entry).async_summary())
                 tags.append("matter")
             if coros:
-                res_list = await asyncio.gather(*coros)
+                res_list = await asyncio.gather(*coros, return_exceptions=True)
                 for tag, val in zip(tags, res_list, strict=True):
+                    if isinstance(val, asyncio.CancelledError):
+                        raise val
+                    if isinstance(val, BaseException):
+                        _LOG.debug("ecosystems %s summary failed: %s", tag, val, exc_info=val)
+                        continue
                     if tag == "haier":
                         haier_account = val
                     elif tag == "panasonic":
                         panasonic_account = val
                     else:
                         matter_bridge = val
-        except Exception:
-            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            _LOG.debug("ecosystems summary gather failed: %s", err, exc_info=err)
 
     if is_esphome_enabled(options):
         yaml_dir = str(((options or {}).get("esphome") or {}).get("yaml_dir") or "")

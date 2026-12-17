@@ -737,7 +737,18 @@ async def ws_device_extended_detail(hass: HomeAssistant, connection: Any, msg: d
                     did = str(getattr(ent, "did", "") or "")
                     break
 
-    info = rt.stack.devices.get(did) if (did and getattr(rt, "stack", None)) else None
+    info = None
+    if did:
+        hub = getattr(rt, "hub", None)
+        dev_fn = getattr(hub, "device", None)
+        if callable(dev_fn):
+            info = dev_fn(did)
+        elif isinstance(getattr(hub, "devices", None), dict):
+            info = hub.devices.get(did)
+        if info is None:
+            stack_devs = getattr(getattr(rt, "stack", None), "devices", None)
+            if isinstance(stack_devs, dict):
+                info = stack_devs.get(did)
     route: dict[str, Any] = {}
     proxy_rssi: dict[str, Any] = {}
     ble_stats: dict[str, Any] = {}
@@ -754,11 +765,18 @@ async def ws_device_extended_detail(hass: HomeAssistant, connection: Any, msg: d
             if kind_key == "ble" or getattr(tr, "_rust_engine", None) is not None:
                 ble_tr = tr
                 break
-        best_fn = getattr(stack, "route_of", None)
-        if did and callable(best_fn):
-            r = best_fn(did)
-            if r is not None:
-                route = {"kind": str(getattr(r, "kind", "") or ""), "ok": bool(getattr(r, "connected", False))}
+    if did:
+        route_fn = getattr(rt, "route", None)
+        if callable(route_fn):
+            r = route_fn(did)
+            if isinstance(r, dict) and r:
+                route = dict(r)
+        if not route and stack is not None:
+            best_fn = getattr(stack, "route_of", None)
+            if callable(best_fn):
+                r = best_fn(did)
+                if r is not None:
+                    route = {"kind": str(getattr(r, "kind", "") or ""), "ok": bool(getattr(r, "connected", False))}
 
     if ble_tr is not None:
         rust_stats_fn = getattr(ble_tr, "rust_engine_stats", None)

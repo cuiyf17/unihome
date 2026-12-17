@@ -272,6 +272,7 @@ class ReadScheduler:
         self._stagger_q: collections.deque[str] = collections.deque()
         self._queued_ready: set[str] = set()
         self._workers: set[asyncio.Task[None]] = set()
+        self._cancelling_workers: set[asyncio.Task[None]] = set()
         self._stopped = False
         self._next_silence = clock() + SILENCE_CHECK_S
         self.reads = 0
@@ -319,7 +320,7 @@ class ReadScheduler:
     # -- scheduling
 
     def _eligible(self, did: str, *, boot: bool = False, now: float | None = None,
-                  count_skip: bool = True) -> bool:
+                  count_skip: bool = True, _sleepy_checked: bool = False) -> bool:
         clk = self.clock() if now is None else now
         if boot:
             seen = self.boot_read.get(did)
@@ -331,7 +332,7 @@ class ReadScheduler:
         spec = self.rt.hub.spec_for(did)
         if spec is None:
             return False
-        if is_sleepy_or_passive_device(info, spec):
+        if not _sleepy_checked and is_sleepy_or_passive_device(info, spec):
             return False
         if info.online is False and not did.startswith("proxy."):
             return False
@@ -386,7 +387,7 @@ class ReadScheduler:
         self._arm_timer(now)
 
     def request_many(self, dids: Iterable[str], delay: float = RECONNECT_READ_DELAY_S, *,
-                     boot: bool = False) -> None:
+                     boot: bool = False, _sleepy_checked: bool = False) -> None:
         """Schedule staggered per-device reads at ``delay + idx * 0.05`` seconds with a single timer."""
         if self._stopped:
             return
@@ -404,7 +405,7 @@ class ReadScheduler:
             if did in seen:
                 continue
             seen.add(did)
-            if not self._eligible(did, boot=boot, now=now, count_skip=True):
+            if not self._eligible(did, boot=boot, now=now, count_skip=True, _sleepy_checked=_sleepy_checked):
                 continue
             when_at = base + idx * 0.05
             idx += 1
@@ -601,10 +602,26 @@ class ReadScheduler:
             h.cancel()
         self._stagger_handles.clear()
         for w in tuple(self._workers):
+            if isinstance(w, asyncio.Task) and not w.done():
+                self._cancelling_workers.add(w)
+                w.add_done_callback(self._cancelling_workers.discard)
             cancel = getattr(w, "cancel", None)
             if callable(cancel):
                 cancel()
         self._workers.clear()
+
+    async def async_stop(self, timeout: float = 2.0) -> None:
+        """Cancel pending reads and await active/cancelling worker tasks up to *timeout* seconds."""
+        self.cancel()
+        pending = [w for w in tuple(self._cancelling_workers) if not w.done()]
+        if not pending:
+            return
+        done, still_pending = await asyncio.wait(pending, timeout=max(0.0, float(timeout)))
+        for t in done:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                t.result()
+        if still_pending:
+            _LOG.debug("%d ReadScheduler worker(s) did not finish within %.2fs", len(still_pending), timeout)
 
 
 # ---------------------------------------------------------------------- events
@@ -836,6 +853,11 @@ class Supervisor:
         self.reads.cancel()
         self._dismiss_central_notice()
 
+    async def async_stop(self, timeout: float = 2.0) -> None:
+        """Stop timers/subscriptions and await active ReadScheduler workers up to *timeout* seconds."""
+        self.stop()
+        await self.reads.async_stop(timeout=timeout)
+
     # -- health-change subscriptions
 
     def _sync_paths(self, paths: list[tuple[str, Any]]) -> None:
@@ -1010,7 +1032,7 @@ class Supervisor:
             else:
                 self.issues.clear(ISSUE_CENTRAL)
                 self._dismiss_central_notice()
-        elif central:
+        else:
             self.issues.clear(ISSUE_CENTRAL)
             self._dismiss_central_notice()
         cert = self.cert_error or next((e for e in (cert_renewal_error(t) for t in central) if e), "")
@@ -1099,11 +1121,11 @@ class Supervisor:
                 for d in upgrade_dids:
                     self.reads.last_read.pop(d, None)
                     self.reads.boot_read.pop(d, None)
-                self.reads.request_many(upgrade_dids, boot=False)
+                self.reads.request_many(upgrade_dids, boot=False, _sleepy_checked=True)
             if regular_dids:
-                self.reads.request_many(regular_dids, boot=boot)
+                self.reads.request_many(regular_dids, boot=boot, _sleepy_checked=True)
             return
-        self.reads.request_many(dids, boot=boot)
+        self.reads.request_many(dids, boot=boot, _sleepy_checked=True)
 
     def report_cert_renewal(self, ok: bool, reason: str = "") -> None:
         self.cert_error = "" if ok else (reason or "renewal failed")[:200]

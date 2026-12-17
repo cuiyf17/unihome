@@ -38,6 +38,7 @@ HISTORY = 60                 # latency samples kept per path (panel sparkline)
 SAMPLE_S = 10.0              # how often a latency sample is taken while the panel is open
 HEAVY_PROP_TTL_S = 300.0     # min refresh interval (s) for cached heavy router/diagnostic props
 FAST_OCCUPANCY_POLL_S = 5.0  # fast sync cadence (s) for unpushed mains-powered occupancy sensors
+_SLEEPY_CLOUD_POLL_INTERVAL_S = 600.0  # periodic cloud_http cooldown (s) for sleepy Wi-Fi devices without push
 _MAINS_OCCUPANCY_MODELS = frozenset({
     "linp.sensor_occupy.hb01",
     "linp.sensor_occupy.es4b",
@@ -520,6 +521,19 @@ def _is_sleepy_or_passive_device(hub: Any, did: str, info: Any = None) -> bool:
     return _sup_sleepy(info, spec)
 
 
+def _sleepy_wifi_cloud_pollable(info: Any, srcs: Iterable[Any]) -> bool:
+    """Return True for sleepy Wi-Fi devices (e.g. cateye/doorbell) pollable via cloud_http."""
+    if info is None:
+        return False
+    did = str(getattr(info, "did", "") or "")
+    if not did or did.startswith("blt."):
+        return False
+    proto = str(getattr(info, "protocol", "") or "").strip().lower()
+    if proto != "wifi":
+        return False
+    return "cloud_http" in {sa.kind_str(s) for s in (srcs or ())}
+
+
 class _CompiledFilterFallback:
     __slots__ = ("exc_cats", "homes", "inc_cats", "is_and", "is_default")
 
@@ -619,6 +633,7 @@ class UniHomeRuntime:
         self._poll_task: asyncio.Task | None = None
         self._poll_interval: int = 0
         self._poll_backoff: dict[str, tuple[int, float]] = {}
+        self._sleepy_cloud_poll_at: dict[str, float] = {}
         self._fast_occ_backoff: dict[str, tuple[int, float]] = {}
         self.manager = EntityManager(self)
         self._scene_adder: Callable[[list[Any]], None] | None = None
@@ -661,8 +676,14 @@ class UniHomeRuntime:
         self._health_handle: asyncio.TimerHandle | None = None   # Path Health push
         self._trim_handle: asyncio.TimerHandle | None = None
         self._cloud_stat_handle: asyncio.TimerHandle | None = None
+        self._cloud_stat_next_at: float = 0.0
         self._cloud_stats: dict[str, dict[str, Any]] = {}
         self._cloud_stat_specs: dict[str, tuple[str, str, float]] = {}
+        self._cloud_stat_dates: dict[str, tuple[int, int, int]] = {}
+        self._pushing_shared_log: bool = False
+        self._suppress_shared_log_recursion: bool = False
+        self._scene_sync_lock = asyncio.Lock()
+        self._cached_version: str | None = _INTEGRATION_VERSION or _STALE_INTEGRATION_VERSION
         self._product_names: dict[str, str] = {}
         self._active_product_names: dict[tuple[bool, str], str] = {}
         self._known_catalog_models: set[str] = set()
@@ -885,7 +906,11 @@ class UniHomeRuntime:
     def schedule_post_setup_trim(self, delay_s: float = 5.0) -> None:
         """Debounced one-shot trim releasing transient catalog/AST caches after setup."""
         def_task = getattr(self, "_deferred_add_task", None)
-        if def_task is not None and not def_task.done():
+        try:
+            cur_task = asyncio.current_task()
+        except RuntimeError:
+            cur_task = None
+        if def_task is not None and def_task is not cur_task and not def_task.done():
             return
         handle = getattr(self, "_post_trim_handle", None)
         if handle is not None:
@@ -943,6 +968,8 @@ class UniHomeRuntime:
         if not bool(cfg.get("auto_trim_enabled", True)):
             return
         self.reconfigure_auto_trim()
+        if _INTEGRATION_VERSION is None and callable(getattr(self.hass, "async_add_executor_job", None)):
+            self._spawn(_util.run_blocking(self.hass, integration_version), name="unihome_warm_version")
         self._spawn(
             self.async_trim_memory(),
             background=True,
@@ -1148,6 +1175,8 @@ class UniHomeRuntime:
         if getattr(self, "_router_ble", None) is not None or self.option("ble_ssh_proxies"):
             self._spawn(self.router_ble.start())
         self.reconfigure_auto_trim()
+        if _INTEGRATION_VERSION is None and callable(getattr(self.hass, "async_add_executor_job", None)):
+            self._spawn(_util.run_blocking(self.hass, integration_version), name="unihome_warm_version")
 
     def _start_seed_load(self) -> None:
         if getattr(self, "_stopped", False) or getattr(self, "_seeds_loaded", False):
@@ -1354,7 +1383,7 @@ class UniHomeRuntime:
         await self.mesh_self_healer.async_load()
 
     async def _async_start_esphome(self) -> None:
-        if not self.is_esphome_enabled():
+        if getattr(self, "_stopped", False) or not self.is_esphome_enabled():
             return
         from .ecosystems import async_sync_esphome_specs
 
@@ -1366,23 +1395,31 @@ class UniHomeRuntime:
                 yaml_dir=str(esp_opt.get("yaml_dir") or ""),
                 options=self.options,
             )
+            if getattr(self, "_stopped", False):
+                return
             nids = self.esphome.node_ids()
             if nids:
                 try:
                     from homeassistant.components import zeroconf as ha_zc
 
                     zc = await ha_zc.async_get_instance(self.hass)
+                    if getattr(self, "_stopped", False):
+                        return
                     self.esphome.set_zeroconf_instance(zc)
                 except Exception:
                     pass
+            if getattr(self, "_stopped", False):
+                return
             for nid in nids:
                 self.esphome_bridge.sync_node_entities(nid, only_domain="update")
             if self.mesh_pool is not None and self._mesh_mgr_detach is None:
                 attach = getattr(self.mesh_pool, "attach_esphome_manager", None)
                 if callable(attach):
                     self._mesh_mgr_detach = attach(self.esphome)
-            if self.esphome.persistent:
+            if self.esphome.persistent and not getattr(self, "_stopped", False):
                 await self.esphome.start_persistent()
+            if getattr(self, "_stopped", False):
+                return
             if nids:
                 self._spawn(self.esphome_bridge.async_refresh_versions())
                 self._schedule_esphome_room_warmup()
@@ -1396,6 +1433,8 @@ class UniHomeRuntime:
         replay_bt: bool = True,
     ) -> tuple[Any, Any]:
         """Dynamically create/attach/start ESPHome Mesh transport when keys or proxies arrive post-boot."""
+        if getattr(self, "_stopped", False):
+            return None, None
         from .ecosystems.payload import find_mesh_pool_and_transport
         from unihome.core.types import TransportKind
 
@@ -1435,7 +1474,12 @@ class UniHomeRuntime:
                     await rescan_fn()
                 except Exception as err:
                     _LOG.warning("ESPHome Mesh rescan failed: %s", err)
+                if getattr(self, "_stopped", False):
+                    return pool, mesh_tr
             pool, mesh_tr = find_mesh_pool_and_transport(self)
+
+        if getattr(self, "_stopped", False):
+            return pool, mesh_tr
 
         if pool is not None:
             if getattr(self, "mesh_pool", None) is None:
@@ -1459,7 +1503,7 @@ class UniHomeRuntime:
                         pkey not in existing_cfgs or (row.get("mac") and not getattr(existing_cfgs[pkey], "mac", ""))
                     ):
                         add_fn(dict(row))
-            if not getattr(pool, "_running", False):
+            if not getattr(pool, "_running", False) and not getattr(self, "_stopped", False):
                 start_fn = getattr(pool, "start", None)
                 if callable(start_fn):
                     try:
@@ -1468,6 +1512,11 @@ class UniHomeRuntime:
                             await res
                     except Exception as err:
                         _LOG.debug("ESPHome Mesh pool start skipped: %s", err)
+                    if getattr(self, "_stopped", False):
+                        return pool, mesh_tr
+
+        if getattr(self, "_stopped", False):
+            return pool, mesh_tr
 
         if sync_keys and mesh_tr is not None:
             sk_fn = getattr(mesh_tr, "sync_keys", None)
@@ -1598,48 +1647,70 @@ class UniHomeRuntime:
         """Create or update HA scene entities from the account snapshot; remove vanished ones."""
         if self._scene_adder is None or self.account is None:
             return 0
-        scenes_fn = getattr(self.account, "scenes", None)
-        rows = list(scenes_fn()) if callable(scenes_fn) else []
-        from .scene import UniHomeScene
+        lock = getattr(self, "_scene_sync_lock", None)
+        if lock is None:
+            lock = self._scene_sync_lock = asyncio.Lock()
+        async with lock:
+            scenes_fn = getattr(self.account, "scenes", None)
+            rows = list(scenes_fn()) if callable(scenes_fn) else []
+            from .scene import UniHomeScene
 
-        wanted = {str(r["id"]): r for r in rows if r.get("id") and r.get("name")}
-        removed = [sid for sid in list(self._scene_entities) if sid not in wanted]
-        for sid in removed:
-            ent = self._scene_entities.pop(sid)
-            rm = getattr(ent, "async_remove", None)
-            if callable(rm):
-                try:
-                    await rm(force_remove=True)
-                except Exception:
-                    _LOG.debug("scene removal failed for %s", sid)
-        to_add: list[Any] = []
-        for sid, row in wanted.items():
-            if sid in self._scene_entities:
-                ent = self._scene_entities[sid]
-                ent._attr_name = str(row["name"])
-                ent.home_id = str(row.get("home_id") or "")
-                continue
-            ent = UniHomeScene(self, row)
-            self._scene_entities[sid] = ent
-            to_add.append(ent)
-        if to_add:
-            self._scene_adder(to_add)
-        return len(self._scene_entities)
+            wanted = {str(r["id"]): r for r in rows if r.get("id") and r.get("name")}
+            removed = [sid for sid in list(self._scene_entities) if sid not in wanted]
+            for sid in removed:
+                ent = self._scene_entities.pop(sid)
+                rm = getattr(ent, "async_remove", None)
+                if callable(rm):
+                    try:
+                        await rm(force_remove=True)
+                    except Exception:
+                        _LOG.debug("scene removal failed for %s", sid)
+            to_add: list[Any] = []
+            for sid, row in wanted.items():
+                if sid in self._scene_entities:
+                    ent = self._scene_entities[sid]
+                    new_name = str(row["name"])
+                    new_home = str(row.get("home_id") or "")
+                    changed = (
+                        getattr(ent, "_attr_name", None) != new_name
+                        or getattr(ent, "home_id", None) != new_home
+                    )
+                    ent._attr_name = new_name
+                    ent.home_id = new_home
+                    if changed and getattr(ent, "hass", None) is not None:
+                        write_state = getattr(ent, "async_write_ha_state", None)
+                        if callable(write_state):
+                            write_state()
+                    continue
+                ent = UniHomeScene(self, row)
+                self._scene_entities[sid] = ent
+                to_add.append(ent)
+            if to_add:
+                self._scene_adder(to_add)
+            return len(self._scene_entities)
 
     def start_polling(self) -> None:
         """Refresh devices that have no push transport every ``poll_interval`` s (0 = off)."""
         interval = int(self.option("poll_interval") or 0)
         self._poll_interval = interval
-        if interval > 0 and self._poll_task is None and not getattr(self, "_stopped", False):
+        cur_task = getattr(self, "_poll_task", None)
+        if interval > 0 and (cur_task is None or cur_task.done()) and not getattr(self, "_stopped", False):
             bg = getattr(self.hass, "async_create_background_task", None)
             if callable(bg):
-                self._poll_task = bg(self._poll_loop(interval), name="unihome_poll")
+                task = bg(self._poll_loop(interval), name="unihome_poll")
             else:
                 loop = getattr(self.hass, "loop", None)
                 if loop is not None:
-                    self._poll_task = loop.create_task(self._poll_loop(interval))
+                    task = loop.create_task(self._poll_loop(interval))
                 else:
-                    self._poll_task = asyncio.create_task(self._poll_loop(interval))
+                    task = asyncio.create_task(self._poll_loop(interval))
+            self._poll_task = task
+
+            def _clear_poll_task(done_task: asyncio.Task[Any]) -> None:
+                if getattr(self, "_poll_task", None) is done_task:
+                    self._poll_task = None
+
+            task.add_done_callback(_clear_poll_task)
 
     def _restart_polling(self) -> None:
         task, self._poll_task = self._poll_task, None
@@ -1650,25 +1721,32 @@ class UniHomeRuntime:
 
     async def _poll_loop(self, interval: int) -> None:
         while not getattr(self, "_stopped", False):
-            full_wait = interval * random.uniform(0.9, 1.1)
-            if interval <= FAST_OCCUPANCY_POLL_S or not self._has_fast_occupancy_targets():
-                await asyncio.sleep(full_wait)
-            else:
-                remaining = full_wait
-                while remaining > 0.0 and not getattr(self, "_stopped", False):
-                    if not self._has_fast_occupancy_targets():
-                        await asyncio.sleep(remaining)
-                        break
-                    step = min(remaining, FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1))
-                    await asyncio.sleep(step)
-                    remaining -= step
-                    if getattr(self, "_stopped", False):
-                        break
-                    if remaining > 1.0:
-                        await self.async_poll_fast_occupancy_once()
-            if getattr(self, "_stopped", False):
-                break
-            await self.async_poll_once()
+            try:
+                full_wait = interval * random.uniform(0.9, 1.1)
+                if interval <= FAST_OCCUPANCY_POLL_S or not self._has_fast_occupancy_targets():
+                    await asyncio.sleep(full_wait)
+                else:
+                    remaining = full_wait
+                    while remaining > 0.0 and not getattr(self, "_stopped", False):
+                        if not self._has_fast_occupancy_targets():
+                            await asyncio.sleep(remaining)
+                            break
+                        step = min(remaining, FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1))
+                        await asyncio.sleep(step)
+                        remaining -= step
+                        if getattr(self, "_stopped", False):
+                            break
+                        if remaining > 1.0:
+                            await self.async_poll_fast_occupancy_once()
+                if getattr(self, "_stopped", False):
+                    break
+                await self.async_poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _LOG.exception("poll loop iteration failed")
+                if not getattr(self, "_stopped", False):
+                    await asyncio.sleep(min(float(interval), 5.0))
 
     def _poll_transport_context(
         self,
@@ -1828,6 +1906,23 @@ class UniHomeRuntime:
 
         from unihome.core.types import PropKey
 
+        def _cloud_push_active(t: Any, tdid: str, tpin: Any) -> bool:
+            if tpin is not None and sa.kind_str(tpin).split("#", 1)[0] == "cloud_http":
+                is_sb = getattr(t, "is_standby_for", None)
+                if callable(is_sb):
+                    with contextlib.suppress(Exception):
+                        if is_sb(tdid):
+                            return False
+                if router is not None:
+                    stats_name = getattr(router, "stats_name", None)
+                    breakers = getattr(router, "_transport_breakers", None)
+                    if callable(stats_name) and isinstance(breakers, Mapping):
+                        tbr = breakers.get(stats_name(t))
+                        if tbr is not None and str(getattr(getattr(tbr, "state", None), "name", "") or "") == "OPEN":
+                            return False
+                return True
+            return _push_active(t, tdid)
+
         def _key_pushed(tdid: str, k: Any, tsrcs: set[str], tpin: Any) -> bool:
             siid, piid = k.siid, k.piid
             for src_kind in tsrcs & per_device.keys():
@@ -1845,8 +1940,12 @@ class UniHomeRuntime:
                                 return True
                         elif t.has_push(tdid):
                             return True
-            if ("cloud_http" in tsrcs or "cloud_mqtt" in tsrcs) and tpin in (None, "cloud_http", "cloud_mqtt"):
+            if ("cloud_http" in tsrcs or "cloud_mqtt" in tsrcs) and (
+                tpin is None or sa.kind_str(tpin).split("#", 1)[0] in ("cloud_http", "cloud_mqtt")
+            ):
                 for t in push_only_per_device:
+                    if not _cloud_push_active(t, tdid, tpin):
+                        continue
                     has_pk = getattr(t, "has_pushed_key", None)
                     if callable(has_pk):
                         if has_pk(tdid, siid, piid):
@@ -2000,6 +2099,79 @@ class UniHomeRuntime:
                 _back_off(did)
         return ok_count
 
+    def _sleepy_cloud_http_available(self, did: str) -> bool:
+        """Return True when an active, non-standby, non-broken cloud_http transport can reach *did*."""
+        stack = getattr(self, "stack", None)
+        transports = getattr(stack, "transports", None) if stack is not None else None
+        if not transports:
+            return False
+        router = getattr(stack, "router", None)
+        stats_name = getattr(router, "stats_name", None) if router is not None else None
+        breakers = getattr(router, "_transport_breakers", None) if router is not None else None
+        for t in transports:
+            if sa.kind_str(getattr(t, "kind", "")) != "cloud_http":
+                continue
+            h = getattr(t, "health", None)
+            if h is not None and getattr(h, "connected", True) is False:
+                continue
+            is_sb = getattr(t, "is_standby_for", None)
+            if callable(is_sb):
+                with contextlib.suppress(Exception):
+                    if is_sb(did):
+                        continue
+            if callable(stats_name) and isinstance(breakers, Mapping):
+                tbr = breakers.get(stats_name(t))
+                if tbr is not None and str(getattr(getattr(tbr, "state", None), "name", "") or "") == "OPEN":
+                    continue
+            can_reach = getattr(t, "can_reach", None)
+            if callable(can_reach):
+                with contextlib.suppress(Exception):
+                    if not can_reach(did):
+                        continue
+            return True
+        return False
+
+    def _has_active_verified_push(self, did: str, raw_srcs: Iterable[Any]) -> bool:
+        """Return True when *did* already has an active verified push transport or recent push."""
+        (
+            _wide_push,
+            per_device,
+            push_only_per_device,
+            _local_transports,
+            router,
+            _push_active,
+            _wide_push_covers,
+            _has_active_local_read_reach,
+            _is_push_only_local,
+            _has_active_mesh_reader,
+            _poll_only_if_no_local,
+        ) = self._poll_transport_context()
+        srcs = {sa.kind_str(s) for s in (raw_srcs or ())}
+        if _wide_push_covers(did, srcs):
+            return True
+
+        def _transport_push_verified(t: Any, tdid: str) -> bool:
+            check = getattr(t, "has_verified_push", None)
+            if callable(check):
+                return bool(check(tdid))
+            return bool(t.has_push(tdid))
+
+        if any(
+            _transport_push_verified(t, did) and _push_active(t, did)
+            for k in srcs & per_device.keys()
+            for t in per_device[k]
+        ):
+            return True
+        if (
+            bool(push_only_per_device)
+            and ("cloud_http" in srcs or "cloud_mqtt" in srcs)
+            and any(_transport_push_verified(t, did) and _push_active(t, did) for t in push_only_per_device)
+        ):
+            return True
+        has_recent_push = getattr(router, "has_recent_push", None)
+        fresh = has_recent_push if callable(has_recent_push) else getattr(router, "push_sources", None)
+        return bool(callable(fresh) and self._pushed_recently(fresh, did))
+
     async def async_poll_once(self) -> int:
         (
             wide_push,
@@ -2032,6 +2204,10 @@ class UniHomeRuntime:
         now_wall = time.time()
         eligible: list[str] = []
         eligible_srcs: dict[str, set[str]] = {}
+        sleepy_poll_dids: set[str] = set()
+        sleepy_at = getattr(self, "_sleepy_cloud_poll_at", None)
+        if sleepy_at is None:
+            sleepy_at = self._sleepy_cloud_poll_at = {}
         meter_dids: list[str] = []
         meter_srcs: dict[str, set[str]] = {}
         unpushed_dids: list[str] = []
@@ -2069,7 +2245,11 @@ class UniHomeRuntime:
                     if backoff is None or now >= backoff[1]:
                         local_mips_push_dids.append(did)
                 continue      # transport-wide push covers every prop of the device
-            if _is_sleepy_or_passive_device(self.hub, did, info):
+            is_sleepy = _is_sleepy_or_passive_device(self.hub, did, info)
+            sleepy_pollable = is_sleepy and _sleepy_wifi_cloud_pollable(info, srcs)
+            if is_sleepy and not sleepy_pollable:
+                continue
+            if sleepy_pollable and not self._sleepy_cloud_http_available(did):
                 continue
             backoff = poll_backoff.get(did)
             backed_off = backoff is not None and now < backoff[1]
@@ -2092,6 +2272,19 @@ class UniHomeRuntime:
                 )
                 or (callable(fresh) and self._pushed_recently(fresh, did))
             )
+            if sleepy_pollable:
+                if fresh_skip or backed_off:
+                    continue
+                last_sleepy_at = sleepy_at.get(did)
+                if (
+                    last_sleepy_at is not None
+                    and (now - float(last_sleepy_at)) < _SLEEPY_CLOUD_POLL_INTERVAL_S
+                ):
+                    continue
+                sleepy_poll_dids.add(did)
+                eligible.append(did)
+                eligible_srcs[did] = srcs
+                continue
             if not fresh_skip:
                 if poll_only_if_no_local and self._has_local_reach(local_transports, did):
                     if (
@@ -2170,7 +2363,7 @@ class UniHomeRuntime:
                 ]
                 if callable(active_keys_fn) and rkeys:
                     filtered = active_keys_fn(did, rkeys)
-                    if filtered:
+                    if filtered is not None:
                         rkeys = filtered
                 if not rkeys:
                     continue
@@ -2226,7 +2419,7 @@ class UniHomeRuntime:
                 ]
                 if callable(active_keys_cu) and rkeys:
                     filtered = active_keys_cu(did, rkeys)
-                    if filtered:
+                    if filtered is not None:
                         rkeys = filtered
                 if not rkeys:
                     continue
@@ -2273,16 +2466,20 @@ class UniHomeRuntime:
             for did in eligible:
                 srcs = eligible_srcs.get(did, set())
                 spec = spec_for_fn(did) if callable(spec_for_fn) else None
-                if spec is not None and _is_cloud_routed(did, srcs):
+                if spec is not None and (did in sleepy_poll_dids or _is_cloud_routed(did, srcs)):
                     rkeys = [PropKey(did, p.siid, p.piid) for p in spec.iter_props() if p.readable]
                     if callable(active_keys_fn):
                         filtered = active_keys_fn(did, rkeys)
-                        if filtered:
+                        if filtered is not None:
                             rkeys = filtered
                     if rkeys:
+                        if did in sleepy_poll_dids:
+                            sleepy_at[did] = now
                         cloud_eligible_dids.append(did)
                         all_cloud_keys.extend(rkeys)
                 else:
+                    if did in sleepy_poll_dids:
+                        sleepy_at[did] = now
                     non_batched_eligible.append(did)
 
             for did, keys in meter_jobs:
@@ -2299,6 +2496,9 @@ class UniHomeRuntime:
                 cloud_unpushed_dids.append(did)
                 all_cloud_keys.extend(keys)
         else:
+            for did in eligible:
+                if did in sleepy_poll_dids:
+                    sleepy_at[did] = now
             non_batched_eligible = eligible
             non_batched_meter_jobs = meter_jobs
 
@@ -2542,11 +2742,21 @@ class UniHomeRuntime:
             for handle in er_handles.values():
                 handle.cancel()
             er_handles.clear()
+        stop_timeout = max(0.02, float(getattr(self, "_STOP_TIMEOUT_S", 5.0) or 5.0))
         poll_task, self._poll_task = self._poll_task, None
         if poll_task is not None and not poll_task.done():
             poll_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await poll_task
+            try:
+                async with asyncio.timeout(min(3.0, stop_timeout)):
+                    await poll_task
+            except asyncio.CancelledError:
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling():
+                    raise
+            except TimeoutError:
+                _LOG.warning("poll task timed out after %.1fs during stop", min(3.0, stop_timeout))
+            except Exception:
+                _LOG.debug("poll task raised during stop", exc_info=True)
         self._cancel_auto_trim_handle()
         self._poll_backoff.clear()
         fast_bo = getattr(self, "_fast_occ_backoff", None)
@@ -2585,7 +2795,6 @@ class UniHomeRuntime:
             for h in list(room_handles.values()):
                 h.cancel()
             room_handles.clear()
-        stop_timeout = max(0.02, float(getattr(self, "_STOP_TIMEOUT_S", 5.0) or 5.0))
 
         async def _bounded_stop(label: str, target: Any, timeout_s: float = stop_timeout) -> None:
             try:
@@ -2699,6 +2908,18 @@ class UniHomeRuntime:
                 except TimeoutError:
                     _LOG.warning("runtime background tasks did not finish within 3.0s")
             self._tasks.clear()
+            trigger_dids = getattr(self, "_trigger_dids", None)
+            if isinstance(trigger_dids, dict):
+                trigger_dids.clear()
+            dom_data = getattr(getattr(self, "hass", None), "data", None)
+            if isinstance(dom_data, dict):
+                dom_bucket = dom_data.get(DOMAIN)
+                if isinstance(dom_bucket, dict):
+                    td_map = dom_bucket.get("_trigger_dids")
+                    if isinstance(td_map, dict):
+                        eid_key = str(getattr(getattr(self, "entry", None), "entry_id", "") or "_default")
+                        if not td_map.get(eid_key):
+                            td_map.pop(eid_key, None)
 
     def _spawn(
         self,
@@ -2843,6 +3064,7 @@ class UniHomeRuntime:
             if getattr(self, "entry", None) is not None and self.option("auto_enable_switch_flex_mode", False):
                 self.schedule_switch_flex_mode()
             self._schedule_memory_trim()
+            self._deferred_add_task = None
             self.schedule_post_setup_trim(delay_s=1.0)
         except asyncio.CancelledError:
             raise
@@ -3024,7 +3246,6 @@ class UniHomeRuntime:
         if assigned and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
             with contextlib.suppress(Exception):
                 self.panel_push("devices", self.devices_payload())
-                self.panel_push("ecosystems", self.ecosystems_payload())
         return assigned
 
     async def _async_get_cloud_room_map(self, acct: Any) -> dict[str, tuple[str, str]]:
@@ -3311,9 +3532,14 @@ class UniHomeRuntime:
         delay_s = 25.0 if has_pending else max(15.0, float(interval_s))
         self._self_heal_watchdog = loop.call_later(delay_s, _tick)
 
-    def stop_ble_mesh_self_heal_watchdog(self) -> None:
-        """Cancel pending BLE Mesh reset self-heal timer handles."""
-        for attr in ("_self_heal_watchdog", "_self_heal_trigger_handle", "_esphome_room_warmup_handle"):
+    def stop_ble_mesh_self_heal_watchdog(self, *, include_pending: bool = True) -> None:
+        """Cancel BLE Mesh reset self-heal watchdog (and pending triggers when unloading)."""
+        attrs: tuple[str, ...] = (
+            ("_self_heal_watchdog", "_self_heal_trigger_handle", "_esphome_room_warmup_handle")
+            if include_pending
+            else ("_self_heal_watchdog",)
+        )
+        for attr in attrs:
             h = getattr(self, attr, None)
             if h is not None:
                 h.cancel()
@@ -3610,7 +3836,16 @@ class UniHomeRuntime:
         except RuntimeError:
             self._spawn(self.async_assign_ble_mesh_room(dids))
             return
-        for did in (dids or ()):
+        if dids is None:
+            if "*" not in handles:
+                def _fire_all() -> None:
+                    handles.pop("*", None)
+                    if not getattr(self, "_stopped", False):
+                        self._spawn(self.async_assign_ble_mesh_room(None))
+
+                handles["*"] = loop.call_later(delay_s, _fire_all)
+            return
+        for did in dids:
             if did in handles:
                 continue
             def _fire(target_did: str = did) -> None:
@@ -3702,11 +3937,19 @@ class UniHomeRuntime:
         specs[did] = (stat_key, stat_type, float(ratio))
         if first and not getattr(self, "_stopped", False) and getattr(self, "hass", None) is not None:
             loop = getattr(self.hass, "loop", None)
-            if loop is not None and getattr(self, "_cloud_stat_handle", None) is None:
-                self._cloud_stat_handle = loop.call_later(2.0, self._schedule_cloud_stats)
+            if loop is not None:
+                handle = getattr(self, "_cloud_stat_handle", None)
+                next_at = float(getattr(self, "_cloud_stat_next_at", 0.0) or 0.0)
+                now_mono = time.monotonic()
+                if handle is None or (next_at - now_mono) > 5.0:
+                    if handle is not None:
+                        handle.cancel()
+                    self._cloud_stat_next_at = now_mono + 2.0
+                    self._cloud_stat_handle = loop.call_later(2.0, self._schedule_cloud_stats)
 
     def _schedule_cloud_stats(self) -> None:
         self._cloud_stat_handle = None
+        self._cloud_stat_next_at = 0.0
         if getattr(self, "_stopped", False):
             return
         specs = getattr(self, "_cloud_stat_specs", None) or {}
@@ -3715,6 +3958,7 @@ class UniHomeRuntime:
         self._spawn(self.async_refresh_cloud_stats())
         loop = getattr(self.hass, "loop", None)
         if loop is not None:
+            self._cloud_stat_next_at = time.monotonic() + 900.0
             self._cloud_stat_handle = loop.call_later(900.0, self._schedule_cloud_stats)
 
     def _cloud_http_api(self) -> Any:
@@ -3767,6 +4011,10 @@ class UniHomeRuntime:
         stats_store = getattr(self, "_cloud_stats", None)
         if stats_store is None:
             stats_store = self._cloud_stats = {}
+        stat_dates = getattr(self, "_cloud_stat_dates", None)
+        if stat_dates is None:
+            stat_dates = self._cloud_stat_dates = {}
+        cur_ymd = (today_ymd.year, today_ymd.month, today_ymd.day)
         updated = 0
         for did in list(dids or specs):
             spec_tup = specs.get(did)
@@ -3774,14 +4022,39 @@ class UniHomeRuntime:
                 continue
             stat_key, stat_type, ratio = spec_tup
             rows: list[dict[str, Any]] = []
+            got_ok = False
             for dtype in (stat_type, "stat_day" if stat_type != "stat_day" else "stat_day_v3"):
                 try:
-                    rows = await api.get_statistics(did, stat_key, data_type=dtype, time_start=t_start, time_end=t_end, limit=31)
-                except Exception:
+                    res = await api.get_statistics(did, stat_key, data_type=dtype, time_start=t_start, time_end=t_end, limit=31)
+                    got_ok = True
+                    rows = list(res) if res else []
+                except Exception as err:
+                    _LOG.debug("cloud statistics fetch failed for %s (%s): %s", did, dtype, err)
                     rows = []
                 if rows:
                     break
+            if not got_ok:
+                prev_ymd = stat_dates.get(did)
+                cur = stats_store.get(did)
+                if cur is not None and prev_ymd is not None and prev_ymd != cur_ymd:
+                    changed = False
+                    if cur.get("power_cost_today", 0.0) != 0.0:
+                        cur["power_cost_today"] = 0.0
+                        changed = True
+                    if prev_ymd[:2] != cur_ymd[:2] and cur.get("power_cost_month", 0.0) != 0.0:
+                        cur["power_cost_month"] = 0.0
+                        changed = True
+                    stat_dates[did] = cur_ymd
+                    if changed:
+                        self._notify(did, "cloud_stat", None)
+                continue
             if not rows:
+                cur = stats_store.setdefault(did, {})
+                cur["power_cost_month"] = 0.0
+                cur["power_cost_today"] = 0.0
+                stat_dates[did] = cur_ymd
+                updated += 1
+                self._notify(did, "cloud_stat", None)
                 continue
             today_val = 0.0
             month_sum = 0.0
@@ -3791,8 +4064,14 @@ class UniHomeRuntime:
                 ts = row.get("time")
                 if val is None:
                     continue
-                if isinstance(ts, (int, float)):
-                    dt_row = _dt.datetime.fromtimestamp(float(ts), tz=now_dt.tzinfo).date()
+                ts_num: float | None = None
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                    ts_num = float(ts)
+                elif isinstance(ts, str):
+                    with contextlib.suppress(ValueError):
+                        ts_num = float(ts.strip())
+                if ts_num is not None and math.isfinite(ts_num):
+                    dt_row = _dt.datetime.fromtimestamp(ts_num, tz=now_dt.tzinfo).date()
                     if dt_row.year == today_ymd.year and dt_row.month == today_ymd.month:
                         month_sum += val * ratio
                     if dt_row == today_ymd:
@@ -3802,10 +4081,8 @@ class UniHomeRuntime:
                     month_sum += val * ratio
             cur = stats_store.setdefault(did, {})
             cur["power_cost_month"] = round(month_sum, 3)
-            if seen_today:
-                cur["power_cost_today"] = round(today_val, 3)
-            elif "power_cost_today" not in cur:
-                cur["power_cost_today"] = 0.0
+            cur["power_cost_today"] = round(today_val, 3) if seen_today else 0.0
+            stat_dates[did] = cur_ymd
             updated += 1
             self._notify(did, "cloud_stat", None)
         return updated
@@ -4053,6 +4330,17 @@ class UniHomeRuntime:
         return rebuilt
 
     async def _rebuild_entities(self, did: str) -> int:
+        locks = getattr(self.manager, "_did_add_locks", None)
+        locked_add = getattr(self.manager, "_async_add_device_locked", None)
+        if isinstance(locks, dict) and callable(locked_add):
+            lock = locks.get(did)
+            if lock is None:
+                lock = locks[did] = asyncio.Lock()
+            async with lock:
+                return await self._rebuild_entities_inner(did, add_fn=locked_add)
+        return await self._rebuild_entities_inner(did, add_fn=self.manager.async_add_device)
+
+    async def _rebuild_entities_inner(self, did: str, *, add_fn: Callable[[str], Any]) -> int:
         old = {d.key: effective_platform(d) for d in self.manager.descs.get(did, ())}
         for ent in self.manager.forget(did):
             remove = getattr(ent, "async_remove", None)
@@ -4061,7 +4349,7 @@ class UniHomeRuntime:
                     await remove(force_remove=True)
                 except Exception:
                     _LOG.debug("entity removal during spec refresh failed")
-        n = await self.manager.async_add_device(did)
+        n = await add_fn(did)
         new = {d.key: effective_platform(d) for d in self.manager.descs.get(did, ())}
         gone = {k: p for k, p in old.items() if p and (k not in new or new[k] != p)}
         if gone:
@@ -4168,20 +4456,24 @@ class UniHomeRuntime:
         entering_bo = sorted((self.bridge_only - before_bo) - self.excluded)
         leaving_bo = sorted((before_bo - self.bridge_only) - self.excluded)
         for did in entering_bo:
-            dropped += await self.async_drop_device(did)
             if self.hub.device(did) is not None:
-                await self.async_add_device(did)
+                had_objs = any(
+                    getattr(e, "did", None) == did for e in (getattr(self.manager, "objects", None) or {}).values()
+                )
+                await self._rebuild_entities(did)
+                if had_objs:
+                    dropped += 1
         for did in leaving_bo:
-            self.manager.forget(did)
             if self.hub.device(did) is not None:
-                await self.async_add_device(did)
+                await self._rebuild_entities(did)
                 added += 1
-        if before_bo != self.bridge_only and self.attached_smartcore is not None:
+        bo_changed = before_bo != self.bridge_only
+        if bo_changed and self.attached_smartcore is not None:
             refresh_sc = getattr(self.attached_smartcore, "async_refresh_snapshots", None)
             if callable(refresh_sc):
                 await refresh_sc()
-        if self._has_panel_subs() and (dropped or added or before != self.excluded):
-            affected = [*newly_excluded, *newly_included]
+        if self._has_panel_subs() and (dropped or added or before != self.excluded or bo_changed):
+            affected = list(dict.fromkeys([*newly_excluded, *newly_included, *entering_bo, *leaving_bo]))
             if affected:
                 self._push_devices_delta_or_full(affected)
             else:
@@ -4235,9 +4527,17 @@ class UniHomeRuntime:
         last_seen = getattr(self, "last_seen", None)
         if last_seen is not None:
             last_seen.pop(did, None)
+        pins = getattr(self, "pins", None)
+        if isinstance(pins, dict):
+            pins.pop(did, None)
         pending_pins = getattr(self, "pending_pins", None)
         if pending_pins is not None:
             pending_pins.pop(did, None)
+        room_handles = getattr(self, "_room_assign_handles", None)
+        if isinstance(room_handles, dict):
+            rh = room_handles.pop(did, None)
+            if rh is not None:
+                rh.cancel()
         listeners = getattr(self, "_listeners", None)
         if listeners is not None and not listeners.get(did):
             listeners.pop(did, None)
@@ -4482,11 +4782,22 @@ class UniHomeRuntime:
                 await asyncio.wait_for(ev.wait(), timeout=min(0.25, remaining))
 
     async def _initial_refresh(self, did: str) -> None:
-        if _is_sleepy_or_passive_device(self.hub, did):
-            self._refreshing.discard(did)
-            self._refreshed.add(did)
-            self._notify(did, "prop", None)
-            return
+        is_sleepy = _is_sleepy_or_passive_device(self.hub, did)
+        if is_sleepy:
+            dev_fn = getattr(self.hub, "device", None)
+            info = dev_fn(did) if callable(dev_fn) else None
+            sources_view = getattr(self.hub, "sources_view", None)
+            get_sources = sources_view if callable(sources_view) else getattr(self.hub, "sources", None)
+            srcs = get_sources(did) if callable(get_sources) else ()
+            if not (
+                _sleepy_wifi_cloud_pollable(info, srcs)
+                and self._sleepy_cloud_http_available(did)
+                and not self._has_active_verified_push(did, srcs)
+            ):
+                self._refreshing.discard(did)
+                self._refreshed.add(did)
+                self._notify(did, "prop", None)
+                return
         ok = False
         try:
             await self._async_ensure_seeds()
@@ -4498,6 +4809,11 @@ class UniHomeRuntime:
                 self._refreshed.add(did)
                 self._refresh_failed_at.pop(did, None)
                 self.supervisor.reads.mark_read(did)    # a path coming up right after skips it
+                if is_sleepy:
+                    sleepy_at = getattr(self, "_sleepy_cloud_poll_at", None)
+                    if sleepy_at is None:
+                        sleepy_at = self._sleepy_cloud_poll_at = {}
+                    sleepy_at[did] = time.monotonic()
         except Exception as e:
             _LOG.debug("initial read of %s failed: %s", did, type(e).__name__)
         finally:
@@ -4887,22 +5203,58 @@ class UniHomeRuntime:
             if pending is not None:
                 pending.clear()
             return
-        while pending and not getattr(self, "_stopped", False) and self._panel_subs:
-            self.panel_push("log", pending.popleft())
+        if getattr(self, "_pushing_shared_log", False):
+            return
+        batch = list(pending)
+        pending.clear()
+        self._pushing_shared_log = True
+        try:
+            for item in batch:
+                if getattr(self, "_stopped", False) or not self._panel_subs:
+                    break
+                self.panel_push("log", item)
+        finally:
+            self._pushing_shared_log = False
+        if (
+            pending
+            and self._shared_log_handle is None
+            and not getattr(self, "_stopped", False)
+            and self._panel_subs
+        ):
+            loop = getattr(self.hass, "loop", None)
+            if loop is not None:
+                self._shared_log_handle = loop.call_later(PUSH_COALESCE_S, self._flush_shared_logs)
 
     def _on_shared_log_row(self, row: dict[str, Any]) -> None:
-        if getattr(self, "_stopped", False) or not self._panel_subs:
+        if (
+            getattr(self, "_stopped", False)
+            or not self._panel_subs
+            or getattr(self, "_suppress_shared_log_recursion", False)
+        ):
             return
-        if self._shared_log_handle is None:
-            self.panel_push("log", row)
+        if self._shared_log_handle is None and not getattr(self, "_pushing_shared_log", False):
+            self._pushing_shared_log = True
+            try:
+                self.panel_push("log", row)
+            finally:
+                self._pushing_shared_log = False
             loop = getattr(self.hass, "loop", None)
-            if not getattr(self, "_stopped", False) and self._panel_subs and loop is not None:
+            if (
+                self._shared_log_handle is None
+                and not getattr(self, "_stopped", False)
+                and self._panel_subs
+                and loop is not None
+            ):
                 self._shared_log_handle = loop.call_later(PUSH_COALESCE_S, self._flush_shared_logs)
             return
         pending = self._shared_log_pending
         if pending is None:
             pending = self._shared_log_pending = collections.deque(maxlen=128)
         pending.append(row)
+        if self._shared_log_handle is None and not getattr(self, "_pushing_shared_log", False):
+            loop = getattr(self.hass, "loop", None)
+            if loop is not None:
+                self._shared_log_handle = loop.call_later(PUSH_COALESCE_S, self._flush_shared_logs)
 
     def _shared_log_listener(self, row: dict[str, Any]) -> None:
         if getattr(self, "_stopped", False) or not self._panel_subs:
@@ -4930,7 +5282,15 @@ class UniHomeRuntime:
             try:
                 cb(payload)
             except Exception:
-                _LOG.debug("panel subscriber callback failed", exc_info=True)
+                if payload.get("event") == "log":
+                    prev_sup = getattr(self, "_suppress_shared_log_recursion", False)
+                    self._suppress_shared_log_recursion = True
+                    try:
+                        _LOG.debug("panel subscriber callback failed", exc_info=True)
+                    finally:
+                        self._suppress_shared_log_recursion = prev_sup
+                else:
+                    _LOG.debug("panel subscriber callback failed", exc_info=True)
 
         self._panel_subs.append(safe_cb)
         loop = getattr(self.hass, "loop", None)
@@ -5458,7 +5818,7 @@ class UniHomeRuntime:
         if not self.latency_history:
             self.sample_latency(rows)
         return {
-            "version": integration_version(),
+            "version": self._cached_integration_version(),
             "counts": self.counts(),
             "transports": rows,
             "latency_history": {k: list(v) for k, v in self.latency_history.items()},
@@ -5518,6 +5878,8 @@ class UniHomeRuntime:
                             sig_cache.pop(d, None)
                         if isinstance(idx, dict):
                             idx.pop(d, None)
+                    if isinstance(idx, dict):
+                        self._reg_idx_fp = (-1, None)
                     return
                 self._ext_reg_gen = int(getattr(self, "_ext_reg_gen", 0)) + 1
                 self._ext_reg_idx = None
@@ -5529,6 +5891,8 @@ class UniHomeRuntime:
                         idx.pop(d, None)
                         if isinstance(sig_cache, dict):
                             sig_cache.pop(d, None)
+                    if gone:
+                        self._reg_idx_fp = (-1, None)
                 elif isinstance(sig_cache, dict):
                     sig_cache.clear()
                 return
@@ -6571,7 +6935,15 @@ class UniHomeRuntime:
         except Exception as e:
             raise HomeAssistantError(f"UniHome: set failed on {did}: {e}") from e
         bad = [r for r in res if not is_write_ok(getattr(r, "code", 0))]
-        self._notify_props_batch(did, tuple(values))
+        ok_keys = tuple(
+            (r.key.siid, r.key.piid)
+            for r in res
+            if is_write_ok(getattr(r, "code", 0)) and getattr(r, "key", None) is not None
+        )
+        if not ok_keys and res and not bad:
+            ok_keys = tuple(values)
+        if ok_keys:
+            self._notify_props_batch(did, ok_keys)
         if not bad and res:
             reads = getattr(getattr(self, "supervisor", None), "reads", None)
             note = getattr(reads, "note_push", None)
@@ -6580,6 +6952,27 @@ class UniHomeRuntime:
         if bad or not res:
             code = bad[0].code if bad else -1
             raise HomeAssistantError(f"UniHome: device {did} rejected the write (code {code})")
+
+    def _cached_integration_version(self) -> str:
+        """Return cached manifest version without synchronous file I/O on the event loop."""
+        ver = _INTEGRATION_VERSION
+        if ver is not None:
+            self._cached_version = ver
+            return ver
+        cached = getattr(self, "_cached_version", None)
+        if cached is not None:
+            return cached
+        if _STALE_INTEGRATION_VERSION is not None:
+            return _STALE_INTEGRATION_VERSION
+        hass = getattr(self, "hass", None)
+        if not getattr(self, "_stopped", False) and callable(getattr(hass, "async_add_executor_job", None)):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self._spawn(_util.run_blocking(hass, integration_version), name="unihome_warm_version")
+        return "0"
 
     async def async_action(self, did: str, siid: int, aiid: int, params: tuple = ()) -> Any:
         try:
@@ -7059,6 +7452,7 @@ def _safe(fn: Any) -> Any:
 
 
 _INTEGRATION_VERSION: str | None = None
+_STALE_INTEGRATION_VERSION: str | None = None
 _SPEC_PAGE_URL_FN: Callable[[str | None, str | None], str | None] | None = None
 _TR_EXPLAIN_PAIR: tuple[Any, Any] | None = None
 
@@ -7087,14 +7481,14 @@ def _transport_router_explain() -> tuple[Any, Any]:
 
 
 def integration_version() -> str:
-    global _INTEGRATION_VERSION
+    global _INTEGRATION_VERSION, _STALE_INTEGRATION_VERSION
     if _INTEGRATION_VERSION is not None:
         return _INTEGRATION_VERSION
     import json
-    from pathlib import Path
 
     try:
         _INTEGRATION_VERSION = str(json.loads((Path(__file__).parent / "manifest.json").read_text())["version"])
+        _STALE_INTEGRATION_VERSION = _INTEGRATION_VERSION
     except Exception:
         _INTEGRATION_VERSION = "0"
     return _INTEGRATION_VERSION
@@ -7102,7 +7496,9 @@ def integration_version() -> str:
 
 def reset_integration_version() -> None:
     """Clear the cached manifest version so in-place upgrades pick up new files on reload."""
-    global _INTEGRATION_VERSION
+    global _INTEGRATION_VERSION, _STALE_INTEGRATION_VERSION
+    if _INTEGRATION_VERSION is not None:
+        _STALE_INTEGRATION_VERSION = _INTEGRATION_VERSION
     _INTEGRATION_VERSION = None
 
 

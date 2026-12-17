@@ -136,6 +136,53 @@ def _enum_str(val: Any) -> str | None:
     return None if val is None else enum_str(val)
 
 
+def _merge_aliases(*alias_lists: Any) -> list[Any]:
+    """Merge entity aliases into a deduplicated list, preserving ``COMPUTED_NAME`` if present."""
+    from homeassistant.helpers import entity_registry as er
+
+    computed = getattr(er, "COMPUTED_NAME", None)
+    out: list[Any] = []
+    seen_str: set[str] = set()
+    seen_computed = False
+    for seq in alias_lists:
+        if not seq:
+            continue
+        items = (
+            sorted(seq, key=lambda x: (0, "") if (computed is not None and x is computed) else (1, str(x)))
+            if isinstance(seq, (set, frozenset))
+            else seq
+        )
+        for item in items:
+            if computed is not None and item is computed:
+                if not seen_computed:
+                    out.append(computed)
+                    seen_computed = True
+            elif isinstance(item, str) and item not in seen_str:
+                seen_str.add(item)
+                out.append(item)
+    return out
+
+
+_UNSET = object()
+
+
+def _can_set_own_area(entry: Any, pending_name: Any = _UNSET) -> bool:
+    """Return True if HA 2026.12 allows setting ``area_id`` on ``entry``."""
+    if getattr(entry, "device_id", None) is None:
+        return True
+    eff_name = pending_name if pending_name is not _UNSET else getattr(entry, "name", None)
+    if eff_name is not None:
+        return bool(eff_name)
+    if pending_name is _UNSET:
+        ent_name = getattr(entry, "entity_name", None)
+        if ent_name is not None:
+            return bool(ent_name)
+    orig_unprefixed = getattr(entry, "original_name_unprefixed", None)
+    if orig_unprefixed is not None:
+        return bool(orig_unprefixed)
+    return bool(getattr(entry, "original_name", None))
+
+
 def _registry_disabler_user() -> Any:
     return RegistryEntryDisabler.USER
 
@@ -334,7 +381,7 @@ def _snapshot_hass_state(
             original_icon=getattr(ent, "original_icon", None),
             area_id=getattr(ent, "area_id", None),
             labels=sorted(str(x) for x in (getattr(ent, "labels", None) or ())),
-            aliases=sorted(str(x) for x in (getattr(ent, "aliases", None) or ())),
+            aliases=sorted({x for x in (getattr(ent, "aliases", None) or ()) if isinstance(x, str)}),
             disabled_by=_enum_str(getattr(ent, "disabled_by", None)),
             hidden_by=_enum_str(getattr(ent, "hidden_by", None)),
             options=_plain_json(getattr(ent, "options", None) or {}),
@@ -606,9 +653,14 @@ async def async_apply_migration(
                 meta_kwargs["name"] = src_entry.name
             if getattr(src_entry, "icon", None) is not None:
                 meta_kwargs["icon"] = src_entry.icon
-            if getattr(src_entry, "area_id", None) is not None:
+            if getattr(src_entry, "area_id", None) is not None and _can_set_own_area(
+                tgt_entry, meta_kwargs["name"] if "name" in meta_kwargs else _UNSET
+            ):
                 meta_kwargs["area_id"] = src_entry.area_id
-            aliases = set(getattr(tgt_entry, "aliases", None) or ()) | set(getattr(src_entry, "aliases", None) or ())
+            aliases = _merge_aliases(
+                getattr(tgt_entry, "aliases", None),
+                getattr(src_entry, "aliases", None),
+            )
             if aliases or getattr(src_entry, "aliases", None) is not None:
                 meta_kwargs["aliases"] = aliases
             labels = set(getattr(tgt_entry, "labels", None) or ()) | set(getattr(src_entry, "labels", None) or ())
@@ -618,15 +670,23 @@ async def async_apply_migration(
             metadata_copied.append(orig_tgt_eid)
 
         if rename_entity_ids and orig_src_eid != orig_tgt_eid:
+            orig_src_disabled = getattr(src_entry, "disabled_by", None)
             parked = next_parked(orig_src_eid, _EntityIdPresence(ent_reg))
             src_upd: dict[str, Any] = {"new_entity_id": parked}
             if disable_source_entities:
                 src_upd["disabled_by"] = disabler_user
             ent_reg.async_update_entity(orig_src_eid, **src_upd)
+            try:
+                ent_reg.async_update_entity(orig_tgt_eid, new_entity_id=orig_src_eid, **meta_kwargs)
+            except Exception:
+                rollback_kw: dict[str, Any] = {"new_entity_id": orig_src_eid}
+                if disable_source_entities:
+                    rollback_kw["disabled_by"] = orig_src_disabled
+                with contextlib.suppress(Exception):
+                    ent_reg.async_update_entity(parked, **rollback_kw)
+                raise
             if disable_source_entities:
                 disabled_entities.append(parked)
-
-            ent_reg.async_update_entity(orig_tgt_eid, new_entity_id=orig_src_eid, **meta_kwargs)
             final_tgt_eid = orig_src_eid
             handed_over.append({"from": orig_tgt_eid, "to": orig_src_eid, "parked_source": parked})
         else:
@@ -722,10 +782,24 @@ async def async_restore_backup(hass: Any, backup_id: str) -> dict[str, Any]:
             tgt_val = s.get(fld)
             if getattr(entry, fld, None) != tgt_val:
                 upd[fld] = tgt_val
-        for set_fld in ("labels", "aliases"):
-            tgt_set = set(s.get(set_fld) or ())
-            if set(getattr(entry, set_fld, None) or ()) != tgt_set:
-                upd[set_fld] = tgt_set
+        pending_name = upd["name"] if "name" in upd else _UNSET
+        if not _can_set_own_area(entry, pending_name):
+            if getattr(entry, "area_id", None) is not None:
+                upd["area_id"] = None
+            else:
+                upd.pop("area_id", None)
+        tgt_labels = set(s.get("labels") or ())
+        if set(getattr(entry, "labels", None) or ()) != tgt_labels:
+            upd["labels"] = tgt_labels
+        tgt_aliases = _merge_aliases(s.get("aliases"))
+        cur_aliases = getattr(entry, "aliases", None) or ()
+        aliases_differ = (
+            set(cur_aliases) != set(tgt_aliases)
+            if isinstance(cur_aliases, (set, frozenset))
+            else list(cur_aliases) != tgt_aliases
+        )
+        if aliases_differ:
+            upd["aliases"] = tgt_aliases
         tgt_dis = _entity_disabler(s.get("disabled_by"))
         if _enum_str(getattr(entry, "disabled_by", None)) != _enum_str(tgt_dis):
             upd["disabled_by"] = tgt_dis
@@ -776,8 +850,14 @@ async def async_restore_backup(hass: Any, backup_id: str) -> dict[str, Any]:
         if not cid:
             continue
         tgt_ce_dis = _entry_disabler(cs.get("disabled_by"))
-        live_ce = get_entry(cid) if callable(get_entry) else None
-        if live_ce is None or _enum_str(getattr(live_ce, "disabled_by", None)) != _enum_str(tgt_ce_dis):
+        if callable(get_entry):
+            live_ce = get_entry(cid)
+            if live_ce is None:
+                _LOG.warning("Skipping config_entry restore for deleted entry %s", cid)
+                continue
+            if _enum_str(getattr(live_ce, "disabled_by", None)) != _enum_str(tgt_ce_dis):
+                await _set_config_entry_disabled_by(hass, cid, tgt_ce_dis)
+        else:
             await _set_config_entry_disabled_by(hass, cid, tgt_ce_dis)
         restored_entries.append(cid)
 

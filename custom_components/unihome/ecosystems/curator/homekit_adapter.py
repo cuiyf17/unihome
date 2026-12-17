@@ -36,10 +36,12 @@ def _find_homekit_entry(hass: Any, entry_id: str = "") -> Any:
         return None
     if not entries:
         return None
-    if entry_id:
+    target_id = str(entry_id or "").strip()
+    if target_id:
         for e in entries:
-            if str(getattr(e, "entry_id", "") or "") == entry_id:
+            if str(getattr(e, "entry_id", "") or "") == target_id:
                 return e
+        return None
     return entries[0]
 
 
@@ -53,8 +55,6 @@ def _resolve_current_homekit_eids(
         for br in bridges:
             if br.get("entry_id") == eid_target:
                 return sorted({str(x).strip() for x in (br.get("entity_ids") or ()) if str(x).strip()})
-    if bridges:
-        return sorted({str(x).strip() for x in (bridges[0].get("entity_ids") or ()) if str(x).strip()})
     return []
 
 
@@ -311,14 +311,14 @@ def build_setup_sheet(
     return sorted(grouped.values(), key=lambda r: (r["room"] == "Unassigned", r["room"]))
 
 
-async def async_plan_homekit(
+async def _async_plan_homekit_internal(
     hass: Any,
     options: CurateOptions,
     store: CuratorStore,
     *,
     include_multi_bridge_plan: bool = False,
-) -> dict[str, Any]:
-    """Build a complete dry-run curation plan for Apple HomeKit Bridge."""
+) -> tuple[dict[str, Any], dict[str, EntityRecord], dict[str, Any], Any]:
+    """Build HomeKit plan alongside reusable curation context for apply."""
     saved_rm = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
     rm_data = build_room_mapping_with_prefs(hass, saved_rm, prefs)
@@ -380,7 +380,7 @@ async def async_plan_homekit(
     stale = _stale_in_homekit_filter(entry, records)
     snapshots = await store.async_list_snapshots("homekit")
 
-    return {
+    plan = {
         "ok": True,
         "target": "homekit",
         "entry_id": entry_id,
@@ -420,6 +420,21 @@ async def async_plan_homekit(
         "prefs": prefs,
         "snapshots": snapshots,
     }
+    return plan, records, rm_by_id, entry
+
+
+async def async_plan_homekit(
+    hass: Any,
+    options: CurateOptions,
+    store: CuratorStore,
+    *,
+    include_multi_bridge_plan: bool = False,
+) -> dict[str, Any]:
+    """Build a complete dry-run curation plan for Apple HomeKit Bridge."""
+    plan, _, _, _ = await _async_plan_homekit_internal(
+        hass, options, store, include_multi_bridge_plan=include_multi_bridge_plan
+    )
+    return plan
 
 
 async def async_apply_homekit(
@@ -431,17 +446,13 @@ async def async_apply_homekit(
     overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Apply (or dry-run) HomeKit whitelist update preserving paired_clients & existing entity_config."""
-    plan = await async_plan_homekit(hass, options, store, include_multi_bridge_plan=True)
-    saved_rm = await store.async_get_room_mapping()
-    prefs = await store.async_get_prefs()
-    rm_by_id = build_room_mapping_with_prefs(hass, saved_rm, prefs)["by_area_id"]
-    curated = curate_entities(hass, options, rm_by_id)
-    records: dict[str, EntityRecord] = curated["records"]
+    plan, records, rm_by_id, entry = await _async_plan_homekit_internal(
+        hass, options, store, include_multi_bridge_plan=True
+    )
 
     final_eids, rejected_overrides = _apply_user_overrides(
         plan["recommended_entity_ids"], records, overrides
     )
-    entry = _find_homekit_entry(hass, options.entry_id)
     current_set = set(plan["current_entity_ids"])
     opts_map = copy.deepcopy(dict(getattr(entry, "options", None) or {})) if entry is not None else {}
     existing_ec = opts_map.get("entity_config") if isinstance(opts_map.get("entity_config"), Mapping) else {}
@@ -533,14 +544,16 @@ async def async_apply_homekit(
             "title": plan["bridge_title"],
         },
     )
-    hass.config_entries.async_update_entry(entry, options=new_options)
-
+    # Reset paired accessories before async_update_entry triggers a HomeKit reload;
+    # otherwise HomeKit leaves STATUS_RUNNING during reload and skips reset_accessory.
     reset_executed: list[str] = []
     if options.reset_changed_types and type_changed:
         svcs = getattr(hass, "services", None)
         if svcs is not None and hasattr(svcs, "has_service") and svcs.has_service("homekit", "reset_accessory"):
             await svcs.async_call("homekit", "reset_accessory", {"entity_id": type_changed}, blocking=True)
             reset_executed = list(type_changed)
+
+    hass.config_entries.async_update_entry(entry, options=new_options)
 
     result_base["applied"] = True
     result_base["mode_applied"] = "config_entry_options"

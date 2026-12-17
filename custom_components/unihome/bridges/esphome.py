@@ -48,9 +48,11 @@ from homeassistant.helpers.entity import Entity
 
 from unihome.platforms.esphome import (
     EspHomeManager,
-    get_esphome_versions,
     is_fake_ip,
     merge_esphome_specs,
+)
+from unihome.platforms.esphome.updater import (
+    get_esphome_versions,
     ota_update_node,
 )
 
@@ -496,15 +498,17 @@ class _UniHomeEspEntity(_EspBaseEntity):
 class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
     """Bridged ESPHome numeric or text sensor."""
 
-    __slots__ = ("_dec", "_coalesce_handle")
+    __slots__ = ("_dec", "_coalesce_handle", "_skip_throttle")
     _unrecorded_attributes = getattr(SensorEntity, "_unrecorded_attributes", frozenset()) | frozenset({"full_value"})
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._coalesce_handle: Any = None
         is_text = esp_kind == "text_sensor"
+        self._skip_throttle = is_text
         self._dec: int | None = None
         self._attr_device_class = _coerce_enum(SensorDeviceClass, getattr(info, "device_class", None))
+        self._attr_force_update = bool(getattr(info, "force_update", False))
         if not is_text:
             unit = str(getattr(info, "unit_of_measurement", "") or "").strip()
             self._attr_native_unit_of_measurement = unit or None
@@ -517,7 +521,6 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
                 self._attr_state_class = _coerce_enum(SensorStateClass, _STATE_CLASS_INT_MAP[sc])
             elif sc not in (None, 0, ""):
                 self._attr_state_class = _coerce_enum(SensorStateClass, str(getattr(sc, "name", sc)))
-            self._attr_force_update = bool(getattr(info, "force_update", False))
 
     def _cancel_coalesce(self) -> None:
         handle = self._coalesce_handle
@@ -527,12 +530,19 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
             if callable(cancel):
                 cancel()
 
+    def _snapshot(self) -> tuple[Any, Any, str | None]:
+        avail = self.available
+        val = self.native_value
+        raw = self._valid_state()
+        full = raw if isinstance(raw, str) and len(raw) > 255 else None
+        return (avail, val, full)
+
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None
         if not self._can_write_state():
             return
-        snap = (self.available, self.native_value)
-        if snap == self._last_snap:
+        snap = self._snapshot()
+        if not bool(getattr(self, "_attr_force_update", False)) and snap == self._last_snap:
             return
         self._last_snap = snap
         self.async_write_ha_state()
@@ -554,14 +564,17 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
         if not self._can_write_state():
             self._cancel_coalesce()
             return
-        avail = self.available
-        val = self.native_value
-        snap = (avail, val)
+        snap = self._snapshot()
+        if bool(getattr(self, "_attr_force_update", False)):
+            self._cancel_coalesce()
+            self._last_snap = snap
+            self.async_write_ha_state()
+            return
         prev = self._last_snap
         if snap == prev:
             self._cancel_coalesce()
             return
-        if prev is None or prev[0] != avail or prev[1] is None or val is None:
+        if self._skip_throttle or prev is None or prev[0] != snap[0] or prev[1] is None or snap[1] is None:
             self._cancel_coalesce()
             self._last_snap = snap
             self.async_write_ha_state()
@@ -1509,11 +1522,16 @@ def _looks_like_collision_suffix(eid: str, base_eid: str, suffix: str, *names: A
     return True
 
 
-def _str_aliases(entry: Any) -> set[str]:
+def _str_aliases(entry: Any) -> list[str]:
     raw = getattr(entry, "aliases", None) if entry is not None else None
     if not raw:
-        return set()
-    return {a for a in raw if isinstance(a, str)}
+        return []
+    items = (
+        sorted(a for a in raw if isinstance(a, str))
+        if isinstance(raw, (set, frozenset))
+        else [a for a in raw if isinstance(a, str)]
+    )
+    return list(dict.fromkeys(items))
 
 
 def _copy_missing_metadata(
@@ -1667,6 +1685,7 @@ def _get_or_create_kwargs(
     *,
     entry: Any = None,
     original_name: Any = None,
+    snapshot: Any = None,
 ) -> dict[str, Any]:
     """Build compatible keyword arguments for ``EntityRegistry.async_get_or_create``."""
     reg_kw: dict[str, Any] = {}
@@ -1676,6 +1695,20 @@ def _get_or_create_kwargs(
         reg_kw["original_name"] = original_name
     if entry is not None and _util.accepts_kw(get_or_create, "config_entry"):
         reg_kw["config_entry"] = entry
+    if snapshot is not None:
+        for attr_name in (
+            "device_id",
+            "original_icon",
+            "original_device_class",
+            "entity_category",
+            "disabled_by",
+            "hidden_by",
+            "supported_features",
+            "capabilities",
+        ):
+            val = getattr(snapshot, attr_name, None)
+            if val is not None and _util.accepts_kw(get_or_create, attr_name):
+                reg_kw[attr_name] = dict(val) if attr_name == "capabilities" and isinstance(val, Mapping) else val
     return reg_kw
 
 
@@ -1683,6 +1716,9 @@ def _snapshot_entry_metadata(entry_obj: Any) -> Any:
     """Capture user-editable metadata fields from a registry entry before removal."""
     if entry_obj is None:
         return None
+    raw_opts = getattr(entry_obj, "options", None) or {}
+    raw_cats = getattr(entry_obj, "categories", None) or {}
+    raw_caps = getattr(entry_obj, "capabilities", None) or {}
     return SimpleNamespace(
         name=getattr(entry_obj, "name", None),
         icon=getattr(entry_obj, "icon", None),
@@ -1691,7 +1727,56 @@ def _snapshot_entry_metadata(entry_obj: Any) -> Any:
         labels=set(getattr(entry_obj, "labels", None) or ()),
         original_name=getattr(entry_obj, "original_name", None),
         config_entry_id=getattr(entry_obj, "config_entry_id", None),
+        device_id=getattr(entry_obj, "device_id", None),
+        original_icon=getattr(entry_obj, "original_icon", None),
+        original_device_class=getattr(entry_obj, "original_device_class", None),
+        entity_category=getattr(entry_obj, "entity_category", None),
+        hidden_by=getattr(entry_obj, "hidden_by", None),
+        disabled_by=getattr(entry_obj, "disabled_by", None),
+        supported_features=getattr(entry_obj, "supported_features", None),
+        capabilities=dict(raw_caps) if isinstance(raw_caps, Mapping) else {},
+        options={str(k): dict(v) for k, v in raw_opts.items() if isinstance(v, Mapping)},
+        categories=dict(raw_cats) if isinstance(raw_cats, Mapping) else {},
     )
+
+
+def _restore_rebound_entry_state(
+    ent_reg: Any,
+    upd_fn: Callable[..., Any] | None,
+    target_eid: str,
+    old_snap: Any,
+    cur_entry: Any,
+) -> Any:
+    """Restore ``hidden_by``, ``disabled_by``, ``categories``, and ``options`` lost on recreate."""
+    if old_snap is None or not target_eid:
+        return cur_entry
+    if callable(upd_fn):
+        kw: dict[str, Any] = {}
+        for fld in ("hidden_by", "disabled_by"):
+            val = getattr(old_snap, fld, None)
+            if val is not None and getattr(cur_entry, fld, None) is None:
+                kw[fld] = val
+        cats = getattr(old_snap, "categories", None) or {}
+        if cats and not getattr(cur_entry, "categories", None):
+            kw["categories"] = dict(cats)
+        if kw:
+            try:
+                upd_fn(target_eid, **kw)
+            except Exception as err:
+                _LOG.debug("Failed to restore registry state onto %s: %s", target_eid, err)
+                for single_k, single_v in kw.items():
+                    with contextlib.suppress(Exception):
+                        upd_fn(target_eid, **{single_k: single_v})
+            cur_entry = _util.get_entity_entry(ent_reg, target_eid) or cur_entry
+    upd_opts = getattr(ent_reg, "async_update_entity_options", None)
+    if callable(upd_opts):
+        cur_opts = getattr(cur_entry, "options", None) or {}
+        for opt_dom, opt_val in (getattr(old_snap, "options", None) or {}).items():
+            if isinstance(opt_val, Mapping) and opt_dom not in cur_opts:
+                with contextlib.suppress(Exception):
+                    upd_opts(target_eid, opt_dom, dict(opt_val))
+        cur_entry = _util.get_entity_entry(ent_reg, target_eid) or cur_entry
+    return cur_entry
 
 
 def _rebind_entity_id_clean(
@@ -1721,6 +1806,7 @@ def _rebind_entity_id_clean(
 
     rm_fn = getattr(ent_reg, "async_remove", None)
     get_or_create = getattr(ent_reg, "async_get_or_create", None)
+    old_snap: Any = None
     if not is_live and uid and callable(rm_fn) and callable(get_or_create):
         old_snap = _snapshot_entry_metadata(_util.get_entity_entry(ent_reg, cur_eid))
         eff_orig_name = (
@@ -1736,7 +1822,7 @@ def _rebind_entity_id_clean(
             _remove_hass_state(hass, cur_eid)
             _purge_stale_tombstone(ent_reg, domain, uid, keep_eid=target_eid)
             reg_kw = _get_or_create_kwargs(
-                get_or_create, target_eid, entry=eff_entry, original_name=eff_orig_name
+                get_or_create, target_eid, entry=eff_entry, original_name=eff_orig_name, snapshot=old_snap
             )
             created = get_or_create(domain, DOMAIN, uid, **reg_kw)
             created_eid = str(getattr(created, "entity_id", "") or "")
@@ -1746,6 +1832,7 @@ def _rebind_entity_id_clean(
                     for src in all_sources:
                         _copy_missing_metadata(upd_fn, target_eid, src, created, include_sets=True)
                         created = _util.get_entity_entry(ent_reg, target_eid) or created
+                created = _restore_rebound_entry_state(ent_reg, upd_fn, target_eid, old_snap, created)
                 return True, created
             if created_eid:
                 cur_eid = created_eid
@@ -1760,9 +1847,11 @@ def _rebind_entity_id_clean(
         _LOG.warning("Failed to rebind UniHome entity %s -> %s: %s", cur_eid, target_eid, err)
         return False, None
     cur_entry = _util.get_entity_entry(ent_reg, target_eid)
-    for src in meta_sources:
+    all_sources = (*meta_sources, old_snap) if old_snap is not None else meta_sources
+    for src in all_sources:
         _copy_missing_metadata(upd_fn, target_eid, src, cur_entry, include_sets=True)
         cur_entry = _util.get_entity_entry(ent_reg, target_eid) or cur_entry
+    cur_entry = _restore_rebound_entry_state(ent_reg, upd_fn, target_eid, old_snap, cur_entry)
     return True, cur_entry
 
 
@@ -1804,23 +1893,29 @@ def _collect_official_esphome_entries(
 
             dev_reg = dr.async_get(hass)
             entries_for_ce = getattr(dr, "async_entries_for_config_entry", None)
-            get_dev = getattr(dev_reg, "async_get_device", None)
-            if callable(entries_for_ce) and (not hex_mac or callable(get_dev)):
+            has_lookup = callable(getattr(dev_reg, "async_get_devices", None)) or callable(
+                getattr(dev_reg, "async_get_device", None)
+            )
+            if callable(entries_for_ce) and (not hex_mac or has_lookup):
                 for cid in matched_entry_ids:
                     for dev in entries_for_ce(dev_reg, cid):
                         if did := getattr(dev, "id", None):
                             dev_ids.add(did)
-                if hex_mac and callable(get_dev):
+                if hex_mac and has_lookup:
                     colon_mac = ":".join(hex_mac[i : i + 2] for i in range(0, 12, 2))
                     for conns in ({("mac", colon_mac)}, {("bluetooth", colon_mac)}):
-                        if (dev := get_dev(connections=conns)) is not None and (did := getattr(dev, "id", None)):
+                        if (dev := _util.get_device(dev_reg, connections=conns)) is not None and (
+                            did := getattr(dev, "id", None)
+                        ):
                             dev_ids.add(did)
                     for ident in (
                         ("esphome", hex_mac),
                         ("esphome", colon_mac),
                         ("esphome", colon_mac.upper()),
                     ):
-                        if (dev := get_dev(identifiers={ident})) is not None and (did := getattr(dev, "id", None)):
+                        if (dev := _util.get_device(dev_reg, identifiers={ident})) is not None and (
+                            did := getattr(dev, "id", None)
+                        ):
                             dev_ids.add(did)
             else:
                 for dev in _util.iter_device_entries(dev_reg):
@@ -2389,8 +2484,10 @@ class EspHomeHaBridge:
             try:
                 dev_reg = dr.async_get(hass)
                 target_ident = (DOMAIN, f"esphome:{mac}")
-                if callable(get_dev := getattr(dev_reg, "async_get_device", None)):
-                    d = get_dev(identifiers={target_ident})
+                if callable(getattr(dev_reg, "async_get_devices", None)) or callable(
+                    getattr(dev_reg, "async_get_device", None)
+                ):
+                    d = _util.get_device(dev_reg, identifiers={target_ident})
                     cand_devs = [d] if d is not None else []
                 else:
                     cand_devs = [
@@ -2544,14 +2641,16 @@ class EspHomeHaBridge:
             dreg = dev_reg or dr.async_get(hass)
         except Exception:
             return ""
-        get_dev = getattr(dreg, "async_get_device", None)
-        if not callable(get_dev):
+        if not (
+            callable(getattr(dreg, "async_get_devices", None))
+            or callable(getattr(dreg, "async_get_device", None))
+        ):
             return ""
-        unihome_dev = get_dev(identifiers={(DOMAIN, f"esphome:{clean_mac}")})
+        unihome_dev = _util.get_device(dreg, identifiers={(DOMAIN, f"esphome:{clean_mac}")}, config_entry_id=entry_id)
         if unihome_dev is None or getattr(unihome_dev, "area_id", None):
             return ""
         if entry_id:
-            dev_entries = {str(e) for e in (getattr(unihome_dev, "config_entries", ()) or ()) if e}
+            dev_entries = set(_util.device_config_entry_ids(unihome_dev))
             if dev_entries and str(entry_id) not in dev_entries:
                 return ""
         mac_set = {_util.norm_mac_colon(m) for m in (clean_mac, (dinfo or {}).get("bluetooth_mac_address") or "") if m}
@@ -2572,12 +2671,12 @@ class EspHomeHaBridge:
         for m in mac_set:
             hex_m = _clean_hex_mac(m)
             for ident in (("esphome", hex_m), ("esphome", m.lower()), ("esphome", m.upper())):
-                cand = get_dev(identifiers={ident})
+                cand = _util.get_device(dreg, identifiers={ident})
                 if _is_official_esphome(cand) and (aid := getattr(cand, "area_id", None)):
                     matched_areas.add(str(aid))
             for ckind in ("mac", "bluetooth"):
                 with contextlib.suppress(TypeError):
-                    cand = get_dev(connections={(ckind, m.lower())})
+                    cand = _util.get_device(dreg, connections={(ckind, m.lower())})
                     if _is_official_esphome(cand) and (aid := getattr(cand, "area_id", None)):
                         matched_areas.add(str(aid))
         if not matched_areas:
@@ -2925,16 +3024,7 @@ class EspHomeHaBridge:
                 from homeassistant.helpers import entity_registry as er
 
                 ent_reg = er.async_get(hass)
-                for_ce = getattr(er, "async_entries_for_config_entry", None)
-                ce_entries = list(
-                    for_ce(ent_reg, entry_id)
-                    if callable(for_ce)
-                    else [
-                        re_ent
-                        for re_ent in _util.iter_entity_entries(ent_reg)
-                        if getattr(re_ent, "config_entry_id", None) == entry_id
-                    ]
-                )
+                ce_entries = _util.entries_for_config_entry(ent_reg, entry_id)
                 for reg_entry in ce_entries:
                     ruid = str(getattr(reg_entry, "unique_id", "") or "")
                     if not ruid.startswith(mac_prefix) or ruid not in present_uids:
@@ -3036,16 +3126,21 @@ class EspHomeHaBridge:
             with contextlib.suppress(Exception):
                 from homeassistant.helpers import entity_registry as er
 
-                for reg_entry in ce_entries:
+                latest_ce_entries = _util.entries_for_config_entry(ent_reg, entry_id)
+                for reg_entry in latest_ce_entries:
                     ruid = str(getattr(reg_entry, "unique_id", "") or "")
                     if not ruid.startswith(mac_prefix):
                         continue
                     disabled_by = getattr(reg_entry, "disabled_by", None)
                     if ruid not in active_uids and disabled_by is None:
-                        ent_reg.async_update_entity(
-                            reg_entry.entity_id,
-                            disabled_by=er.RegistryEntryDisabler.INTEGRATION,
-                        )
+                        try:
+                            ent_reg.async_update_entity(
+                                reg_entry.entity_id,
+                                disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+                            )
+                        except Exception as err:
+                            _LOG.debug("Failed to disable stale ESPHome entity %s: %s", reg_entry.entity_id, err)
+                            continue
                         for live_ent in list(self._entities_by_node.get(node_id, ())):
                             if str(getattr(live_ent, "unique_id", "") or "") == ruid:
                                 if hasattr(live_ent, "_removed"):
@@ -3056,7 +3151,10 @@ class EspHomeHaBridge:
                         and ruid not in disabled_default_uids
                         and disabled_by == er.RegistryEntryDisabler.INTEGRATION
                     ):
-                        ent_reg.async_update_entity(reg_entry.entity_id, disabled_by=None)
+                        try:
+                            ent_reg.async_update_entity(reg_entry.entity_id, disabled_by=None)
+                        except Exception as err:
+                            _LOG.debug("Failed to re-enable ESPHome entity %s: %s", reg_entry.entity_id, err)
         return added_total
 
     def _on_state_frame(self, node_id: str, key: int, _state: Any) -> None:
@@ -3210,22 +3308,23 @@ class EspHomeHaBridge:
                 continue
 
             ha_dev = None
-            if dev_reg is not None:
-                get_dev = getattr(dev_reg, "async_get_device", None)
-                if callable(get_dev):
-                    for ident in (
-                        (DOMAIN, f"esphome:{mac}") if mac else None,
-                        (DOMAIN, f"esphome:{nid}"),
-                        (DOMAIN, f"esphome:{hex_mac}") if hex_mac else None,
-                    ):
-                        if ident is None:
-                            continue
-                        ha_dev = get_dev(identifiers={ident})
-                        if ha_dev is not None:
-                            break
-                    if ha_dev is None and len(mac) == 17:
-                        with contextlib.suppress(TypeError):
-                            ha_dev = get_dev(connections={("mac", mac.lower())})
+            if dev_reg is not None and (
+                callable(getattr(dev_reg, "async_get_devices", None))
+                or callable(getattr(dev_reg, "async_get_device", None))
+            ):
+                for ident in (
+                    (DOMAIN, f"esphome:{mac}") if mac else None,
+                    (DOMAIN, f"esphome:{nid}"),
+                    (DOMAIN, f"esphome:{hex_mac}") if hex_mac else None,
+                ):
+                    if ident is None:
+                        continue
+                    ha_dev = _util.get_device(dev_reg, identifiers={ident})
+                    if ha_dev is not None:
+                        break
+                if ha_dev is None and len(mac) == 17:
+                    with contextlib.suppress(TypeError):
+                        ha_dev = _util.get_device(dev_reg, connections={("mac", mac.lower())})
 
             reg_ents: list[Any] = []
             if ent_reg is not None and ha_dev is not None:

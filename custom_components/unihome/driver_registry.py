@@ -190,29 +190,43 @@ async def async_get_driver(hass: HomeAssistant | Any, brand_key: str) -> ModuleT
         _LOADED_DRIVERS[brand_key] = existing
         return existing
 
-    lock = _DRIVER_LOCKS.setdefault(brand_key, asyncio.Lock())
-    async with lock:
-        cached = _LOADED_DRIVERS.get(brand_key)
-        if cached is not None:
-            return cached
-        existing = sys.modules.get(spec.module_path)
-        if existing is not None:
-            _LOADED_DRIVERS[brand_key] = existing
-            return existing
-        if hass is not None and hasattr(hass, "async_add_executor_job"):
-            mod = await hass.async_add_executor_job(
-                importlib.import_module,
-                spec.module_path,
-            )
-        else:
-            mod = await asyncio.to_thread(importlib.import_module, spec.module_path)
-        _LOADED_DRIVERS[brand_key] = mod
-        return mod
+    loop: asyncio.AbstractEventLoop | None = None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    lock = _DRIVER_LOCKS.get(brand_key)
+    if lock is None or (loop is not None and getattr(lock, "_loop", loop) is not loop):
+        lock = _DRIVER_LOCKS[brand_key] = asyncio.Lock()
+    try:
+        async with lock:
+            cached = _LOADED_DRIVERS.get(brand_key)
+            if cached is not None:
+                return cached
+            existing = sys.modules.get(spec.module_path)
+            if existing is not None:
+                _LOADED_DRIVERS[brand_key] = existing
+                return existing
+            if hass is not None and hasattr(hass, "async_add_executor_job"):
+                mod = await hass.async_add_executor_job(
+                    importlib.import_module,
+                    spec.module_path,
+                )
+            else:
+                mod = await asyncio.to_thread(importlib.import_module, spec.module_path)
+            _LOADED_DRIVERS[brand_key] = mod
+            return mod
+    finally:
+        if _DRIVER_LOCKS.get(brand_key) is lock and not lock.locked():
+            _DRIVER_LOCKS.pop(brand_key, None)
 
 
 def unload_driver(brand_key: str) -> None:
-    """Forget cached reference to ``brand_key`` when a ConfigEntry unloads."""
+    """Forget cached reference and idle lock for ``brand_key`` when a ConfigEntry unloads."""
     _LOADED_DRIVERS.pop(brand_key, None)
+    lock = _DRIVER_LOCKS.get(brand_key)
+    if lock is not None and not lock.locked():
+        _DRIVER_LOCKS.pop(brand_key, None)
 
 
 def loaded_driver_keys() -> tuple[str, ...]:

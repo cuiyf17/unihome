@@ -8,6 +8,7 @@ exclusively in HA ``Store`` and are never written to ``entry.options`` or WS res
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -25,18 +26,29 @@ STORE_KEY = f"{DOMAIN}.panasonic_account"
 INJECT_PANASONIC_SESSION = "panasonic_cloud_session"
 
 
+def _is_legacy_flat_panasonic(raw: Mapping[str, Any]) -> bool:
+    return any(k in raw for k in ("ss_id", "username", "password", "device_tokens"))
+
+
 class PanasonicAccountManager:
     """Single-session HA Store manager for Panasonic Smart China cloud."""
 
     def __init__(self, hass: HomeAssistant, entry: Any) -> None:
         self.hass = hass
         self.entry = entry
-        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY)
+        self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY, private=True)
         self._loaded = False
         self._creds: PanasonicChinaCredentials | None = None
         self._session_obj: PanasonicChinaSession | None = None
         self._http_session: Any = None
         self._lock = asyncio.Lock()
+        self._store_lock = asyncio.Lock()
+
+    def _get_store_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_store_lock", None)
+        if lock is None:
+            lock = self._store_lock = asyncio.Lock()
+        return lock
 
     def _cache_bucket(self) -> dict[str, Any]:
         return self.hass.data.setdefault(DOMAIN, {}).setdefault("_panasonic_account", {})
@@ -53,25 +65,46 @@ class PanasonicAccountManager:
             self._creds = bucket[eid]
             self._loaded = True
             return self._creds
-        raw = await self._store.async_load()
-        entry_raw = raw.get(eid) if isinstance(raw, Mapping) else raw
-        creds = PanasonicChinaCredentials.from_store(entry_raw)
-        bucket[eid] = creds
+        async with self._get_store_lock():
+            if eid in bucket:
+                self._creds = bucket[eid]
+                self._loaded = True
+                return self._creds
+            raw = await self._store.async_load()
+            is_legacy = isinstance(raw, Mapping) and _is_legacy_flat_panasonic(raw)
+            entry_raw = raw if is_legacy else (raw.get(eid) if isinstance(raw, Mapping) else raw)
+            creds = PanasonicChinaCredentials.from_store(entry_raw)
+            if is_legacy and (
+                creds.has_session or creds.has_login_creds or bool(creds.ss_id) or bool(creds.device_tokens)
+            ):
+                await self._save_creds_locked(creds, eid=eid)
+                return creds
+            bucket[eid] = creds
+            self._creds = creds
+            self._loaded = True
+            return creds
+
+    async def _save_creds_locked(
+        self,
+        creds: PanasonicChinaCredentials,
+        *,
+        eid: str | None = None,
+    ) -> None:
+        eff_eid = eid or self._entry_id()
+        self._cache_bucket()[eff_eid] = creds
         self._creds = creds
         self._loaded = True
-        return creds
+        raw = await self._store.async_load()
+        is_legacy = isinstance(raw, Mapping) and _is_legacy_flat_panasonic(raw)
+        data = dict(raw) if isinstance(raw, Mapping) and not is_legacy else {}
+        new_store = creds.to_store()
+        if is_legacy or data.get(eff_eid) != new_store:
+            data[eff_eid] = new_store
+            await self._store.async_save(data)
 
     async def _save_creds(self, creds: PanasonicChinaCredentials) -> None:
-        eid = self._entry_id()
-        self._cache_bucket()[eid] = creds
-        self._creds = creds
-        self._loaded = True
-        raw = await self._store.async_load()
-        data = dict(raw) if isinstance(raw, Mapping) and "ss_id" not in raw else {}
-        new_store = creds.to_store()
-        if data.get(eid) != new_store:
-            data[eid] = new_store
-            await self._store.async_save(data)
+        async with self._get_store_lock():
+            await self._save_creds_locked(creds)
 
     def _build_session(self, creds: PanasonicChinaCredentials) -> PanasonicChinaSession:
         from unihome.platforms.panasonic.china_cloud import PanasonicChinaSession
@@ -195,7 +228,9 @@ class PanasonicAccountManager:
                 refreshed = await sess.async_refresh_session(sess.generation)
                 if not refreshed:
                     raise RuntimeError("Panasonic Smart China session expired (wait for cooldown or re-login)")
-                raw_devices = await sess.async_list_bound_devices() or {}
+                raw_devices = await sess.async_list_bound_devices()
+                if raw_devices is None:
+                    raise RuntimeError("Failed to query Panasonic Smart China bound devices after session refresh")
             updated_tokens = dict(sess.creds.device_tokens)
             for dev_id, params in raw_devices.items():
                 tok = str(params.get("token") or "").strip()
@@ -216,14 +251,24 @@ class PanasonicAccountManager:
 
         async with self._lock:
             eid = self._entry_id()
-            self._cache_bucket().pop(eid, None)
-            self._creds = PanasonicChinaCredentials()
-            self._session_obj = None
-            raw = await self._store.async_load()
-            if isinstance(raw, Mapping) and eid in raw:
-                data = dict(raw)
-                data.pop(eid, None)
-                await self._store.async_save(data)
+            old_sess, self._session_obj = self._session_obj, None
+            if old_sess is not None:
+                close_fn = getattr(old_sess, "close", None)
+                if callable(close_fn):
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
+            async with self._get_store_lock():
+                self._cache_bucket().pop(eid, None)
+                self._creds = PanasonicChinaCredentials()
+                raw = await self._store.async_load()
+                if isinstance(raw, Mapping):
+                    if _is_legacy_flat_panasonic(raw):
+                        await self._store.async_save({})
+                    elif eid in raw:
+                        data = dict(raw)
+                        data.pop(eid, None)
+                        await self._store.async_save(data)
             if self.entry is not None:
                 cur = dict((getattr(self.entry, "options", None) or {}).get("panasonic") or {})
                 lan_devs = list(cur.get("devices") or ())

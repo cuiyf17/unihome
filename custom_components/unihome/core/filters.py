@@ -137,6 +137,62 @@ def facts(info: Any) -> dict[str, str]:
     }
 
 
+def _eval_filter_rules(
+    info: Any,
+    homes: Collection[str],
+    is_and: bool,
+    rules: Iterable[tuple[str, bool, Collection[str]]],
+    has_include: bool,
+    has_exclude: bool,
+) -> bool:
+    extra = getattr(info, "extra", None) or {}
+    if homes:
+        home = str(extra.get("home") or extra.get("home_name") or "")
+        if home and home not in homes:
+            return False
+    inc_hit = False
+    exc_hit = is_and
+    did_val: str | None = None
+    room_val: str | None = None
+    conn_val: str | None = None
+    model_val: str | None = None
+
+    for c, is_inc, items in rules:
+        if c == "devices":
+            if did_val is None:
+                did_val = str(info.did)
+            val = did_val
+        elif c == "rooms":
+            if room_val is None:
+                room_val = str(extra.get("room") or extra.get("room_name") or "")
+            val = room_val
+        elif c == "connection":
+            if conn_val is None:
+                conn_val = connection_of(info)
+            val = conn_val
+        else:
+            if model_val is None:
+                model_val = str(getattr(info, "model", "") or "")
+            val = model_val
+        hit = val in items
+        if is_inc:
+            if is_and:
+                if not hit:
+                    return False
+                inc_hit = True
+            elif hit:
+                inc_hit = True
+        else:
+            if is_and:
+                if not hit:
+                    exc_hit = False
+            elif hit:
+                return False
+    if has_include and not inc_hit:
+        return False
+    return not (has_exclude and exc_hit)
+
+
 @dataclass(frozen=True, slots=True)
 class CompiledFilter:
     """Pre-compiled filter using frozensets for O(1) per-device matching."""
@@ -151,53 +207,14 @@ class CompiledFilter:
     def matches(self, info: Any) -> bool:
         if self.default:
             return True
-        extra = getattr(info, "extra", None) or {}
-        if self.homes:
-            home = str(extra.get("home") or extra.get("home_name") or "")
-            if home and home not in self.homes:
-                return False
-        is_and = self.is_and
-        inc_hit = False
-        exc_hit = is_and
-        did_val: str | None = None
-        room_val: str | None = None
-        conn_val: str | None = None
-        model_val: str | None = None
-
-        for c, is_inc, items in self.rules:
-            if c == "devices":
-                if did_val is None:
-                    did_val = str(info.did)
-                val = did_val
-            elif c == "rooms":
-                if room_val is None:
-                    room_val = str(extra.get("room") or extra.get("room_name") or "")
-                val = room_val
-            elif c == "connection":
-                if conn_val is None:
-                    conn_val = connection_of(info)
-                val = conn_val
-            else:
-                if model_val is None:
-                    model_val = str(getattr(info, "model", "") or "")
-                val = model_val
-            hit = val in items
-            if is_inc:
-                if is_and:
-                    if not hit:
-                        return False
-                    inc_hit = True
-                elif hit:
-                    inc_hit = True
-            else:
-                if is_and:
-                    if not hit:
-                        exc_hit = False
-                elif hit:
-                    return False
-        if self.has_include and not inc_hit:
-            return False
-        return not (self.has_exclude and exc_hit)
+        return _eval_filter_rules(
+            info,
+            self.homes,
+            self.is_and,
+            self.rules,
+            self.has_include,
+            self.has_exclude,
+        )
 
 
 def compile_filters(f: Mapping[str, Any]) -> CompiledFilter:
@@ -242,62 +259,22 @@ def matches(info: Any, f: Mapping[str, Any]) -> bool:
     if is_default(f):
         return True
     homes = f.get("homes") or ()
-    extra = getattr(info, "extra", None) or {}
-    if homes:
-        home = str(extra.get("home") or extra.get("home_name") or "")
-        if home and home not in homes:
-            return False
-    logic = f.get("logic", "or")
-    is_and = logic == "and"
+    is_and = f.get("logic", "or") == "and"
+    rules: list[tuple[str, bool, Collection[str]]] = []
     has_inc = False
-    inc_hit = False
     has_exc = False
-    exc_hit = is_and  # for "and", starts True and clears on first miss; for "or", starts False
-    did_val: str | None = None
-    room_val: str | None = None
-    conn_val: str | None = None
-    model_val: str | None = None
-
     for c in CATEGORIES:
         body = f.get(c) or {}
         items = body.get("items") or ()
         if not items:
             continue
-        if c == "devices":
-            if did_val is None:
-                did_val = str(info.did)
-            val = did_val
-        elif c == "rooms":
-            if room_val is None:
-                room_val = str(extra.get("room") or extra.get("room_name") or "")
-            val = room_val
-        elif c == "connection":
-            if conn_val is None:
-                conn_val = connection_of(info)
-            val = conn_val
-        else:
-            if model_val is None:
-                model_val = str(getattr(info, "model", "") or "")
-            val = model_val
-        hit = val in items
-        if body.get("mode") == "include":
+        is_inc = body.get("mode") == "include"
+        if is_inc:
             has_inc = True
-            if is_and:
-                if not hit:
-                    return False
-                inc_hit = True
-            elif hit:
-                inc_hit = True
         else:
             has_exc = True
-            if is_and:
-                if not hit:
-                    exc_hit = False
-            elif hit:
-                return False
-    if has_inc and not inc_hit:
-        return False
-    return not (has_exc and exc_hit)
+        rules.append((c, is_inc, items))
+    return _eval_filter_rules(info, homes, is_and, rules, has_inc, has_exc)
 
 
 def included(devices: Iterable[Any], f: Mapping[str, Any]) -> set[str]:
@@ -349,9 +326,17 @@ def choices(
     if model_names is not None:
         mnames = {k: v for k, v in model_names.items() if isinstance(k, str) and isinstance(v, str) and v}
     else:
+        import asyncio
+
         from unihome.core.customizes.product_names import disambiguate_model_names
 
-        mnames = disambiguate_model_names(counts["models"].keys(), lang=lang)
+        on_loop = False
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            pass
+        mnames = disambiguate_model_names(counts["models"].keys(), lang=lang, allow_io=not on_loop)
 
     return {"homes": lst("home"), "rooms": lst("rooms"), "connection": lst("connection"),
             "models": lst("models"), "model_names": mnames,

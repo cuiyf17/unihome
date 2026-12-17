@@ -20,6 +20,7 @@ class UniHomeScene(Scene):
         "scene_id",
     )
 
+    _attr_has_entity_name = True
     _attr_should_poll = False
     _unrecorded_attributes = frozenset({"scene_id", "home_id"})
 
@@ -31,16 +32,19 @@ class UniHomeScene(Scene):
         self._attr_name = str(scene.get("name") or self.scene_id)
         icon = str(scene.get("icon") or "")
         self._attr_icon = icon if icon.startswith("mdi:") else "mdi:play-circle-outline"
-        self._attr_extra_state_attributes = {
-            "scene_id": self.scene_id,
-            "home_id": self.home_id,
-        }
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"cloud_scenes_{rt.entry.entry_id}")},
             name="Mi Home Scenes",
             manufacturer="Xiaomi",
             model="Mi Home Cloud Scenes",
         )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
+        return {
+            "scene_id": self.scene_id,
+            "home_id": self.home_id,
+        }
 
     @property
     def available(self) -> bool:

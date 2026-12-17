@@ -110,8 +110,8 @@ async def ws_gateway_control(hass: HomeAssistant, connection: Any, msg: dict, rt
     raw_seconds = msg.get("seconds")
     if raw_seconds is None:
         seconds = 60
-    elif isinstance(raw_seconds, bool) or not isinstance(raw_seconds, int) or raw_seconds <= 0:
-        connection.send_error(msg["id"], "invalid_format", "seconds must be a positive integer")
+    elif isinstance(raw_seconds, bool) or not isinstance(raw_seconds, int) or raw_seconds <= 0 or raw_seconds > 254:
+        connection.send_error(msg["id"], "invalid_format", "seconds must be an integer between 1 and 254")
         return
     else:
         seconds = raw_seconds
@@ -132,7 +132,7 @@ async def ws_gateway_control(hass: HomeAssistant, connection: Any, msg: dict, rt
         connection.send_error(msg["id"], "invalid_command", str(e))
         return
     except Exception as e:
-        connection.send_error(msg["id"], "failed", str(e)[:200])
+        _fail(connection, msg, e)
         return
     connection.send_result(msg["id"], res)
 

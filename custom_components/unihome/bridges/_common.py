@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
-import json
-import os
 from pathlib import Path
 from typing import Any
-import uuid
+
+from unihome.core._io import atomic_write_bytes
+from unihome.net.jsonwire import loads as _json_loads
 
 
 def read_json_file(
@@ -27,7 +27,7 @@ def read_json_file(
             return fallback
         if max_bytes > 0 and path.stat().st_size > max_bytes:
             return fallback
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = _json_loads(path.read_text(encoding="utf-8"))
         if dict_only:
             return raw if isinstance(raw, dict) else {}
         return raw
@@ -42,30 +42,17 @@ def atomic_write_json(
     mode: int = 0o600,
     unique_tmp: bool = True,
 ) -> None:
-    """Atomically serialize ``data`` as JSON to ``path`` with restrictive permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if unique_tmp:
-        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-    else:
-        tmp = path.with_suffix(f"{path.suffix}.tmp")
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    """Atomically serialize ``data`` as JSON to ``path`` with restrictive permissions and fsync."""
+    del unique_tmp  # Always allocate O_EXCL randomized temp files via atomic_write_bytes.
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-        except BaseException:
-            raise
-        if hasattr(os, "chmod"):
-            os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        raise
+        import orjson as _orjson
+
+        payload = _orjson.dumps(data, option=_orjson.OPT_INDENT_2)
+    except Exception:
+        import json
+
+        payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    atomic_write_bytes(path, payload, mode=mode, fsync=True)
 
 
 async def async_get_ha_zeroconf(hass: Any) -> Any:

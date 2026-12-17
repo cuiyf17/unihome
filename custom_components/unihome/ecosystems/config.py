@@ -288,9 +288,11 @@ def _submap(mapping: Mapping[str, Any] | None, key: str) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}
 
 
-def _clean_host(raw: Any, label: str = "host") -> str:
+def _clean_host(raw: Any, label: str = "host", *, allow_empty: bool = True) -> str:
     host = str(raw or "").strip()
     if not host:
+        if not allow_empty:
+            raise ValueError(f"invalid {label}")
         return ""
     if any(ch.isspace() for ch in host) or len(host) > 253:
         raise ValueError(f"invalid {label}")
@@ -309,6 +311,8 @@ def _clean_url(raw: Any, schemes: tuple[str, ...], label: str) -> str:
     url = str(raw or "").strip()
     if not url:
         return ""
+    if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in url):
+        raise ValueError(f"invalid {label}")
     parsed = urlsplit(url)
     if parsed.scheme.lower() not in schemes or not parsed.hostname:
         raise ValueError(f"invalid {label}")
@@ -329,9 +333,14 @@ def _normalize_one_protocol(
     aq: Mapping[str, Any],
 ) -> dict[str, Any]:
     if protocol == "aqara":
+        raw_hosts = aq.get("hosts")
+        try:
+            hosts = split_host_list([] if raw_hosts is None else raw_hosts)
+        except ValueError:
+            hosts = []
         return {
             "enabled": _tri_name(aq.get("enabled")),
-            "hosts": split_host_list(list(aq.get("hosts") or [])),
+            "hosts": hosts,
             "has_password": bool(aq.get("lan_password")),
         }
     raw = _submap(eco, protocol)
@@ -357,10 +366,14 @@ def _normalize_one_protocol(
         return _proto_entry(raw, include_bridges=bool(raw.get("include_bridges", True)))
     if protocol == "ble":
         return _proto_entry(raw)
-    try:
-        mqtt_port = max(1, min(65535, int(raw.get("mqtt_port") or 1883)))
-    except (TypeError, ValueError):
+    raw_port = raw.get("mqtt_port")
+    if isinstance(raw_port, bool):
         mqtt_port = 1883
+    else:
+        try:
+            mqtt_port = max(1, min(65535, int(raw_port or 1883)))
+        except (TypeError, ValueError):
+            mqtt_port = 1883
     return _proto_entry(
         raw,
         mqtt_host=str(raw.get("mqtt_host") or ""),
@@ -416,8 +429,11 @@ def validate_protocol_config(
         return {"enabled": enabled, "include_bridges": bool(inp.get("include_bridges", True))}
     if protocol == "ble":
         return {"enabled": enabled}
+    raw_port = inp.get("mqtt_port")
+    if isinstance(raw_port, bool):
+        raise ValueError("invalid mqtt_port")
     try:
-        port = int(inp.get("mqtt_port") if inp.get("mqtt_port") not in (None, "") else 1883)
+        port = int(raw_port if raw_port not in (None, "") else 1883)
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid mqtt_port") from exc
     if not (1 <= port <= 65535):
@@ -456,7 +472,8 @@ def apply_aqara_update(
                 break
         next_hosts = seen
     else:
-        next_hosts = split_host_list(list(cur.get("hosts") or []))
+        raw_cur_hosts = cur.get("hosts")
+        next_hosts = split_host_list([] if raw_cur_hosts is None else raw_cur_hosts)
 
     next_pw = (
         resolve_masked_secret(

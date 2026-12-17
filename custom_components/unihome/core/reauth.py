@@ -16,6 +16,11 @@ import voluptuous as vol
 _LOG = logging.getLogger(__name__)
 
 
+_EMPTY_QR_DATA_URI = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+
 class ReauthSteps:
     """Mixin for :class:`.config_flow.UniHomeConfigFlow`."""
 
@@ -68,14 +73,16 @@ class ReauthSteps:
         return self._reauth_qr
 
     def _reauth_form(self, errors: dict[str, str] | None = None) -> Any:
-        qr = self._reauth_qr or {"qr": "", "url": ""}
+        qr = dict(self._reauth_qr or {"qr": "", "url": ""})
+        if self._reauth_method == "oauth" and not qr.get("qr"):
+            qr["qr"] = _EMPTY_QR_DATA_URI
         schema = (
             vol.Schema({vol.Optional("code_or_url", default=""): str})
             if self._reauth_method == "oauth"
             else vol.Schema({})
         )
         return self.async_show_form(step_id="reauth_confirm", data_schema=schema,
-                                    errors=errors or {}, description_placeholders=dict(qr))
+                                    errors=errors or {}, description_placeholders=qr)
 
     async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None) -> Any:
         entry, account = self._reauth_account()
@@ -102,7 +109,6 @@ class ReauthSteps:
         if state == "pending":
             return self._reauth_form({"base": "scan_pending"})
         if state != "done":
-            self._reauth_login = None
             if await self._reauth_new_qr(entry, account) is None:
                 self._reauth_qr = None
                 return self.async_abort(reason="cannot_connect")

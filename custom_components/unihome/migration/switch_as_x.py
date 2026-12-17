@@ -4,7 +4,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
-import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -20,9 +20,12 @@ from .._util import (
     run_blocking,
     update_entry_options,
 )
+from ..bridges._common import atomic_write_json
 from ..const import DOMAIN
 from ..core import display as disp
 from ..core.light_groups import normalize_light_groups
+
+_LOG = logging.getLogger(__name__)
 
 _BACKUP_DIRNAME = "unihome_backups"
 _STORAGE_DIRNAME = ".storage"
@@ -157,7 +160,7 @@ def _write_storage_backups(
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     tag = f"switch_as_x_{ts}_{uuid.uuid4().hex[:8]}"
     dest_dir = backups_root / tag
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     written: dict[str, str] = {}
     for fname in _CORE_STORAGE_FILES:
@@ -165,32 +168,48 @@ def _write_storage_backups(
         dst = dest_dir / f"{fname}.json"
         if src.is_file():
             shutil.copy2(src, dst)
+            with contextlib.suppress(OSError):
+                os.chmod(dst, 0o600)
         else:
-            tmp = dst.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(fallback_docs.get(fname, {}), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(tmp, dst)
+            atomic_write_json(dst, fallback_docs.get(fname, {}), mode=0o600)
         written[fname] = str(dst)
 
     return {"backup_id": tag, "backup_dir": str(dest_dir), "files": written}
 
 
-async def _async_unload_sax_entry(cfg_entries: Any, sax_entry: Any) -> None:
+async def _async_unload_sax_entry(cfg_entries: Any, sax_entry: Any) -> bool:
     if cfg_entries is None or sax_entry is None:
-        return
+        return True
     unload_fn = getattr(cfg_entries, "async_unload", None)
     if not callable(unload_fn):
-        return
+        return True
     state = getattr(sax_entry, "state", None)
     state_val = str(getattr(state, "value", state) or "").strip().lower()
-    if state_val and state_val not in ("loaded", "configentrystate.loaded"):
-        return
-    if not state_val:
-        return
-    with contextlib.suppress(Exception):
-        await maybe_await(unload_fn(sax_entry.entry_id))
+    if state_val in ("failed_unload", "configentrystate.failed_unload"):
+        return False
+    if state_val not in (
+        "loaded",
+        "configentrystate.loaded",
+        "setup_in_progress",
+        "configentrystate.setup_in_progress",
+    ):
+        return True
+    try:
+        res = await maybe_await(unload_fn(sax_entry.entry_id))
+    except Exception as err:
+        _LOG.warning(
+            "Failed to unload switch_as_x entry %s: %s",
+            getattr(sax_entry, "entry_id", ""),
+            err,
+        )
+        return False
+    if res is False:
+        _LOG.warning(
+            "switch_as_x entry %s async_unload returned False",
+            getattr(sax_entry, "entry_id", ""),
+        )
+        return False
+    return True
 
 
 async def _async_remove_sax_entry(cfg_entries: Any, entry_id: str) -> None:
@@ -597,6 +616,9 @@ async def async_migrate_switch_as_x(
     affected_dids: set[str] = set()
     cur_display = disp.stored(getattr(uh_entry, "options", None))
     applied_switch_to_light: dict[str, str] = {}
+    from homeassistant.helpers import entity as ha_entity
+
+    entity_sources_fn = getattr(ha_entity, "entity_sources", None)
     winner_entries_to_remove: list[str] = []
 
     for w in winners:
@@ -618,7 +640,24 @@ async def async_migrate_switch_as_x(
             continue
 
         sax_entry = cfg_entries.async_get_entry(sax_entry_id) if cfg_entries and hasattr(cfg_entries, "async_get_entry") else None
-        await _async_unload_sax_entry(cfg_entries, sax_entry)
+        if not await _async_unload_sax_entry(cfg_entries, sax_entry):
+            conflicts.append(
+                {
+                    "sax_entry_id": sax_entry_id,
+                    "light_entity_id": sax_light_eid,
+                    "reason": "unload_failed",
+                }
+            )
+            continue
+        if callable(entity_sources_fn) and sax_light_eid in (entity_sources_fn(hass) or {}):
+            conflicts.append(
+                {
+                    "sax_entry_id": sax_entry_id,
+                    "light_entity_id": sax_light_eid,
+                    "reason": "entity_still_loaded",
+                }
+            )
+            continue
 
         if ent_reg.async_get_entity_id("light", DOMAIN, target_uid) is not None:
             conflicts.append(
@@ -633,13 +672,31 @@ async def async_migrate_switch_as_x(
         src_ent = get_entity_entry(ent_reg, src_eid)
         device_id = getattr(src_ent, "device_id", None) if src_ent is not None else w.get("device_id")
 
-        ent_reg.async_update_entity_platform(
-            sax_light_eid,
-            DOMAIN,
-            new_config_entry_id=uh_entry.entry_id,
-            new_unique_id=target_uid,
-            new_device_id=device_id,
-        )
+        try:
+            ent_reg.async_update_entity_platform(
+                sax_light_eid,
+                DOMAIN,
+                new_config_entry_id=uh_entry.entry_id,
+                new_unique_id=target_uid,
+                new_device_id=device_id,
+            )
+        except Exception as err:
+            _LOG.warning(
+                "Failed to update platform for switch_as_x entity %s (%s): %s",
+                sax_light_eid,
+                sax_entry_id,
+                err,
+            )
+            conflicts.append(
+                {
+                    "sax_entry_id": sax_entry_id,
+                    "unique_id": target_uid,
+                    "light_entity_id": sax_light_eid,
+                    "reason": "platform_update_failed",
+                    "error": str(err),
+                }
+            )
+            continue
         ent_reg.async_update_entity_options(sax_light_eid, "switch_as_x", None)
         winner_entries_to_remove.append(sax_entry_id)
 
@@ -680,7 +737,15 @@ async def async_migrate_switch_as_x(
     for loser in losers:
         loser_id = loser["sax_entry_id"]
         loser_entry = cfg_entries.async_get_entry(loser_id) if cfg_entries and hasattr(cfg_entries, "async_get_entry") else None
-        await _async_unload_sax_entry(cfg_entries, loser_entry)
+        if not await _async_unload_sax_entry(cfg_entries, loser_entry):
+            conflicts.append(
+                {
+                    "sax_entry_id": loser_id,
+                    "light_entity_id": loser.get("sax_light_entity_id"),
+                    "reason": "unload_failed",
+                }
+            )
+            continue
         await _async_remove_sax_entry(cfg_entries, loser_id)
         loser_light = loser.get("sax_light_entity_id")
         if loser_light:

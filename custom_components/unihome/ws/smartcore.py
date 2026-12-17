@@ -250,14 +250,18 @@ async def ws_smartcore_gemini_action(hass: HomeAssistant, connection: Any, msg: 
             txt = str(msg.get("text") or "").strip()
             if not txt:
                 raise ValueError("text is required")
+            if len(txt) > 2000:
+                raise ValueError("text exceeds maximum length (2000)")
             res = await sc.gemini.async_process_command(
-                txt, lang=str(msg.get("lang") or "zh"), skip_llm=True
+                txt, lang=str(msg.get("lang") or "zh"), skip_llm=True, dry_run=True
             )
             return {"ok": True, **res}
         if action == "command":
             txt = str(msg.get("text") or "").strip()
             if not txt:
                 raise ValueError("text is required")
+            if len(txt) > 2000:
+                raise ValueError("text exceeds maximum length (2000)")
             res = await sc.gemini.async_process_command(
                 txt, lang=str(msg.get("lang") or "zh"), skip_llm=False
             )

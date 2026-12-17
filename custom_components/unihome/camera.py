@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import contextvars
 import logging
 import math
 from typing import Any
@@ -23,6 +24,9 @@ _LOG = logging.getLogger(__name__)
 
 _STREAM_SCHEMES = frozenset({"rtsp", "rtsps", "http", "https"})
 _IMAGE_SCHEMES = frozenset({"http", "https"})
+_STREAM_SOURCE_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_unihome_camera_stream_source_override", default=None
+)
 _SNAPSHOT_TIMEOUT_S = 5.0
 _SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024
 _INACTIVE_RECORDING_WORDS = (
@@ -259,6 +263,14 @@ class UniHomeCamera(UniHomeEntity, Camera):
             return f"unihome-xiaomi://{self.did}"
         return None
 
+    async def async_create_stream(self) -> Any:
+        """Create an HA Stream only when ``stream_source()`` yields a real FFmpeg-compatible URL."""
+        source = await self.stream_source()
+        if _validate_url(source, _STREAM_SCHEMES) is None:
+            return None
+        sup_create = getattr(super(), "async_create_stream", None)
+        return await sup_create() if callable(sup_create) else None
+
     async def async_handle_async_webrtc_offer(
         self, offer_sdp: str, session_id: str, send_message: Any
     ) -> None:
@@ -398,6 +410,9 @@ class UniHomeDirectCamera(Camera):
         )
 
     async def stream_source(self) -> str | None:
+        override = _STREAM_SOURCE_OVERRIDE.get()
+        if override is not None:
+            return override
         if not self.available:
             return None
         kind = str(self._cfg.get("kind") or "rtsp")
@@ -416,6 +431,39 @@ class UniHomeDirectCamera(Camera):
             return None
         urls = video.build_source_stream_urls(self._cfg)
         return urls[0] if urls else None
+
+    async def async_create_stream(self) -> Any:
+        """Resolve virtual URIs to a real RTSP/HTTP URL before delegating to HA ``stream_worker``."""
+        if not self.available:
+            return None
+        source = await self.stream_source()
+        if not source:
+            return None
+        sup_create = getattr(super(), "async_create_stream", None)
+        if _validate_url(source, _STREAM_SCHEMES) is not None:
+            return await sup_create() if callable(sup_create) else None
+        video = getattr(self.rt, "video", None)
+        resolve_fn = getattr(video, "async_resolve_live_stream", None) if video is not None else None
+        if not callable(resolve_fn):
+            return None
+        try:
+            resolved_urls = await resolve_fn(self)
+        except Exception as exc:
+            _LOG.debug("direct camera %s stream resolution skipped (%s)", self.source_id, type(exc).__name__)
+            return None
+        real_url = next(
+            (valid for u in (resolved_urls or ()) if (valid := _validate_url(u, _STREAM_SCHEMES)) is not None),
+            None,
+        )
+        if real_url is None:
+            return None
+        if not callable(sup_create):
+            return None
+        tok = _STREAM_SOURCE_OVERRIDE.set(real_url)
+        try:
+            return await sup_create()
+        finally:
+            _STREAM_SOURCE_OVERRIDE.reset(tok)
 
     async def async_handle_async_webrtc_offer(
         self, offer_sdp: str, session_id: str, send_message: Any

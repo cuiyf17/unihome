@@ -187,43 +187,47 @@ class SgccHub:
         if self._provider(cfg) == "csg":
             if cfg.get("auth_token"):
                 return True
-            if self._csg_session_present is None:
-                self._csg_session_present = bool(await self._run_blocking(self._csg_session_path.is_file))
+            self._csg_session_present = bool(await self._run_blocking(self._csg_session_path.is_file))
             return bool(self._csg_session_present)
         if cfg.get("account") and (not require_password or cfg.get("password")):
             return True
-        if self._sgcc_app_session_present is None:
-            from unihome.platforms.sgcc.app_client import has_valid_app_session
+        from unihome.platforms.sgcc.app_client import has_valid_app_session
+        from unihome.platforms.sgcc.client import has_reusable_session
 
-            self._sgcc_app_session_present = bool(
-                await self._run_blocking(has_valid_app_session, self._sgcc_app_session_path)
-            )
+        self._sgcc_app_session_present = bool(
+            await self._run_blocking(has_valid_app_session, self._sgcc_app_session_path)
+        )
         if self._sgcc_app_session_present:
             return True
-        if self._sgcc_session_present is None:
-            from unihome.platforms.sgcc.client import has_reusable_session
-
-            self._sgcc_session_present = bool(
-                await self._run_blocking(
-                    has_reusable_session,
-                    self._session_path,
-                    account=str(cfg.get("account") or ""),
-                )
+        self._sgcc_session_present = bool(
+            await self._run_blocking(
+                has_reusable_session,
+                self._session_path,
+                account=str(cfg.get("account") or ""),
             )
+        )
         return bool(self._sgcc_session_present)
 
     def start(self) -> None:
         """Start periodic background refresh if SGCC is enabled, or stop if disabled."""
         cfg = self._cfg()
-        has_creds = (
-            bool(cfg.get("auth_token") or self._csg_session_present is not False)
-            if self._provider(cfg) == "csg"
-            else bool(
-                (cfg.get("account") and self._has_credentials(cfg))
-                or self._sgcc_app_session_present is not False
-                or self._sgcc_session_present is not False
+        if self._provider(cfg) == "csg":
+            has_creds = bool(cfg.get("auth_token") or self._csg_session_present is True)
+            if not has_creds and self._csg_session_present is None:
+                has_creds = self._csg_session_path.is_file()
+        else:
+            has_creds = bool(
+                (cfg.get("account") and cfg.get("password"))
+                or self._sgcc_app_session_present is True
+                or self._sgcc_session_present is True
             )
-        )
+            if not has_creds and (
+                self._sgcc_app_session_present is None or self._sgcc_session_present is None
+            ):
+                has_creds = (
+                    (self._sgcc_app_session_present is None and self._sgcc_app_session_path.is_file())
+                    or (self._sgcc_session_present is None and self._session_path.is_file())
+                )
         if not cfg.get("enabled") or not has_creds:
             if self._task is not None:
                 task, self._task = self._task, None
@@ -262,7 +266,7 @@ class SgccHub:
         first = True
         while True:
             cfg = self._cfg()
-            if not cfg.get("enabled") or not await self._async_has_credentials(cfg):
+            if not cfg.get("enabled") or not await self._async_has_credentials(cfg, require_password=True):
                 break
             hours = max(1, int(cfg.get("fresh_hours") or FRESH_HOURS_DEFAULT))
             delay: float = hours * 3600
@@ -271,7 +275,7 @@ class SgccHub:
                 delay = await self._first_delay(delay)
             await asyncio.sleep(delay)
             cfg = self._cfg()
-            if not cfg.get("enabled") or not await self._async_has_credentials(cfg):
+            if not cfg.get("enabled") or not await self._async_has_credentials(cfg, require_password=True):
                 break
             try:
                 await self.async_sync(force=False)
@@ -333,8 +337,23 @@ class SgccHub:
             state_path=self._sgcc_app_session_path,
         )
 
+    @staticmethod
+    def _call_and_close(api: Any, fn: Callable[[Any], Any]) -> Any:
+        try:
+            return fn(api)
+        finally:
+            close = getattr(api, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+
     async def async_sgcc_sms_send(self, phone: str) -> dict[str, str]:
-        return await self._run_blocking(lambda: self._make_sgcc_app_api(phone).send_login_sms(phone))
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_sgcc_app_api(phone),
+                lambda api: api.send_login_sms(phone),
+            )
+        )
 
     async def async_sgcc_sms_login(
         self,
@@ -344,11 +363,14 @@ class SgccHub:
         business_type: str = "",
     ) -> dict[str, Any]:
         res = await self._run_blocking(
-            lambda: self._make_sgcc_app_api(phone).login_with_sms(
-                phone,
-                code,
-                code_key=code_key,
-                business_type=business_type,
+            lambda: self._call_and_close(
+                self._make_sgcc_app_api(phone),
+                lambda api: api.login_with_sms(
+                    phone,
+                    code,
+                    code_key=code_key,
+                    business_type=business_type,
+                ),
             )
         )
         self.cooldown_until = 0.0
@@ -367,17 +389,35 @@ class SgccHub:
         )
 
     async def async_csg_qr_start(self, channel: str = "app") -> dict[str, str]:
-        return await self._run_blocking(lambda: self._make_csg_auth_api().create_login_qr(channel))
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.create_login_qr(channel),
+            )
+        )
 
     async def async_csg_qr_poll(self, login_id: str) -> tuple[bool, str]:
-        return await self._run_blocking(lambda: self._make_csg_auth_api().poll_login_qr(login_id))
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.poll_login_qr(login_id),
+            )
+        )
 
     async def async_csg_sms_send(self, phone: str) -> bool:
-        return await self._run_blocking(lambda: self._make_csg_auth_api().send_login_sms(phone))
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.send_login_sms(phone),
+            )
+        )
 
     async def async_csg_sms_login(self, phone: str, code: str, password: str = "") -> str:
         return await self._run_blocking(
-            lambda: self._make_csg_auth_api().login_with_sms(phone, code, password)
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.login_with_sms(phone, code, password),
+            )
         )
 
     async def async_import_sgcc_session(self, raw_session: str = "", *, account: str = "") -> dict[str, Any]:
@@ -417,12 +457,14 @@ class SgccHub:
 
         api = self._make_api(cfg)
         ver_before = getattr(self._store, "version", None)
+        updated_ids: list[str] = []
+        supports_save = False
+        succeeded = False
         try:
             api.connect()
             today = dt.date.today()
             yesterday = today - dt.timedelta(days=1)
             raw_accounts = api.accounts()
-            updated_ids: list[str] = []
             upsert_fn = self._store.upsert_account
             supports_save = _util.accepts_kw(upsert_fn, "save")
             for acct in raw_accounts:
@@ -502,15 +544,17 @@ class SgccHub:
                     upsert_kw["save"] = False
                 upsert_fn(uid, **upsert_kw)
                 updated_ids.append(uid)
+            succeeded = True
+            return updated_ids
+        finally:
             ver_after = getattr(self._store, "version", None)
             self._account_data_changed = (
                 (ver_before is None and bool(updated_ids))
                 or (ver_before != ver_after)
             )
-            if save and supports_save and self._account_data_changed:
-                self._flush_store_sync()
-            return updated_ids
-        finally:
+            if supports_save and self._account_data_changed and (save or not succeeded):
+                with contextlib.suppress(Exception):
+                    self._flush_store_sync()
             self.cooldown_until = max(self.cooldown_until, float(api.cooldown_until or 0.0))
             # one SGCCApi (cookie jar, HTTP opener) per sync: release it, also after a failure
             close = getattr(api, "close", None)
@@ -754,24 +798,37 @@ class SgccHub:
             if not force and self.last_sync_at and (time.time() - self.last_sync_at) < fresh_s:
                 return {"skipped": True, "reason": "fresh", "status": await self.async_status_payload()}
 
-            from unihome.platforms.sgcc.client import ApiError
+            from unihome.platforms.sgcc.client import ApiAuthError, ApiError, ApiSessionDead
 
             try:
                 account_ids = await self._run_blocking(self._sync_blocking, cfg, save=False)
             except ApiError as err:
                 self.last_error = str(err)
+                if isinstance(err, (ApiSessionDead, ApiAuthError)):
+                    self._csg_session_present = None
+                    self._sgcc_app_session_present = None
+                    self._sgcc_session_present = None
                 raise
 
+            try:
+                series_list, status = await self._run_blocking(
+                    self._prepare_sync_outputs,
+                    cfg,
+                    account_ids,
+                )
+                imported = self._publish_statistics(series_list)
+            except Exception:
+                if self._account_data_changed:
+                    with contextlib.suppress(Exception):
+                        await self._run_blocking(self._flush_store_sync)
+                        self._account_data_changed = False
+                raise
+
+            sync_ts = time.time()
+            await self._run_blocking(self._persist_sync_meta_sync, sync_ts)
             self.last_error = ""
-            self.last_sync_at = time.time()
+            self.last_sync_at = sync_ts
             self._meta_loaded = True
-            series_list, status = await self._run_blocking(
-                self._prepare_sync_outputs,
-                cfg,
-                account_ids,
-            )
-            imported = self._publish_statistics(series_list)
-            await self._run_blocking(self._persist_sync_meta_sync, self.last_sync_at)
             self._notify_listeners()
             return {
                 "skipped": False,

@@ -25,12 +25,14 @@ this follows the one-interface rule (docs/lanes/UI_CONFIG.md).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
-import json
 import logging
 import time
 from collections.abc import Callable
 from typing import Any
+
+from unihome.net.jsonwire import dumps_compact as _json_dumps
 
 from .stack_adapter import kind_str
 
@@ -46,7 +48,7 @@ NAMES_SHOWN = 10
 
 
 def _known_sig(known: dict[str, dict[str, Any]]) -> str:
-    raw = json.dumps(known, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    raw = _json_dumps(known, sort_keys=True, ensure_ascii=False)
     return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
 
 
@@ -96,6 +98,8 @@ class DeviceNotices:
         "_clock",
         "_dirty",
         "_first_change",
+        "_flush_lock",
+        "_flush_task",
         "_handle",
         "_persisted_sig",
         "_seed_until",
@@ -134,6 +138,8 @@ class DeviceNotices:
         self._dirty = False
         self._persisted_sig: str | None = None
         self._first_change: float | None = None
+        self._flush_lock = asyncio.Lock()
+        self._flush_task: asyncio.Task[None] | None = None
         self._handle: asyncio.TimerHandle | None = None
         self._stopped = False
         self.notified = 0                              # notifications shown (diagnostics)
@@ -143,7 +149,9 @@ class DeviceNotices:
         if self._store is None:
             from homeassistant.helpers.storage import Store
 
-            self._store = Store(self.hass, STORE_VERSION, f"unihome.{self.entry_id}.known_devices")
+            self._store = Store(
+                self.hass, STORE_VERSION, f"unihome.{self.entry_id}.known_devices", private=True
+            )
         return self._store
 
     async def async_start(self) -> None:
@@ -152,6 +160,9 @@ class DeviceNotices:
         except Exception:
             _LOG.debug("known-device list could not be loaded")
             data = None
+        if self._stopped:
+            self._buffer.clear()
+            return
         devs = data.get("devices") if isinstance(data, dict) else None
         if isinstance(devs, dict):
             for did, rec in devs.items():
@@ -181,6 +192,9 @@ class DeviceNotices:
         if self._handle is not None:
             self._handle.cancel()
             self._handle = None
+        if self._flush_task is not None and not self._flush_task.done():
+            with contextlib.suppress(Exception):
+                await self._flush_task
         if self.loaded:
             await self._flush()
 
@@ -239,7 +253,7 @@ class DeviceNotices:
                     self._dirty = True
                     if not rec["sources"]:
                         del self.known[did]
-                        if self.added.pop(did, None) is None and not self._seeding():
+                        if self.added.pop(did, None) is None and not self._seeding() and not self._excluded(did):
                             self.removed[did] = rec
         if self._dirty:
             self._schedule()
@@ -319,6 +333,14 @@ class DeviceNotices:
         if self._stopped:
             return
         t = self.hass.async_create_task(self._flush())
+        if isinstance(t, asyncio.Task):
+            self._flush_task = t
+
+            def _clear_flush(done_t: asyncio.Task[None]) -> None:
+                if self._flush_task is done_t:
+                    self._flush_task = None
+
+            t.add_done_callback(_clear_flush)
         tasks = getattr(self.rt, "_tasks", None)
         if isinstance(tasks, set):
             tasks.add(t)
@@ -326,19 +348,31 @@ class DeviceNotices:
 
     # ------------------------------------------------------------ output
     async def _flush(self) -> None:
-        self._first_change = None
-        added, self.added = self.added, {}
-        removed, self.removed = self.removed, {}
-        if added or removed:
-            self._announce(added, removed)
-        if self._dirty:
-            self._dirty = False
-            sig = _known_sig(self.known)
-            if sig != self._persisted_sig:
+        async with self._flush_lock:
+            self._first_change = None
+            added, self.added = self.added, {}
+            removed, self.removed = self.removed, {}
+            if added or removed:
+                self._announce(added, removed)
+            if self._dirty:
+                known_snap = {
+                    d: {
+                        "name": r.get("name"),
+                        "model": r.get("model"),
+                        "sources": list(r.get("sources") or ()),
+                    }
+                    for d, r in self.known.items()
+                }
+                sig = _known_sig(known_snap)
+                if sig == self._persisted_sig:
+                    self._dirty = False
+                    return
+                self._dirty = False
                 try:
-                    await self._get_store().async_save({"devices": self.known})
+                    await self._get_store().async_save({"devices": known_snap})
                     self._persisted_sig = sig
                 except Exception:
+                    self._dirty = True
                     _LOG.debug("known-device list could not be saved")
 
     def _announce(self, added: dict[str, dict[str, Any]], removed: dict[str, dict[str, Any]]) -> None:

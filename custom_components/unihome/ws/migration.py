@@ -244,7 +244,7 @@ async def ws_migration_delete(hass: HomeAssistant, connection: Any, msg: dict, _
         deleted = await _run_blocking(hass, delete_backup, hass, str(msg["backup_id"]))
         return {"deleted": deleted, "backup_id": str(msg["backup_id"])}
 
-    await _answer(connection, msg, _work, ((MigrationError, "invalid_args"),), catch_all=False)
+    await _answer(connection, msg, _work, ((MigrationError, "invalid_args"),))
 
 
 @make_ws_cmd("unihome/migration_import", {vol.Required("data"): vol.Any(str, dict)}, pass_rt=True)

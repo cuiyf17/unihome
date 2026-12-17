@@ -111,7 +111,8 @@ def _default_location_url(entry: ConfigEntry, host: str) -> str:
         if loc:
             return loc
     if host:
-        return f"http://{host}:5351/rootDesc.xml"
+        host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        return f"http://{host_fmt}:5351/rootDesc.xml"
     return ""
 
 
@@ -169,6 +170,8 @@ class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         opts = getattr(self.entry, "options", None) or {}
         rw = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
         enabled = bool(rw.get("enabled"))
+        was_enabled = self.update_interval is not None
+        prev_interval = self.update_interval
         new_host = resolve_router_wan_host(self.entry)
         new_loc = _default_location_url(self.entry, new_host)
         target_changed = new_host != self.host or new_loc != self._location_url
@@ -181,7 +184,18 @@ class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         new_mac = norm_mac_colon(str(rw.get("mac") or ""))
         if new_mac != self._mac:
             self._mac = new_mac
-        self.update_interval = self._resolve_interval(rw) if enabled else None
+        next_interval = self._resolve_interval(rw) if enabled else None
+        self.update_interval = next_interval
+        if not enabled:
+            unsched = getattr(self, "_unschedule_refresh", None)
+            if callable(unsched):
+                unsched()
+        elif getattr(self, "_listeners", None) and (
+            not was_enabled or next_interval != prev_interval or target_changed
+        ):
+            sched = getattr(self, "_schedule_refresh", None)
+            if callable(sched):
+                sched()
         return {"enabled": enabled, "changed": target_changed}
 
     @property
@@ -191,9 +205,9 @@ class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def device_key(self) -> str:
-        """Return stable device identifier suffix (host or UDN)."""
-        udn = str((self._description or {}).get("udn") or "").strip()
-        return self.host or udn or "default"
+        """Return stable device identifier suffix (host or config entry ID)."""
+        entry_id = str(getattr(self.entry, "entry_id", "") or "").strip()
+        return self.host or entry_id or "default"
 
     @property
     def mac(self) -> str:
@@ -270,7 +284,6 @@ class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _maybe_fetch_miwifi_meta(self, core: Any) -> None:
         if self._miwifi_checked or not self.host:
             return
-        self._miwifi_checked = True
         try:
             raw = await self.hass.async_add_executor_job(
                 core.miwifi_fetch_init_info,
@@ -279,6 +292,7 @@ class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except Exception:
             return
+        self._miwifi_checked = True
         meta = _parse_miwifi_meta(str(raw or ""))
         self._miwifi_meta = meta
         if not self._mac and meta.get("mac"):
@@ -316,8 +330,10 @@ class RouterWanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 return await self._poll_with_description(core, fresh_desc)
             except UpdateFailed:
+                self._location_url = prev_loc or _default_location_url(self.entry, self.host)
                 raise
             except Exception as retry_err:
+                self._location_url = prev_loc or _default_location_url(self.entry, self.host)
                 raise UpdateFailed(f"UPnP IGD poll failed after rediscovery: {retry_err}") from retry_err
 
 
@@ -421,12 +437,30 @@ async def async_adopt_upnp_router_entities(
     if not candidates:
         return []
 
-    key_base = (device_key or resolve_router_wan_host(uh_entry) or "default").strip() or "default"
+    entry_id_str = str(getattr(uh_entry, "entry_id", "") or "").strip()
+    key_base = (device_key or resolve_router_wan_host(uh_entry) or entry_id_str or "default").strip() or "default"
 
-    # Unload any active upnp config entries before async_update_entity_platform so HA permits migration.
+    # Pre-filter migratable entities before unloading any upnp config entry to avoid
+    # unloading integrations when target unique_ids already exist or multiple routers collide.
+    planned_uids: set[tuple[str, str]] = set()
+    migratable: list[tuple[Any, str, str, str]] = []
+    for ent, domain, metric_key in candidates:
+        target_uid = f"router_wan_{key_base}_{metric_key}"
+        if (domain, target_uid) in planned_uids:
+            continue
+        existing_uid_eid = ent_reg.async_get_entity_id(domain, DOMAIN, target_uid)
+        if existing_uid_eid is not None and existing_uid_eid != ent.entity_id:
+            continue
+        planned_uids.add((domain, target_uid))
+        migratable.append((ent, domain, metric_key, target_uid))
+
+    if not migratable:
+        return []
+
+    # Unload only the upnp config entries that own migratable entities.
     upnp_entry_ids = {
         str(getattr(ent, "config_entry_id", "") or "")
-        for ent, _, _ in candidates
+        for ent, _, _, _ in migratable
         if getattr(ent, "config_entry_id", None) and getattr(ent, "config_entry_id", None) != uh_entry.entry_id
     }
     unloaded_entries: set[str] = set()
@@ -455,22 +489,44 @@ async def async_adopt_upnp_router_entities(
         else:
             unloaded_entries.add(upnp_eid)
 
+    target_device_id: str | None = None
+    if any(
+        not (getattr(ent, "config_entry_id", None) and str(getattr(ent, "config_entry_id", "")) in failed_entries)
+        for ent, _, _, _ in migratable
+    ):
+        try:
+            dev_reg = dr.async_get(hass)
+            if dev_reg is not None and entry_id_str:
+                host_hint = resolve_router_wan_host(uh_entry)
+                target_dev = dev_reg.async_get_or_create(
+                    config_entry_id=uh_entry.entry_id,
+                    identifiers={(DOMAIN, f"router_wan_{key_base}")},
+                    name=f"Router ({host_hint})" if host_hint else "Router WAN",
+                )
+                target_device_id = getattr(target_dev, "id", None)
+        except Exception as err:
+            _LOG.debug("Unable to resolve target device for router_wan adoption: %s", err)
+
     adopted: list[str] = []
-    for ent, domain, metric_key in candidates:
+    for ent, domain, _metric_key, target_uid in migratable:
         src_eid = str(getattr(ent, "config_entry_id", "") or "")
         if src_eid and src_eid in failed_entries:
             continue
-        target_uid = f"router_wan_{key_base}_{metric_key}"
         existing_uid_eid = ent_reg.async_get_entity_id(domain, DOMAIN, target_uid)
         if existing_uid_eid is not None and existing_uid_eid != ent.entity_id:
             continue
         try:
             with contextlib.suppress(ValueError):
+                migrate_kw: dict[str, Any] = {
+                    "new_config_entry_id": uh_entry.entry_id,
+                    "new_unique_id": target_uid,
+                }
+                if target_device_id is not None:
+                    migrate_kw["new_device_id"] = target_device_id
                 ent_reg.async_update_entity_platform(
                     ent.entity_id,
                     DOMAIN,
-                    new_config_entry_id=uh_entry.entry_id,
-                    new_unique_id=target_uid,
+                    **migrate_kw,
                 )
                 adopted.append(ent.entity_id)
                 continue

@@ -51,7 +51,7 @@ class UniHomeSwitch(UniHomeEntity, RestoreEntity, SwitchEntity):
 class UniHomeG2hIrSwitch(SwitchEntity):
     """Zero-polling switch for G2H 940nm infrared night-vision LEDs (``gpio62``)."""
 
-    __slots__ = ("_cfg", "_disabled", "_is_on", "rt", "source_id")
+    __slots__ = ("_cfg", "_disabled", "_is_on", "_sync_task", "rt", "source_id")
 
     _attr_has_entity_name = True
     _attr_should_poll = False

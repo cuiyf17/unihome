@@ -5,7 +5,6 @@ import asyncio
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 import fnmatch
-import json
 import logging
 from pathlib import Path
 import secrets
@@ -17,6 +16,8 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
+
+from unihome.net.jsonwire import dumps_compact as _json_dumps, loads as _json_loads
 
 from .._util import run_blocking
 from ..native import get_native_core
@@ -119,6 +120,7 @@ class SmartCoreHapManager:
     """Native Rust HAP R2 bridge & seamless HA HomeKit / Homebridge takeover manager."""
 
     __slots__ = (
+        "_bridged_eids",
         "_bridge_meta",
         "_config",
         "_last_saved_json",
@@ -139,6 +141,7 @@ class SmartCoreHapManager:
         self._server: Any = None
         self._mdns_handle: Any = None
         self._running = False
+        self._bridged_eids: frozenset[str] | None = None
         self._bridge_meta: dict[str, Any] = {}
         self._last_saved_json: str | None = None
         self._trimmed_import_state = False
@@ -149,7 +152,7 @@ class SmartCoreHapManager:
         loaded = await self._store.async_load()
         if isinstance(loaded, dict):
             self._config = loaded
-            self._last_saved_json = json.dumps(self._config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            self._last_saved_json = _json_dumps(self._config, sort_keys=True, ensure_ascii=False)
         else:
             self._config = {"enabled": False, "bridges": {}, "backups": {}}
             self._last_saved_json = None
@@ -158,7 +161,7 @@ class SmartCoreHapManager:
 
     def _release_heavy_ram(self) -> None:
         active = self._config.get("active")
-        if isinstance(active, dict) and "import_state" in active:
+        if isinstance(active, dict) and active.get("import_state") is not None:
             self._config["active"] = {k: v for k, v in active.items() if k != "import_state"}
             self._trimmed_import_state = True
         self._bridge_meta.pop("setup_qr_svg", None)
@@ -172,7 +175,7 @@ class SmartCoreHapManager:
                 active_copy = dict(self._config["active"])
                 active_copy["import_state"] = disk["active"]["import_state"]
                 to_save["active"] = active_copy
-        serialized = json.dumps(to_save, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        serialized = _json_dumps(to_save, sort_keys=True, ensure_ascii=False)
         if serialized == self._last_saved_json:
             return
         await self._store.async_save(to_save)
@@ -227,10 +230,13 @@ class SmartCoreHapManager:
                 for it in items:
                     if it.get("entry_id") == entry_id:
                         return it
+                return None
             return items[0]
 
         target = await run_blocking(self.hass, _load_full)
         if target is None:
+            if entry_id:
+                return {"ok": False, "error": "entry_not_found", "entry_id": entry_id}
             return {"ok": False, "error": "no_legacy_bridge_found"}
 
         tid = str(target["entry_id"])
@@ -308,15 +314,21 @@ class SmartCoreHapManager:
         }
 
         disabled_ha_entry = False
+        prev_disabled_by: Any = None
         try:
             # Disable HA official homekit config entry cleanly so it releases its TCP port
             if source == "homeassistant_homekit" and getattr(self.hass, "config_entries", None) is not None:
                 ce = self.hass.config_entries
-                with suppress(Exception):
-                    from homeassistant.config_entries import ConfigEntryDisabler
+                get_entry = getattr(ce, "async_get_entry", None)
+                existing = get_entry(tid) if callable(get_entry) else None
+                if existing is not None:
+                    prev_disabled_by = getattr(existing, "disabled_by", None)
+                if prev_disabled_by is None:
+                    with suppress(Exception):
+                        from homeassistant.config_entries import ConfigEntryDisabler
 
-                    await ce.async_set_disabled_by(tid, ConfigEntryDisabler.USER)
-                    disabled_ha_entry = True
+                        await ce.async_set_disabled_by(tid, ConfigEntryDisabler.USER)
+                        disabled_ha_entry = True
 
             if port_override is None and hap_cfg["port"] > 0:
                 await self._wait_port_free(int(hap_cfg["port"]), timeout_s=3.5)
@@ -326,7 +338,7 @@ class SmartCoreHapManager:
             _LOG.warning("SmartCore HAP takeover failed for %s: %s: %s", tid, type(err).__name__, err)
             if disabled_ha_entry:
                 with suppress(Exception):
-                    await self.hass.config_entries.async_set_disabled_by(tid, None)
+                    await self.hass.config_entries.async_set_disabled_by(tid, prev_disabled_by)
             self._config["enabled"] = False
             await self._async_save_store()
             return {
@@ -339,7 +351,7 @@ class SmartCoreHapManager:
         if not start_res.get("ok"):
             if disabled_ha_entry:
                 with suppress(Exception):
-                    await self.hass.config_entries.async_set_disabled_by(tid, None)
+                    await self.hass.config_entries.async_set_disabled_by(tid, prev_disabled_by)
             self._config["enabled"] = False
             await self._async_save_store()
             return {
@@ -404,7 +416,7 @@ class SmartCoreHapManager:
                 st_path = storage_dir / f"homekit.{tid}.state"
                 if exported_raw and st_path.is_file():
                     try:
-                        exp = json.loads(exported_raw)
+                        exp = _json_loads(exported_raw)
                         cur_st = read_json_file(st_path, dict_only=True)
                         if cur_st and isinstance(exp.get("paired_clients"), dict):
                             target_st = cur_st["data"] if isinstance(cur_st.get("data"), dict) else cur_st
@@ -455,6 +467,7 @@ class SmartCoreHapManager:
         if res.get("ok"):
             self._config["enabled"] = True
             self._config["active"] = cfg
+            self._trimmed_import_state = False
             await self._async_save_store()
             self.omni.update_module_options(
                 "hap",
@@ -466,6 +479,14 @@ class SmartCoreHapManager:
             )
         return res
 
+    def matches_entity(self, snap: Mapping[str, Any]) -> bool:
+        """Return True if *snap* matches the active HAP filter."""
+        active = self._config.get("active")
+        flt = active.get("filter") if isinstance(active, Mapping) else None
+        if not isinstance(flt, Mapping) or not flt:
+            return True
+        return bool(_filter_hap_snapshots([dict(snap)], flt))
+
     async def _async_sync_srv_devices(
         self,
         srv: Any,
@@ -474,13 +495,21 @@ class SmartCoreHapManager:
     ) -> int:
         base_snaps = self.omni.build_entity_snapshots() if snapshots is None else snapshots
         snaps = _filter_hap_snapshots(base_snaps, flt)
+        if flt:
+            bridged = {str(s["entity_id"]) for s in snaps if s.get("entity_id")}
+            if isinstance(flt, Mapping):
+                bridged |= _lower_set(flt.get("include_entities")) - _lower_set(flt.get("exclude_entities"))
+            self._bridged_eids = frozenset(bridged)
+        else:
+            self._bridged_eids = None
+        self.omni.recompute_tracked_entities()
         if hasattr(srv, "sync_from_switchboard"):
             if snapshots is None and snaps:
                 self.omni._push_snapshots_to_switchboard(self.omni.switchboard, snaps, "ha")
             eids = [str(s["entity_id"]) for s in snaps if s.get("entity_id")] if flt else None
             await run_blocking(self.hass, srv.sync_from_switchboard, eids)
             return len(snaps)
-        await run_blocking(self.hass, srv.update_devices_json, json.dumps(snaps, allow_nan=False))
+        await run_blocking(self.hass, srv.update_devices_json, _json_dumps(snaps, allow_nan=False, ensure_ascii=False))
         return len(snaps)
 
     async def async_refresh_devices(
@@ -512,7 +541,29 @@ class SmartCoreHapManager:
         cfg = self._config.get("active")
         if not isinstance(cfg, Mapping):
             return await self.async_create_bridge()
-        return await self.async_start(dict(cfg), snapshots=snapshots)
+        was_enabled = bool(self._config.get("enabled"))
+        res = await self.async_start(dict(cfg), snapshots=snapshots)
+        if res.get("ok"):
+            self._config["enabled"] = True
+            await self._async_save_store()
+            desired_port = res.get("port", cfg.get("port", 21065))
+            desired_name = str(cfg.get("bridge_name") or "UniHome SmartCore Bridge")
+            cur_hap_opt = self.omni.smartcore_options().get("hap") or {}
+            if (
+                not was_enabled
+                or not bool(cur_hap_opt.get("enabled"))
+                or cur_hap_opt.get("port") != desired_port
+                or cur_hap_opt.get("bridge_name") != desired_name
+            ):
+                patch: dict[str, Any] = {
+                    "enabled": True,
+                    "port": desired_port,
+                    "bridge_name": desired_name,
+                }
+                if cfg.get("takeover_entry_id"):
+                    patch["takeover_entry_id"] = str(cfg["takeover_entry_id"])
+                self.omni.update_module_options("hap", patch)
+        return res
 
     async def async_start(
         self,
@@ -521,18 +572,25 @@ class SmartCoreHapManager:
         snapshots: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         await self.async_stop()
+        effective_cfg = dict(config)
+        if effective_cfg.get("takeover_entry_id") and effective_cfg.get("import_state") is None:
+            await self._async_load_store(need_import_state=True)
+            disk_active = self._config.get("active")
+            if isinstance(disk_active, Mapping) and disk_active.get("import_state") is not None:
+                effective_cfg["import_state"] = disk_active["import_state"]
         nat = self.omni._native or get_native_core()
         self.omni.ensure_active()
-        srv = await run_blocking(self.hass, nat.HapBridgeServer, json.dumps(dict(config)), self.omni.switchboard)
-        await self._async_sync_srv_devices(srv, config.get("filter"), snapshots)
+        srv = await run_blocking(self.hass, nat.HapBridgeServer, _json_dumps(effective_cfg, ensure_ascii=False), self.omni.switchboard)
+        await self._async_sync_srv_devices(srv, effective_cfg.get("filter"), snapshots)
         bound_port = await run_blocking(self.hass, srv.start)
         self._server = srv
         self._running = True
+        self.omni.recompute_tracked_entities()
         self._bridge_meta = {
-            "bridge_name": config.get("bridge_name", "UniHome SmartCore Bridge"),
+            "bridge_name": effective_cfg.get("bridge_name", "UniHome SmartCore Bridge"),
             "port": bound_port,
-            "mac": config.get("mac", ""),
-            "takeover_entry_id": str(config.get("takeover_entry_id") or ""),
+            "mac": effective_cfg.get("mac", ""),
+            "takeover_entry_id": str(effective_cfg.get("takeover_entry_id") or ""),
             "setup_uri": srv.setup_uri(),
         }
         self._release_heavy_ram()
@@ -541,8 +599,8 @@ class SmartCoreHapManager:
 
     async def _async_advertise_mdns(self, srv: Any, port: int) -> None:
         try:
-            rec = json.loads(srv.mdns_record_json(port))
-            self.omni.mdns.set_records_json(json.dumps([rec]))
+            rec = _json_loads(srv.mdns_record_json(port))
+            self.omni.mdns.set_records_json(_json_dumps([rec], ensure_ascii=False))
             handle = await async_register_mdns_service(
                 self.hass,
                 service_type="_hap._tcp.local.",
@@ -581,6 +639,8 @@ class SmartCoreHapManager:
             with suppress(Exception):
                 await run_blocking(self.hass, srv.stop)
         self._running = False
+        self._bridged_eids = None
+        self.omni.recompute_tracked_entities()
 
     def status(self, *, include_qr: bool = True) -> dict[str, Any]:
         metrics = dict(self._server.metrics()) if self._server is not None else {}

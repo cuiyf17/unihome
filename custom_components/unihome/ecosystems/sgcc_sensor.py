@@ -1,6 +1,7 @@
 """Home Assistant sensor entities for State Grid (SGCC / 95598) accounts."""
 from __future__ import annotations
 
+import datetime as dt
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from ..entity import coerce_device_class
 
 _LOG = logging.getLogger(__name__)
 
+# tests/ha/stubs/homeassistant/components/sensor.py omits SensorEntityDescription;
+# keep fallback until the stub exports it, using native HA 2026.9 class otherwise.
 _HASensorDesc = getattr(ha_sensor, "SensorEntityDescription", None)
 if _HASensorDesc is not None:
     SensorEntityDescription = _HASensorDesc
@@ -53,7 +56,6 @@ _SGCC_METRICS: tuple[SensorEntityDescription, ...] = (
         translation_key="sgcc_last_day_usage",
         native_unit_of_measurement="kWh",
         device_class=coerce_device_class(SensorDeviceClass, "energy"),
-        state_class=SensorStateClass.TOTAL,
         icon="mdi:flash",
     ),
     SensorEntityDescription(
@@ -61,7 +63,6 @@ _SGCC_METRICS: tuple[SensorEntityDescription, ...] = (
         translation_key="sgcc_last_day_cost",
         native_unit_of_measurement="CNY",
         device_class=coerce_device_class(SensorDeviceClass, "monetary"),
-        state_class=SensorStateClass.TOTAL,
         icon="mdi:cash-clock",
     ),
     SensorEntityDescription(
@@ -142,7 +143,7 @@ class UniHomeSgccSensor(SensorEntity):
         self._uid = uid
         self._metric = desc.key
         self.entity_description = desc
-        self._last_snap: tuple[bool, Any, dict[str, Any] | None] | None = None
+        self._last_snap: tuple[bool, Any, Any, dict[str, Any] | None] | None = None
         self._attr_unique_id = f"sgcc_{uid}_{desc.key}"
         self._attr_translation_key = desc.translation_key
         self._attr_icon = desc.icon
@@ -174,6 +175,25 @@ class UniHomeSgccSensor(SensorEntity):
     @property
     def available(self) -> bool:
         return self._bridge.record(self._uid) is not None
+
+    @property
+    def last_reset(self) -> dt.datetime | None:
+        """Return billing-month start timestamp for monthly TOTAL sensors so Recorder resets cleanly."""
+        if self._metric not in ("month_usage", "month_cost"):
+            return None
+        rec = self._bridge.record(self._uid)
+        if not rec:
+            return None
+        month_str = str((rec.get("month") or {}).get("month") or "").strip()
+        if len(month_str) >= 7 and month_str[4] == "-":
+            try:
+                year = int(month_str[:4])
+                mon = int(month_str[5:7])
+                tz = dt.datetime.now().astimezone().tzinfo or dt.UTC
+                return dt.datetime(year, mon, 1, 0, 0, 0, tzinfo=tz)
+            except ValueError:
+                return None
+        return None
 
     @property
     def native_value(self) -> Any:
@@ -276,11 +296,11 @@ class UniHomeSgccSensor(SensorEntity):
             return attrs
         return None
 
-    def _comparable_snap(self) -> tuple[bool, Any, dict[str, Any] | None]:
+    def _comparable_snap(self) -> tuple[bool, Any, Any, dict[str, Any] | None]:
         attrs = self.extra_state_attributes
         if isinstance(attrs, dict) and "synced_at" in attrs:
             attrs = {k: v for k, v in attrs.items() if k != "synced_at"}
-        return (self.available, self.native_value, attrs)
+        return (self.available, self.native_value, self.last_reset, attrs)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()

@@ -677,15 +677,15 @@ async def async_delete_ha_area(
     area_reg = ar.async_get(hass)
     if area_reg.async_get_area(aid) is None:
         raise ValueError(f"Unknown area_id: {aid}")
-    audit_res = audit_ha_rooms(hass)
-    ent_cnt = int((audit_res.get("area_primary_counts") or {}).get(aid, 0))
-    dev_cnt = int((audit_res.get("area_device_counts") or {}).get(aid, 0))
-    if not force and (ent_cnt > 0 or dev_cnt > 0):
-        raise ValueError(f"Area '{aid}' is not empty ({dev_cnt} devices, {ent_cnt} primary entities)")
-
-    # Mirror HA Core cleanup for tests/stubs that lack automatic clearing
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
+    if not force:
+        dev_cnt = sum(1 for dev in iter_device_entries(dev_reg) if getattr(dev, "area_id", None) == aid)
+        ent_cnt = sum(1 for ent in iter_entity_entries(ent_reg) if getattr(ent, "area_id", None) == aid)
+        if ent_cnt > 0 or dev_cnt > 0:
+            raise ValueError(f"Area '{aid}' is not empty ({dev_cnt} devices, {ent_cnt} entities)")
+
+    # Mirror HA Core cleanup for tests/stubs that lack automatic clearing
     for dev in iter_device_entries(dev_reg):
         if getattr(dev, "area_id", None) == aid:
             dev_reg.async_update_device(dev.id, area_id=None)

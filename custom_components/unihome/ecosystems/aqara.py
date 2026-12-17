@@ -97,7 +97,16 @@ def known_hubs(options: Mapping[str, Any]) -> list[dict[str, Any]]:
     for h in options.get("aqara_hubs") or ():
         if isinstance(h, Mapping) and h.get("host"):
             rows[str(h["host"])] = {**dict(h), "manual": False}
-    for host in aq.get("hosts") or ():
+    raw_hosts = aq.get("hosts")
+    if isinstance(raw_hosts, str):
+        from .config import split_host_list
+
+        host_iter: Iterable[Any] = split_host_list(raw_hosts)
+    elif isinstance(raw_hosts, Iterable):
+        host_iter = raw_hosts
+    else:
+        host_iter = ()
+    for host in host_iter:
         if isinstance(host, str) and host:
             rows[host] = {**rows.get(host, {"host": host, "model": "", "name": ""}), "manual": True}
     for r in rows.values():

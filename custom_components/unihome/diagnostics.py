@@ -42,6 +42,7 @@ SECRET_KEYS = frozenset({
     "setup_uri", "setup_qr_svg", "qr_code", "qr_svg", "manual_code", "manual_code_21",
     "manual_pairing_code", "qr_pairing_code", "client_uuid_to_bytes",
     "storage_path", "plist_path", "backup_dir", "persist_dir",
+    "username", "iv", "aes_iv", "iv64", "code_verifier",
 })
 TO_REDACT: frozenset[str] = SECRET_KEYS
 
@@ -49,7 +50,7 @@ _SECRET_RE = re.compile(
     r"(?i)(token|secret|passw|passcode|pincode|passphrase|bindkey|beaconkey|cookie|ssecurity|_pem$|private|(?:^|_)certs?\b"
     r"|psk|encryption[_-]?key|api[_-]?key|local[_-]?key|paired_clients|setup_payload|sign[sp]k|resumption_key|(?:^|_)(?:noc|icac|rcac|ipk)$)"
 )
-_IP_KEYS = frozenset({"ip", "host", "localip", "local_ip", "mqtt_host"})
+_IP_KEYS = frozenset({"ip", "host", "localip", "local_ip", "mqtt_host", "external_ip", "wan_ip", "public_ip"})
 _IP_LIST_KEYS = frozenset({"hosts", "ips"})
 _ENDPOINT_KEYS = frozenset({
     "instance_id", "broker", "endpoint", "base_url", "hub_http", "otbr_url", "z2m_url", "server_url",
@@ -143,7 +144,7 @@ def redact(obj: Any) -> Any:
                     to_redact_keys.add(out_k)
                 else:
                     out[out_k] = REDACTED
-            elif lk in _IP_KEYS and isinstance(v, str):
+            elif (lk in _IP_KEYS or lk.endswith("_ip")) and isinstance(v, str):
                 out[out_k] = _mask_ip(v)
             elif lk in _ENDPOINT_KEYS and isinstance(v, str):
                 out[out_k] = _MAC_RE.sub(REDACTED, _mask_endpoint(scrub(v)))

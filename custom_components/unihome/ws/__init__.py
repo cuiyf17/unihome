@@ -6,12 +6,14 @@ command name and ``vol.Schema`` registered upfront at ``async_register_commands(
 """
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 import voluptuous as vol
 
+from .._util import run_blocking
 from ..const import CLOUD_REGIONS, DOMAIN
 from .common import (
     MAX_DID,
@@ -148,7 +150,7 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
     ("panel", "ws_device_home_set", "unihome/device_home_set", {
         vol.Required("did"): str,
         vol.Optional("home", default=""): vol.Any(str, None),
-        vol.Optional("room", default=""): vol.Any(str, None),
+        vol.Optional("room"): vol.Any(str, None),
     }),
     ("panel", "ws_ha_entity_card_save", "unihome/ha_entity_card_save", {
         vol.Required("entity_id"): str,
@@ -403,7 +405,7 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
         vol.Optional("keep_password", default=False): bool,
         vol.Optional("sgcc_session", default=""): str,
         vol.Optional("auth_token", default=""): str,
-        vol.Optional("keep_token", default=False): bool,
+        vol.Optional("keep_token"): bool,
         vol.Optional("tariff_override", default=""): str,
         vol.Optional("daily_budget"): int,
         vol.Optional("fresh_hours", default=8): int,
@@ -663,6 +665,12 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
         vol.Optional("purge_deleted_registry", default=False): bool,
         vol.Optional("disable_entry_ids", default=list): [str],
         vol.Optional("enable_entry_ids", default=list): [str],
+        vol.Optional("apply_recommended_safe", default=False): bool,
+        vol.Optional("adopt_switch_as_x", default=False): bool,
+        vol.Optional("adopt_router_wan", default=False): bool,
+        vol.Optional("install_stub_domains", default=list): [str],
+        vol.Optional("remove_stub_domains", default=list): [str],
+        vol.Optional("archive_custom_components", default=list): [str],
     }),
     ("optimizer", "ws_system_optimizer_config", "unihome/system_optimizer_config", {
         vol.Optional("auto_trim_enabled"): bool,
@@ -711,11 +719,17 @@ def _import_submod(submod: str) -> Any:
 
 
 def _lazy_ws_stub(submod: str, attr_name: str, cmd_type: str, fields: dict[Any, Any] | None) -> Any:
-    @make_ws_cmd(cmd_type, fields, is_async=False)
-    def _stub(hass: HomeAssistant, connection: Any, msg: dict) -> Any:
-        real = getattr(_import_submod(submod), attr_name)
+    @make_ws_cmd(cmd_type, fields, is_async=True)
+    async def _stub(hass: HomeAssistant, connection: Any, msg: dict) -> Any:
+        mod = _SUBMOD_CACHE.get(submod)
+        if mod is None:
+            mod = await run_blocking(hass, _import_submod, submod)
+        real = getattr(mod, attr_name)
         websocket_api.async_register_command(hass, real)
-        return real(hass, connection, msg)
+        target = inspect.unwrap(real)
+        if inspect.iscoroutinefunction(target):
+            return await target(hass, connection, msg)
+        return target(hass, connection, msg)
 
     _stub.__name__ = attr_name
     _stub.__qualname__ = attr_name

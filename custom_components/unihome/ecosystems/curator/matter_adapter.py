@@ -121,14 +121,14 @@ def detect_three_way_overlaps(
     return overlaps
 
 
-async def async_plan_matter(
+async def _async_plan_matter_internal(
     hass: Any,
     options: CurateOptions,
     store: CuratorStore,
     *,
     entry: Any = None,
-) -> dict[str, Any]:
-    """Build dry-run plan for UniHome local Matter Bridge using unified curation."""
+) -> tuple[dict[str, Any], dict[str, EntityRecord]]:
+    """Build Matter Bridge plan alongside reusable curation records for apply."""
     saved_rm = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
     rm_data = build_room_mapping_with_prefs(hass, saved_rm, prefs)
@@ -198,7 +198,7 @@ async def async_plan_matter(
     rec_set = set(mappable)
     snapshots = await store.async_list_snapshots("matter_bridge")
 
-    return {
+    plan = {
         "ok": True,
         "target": "matter_bridge",
         "enabled": bool(cur_cfg.get("enabled", False)),
@@ -230,6 +230,19 @@ async def async_plan_matter(
         "prefs": prefs,
         "snapshots": snapshots,
     }
+    return plan, curated["records"]
+
+
+async def async_plan_matter(
+    hass: Any,
+    options: CurateOptions,
+    store: CuratorStore,
+    *,
+    entry: Any = None,
+) -> dict[str, Any]:
+    """Build dry-run plan for UniHome local Matter Bridge using unified curation."""
+    plan, _ = await _async_plan_matter_internal(hass, options, store, entry=entry)
+    return plan
 
 
 async def async_apply_matter(
@@ -241,11 +254,7 @@ async def async_apply_matter(
     dry_run: bool = True,
     overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    plan = await async_plan_matter(hass, options, store, entry=entry)
-    saved_rm = await store.async_get_room_mapping()
-    prefs = await store.async_get_prefs()
-    rm_by_id = build_room_mapping_with_prefs(hass, saved_rm, prefs)["by_area_id"]
-    records = curate_entities(hass, options, rm_by_id)["records"]
+    plan, records = await _async_plan_matter_internal(hass, options, store, entry=entry)
 
     final_eids, rejected = apply_user_overrides(plan["recommended_entity_ids"], records, overrides)
     proposed_filter = dict(plan["proposed_filter"])

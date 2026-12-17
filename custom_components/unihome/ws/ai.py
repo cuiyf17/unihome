@@ -22,6 +22,7 @@ the API key, a prompt or a model reply beyond the validated plan's short ``reply
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -34,6 +35,33 @@ _LOG = logging.getLogger(__name__)
 MAX_TEXT = 500
 MAX_ID = MAX_DID
 _AI_SCHEMA_CACHE: tuple[Any, list[dict[str, Any]]] | None = None
+
+
+def _spawn_ensure_ai_agent(hass: HomeAssistant, rt: Any, ai: Any) -> None:
+    """Serialize and deduplicate deferred AI platform setup calls on *ai*."""
+    if getattr(ai, "_stopped", False) or getattr(ai, "_agent_ensure_pending", False):
+        return
+    lock = getattr(ai, "_agent_ensure_lock", None)
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        ai._agent_ensure_lock = lock
+    ai._agent_ensure_pending = True
+
+    async def _run() -> None:
+        try:
+            async with lock:
+                ai._agent_ensure_pending = False
+                from .. import _ensure_ai_agent
+
+                await _ensure_ai_agent(hass, rt.entry, rt)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOG.debug("Deferred AI platform ensure failed", exc_info=True)
+        finally:
+            ai._agent_ensure_pending = False
+
+    ai._spawn(_run())
 
 
 def _text(connection: Any, msg: dict) -> str | None:
@@ -135,9 +163,7 @@ def ws_ai_settings_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
             or (ai.tts_cfg.enabled and not ai.tts_loaded)
             or (ai.task_cfg.enabled and not ai.task_loaded)
         ):
-            from .. import _ensure_ai_agent
-
-            ai._spawn(_ensure_ai_agent(hass, rt.entry, rt))
+            _spawn_ensure_ai_agent(hass, rt, ai)
     connection.send_result(msg["id"], _ai_settings(ai))
 
 
@@ -402,9 +428,7 @@ def ws_ai_voice_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) ->
             or (ai.task_cfg.enabled and not ai.task_loaded)
         )
     ):
-        from .. import _ensure_ai_agent
-
-        ai._spawn(_ensure_ai_agent(hass, rt.entry, rt))
+        _spawn_ensure_ai_agent(hass, rt, ai)
     connection.send_result(msg["id"], ai.voice.payload())
 
 

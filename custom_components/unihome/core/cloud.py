@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import hashlib
 import inspect
-import json
 import logging
 import re
 import secrets
@@ -26,7 +25,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import Any
 
 from unihome.net.engine import read_bounded_response
-from unihome.net.jsonwire import dumps_bytes as _json_dumps_bytes
+from unihome.net.jsonwire import dumps_bytes as _json_dumps_bytes, loads as _json_loads
 
 from .._util import accepts_kw as _accepts_kw
 from .._util import close_obj as _close_obj
@@ -262,11 +261,7 @@ def _snapshot_sig(data: Mapping[str, Any]) -> str:
             payload[k] = _canon_homes_for_sig(v)
         else:
             payload[k] = v
-    try:
-        raw_bytes = _json_dumps_bytes(payload, sort_keys=True)
-    except (TypeError, ValueError):
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-        raw_bytes = raw.encode("utf-8")
+    raw_bytes = _json_dumps_bytes(payload, sort_keys=True, default=str)
     return hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
 
 
@@ -845,14 +840,31 @@ class CloudAccountManager:
         if imported is None:
             return False
         tok = imported.token_record()
-        await self.token_store.save(tok)
+        acc3 = self._restore_accepts_3 if self._restore is self._init_restore else None
+        wants_3 = _restore_accepts_token_data(self._restore) if acc3 is None else acc3
+        prev_tok = None
+        tok_saved = False
+        if not wants_3:
+            prev_tok = await self.token_store.load()
+            await self.token_store.save(tok)
+            tok_saved = True
         try:
-            acc3 = self._restore_accepts_3 if self._restore is self._init_restore else None
             api = _call_restore(self._restore, imported.region, self.token_store, tok, accepts_3=acc3)
         except Exception as exc:
+            if tok_saved:
+                with contextlib.suppress(Exception):
+                    if prev_tok is not None:
+                        await self.token_store.save(prev_tok)
+                    else:
+                        await self.token_store.clear()
             _LOG.warning("imported xiaomi_home session could not be restored: %s", type(exc).__name__)
             return False
+        if wants_3:
+            prev_tok = await self.token_store.load()
+            await self.token_store.save(tok)
+            tok_saved = True
 
+        old_client_id = self.client_id
         xh_active = bool(_active_xiaomi_home_entries(self.hass))
         imported_ca = str(imported.central_ca_pem or "")
         if xh_active:
@@ -867,8 +879,7 @@ class CloudAccountManager:
                 self.client_id = imported.central_client_id
             central_rec = imported.central_record() if imported.central_client_id else None
 
-        self.api = api
-        self.data = {
+        target_data: dict[str, Any] = {
             "region": imported.region,
             "auth_style": "oauth",
             "user_id": imported.user_id,
@@ -899,8 +910,18 @@ class CloudAccountManager:
                         cur_c["ca_pem"] = central_rec["ca_pem"]
                 elif isinstance(cur_c, dict) and not cur_c.get("ca_pem") and imported_ca:
                     cur_c["ca_pem"] = imported_ca
-                self.data = merged
-        await self._commit_snapshot(self.data)
+                target_data = merged
+        if self._closed:
+            self.client_id = old_client_id
+            await _close_obj(api)
+            if tok_saved:
+                with contextlib.suppress(Exception):
+                    if prev_tok is not None:
+                        await self.token_store.save(prev_tok)
+                    else:
+                        await self.token_store.clear()
+            return False
+        await self._commit_snapshot(target_data, new_api=api, allow_session=True)
         _LOG.info("imported Xiaomi cloud credentials from existing HA xiaomi_home (%d device(s))",
                   len(self.data.get("devices") or ()))
         return True
@@ -911,9 +932,21 @@ class CloudAccountManager:
         *,
         new_api: Any = _MISSING,
         allow_session: bool | None = None,
+        expected_epoch: int | None = None,
+        expected_api: Any = _MISSING,
     ) -> Any:
         old = None
         async with self._coord.commit_lock:
+            if expected_epoch is not None and (
+                self._closed
+                or self._logged_out_marker
+                or self._coord.session_epoch != expected_epoch
+                or (expected_api is not _MISSING and self.api is not expected_api)
+                or not self._allow_session
+            ):
+                raise LoginError("cloud session changed during sync")
+            if self._closed:
+                return None
             self._cancel_pending_save()
             self._logged_out_marker = False
             old_uid = str((self.data or {}).get("user_id") or "")
@@ -973,28 +1006,26 @@ class CloudAccountManager:
         await self._snap_store.async_save({"logged_out": True})
 
     async def async_logout(self) -> None:
-        logout_epoch = self._invalidate_session()
-        self._cancel_pending_save()
-        self._logged_out_marker = True
-        old = self.api
-        self.data, self.api = {}, None
-        self._devices_cache = None
-        self._dev_index_cache = None
-        self._cert_exp_cache = None
-        self.auth_failed = False
-        self._done.clear()
-        self._syncing.clear()
-        if self._renewer is not None:
-            await self._renewer.stop()
-            self._renewer = None
-        await _close_obj(old)
         async with self._coord.commit_lock:
-            if self._coord.session_epoch != logout_epoch:
-                return
+            self._invalidate_session()
+            self._cancel_pending_save()
+            self._logged_out_marker = True
+            old = self.api
+            self.data, self.api = {}, None
+            self._devices_cache = None
+            self._dev_index_cache = None
+            self._cert_exp_cache = None
+            self.auth_failed = False
+            self._done.clear()
+            self._syncing.clear()
+            renewer, self._renewer = self._renewer, None
             await self.async_mark_logged_out()
             await self.token_store.clear()
             self._refresh_keys()
             self._cert_renewed()
+        if renewer is not None:
+            await renewer.stop()
+        await _close_obj(old)
 
     @property
     def logged_in(self) -> bool:
@@ -1156,54 +1187,60 @@ class CloudAccountManager:
 
     async def async_record_device_room(self, did: str, room: str, home: str = "") -> None:
         """Persist an inferred room locally for ``did`` while yielding to explicit cloud rooms."""
-        if self._logged_out_marker or self._closed:
-            return
-        changed, row_changed = self._apply_room_override_item(did, room, home)
-        if row_changed:
-            self._devices_cache = None
-        if changed and getattr(self, "_snap_store", None) is not None:
-            with contextlib.suppress(Exception):
-                await self._async_save_snapshot(delay_s=5.0)
+        async with self._coord.commit_lock:
+            if self._logged_out_marker or self._closed:
+                return
+            changed, row_changed = self._apply_room_override_item(did, room, home)
+            if changed:
+                self._coord.snapshot_version += 1
+            if row_changed:
+                self._devices_cache = None
+            if changed and getattr(self, "_snap_store", None) is not None:
+                with contextlib.suppress(Exception):
+                    await self._async_save_snapshot(delay_s=5.0)
 
     async def async_record_device_rooms(
         self,
         entries: Iterable[tuple[str, str] | tuple[str, str, str]] | Mapping[str, Any],
     ) -> int:
         """Batch-persist inferred rooms locally with a single index scan and coalesced save."""
-        if self._logged_out_marker or self._closed:
-            return 0
-        if isinstance(entries, Mapping):
-            raw_items: Iterable[Any] = (
-                (did, val[0], val[1]) if isinstance(val, (tuple, list)) and len(val) >= 2 else (did, val, "")
-                for did, val in entries.items()
-            )
-        else:
-            raw_items = entries
-        dev_index = self._device_row_by_did()
-        changed_count = 0
-        any_row_changed = False
-        for item in raw_items:
-            if not isinstance(item, (tuple, list)) or len(item) < 2:
-                continue
-            did_v = item[0]
-            room_v = item[1]
-            home_v = item[2] if len(item) >= 3 else ""
-            changed, row_changed = self._apply_room_override_item(
-                str(did_v or ""),
-                str(room_v or ""),
-                str(home_v or ""),
-                dev_index=dev_index,
-            )
-            if changed:
-                changed_count += 1
-            if row_changed:
-                any_row_changed = True
-        if any_row_changed:
-            self._devices_cache = None
-        if changed_count and getattr(self, "_snap_store", None) is not None:
-            with contextlib.suppress(Exception):
-                await self._async_save_snapshot(delay_s=5.0)
-        return changed_count
+        async with self._coord.commit_lock:
+            if self._logged_out_marker or self._closed:
+                return 0
+            if isinstance(entries, Mapping):
+                raw_items: Iterable[Any] = (
+                    (did, val[0], val[1]) if isinstance(val, (tuple, list)) and len(val) >= 2 else (did, val, "")
+                    for did, val in entries.items()
+                )
+            else:
+                raw_items = entries
+            dev_index = self._device_row_by_did()
+            changed_count = 0
+            any_row_changed = False
+            for item in raw_items:
+                if not isinstance(item, (tuple, list)) or len(item) < 2:
+                    continue
+                did_v = item[0]
+                room_v = item[1]
+                home_v = item[2] if len(item) >= 3 else ""
+                changed, row_changed = self._apply_room_override_item(
+                    str(did_v or ""),
+                    str(room_v or ""),
+                    str(home_v or ""),
+                    dev_index=dev_index,
+                )
+                if changed:
+                    changed_count += 1
+                if row_changed:
+                    any_row_changed = True
+            if changed_count:
+                self._coord.snapshot_version += 1
+            if any_row_changed:
+                self._devices_cache = None
+            if changed_count and getattr(self, "_snap_store", None) is not None:
+                with contextlib.suppress(Exception):
+                    await self._async_save_snapshot(delay_s=5.0)
+            return changed_count
 
     async def async_restore_cloud_device_metadata(
         self,
@@ -1265,20 +1302,23 @@ class CloudAccountManager:
                 await _close_obj(api_obj)
 
         if renamed or subclass_restored:
-            changed = False
-            row = self._device_row_by_did().get(did_s)
-            if isinstance(row, dict):
-                if renamed and row.get("name") != want_name:
-                    row["name"] = want_name
-                    changed = True
-                if subclass_restored and want_sub is not None and row.get("subclass_id") != want_sub:
-                    row["subclass_id"] = want_sub
-                    changed = True
-            if changed:
-                self._devices_cache = None
-                if getattr(self, "_snap_store", None) is not None:
-                    with contextlib.suppress(Exception):
-                        await self._async_save_snapshot(delay_s=2.0)
+            async with self._coord.commit_lock:
+                if not self._closed and not self._logged_out_marker:
+                    changed = False
+                    row = self._device_row_by_did().get(did_s)
+                    if isinstance(row, dict):
+                        if renamed and row.get("name") != want_name:
+                            row["name"] = want_name
+                            changed = True
+                        if subclass_restored and want_sub is not None and row.get("subclass_id") != want_sub:
+                            row["subclass_id"] = want_sub
+                            changed = True
+                    if changed:
+                        self._coord.snapshot_version += 1
+                        self._devices_cache = None
+                        if getattr(self, "_snap_store", None) is not None:
+                            with contextlib.suppress(Exception):
+                                await self._async_save_snapshot(delay_s=2.0)
 
         return {"ok": renamed or subclass_restored, "renamed": renamed, "subclass_restored": subclass_restored}
 
@@ -1431,26 +1471,29 @@ class CloudAccountManager:
             if leg_own:
                 await _close_obj(api_obj)
 
-        changed = False
-        row = self._device_row_by_did().get(did_s)
-        if isinstance(row, dict):
-            if target_rname and row.get("room") != target_rname:
-                row["room"] = target_rname
-                changed = True
-            if row.get("room_id") != target_rid:
-                row["room_id"] = target_rid
-                changed = True
-            if cur_hname and row.get("home") != cur_hname:
-                row["home"] = cur_hname
-                changed = True
-            if row.get("home_id") != cur_hid:
-                row["home_id"] = cur_hid
-                changed = True
-        if changed:
-            self._devices_cache = None
-            if getattr(self, "_snap_store", None) is not None:
-                with contextlib.suppress(Exception):
-                    await self._async_save_snapshot(delay_s=2.0)
+        async with self._coord.commit_lock:
+            if not self._closed and not self._logged_out_marker:
+                changed = False
+                row = self._device_row_by_did().get(did_s)
+                if isinstance(row, dict):
+                    if target_rname and row.get("room") != target_rname:
+                        row["room"] = target_rname
+                        changed = True
+                    if row.get("room_id") != target_rid:
+                        row["room_id"] = target_rid
+                        changed = True
+                    if cur_hname and row.get("home") != cur_hname:
+                        row["home"] = cur_hname
+                        changed = True
+                    if row.get("home_id") != cur_hid:
+                        row["home_id"] = cur_hid
+                        changed = True
+                if changed:
+                    self._coord.snapshot_version += 1
+                    self._devices_cache = None
+                    if getattr(self, "_snap_store", None) is not None:
+                        with contextlib.suppress(Exception):
+                            await self._async_save_snapshot(delay_s=2.0)
         if already_in_room:
             return {
                 "ok": True,
@@ -1842,7 +1885,8 @@ class CloudAccountManager:
                         for d, bk_val in await asyncio.gather(*(_get_bk(d) for d in rem_ble)):
                             if isinstance(bk_val, str) and bk_val and not _is_ph_bk(bk_val):
                                 extra_bindkeys[d] = bk_val
-                    primary_err = None
+                    if parsed or extra_bindkeys:
+                        primary_err = None
                 except Exception as exc:
                     if primary_err is None:
                         primary_err = exc
@@ -1871,36 +1915,48 @@ class CloudAccountManager:
         if parsed or extra_bindkeys:
             from unihome.ble.mibeacon import is_placeholder_bindkey
 
-            changed = False
-            bindkeys = data_obj.get("bindkeys")
-            if not isinstance(bindkeys, dict):
-                bindkeys = data_obj["bindkeys"] = {}
-            for did, bk in extra_bindkeys.items():
-                if not is_placeholder_bindkey(bk) and bindkeys.get(did) != bk:
-                    bindkeys[did] = bk
-                    changed = True
-            for did, rec in parsed.items():
-                bk = rec.get("beaconkey")
-                if isinstance(bk, str) and bk and not is_placeholder_bindkey(bk):
-                    if bindkeys.get(did) != bk:
+            def _apply_mesh_keys(target: dict[str, Any]) -> bool:
+                changed = False
+                bindkeys = target.get("bindkeys")
+                if not isinstance(bindkeys, dict):
+                    bindkeys = target["bindkeys"] = {}
+                for did, bk in extra_bindkeys.items():
+                    if not is_placeholder_bindkey(bk) and bindkeys.get(did) != bk:
                         bindkeys[did] = bk
                         changed = True
-            raw_existing = data_obj.get("ble_mesh_keys")
-            existing: dict[str, dict[str, Any]] = (
-                {str(k): dict(v) for k, v in raw_existing.items() if isinstance(v, Mapping)}
-                if isinstance(raw_existing, Mapping)
-                else {}
-            )
-            for did, rec in parsed.items():
-                prev = existing.get(did)
-                if _has_mesh_device_binding(prev) and not _has_mesh_device_binding(rec):
-                    continue
-                if prev != rec:
-                    existing[did] = rec
-                    changed = True
-            if changed:
-                data_obj["ble_mesh_keys"] = existing
-                if _persist and data_obj is self.data:
+                for did, rec in parsed.items():
+                    bk = rec.get("beaconkey")
+                    if isinstance(bk, str) and bk and not is_placeholder_bindkey(bk):
+                        if bindkeys.get(did) != bk:
+                            bindkeys[did] = bk
+                            changed = True
+                raw_existing = target.get("ble_mesh_keys")
+                existing: dict[str, dict[str, Any]] = (
+                    {str(k): dict(v) for k, v in raw_existing.items() if isinstance(v, Mapping)}
+                    if isinstance(raw_existing, Mapping)
+                    else {}
+                )
+                for did, rec in parsed.items():
+                    prev = existing.get(did)
+                    if _has_mesh_device_binding(prev) and not _has_mesh_device_binding(rec):
+                        continue
+                    if prev != rec:
+                        existing[did] = rec
+                        changed = True
+                if changed:
+                    target["ble_mesh_keys"] = existing
+                return changed
+
+            if _target_data is None and data_obj is self.data:
+                async with self._coord.commit_lock:
+                    if not self._closed and not self._logged_out_marker and isinstance(self.data, dict):
+                        if _apply_mesh_keys(self.data):
+                            self._coord.snapshot_version += 1
+                            if _persist:
+                                await self._async_save_snapshot()
+                            self._refresh_keys()
+            else:
+                if _apply_mesh_keys(data_obj) and _persist and data_obj is self.data:
                     await self._async_save_snapshot()
                     self._refresh_keys()
         out_dids = sorted(d for d in (set(parsed) | set(extra_bindkeys)) if not d.startswith("__"))
@@ -1938,16 +1994,20 @@ class CloudAccountManager:
             }
         task = asyncio.create_task(self._run_incremental_refresh_once(mesh_scope, ble_scope))
         self._coord.inflight_inc[scope_key] = task
-        try:
-            try:
-                res = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if task.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
-                    return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
-                raise
-        finally:
-            if self._coord.inflight_inc.get(scope_key) is task:
+
+        def _cleanup_inflight(done_task: asyncio.Task[dict[str, Any]]) -> None:
+            if self._coord.inflight_inc.get(scope_key) is done_task:
                 self._coord.inflight_inc.pop(scope_key, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup_inflight)
+        try:
+            res = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
+                return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            raise
         return {
             **res,
             "added_dids": list(res.get("added_dids") or ()),
@@ -2105,7 +2165,7 @@ class CloudAccountManager:
             raw_txt = await asyncio.to_thread(_read_tok, tok_path)
             if not raw_txt:
                 return None
-            raw_obj = json.loads(raw_txt)
+            raw_obj = _json_loads(raw_txt)
         except Exception:
             return None
         tok = raw_obj.get("data") if isinstance(raw_obj, Mapping) else None
@@ -2767,7 +2827,7 @@ class CloudAccountManager:
         same_user = not old_uid or not new_uid or old_uid == new_uid
         if same_user:
             self._merge_same_user(merged, self.data)
-        await self._commit_snapshot(merged)
+        await self._commit_snapshot(merged, expected_epoch=start_epoch, expected_api=start_api)
         return self.summary()
 
     async def _run_sync(

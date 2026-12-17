@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 import copy
 import json
+import logging
 from typing import Any
 
 from ..bridges import KNOWN_EXPOSURE_ASSISTANTS, inspect_native_exposure
@@ -13,6 +14,8 @@ from .mapping_rules import apply_user_overrides as _apply_overrides
 from .matter_adapter import detect_three_way_overlaps, resolve_matter_exposed_eids
 from .room_mapping import build_room_mapping_with_prefs
 from .store import CuratorStore
+
+_LOG = logging.getLogger(__name__)
 
 # Exact match to homeassistant.components.google_assistant.const.DEFAULT_EXPOSED_DOMAINS (22 domains)
 _FALLBACK_GA_DEFAULT_DOMAINS: tuple[str, ...] = (
@@ -227,12 +230,12 @@ def render_customize_outlet_yaml(warnings: Iterable[Mapping[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-async def async_plan_google(
+async def _async_plan_google_internal(
     hass: Any,
     options: CurateOptions,
     store: CuratorStore,
-) -> dict[str, Any]:
-    """Build dry-run plan for Google Assistant / Gemini Home."""
+) -> tuple[dict[str, Any], dict[str, EntityRecord], dict[str, Any]]:
+    """Build Google Assistant plan alongside reusable curation context for apply."""
     saved_rm = await store.async_get_room_mapping()
     prefs = await store.async_get_prefs()
     rm_data = build_room_mapping_with_prefs(hass, saved_rm, prefs)
@@ -278,7 +281,7 @@ async def async_plan_google(
     )
     snapshots = await store.async_list_snapshots("google_assistant")
 
-    return {
+    plan = {
         "ok": True,
         "target": "google_assistant",
         "mode": modes["mode"],
@@ -316,6 +319,17 @@ async def async_plan_google(
         "prefs": prefs,
         "snapshots": snapshots,
     }
+    return plan, records, modes
+
+
+async def async_plan_google(
+    hass: Any,
+    options: CurateOptions,
+    store: CuratorStore,
+) -> dict[str, Any]:
+    """Build dry-run plan for Google Assistant / Gemini Home."""
+    plan, _, _ = await _async_plan_google_internal(hass, options, store)
+    return plan
 
 
 async def async_apply_google(
@@ -329,12 +343,7 @@ async def async_apply_google(
     auto_request_sync: bool = False,
 ) -> dict[str, Any]:
     """Apply or dry-run Google Assistant curation."""
-    plan = await async_plan_google(hass, options, store)
-    saved_rm = await store.async_get_room_mapping()
-    prefs = await store.async_get_prefs()
-    rm_by_id = build_room_mapping_with_prefs(hass, saved_rm, prefs)["by_area_id"]
-    curated = curate_entities(hass, options, rm_by_id)
-    records: dict[str, EntityRecord] = curated["records"]
+    plan, records, modes = await _async_plan_google_internal(hass, options, store)
 
     final_eids, rejected_overrides = _apply_overrides(
         plan["recommended_entity_ids"], records, overrides
@@ -354,7 +363,6 @@ async def async_apply_google(
                 "recommended_device_class": "outlet",
             })
 
-    modes = _detect_google_modes(hass)
     yaml_cfg: dict[str, Any] = modes["yaml_cfg"]
     yaml_text = render_google_assistant_yaml(
         project_id=modes["project_id"],
@@ -421,16 +429,20 @@ async def async_apply_google(
         ee.async_expose_entity(hass, "cloud.google_assistant", eid, want)
 
     if sync_aliases:
-        try:
-            from homeassistant.helpers import entity_registry as er
+        from homeassistant.helpers import entity_registry as er
 
-            ent_reg = er.async_get(hass)
-            for eid in final_eids:
-                rec = records.get(eid)
-                if rec is not None and rec.aliases:
-                    ent_reg.async_update_entity(eid, aliases=set(rec.aliases))
-        except Exception:
-            pass
+        ent_reg = er.async_get(hass)
+        has_get = hasattr(ent_reg, "async_get")
+        for eid in final_eids:
+            rec = records.get(eid)
+            if rec is None or not rec.aliases:
+                continue
+            if has_get and ent_reg.async_get(eid) is None:
+                continue
+            try:
+                ent_reg.async_update_entity(eid, aliases=list(rec.aliases))
+            except Exception as err:
+                _LOG.debug("sync_aliases skipped %s: %s", eid, err)
 
     if auto_request_sync and modes["has_request_sync"]:
         await hass.services.async_call("google_assistant", "request_sync", {}, blocking=True)

@@ -681,7 +681,7 @@ class UniHomeEntity(Entity):
         if getattr(self, "hass", None) is None:
             return
         self._last_write_ts = time.monotonic()
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     def _is_numeric_snapshot(self, snap: tuple[Any, ...] | None) -> bool:
         if not self._throttle_numeric or not snap or len(snap) < 3:
@@ -697,7 +697,7 @@ class UniHomeEntity(Entity):
         if last_ts is None or (now - last_ts) >= window_s:
             self._cancel_coalesce()
             self._last_write_ts = now
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
             return
         if self._coalesce_handle is not None:
             return
@@ -708,7 +708,7 @@ class UniHomeEntity(Entity):
                 call_later = asyncio.get_running_loop().call_later
             except RuntimeError:
                 self._last_write_ts = now
-                self.async_write_ha_state()
+                self._safe_write_ha_state()
                 return
         delay = max(0.0, window_s - (now - last_ts))
         self._coalesce_handle = call_later(delay, self._flush_coalesced_write)
@@ -729,15 +729,24 @@ class UniHomeEntity(Entity):
             or not self._is_numeric_snapshot(snap)
             or prev_is_none
         ):
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
             return
         self._schedule_coalesced_write(_NUMERIC_SENSOR_COALESCE_S)
 
-    def async_write_ha_state(self) -> None:
+    def _safe_write_ha_state(self) -> None:
         if getattr(self, "hass", None) is None:
             return
+        if not hasattr(Entity, "_async_write_ha_state"):
+            # Test stub Entity.async_write_ha_state does not invoke _async_write_ha_state.
+            self._async_write_ha_state()
+        self.async_write_ha_state()
+
+    @callback
+    def _async_write_ha_state(self) -> None:
         self._cancel_coalesce()
-        super().async_write_ha_state()
+        sup = getattr(super(), "_async_write_ha_state", None)
+        if callable(sup):
+            sup()
 
     @callback
     def _on_push(self, kind: str, payload: Any = None) -> None:
@@ -754,14 +763,14 @@ class UniHomeEntity(Entity):
                 return
         elif kind == "event":
             if self._handle_event(payload):
-                self.async_write_ha_state()
+                self._safe_write_ha_state()
             return
         elif kind == "avail" and not self._sorted_refs:
             avail = self.available
             if self._last_snap is not None and avail == self._last_snap[0]:
                 return
             self._last_snap = _SNAP_AVAIL if avail is True else (_SNAP_UNAVAIL if avail is False else (avail,))
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
             return
         elif kind in ("avail", "device", "prop") and self._sorted_refs and not self._optimistic:
             prev_snap = self._last_snap
@@ -1030,7 +1039,7 @@ class UniHomeEntity(Entity):
         if self._last_snap is not None and snap == self._last_snap:
             return
         self._last_snap = snap
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     async def async_run_action(self, role: str, params: Iterable[Any] = ()) -> Any:
         ref = (getattr(self.desc, "actions", None) or {}).get(role)
@@ -1071,6 +1080,7 @@ class EntityManager:
         "_did_reg_cache",
         "_did_reg_cache_sig",
         "_did_add_locks",
+        "_known_by_did",
     )
 
     def __init__(self, rt: UniHomeRuntime) -> None:
@@ -1079,6 +1089,7 @@ class EntityManager:
         # descriptions waiting for their platform module to be set up
         self._pending: dict[str, list[tuple[Any, Any, bool]]] = {}
         self.known: set[str] = set()
+        self._known_by_did: dict[str, set[str]] = {}
         self.by_device: dict[str, int] = {}
         self.descs: dict[str, list[Any]] = {}        # did -> active descriptions (disabled descs derived lazily)
         self.objects: dict[str, Entity] = {}         # unique id -> entity object
@@ -1145,6 +1156,7 @@ class EntityManager:
         descs = self.descs.pop(did, [])
         had_disabled = did in self._disabled_descs_dids
         self._disabled_descs_dids.discard(did)
+        known_uids = self._known_by_did.pop(did, None)
         self.by_device.pop(did, None)
         self._built.pop(did, None)
         self._row_tpl_cache.pop(did, None)
@@ -1152,20 +1164,29 @@ class EntityManager:
         lock = self._did_add_locks.get(did)
         if lock is not None and not lock.locked():
             self._did_add_locks.pop(did, None)
-        ents = []
-        for d in descs:
-            uid = f"{did}_{d.key}"
-            self.known.discard(uid)
-            ent = self.objects.pop(uid, None)
-            if ent is not None:
-                ents.append(ent)
-        if had_disabled:
+        ents: list[Entity] = []
+        drop_uids: set[str] = {f"{did}_{d.key}" for d in descs}
+        if known_uids:
+            drop_uids.update(known_uids)
+        elif had_disabled:
             prefix = f"{did}_"
-            for uid in [u for u in self.known if u.startswith(prefix)]:
-                self.known.discard(uid)
-                ent = self.objects.pop(uid, None)
-                if ent is not None:
-                    ents.append(ent)
+            other_dids = set(self.descs) | set(self._known_by_did) | set(self.by_device)
+            other_prefixes = tuple(f"{o}_" for o in other_dids if o != did and o.startswith(prefix))
+            for u in self.known:
+                if not u.startswith(prefix):
+                    continue
+                if other_prefixes and u.startswith(other_prefixes):
+                    continue
+                obj = self.objects.get(u)
+                if obj is not None and getattr(obj, "did", did) != did:
+                    continue
+                drop_uids.add(u)
+        for uid in drop_uids:
+            self.known.discard(uid)
+            ent = self.objects.get(uid)
+            if ent is not None and getattr(ent, "did", did) == did:
+                self.objects.pop(uid, None)
+                ents.append(ent)
         for platform, items in list(self._pending.items()):
             kept = [p for p in items if getattr(p[0][1], "did", None) != did]
             if kept:
@@ -1557,15 +1578,14 @@ class EntityManager:
         return self.rt.apply_display(did, descs)
 
     async def _raw_descriptions(self, did: str) -> list[Any]:
-        if getattr(self.rt.hub, "overrides", None) is None:
-            from unihome.core.customizes.store import _shipped, _use_rodata
+        from unihome.core.customizes.store import _shipped, _use_rodata
 
-            if not _use_rodata() and _shipped.cache_info().currsize == 0:
-                exec_job = getattr(self.rt.hass, "async_add_executor_job", None)
-                if callable(exec_job):
-                    await exec_job(_shipped)
-                else:
-                    await asyncio.to_thread(_shipped)
+        if not _use_rodata() and _shipped.cache_info().currsize == 0:
+            exec_job = getattr(self.rt.hass, "async_add_executor_job", None)
+            if callable(exec_job):
+                await exec_job(_shipped)
+            else:
+                await asyncio.to_thread(_shipped)
         if self.rt.option("hide_non_standard", True):
             descs = list(await self.rt.hub.entities(did))
         else:
@@ -1846,26 +1866,34 @@ class EntityManager:
             self._did_reg_cache_sig = sig
 
         prefix = f"{did}_"
-        if hasattr(entities_obj, "get_entries_for_device_id"):
+        dev_reg: Any = None
+        dev_entry: Any = None
+        if getattr(self.rt, "hass", None) is not None:
             try:
-                from homeassistant.helpers import device_registry as dr, entity_registry as er
+                from homeassistant.helpers import device_registry as dr
 
                 dev_reg = dr.async_get(self.rt.hass)
                 dev_entry = _util.get_device_by_did(
                     dev_reg, did, getattr(self.rt.entry, "entry_id", None)
                 )
-                if dev_entry is not None:
-                    res = [
-                        reg_e
-                        for reg_e in er.async_entries_for_device(
-                            ent_reg, dev_entry.id, include_disabled_entities=True
-                        )
-                        if getattr(reg_e, "platform", "") == DOMAIN
-                        and str(getattr(reg_e, "unique_id", "") or "").startswith(prefix)
-                    ]
-                    if cur_len >= 0:
-                        self._did_reg_cache[did] = res
-                    return list(res)
+            except Exception:
+                dev_reg = None
+                dev_entry = None
+        if hasattr(entities_obj, "get_entries_for_device_id") and dev_entry is not None:
+            try:
+                from homeassistant.helpers import entity_registry as er
+
+                res = [
+                    reg_e
+                    for reg_e in er.async_entries_for_device(
+                        ent_reg, dev_entry.id, include_disabled_entities=True
+                    )
+                    if getattr(reg_e, "platform", "") == DOMAIN
+                    and str(getattr(reg_e, "unique_id", "") or "").startswith(prefix)
+                ]
+                if cur_len >= 0:
+                    self._did_reg_cache[did] = res
+                return list(res)
             except Exception:
                 pass
 
@@ -1893,11 +1921,38 @@ class EntityManager:
         if not bucket:
             res = []
         else:
-            res = [
-                reg_e
-                for reg_e in bucket
-                if str(getattr(reg_e, "unique_id", "") or "").startswith(prefix)
-            ]
+            known_dids = set(self.descs) | set(self._known_by_did) | set(self.by_device)
+            if dev_reg is not None:
+                for d_entry in getattr(getattr(dev_reg, "devices", None), "values", lambda: ())():
+                    for ident in getattr(d_entry, "identifiers", ()) or ():
+                        if isinstance(ident, tuple) and len(ident) == 2 and ident[0] == DOMAIN:
+                            known_dids.add(str(ident[1]))
+            other_prefixes = tuple(f"{o}_" for o in known_dids if o != did and o.startswith(prefix))
+            res = []
+            for reg_e in bucket:
+                ruid = str(getattr(reg_e, "unique_id", "") or "")
+                if not ruid.startswith(prefix):
+                    continue
+                reg_dev_id = getattr(reg_e, "device_id", None)
+                if dev_entry is not None and reg_dev_id is not None:
+                    if reg_dev_id != dev_entry.id:
+                        continue
+                elif reg_dev_id is not None and dev_reg is not None:
+                    reg_dev = dev_reg.async_get(reg_dev_id)
+                    if reg_dev is not None:
+                        dev_dids = {
+                            str(ident[1])
+                            for ident in (getattr(reg_dev, "identifiers", ()) or ())
+                            if isinstance(ident, tuple) and len(ident) == 2 and ident[0] == DOMAIN
+                        }
+                        if dev_dids and did not in dev_dids:
+                            continue
+                elif other_prefixes and ruid.startswith(other_prefixes):
+                    continue
+                obj = self.objects.get(ruid)
+                if obj is not None and getattr(obj, "did", did) != did:
+                    continue
+                res.append(reg_e)
         if cur_len >= 0:
             self._did_reg_cache[did] = res
         return list(res)
@@ -2068,7 +2123,11 @@ class EntityManager:
                 if ruid:
                     reg_by_uid[ruid] = reg_e
         by_platform: dict[str, list[Entity]] = {}
-        primary_done = False
+        primary_done = any(
+            bool(getattr(d, "primary", False))
+            and (getattr(d, "options", None) or {}).get("entity_category") not in ("config", "diagnostic")
+            for d in self.descs.get(did, ())
+        )
         added = 0
         with self._one_device():
             for desc in descs:
@@ -2076,7 +2135,11 @@ class EntityManager:
                 if platform is None:
                     continue  # a platform this HA build has no module for
                 uid = f"{did}_{desc.key}"
+                opts = getattr(desc, "options", None) or {}
+                is_aux = opts.get("entity_category") in ("config", "diagnostic")
+                is_prim = bool(getattr(desc, "primary", False)) and not is_aux
                 if uid in self.known:
+                    primary_done = primary_done or is_prim
                     continue
                 is_disabled_default = bool(getattr(desc, "disabled", False))
                 reg_e = reg_by_uid.get(uid)
@@ -2088,12 +2151,11 @@ class EntityManager:
                     and reg_e is not None
                     and getattr(reg_e, "disabled_by", None) is not None
                 )
-                is_aux = (getattr(desc, "options", None) or {}).get("entity_category") in ("config", "diagnostic")
-                is_prim = bool(getattr(desc, "primary", False)) and not is_aux
-                has_split = bool((getattr(desc, "options", None) or {}).get("split_name"))
+                has_split = bool(opts.get("split_name"))
                 use_dev = is_prim and not has_split and not primary_done
                 primary_done = primary_done or is_prim
                 self.known.add(uid)
+                self._known_by_did.setdefault(did, set()).add(uid)
                 if not is_disabled_default or user_enabled:
                     self.descs.setdefault(did, []).append(desc)
                 if already_disabled_in_reg:
