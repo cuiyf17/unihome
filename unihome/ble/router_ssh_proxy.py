@@ -759,8 +759,8 @@ local function serve_stream(in_fd, out_fd, cli, initial_in_buf)
     local n = p.poll(fds, 1000)
     if n and n > 0 then
       if out_fd ~= in_fd then
-        local rout = fds[out_fd].revents
-        if rout and (rout.ERR or rout.HUP or rout.NVAL) then break end
+        local r1 = fds[out_fd].revents
+        if r1 and (r1.ERR or r1.HUP or r1.NVAL) then break end
       end
       local rin = fds[in_fd].revents
       if rin and (rin.HUP or rin.ERR or rin.NVAL) then break end

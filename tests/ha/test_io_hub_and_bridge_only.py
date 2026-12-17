@@ -22,7 +22,7 @@ from unihome.core.types import TransportKind
 
 
 async def test_async_io_hub_esphome_plaintext_loopback_and_ble_filter() -> None:
-    from unihome.net.io_hub import async_close_io_hub, get_io_hub
+    from unihome.net.io_hub import async_close_io_hub, get_io_hub, set_allow_discovery_ads
     from unihome.transports.esphome_mesh.api import (
         MSG_BLE_RAW_ADV_RESP,
         MSG_DEVICE_INFO_REQ,
@@ -34,6 +34,8 @@ async def test_async_io_hub_esphome_plaintext_loopback_and_ble_filter() -> None:
         pb_field_varint,
     )
 
+    set_allow_discovery_ads(False)
+    await async_close_io_hub()
     codec_cls = get_native_core().EsphomeStreamCodec
     codec = codec_cls(False)
 
