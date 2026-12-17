@@ -7,6 +7,19 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-18
+
+### Changed
+
+- **Zero-Alloc Rust HCI Tap & Stack `AdFlags` (`smarthome-core@e8d8b65a`)**: Added `RawHciAdv` and `HciTapDecoder::for_each_adv_report` in `mesh-core` to walk `UH` frames and `0x02`/`0x0D` advertising reports in place without per-frame `Vec<u8>` clones; switched `AdFlags.mesh_hashes` in `smartcore-omni` `io_hub` to inline stack `[u64; 4]` storage; coalesced periodic Secure Network Beacons (`0x2B` type `0x01`) while keeping unprovisioned beacons (`0x00`) immediate; expanded the HCI tap read buffer from 4 KiB to 16 KiB.
+- **Router BLE Stream Batching & Deduplication**: Updated `_ROUTER_STREAM_LUA` (strict Lua 5.1) with monotonic `clock_gettime`/`gettimeofday` fallback, 80 ms / 1,360-byte write coalescing via `table.concat` (urgent Mesh/PB-ADV/unprovisioned frames still flush immediately), and bounded RSSI-excluding deduplication (`1200 ms` regular, `1000 ms` urgent), cutting live router `:18890` RX traffic by ~65%.
+- **On-Demand Router WAN UPnP SOAP Polling**: Skipped the 3 `WANCommonInterfaceConfig` SOAP calls (`GetCommonLinkProperties`, `GetTotalBytesReceived`, `GetTotalBytesSent`) in `RouterWanCoordinator` when both byte-counter sensors exist and are disabled (re-enabling automatically resumes them), and honored `options.router_wan.location` alongside `location_url`.
+- **Docs & Optimizer Guidance**: Reordered `README.md` with the English section first for international users, and updated `system_optimizer.py` `voice_pipeline_slim` guidance to reflect HA `2026.12+` `helpers/service.py` `_base_components()` eager loading (and note that `camera/img_util.py` pulls `numpy` via `turbojpeg`).
+
+### Fixed
+
+- **Router `lan_direct` Daemon PID Tracking & Orphan Cleanup**: Fixed a BusyBox `ash` subshell bug in `_build_ensure_direct_sh` where `echo $$ > "$DPIDF"` recorded the parent shell PID instead of the background `lua --tcp` daemon PID (causing `bind: Address in use` and silent fallback to `ssh_tunnel` on restart/upgrade). Now records `$!` from the parent shell and sweeps orphaned `--tcp` listeners verified via `/proc/<pid>/cmdline` during both startup and `_ROUTER_RESTORE_SH`.
+
 ## [0.6.7] - 2026-12-18
 
 ### Added
