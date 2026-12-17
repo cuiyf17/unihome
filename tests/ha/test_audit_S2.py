@@ -359,12 +359,16 @@ async def test_s2_006_007_hap_takeover_create_restart_and_hot_reload(
     assert rt.smartcore.hap._config["enabled"] is True
     assert entry.options["smartcore"]["hap"]["enabled"] is True
 
-    # [7c] async_create_bridge after takeover must NOT inherit old takeover import_state
+    # [7c] async_create_bridge after takeover must preserve primary & create an isolated fresh sub-bridge
     created = await rt.smartcore.hap.async_create_bridge(bridge_name="Fresh Bridge", port=0)
     assert created["ok"] is True
-    assert rt.smartcore.hap._trimmed_import_state is False
+    bid = created.get("bridge_id")
+    assert bid and rt.smartcore.hap.status()["primary_running"] is True
+    assert rt.smartcore.hap._sub_servers[bid].metrics()["paired_clients_count"] == 0
+    assert rt.smartcore.hap._sub_servers[bid].aid_for_entity("light.d1") != 1001
     disk_after = await rt.smartcore.hap._store.async_load()
-    assert disk_after["active"]["import_state"] is None
+    assert bid in disk_after["bridges"]
+    assert "import_state" not in disk_after["bridges"][bid]
 
     await rt.smartcore.async_stop()
 

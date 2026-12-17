@@ -579,15 +579,17 @@ def _build_guides(
             "title_zh": "精简 Assist / 语音对话管线（可再省 ~27 MB）",
             "description": (
                 "assist_pipeline / conversation / hassil preload numpy, micro_vad_cpp, speex_noise_cpp, "
-                "and intent catalogs. Remove assist_pipeline: and conversation: from configuration.yaml "
-                "if you no longer use HA Assist."
+                "and intent catalogs. On HA 2026.12+, bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) "
+                "unconditionally loads assist_satellite, conversation, ai_task, stt, tts, and wake_word, "
+                "so removing configuration.yaml entries alone will not unload the ~21+ MB voice stack."
             ),
             "description_zh": (
                 "assist_pipeline / conversation / hassil 会常驻加载 numpy、VAD 与意图词库。"
-                "若不再使用 HA 内置语音助手，可在 configuration.yaml 移除 assist_pipeline: 与 conversation:。"
+                "注意 HA 2026.12+ 的 bootstrap.DEFAULT_INTEGRATIONS (BASE_PLATFORMS) 会无条件加载语音平台，"
+                "仅从 configuration.yaml 移除条目无法真正卸载这 ~21+ MB 语音栈（需同步在 bootstrap.py 中排除）。"
             ),
             "applicable": True,
-            "snippet": "# In configuration.yaml (ensure default_config: is already replaced):\n# Remove `assist_pipeline:` and `conversation:` lines, then restart HA.",
+            "snippet": "# In configuration.yaml (replace default_config: and omit assist_pipeline:/conversation:)\n# HA 2026.12+: also exclude assist_satellite, conversation, ai_task, stt, tts, wake_word\n# from BASE_PLATFORMS in homeassistant/bootstrap.py, then restart HA.",
         })
 
     if "mcp_server" in active_domains or "mcp" in sys.modules:
@@ -1289,8 +1291,8 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
             "id": "voice_pipeline_slim",
             "title": "Optional: Slim HA Assist / Voice Pipeline (~27 MB)",
             "title_zh": "可选瘦身：卸载 HA Assist 语音管线与本地意图库（省 ~27 MB）",
-            "description": f"Active voice/pipeline modules: {', '.join(voice_found)}. Follow the configuration.yaml guide if unused.",
-            "description_zh": f"当前启用语音/对话模块：{', '.join(voice_found)}。若不使用 HA 原生语音管线，可按下方指南移除以释放 ~27 MB。",
+            "description": f"Active voice/pipeline modules: {', '.join(voice_found)}. On HA 2026.12+, also exclude voice platforms from bootstrap.py DEFAULT_INTEGRATIONS.",
+            "description_zh": f"当前启用语音/对话模块：{', '.join(voice_found)}。HA 2026.12+ 需同时从 bootstrap.py DEFAULT_INTEGRATIONS 排除语音平台方可完全释放 ~21+ MB。",
             "count": len(voice_found),
             "domains": voice_found,
             "safe": False,

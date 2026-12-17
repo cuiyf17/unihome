@@ -106,7 +106,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "anyhow",
  "flate2",
@@ -352,7 +352,7 @@ dependencies = [
 [[package]]
 name = "energy-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "anyhow",
  "base64",
@@ -699,7 +699,7 @@ dependencies = [
 [[package]]
 name = "media-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "aes",
  "base64",
@@ -729,7 +729,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "aes",
  "anyhow",
@@ -748,7 +748,7 @@ dependencies = [
 [[package]]
 name = "mesh-proto"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "anyhow",
  "hex",
@@ -919,7 +919,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1231,7 +1231,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "smartcore-gemini"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1254,7 +1254,7 @@ dependencies = [
 [[package]]
 name = "smartcore-hap"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "anyhow",
  "base64",
@@ -1283,7 +1283,7 @@ dependencies = [
 [[package]]
 name = "smartcore-matter"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "aes",
  "anyhow",
@@ -1313,7 +1313,7 @@ dependencies = [
 [[package]]
 name = "smartcore-omni"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=a3050f35b5e39bc8053a0b194f1159c482675e47#a3050f35b5e39bc8053a0b194f1159c482675e47"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=bbeae9db0310d53662556007d0a76dd68131a30a#bbeae9db0310d53662556007d0a76dd68131a30a"
 dependencies = [
  "anyhow",
  "mesh-core",

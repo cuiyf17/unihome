@@ -574,3 +574,99 @@ async def test_stream_upload_avoids_dropbear_cmd_len_limit(monkeypatch: pytest.M
     assert len(stdin_writes[0].decode("ascii").strip().split(",")) == 200
     await cli.stop(restore_router=False)
 
+
+def test_lan_direct_config_and_lua_structure() -> None:
+    """RouterBleProxyConfig validates lan_direct mode and Lua stream supports Lua 5.1 --tcp auth."""
+    from unihome.ble import router_ssh_proxy as rsp
+
+    cfg = rsp.RouterBleProxyConfig.from_dict(
+        {"host": "192.168.1.38", "mode": "lan_direct", "lan_port": 18890}
+    ).validated()
+    assert cfg.mode == "lan_direct"
+    assert cfg.lan_port == 18890
+    assert cfg.redacted_dict()["mode"] == "lan_direct"
+    assert cfg.redacted_dict()["lan_port"] == 18890
+    ssh_cfg = rsp.RouterBleProxyConfig.from_dict({"host": "192.168.1.38", "mode": "ssh_tunnel"}).validated()
+    assert cfg.listen_key() != ssh_cfg.listen_key()
+
+    with pytest.raises(ValueError):
+        rsp.RouterBleProxyConfig(host="192.168.1.38", mode="invalid_mode").validated()
+
+    tok = "supersecret_tok_value_123"
+    direct_sh = rsp._build_ensure_direct_sh(18890, tok)
+    assert "DIRECT_READY" in direct_sh
+    assert 'exec lua "$SLUA" --tcp "$PORT" "$TOKF"' in direct_sh
+    assert 'lua "$SLUA" --tcp "$PORT" "$TOK"' not in direct_sh
+
+    assert '--tcp' in rsp._ROUTER_STREAM_LUA
+    assert "eq_const" in rsp._ROUTER_STREAM_LUA
+    assert " ~ " not in rsp._ROUTER_STREAM_LUA
+    assert "unihome_bt_direct.pid" in rsp._ROUTER_RESTORE_SH
+
+
+async def test_lan_direct_auto_fallbacks_to_ssh_on_connect_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If lan_direct fails prior to handshake, _run_once seamlessly falls back to ssh_tunnel."""
+    from unihome.ble import router_ssh_proxy as rsp
+
+    class _FakeStdin:
+        def is_closing(self) -> bool:
+            return False
+
+        def write(self, _data: bytes) -> None:
+            pass
+
+    class _FakeStderr:
+        async def read(self, _n: int) -> bytes:
+            return b""
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdin()
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"TAP_READY reused=1 pid=11 miio_bt=22\n")
+            self.stderr = _FakeStderr()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdout.feed_eof()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self.stdout.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
+
+    spawns: list[list[str]] = []
+
+    async def _fake_spawn(argv, _env):
+        spawns.append(argv)
+        return _FakeProc()
+
+    async def _fail_open_connection(_host: str, _port: int):
+        raise OSError("connection refused")
+
+    async def _ok_direct_oneshot(_cfg, cmd, *, stdin_bytes=None, timeout=10.0, legacy_rsa=False):
+        assert cmd == "sh -s"
+        return 0, "DIRECT_READY port=18890\n", "", legacy_rsa
+
+    monkeypatch.setattr(asyncio, "open_connection", _fail_open_connection)
+    monkeypatch.setattr(rsp, "_run_ssh_oneshot", _ok_direct_oneshot)
+
+    cli = rsp.RouterBleProxyClient(
+        rsp.RouterBleProxyConfig(host="10.0.0.38", mode="lan_direct", lan_port=18890),
+        lambda _a, _p: None,
+        spawn_fn=_fake_spawn,
+    )
+    cli.start()
+    await asyncio.sleep(0.06)
+    assert cli.connected is True
+    assert cli.active_mode == "ssh_tunnel"
+    assert cli.snapshot()["active_mode"] == "ssh_tunnel"
+    assert len(spawns) == 1
+    await cli.stop(restore_router=False)
+
+

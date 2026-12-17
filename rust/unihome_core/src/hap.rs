@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use smartcore_hap::{
     hap_setup_qr_svg, hap_setup_uri, parse_hap_storage_json, Bytes, HapBridgeServer as InnerHapServer,
-    HapServerConfig,
+    HapEntityConfig, HapServerConfig,
 };
 use smartcore_omni::DeviceStateSnapshot;
 
@@ -61,6 +61,16 @@ impl HapBridgeServer {
     #[pyo3(signature = (entity_ids=None))]
     pub fn sync_from_switchboard(&self, py: Python<'_>, entity_ids: Option<Vec<String>>) -> usize {
         py.allow_threads(|| self.inner.sync_from_switchboard(entity_ids.as_deref()))
+    }
+
+    pub fn set_entity_config_json(&self, py: Python<'_>, entity_config_json: &str) -> PyResult<bool> {
+        py.allow_threads(|| -> Result<bool, String> {
+            let cfg: std::collections::HashMap<String, HapEntityConfig> =
+                serde_json::from_str(entity_config_json)
+                    .map_err(|e| format!("invalid entity_config JSON: {e}"))?;
+            Ok(self.inner.set_entity_config(cfg))
+        })
+        .map_err(PyValueError::new_err)
     }
 
     pub fn set_camera_snapshot(&self, py: Python<'_>, entity_id: &str, jpeg_bytes: crate::py_util::BytesLike) {

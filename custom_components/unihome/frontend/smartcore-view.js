@@ -43,6 +43,11 @@ const SC_CSS = `
 .sc-hint{font-size:11.5px;color:var(--uh-sec)}
 .sc-pwd-row{display:flex;gap:6px;align-items:center}
 .sc-pwd-row input{flex:1}
+.sc-room-box{margin:10px 0;padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}
+.sc-sub-list{display:grid;gap:8px;margin-top:10px}
+.sc-sub-item{padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}
+.sc-sub-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.sc-sub-acts{display:flex;gap:6px;margin-left:auto}
 dialog.sc-dlg{border:1px solid var(--uh-bdr);border-radius:12px;padding:18px 20px;max-width:440px;width:calc(100% - 32px);background:var(--uh-s1);color:var(--uh-pt)}
 dialog.sc-dlg:modal{overscroll-behavior:contain}
 dialog.sc-dlg::backdrop{background:rgba(0,0,0,.48)}
@@ -192,9 +197,52 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       : `<p class="muted sc-empty-hint">${isZh ? "点击“扫描存量桥接”检查本地 HA HomeKit 或 Homebridge 存档。" : "Click Scan Legacy Bridges to detect HA HomeKit or Homebridge persist/ state."}</p>`;
 
     const hapQrImg = safeSvgImg(hap.setup_qr_svg, isZh ? "HomeKit 配对二维码" : "HomeKit Setup QR Code", esc);
-    const qrBlock = hapQrImg || hap.setup_uri
+    const qrBlock = (hap.primary_running !== false) && (hapQrImg || hap.setup_uri)
       ? `<div class="sc-qr mt8">${hapQrImg}<div><b>${esc(hap.bridge_name || "SmartCore HAP")}</b><p class="muted sc-qr-code"><code>${esc(hap.setup_uri || "")}</code></p><small>${isZh ? "端口" : "Port"} ${esc(hap.port || 0)} · ${isZh ? "会话" : "Sessions"} ${esc(hap.metrics?.active_sessions || 0)} · ${isZh ? "15ms 写合并" : "15ms Write Coalescing"}</small></div></div>`
       : "";
+
+    const roomSplitOn = !!hap.room_bridges_enabled;
+    const pausePrimaryOn = hap.pause_primary_for_room_bridges !== false;
+    const subBridges = Array.isArray(hap.bridges) ? hap.bridges : [];
+    const expandedQr = d.hap_qr_bid || "";
+    const subHtml = subBridges.length
+      ? `<div class="sc-sub-list">${subBridges
+          .map((sbItem) => {
+            const bid = String(sbItem.bridge_id || "");
+            const isOpen = expandedQr === bid;
+            const sQrImg = isOpen
+              ? safeSvgImg(sbItem.setup_qr_svg, isZh ? "分桥二维码" : "Sub-Bridge QR", esc)
+              : "";
+            const sQrBlock = isOpen && (sQrImg || sbItem.setup_uri)
+              ? `<div class="sc-qr mt8">${sQrImg}<div><b>${esc(sbItem.bridge_name || bid)}</b><p class="muted sc-qr-code"><code>${esc(sbItem.setup_uri || "")}</code></p></div></div>`
+              : "";
+            return `<div class="sc-sub-item"><div class="sc-sub-head">
+              <b>${esc(sbItem.bridge_name || bid)}</b>
+              ${sbItem.room ? `<span class="pill">${esc(sbItem.room)}</span>` : ""}
+              <span class="pill ${sbItem.running ? "ok" : ""}">${esc(sbItem.running ? (isZh ? "运行中" : "Running") : (isZh ? "已停用" : "Stopped"))}</span>
+              <span class="sc-hint">:${esc(sbItem.port || 0)} · ${esc(sbItem.entity_count || 0)} ${isZh ? "设备" : "items"} · ${esc(sbItem.metrics?.paired_clients_count || 0)} ${isZh ? "已配对" : "paired"}</span>
+              <div class="sc-sub-acts">
+                ${sbItem.running ? `<button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_sub_qr" data-bid="${esc(bid)}">${isZh ? (isOpen ? "收起二维码" : "二维码") : (isOpen ? "Hide QR" : "QR")}</button>` : ""}
+                ${(!sbItem.managed_by_room_split || !sbItem.running) ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_rm_sub" data-bid="${esc(bid)}" ${scBusy ? "disabled" : ""}>${isZh ? "删除" : "Remove"}</button>` : ""}
+              </div>
+            </div>${sQrBlock}</div>`;
+          })
+          .join("")}</div>`
+      : "";
+
+    const roomBoxHtml = `<div class="sc-room-box">
+      <div class="acts">
+        <button type="button" class="btn sm ${roomSplitOn ? "danger-ghost" : "pri"}" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_room_toggle" data-next="${roomSplitOn ? "0" : "1"}" ${scBusy ? "disabled" : ""}>
+          ${isZh ? (roomSplitOn ? "关闭按房间分桥（切回单主桥）" : "开启按房间自动分桥（HomeKit 分房）") : (roomSplitOn ? "Disable Per-Room Bridges" : "Enable Per-Room Bridges")}
+        </button>
+        ${roomSplitOn ? `<button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_room_sync" ${scBusy ? "disabled" : ""}>${_icon("refresh", 14)}${isZh ? "同步房间分桥" : "Sync Room Bridges"}</button>` : ""}
+        <span class="pill ${roomSplitOn ? "ok" : ""}">${esc(roomSplitOn ? (isZh ? "多桥分房模式" : "Per-Room Mode") : (isZh ? "单桥模式" : "Single Bridge"))}</span>
+      </div>
+      <div class="sc-hint mt8">${isZh
+        ? `HAP 单桥协议不主动同步 HA 房间；开启后将按房间拆出独立分桥（每桥独立端口与二维码，手机扫码时直接选房间），并${pausePrimaryOn ? "暂停" : "保留"}单主桥，可随时无损切回。`
+        : "Single-bridge HAP cannot push HA rooms to Apple Home. Enabling creates one independent bridge per room (select its room while scanning) and can pause the single primary bridge cleanly."}</div>
+      ${subHtml}
+    </div>`;
 
     return `
       ${hapActiveHtml}
@@ -204,6 +252,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
         ${hap.running ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_stop" ${scBusy ? "disabled" : ""}>${isZh ? "停止 HAP 桥" : "Stop HAP"}</button>` : ""}
         ${hasBackups ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_rollback_confirm" ${scBusy ? "disabled" : ""}>${isZh ? "一键回滚原桥" : "Rollback"}</button>` : ""}
       </div>
+      ${roomBoxHtml}
       ${legacyHtml}
       ${qrBlock}
     `;
@@ -508,6 +557,51 @@ export async function handleAction({ fn, ds, panel, WS }) {
     return runBusy(async () => {
       const res = await panel._ws(wsHap, { action: "stop" });
       if (!checkRes(res)) return;
+      await refresh();
+    });
+  }
+  if (fn === "sc_hap_room_toggle") {
+    const nextEn = ds?.next === "1";
+    const ok = await _confirmModal(panel, {
+      title: isZh
+        ? (nextEn ? "开启 HomeKit 按房间自动分桥" : "关闭按房间分桥并切回单主桥")
+        : (nextEn ? "Enable Per-Room HAP Bridges" : "Disable Per-Room Bridges"),
+      body: isZh
+        ? (nextEn
+            ? "将为每个房间生成独立 HAP 分桥与二维码（并暂停单主桥以防重复制造配件）；原有主桥配置与配对保留，随时可切回。需用“家庭 App”逐个扫码添加到对应房间。"
+            : "将停用按房间分桥（保留配对存档）并恢复原有单主桥运行。")
+        : (nextEn
+            ? "Creates one HAP sub-bridge per room and pauses the primary single bridge to avoid duplicates. You can switch back without losing primary pairings."
+            : "Stops the per-room bridges cleanly (keeping saved state) and restores the primary single bridge."),
+      okLabel: isZh ? (nextEn ? "确认开启" : "确认切回") : "Confirm",
+      cancelLabel: isZh ? "取消" : "Cancel",
+    });
+    if (!ok) return;
+    return runBusy(async () => {
+      const res = await panel._ws(wsHap, { action: "set_room_bridges", enabled: nextEn });
+      if (!checkRes(res)) return;
+      await refresh();
+    });
+  }
+  if (fn === "sc_hap_room_sync") {
+    return runBusy(async () => {
+      const res = await panel._ws(wsHap, { action: "sync_room_bridges" });
+      if (!checkRes(res)) return;
+      await refresh();
+    });
+  }
+  if (fn === "sc_hap_sub_qr") {
+    const bid = String(ds?.bid || "");
+    d.hap_qr_bid = d.hap_qr_bid === bid ? "" : bid;
+    panel._render?.();
+    return;
+  }
+  if (fn === "sc_hap_rm_sub") {
+    const bid = String(ds?.bid || "");
+    return runBusy(async () => {
+      const res = await panel._ws(wsHap, { action: "remove_bridge", bridge_id: bid });
+      if (!checkRes(res)) return;
+      if (d.hap_qr_bid === bid) d.hap_qr_bid = "";
       await refresh();
     });
   }

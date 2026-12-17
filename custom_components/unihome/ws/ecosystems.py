@@ -1090,6 +1090,10 @@ async def _handle_router_ble_action(
         pw = _resolve_masked_secret(raw_pw, base.get("password"), keep=True) or ""
         host = raw_host or str(base.get("host") or "").strip()
         eff_pid = pid or str(base.get("proxy_id") or (f"router_ble:{host}" if host else "")).strip()
+        raw_mode = msg.get("mode") if msg.get("mode") is not None else raw_cfg.get("mode")
+        mode = str(raw_mode if raw_mode is not None else (base.get("mode") or "ssh_tunnel")).strip() or "ssh_tunnel"
+        raw_lan_port = msg.get("lan_port") if msg.get("lan_port") is not None else raw_cfg.get("lan_port")
+        lan_port = int(raw_lan_port) if raw_lan_port is not None else int(base.get("lan_port") or 18890)
         return cfg_cls.from_dict(
             {
                 "proxy_id": eff_pid,
@@ -1106,6 +1110,8 @@ async def _handle_router_ble_action(
                     if "control_enabled" in msg
                     else bool(raw_cfg.get("control_enabled", base.get("control_enabled", True)))
                 ),
+                "mode": mode,
+                "lan_port": lan_port,
             },
             known_hosts=kh,
         ).validated()
@@ -1135,6 +1141,8 @@ async def _handle_router_ble_action(
             "room": cfg.room,
             "enabled": cfg.enabled,
             "control_enabled": cfg.control_enabled,
+            "mode": cfg.mode,
+            "lan_port": cfg.lan_port,
         }
         if existing is not None:
             idx = rows.index(existing)
@@ -1317,6 +1325,8 @@ def _reject_ha_core_yaml_filename(filename: str) -> None:
     vol.Optional("state"): bool,
     vol.Optional("enabled"): bool,
     vol.Optional("control_enabled"): bool,
+    vol.Optional("mode"): str,
+    vol.Optional("lan_port"): vol.Any(int, None),
     vol.Optional("yaml_dir", default=""): str,
     vol.Optional("idle_ttl_s"): vol.Any(int, float),
     vol.Optional("persistent"): bool,

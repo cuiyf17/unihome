@@ -57,6 +57,9 @@ async def ws_smartcore_status(hass: HomeAssistant, connection: Any, msg: dict, r
             "start",
             "stop",
             "create_bridge",
+            "remove_bridge",
+            "set_room_bridges",
+            "sync_room_bridges",
             "qr",
         )),
         vol.Optional("entry_id", default=""): str,
@@ -68,6 +71,11 @@ async def ws_smartcore_status(hass: HomeAssistant, connection: Any, msg: dict, r
         vol.Optional("bridge_name", default="UniHome SmartCore Bridge"): str,
         vol.Optional("port"): vol.Any(int, None),
         vol.Optional("pincode", default=""): str,
+        vol.Optional("bridge_id", default=""): str,
+        vol.Optional("room", default=""): str,
+        vol.Optional("as_sub_bridge", default=False): bool,
+        vol.Optional("enabled"): bool,
+        vol.Optional("pause_primary"): vol.Any(bool, None),
     },
     pass_rt=True,
 )
@@ -92,12 +100,26 @@ async def ws_smartcore_hap_action(hass: HomeAssistant, connection: Any, msg: dic
             return await sc.hap.async_rollback((msg.get("entry_id") or "").strip() or None)
         if action == "create_bridge":
             raw_port = msg.get("port")
-            port = _int_in_range(21065 if raw_port is None else raw_port, "port", 0, 65535)
+            port = _int_in_range(0 if raw_port is None else raw_port, "port", 0, 65535)
             return await sc.hap.async_create_bridge(
                 bridge_name=str(msg.get("bridge_name") or "UniHome SmartCore Bridge"),
                 port=port,
                 pincode=str(msg.get("pincode") or ""),
+                room=str(msg.get("room") or ""),
+                as_sub_bridge=bool(msg.get("as_sub_bridge", False)),
             )
+        if action == "remove_bridge":
+            return await sc.hap.async_remove_bridge(str(msg.get("bridge_id") or ""))
+        if action == "set_room_bridges":
+            enabled = bool(msg.get("enabled", False))
+            raw_pause = msg.get("pause_primary")
+            pause_primary = None if raw_pause is None else bool(raw_pause)
+            return await sc.hap.async_set_room_bridges(
+                enabled=enabled,
+                pause_primary=pause_primary,
+            )
+        if action == "sync_room_bridges":
+            return await sc.hap.async_set_room_bridges(enabled=True)
         if action == "start":
             return await sc.hap.async_ensure_started()
         if action == "stop":

@@ -561,6 +561,24 @@ function makeHarness({ showModalSupported = true, confirmResult = false, lang = 
   const hapRunHtml = SC.renderSmartCoreCard({ busy: panel._busy, esc: P.esc, icon: P.icon, lang: "zh-Hans", panel });
   assert.match(hapRunHtml, /Rust HomeKit 原生桥运行中/);
   assert.match(hapRunHtml, /已接管/);
+  assert.match(hapRunHtml, /开启按房间自动分桥/);
+
+  // Opt-in per-room bridge toggle & sync WS actions
+  const sentActions = [];
+  panel._hass.connection.sendMessagePromise = async (payload) => {
+    sentActions.push(payload);
+    return { ok: true, hap: { running: true, room_bridges_enabled: true, bridges: [] }, bridges: [] };
+  };
+  const prevConfirm = globalThis.window.confirm;
+  globalThis.window.confirm = () => true;
+  try {
+    await panel._act("lazy", { dataset: { mod: "smartcore", fn: "sc_hap_room_toggle", next: "1" } });
+    assert.ok(sentActions.some((p) => p.type === P.WS.SMARTCORE_HAP_ACTION && p.action === "set_room_bridges" && p.enabled === true));
+    await panel._act("lazy", { dataset: { mod: "smartcore", fn: "sc_hap_room_sync" } });
+    assert.ok(sentActions.some((p) => p.type === P.WS.SMARTCORE_HAP_ACTION && p.action === "sync_room_bridges"));
+  } finally {
+    globalThis.window.confirm = prevConfirm;
+  }
 
   // Error toast when WS returns { ok: false, error, detail }
   panel._hass.connection.sendMessagePromise = async () => ({ ok: false, error: "bad_gateway", detail: "boom" });

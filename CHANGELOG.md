@@ -7,6 +7,20 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-18
+
+### Added
+
+- **HomeKit Opt-In Per-Room Sub-Bridges**: Added toggleable per-room HAP sub-bridge mode (`set_room_bridges`, `sync_room_bridges`, `remove_bridge`) and UI controls in `smartcore-view.js` (default OFF so existing single-bridge setups stay intact, with non-destructive primary pause and lossless switch-back).
+- **Router BLE `lan_direct` TCP Stream Mode**: Added optional token-authenticated TCP stream transport (`mode="lan_direct"`, default `lan_port=18890`) to `unihome/ble/router_ssh_proxy.py` and WS schemas with automatic fallback to `ssh_tunnel` when unavailable, eliminating persistent host `ssh` child processes.
+
+### Fixed
+
+- **HomeKit Takeover AID/IID Preservation & Live Config Sync (`smarthome-core@bbeae9db`)**:
+  - Resolved HA `<platform>.<domain>.<unique_id>` (plus `expose_as_light` `unihome.switch.<uid>` aliases) to `entity_id -> aid` during `async_takeover` (`custom_components/unihome/bridges/hap_storage.py`), pinned `AccessoryInformation (3E)` to `iid=1` when unassigned without clobbering imported `3E_` allocations, and applied `entity_config` (`type: outlet` / custom `name`) in `smartcore-hap`.
+  - Synced HomeKit Curator `async_apply_homekit` / `async_rollback_homekit` updates directly into live `SmartCoreHapManager` (`filter` & `entity_config`), stopped `async_create_bridge` from overwriting an active primary bridge, and loaded newer `.storage/unihome.smartcore_hap_state.*.json` before stale `import_state` on restarts.
+- **Voice Platform Optimization Guidance**: Updated `system_optimizer.py` `voice_pipeline_slim` guidance to note HA `2026.12+` `bootstrap.py` `DEFAULT_INTEGRATIONS` exclusion.
+
 ## [0.6.6] - 2026-12-18
 
 ### Fixed

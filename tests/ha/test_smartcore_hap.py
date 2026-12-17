@@ -355,3 +355,387 @@ async def test_smartcore_hap_manager_persists_dirty_state_and_readvertises_mdns_
         hap_mgr._server = real_srv
 
     await rt.smartcore.async_stop()
+
+
+async def test_smartcore_hap_bug1_aid_aliases_and_iid1_pinning(hass, harness, tmp_path: Path) -> None:
+    """Bug 1: resolve_ha_aid_aliases handles <platform>.<domain>.<uid>, expose_as_light & disabled switch."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+
+    from custom_components.unihome.bridges.hap_storage import resolve_ha_aid_aliases
+
+    st = tmp_path / ".storage"
+    hk_eid = "01BUG1TAKEOVER000000001"
+    _write_json(
+        st / "core.config_entries",
+        {
+            "version": 1,
+            "data": {
+                "entries": [
+                    {
+                        "entry_id": hk_eid,
+                        "domain": "homekit",
+                        "title": "HASS Bug1",
+                        "disabled_by": None,
+                        "data": {"mode": "bridge", "port": 0},
+                        "options": {
+                            "filter": {
+                                "include_entities": ["light.bedroom_ceiling", "light.guest_fan"],
+                            },
+                            "entity_config": {
+                                "switch.unused": {"name": "Unused", "type": "outlet"},
+                            },
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    _write_json(
+        st / "core.entity_registry",
+        {
+            "version": 1,
+            "data": {
+                "entities": [
+                    {
+                        "entity_id": "light.bedroom_ceiling",
+                        "platform": "unihome",
+                        "unique_id": "uid_bed",
+                        "disabled_by": None,
+                    },
+                    {
+                        "entity_id": "switch.guest_fan",
+                        "platform": "unihome",
+                        "unique_id": "uid_fan",
+                        "disabled_by": "user",
+                    },
+                    {
+                        "entity_id": "light.guest_fan",
+                        "platform": "unihome",
+                        "unique_id": "uid_fan",
+                        "disabled_by": None,
+                    },
+                ]
+            },
+        },
+    )
+    priv = Ed25519PrivateKey.generate()
+    priv_hex = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()).hex()
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    _write_json(
+        st / f"homekit.{hk_eid}.state",
+        {
+            "version": 1,
+            "data": {
+                "mac": "02:11:22:33:44:66",
+                "config_version": 3,
+                "private_key": priv_hex,
+                "public_key": pub_hex,
+                "paired_clients": {},
+                "client_properties": {},
+            },
+        },
+    )
+    raw_aids = {
+        "unihome.light.uid_bed": 5,
+        "unihome.switch.uid_fan": 7,
+    }
+    _write_json(st / f"homekit.{hk_eid}.aids", {"version": 1, "data": {"allocations": raw_aids}})
+    _write_json(
+        st / f"homekit.{hk_eid}.iids",
+        {
+            "version": 1,
+            "data": {
+                "allocations": {
+                    "5": {"3E_": 10, "43_light": 11},
+                    "7": {"43_light": 12},
+                }
+            },
+        },
+    )
+
+    resolved = resolve_ha_aid_aliases(raw_aids, storage_dir=st)
+    assert resolved["light.bedroom_ceiling"] == 5
+    assert resolved["light.guest_fan"] == 7
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    res = await rt.smartcore.hap.async_takeover(entry_id=hk_eid)
+    assert res["ok"] is True
+    assert res["resolved_entity_aids"] >= 2
+
+    snaps = [
+        {"entity_id": "light.bedroom_ceiling", "domain": "light", "name": "Bed", "did": "d1", "state": "on", "attributes": {}},
+        {"entity_id": "light.guest_fan", "domain": "light", "name": "Fan", "did": "d2", "state": "off", "attributes": {}},
+    ]
+    rt.smartcore._push_snapshots_to_switchboard(rt.smartcore.switchboard, snaps, "ha")
+    await rt.smartcore.hap.async_refresh_devices(snapshots=snaps)
+    st_json = json.loads(rt.smartcore.hap._server.export_state_json())
+    assert rt.smartcore.hap._server.aid_for_entity("light.bedroom_ceiling") == 5
+    assert rt.smartcore.hap._server.aid_for_entity("light.guest_fan") == 7
+    iids = st_json["iid_allocations"]
+    assert iids["5"].get("3E_") == 10
+    assert iids["7"].get("3E_") == 1
+
+    await rt.smartcore.async_stop()
+
+
+async def test_smartcore_hap_bug2_and_3_curator_sync_and_entity_config(
+    hass, harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug 2 & 3: entity_config (outlet + name) renders in HAP and Curator apply/rollback syncs live bridge."""
+    from types import SimpleNamespace
+
+    from custom_components.unihome.bridges.smartcore_hap import SmartCoreHapManager
+    from custom_components.unihome.ecosystems.curator import homekit_adapter
+    from custom_components.unihome.ecosystems.curator.engine import CurateOptions
+    from custom_components.unihome.ecosystems.curator.store import CuratorStore
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+
+    # Inject a fake HomeKit entry alongside our live unihome entry
+    hk_eid = "01BUG2CURATOR0000000001"
+    orig_opts = {
+        "filter": {"include_entities": ["switch.printer_plug"], "exclude_entities": []},
+        "entity_config": {"switch.printer_plug": {"type": "outlet", "name": "3D Printer"}},
+    }
+    fake_hk_entry = SimpleNamespace(
+        entry_id=hk_eid,
+        domain="homekit",
+        title="HASS Curator",
+        source="user",
+        disabled_by="user",
+        data={"mode": "bridge", "port": 21064},
+        options=dict(orig_opts),
+    )
+    orig_entries = hass.config_entries.async_entries
+    orig_get = getattr(hass.config_entries, "async_get_entry", None)
+    updated_opts: dict[str, dict] = {}
+
+    def _entries(domain=None):
+        if domain == "homekit":
+            return [fake_hk_entry]
+        return orig_entries(domain)
+
+    def _get_entry(eid):
+        if eid == hk_eid:
+            return fake_hk_entry
+        return orig_get(eid) if callable(orig_get) else None
+
+    def _update_entry(ent, *, options=None, **_kw):
+        if options is not None:
+            ent.options = dict(options)
+            updated_opts[ent.entry_id] = dict(options)
+
+    monkeypatch.setattr(hass.config_entries, "async_entries", _entries)
+    monkeypatch.setattr(hass.config_entries, "async_get_entry", _get_entry, raising=False)
+    monkeypatch.setattr(hass.config_entries, "async_update_entry", _update_entry, raising=False)
+
+    hap_mgr = rt.smartcore.hap
+    snaps = [
+        {"entity_id": "switch.printer_plug", "domain": "switch", "name": "Printer", "did": "d_sw", "state": "on", "attributes": {}},
+        {"entity_id": "light.hall", "domain": "light", "name": "Hall", "did": "d_hl", "state": "off", "attributes": {}},
+    ]
+    res = await hap_mgr.async_create_bridge(
+        bridge_name="Bug3 Bridge",
+        port=0,
+        filter_cfg={"include_entities": ["switch.printer_plug"]},
+        entity_config={"switch.printer_plug": {"type": "outlet", "name": "3D Printer"}},
+    )
+    assert res["ok"] is True
+    hap_mgr._config["active"]["takeover_entry_id"] = hk_eid
+
+    rt.smartcore._push_snapshots_to_switchboard(rt.smartcore.switchboard, snaps, "ha")
+    await hap_mgr.async_refresh_devices(snapshots=snaps)
+    st1 = json.loads(hap_mgr._server.export_state_json())
+    sw_aid = hap_mgr._server.aid_for_entity("switch.printer_plug")
+    assert sw_aid is not None and sw_aid > 1
+    assert any(k.startswith("47_") for k in st1["iid_allocations"][str(sw_aid)]), st1["iid_allocations"][str(sw_aid)]
+    assert hap_mgr._server.aid_for_entity("light.hall") is None
+
+    # Curator apply & rollback propagate directly to live SmartCore HAP
+    sync_calls: list[dict] = []
+    orig_apply_fn = SmartCoreHapManager.async_apply_config_update
+
+    async def _wrapped_apply(self, **kw):
+        sync_calls.append(dict(kw))
+        return await orig_apply_fn(self, **kw)
+
+    monkeypatch.setattr(SmartCoreHapManager, "async_apply_config_update", _wrapped_apply)
+    monkeypatch.setattr(type(rt.smartcore), "sync_all_to_switchboard", lambda _self, _src="ha": snaps)
+    monkeypatch.setattr(type(rt.smartcore), "build_entity_snapshots", lambda _self: snaps)
+
+    store = CuratorStore(hass)
+    plan = {
+        "recommended_entity_ids": ["switch.printer_plug", "light.hall"],
+        "current_entity_ids": ["switch.printer_plug"],
+        "bridge_title": "HASS Curator",
+        "mode": "bridge",
+        "before_count": 1,
+    }
+
+    async def _fake_plan_internal(*_a, **_kw):
+        return (plan, {}, {}, fake_hk_entry)
+
+    monkeypatch.setattr(homekit_adapter, "_async_plan_homekit_internal", _fake_plan_internal)
+    apply_res = await homekit_adapter.async_apply_homekit(
+        hass, CurateOptions(), store, dry_run=False
+    )
+    assert apply_res["applied"] is True
+    assert apply_res["smartcore_hap_synced"] is True
+    assert len(sync_calls) == 1
+    assert set(sync_calls[0]["filter_cfg"]["include_entities"]) == {"switch.printer_plug", "light.hall"}
+    assert hap_mgr._server.aid_for_entity("light.hall") is not None
+
+    # Type change from outlet -> switch produces service 49 on live HAP bridge
+    await hap_mgr.async_apply_config_update(
+        entry_id=hk_eid,
+        filter_cfg={"include_entities": ["switch.printer_plug", "light.hall"]},
+        entity_config={"switch.printer_plug": {"type": "switch", "name": "Printer Plain"}},
+    )
+    st2 = json.loads(hap_mgr._server.export_state_json())
+    assert any(k.startswith("49_") for k in st2["iid_allocations"][str(sw_aid)]), st2["iid_allocations"][str(sw_aid)]
+
+    rb_res = await homekit_adapter.async_rollback_homekit(
+        hass,
+        {"snapshot_id": apply_res["snapshot_id"], "entry_id": hk_eid, "previous_data": orig_opts},
+    )
+    assert rb_res["ok"] is True
+    assert rb_res["smartcore_hap_synced"] is True
+    assert hap_mgr.status()["metrics"]["accessory_count"] == 2  # Bridge + switch.printer_plug only
+
+    await rt.smartcore.async_stop()
+
+
+async def test_smartcore_hap_bug4_and_bug5_sub_bridge_and_persist_restart(
+    hass, harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug 4 & 5: creating a bridge preserves primary, returns sub port; persist_path beats stale import_state."""
+    from custom_components.unihome.bridges.smartcore_hap import SmartCoreHapManager
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+    hap_mgr = rt.smartcore.hap
+
+    async def _fake_adv(_self, _srv, _port: int, *, bridge_id: str = "") -> None:
+        return None
+
+    monkeypatch.setattr(SmartCoreHapManager, "_async_advertise_mdns", _fake_adv)
+
+    p1 = await hap_mgr.async_create_bridge(bridge_name="Primary Bridge", port=0)
+    assert p1["ok"] is True
+    primary_port = p1["port"]
+    assert hap_mgr.status()["primary_running"] is True
+
+    # Creating a second bridge creates a non-destructive sub-bridge & returns sub's port
+    p2 = await hap_mgr.async_create_bridge(bridge_name="Extra Sub", port=0, room="Study")
+    assert p2["ok"] is True
+    assert p2["bridge_id"].startswith("sub_")
+    assert p2["port"] != primary_port
+    st = hap_mgr.status()
+    assert st["primary_running"] is True
+    assert len(st["bridges"]) == 1 and st["bridges"][0]["running"] is True
+
+    # Bug 5: simulate newer paired_clients persisted on disk vs empty paired_clients in stale import_state
+    persist_file = hap_mgr._state_persist_path
+    assert persist_file is not None and persist_file.is_file()
+    await hap_mgr.async_stop()
+    persisted = json.loads(persist_file.read_text(encoding="utf-8"))
+    persisted["paired_clients"] = {"11111111-2222-3333-4444-555555555555": "11" * 32}
+    persisted["client_properties"] = {"11111111-2222-3333-4444-555555555555": 1}
+    persist_file.write_text(json.dumps(persisted), encoding="utf-8")
+    hap_mgr._config["active"]["import_state"] = {
+        "mac": persisted["mac"],
+        "config_version": 1,
+        "private_key_hex": persisted["private_key_hex"],
+        "public_key_hex": persisted["public_key_hex"],
+        "paired_clients": {},
+        "client_properties": {},
+        "setup_id": persisted["setup_id"],
+        "pincode": persisted["pincode"],
+        "aid_allocations": {},
+        "iid_allocations": {},
+    }
+    res2 = await hap_mgr.async_ensure_started(snapshots=[])
+    assert res2["ok"] is True
+    assert hap_mgr.status()["metrics"]["paired_clients_count"] == 1
+
+    # Remove sub-bridge cleanly
+    rm = await hap_mgr.async_remove_bridge(p2["bridge_id"])
+    assert rm["ok"] is True
+    assert len(hap_mgr.status()["bridges"]) == 0
+
+    await rt.smartcore.async_stop()
+
+
+async def test_smartcore_hap_opt_in_room_bridges(
+    hass, harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opt-in per-room bridges split cleanly, preserve ports on sync, and toggle back to primary without data loss."""
+    from custom_components.unihome.bridges.smartcore_hap import SmartCoreHapManager
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+    hap_mgr = rt.smartcore.hap
+
+    async def _fake_adv(_self, _srv, _port: int, *, bridge_id: str = "") -> None:
+        return None
+
+    monkeypatch.setattr(SmartCoreHapManager, "_async_advertise_mdns", _fake_adv)
+
+    await hap_mgr.async_create_bridge(bridge_name="Single Primary", port=0)
+    assert hap_mgr.status()["room_bridges_enabled"] is False
+    assert hap_mgr.status()["primary_running"] is True
+
+    snaps = [
+        {"entity_id": "light.lr_1", "domain": "light", "name": "LR 1", "room": "客厅", "did": "d1", "state": "on", "attributes": {}},
+        {"entity_id": "light.lr_2", "domain": "light", "name": "LR 2", "room": "客厅", "did": "d2", "state": "off", "attributes": {}},
+        {"entity_id": "light.mb_1", "domain": "light", "name": "MB 1", "room": "主卧", "did": "d3", "state": "off", "attributes": {}},
+    ]
+    en1 = await hap_mgr.async_set_room_bridges(enabled=True, snapshots=snaps)
+    assert en1["ok"] is True
+    assert en1["room_bridges_enabled"] is True
+    assert en1["primary_running"] is False  # paused to avoid duplicate HomeKit accessories
+    by_room1 = {b["room"]: b for b in en1["bridges"]}
+    assert set(by_room1) == {"客厅", "主卧"}
+    assert by_room1["客厅"]["entity_count"] == 2
+    assert by_room1["主卧"]["entity_count"] == 1
+    assert by_room1["客厅"]["running"] and by_room1["主卧"]["running"]
+
+    # Repeated sync keeps exact same port and MAC per room bridge
+    en2 = await hap_mgr.async_set_room_bridges(enabled=True, snapshots=snaps)
+    by_room2 = {b["room"]: b for b in en2["bridges"]}
+    for rm in ("客厅", "主卧"):
+        assert by_room2[rm]["port"] == by_room1[rm]["port"]
+        assert by_room2[rm]["mac"] == by_room1[rm]["mac"]
+
+    # Disable restores single primary and stops room sub-bridges without deleting saved config
+    dis = await hap_mgr.async_set_room_bridges(enabled=False, snapshots=snaps)
+    assert dis["ok"] is True
+    assert dis["room_bridges_enabled"] is False
+    assert dis["primary_running"] is True
+    assert all(not b["running"] for b in dis["bridges"])
+
+    # Re-enable reuses exact same MAC & port
+    en3 = await hap_mgr.async_set_room_bridges(enabled=True, snapshots=snaps)
+    by_room3 = {b["room"]: b for b in en3["bridges"]}
+    for rm in ("客厅", "主卧"):
+        assert by_room3[rm]["port"] == by_room1[rm]["port"]
+        assert by_room3[rm]["mac"] == by_room1[rm]["mac"]
+
+    await rt.smartcore.async_stop()
+

@@ -5,7 +5,7 @@ Never hardcodes ``/config``: always resolves ``.storage`` via ``hass.config.path
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -161,6 +161,11 @@ def parse_ha_homekit_storage(
             "aid_accessory_types": aid_types,
             "iid_allocations": iid_allocs,
             "filter": dict(opts_map["filter"]) if isinstance(opts_map.get("filter"), Mapping) else {},
+            "entity_config": (
+                dict(opts_map["entity_config"])
+                if isinstance(opts_map.get("entity_config"), Mapping)
+                else {}
+            ),
             "has_private_key": bool(state_raw.get("private_key")),
             "storage_dir": str(storage_dir),
         }
@@ -344,10 +349,107 @@ def extract_ha_assistant_metadata(
     }
 
 
+def collect_ha_entity_registry_records(
+    hass: Any,
+) -> list[tuple[str, str, str, str, bool]] | None:
+    """Collect ``(entity_id, platform, domain, unique_id, is_disabled)`` on the event loop."""
+    if hass is None:
+        return None
+    with suppress(Exception):
+        from homeassistant.helpers import entity_registry as er
+
+        reg = er.async_get(hass)
+        entries = getattr(getattr(reg, "entities", None), "values", None)
+        if callable(entries):
+            records: list[tuple[str, str, str, str, bool]] = []
+            for ent in entries():
+                eid = str(getattr(ent, "entity_id", "") or "").strip()
+                plat = str(getattr(ent, "platform", "") or "").strip()
+                uid = str(getattr(ent, "unique_id", "") or "").strip()
+                dom = str(getattr(ent, "domain", "") or eid.partition(".")[0]).strip().lower()
+                is_disabled = getattr(ent, "disabled_by", None) is not None
+                if eid and "." in eid:
+                    records.append((eid, plat, dom, uid, is_disabled))
+            return records
+    return None
+
+
+def resolve_ha_aid_aliases(
+    aid_allocations: Mapping[str, Any] | None,
+    *,
+    hass: Any = None,
+    storage_dir: str | Path | None = None,
+    records: Sequence[tuple[str, str, str, str, bool]] | None = None,
+) -> dict[str, int]:
+    """Enrich HA ``<platform>.<domain>.<unique_id> -> aid`` map with ``entity_id -> aid`` aliases."""
+    out: dict[str, int] = {}
+    if isinstance(aid_allocations, Mapping):
+        for k, v in aid_allocations.items():
+            ks = str(k or "").strip()
+            if not ks:
+                continue
+            with suppress(TypeError, ValueError):
+                out[ks] = int(v)
+    if not out:
+        return out
+
+    rec_list: list[tuple[str, str, str, str, bool]]
+    if records is not None:
+        rec_list = list(records)
+    else:
+        collected = collect_ha_entity_registry_records(hass) if hass is not None else None
+        if collected:
+            rec_list = collected
+        else:
+            rec_list = []
+            sdir = Path(storage_dir) if storage_dir is not None else resolve_storage_dir(hass)
+            ent_doc = _strip_ha_storage_wrapper(read_json_file(sdir / "core.entity_registry", dict_only=True))
+            for item in ent_doc.get("entities") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                eid = str(item.get("entity_id") or "").strip()
+                plat = str(item.get("platform") or "").strip()
+                uid = str(item.get("unique_id") or "").strip()
+                dom = eid.partition(".")[0].strip().lower() if "." in eid else ""
+                is_disabled = item.get("disabled_by") is not None
+                if eid and "." in eid:
+                    rec_list.append((eid, plat, dom, uid, is_disabled))
+
+    claimed_active_aids: set[int] = set()
+    # Pass 1: exact <platform>.<domain>.<unique_id> -> entity_id (active rows first)
+    for eid, plat, dom, uid, is_disabled in sorted(rec_list, key=lambda r: r[4]):
+        if not (plat and dom and uid):
+            continue
+        pdu = f"{plat}.{dom}.{uid}"
+        aid = out.get(pdu)
+        if aid is None:
+            continue
+        if eid not in out:
+            out[eid] = aid
+        if not is_disabled:
+            claimed_active_aids.add(aid)
+
+    # Pass 2: UniHome expose_as_light converts switch.<uid> -> light.<uid> while preserving old switch AID
+    for eid, plat, dom, uid, is_disabled in sorted(rec_list, key=lambda r: r[4]):
+        if eid in out or plat != "unihome" or dom != "light" or not uid:
+            continue
+        sw_key = f"unihome.switch.{uid}"
+        aid = out.get(sw_key)
+        if aid is None or aid in claimed_active_aids:
+            continue
+        out[eid] = aid
+        if not is_disabled:
+            claimed_active_aids.add(aid)
+
+    return out
+
+
 __all__ = [
+    "collect_ha_entity_registry_records",
     "extract_ha_assistant_metadata",
     "parse_ha_homekit_storage",
     "parse_homebridge_persist",
     "resolve_config_dir",
+    "resolve_ha_aid_aliases",
     "resolve_storage_dir",
 ]

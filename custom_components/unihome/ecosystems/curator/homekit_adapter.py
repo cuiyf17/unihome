@@ -198,6 +198,7 @@ def build_multi_bridge_plan(
     room_mapping_by_id: Mapping[str, Mapping[str, Any]],
     *,
     cap: int = SAFE_BRIDGE_CAP,
+    one_per_room: bool = False,
 ) -> list[dict[str, Any]]:
     """Group curated HomeKit entities into Per-Room / Per-Zone bridges each ``<= cap``."""
     by_room: dict[str, list[str]] = {}
@@ -212,10 +213,11 @@ def build_multi_bridge_plan(
         ) or rec.ha_area_name or "未分区"
         by_room.setdefault(rm, []).append(eid)
 
-    # Pack smaller rooms together into zone bridges when total is moderate, or split oversized rooms
+    # Pack smaller rooms together into zone bridges when total is moderate, or split oversized/per-room bridges
     bridges: list[dict[str, Any]] = []
     cur_rooms: list[str] = []
     cur_eids: list[str] = []
+    max_rooms_per_bridge = 1 if one_per_room else 4
 
     def _flush() -> None:
         nonlocal cur_rooms, cur_eids
@@ -246,7 +248,7 @@ def build_multi_bridge_plan(
                     "within_cap": len(chunk) <= cap,
                 })
             continue
-        if len(cur_eids) + len(eids) > cap or len(cur_rooms) >= 4:
+        if len(cur_eids) + len(eids) > cap or len(cur_rooms) >= max_rooms_per_bridge:
             _flush()
         cur_rooms.append(room)
         cur_eids.extend(eids)
@@ -437,6 +439,44 @@ async def async_plan_homekit(
     return plan
 
 
+async def _sync_smartcore_hap_after_entry_update(
+    hass: Any,
+    entry_id: str,
+    *,
+    filter_cfg: Mapping[str, Any] | None,
+    entity_config: Mapping[str, Any] | None,
+) -> bool:
+    """Propagate HomeKit filter/entity_config updates to live SmartCore HAP if taken over."""
+    ce = getattr(hass, "config_entries", None)
+    if ce is None or not hasattr(ce, "async_entries"):
+        return False
+    try:
+        from ...const import DOMAIN
+    except Exception:
+        DOMAIN = "unihome"
+    synced = False
+    for ue in ce.async_entries(DOMAIN) or ():
+        rt = getattr(ue, "runtime_data", None)
+        sc = getattr(rt, "smartcore", None)
+        hap = getattr(sc, "hap", None) if sc is not None else None
+        fn = getattr(hap, "async_apply_config_update", None)
+        if not callable(fn):
+            continue
+        try:
+            res = await fn(
+                entry_id=entry_id,
+                filter_cfg=filter_cfg,
+                entity_config=entity_config,
+            )
+            if isinstance(res, Mapping) and res.get("synced"):
+                synced = True
+        except Exception as err:
+            import logging
+
+            logging.getLogger(__name__).warning("SmartCore HAP sync failed for %s: %s", entry_id, err)
+    return synced
+
+
 async def async_apply_homekit(
     hass: Any,
     options: CurateOptions,
@@ -554,11 +594,19 @@ async def async_apply_homekit(
             reset_executed = list(type_changed)
 
     hass.config_entries.async_update_entry(entry, options=new_options)
+    entry_id_str = str(getattr(entry, "entry_id", "") or "")
+    sc_synced = await _sync_smartcore_hap_after_entry_update(
+        hass,
+        entry_id_str,
+        filter_cfg=new_options.get("filter"),
+        entity_config=new_options.get("entity_config"),
+    )
 
     result_base["applied"] = True
     result_base["mode_applied"] = "config_entry_options"
     result_base["snapshot_id"] = snap["snapshot_id"]
     result_base["reset_executed"] = reset_executed
+    result_base["smartcore_hap_synced"] = sc_synced
     result_base["snapshots"] = await store.async_list_snapshots("homekit")
     return result_base
 
@@ -577,10 +625,19 @@ async def async_rollback_homekit(
     prev = snapshot.get("previous_data")
     if not isinstance(prev, Mapping):
         return {"ok": False, "reason": "invalid_snapshot_data", "snapshot_id": snapshot.get("snapshot_id")}
-    hass.config_entries.async_update_entry(entry, options=copy.deepcopy(dict(prev)))
+    restored_opts = copy.deepcopy(dict(prev))
+    hass.config_entries.async_update_entry(entry, options=restored_opts)
+    resolved_eid = str(getattr(entry, "entry_id", "") or "")
+    sc_synced = await _sync_smartcore_hap_after_entry_update(
+        hass,
+        resolved_eid,
+        filter_cfg=restored_opts.get("filter") if isinstance(restored_opts.get("filter"), Mapping) else {},
+        entity_config=restored_opts.get("entity_config") if isinstance(restored_opts.get("entity_config"), Mapping) else {},
+    )
     return {
         "ok": True,
         "target": "homekit",
-        "entry_id": str(getattr(entry, "entry_id", "") or ""),
+        "entry_id": resolved_eid,
         "snapshot_id": snapshot.get("snapshot_id"),
+        "smartcore_hap_synced": sc_synced,
     }
