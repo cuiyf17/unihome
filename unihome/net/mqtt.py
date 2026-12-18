@@ -1702,6 +1702,7 @@ class MqttClient:
         self._acks: dict[int, asyncio.Future] = {}        # QoS 1 publishes awaiting PUBACK
         self._inflight: dict[int, tuple[str, bytes, bool]] = {}
         self._subs: dict[str, int] = {}
+        self.last_restore_results: dict[str, int] | None = None
         self.connects = 0
         self.reconnects = 0
         self.last_error: str = ""
@@ -1752,6 +1753,7 @@ class MqttClient:
                 fut.set_exception(MqttError("client stopped"))
         self._acks.clear()
         self._inflight.clear()
+        self.last_restore_results = None
 
     # ---- operations
     def _next_pid(self, busy: Callable[[int], bool] | None = None) -> int:
@@ -1919,8 +1921,21 @@ class MqttClient:
 
     async def _after_connect(self) -> None:
         """Restore subscriptions, then resend unacknowledged QoS 1 publishes with DUP."""
+        self.last_restore_results = None
         if self._subs:
-            await self.subscribe_many(dict(self._subs))
+            sent = dict(self._subs)
+            codes = await self.subscribe_many(sent)
+            if isinstance(codes, (list, tuple)):
+                self.last_restore_results = {
+                    t: (
+                        codes[idx]
+                        if idx < len(codes) and isinstance(codes[idx], int)
+                        else 0x80
+                    )
+                    for idx, t in enumerate(sent)
+                }
+            else:
+                self.last_restore_results = dict.fromkeys(sent, 0x80)
         for pid, (topic, data, retain) in sorted(self._inflight.items()):
             await self.send(build_publish(topic, data, 1, pid, retain, dup=True, version=self.version))
 
@@ -1986,6 +2001,8 @@ class MqttClient:
             except Exception as e:  # link broke during restore; the reader notices too
                 if self.ready_after_restore:
                     raise
+                if self._subs:
+                    self.last_restore_results = dict.fromkeys(self._subs, 0x80)
                 _LOG.debug("restore after connect failed: %s", type(e).__name__)
             else:
                 restore_ok = True

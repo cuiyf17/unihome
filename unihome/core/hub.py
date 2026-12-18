@@ -42,6 +42,7 @@ from unihome.core.scale_s400 import (
 )
 from unihome.core.spec import _PLACEHOLDER_SPEC_PREFIXES, INT_FORMATS, DeviceSpec, SpecError, SpecLoader
 from unihome.core.types import (
+    CLIENT_FILLED_ORIGIN,
     DEFAULT_PRIORITY,
     ActionCall,
     DeviceInfo,
@@ -1136,20 +1137,14 @@ class Hub:
             if r.key not in sent:
                 continue
             rk = r.key
-            if r.code == 0:
+            if r.code in (0, 1):
                 self._write_ts[rk] = now
-                val = r.value if r.value is not None else sent[rk].value
+                echoed = r.code == 0 and r.value is not None and r.origin != CLIENT_FILLED_ORIGIN
+                val = r.value if echoed else sent[rk].value
                 self._unconfirmed_writes[rk] = (now, val)
-                self._store(PropValue(key=rk, value=val, source=r.source, ts=now), kind="write")
-            elif r.code == 1:
-                self._write_ts[rk] = now
-                self._unconfirmed_writes[rk] = (now, sent[rk].value)
-                cur = self._get_pv(rk)
-                if cur is None or cur.ts < t0:
-                    self._store(
-                        PropValue(key=rk, value=sent[rk].value, source=r.source, ts=now),
-                        kind="write",
-                    )
+                cur = None if echoed else self._get_pv(rk)
+                if echoed or cur is None or cur.ts < t0:
+                    self._store(PropValue(key=rk, value=val, source=r.source, ts=now), kind="write")
         return res
 
     # ------------------------------------------------- push catch-up state

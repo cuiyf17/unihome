@@ -470,3 +470,60 @@ async def test_proxy_watch_reconnect_unwatch_and_core_topic_refusal_diagnostics(
     finally:
         await t2.stop()
 
+
+async def test_short_suback_and_unwatch_message_filtering() -> None:
+    """Short SUBACK lists mark omitted topics refused; unwatch blocks late DID messages without breaking parent->child."""
+    import json
+
+    class _ShortSubackBatchClient(_FakeBatchClient):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._subs: dict[str, int] = {}
+
+        def add_subscription(self, topic: str, qos: int = 0) -> None:
+            super().add_subscription(topic, qos=qos)
+            self._subs[topic] = qos
+
+        async def subscribe_many(self, subs: dict[str, int]) -> list[int]:
+            self.subscribe_many_calls.append(dict(subs))
+            # Return fewer codes than requested topics so trailing topic is treated as refused.
+            return [1]
+
+        async def unsubscribe_many(self, topics: list[str]) -> None:
+            self.unsubscribed.extend(topics)
+            for topic in topics:
+                self._subs.pop(topic, None)
+
+    bus = EventBus()
+    props: list[Any] = []
+    bus.subscribe(topics.PROP, props.append)
+    t = CloudMqttTransport(bus, _DummyOAuth(), client_factory=_ShortSubackBatchClient)
+    await t.start()
+    try:
+        did = "1012345"
+        await t.watch([did])
+        assert did not in t.watched
+        assert t.diagnostic_stats()["refused_dids"] == 1
+
+        # Unwatched device ignores late in-flight properties_changed frames,
+        # while a child DID carried via a parent topic still forwards.
+        parent = "900001"
+        child = "proxy.900001.00002"
+        await t.unwatch(did)
+        t._on_message(
+            f"device/{did}/up/properties_changed/2/1",
+            json.dumps({"params": {"did": did, "siid": 2, "piid": 1, "value": True}}).encode(),
+            1,
+            False,
+        )
+        assert props == []
+        t._on_message(
+            f"device/{parent}/up/properties_changed/2/1",
+            json.dumps({"params": {"did": child, "siid": 2, "piid": 1, "value": True}}).encode(),
+            1,
+            False,
+        )
+        assert len(props) == 1 and props[0].key.did == child
+    finally:
+        await t.stop()
+

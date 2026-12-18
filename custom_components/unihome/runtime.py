@@ -1766,37 +1766,79 @@ class UniHomeRuntime:
             self.start_polling()
 
     async def _poll_loop(self, interval: int) -> None:
+        def _advance(cur: float, t0: float, slept: float = 0.0) -> float:
+            dt = max(0.0, time.monotonic() - t0)
+            return cur + (max(slept, dt) if slept > 0.0 else dt)
+
         while not getattr(self, "_stopped", False):
             try:
-                full_wait = interval * random.uniform(0.9, 1.1)
-                has_occ = self._has_fast_occupancy_targets()
+                loop_now = time.monotonic()
+                full_due = loop_now + interval * random.uniform(0.9, 1.1)
+                has_occ = (
+                    interval > FAST_OCCUPANCY_POLL_S and self._has_fast_occupancy_targets()
+                )
                 has_vrf = self._has_fast_vrf_targets()
-                if (interval <= FAST_OCCUPANCY_POLL_S and not has_vrf) or (not has_occ and not has_vrf):
-                    await asyncio.sleep(full_wait)
+                if not has_occ and not has_vrf:
+                    await asyncio.sleep(max(0.0, full_due - loop_now))
                 else:
-                    remaining = full_wait
-                    while remaining > 0.0 and not getattr(self, "_stopped", False):
-                        has_occ = self._has_fast_occupancy_targets()
+                    occ_due: float | None = (
+                        loop_now + FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1)
+                        if has_occ
+                        else None
+                    )
+                    while loop_now < full_due and not getattr(self, "_stopped", False):
+                        has_occ = (
+                            interval > FAST_OCCUPANCY_POLL_S
+                            and self._has_fast_occupancy_targets()
+                        )
                         has_vrf = self._has_fast_vrf_targets()
                         if not has_occ and not has_vrf:
-                            await asyncio.sleep(remaining)
+                            await asyncio.sleep(max(0.0, full_due - loop_now))
                             break
-                        step_occ = (
-                            FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1)
-                            if has_occ
-                            else remaining
+                        if not has_occ:
+                            occ_due = None
+                        elif occ_due is None:
+                            occ_due = loop_now + FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1)
+                        vrf_due = (
+                            loop_now + max(0.0, float(self._next_fast_vrf_delay()))
+                            if has_vrf
+                            else None
                         )
-                        step_vrf = self._next_fast_vrf_delay() if has_vrf else remaining
-                        step = min(remaining, step_occ, step_vrf)
+                        next_due = min(d for d in (full_due, occ_due, vrf_due) if d is not None)
+                        step = max(0.0, next_due - loop_now)
+                        t0 = time.monotonic()
                         await asyncio.sleep(step)
-                        remaining -= step
+                        loop_now = _advance(loop_now, t0, step)
                         if getattr(self, "_stopped", False):
                             break
-                        if remaining > 1.0:
-                            if has_occ:
-                                await self.async_poll_fast_occupancy_once()
-                            if has_vrf:
-                                await self.async_poll_fast_vrf_once()
+                        if (full_due - loop_now) <= 1.0:
+                            rem = full_due - loop_now
+                            if rem > 0.0:
+                                await asyncio.sleep(rem)
+                            break
+                        occ_ready = (
+                            has_occ
+                            and occ_due is not None
+                            and loop_now >= occ_due - 1e-6
+                        )
+                        vrf_ready = (
+                            has_vrf
+                            and vrf_due is not None
+                            and loop_now >= vrf_due - 1e-6
+                        )
+                        if occ_ready:
+                            t_occ = time.monotonic()
+                            await self.async_poll_fast_occupancy_once()
+                            loop_now = _advance(loop_now, t_occ)
+                            occ_due = loop_now + FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1)
+                        if (
+                            vrf_ready
+                            and not getattr(self, "_stopped", False)
+                            and (full_due - loop_now) > 1.0
+                        ):
+                            t_vrf = time.monotonic()
+                            await self.async_poll_fast_vrf_once()
+                            loop_now = _advance(loop_now, t_vrf)
                 if getattr(self, "_stopped", False):
                     break
                 await self.async_poll_once()
@@ -2248,6 +2290,7 @@ class UniHomeRuntime:
         router: Any,
         *,
         only_dids: set[str] | None = None,
+        poll_only_if_no_local: bool | None = None,
     ) -> list[
         tuple[
             str,
@@ -2277,6 +2320,8 @@ class UniHomeRuntime:
         spec_for = getattr(hub, "spec_for", None)
         if not callable(get_sources) or not callable(spec_for):
             return []
+        if poll_only_if_no_local is None:
+            poll_only_if_no_local = bool(self._poll_transport_context()[-1])
         excluded = getattr(self, "excluded", ()) or ()
         active_keys_fn = getattr(self, "_active_refresh_keys", None)
         tracker = self._vrf_tracker()
@@ -2306,6 +2351,9 @@ class UniHomeRuntime:
             local_tr, skip_reason = self._vrf_local_transport(did, local_transports, router)
             if local_tr is None:
                 tracker.note_skip(skip_reason or "no_local")
+                continue
+            if poll_only_if_no_local:
+                tracker.note_skip("poll_only_if_no_local")
                 continue
             model = str(getattr(info, "model", "") or "")
             core_pairs, core_interval, slow_pairs, slow_interval = _vrf_poll.resolve_groups(
@@ -2339,15 +2387,25 @@ class UniHomeRuntime:
             for did, info in list(devices_map.items())
         ):
             return False
-        _, _, _, local_transports, router, *_ = self._poll_transport_context()
-        return bool(self._vrf_collect_targets(local_transports, router))
+        _, _, _, local_transports, router, *_, poll_only_if_no_local = self._poll_transport_context()
+        if poll_only_if_no_local:
+            return False
+        return bool(
+            self._vrf_collect_targets(
+                local_transports, router, poll_only_if_no_local=False
+            )
+        )
 
     def _next_fast_vrf_delay(self) -> float:
         tracker = getattr(self, "_vrf_pilot", None)
         if tracker is None:
             return _vrf_poll.FAST_VRF_CORE_INTERVAL_S
-        _, _, _, local_transports, router, *_ = self._poll_transport_context()
-        targets = self._vrf_collect_targets(local_transports, router)
+        _, _, _, local_transports, router, *_, poll_only_if_no_local = self._poll_transport_context()
+        if poll_only_if_no_local:
+            return _vrf_poll.FAST_VRF_CORE_INTERVAL_S
+        targets = self._vrf_collect_targets(
+            local_transports, router, poll_only_if_no_local=False
+        )
         if not targets:
             return _vrf_poll.FAST_VRF_CORE_INTERVAL_S
         return tracker.next_delay(
@@ -2358,11 +2416,50 @@ class UniHomeRuntime:
             time.monotonic(),
         )
 
+    @staticmethod
+    def _current_asyncio_task() -> Any | None:
+        cur_fn = getattr(sys.modules.get("asyncio"), "current_task", None)
+        if not callable(cur_fn):
+            return None
+        with contextlib.suppress(RuntimeError):
+            return cur_fn()
+        return None
+
+    def _cancel_vrf_read_tasks(self, did: str | None = None) -> None:
+        read_tasks = getattr(self, "_vrf_read_tasks", None)
+        if not read_tasks:
+            return
+        cur = self._current_asyncio_task()
+        if did is None:
+            for tset in list(read_tasks.values()):
+                for t in list(tset):
+                    if t is not cur and not t.done():
+                        t.cancel()
+            read_tasks.clear()
+            return
+        tset = read_tasks.pop(did, None)
+        if tset:
+            for t in list(tset):
+                if t is not cur and not t.done():
+                    t.cancel()
+
+    def _drop_vrf_device(self, did: str) -> None:
+        self._cancel_vrf_confirm_timers(did)
+        self._cancel_vrf_read_tasks(did)
+        inflight = getattr(self, "_vrf_inflight", None)
+        if inflight is not None:
+            inflight.discard(did)
+        tracker = getattr(self, "_vrf_pilot", None)
+        if tracker is not None:
+            tracker.forget(did)
+
     async def _vrf_read_local(
         self, did: str, local_tr: Any, pairs: tuple[tuple[int, int], ...]
     ) -> list[Any] | None:
         from unihome.core.types import PropKey
 
+        if getattr(self, "_stopped", False) or did in (getattr(self, "excluded", ()) or ()):
+            return []
         keys = [PropKey(did, s, p) for s, p in pairs]
         if not keys:
             return []
@@ -2372,36 +2469,67 @@ class UniHomeRuntime:
         )
         if is_real_hub and not callable(getattr(local_tr, "get_props", None)):
             return []
+        tracker = self._vrf_tracker()
+        gen = tracker.generation(did)
         use_direct = is_real_hub
         reader = local_tr.get_props if use_direct else hub.get_props
         cached_fn = getattr(hub, "cached", None)
         out: list[Any] | None = None
         changed_pairs: list[tuple[int, int]] = []
-        for idx in range(0, len(keys), 10):
-            chunk = keys[idx : idx + 10]
-            real_read_t0 = sys.modules["time"].monotonic()
-            res = await reader(chunk)
-            if res is None:
-                continue
-            if out is None:
-                out = []
-            for pv in res:
-                out.append(pv)
-                k = getattr(pv, "key", None)
-                if use_direct:
-                    prev = cached_fn(k) if (k is not None and callable(cached_fn)) else None
-                    stored = hub._store(pv, kind="read", read_t0=real_read_t0)
-                    if k is not None and getattr(pv, "code", -1) == 0 and stored:
-                        cur = cached_fn(k) if callable(cached_fn) else pv
-                        cur_val = getattr(cur, "value", getattr(pv, "value", None))
-                        if (
-                            prev is None
-                            or getattr(prev, "code", -1) != 0
-                            or prev.value != cur_val
-                        ):
-                            changed_pairs.append((k.siid, k.piid))
-                elif k is not None and getattr(pv, "code", -1) == 0:
-                    changed_pairs.append((k.siid, k.piid))
+        read_tasks = getattr(self, "_vrf_read_tasks", None)
+        if read_tasks is None:
+            read_tasks = self._vrf_read_tasks = {}
+        cur_task = self._current_asyncio_task()
+        bucket = read_tasks.setdefault(did, set()) if cur_task is not None else None
+        if bucket is not None and cur_task is not None:
+            bucket.add(cur_task)
+
+        def _is_stale() -> bool:
+            return (
+                bool(getattr(self, "_stopped", False))
+                or did in (getattr(self, "excluded", ()) or ())
+                or tracker.generation(did) != gen
+            )
+
+        try:
+            for idx in range(0, len(keys), 10):
+                if _is_stale():
+                    return []
+                chunk = keys[idx : idx + 10]
+                real_read_t0 = sys.modules["time"].monotonic()
+                res = await reader(chunk)
+                if _is_stale():
+                    return []
+                if res is None:
+                    continue
+                if out is None:
+                    out = []
+                for pv in res:
+                    out.append(pv)
+                    k = getattr(pv, "key", None)
+                    if use_direct:
+                        prev = cached_fn(k) if (k is not None and callable(cached_fn)) else None
+                        stored = hub._store(pv, kind="read", read_t0=real_read_t0)
+                        if k is not None and getattr(pv, "code", -1) == 0 and stored:
+                            cur = cached_fn(k) if callable(cached_fn) else pv
+                            cur_val = getattr(cur, "value", getattr(pv, "value", None))
+                            if (
+                                prev is None
+                                or getattr(prev, "code", -1) != 0
+                                or prev.value != cur_val
+                            ):
+                                changed_pairs.append((k.siid, k.piid))
+                    elif k is not None and getattr(pv, "code", -1) == 0:
+                        changed_pairs.append((k.siid, k.piid))
+        finally:
+            if cur_task is not None:
+                cur_bucket = read_tasks.get(did)
+                if cur_bucket is not None:
+                    cur_bucket.discard(cur_task)
+                    if not cur_bucket:
+                        read_tasks.pop(did, None)
+        if _is_stale():
+            return []
         if changed_pairs:
             with contextlib.suppress(Exception):
                 self._notify_props_batch(did, list(dict.fromkeys(changed_pairs)))
@@ -2436,6 +2564,7 @@ class UniHomeRuntime:
                     Any,
                     tuple[tuple[int, int], ...],
                     float,
+                    dict[tuple[int, int], float],
                     str,
                 ]
             ],
@@ -2449,8 +2578,14 @@ class UniHomeRuntime:
             )
             if not pairs or kind is None:
                 continue
+            base_intervals = {
+                **{p: slow_interval for p in slow_pairs},
+                **{p: core_interval for p in core_pairs},
+            }
             parent = _vrf_poll.parent_did_of(did, info)
-            by_parent.setdefault(parent, []).append((did, local_tr, pairs, core_interval, kind))
+            by_parent.setdefault(parent, []).append(
+                (did, local_tr, pairs, core_interval, base_intervals, kind)
+            )
         if not by_parent:
             return 0
 
@@ -2461,46 +2596,73 @@ class UniHomeRuntime:
             local_tr: Any,
             pairs: tuple[tuple[int, int], ...],
             core_interval: float,
+            base_intervals: dict[tuple[int, int], float],
             kind: str,
         ) -> int:
-            if getattr(self, "_stopped", False):
+            if getattr(self, "_stopped", False) or did in (getattr(self, "excluded", ()) or ()):
                 return 0
+            gen = tracker.generation(did)
             inflight.add(did)
             try:
                 tracker.record_read_attempt(kind)
                 res = await self._vrf_read_local(did, local_tr, pairs)
             except Exception as err:
                 _LOG.debug("vrf %s poll failed for %s: %s", kind, did, type(err).__name__)
-                tracker.record_failure(did, core_interval, time.monotonic())
+                if (
+                    not getattr(self, "_stopped", False)
+                    and did not in (getattr(self, "excluded", ()) or ())
+                    and tracker.generation(did) == gen
+                ):
+                    tracker.record_failure(did, core_interval, time.monotonic())
                 return 0
             finally:
                 inflight.discard(did)
 
-            if res is None:
-                tracker.record_read(did, pairs, time.monotonic())
-                return 1
-            ok_pvs = [
-                pv
-                for pv in res
-                if getattr(pv, "code", -1) == 0 and getattr(pv, "key", None) is not None
-            ]
-            if not ok_pvs:
-                tracker.record_failure(did, core_interval, time.monotonic())
+            if (
+                getattr(self, "_stopped", False)
+                or did in (getattr(self, "excluded", ()) or ())
+                or tracker.generation(did) != gen
+            ):
                 return 0
-            ok_values = {
-                (pv.key.siid, pv.key.piid): getattr(pv, "value", None) for pv in ok_pvs
-            }
-            tracker.record_read(did, ok_values.keys(), time.monotonic())
+
+            now_done = time.monotonic()
+            if res is None:
+                tracker.record_read(did, pairs, now_done)
+                return 1
+            ok_values: dict[tuple[int, int], Any] = {}
+            err_by_pair: dict[tuple[int, int], int | None] = {}
+            for pv in res:
+                k = getattr(pv, "key", None)
+                if k is None:
+                    continue
+                pair = (k.siid, k.piid)
+                code = getattr(pv, "code", -1)
+                if code == 0:
+                    ok_values[pair] = getattr(pv, "value", None)
+                else:
+                    err_by_pair[pair] = code if isinstance(code, int) else None
+            if not ok_values:
+                tracker.record_failure(did, core_interval, now_done)
+                unsupported = {p: c for p, c in err_by_pair.items() if c == -4004}
+                if unsupported:
+                    tracker.record_prop_failures(did, unsupported, base_intervals, now_done)
+                return 0
+            tracker.record_read(did, ok_values.keys(), now_done)
             tracker.clear_unconfirmed_matching(did, ok_values)
+            failed = {p: err_by_pair.get(p) for p in pairs if p not in ok_values}
+            if failed:
+                tracker.record_prop_failures(did, failed, base_intervals, now_done)
             return 1
 
         async def _run_parent(
-            jobs: list[tuple[str, Any, tuple[tuple[int, int], ...], float, str]]
+            jobs: list[
+                tuple[str, Any, tuple[tuple[int, int], ...], float, dict[tuple[int, int], float], str]
+            ]
         ) -> int:
             ok = 0
             async with sem:
-                for did, local_tr, pairs, core_interval, kind in jobs:
-                    ok += await _run_one(did, local_tr, pairs, core_interval, kind)
+                for did, local_tr, pairs, core_interval, base_intervals, kind in jobs:
+                    ok += await _run_one(did, local_tr, pairs, core_interval, base_intervals, kind)
             return ok
 
         counts = await asyncio.gather(*(_run_parent(jobs) for jobs in by_parent.values()))
@@ -2509,8 +2671,12 @@ class UniHomeRuntime:
     async def async_poll_fast_vrf_once(self) -> int:
         if getattr(self, "_stopped", False):
             return 0
-        _, _, _, local_transports, router, *_ = self._poll_transport_context()
-        targets = self._vrf_collect_targets(local_transports, router)
+        _, _, _, local_transports, router, *_, poll_only_if_no_local = self._poll_transport_context()
+        if poll_only_if_no_local:
+            return 0
+        targets = self._vrf_collect_targets(
+            local_transports, router, poll_only_if_no_local=False
+        )
         if not targets:
             return 0
         return await self._run_vrf_targets(targets)
@@ -2524,9 +2690,7 @@ class UniHomeRuntime:
                     h.cancel()
                 handles.clear()
             if tasks:
-                cur = None
-                with contextlib.suppress(RuntimeError):
-                    cur = asyncio.current_task()
+                cur = self._current_asyncio_task()
                 for t in list(tasks.values()):
                     if t is not cur and not t.done():
                         t.cancel()
@@ -2538,9 +2702,7 @@ class UniHomeRuntime:
                 h.cancel()
         if tasks:
             t = tasks.pop(did, None)
-            cur = None
-            with contextlib.suppress(RuntimeError):
-                cur = asyncio.current_task()
+            cur = self._current_asyncio_task()
             if t is not None and t is not cur and not t.done():
                 t.cancel()
 
@@ -2633,6 +2795,8 @@ class UniHomeRuntime:
                 return
             read_pairs = tuple(dict.fromkeys((*core_pairs, *pending_keys)))[:10]
             read_started_at = time.monotonic()
+            gen = tracker.generation(did)
+            read_versions = tracker.confirm_versions(did, token)
             from unihome.core.types import PropKey
 
             uw_map = getattr(self.hub, "_unconfirmed_writes", None)
@@ -2655,6 +2819,12 @@ class UniHomeRuntime:
             finally:
                 inflight.discard(did)
 
+            if (
+                getattr(self, "_stopped", False)
+                or did in (getattr(self, "excluded", ()) or ())
+                or tracker.generation(did) != gen
+            ):
+                return
             if res is not None:
                 ok_values = {
                     (pv.key.siid, pv.key.piid): getattr(pv, "value", None)
@@ -2663,7 +2833,9 @@ class UniHomeRuntime:
                 }
                 if ok_values:
                     tracker.record_read(did, ok_values.keys(), time.monotonic())
-            active, completed = tracker.reconcile_confirm(did, token, ok_values, read_started_at)
+            active, completed = tracker.reconcile_confirm(
+                did, token, ok_values, read_started_at, read_versions=read_versions
+            )
             if not completed and saved_uw and isinstance(uw_map, dict):
                 for pk, entry_val in saved_uw.items():
                     if (pk.siid, pk.piid) in tracker.confirm_keys(did, token) and pk not in uw_map:
@@ -2893,6 +3065,7 @@ class UniHomeRuntime:
                 continue      # transport-wide push covers every prop of the device
             if (
                 poll_interval > 0
+                and not poll_only_if_no_local
                 and _vrf_poll.is_pilot_vrf(did, info)
                 and callable(hub_spec_for)
                 and hub_spec_for(did) is not None
@@ -3128,7 +3301,12 @@ class UniHomeRuntime:
                 catchup_jobs.append((did, need_keys))
 
         vrf_targets = (
-            self._vrf_collect_targets(local_transports, router, only_dids=vrf_pilot_dids)
+            self._vrf_collect_targets(
+                local_transports,
+                router,
+                only_dids=vrf_pilot_dids,
+                poll_only_if_no_local=poll_only_if_no_local,
+            )
             if vrf_pilot_dids
             else []
         )
@@ -3457,6 +3635,7 @@ class UniHomeRuntime:
                 _LOG.debug("poll task raised during stop", exc_info=True)
         self._cancel_auto_trim_handle()
         self._cancel_vrf_confirm_timers()
+        self._cancel_vrf_read_tasks()
         vrf_inflight = getattr(self, "_vrf_inflight", None)
         if vrf_inflight is not None:
             vrf_inflight.clear()
@@ -5203,6 +5382,7 @@ class UniHomeRuntime:
         """Remove the HA device and entities of an excluded device. The hub keeps it."""
         from homeassistant.helpers import device_registry as dr
 
+        self._drop_vrf_device(did)
         n = 0
         for ent in self.manager.forget(did):
             n += 1

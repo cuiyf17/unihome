@@ -271,6 +271,8 @@ class ReadScheduler:
         self._urgent_q: collections.deque[str] = collections.deque()
         self._stagger_q: collections.deque[str] = collections.deque()
         self._queued_ready: set[str] = set()
+        self._ready_gen: dict[str, int] = {}
+        self._did_gen: dict[str, int] = {}
         self._workers: set[asyncio.Task[None]] = set()
         self._cancelling_workers: set[asyncio.Task[None]] = set()
         self._stopped = False
@@ -278,6 +280,21 @@ class ReadScheduler:
         self.reads = 0
         self.skipped = 0
         self._sem = asyncio.Semaphore(READ_CONCURRENCY)
+
+    def _bump_gen(self, did: str) -> None:
+        if did not in self._did_gen and len(self._did_gen) >= _MAX_TRACKED_DIDS:
+            self._did_gen.pop(next(iter(self._did_gen)), None)
+        self._did_gen[did] = self._did_gen.get(did, 0) + 1
+
+    def _remove_from_ready(self, did: str) -> None:
+        self._queued_ready.discard(did)
+        self._ready_gen.pop(did, None)
+        for q in (self._urgent_q, self._stagger_q):
+            while True:
+                try:
+                    q.remove(did)
+                except ValueError:
+                    break
 
     def forget(self, did: str) -> None:
         """Drop per-DID read and push-gap state when a device is excluded or removed."""
@@ -288,6 +305,12 @@ class ReadScheduler:
         self._pending_boot.discard(did)
         self._deadlines.pop(did, None)
         self.boot_read.pop(did, None)
+        self._remove_from_ready(did)
+        self._bump_gen(did)
+        if not self._deadlines and self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+            self._armed_due = None
 
     # -- input
 
@@ -421,12 +444,14 @@ class ReadScheduler:
     def _enqueue_due(self, items: list[tuple[str, int]]) -> None:
         for did, prio in items:
             if did in self._queued_ready:
+                self._ready_gen[did] = self._did_gen.get(did, 0)
                 if prio == 0:
                     with contextlib.suppress(ValueError):
                         self._stagger_q.remove(did)
                         self._urgent_q.append(did)
                 continue
             self._queued_ready.add(did)
+            self._ready_gen[did] = self._did_gen.get(did, 0)
             (self._urgent_q if prio == 0 else self._stagger_q).append(did)
 
     def _ensure_workers(self) -> None:
@@ -445,7 +470,13 @@ class ReadScheduler:
         while (ignore_stopped or not self._stopped) and (self._urgent_q or self._stagger_q):
             did = self._urgent_q.popleft() if self._urgent_q else self._stagger_q.popleft()
             self._queued_ready.discard(did)
-            await self._read(did)
+            gen = self._ready_gen.pop(did, self._did_gen.get(did, 0))
+            if (
+                self._did_gen.get(did, 0) != gen
+                or did in (getattr(self.rt, "excluded", ()) or ())
+            ):
+                continue
+            await self._read(did, gen=gen, ignore_stopped=ignore_stopped)
 
     def _fire(self) -> None:
         self._handle = None
@@ -540,8 +571,16 @@ class ReadScheduler:
             todo.append((did, prio))
         return todo
 
-    async def _read(self, did: str) -> None:
+    async def _read(
+        self, did: str, *, gen: int | None = None, ignore_stopped: bool = False
+    ) -> None:
         async with self._sem:
+            if (
+                (not ignore_stopped and self._stopped)
+                or (gen is not None and self._did_gen.get(did, 0) != gen)
+                or did in (getattr(self.rt, "excluded", ()) or ())
+            ):
+                return
             self.reads += 1
             try:
                 await self.rt.hub.refresh(did)
@@ -593,6 +632,10 @@ class ReadScheduler:
         self._deadlines.clear()
         self._urgent_q.clear()
         self._stagger_q.clear()
+        self._queued_ready.clear()
+        self._ready_gen.clear()
+        for did in list(self._did_gen):
+            self._did_gen[did] += 1
         self._queued_ready.clear()
         self._armed_due = None
         if self._handle is not None:

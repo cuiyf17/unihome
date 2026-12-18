@@ -13,8 +13,12 @@ FAST_VRF_CORE_INTERVAL_S = 11.0
 FAST_VRF_CORE_MAX_KEYS = 4
 FAST_VRF_SLOW_MIN_INTERVAL_S = 51.0
 FAST_VRF_BACKOFF_MAX_S = 300.0
+FAST_VRF_UNSUPPORTED_COOLDOWN_S = 300.0
+FAST_VRF_UNSUPPORTED_MAX_S = 3600.0
+_PROP_ERR_UNSUPPORTED = -4004
 FAST_VRF_CONFIRM_DELAYS_S = (3.0, 8.0)
 MAX_VRF_DIDS = 256
+_MAX_GEN_DIDS = MAX_VRF_DIDS * 4
 _MAX_PROP_ENTRIES = MAX_VRF_DIDS * 16
 
 
@@ -116,8 +120,10 @@ class VrfPilotTracker:
 
     __slots__ = (
         "_backoff",
+        "_did_gen",
         "_pending_confirm",
         "_phase_ready_at",
+        "_prop_backoff",
         "_props",
         "_seq",
         "_skips",
@@ -128,6 +134,8 @@ class VrfPilotTracker:
     def __init__(self) -> None:
         self._props: dict[tuple[str, int, int], list[float]] = {}
         self._backoff: dict[str, tuple[int, float]] = {}
+        self._prop_backoff: dict[tuple[str, int, int], tuple[int, float, int | None]] = {}
+        self._did_gen: dict[str, int] = {}
         self._phase_ready_at: dict[str, float] = {}
         self._pending_confirm: dict[str, dict[str, Any]] = {}
         self._unconfirmed: dict[str, dict[tuple[int, int], Any]] = {}
@@ -149,10 +157,31 @@ class VrfPilotTracker:
     def clear(self) -> None:
         self._props.clear()
         self._backoff.clear()
+        self._prop_backoff.clear()
         self._phase_ready_at.clear()
         self._pending_confirm.clear()
         self._unconfirmed.clear()
         self._skips.clear()
+        for did in list(self._did_gen):
+            self._did_gen[did] += 1
+
+    def generation(self, did: str) -> int:
+        """Return the current lifecycle generation counter for *did*."""
+        return self._did_gen.get(did, 0)
+
+    def forget(self, did: str) -> None:
+        """Drop all tracked VRF state for *did* and advance its generation counter."""
+        for k in [k for k in self._props if k[0] == did]:
+            self._props.pop(k, None)
+        for k in [k for k in self._prop_backoff if k[0] == did]:
+            self._prop_backoff.pop(k, None)
+        self._backoff.pop(did, None)
+        self._phase_ready_at.pop(did, None)
+        self._pending_confirm.pop(did, None)
+        self._unconfirmed.pop(did, None)
+        if did not in self._did_gen and len(self._did_gen) >= _MAX_GEN_DIDS:
+            self._did_gen.pop(next(iter(self._did_gen)), None)
+        self._did_gen[did] = self._did_gen.get(did, 0) + 1
 
     def note_skip(self, reason: str) -> None:
         self._skips[reason] = self._skips.get(reason, 0) + 1
@@ -169,6 +198,19 @@ class VrfPilotTracker:
         if len(self._props) > _MAX_PROP_ENTRIES:
             for k in [k for k in self._props if k[0] not in active_dids]:
                 self._props.pop(k, None)
+        if len(self._prop_backoff) > _MAX_PROP_ENTRIES:
+            for k in [k for k in self._prop_backoff if k[0] not in active_dids]:
+                self._prop_backoff.pop(k, None)
+        if len(self._backoff) > MAX_VRF_DIDS:
+            for d in [d for d in self._backoff if d not in active_dids]:
+                self._backoff.pop(d, None)
+        if len(self._unconfirmed) > MAX_VRF_DIDS:
+            for d in [d for d in self._unconfirmed if d not in active_dids]:
+                self._unconfirmed.pop(d, None)
+
+    def _prop_retry_at(self, did: str, pair: tuple[int, int]) -> float:
+        bo = self._prop_backoff.get((did, pair[0], pair[1]))
+        return bo[1] if bo is not None else 0.0
 
     def ensure_stagger(
         self, groups_by_parent: Mapping[str, list[str]], core_interval: float, now: float
@@ -184,6 +226,8 @@ class VrfPilotTracker:
                     self._phase_ready_at[did] = now + offset
 
     def _is_due(self, did: str, pair: tuple[int, int], interval: float, now: float) -> bool:
+        if now < self._prop_retry_at(did, pair):
+            return False
         fresh = self._fresh_at(did, pair)
         return fresh < 0.0 or (now - fresh) >= interval
 
@@ -204,19 +248,24 @@ class VrfPilotTracker:
         if ready_at is not None and now < ready_at:
             self.note_skip("stagger")
             return ((), None)
-        core_due = bool(core_pairs) and any(
-            self._is_due(did, pair, core_interval, now) for pair in core_pairs
+        ready_core = tuple(p for p in core_pairs if now >= self._prop_retry_at(did, p))
+        ready_slow = tuple(p for p in slow_pairs if now >= self._prop_retry_at(did, p))
+        core_due = bool(ready_core) and any(
+            self._is_due(did, pair, core_interval, now) for pair in ready_core
         )
-        slow_due = bool(slow_pairs) and any(
-            self._is_due(did, pair, slow_interval, now) for pair in slow_pairs
+        slow_due = bool(ready_slow) and any(
+            self._is_due(did, pair, slow_interval, now) for pair in ready_slow
         )
         if core_due and slow_due:
-            return (core_pairs + slow_pairs, "merged")
+            return (ready_core + ready_slow, "merged")
         if core_due:
-            return (core_pairs, "core")
+            return (ready_core, "core")
         if slow_due:
-            return (slow_pairs, "slow")
-        self.note_skip("not_due")
+            return (ready_slow, "slow")
+        if (core_pairs or slow_pairs) and not ready_core and not ready_slow:
+            self.note_skip("prop_backoff")
+        else:
+            self.note_skip("not_due")
         return ((), None)
 
     def next_delay(
@@ -238,6 +287,10 @@ class VrfPilotTracker:
                 continue
             for pairs, interval in ((core_pairs, core_interval), (slow_pairs, slow_interval)):
                 for pair in pairs:
+                    retry_at = self._prop_retry_at(did, pair)
+                    if retry_at > now:
+                        soonest = min(soonest, retry_at - now)
+                        continue
                     fresh = self._fresh_at(did, pair)
                     if fresh < 0.0:
                         return 0.5
@@ -255,6 +308,7 @@ class VrfPilotTracker:
     def record_read(self, did: str, ok_pairs: Iterable[tuple[int, int]], now: float) -> None:
         self._backoff.pop(did, None)
         for siid, piid in ok_pairs:
+            self._prop_backoff.pop((did, siid, piid), None)
             entry = self._props.get((did, siid, piid))
             if entry is None:
                 if len(self._props) < _MAX_PROP_ENTRIES:
@@ -262,6 +316,37 @@ class VrfPilotTracker:
             else:
                 entry[0] = now
         self._stats["read_ok"] += 1
+
+    def record_prop_failures(
+        self,
+        did: str,
+        failed: Mapping[tuple[int, int], int | None],
+        base_intervals: Mapping[tuple[int, int], float] | float,
+        now: float,
+    ) -> None:
+        """Apply bounded per-property cooldowns for failed, missing, or -4004 keys."""
+        for (siid, piid), code in failed.items():
+            key = (did, siid, piid)
+            prev = self._prop_backoff.get(key)
+            fails = (prev[0] if prev is not None else 0) + 1
+            if code == _PROP_ERR_UNSUPPORTED:
+                delay = min(
+                    FAST_VRF_UNSUPPORTED_MAX_S,
+                    FAST_VRF_UNSUPPORTED_COOLDOWN_S * (2 ** min(fails - 1, 4)),
+                )
+            else:
+                base = (
+                    float(base_intervals.get((siid, piid), FAST_VRF_CORE_INTERVAL_S))
+                    if isinstance(base_intervals, Mapping)
+                    else float(base_intervals)
+                )
+                delay = min(
+                    FAST_VRF_BACKOFF_MAX_S,
+                    max(FAST_VRF_CORE_INTERVAL_S, base) * (2 ** min(fails - 1, 5)),
+                )
+            if key not in self._prop_backoff and len(self._prop_backoff) >= _MAX_PROP_ENTRIES:
+                self._prop_backoff.pop(next(iter(self._prop_backoff)), None)
+            self._prop_backoff[key] = (fails, now + delay, code)
 
     def record_failure(self, did: str, core_interval: float, now: float) -> None:
         prev = self._backoff.get(did)
@@ -280,6 +365,7 @@ class VrfPilotTracker:
         core_pairs: tuple[tuple[int, int], ...] = (),
     ) -> bool:
         key = (did, pair[0], pair[1])
+        self._prop_backoff.pop(key, None)
         entry = self._props.get(key)
         if entry is None:
             if len(self._props) < _MAX_PROP_ENTRIES:
@@ -297,7 +383,8 @@ class VrfPilotTracker:
         if pending is None:
             return False
         expected = pending["expected"]
-        if pair in expected and values_match(value, expected[pair]):
+        meta = expected.get(pair)
+        if meta is not None and now >= meta[1] and values_match(value, meta[0]):
             expected.pop(pair, None)
             if not expected:
                 self._pending_confirm.pop(did, None)
@@ -318,14 +405,19 @@ class VrfPilotTracker:
     def begin_confirm(
         self, did: str, values: Mapping[tuple[int, int], Any], now: float
     ) -> int:
-        if did in self._pending_confirm:
+        prev = self._pending_confirm.get(did)
+        if prev is not None:
             self._stats["confirm_cancelled"] += 1
+            expected: dict[tuple[int, int], tuple[Any, float, int]] = dict(prev["expected"])
+        else:
+            expected = {}
         self._seq += 1
         token = self._seq
+        for pair, val in values.items():
+            expected[pair] = (val, now, token)
         self._pending_confirm[did] = {
             "token": token,
-            "written_at": now,
-            "expected": dict(values),
+            "expected": expected,
         }
         unconf = self._unconfirmed.get(did)
         if unconf is not None:
@@ -342,22 +434,36 @@ class VrfPilotTracker:
             return ()
         return tuple(pending["expected"].keys())
 
+    def confirm_versions(self, did: str, token: int) -> dict[tuple[int, int], int]:
+        """Return per-key write sequence tokens for the active confirmation batch."""
+        pending = self._pending_confirm.get(did)
+        if pending is None or pending["token"] != token:
+            return {}
+        return {pair: meta[2] for pair, meta in pending["expected"].items()}
+
     def reconcile_confirm(
         self,
         did: str,
         token: int,
         ok_values: Mapping[tuple[int, int], Any],
         read_started_at: float,
+        read_versions: Mapping[tuple[int, int], int] | None = None,
     ) -> tuple[bool, bool]:
         """Return *(active, completed)* after comparing readback values against pending writes."""
         pending = self._pending_confirm.get(did)
         if pending is None or pending["token"] != token:
             return (False, False)
-        if read_started_at < pending["written_at"]:
-            return (True, False)
         expected = pending["expected"]
         for pair, val in ok_values.items():
-            if pair in expected and values_match(val, expected[pair]):
+            meta = expected.get(pair)
+            if meta is None:
+                continue
+            exp_val, written_at, key_seq = meta
+            if read_started_at < written_at:
+                continue
+            if read_versions is not None and read_versions.get(pair) != key_seq:
+                continue
+            if values_match(val, exp_val):
                 expected.pop(pair, None)
         if not expected:
             self._pending_confirm.pop(did, None)
@@ -372,11 +478,11 @@ class VrfPilotTracker:
         if pending is None or pending["token"] != token:
             return None
         self._pending_confirm.pop(did, None)
-        leftover = dict(pending["expected"])
+        leftover = {pair: meta[0] for pair, meta in pending["expected"].items()}
         if not leftover:
             return None
         if did in self._unconfirmed or len(self._unconfirmed) < MAX_VRF_DIDS:
-            self._unconfirmed[did] = leftover
+            self._unconfirmed.setdefault(did, {}).update(leftover)
         self._stats["confirm_unconfirmed"] += 1
         return leftover
 
@@ -416,5 +522,6 @@ class VrfPilotTracker:
                 for did, vals in sorted(self._unconfirmed.items())[:32]
             },
             "backoff_dids": backoff_dids,
+            "prop_backoff_count": len(self._prop_backoff),
             "props": props_summary,
         }

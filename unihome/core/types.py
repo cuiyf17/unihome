@@ -48,6 +48,9 @@ class PropKey(NamedTuple):
     piid: int
 
 
+CLIENT_FILLED_ORIGIN = "client_filled"
+
+
 @dataclass(slots=True)
 class PropValue:
     key: PropKey

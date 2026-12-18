@@ -579,3 +579,128 @@ async def test_poll_loop_uses_vrf_slices_without_breaking_ordinary_devices(
     )
     assert await rt_norm.async_poll_once() == 0
     assert refreshed == []
+
+
+async def test_ktp_five_units_partial_error_offline_reinclude_and_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Extended VRF regression coverage: 5-unit partial error, offline recovery, re-include race, bounds, and Hub echo."""
+    now = [50_000.0]
+    monkeypatch.setattr(rt_mod, "time", _MonoClock(now))
+    spec = _ktp_spec()
+    dids = [f"proxy.{PARENT_DID}.0000{i}" for i in range(1, 6)]
+    bus = EventBus()
+    reachable = True
+    lan = MiioLanTransport(bus, subscribe=True, client_id=102)
+    lan.health.connected = True
+    lan._udp = Mock()
+    lan._mark = Mock()
+    lan._send = Mock()
+    lan.can_reach = lambda d: reachable and d in dids  # type: ignore[method-assign]
+    infos = {d: DeviceInfo(did=d, model=KTP_MODEL, urn=str(spec.urn), protocol="subdevice") for d in dids}
+    router = TransportRouter([lan], bus)
+    hub = Hub(bus, router, validate=False)
+    hub._on_devices((K.MIIO_LAN, list(infos.values())))
+    for d in dids:
+        hub.set_spec(d, spec)
+
+    rt, _ = _stub_runtime([lan], {d: [K.MIIO_LAN] for d in dids}, poll_interval=60)
+    rt.hub = hub
+    rt.stack.router = router
+    rt._poll_backoff = {}
+    rt._stopped = False
+
+    bad_did = dids[0]
+    inflight = 0
+    max_inflight = 0
+    per_did_calls: dict[str, int] = dict.fromkeys(dids, 0)
+
+    async def read_props(keys):
+        nonlocal inflight, max_inflight
+        inflight += 1
+        max_inflight = max(max_inflight, inflight)
+        await asyncio.sleep(0)
+        d0 = keys[0].did
+        per_did_calls[d0] += 1
+        inflight -= 1
+        return [
+            PropValue(k, 1, code=(-4004 if d0 == bad_did and (k.siid, k.piid) == (4, 2) else 0), source=K.MIIO_LAN, ts=now[0])
+            for k in keys
+        ]
+
+    lan.get_props = read_props  # type: ignore[method-assign]
+
+    for step in (0.0, 2.2, 4.4, 6.6, 8.8):
+        now[0] = 50_000.0 + step
+        await rt.async_poll_fast_vrf_once()
+        assert rt._next_fast_vrf_delay() >= 2.1
+
+    assert max_inflight == 1
+    assert all(per_did_calls[d] == 1 for d in dids)
+
+    # Gateway goes offline then recovers cleanly.
+    reachable = False
+    now[0] += 11.0
+    assert await rt.async_poll_fast_vrf_once() == 0
+    reachable = True
+    assert await rt.async_poll_fast_vrf_once() >= 1
+
+    # Exclude + immediate re-include while a VRF read is in flight cancels and/or discards stale responses.
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_read(keys):
+        started.set()
+        await release.wait()
+        return [PropValue(k, 23.0, code=0, source=K.MIIO_LAN, ts=now[0]) for k in keys]
+
+    lan.get_props = delayed_read  # type: ignore[method-assign]
+    hub.forget_device(bad_did, keep_device=True)
+    task = asyncio.create_task(rt._vrf_read_local(bad_did, lan, ((2, 4),)))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    rt.excluded.add(bad_did)
+    rt._drop_vrf_device(bad_did)
+    rt.excluded.discard(bad_did)
+    release.set()
+    await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    assert hub.cached(PropKey(bad_did, 2, 4)) is None
+
+    async def generation_raced_read(keys):
+        rt._vrf_tracker().forget(bad_did)
+        return [PropValue(k, 23.5, code=0, source=K.MIIO_LAN, ts=now[0]) for k in keys]
+
+    lan.get_props = generation_raced_read  # type: ignore[method-assign]
+    assert await rt._vrf_read_local(bad_did, lan, ((2, 4),)) == []
+    assert hub.cached(PropKey(bad_did, 2, 4)) is None
+
+    # Tracker bounds remain capped under repeated partial failures and clean stop leaves no timers.
+    tracker = rt._vrf_tracker()
+    for i in range(vrf_poll.MAX_VRF_DIDS * 5):
+        fd = f"proxy.900.{i:05d}"
+        tracker.record_prop_failures(fd, {(4, 2): -4004, (3, 2): -4004}, 11.0, now[0] + i)
+        tracker.forget(fd)
+    assert len(tracker._prop_backoff) <= vrf_poll._MAX_PROP_ENTRIES
+    assert len(tracker._props) <= vrf_poll._MAX_PROP_ENTRIES
+    assert len(tracker._did_gen) <= vrf_poll._MAX_GEN_DIDS
+
+    # reconcile_confirm rejects stale reads before write or mismatched version token.
+    tok1 = tracker.begin_confirm(bad_did, {(2, 1): True, (2, 2): 1}, now[0])
+    v1 = tracker.confirm_versions(bad_did, tok1)
+    assert tracker.reconcile_confirm(bad_did, tok1, {(2, 1): True}, now[0] - 1.0, read_versions=v1) == (True, False)
+    tok2 = tracker.begin_confirm(bad_did, {(2, 4): 24.0}, now[0] + 1.0)
+    assert tracker.reconcile_confirm(bad_did, tok2, {(2, 4): 24.0}, now[0] + 1.5, read_versions=v1) == (True, False)
+    tracker.clear()
+    rt._cancel_vrf_confirm_timers()
+    assert not getattr(rt, "_vrf_confirm_handles", None)
+
+    # Distinct echoed transport write (code=0, value=24) overrides cache vs client-filled (value=None).
+    key = PropKey(bad_did, 2, 4)
+
+    async def echoed_write(vals):
+        hub._on_prop(PropValue(key, 25, code=0, source=lan.kind))
+        return [PropValue(key, 24, code=0, source=lan.kind)]
+
+    lan.set_props = echoed_write  # type: ignore[method-assign]
+    await hub.set_props(bad_did, {(2, 4): 24})
+    assert hub.cached(key).value == 24

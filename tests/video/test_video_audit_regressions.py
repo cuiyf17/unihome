@@ -745,3 +745,48 @@ def test_discover_local_video_candidates_handles_three_tuple_identifiers_and_con
 
     cands = discover_local_video_candidates(hass, {}, None)
     assert any(c.get("host") == "192.168.1.77" and c.get("mac") == "00:11:22:33:44:55" for c in cands)
+
+
+async def test_xm_qr_start_handles_three_tuple_identifiers_and_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clicking Xiaomi QR login (`xm_qr_start`) must not fail on 3-tuple device_registry entries."""
+    from homeassistant.helpers import device_registry as dr
+
+    hk_dev = SimpleNamespace(
+        id="hk_bridge_1",
+        config_entries={"entry_hk"},
+        identifiers={("homekit", "entry_hk", "homekit.bridge")},
+        connections={("mac", "aa:bb:cc:dd:ee:ff", "extra_field")},
+        name="HASS Bridge:21064",
+        name_by_user=None,
+        model=None,
+        area_id=None,
+        configuration_url=None,
+    )
+    monkeypatch.setattr(dr, "async_get", lambda _hass: SimpleNamespace(devices={"hk_bridge_1": hk_dev}))
+    opts: dict[str, Any] = {
+        "cloud_region": "cn",
+        "video": {"enabled": True, "sources": {}, "lock_cameras": {}},
+    }
+    rt = SimpleNamespace(options=opts, option=lambda k, d=None: opts.get(k, d), excluded=set())
+    hass = SimpleNamespace(
+        data={},
+        states=SimpleNamespace(async_all=lambda domain=None: []),
+        config_entries=SimpleNamespace(async_entries=lambda: []),
+        async_create_task=lambda c: asyncio.create_task(c),
+        async_add_executor_job=lambda fn, *a: asyncio.to_thread(fn, *a),
+    )
+    mgr = VideoManager(hass, SimpleNamespace(options=opts, entry_id="e1"), rt, token_store=MemoryTokenStore())
+    monkeypatch.setattr(
+        mgr.xiaomi,
+        "async_qr_start",
+        AsyncMock(return_value={"status": "qr", "login_id": "lid-1", "qr_url": "https://account.xiaomi.com/qr"}),
+    )
+    monkeypatch.setattr(mgr.xiaomi, "async_status", AsyncMock(return_value={"logged_in": False}))
+    monkeypatch.setattr(mgr.archive, "async_status", AsyncMock(return_value={"enabled": False}))
+
+    res = await mgr.async_handle_ws_action("xm_qr_start", {})
+    assert res["status"] == "qr"
+    assert res["login_id"] == "lid-1"
+    assert "video" in res and isinstance(res["video"]["sources"], list)

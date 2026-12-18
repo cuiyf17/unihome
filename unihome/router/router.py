@@ -72,7 +72,15 @@ from typing import Any, TypeVar
 from unihome.core.bus import AVAILABILITY, EVENT, PROP, EventBus
 from unihome.core.codes import ACTION_AMBIGUOUS_CODES, ACTION_UNSUPPORTED_CODES, UNSUPPORTED_CODES
 from unihome.core.native import get_native_core
-from unihome.core.types import ActionCall, Event, PropKey, PropValue, TransportKind, is_write_ok
+from unihome.core.types import (
+    CLIENT_FILLED_ORIGIN,
+    ActionCall,
+    Event,
+    PropKey,
+    PropValue,
+    TransportKind,
+    is_write_ok,
+)
 from unihome.net.engine import finish_cleanup
 from unihome.transports.base import (
     DEVICE_OFFLINE_CODES, AmbiguousTransportError, DeviceOffline, NotSupported, Transport, TransportError,
@@ -2985,7 +2993,13 @@ class TransportRouter:
                 for v in send:
                     rec = self._confirmed.get(v.key)
                     if rec is not None and (now - rec[1]) <= win and _same_val(rec[0], v.value):
-                        by_key[v.key] = PropValue(key=v.key, value=v.value, code=0, source=rec[2])
+                        by_key[v.key] = PropValue(
+                            key=v.key,
+                            value=v.value,
+                            code=0,
+                            source=rec[2],
+                            origin=CLIENT_FILLED_ORIGIN,
+                        )
                     else:
                         remaining.append(v)
                 to_send = remaining
@@ -3031,20 +3045,33 @@ class TransportRouter:
                 out = []
                 for v in vals:
                     r = by_key.get(v.key)
-                    val = (
-                        r.value
-                        if (
-                            r is not None
-                            and r.code == 0
-                            and r.value is not None
-                            and v.key in merged
-                            and _same_val(merged[v.key].value, v.value)
-                        )
-                        else v.value
+                    has_echo = (
+                        r is not None
+                        and r.code == 0
+                        and r.value is not None
+                        and r.origin != CLIENT_FILLED_ORIGIN
+                        and v.key in merged
+                        and _same_val(merged[v.key].value, v.value)
                     )
-                    out.append(PropValue(key=v.key, value=val,
-                                         code=r.code if r is not None else ROUTER_ERROR,
-                                         source=r.source if r is not None else None))
+                    val = r.value if has_echo and r is not None else v.value
+                    origin = (
+                        r.origin
+                        if has_echo and r is not None
+                        else (
+                            CLIENT_FILLED_ORIGIN
+                            if r is not None and r.code == 0
+                            else (r.origin if r is not None else None)
+                        )
+                    )
+                    out.append(
+                        PropValue(
+                            key=v.key,
+                            value=val,
+                            code=r.code if r is not None else ROUTER_ERROR,
+                            source=r.source if r is not None else None,
+                            origin=origin,
+                        )
+                    )
                 f.set_result(out)
         except BaseException as e:
             waiters_all = b.items if not b.extra_waiters else (*b.items, *b.extra_waiters)
@@ -3205,6 +3232,7 @@ class TransportRouter:
                     value=pv.value if pv.value is not None else v.value,
                     code=pv.code,
                     source=pv.source or t.kind,
+                    origin=CLIENT_FILLED_ORIGIN if pv.value is None else pv.origin,
                 )
                 landed[v.key] = norm
                 landed_batches.append((t, [v], [norm]))
@@ -3217,8 +3245,13 @@ class TransportRouter:
             for v in batch:
                 pv = by_k.get(v.key)
                 if pv is not None and is_write_ok(pv.code):
-                    norm = PropValue(key=v.key, value=pv.value if pv.value is not None else v.value,
-                                     code=pv.code, source=pv.source or t.kind)
+                    norm = PropValue(
+                        key=v.key,
+                        value=pv.value if pv.value is not None else v.value,
+                        code=pv.code,
+                        source=pv.source or t.kind,
+                        origin=CLIENT_FILLED_ORIGIN if pv.value is None else pv.origin,
+                    )
                     landed[v.key] = norm
                     t_send.append(v)
                     t_res.append(norm)
