@@ -7,6 +7,15 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.12] - 2026-12-19
+
+### Fixed
+
+- **VRF Pilot Polling, Scheduler & Cancellation (`55cc766`, `a0ef851`)**: Added per-property backoff (`-4004` `300s..3600s`, exponential for other errors), generation-tracked `forget(did)` cancellation, and per-key monotonic write-confirm merge in `VrfPilotTracker`; independent monotonic deadlines (`full_due`/`occ_due`/`vrf_due`) and `poll_only_if_no_local` filtering in `runtime.py`; isolated per-device VRF read child tasks with 15 s timeout preserving outer unload cancellation; and `ReadScheduler.forget()` queue purging + generation checks in `core/supervisor.py`.
+- **Cloud MQTT SUBACK Restore & Unwatch Cleanup (`55cc766`)**: Populated `MqttClient.last_restore_results` across reconnects/failed restores, tracked `_confirmed_topics`, `_refused_retry_at` (`60s`), and bounded `_unwatched_dids` (`4096`) in `CloudMqttTransport`, released partial-watch topics cleanly on `unwatch`/`set_excluded`, invalidated `PropDiffCache` / native prop diff state, and blocked in-flight messages for unwatched DIDs without breaking parent→child forwarding.
+- **Client-Filled Write ACK Origin & Race/Persistence Hardening (`55cc766`, `a0ef851`)**: Tagged client-filled write ACKs with `CLIENT_FILLED_ORIGIN` across `router.py`, `miio_lan/transport.py`, and `cloud/api.py` so `Hub.set_props` preserves concurrent mid-write pushes (`cur.ts >= t0`); added `expected_version` / `_STALE_SNAPSHOT` guards in `core/cloud.py`; raised ESPHome Mesh metadata cap to 4 MiB with fail-closed corrupt/oversize write protection (`state.py`) and cleared `_heard_dids`/`_heard_prop_dids` on `stop()`; waited for all dispatched light-group branches before clearing `_group_cmd_inflight` (`core/light_groups.py`); verified post-save signature retry in `core/mesh_self_heal.py`; preserved `_account_data_changed` across failed saves in `ecosystems/sgcc_hub.py`; staged `IrCodeStore` mutations with `copy.deepcopy` until `async_save` succeeds (`remote.py`); and scoped video archive `_seen`/`_deleted_fids` by `(sanitize_did(did), fid)` with on-disk presence checks, pending follow-up syncs, and pruned `_last_clip_by_did` refresh (`video/archive.py`).
+- **3-Tuple Device Registry & Test Hygiene**: Added `xm_qr_start` 3-tuple `identifiers`/`connections` regression test (`tests/video/test_video_audit_regressions.py`), wrapped the 6 remaining CLI-only unpack sites in `unihome/cli/migrate_match.py` and `unihome/cli/migrate_model.py` with `str_pairs` (with regression test), and warmed up the lazy `SmartCoreIoHub` Tokio runtime once before `cancel_sweep` in `tests/events1/test_cloud_lifecycle.py` to avoid one-time cold-start FD baseline deltas.
+
 ## [0.6.11] - 2026-12-19
 
 ### Added & Changed
