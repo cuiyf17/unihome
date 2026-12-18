@@ -7,6 +7,16 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.10] - 2026-12-18
+
+### Added
+
+- **Optional Xiaomi Cloud Event Clip Local Archive & Media Source**: Added opt-in local archiving (`enabled: false` by default) for Xiaomi SmartCamera / doorbell / cateye cloud event clips (`custom_components/unihome/video/archive.py`, `video/xiaomi.py`, `video/manager.py`, `video/go2rtc.py`, `const.py`, `runtime.py`). Fetches `/common/app/get/eventlist` and `/common/app/m3u8`, decrypts AES-128-CBC HLS segments (ephemeral key + PKCS7 unpad), remuxes losslessly via `ffmpeg -c copy -movflags +faststart`, and stores `<did>/<YYYYMMDD_HHMMSS>_<fileId>.mp4` with optional paired `.jpg` thumbnails and `.json` metadata. Exposes authenticated HTTP `Range` playback (`/api/unihome/video/clip/...` via signed URLs, without exposing cloud tokens), a lazy-loaded HA `2026.9+` `media_source` (`custom_components/unihome/media_source.py`), `last_clip_time` / `last_clip_type` / `last_clip_media_source_id` camera attributes (`camera.py`), and the `unihome_video_clip_saved` event. Includes a customizable `storage_dir` (blank defaults to HA `media/unihome_clips`; rejects system, home, config root, `.storage`, and symlink paths), `max_mb` / `max_days` / `max_files` oldest-first pruning (strictly matching UniHome clip filenames and keeping at least 1 clip), `poll_interval_s` and debounced event-triggered sync, a panel management drawer (`frontend/ecosystems-view.js`, WS actions `archive_save` / `archive_sync` / `archive_list` / `archive_delete` in `ws/__init__.py` and `ws/ecosystems.py`), and unit tests (`tests/video/test_video_archive.py`).
+
+### Fixed
+
+- **Cloud & Haier RTT Latency Spike Dampening**: Added `clamp_rtt_spike` (`unihome/net/engine.py`) and filtered `path_statistics` calls, non-zero responses, `DeviceOffline` errors, and `DEVICE_OFFLINE_CODES` rows out of cloud EWMA RTT updates while clamping isolated spikes (`unihome/transports/cloud/api.py`, `http_transport.py`). Guarded `HaierUssSession.probe_heartbeat` against recording RTT after failed `4D01` probes or idle Wi-Fi PSM wakeup heartbeats and clamped spikes in `HaierLanTransport._on_session_rtt` (`unihome/platforms/haier/uss.py`, `transport.py`), preventing artificial link-health latency inflation.
+
 ## [0.6.9] - 2026-12-18
 
 ### Changed
