@@ -18,6 +18,7 @@ from unihome.platforms.haier.protocol import HaierProtocolError
 from unihome.platforms.haier.uss import (
     EPP_CMD_GET_ALL,
     FLAG_BIZ_ENCRYPTED,
+    HaierUssSession,
     INFO_BIZ,
     INFO_HELLO_DONE,
     INFO_HELLO_DONE_RESP,
@@ -217,3 +218,91 @@ def test_haier_instance_id_and_runtime_transport_labels() -> None:
     js = Path("custom_components/unihome/frontend/unihome-panel.js").read_text(encoding="utf-8")
     assert 'haier:"海尔本地直连"' in js
     assert 'zhonghong:"中弘空调网关"' in js
+
+
+def test_haier_transport_dampens_isolated_rtt_spike() -> None:
+    now = 100.0
+    ht = HaierLanTransport(
+        EventBus(),
+        [HaierLanConfig(host="10.0.0.88", mac="04E229A94F38")],
+        clock=lambda: now,
+    )
+    ht._on_session_rtt(15.0)
+    assert ht.health.rtt_ms_ewma == 15.0
+    assert ht._rtt_spike_pending is False
+
+    # Single 300 ms spike is capped (max(15*2.5, 25) = 37.5 -> 0.7*15 + 0.3*37.5 = 21.75)
+    ht._on_session_rtt(300.0)
+    assert ht._rtt_spike_pending is True
+    assert ht.health.rtt_ms_ewma is not None and ht.health.rtt_ms_ewma < 30.0
+
+    # Normal sample resets spike flag
+    ht._on_session_rtt(15.0)
+    assert ht._rtt_spike_pending is False
+    assert ht.health.rtt_ms_ewma is not None and ht.health.rtt_ms_ewma < 25.0
+
+    # Two consecutive high samples track upward cleanly
+    ht._on_session_rtt(300.0)
+    assert ht._rtt_spike_pending is True
+    ht._on_session_rtt(300.0)
+    assert ht._rtt_spike_pending is False
+    assert ht.health.rtt_ms_ewma is not None and ht.health.rtt_ms_ewma > 100.0
+
+
+@pytest.mark.asyncio
+async def test_haier_uss_probe_heartbeat_guards_record_rtt_and_idle_wake() -> None:
+    recorded: list[float] = []
+    now = 100.0
+    sess = HaierUssSession(
+        "10.0.0.88",
+        "04E229A94F38",
+        _TEST_KEY,
+        on_rtt=recorded.append,
+        clock=lambda: now,
+    )
+
+    class _FakeWriter:
+        def __init__(self, resolve_delta_s: float) -> None:
+            self.resolve_delta_s = resolve_delta_s
+
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            nonlocal now
+            now += self.resolve_delta_s
+            if sess._hb_fut is not None and not sess._hb_fut.done():
+                sess._hb_fut.set_result(now)
+
+    writer = _FakeWriter(0.01)
+    sess._writer = writer  # type: ignore[assignment]
+
+    # record_rtt=False skips _last_rtt_ms and on_rtt even on a fast sample
+    sess._last_rx_at = now
+    rtt_skip = await sess.probe_heartbeat(record_rtt=False)
+    assert rtt_skip == pytest.approx(10.0)
+    assert sess.last_rtt_ms is None
+    assert recorded == []
+
+    # First healthy sample when _last_rtt_ms is None records even after idle gap
+    now = 105.0
+    sess._last_rx_at = 100.0
+    writer.resolve_delta_s = 0.05
+    rtt_first = await sess.probe_heartbeat()
+    assert rtt_first == pytest.approx(50.0)
+    assert sess.last_rtt_ms == pytest.approx(50.0)
+    assert len(recorded) == 1 and recorded[0] == pytest.approx(50.0)
+
+    # Idle PSM wake-up (had_rtt=True, idle_s >= 0.8, rtt_ms >= 40.0) skips on_rtt
+    sess._last_rx_at = now - 5.0
+    writer.resolve_delta_s = 0.12
+    rtt_wake = await sess.probe_heartbeat()
+    assert rtt_wake == pytest.approx(120.0)
+    assert len(recorded) == 1
+
+    # Fast awake sample (< 40.0 ms) after idle gap still records
+    sess._last_rx_at = now - 5.0
+    writer.resolve_delta_s = 0.012
+    rtt_fast = await sess.probe_heartbeat()
+    assert rtt_fast == pytest.approx(12.0)
+    assert len(recorded) == 2 and recorded[1] == pytest.approx(12.0)

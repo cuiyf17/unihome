@@ -18,7 +18,7 @@ from custom_components.unihome.core.stack_adapter import health_rows  # noqa: E4
 from unihome.ble import mesh  # noqa: E402
 from unihome.core.bus import EventBus  # noqa: E402
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind  # noqa: E402
-from unihome.transports.cloud.api import CloudApi  # noqa: E402
+from unihome.transports.cloud.api import CloudApi, CloudDeviceOffline  # noqa: E402
 from unihome.transports.cloud.http_transport import CloudHttpTransport  # noqa: E402
 from unihome.transports.esphome_mesh.pool import SharedProxyAdapter  # noqa: E402
 from unihome.transports.esphome_mesh.state import MeshDeviceSpec, MeshStateStore  # noqa: E402
@@ -149,3 +149,102 @@ async def test_cloud_http_concurrent_prop_get_and_per_request_rtt() -> None:
     assert tr.health.rtt_ms_ewma is not None and tr.health.rtt_ms_ewma < 50.0
     assert all(v.source is TransportKind.CLOUD_HTTP for v in vals)
     assert len(mesh.OP_MIOT_STATUS) > 0
+
+
+@pytest.mark.asyncio
+async def test_cloud_http_ignores_per_device_offline_and_statistics_rtt() -> None:
+    class _PollutingStubCloudApi(_StubCloudApi):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prop_code = 0
+
+        async def _post(self, tok: str, path: str, payload: dict[str, Any]) -> tuple[int, Any]:
+            del tok
+            if path == self.path_prop_get:
+                params = payload["params"]
+                return 200, {
+                    "code": 0,
+                    "result": [
+                        {
+                            "did": p["did"],
+                            "siid": p["siid"],
+                            "piid": p["piid"],
+                            "code": self.prop_code,
+                            "value": 1 if self.prop_code == 0 else None,
+                        }
+                        for p in params
+                    ],
+                }
+            if path == self.path_statistics:
+                return 200, {"code": 0, "result": [{"value": "[12]", "time": 1700000000}]}
+            return 200, {"code": 0, "result": []}
+
+    api = _PollutingStubCloudApi()
+    t = 100.0
+    bus = EventBus()
+    tr = CloudHttpTransport(bus, api, list_on_start=False, clock=lambda: t)
+    tr.health.rtt_ms_ewma = 60.0
+    tr.health.connected = False
+    tr.health.state = "idle"
+
+    for offline_code in (-704083036, -704042011):
+        api.prop_code = offline_code
+        vals = await tr.get_props([PropKey("sleepy", 2, 1)])
+        assert vals[0].code == offline_code
+        assert tr._http_rtt_samples == 0
+        assert tr.health.rtt_ms_ewma == 60.0
+        assert tr.health.connected is True
+        assert tr.health.state == "connected"
+
+    res = await api.get_statistics("plug1", "power", time_start=100, time_end=200)
+    assert len(res) == 1
+    assert tr._http_rtt_samples == 0
+    assert tr.health.rtt_ms_ewma == 60.0
+
+
+@pytest.mark.asyncio
+async def test_cloud_http_ignores_device_offline_exception_rtt() -> None:
+    class _OfflineApi(_StubCloudApi):
+        async def _post(self, tok: str, path: str, payload: dict[str, Any]) -> tuple[int, Any]:
+            del tok, path, payload
+            return 200, {"code": -704042011, "message": "offline"}
+
+    t = 500.0
+    tr = CloudHttpTransport(EventBus(), _OfflineApi(), list_on_start=False, clock=lambda: t)
+    tr.health.rtt_ms_ewma = 65.0
+    tr.health.connected = False
+    tr.health.state = "idle"
+
+    with pytest.raises(CloudDeviceOffline):
+        await tr.call_action(ActionCall("1001", 2, 1, ()))
+
+    assert tr._http_rtt_samples == 0
+    assert tr.health.rtt_ms_ewma == 65.0
+    assert tr.health.connected is True
+    assert tr.health.state == "connected"
+    assert tr.health.last_ok == 500.0
+
+
+def test_cloud_http_dampens_isolated_spike_and_tracks_sustained_shift() -> None:
+    t = 10.0
+    tr = CloudHttpTransport(EventBus(), _StubCloudApi(), list_on_start=False, clock=lambda: t)
+    tr._on_http_rtt(60.0)
+    assert tr.health.rtt_ms_ewma == 60.0
+    assert tr._rtt_spike_pending is False
+
+    # Single isolated 5000 ms spike is capped on entry (EWMA alpha=0.2 -> 0.8*60 + 0.2*150 = 78.0)
+    tr._on_http_rtt(5000.0)
+    assert tr._rtt_spike_pending is True
+    assert tr.health.rtt_ms_ewma is not None and tr.health.rtt_ms_ewma < 100.0
+
+    # Normal sample clears pending spike flag
+    tr._on_http_rtt(60.0)
+    assert tr._rtt_spike_pending is False
+    assert tr.health.rtt_ms_ewma is not None and tr.health.rtt_ms_ewma < 100.0
+
+    # Sustained high latency tracks upward on the second consecutive high sample
+    tr._on_http_rtt(5000.0)
+    assert tr._rtt_spike_pending is True
+    tr._on_http_rtt(5000.0)
+    assert tr._rtt_spike_pending is False
+    assert tr.health.rtt_ms_ewma is not None and tr.health.rtt_ms_ewma > 1000.0

@@ -313,6 +313,25 @@ class CloudApi(abc.ABC):
     path_action: str
     max_batch: int = 100
     on_http_rtt: Callable[[float], None] | None = None
+    _http_rtt_observed: int = 0
+
+    def _should_record_http_rtt(self, path: str, body: Any) -> bool:
+        if path == getattr(self, "path_statistics", ""):
+            return False
+        if not isinstance(body, dict):
+            return True
+        if body.get("code", 0) not in (0, None):
+            return False
+        if path in (getattr(self, "path_prop_get", ""), getattr(self, "path_prop_set", "")):
+            res = body.get("result")
+            if isinstance(res, list):
+                for row in res:
+                    if not isinstance(row, dict):
+                        continue
+                    code = row.get("code")
+                    if is_strict_int(code) and code in DEVICE_OFFLINE_CODES:
+                        return False
+        return True
 
     def register_device_models(self, devices: Iterable[DeviceInfo]) -> None:
         """Cache ``did -> model`` so ``prop_get`` scopes model-specific workarounds cleanly."""
@@ -351,8 +370,9 @@ class CloudApi(abc.ABC):
                 status, body = await post(next_tok)
                 if status != 200:
                     raise AuthError(f"{path}: {rejected_msg}", status=status)
+            self._http_rtt_observed = int(getattr(self, "_http_rtt_observed", 0)) + 1
             cb = getattr(self, "on_http_rtt", None)
-            if callable(cb) and (not isinstance(body, dict) or body.get("code", 0) in (0, None)):
+            if callable(cb) and self._should_record_http_rtt(path, body):
                 with contextlib.suppress(Exception):
                     cb((time.monotonic() - t0) * 1000.0)
         except asyncio.CancelledError:

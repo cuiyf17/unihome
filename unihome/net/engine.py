@@ -110,6 +110,23 @@ def record_rtt(
     return ms
 
 
+def clamp_rtt_spike(
+    cur: float | None,
+    rtt_ms: float,
+    spike_pending: bool,
+    *,
+    trigger_mult: float = 5.0,
+    trigger_floor_ms: float = 50.0,
+    cap_mult: float = 2.5,
+    cap_floor_ms: float = 25.0,
+) -> tuple[float, bool]:
+    """Dampen a single isolated RTT spike while letting sustained latency shifts through."""
+    ms = max(0.0, float(rtt_ms))
+    if cur is not None and ms > max(cur * trigger_mult, trigger_floor_ms) and not spike_pending:
+        return min(ms, max(cur * cap_mult, cap_floor_ms)), True
+    return ms, False
+
+
 _TYPE_NAME = re.compile(r"\b[A-Z][A-Za-z0-9]*(?:Error|Exception|Refused|Reset|Timeout)\b")
 
 

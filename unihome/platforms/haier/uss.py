@@ -1252,7 +1252,7 @@ class HaierUssSession:
             writer.write(frame)
             await asyncio.wait_for(writer.drain(), timeout=self.timeout)
 
-    async def probe_heartbeat(self, *, timeout_s: float = 1.5) -> float | None:
+    async def probe_heartbeat(self, *, timeout_s: float = 1.5, record_rtt: bool = True) -> float | None:
         if self._stopped or self._writer is None:
             return None
         loop = asyncio.get_running_loop()
@@ -1266,12 +1266,16 @@ class HaierUssSession:
                 sn = self._hb_sn
                 self._hb_sn += 1
                 t0 = self._clock()
+                idle_s = max(0.0, t0 - self._last_rx_at) if self._last_rx_at > 0.0 else 0.0
                 writer.write(encode_uss(INFO_HEARTBEAT, sn, b"", type_byte=self._speak, session=self._session_id))
                 await asyncio.wait_for(writer.drain(), timeout=min(self.timeout, timeout_s))
             t1 = await asyncio.wait_for(fut, timeout=timeout_s)
             rtt_ms = max(0.05, (t1 - t0) * 1000.0)
-            self._last_rtt_ms = rtt_ms
-            if self._on_rtt is not None:
+            had_rtt = self._last_rtt_ms is not None
+            if record_rtt:
+                self._last_rtt_ms = rtt_ms
+            is_idle_wake = had_rtt and idle_s >= 0.8 and rtt_ms >= 40.0
+            if record_rtt and not is_idle_wake and self._on_rtt is not None:
                 with contextlib.suppress(Exception):
                     self._on_rtt(rtt_ms)
             return rtt_ms
@@ -1359,7 +1363,7 @@ class HaierUssSession:
                     await self._close_writer()
                     break
                 if self._last_rtt_ms is None or not ok or (cycle % hb_every == 0):
-                    await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5))
+                    await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5), record_rtt=ok)
                 elapsed = max(0.0, self._clock() - cycle_t0)
                 next_sleep = max(min(0.1, self.keepalive_s), self.keepalive_s - elapsed)
         except asyncio.CancelledError:

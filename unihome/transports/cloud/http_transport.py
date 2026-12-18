@@ -11,10 +11,10 @@ from unihome.core import bus as topics
 from unihome.core.bus import EventBus
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.net.backoff import Backoff
-from unihome.net.engine import cancel_task
+from unihome.net.engine import cancel_task, clamp_rtt_spike
 from unihome.net.pathlog import short_reason, warn_path
 from unihome.transports._common import normalize_excluded
-from unihome.transports.base import DeviceOffline, Transport, TransportError
+from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, Transport, TransportError
 from unihome.transports.cloud.api import CloudApi
 
 _LOG = logging.getLogger(__name__)
@@ -58,12 +58,25 @@ class CloudHttpTransport(Transport):
             self._models_registered = True
         self._excluded: set[str] = set()
         self._http_rtt_samples: int = 0
+        self._rtt_spike_pending: bool = False
         if isinstance(api, CloudApi):
             api.on_http_rtt = self._on_http_rtt
 
+    def _record_cloud_rtt(self, rtt_ms: float, *, clock: Callable[[], float]) -> None:
+        sample, self._rtt_spike_pending = clamp_rtt_spike(
+            self.health.rtt_ms_ewma,
+            rtt_ms,
+            self._rtt_spike_pending,
+            trigger_mult=5.0,
+            trigger_floor_ms=250.0,
+            cap_mult=2.5,
+            cap_floor_ms=150.0,
+        )
+        self._record_rtt(sample, alpha=_EWMA, clock=clock, update_state=True)
+
     def _on_http_rtt(self, rtt_ms: float) -> None:
         self._http_rtt_samples += 1
-        self._record_rtt(rtt_ms, alpha=_EWMA, clock=self._clock, update_state=True)
+        self._record_cloud_rtt(rtt_ms, clock=self._clock)
 
     async def start(self) -> None:
         self._stopping = False
@@ -101,6 +114,7 @@ class CloudHttpTransport(Transport):
             await cancel_task(self._retry_task)
         finally:
             self._retry_task = None
+            self._rtt_spike_pending = False
             await asyncio.shield(self.api.close())
             self.health.connected = False
             self.health.state = "idle"
@@ -138,9 +152,10 @@ class CloudHttpTransport(Transport):
         target: Callable[[], Awaitable[T]] | Awaitable[T],
         what: str = "request",
     ) -> T:
-        before = self._http_rtt_samples
         try:
             async with self._sem:
+                before_samples = self._http_rtt_samples
+                before_observed = int(getattr(self.api, "_http_rtt_observed", 0))
                 coro = target() if callable(target) else target
                 t0 = self._clock()
                 try:
@@ -151,12 +166,9 @@ class CloudHttpTransport(Transport):
                     # The cloud answered that the device is offline, so the transport path stays healthy.
                     self._clear_outage(what)
                     now = self._clock()
-                    if self._http_rtt_samples == before:
-                        self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
-                    else:
-                        self.health.connected = True
-                        self.health.state = "connected"
-                        self.health.last_ok = now
+                    self.health.connected = True
+                    self.health.state = "connected"
+                    self.health.last_ok = now
                     raise
                 except TransportError as e:
                     self._record_call_failure(what, e, e)
@@ -168,8 +180,16 @@ class CloudHttpTransport(Transport):
                 now = self._clock()
                 # last_error stays: with 70 devices polled, the next call succeeds a moment after a
                 # failure and would erase the reason before anyone saw it. A new error replaces it.
-                if self._http_rtt_samples == before:
-                    self._record_rtt((now - t0) * 1000.0, alpha=_EWMA, clock=lambda: now, update_state=True)
+                observed = int(getattr(self.api, "_http_rtt_observed", 0))
+                has_offline_prop = isinstance(res, list) and any(
+                    getattr(pv, "code", 0) in DEVICE_OFFLINE_CODES for pv in res
+                )
+                if (
+                    self._http_rtt_samples == before_samples
+                    and observed == before_observed
+                    and not has_offline_prop
+                ):
+                    self._record_cloud_rtt((now - t0) * 1000.0, clock=lambda: now)
                 else:
                     self.health.connected = True
                     self.health.state = "connected"

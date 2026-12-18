@@ -16,7 +16,7 @@ from typing import Any
 from unihome.core.bus import AVAILABILITY, DEVICES, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.core.values import safe_bool
-from unihome.net.engine import spawn_bg_task
+from unihome.net.engine import clamp_rtt_spike, spawn_bg_task
 from unihome.platforms._lan_common import norm_mac_compact
 from unihome.transports.base import NotSupported, Transport, TransportError
 
@@ -523,6 +523,7 @@ class HaierLanTransport(Transport):
         self._devs: dict[str, _HaierDev] = {}
         self._by_cloud_id: dict[str, _HaierDev] = {}
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._rtt_spike_pending: bool = False
         first_cfg: HaierLanConfig | None = None
         for cfg in configs:
             if first_cfg is None:
@@ -791,6 +792,8 @@ class HaierLanTransport(Transport):
         ) or (self._cloud_ws is not None and self._cloud_ws.connected)
         self.health.connected = any_up
         self.health.state = "connected" if any_up else "reconnecting"
+        if not any_up:
+            self._rtt_spike_pending = False
 
     def _dev_for_cloud_id(self, cloud_did: str) -> _HaierDev | None:
         return self._by_cloud_id.get(norm_mac_compact(cloud_did))
@@ -948,7 +951,12 @@ class HaierLanTransport(Transport):
             self._set_dev_online(dev, online)
 
     def _on_session_rtt(self, rtt_ms: float) -> None:
-        self._record_rtt(rtt_ms, alpha=0.3, preserve_existing=False, clock=self._clock)
+        sample, self._rtt_spike_pending = clamp_rtt_spike(
+            self.health.rtt_ms_ewma,
+            rtt_ms,
+            self._rtt_spike_pending,
+        )
+        self._record_rtt(sample, alpha=0.3, preserve_existing=False, clock=self._clock)
 
     async def _refresh_key_for(self, dev: _HaierDev, device_id: str) -> tuple[str, int | None] | None:
         refresher = self._key_refresher
@@ -1065,6 +1073,7 @@ class HaierLanTransport(Transport):
             await stop_fn()
         self._cloud_online.clear()
         self._last_op_rtt_ms.clear()
+        self._rtt_spike_pending = False
         self._last_dm_sig.clear()
         for dev in self._devs.values():
             if dev.timer is not None:
