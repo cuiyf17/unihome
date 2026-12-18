@@ -132,6 +132,13 @@ def test_cloud_mqtt_cancel_at_every_await(phase, monkeypatch):
                                       device_source=_Source(), initial_dids=["1001"],
                                       client_uuid="abc", backoff_min=0.05, backoff_max=1.0)
 
+        # Warm up the process-wide lazy Rust SmartCoreIoHub Tokio runtime once so
+        # its one-time permanent FDs are excluded from the per-cancel FD baseline.
+        warm = make()
+        await warm.start()
+        await settle(0.1)
+        await warm.stop()
+
         out = await cancel_sweep(loop, make, phase=phase.removeprefix("strict-"),
                                  strict=phase.startswith("strict"))
         await broker.close()

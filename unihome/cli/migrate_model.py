@@ -131,7 +131,7 @@ class DeviceSnapshot:
     extra_macs: list[str] = field(default_factory=list)
 
     def primary_domain(self) -> str:
-        for dom, _ in self.identifiers:
+        for dom, _ in str_pairs(self.identifiers):
             if dom:
                 return dom
         return ""
@@ -286,7 +286,7 @@ class SnapshotBuckets:
     def add_device(self, snap: DeviceSnapshot) -> None:
         """Add after every config entry: a device's side follows its identifiers and entries."""
         self.devices_by_id[snap.id] = snap
-        domains = {dom for dom, _ in snap.identifiers}
+        domains = {dom for dom, _ in str_pairs(snap.identifiers)}
         domains |= {
             self.entries_by_id[cid].domain for cid in snap.config_entries if cid in self.entries_by_id
         }
