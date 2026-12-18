@@ -112,7 +112,7 @@ def _encode_set_access(
             eff_formats,
             getattr(dev, "prop_ranges", None),
             (siid, piid),
-            pct_scale=meshmod.is_pct_sig_lightness_model(dev.model),
+            pct_scale=meshmod.is_pct_sig_lightness_model(getattr(dev, "model", "")),
         )
         return dst, op + meshmod._U16_LE.pack(lightness_u16) + bytes([t]), "824E"
     if notify in ("8266", "8260"):
@@ -397,7 +397,7 @@ class EspHomeMeshTransport(Transport):
                 ele_num=d.ele_num,
                 category=d.category,
                 mac=d.mac,
-                model=d.model,
+                model=getattr(d, "model", ""),
                 prop_ranges=dict(getattr(d, "prop_ranges", None) or {}),
             )
             for d in self.state.devices.values()
@@ -588,7 +588,7 @@ class EspHomeMeshTransport(Transport):
                 dev.formats,
                 getattr(dev, "prop_ranges", None),
                 (2, 2),
-                pct_scale=meshmod.is_pct_sig_lightness_model(dev.model),
+                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(dev, "model", "")),
             )
             self._check_verify_prop(dev, 2, 2, bri)
         elif kind == "ctl":
@@ -597,7 +597,7 @@ class EspHomeMeshTransport(Transport):
                 dev.formats,
                 getattr(dev, "prop_ranges", None),
                 (2, 2),
-                pct_scale=meshmod.is_pct_sig_lightness_model(dev.model),
+                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(dev, "model", "")),
             )
             self._check_verify_prop(dev, 2, 2, bri)
             self._check_verify_prop(dev, 2, 3, d["temperature"])
@@ -1036,7 +1036,7 @@ class EspHomeMeshTransport(Transport):
         if msg.kind == "miot_status":
             fmt = dev.formats.get((siid, piid), "")
             return meshmod.decode_miot_value(fmt, bytes(msg.data.get("raw") or b""), miot_type=msg.data.get("miot_type"))
-        pct_scale = meshmod.is_pct_sig_lightness_model(dev.model)
+        pct_scale = meshmod.is_pct_sig_lightness_model(getattr(dev, "model", ""))
         if msg.kind == "lightness":
             return meshmod.sig_lightness_to_miot(
                 msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2), pct_scale=pct_scale

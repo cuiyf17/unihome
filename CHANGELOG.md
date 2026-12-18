@@ -7,6 +7,16 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-18
+
+### Changed
+
+- **Bundled MIoT Catalog Sync (`miot-catalog@996ec56`)**: Updated `unihome/core/customizes/data/miot_models.json.gz` from `15,185` to `15,309` released models (`+124` added, `34` updated) and added missing entries (`lumi.curtain.v1` ZH/EN, `yeelink.light.ceiling22` EN) to `product_names.json.gz` (`1,009` ZH / `538` EN).
+
+### Fixed
+
+- **SIG Mesh `0..100` Percentage-Scale Lightness Compatibility**: Added `0..100` `0x824C`/`0x824D`/`0x824E`/`0x825F`/`0x8260` encoding and decoding for the 4 confirmed `wy0*` OEM models (`lemesh.light.wy0c09`, `lemesh.light.wy0c15`, `lemesh.light.wy0d02`, `trzn.light.wy0a01`) across `unihome/ble/mesh.py`, `unihome/ble/adapter.py`, and `unihome/transports/esphome_mesh/transport.py` (preventing brightness from clamping to `1%` after ~6 s on 16-bit writes), while keeping `light_hsl` (`0x8277`/`0x8278`) and `uint16` `1..65535` bulbs unchanged and using safe `getattr(dev, "model", "")` lookups for duck-typed specs.
+
 ## [0.6.8] - 2026-12-18
 
 ### Changed
