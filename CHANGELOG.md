@@ -7,7 +7,7 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
-## [0.6.11] - 2026-12-18
+## [0.6.11] - 2026-12-19
 
 ### Added & Changed
 
@@ -19,6 +19,13 @@ that matches the tag as the GitHub release notes.
 - **Cloud-Only `blt.*` Sensor Periodic Polling (#120)**: Extended `_sleepy_wifi_cloud_pollable()` so `blt.*` devices whose sole source is `cloud_http` (`srcs == {"cloud_http"}`), with a loaded spec, no mains actuator service (`_MAINS_ACTUATOR_SERVICES` such as `yeelink.light.nl1`), no `unreadable` hint, and at least one readable property outside `device-information`, participate in the 600s batched sleepy cloud poll in both startup `_initial_refresh` and periodic `async_poll_once`, while keeping local-source `blt.*` devices and active verified `cloud_mqtt` push devices skipped.
 - **SmartCoreIoHub MQTT & Event-Loop Hardening**: Added disjoint Rust/Python QoS 2 packet-ID ownership tracking to prevent `DUP=1` retransmission split-brain, preserved `CONNACK` frames coalesced with trailing oversized packets and same-batch early closes, forwarded pre-`CONNACK` non-`CONNACK` packets directly, flushed queued `DISCONNECT` frames on graceful cancel, aligned `central_mips` prop-diff topic prefixes (`appMsg/notify/iot/`), preserved terminal `TapClosed`/`Disconnected` BLE event ordering, normalized bracketed IPv6 hosts across TCP/UDP/WS/MQTT, mapped native `send_mqtt` `RuntimeError` disconnects cleanly to `ConnectionResetError`, and tightened `pinned_mtls` fallback to TLS incompatibilities (with TLS 1.3 pre-`CONNACK` `InvalidData` tagging).
 - **Codex Stability & UI Audit Fixes**: Fixed removed-device command purge, Hub control timeout state revert and mismatch confirmation loop, monotonic state timestamps, bounded command queue backpressure, rerouted stagger transport updates, atomic video cleanup / lazy clip listing, and light-group UI navigation.
+- **Sleepy `blt.*` Fallback & `esphome_mesh` Push-Only Reconciliation**: Added `is_push_only_read` / `has_push` / `has_verified_push` tracking on `xiaomihub` transports with `_sleepy_blt_effective_srcs` filtering in `runtime.py`, and added passive/conflicted `is_push_only_read` plus 300s per-key expiry reconciliation (`_heard_prop_key_ts`) on `EspHomeMeshTransport` so Linptech occupancy (`(2, 1)`) is not silenced by unrelated `3:24`/`2:4` broadcasts.
+- **3-Tuple Device Identifier Unpack (`iter_pairs`)**: Updated 9 device registry `identifiers`/`connections` iteration sites (including camera/P2P scan) to safely handle 3-tuples such as HA's HomeKit bridge entry.
+- **Event Enum Labels (`loock.lock.t1pro` & MIoT Events)**: Enriched `event_attributes` with `list_description` enum labels from the device spec (`arg_1_label` / `operation_method` / `method`).
+- **Pilot `090615.aircondition.ktp` VRF Per-Property Local Polling & Write Confirm**: Added `custom_components/unihome/core/vrf_poll.py` and `runtime.py` pilot support for `proxy.*` `090615.aircondition.ktp` subdevices (11s core group keeping `(2, 1)` power and `(2, 2)` mode together, slow-group retention for remaining readable properties including `(2, 3)` fault and `(4, 2)` roomtemp with same-cycle merge, per-parent stagger and single-inflight ordering, exponential backoff, direct local reads without `cloud_http` fallback, changed-only HA notifications, and 3s/8s read-only post-write confirmation with cleanup on match/new write/unload), plus bounded `has_pushed_key` tracking in `MiioLanTransport`.
+- **Cloud MQTT `state/#` Skip for `proxy.` / `blt.`**: Omitted `device/{did}/state/#` subscriptions for `proxy.` and `blt.` DIDs, tracked `>= 0x80` SUBACK refusals in bounded memory without marking partially refused devices watched, and exposed read-only `cloud_mqtt` / `vrf_pilot_poll` counters in diagnostics.
+- **OmniBridge Fast-Path & Video Archive Summary Fixes**: Validated `Hub.set_props` results with `PropKey` + `is_write_ok` in `_try_hub_fast_path`, fixed `_readback_prop_bg` to call `Hub.get_props([PropKey(...)])` with `DEBUG` logging, hardened `_resolve_ent_desc` against same-length in-place replacement/rename/reload/removal, and pushed `did_filter` down into `_scan_clips_sync` inside `_storage_probe_sync`.
+- **CI Stability**: Added `UNIHOME_DISABLE_IO_HUB=1` in `test_homeconnect_lan.py`, broadened transient disconnect handling in `test_mqtt_fuzz.py`, and set `timeout-minutes: 30` in `tests.yml` and `release.yml`.
 
 ## [0.6.10] - 2026-12-18
 
