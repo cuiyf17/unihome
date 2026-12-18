@@ -338,6 +338,7 @@ class MiioLanTransport(Transport):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._unsub_devices: Callable[[], None] | None = None
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._pushed_key_ts: dict[str, dict[tuple[int, int], float]] = {}
         self._shared_mm_rules: dict[
             str,
             tuple[
@@ -377,6 +378,45 @@ class MiioLanTransport(Transport):
         if dev is not None:
             return bool(dev.subscribed and dev.uplink_seen and dev.online is not False)
         return self.has_push(did)
+
+    def _record_pushed_key(self, did: str, siid: int, piid: int, now: float) -> None:
+        key_ts = getattr(self, "_pushed_key_ts", None)
+        if key_ts is None:
+            key_ts = self._pushed_key_ts = {}
+        dmap = key_ts.get(did)
+        if dmap is None:
+            if len(key_ts) >= 4096:
+                return
+            dmap = key_ts[did] = {}
+        if (siid, piid) in dmap or len(dmap) < 128:
+            dmap[(siid, piid)] = now
+
+    def _clear_pushed_keys(self, did: str) -> None:
+        key_ts = getattr(self, "_pushed_key_ts", None)
+        if key_ts is None:
+            return
+        key_ts.pop(did, None)
+        children = getattr(self, "_children", None)
+        if children:
+            for cdid, child in children.items():
+                if child.parent_did == did:
+                    key_ts.pop(cdid, None)
+
+    def has_pushed_key(
+        self, did: str, siid: int, piid: int, *, max_age_s: float | None = None
+    ) -> bool:
+        """Return True when LAN push is active and *(siid, piid)* was pushed on uplink."""
+        if not self.has_push(did):
+            return False
+        key_ts = getattr(self, "_pushed_key_ts", None)
+        if not key_ts:
+            return False
+        ts = (key_ts.get(did) or {}).get((siid, piid))
+        if ts is None:
+            return False
+        if max_age_s is not None and (time.monotonic() - ts) > max_age_s:
+            return False
+        return True
 
     # ------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -432,6 +472,7 @@ class MiioLanTransport(Transport):
                 dev.map_task = None
             dev.subscribed = False
             dev.uplink_seen = False
+            self._clear_pushed_keys(dev.info.did)
         await cancel_tasks(tasks, exclude_current=False)
         self._tasks.clear()
         if self._udp is not None:
@@ -743,6 +784,7 @@ class MiioLanTransport(Transport):
             if did in self._excluded:
                 dev.subscribed = False
                 dev.uplink_seen = False
+                self._clear_pushed_keys(did)
                 if dev.ka_task is not None and not dev.ka_task.done():
                     dev.ka_task.cancel()
                 dev.ka_task = None
@@ -808,6 +850,7 @@ class MiioLanTransport(Transport):
         dev.stamp_base = 0.0
         dev.subscribed = False
         dev.uplink_seen = False
+        self._clear_pushed_keys(dev.info.did)
         dev.sub_ts = 0
         dev.sub_unsupported = False
         dev.plain_hellos = 0
@@ -1151,6 +1194,7 @@ class MiioLanTransport(Transport):
                 _LOG.debug("miio %s: LAN subscription lapsed, renewing", dev.info.did)
             dev.subscribed = False
             dev.uplink_seen = False
+            self._clear_pushed_keys(dev.info.did)
             self._spawn(self._subscribe(dev))
 
     async def _subscribe(self, dev: _Dev) -> bool:
@@ -1219,6 +1263,8 @@ class MiioLanTransport(Transport):
                 dev.uplink_seen = True
             if pv.key.did in self._children:
                 self._children[pv.key.did].uplink_seen = True
+            if pv.code == 0:
+                self._record_pushed_key(pv.key.did, pv.key.siid, pv.key.piid, now)
             self.bus.publish(PROP, pv)
         for ev in events:
             if ev.did == dev.info.did:
@@ -1299,6 +1345,7 @@ class MiioLanTransport(Transport):
                 was_offline = dev.online is False
                 dev.subscribed = False
                 dev.uplink_seen = False
+                self._clear_pushed_keys(dev.info.did)
                 if dev.last_seen == 0.0:
                     dev.dead_until = max(dev.dead_until, now + 300.0)
                     dev.fails = max(dev.fails, self.offline_after)

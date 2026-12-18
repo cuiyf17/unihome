@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 import logging
 import math
@@ -95,7 +95,7 @@ class SmartCoreOmniManager:
         self._self_ctx: dict[str, float] = {}
         self._entity_meta: dict[str, dict[str, Any]] = {}
         self._did_to_eids: dict[str, tuple[str, ...]] = {}
-        self._eid_to_ent_desc: dict[str, tuple[str, Any, Any]] = {}
+        self._eid_to_ent_desc: dict[str, tuple[Any, str, Any, Any]] = {}
         self._objs_index_sig: tuple[int, int] | None = None
         self._bridge_only_desc_map: dict[str, tuple[str, Any]] = {}
         self._bridge_refresh_pending = False
@@ -145,20 +145,44 @@ class SmartCoreOmniManager:
         objs = getattr(mgr, "objects", None) if mgr is not None else None
         if isinstance(objs, Mapping):
             sig = (id(objs), len(objs))
-            if self._objs_index_sig != sig:
-                idx: dict[str, tuple[str, Any, Any]] = {}
-                for ent in objs.values():
+
+            def _rebuild_idx() -> None:
+                idx: dict[str, tuple[Any, str, Any, Any]] = {}
+                for obj_key, ent in objs.items():
                     ent_eid = getattr(ent, "entity_id", None)
                     ent_did = str(getattr(ent, "did", "") or "")
                     ent_desc = getattr(ent, "desc", None)
                     if isinstance(ent_eid, str) and ent_eid and ent_desc is not None:
-                        idx[ent_eid] = (ent_did, ent_desc, ent)
+                        idx[ent_eid] = (obj_key, ent_did, ent_desc, ent)
                 self._eid_to_ent_desc = idx
                 self._objs_index_sig = sig
+
+            rebuilt = False
+            if self._objs_index_sig != sig:
+                _rebuild_idx()
+                rebuilt = True
             hit = self._eid_to_ent_desc.get(eid)
             if hit is not None:
-                h_did, h_desc, h_ent = hit
-                if (not did or h_did == did) and getattr(h_ent, "entity_id", None) == eid:
+                h_key, h_did, h_desc, h_ent = hit
+                if not (
+                    objs.get(h_key) is h_ent
+                    and getattr(h_ent, "entity_id", None) == eid
+                    and getattr(h_ent, "desc", None) is h_desc
+                    and str(getattr(h_ent, "did", "") or "") == h_did
+                ):
+                    if not rebuilt:
+                        _rebuild_idx()
+                        rebuilt = True
+                        hit = self._eid_to_ent_desc.get(eid)
+                    else:
+                        hit = None
+            elif eid and not rebuilt and eid not in self._bridge_only_desc_map:
+                _rebuild_idx()
+                rebuilt = True
+                hit = self._eid_to_ent_desc.get(eid)
+            if hit is not None:
+                _, h_did, h_desc, h_ent = hit
+                if not did or h_did == did:
                     return (did or h_did), h_desc, h_ent
         bo_entry = self._bridge_only_desc_map.get(eid)
         if bo_entry is not None and (not did or bo_entry[0] == did):
@@ -1218,8 +1242,18 @@ class SmartCoreOmniManager:
                 idle_sleep = min(_DRAIN_IDLE_MAX_S, idle_sleep * 1.5)
 
     async def _readback_prop_bg(self, hub: Any, did: str, key: tuple[int, int]) -> None:
-        with suppress(Exception):
-            await hub.get_props(did, [key])
+        from unihome.core.types import PropKey
+
+        try:
+            await hub.get_props([PropKey(did, key[0], key[1])])
+        except Exception as err:
+            _LOG.debug(
+                "Fast-path readback failed for %s %d.%d: %s",
+                did,
+                key[0],
+                key[1],
+                type(err).__name__,
+            )
 
     async def _try_hub_fast_path(
         self,
@@ -1294,8 +1328,40 @@ class SmartCoreOmniManager:
             valid_fn = getattr(sb, "is_command_valid", None)
             if callable(valid_fn) and not valid_fn(eid, did, generation):
                 return ("stale", None)
+        from unihome.core.types import PropKey, is_write_ok
+
+        target_key = PropKey(did, siid, piid)
         try:
-            await hub.set_props(did, {(siid, piid): val})
+            res = await hub.set_props(did, {(siid, piid): val})
+            if not isinstance(res, Iterable) or isinstance(res, (str, bytes)):
+                _LOG.debug(
+                    "Fast-path set_props returned non-iterable %s for %s (%s)",
+                    type(res).__name__,
+                    eid,
+                    did,
+                )
+                return ("failed", (siid, piid))
+            matched = [r for r in res if getattr(r, "key", None) == target_key]
+            if not matched:
+                _LOG.debug(
+                    "Fast-path set_props returned empty/unmatched result for %s (%s %d.%d)",
+                    eid,
+                    did,
+                    siid,
+                    piid,
+                )
+                return ("failed", (siid, piid))
+            rejected = [r for r in matched if not is_write_ok(getattr(r, "code", None))]
+            if rejected:
+                _LOG.debug(
+                    "Fast-path set_props rejected for %s (%s %d.%d) code=%s",
+                    eid,
+                    did,
+                    siid,
+                    piid,
+                    getattr(rejected[0], "code", None),
+                )
+                return ("failed", (siid, piid))
             return ("ok", (siid, piid))
         except NotImplementedError:
             return ("not_handled", None)
@@ -1337,7 +1403,23 @@ class SmartCoreOmniManager:
         status, readback_key = await self._try_hub_fast_path(
             did, eid, service, params, generation=gen, command_id=cmd_id
         )
-        if status in ("ok", "stale"):
+        if status == "ok":
+            if readback_key is not None and did:
+                sched = getattr(self.rt, "schedule_vrf_write_confirm", None)
+                if callable(sched):
+                    from unihome.core.types import PropKey
+
+                    hub = getattr(self.rt, "hub", None)
+                    uw = getattr(hub, "_unconfirmed_writes", None)
+                    pk = PropKey(did, readback_key[0], readback_key[1])
+                    if isinstance(uw, Mapping) and pk in uw:
+                        sched(did, {readback_key: uw[pk][1]})
+                    elif hub is not None and callable(getattr(hub, "cached", None)):
+                        pv = hub.cached(pk)
+                        if pv is not None:
+                            sched(did, {readback_key: pv.value})
+            return
+        if status == "stale":
             return
         if status in ("timeout", "failed"):
             if sb is not None and cmd_id > 0:

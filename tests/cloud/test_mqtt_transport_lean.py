@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from typing import Any
 
 import pytest
 
@@ -228,7 +229,7 @@ async def test_on_bus_devices_deduplicates_overlapping_events_batch_client() -> 
         expected_topics = [
             topic for did in ("1001", "1002", "blt.3.abc") for topic in device_topics(did)
         ]
-        assert len(all_subscribed) == len(expected_topics) == 9
+        assert len(all_subscribed) == len(expected_topics) == 8
         assert set(all_subscribed) == set(expected_topics)
     finally:
         await t.stop()
@@ -368,3 +369,104 @@ async def test_mqtt_session_open_ignores_setsockopt_oserror(monkeypatch: pytest.
         await session.close()
         server.close()
         await server.wait_closed()
+
+
+def test_device_topics_skips_state_for_proxy_and_blt_only() -> None:
+    assert device_topics("proxy.900000000.00005") == [
+        "device/proxy.900000000.00005/up/properties_changed/#",
+        "device/proxy.900000000.00005/up/event_occured/#",
+    ]
+    assert device_topics("blt.3.abc") == [
+        "device/blt.3.abc/up/properties_changed/#",
+        "device/blt.3.abc/up/event_occured/#",
+    ]
+    assert device_topics("1001") == [
+        "device/1001/up/properties_changed/#",
+        "device/1001/up/event_occured/#",
+        "device/1001/state/#",
+    ]
+
+
+async def test_proxy_watch_reconnect_unwatch_and_core_topic_refusal_diagnostics() -> None:
+    bus = EventBus()
+    proxy_did = "proxy.900000000.00005"
+    bad_did = "1001"
+    single_did = "1002"
+
+    class _RefusingBatchClient(_FakeBatchClient):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._subs: dict[str, int] = {}
+            self.unsub_calls: list[str] = []
+
+        def add_subscription(self, topic: str, qos: int = 0) -> None:
+            super().add_subscription(topic, qos=qos)
+            self._subs[topic] = qos
+
+        async def subscribe_many(self, topics_map: dict[str, int]) -> list[int]:
+            await super().subscribe_many(topics_map)
+            out: list[int] = []
+            for topic in topics_map:
+                if topic.endswith("/state/#"):
+                    out.append(0x80)
+                elif topic.startswith(f"device/{bad_did}/up/properties_changed"):
+                    out.append(0x87)
+                else:
+                    out.append(1)
+            return out
+
+        async def unsubscribe(self, topic: str) -> None:
+            self.unsub_calls.append(topic)
+            self._subs.pop(topic, None)
+
+    t = CloudMqttTransport(bus, _DummyOAuth(), client_factory=_RefusingBatchClient)
+    await t.start()
+    try:
+        # 1. Proxy device skips state/# so watch() twice only subscribes once and marks watched.
+        await t.watch([proxy_did, bad_did])
+        await t.watch([proxy_did])
+        assert len(t.client.subscribe_many_calls) == 1
+        assert proxy_did in t.watched
+        assert bad_did not in t.watched
+
+        stats = t.diagnostic_stats()
+        assert bad_did in stats["refused_core_dids"]
+        assert stats["refused_by_topic"].get("properties_changed", 0) >= 1
+        assert stats["refused_dids"] >= 1
+
+        # 2. Reconnect restores proxy_did with 2-topic device_topics and clears session refusals.
+        t._watched.clear()
+        t._on_connect()
+        assert proxy_did in t.watched
+        assert t.diagnostic_stats()["refused_dids"] == 0
+
+        # 3. Unwatch removes proxy_did and clears state cleanly.
+        await t.unwatch(proxy_did)
+        assert proxy_did not in t.watched
+        assert t.client.unsub_calls == device_topics(proxy_did)
+    finally:
+        await t.stop()
+
+    # 4. Non-batch subscribe() fallback returning >= 0x80 keeps device out of watched & records refusal.
+    class _RefusingSingleClient(_FakeSimpleClient):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._subs: dict[str, int] = {}
+
+        async def subscribe(self, topic: str, qos: int = 0) -> int:
+            await asyncio.sleep(0)
+            self.subscribe_calls.append((topic, qos))
+            self._subs[topic] = qos
+            return 0x80 if topic.endswith("/up/properties_changed/#") else 1
+
+    t2 = CloudMqttTransport(bus, _DummyOAuth(), client_factory=_RefusingSingleClient)
+    await t2.start()
+    try:
+        await t2.watch([single_did])
+        assert single_did not in t2.watched
+        stats2 = t2.diagnostic_stats()
+        assert single_did in stats2["refused_core_dids"]
+        assert stats2["refused_by_topic"].get("properties_changed", 0) == 1
+    finally:
+        await t2.stop()
+

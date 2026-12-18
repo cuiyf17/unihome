@@ -7,8 +7,9 @@ from free text and recent log lines.
 """
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
+import re
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
@@ -396,6 +397,7 @@ def _performance_telemetry(rt: Any) -> dict[str, Any]:
         perf["catalog_engine"] = {"error": type(e).__name__}
 
     ble_stats: dict[str, Any] = {}
+    cloud_mqtt_stats: dict[str, Any] | None = None
     stack = getattr(rt, "stack", None) if rt is not None else None
     if stack is not None and hasattr(stack, "transports"):
         trs = stack.transports() if callable(stack.transports) else stack.transports
@@ -405,15 +407,25 @@ def _performance_telemetry(rt: Any) -> dict[str, Any]:
             else:
                 tr = item
                 kind_key = getattr(tr, "kind", None)
+            if sa.kind_str(kind_key) == "cloud_mqtt" and callable(getattr(tr, "diagnostic_stats", None)):
+                with suppress(Exception):
+                    cloud_mqtt_stats = dict(tr.diagnostic_stats())
             stats_fn = getattr(tr, "rust_engine_stats", None)
-            if kind_key == "ble" or callable(stats_fn):
+            if (kind_key == "ble" or callable(stats_fn)) and not ble_stats:
                 if callable(stats_fn):
                     ble_stats = dict(stats_fn())
                 eng = getattr(tr, "_rust_engine", None)
                 if eng is not None and hasattr(eng, "all_nearest_proxies"):
                     ble_stats["nearest_proxy_count"] = len(eng.all_nearest_proxies(5))
-                break
     perf["ble_mesh_engine"] = ble_stats
+    if cloud_mqtt_stats is not None:
+        perf["cloud_mqtt"] = cloud_mqtt_stats
+    vrf_diag_fn = getattr(rt, "vrf_pilot_diagnostics", None) if rt is not None else None
+    if callable(vrf_diag_fn):
+        with suppress(Exception):
+            vrf_diag = vrf_diag_fn()
+            if vrf_diag is not None:
+                perf["vrf_pilot_poll"] = vrf_diag
     try:
         from unihome.ble.sources import has_native_macos_ble
 

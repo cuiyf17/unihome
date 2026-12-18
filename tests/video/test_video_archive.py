@@ -885,3 +885,55 @@ def test_replace_clip_outputs_sync_commits_sidecars_before_mp4(
     assert not dst_mp4_2.exists()
     assert not dst_thumb_2.exists()
     assert not dst_json_2.exists()
+
+
+def test_storage_probe_sync_did_filter_skips_other_camera_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_storage_probe_sync(did_filter=...) only reads that camera's directory and stays fresh after unlink."""
+    from types import SimpleNamespace
+
+    from custom_components.unihome.video.archive import _storage_probe_sync
+
+    root = tmp_path / "clips"
+    fake_hass = SimpleNamespace(config=SimpleNamespace(media_dirs={"local": str(tmp_path)}))
+    for cam in ("cam0", "cam1", "cam2", "cam3"):
+        cam_dir = root / cam
+        cam_dir.mkdir(parents=True)
+        for i in range(4):
+            ts = 1780000000000 + i * 1000
+            stem = build_clip_stem(ts, f"{cam}_{i}")
+            (cam_dir / f"{stem}.mp4").write_bytes(b"X" * 16)
+            (cam_dir / f"{stem}.json").write_text(
+                json.dumps({"create_time_ms": ts, "name": cam, "file_id": stem, "event_type": "motion"}),
+                encoding="utf-8",
+            )
+
+    scandir_targets: list[Path] = []
+    orig_scandir = os.scandir
+
+    def _tracked_scandir(path: Any = ".") -> Any:
+        scandir_targets.append(Path(path))
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _tracked_scandir)
+    for target_cam in ("cam0", "cam3", "unknown"):
+        scandir_targets.clear()
+        snap = _storage_probe_sync(fake_hass, str(root), did_filter=target_cam, limit=1)
+        if target_cam == "unknown":
+            assert snap["by_did"] == {}
+            assert snap["clips"] == []
+            assert all(p.name not in ("cam0", "cam1", "cam2", "cam3") for p in scandir_targets)
+        else:
+            assert set(snap["by_did"]) == {target_cam}
+            assert snap["by_did"][target_cam]["clip_count"] == 4
+            assert len(snap["clips"]) == 1 and snap["clips"][0]["did"] == target_cam
+            assert all(p.name == target_cam for p in scandir_targets)
+
+    # Deleting the latest clip immediately changes the next query result (no stale cache).
+    latest_path = Path(_storage_probe_sync(fake_hass, str(root), did_filter="cam0", limit=1)["clips"][0]["path"])
+    latest_path.unlink()
+    after = _storage_probe_sync(fake_hass, str(root), did_filter="cam0", limit=1)
+    assert after["by_did"]["cam0"]["clip_count"] == 3
+    assert Path(after["clips"][0]["path"]) != latest_path
+

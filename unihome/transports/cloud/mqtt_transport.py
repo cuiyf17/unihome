@@ -62,12 +62,24 @@ def _is_cloud_watchable_did(did: str) -> bool:
     return not did.lower().startswith(_NON_CLOUD_DID_PREFIXES)
 
 
+def _topic_kind(topic: str) -> str:
+    if topic.endswith("/up/properties_changed/#"):
+        return "properties_changed"
+    if topic.endswith("/up/event_occured/#"):
+        return "event_occured"
+    if topic.endswith("/state/#"):
+        return "state"
+    return "other"
+
+
 def device_topics(did: str) -> list[str]:
-    return [
+    topics = [
         f"device/{did}/up/properties_changed/#",
         f"device/{did}/up/event_occured/#",
-        f"device/{did}/state/#",
     ]
+    if not did.startswith(("proxy.", "blt.")):
+        topics.append(f"device/{did}/state/#")
+    return topics
 
 
 class CloudMqttTransport(Transport):
@@ -107,6 +119,8 @@ class CloudMqttTransport(Transport):
         self._watched: set[str] = set()
         self._pushed_dids: set[str] = set()
         self._pushed_keys: dict[str, set[tuple[int, int]]] = {}
+        self._refused_topics: dict[str, set[str]] = {}
+        self._refused_counts: dict[str, int] = {}
         self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
         self._pending_watch: set[str] = set()
         self._known_dids: set[str] = set(self._initial_dids)
@@ -148,6 +162,50 @@ class CloudMqttTransport(Transport):
 
     def has_push(self, did: str) -> bool:
         return bool(self.health.connected and did in self._watched)
+
+    def _record_refused(self, did: str, refused_list: Iterable[str]) -> None:
+        topics = [t for t in refused_list if t]
+        if not topics:
+            return
+        ref_map = getattr(self, "_refused_topics", None)
+        if ref_map is None:
+            ref_map = self._refused_topics = {}
+        counts = getattr(self, "_refused_counts", None)
+        if counts is None:
+            counts = self._refused_counts = {}
+        bucket = ref_map.get(did)
+        if bucket is None and len(ref_map) < 4096:
+            bucket = ref_map[did] = set()
+        for t in topics:
+            if bucket is not None and len(bucket) < 16:
+                bucket.add(t)
+            kind = _topic_kind(t)
+            counts[kind] = counts.get(kind, 0) + 1
+        _LOG.debug(
+            "cloud mqtt: broker refused %s for %s",
+            ", ".join(_topic_kind(t) for t in topics),
+            did,
+        )
+
+    def diagnostic_stats(self) -> dict[str, Any]:
+        """Return bounded in-memory MQTT subscription and push coverage counts."""
+        ref_map = getattr(self, "_refused_topics", None) or {}
+        counts = getattr(self, "_refused_counts", None) or {}
+        core_dids = sorted(
+            did for did, ts in ref_map.items() if any(not t.endswith("/state/#") for t in ts)
+        )[:64]
+        return {
+            "connected": bool(getattr(getattr(self, "health", None), "connected", False)),
+            "known_dids": len(getattr(self, "_known_dids", ())),
+            "watched_dids": len(getattr(self, "_watched", ())),
+            "pushed_dids": len(getattr(self, "_pushed_dids", ())),
+            "pushed_keys_total": sum(
+                len(v) for v in (getattr(self, "_pushed_keys", None) or {}).values()
+            ),
+            "refused_dids": len(ref_map),
+            "refused_by_topic": dict(counts),
+            "refused_core_dids": core_dids,
+        }
 
     def has_verified_push(self, did: str) -> bool:
         """Return True only when connected, watched, and at least one live push was observed."""
@@ -258,6 +316,9 @@ class CloudMqttTransport(Transport):
     def _on_connect(self) -> None:
         self._auth_paused = False
         self._auth_retried_once = False
+        ref_map = getattr(self, "_refused_topics", None)
+        if ref_map is not None:
+            ref_map.clear()
         subs = getattr(self.client, "_subs", None)
         if isinstance(subs, dict):
             for did in self._known_dids - self._excluded - self._watched:
@@ -410,6 +471,12 @@ class CloudMqttTransport(Transport):
         self._pending_watch.clear()
         self._pushed_dids.clear()
         self._pushed_keys.clear()
+        ref_map = getattr(self, "_refused_topics", None)
+        if ref_map is not None:
+            ref_map.clear()
+        counts = getattr(self, "_refused_counts", None)
+        if counts is not None:
+            counts.clear()
         self._prop_diff.clear()
         sess = getattr(self.client, "session", None)
         if callable(getattr(sess, "clear_prop_diff", None)):
@@ -421,6 +488,10 @@ class CloudMqttTransport(Transport):
     async def set_excluded(self, excluded: Iterable[str]) -> None:
         """Unsubscribe excluded DIDs and re-watch any newly included DIDs."""
         self._excluded = normalize_excluded(excluded)
+        ref_map = getattr(self, "_refused_topics", None)
+        if ref_map is not None:
+            for d in self._excluded:
+                ref_map.pop(d, None)
         async with self._watch_lock:
             to_unwatch = [d for d in self._watched if d in self._excluded]
             if to_unwatch:
@@ -500,17 +571,22 @@ class CloudMqttTransport(Transport):
                                 refused: set[str] = set()
                                 if isinstance(codes, (list, tuple)) and len(codes) == len(new_subs):
                                     for t, code in zip(new_subs, codes, strict=False):
-                                        if code == 0x80:
+                                        if isinstance(code, int) and code >= 0x80:
                                             refused.add(t)
                                 if refused:
                                     self._drop_client_subs(list(refused))
-                                accepted = [
-                                    d
-                                    for d in batch_dids
-                                    if d in self._known_dids
-                                    and d not in self._excluded
-                                    and not any(t in refused for t in device_topics(d))
-                                ]
+                                ref_map = getattr(self, "_refused_topics", None)
+                                accepted: list[str] = []
+                                for d in batch_dids:
+                                    d_topics = device_topics(d)
+                                    d_refused = [t for t in d_topics if t in refused]
+                                    if d_refused:
+                                        self._record_refused(d, d_refused)
+                                        continue
+                                    if ref_map is not None:
+                                        ref_map.pop(d, None)
+                                    if d in self._known_dids and d not in self._excluded:
+                                        accepted.append(d)
                                 self._watched.update(accepted)
                                 dropped = [
                                     d
@@ -526,12 +602,21 @@ class CloudMqttTransport(Transport):
                                 d for d in batch_dids if d in self._known_dids and d not in self._excluded
                             )
                 else:
+                    ref_map = getattr(self, "_refused_topics", None)
                     for did in did_list:
                         if did not in self._known_dids or did in self._excluded:
                             continue
+                        d_refused: list[str] = []
                         for t in device_topics(did):
-                            await self.client.subscribe(t, qos=1)
-                        if did in self._known_dids and did not in self._excluded:
+                            rc = await self.client.subscribe(t, qos=1)
+                            if isinstance(rc, int) and rc >= 0x80:
+                                d_refused.append(t)
+                        if d_refused:
+                            self._drop_client_subs(d_refused)
+                            self._record_refused(did, d_refused)
+                        elif did in self._known_dids and did not in self._excluded:
+                            if ref_map is not None:
+                                ref_map.pop(did, None)
                             self._watched.add(did)
                         else:
                             await self._unsubscribe_topics(device_topics(did))
@@ -544,6 +629,9 @@ class CloudMqttTransport(Transport):
         self._pending_watch.discard(did)
         self._pushed_dids.discard(did)
         self._pushed_keys.pop(did, None)
+        ref_map = getattr(self, "_refused_topics", None)
+        if ref_map is not None:
+            ref_map.pop(did, None)
         self._sync_native_prop_diff()
         async with self._watch_lock:
             if did in self._watched:

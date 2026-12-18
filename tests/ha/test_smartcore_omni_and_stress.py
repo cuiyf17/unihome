@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import resource
 import sys
+from typing import Any
 
 from tests.ha.conftest import (  # noqa: F401
     harness,
@@ -545,3 +546,81 @@ async def test_codex_switchboard_lifecycle_timeout_echo_and_stagger_regressions(
         assert len(stagger) == 0
     finally:
         sb.shutdown()
+
+
+async def test_omni_bridge_fast_path_readback_and_entity_index_validation() -> None:
+    """Verify _resolve_ent_desc cache validation, _readback_prop_bg signature, and _try_hub_fast_path results."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import create_autospec
+
+    from custom_components.unihome.bridges.omni_bridge import SmartCoreOmniManager
+    from unihome.core.bus import EventBus
+    from unihome.core.hub import Hub
+    from unihome.core.types import DeviceInfo, PropKey, PropValue
+    from unihome.router.router import TransportRouter
+
+    did = "proxy.900000000.00005"
+    eid = "climate.test"
+    old_ent = NS(did=did, entity_id=eid, desc=NS(key="ac", props={"on": NS(siid=2, piid=1)}, options={}))
+    new_ent = NS(did=did, entity_id=eid, desc=NS(key="ac", props={"on": NS(siid=2, piid=1)}, options={}))
+    objs: dict[str, Any] = {"id": old_ent}
+    hub = create_autospec(Hub, instance=True)
+    hub.spec_for.return_value = None
+    mgr = SmartCoreOmniManager(NS(), NS(hub=hub, manager=NS(objects=objs)))
+
+    # 1. Same-length in-place replacement invalidates stale object; hot-reload & removal work.
+    assert mgr._resolve_ent_desc(did, eid)[2] is old_ent
+    objs["id"] = new_ent
+    assert mgr._resolve_ent_desc(did, eid)[2] is new_ent
+
+    renamed_ent = NS(did=did, entity_id="climate.renamed", desc=new_ent.desc)
+    objs["id"] = renamed_ent
+    assert mgr._resolve_ent_desc(did, eid)[1] is None
+    assert mgr._resolve_ent_desc(did, "climate.renamed")[2] is renamed_ent
+
+    objs2 = {"id": new_ent}
+    mgr.rt = NS(hub=hub, manager=NS(objects=objs2))
+    assert mgr._resolve_ent_desc(did, eid)[2] is new_ent
+    objs2.clear()
+    assert mgr._resolve_ent_desc(did, eid)[1] is None
+
+    # 2. _readback_prop_bg uses Hub.get_props([PropKey(...)]) and tolerates errors without re-sending writes.
+    mgr.rt = NS(hub=hub, manager=NS(objects={"id": new_ent}))
+    await mgr._readback_prop_bg(hub, did, (2, 2))
+    hub.get_props.assert_awaited_once_with([PropKey(did, 2, 2)])
+    hub.get_props.reset_mock()
+    hub.get_props.side_effect = TimeoutError("read timeout")
+    await mgr._readback_prop_bg(hub, did, (2, 2))
+    assert hub.set_props.await_count == 0
+
+    # 3. _try_hub_fast_path checks returned PropValue codes and keys.
+    for bad_res in (
+        [],
+        [PropValue(PropKey(did, 2, 1), None, code=-4003)],
+        [PropValue(PropKey(did, 2, 2), True, code=0)],
+    ):
+        hub.set_props.return_value = bad_res
+        status, _ = await mgr._try_hub_fast_path(did, eid, "turn_on", {})
+        assert status == "failed"
+
+    # Real Hub retains _unconfirmed_writes on code=1 (protocol accepted, pending confirm).
+    class _AcceptedTransport:
+        kind = TransportKind.MIIO_LAN
+        name = "miio_lan"
+        supports_push = False
+        multi_device_batch = False
+
+        async def set_props(self, values):
+            return [PropValue(v.key, v.value, code=1, source=self.kind) for v in values]
+
+        def can_reach(self, _did: str) -> bool:
+            return True
+
+    bus = EventBus()
+    real_hub = Hub(bus, TransportRouter([_AcceptedTransport()], bus), validate=False)
+    real_hub._on_devices((TransportKind.MIIO_LAN, [DeviceInfo(did=did, model="090615.aircondition.ktp")]))
+    mgr_real = SmartCoreOmniManager(NS(), NS(hub=real_hub, manager=NS(objects={"id": new_ent})))
+    status_ok, pk = await mgr_real._try_hub_fast_path(did, eid, "turn_on", {})
+    assert status_ok == "ok" and pk == (2, 1)
+    assert PropKey(did, 2, 1) in real_hub._unconfirmed_writes
+

@@ -11,6 +11,7 @@ import logging
 import math
 import random
 import re
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -33,6 +34,7 @@ from .entity import EntityManager, UniHomeEntity, effective_platform
 from .core.latency_store import async_load_seeds, async_save_seeds
 from .core.redact import scrub
 from .core.supervisor import ISSUE_LOGIN, Supervisor
+from .core import vrf_poll as _vrf_poll
 
 HISTORY = 60                 # latency samples kept per path (panel sparkline)
 SAMPLE_S = 10.0              # how often a latency sample is taken while the panel is open
@@ -1767,21 +1769,34 @@ class UniHomeRuntime:
         while not getattr(self, "_stopped", False):
             try:
                 full_wait = interval * random.uniform(0.9, 1.1)
-                if interval <= FAST_OCCUPANCY_POLL_S or not self._has_fast_occupancy_targets():
+                has_occ = self._has_fast_occupancy_targets()
+                has_vrf = self._has_fast_vrf_targets()
+                if (interval <= FAST_OCCUPANCY_POLL_S and not has_vrf) or (not has_occ and not has_vrf):
                     await asyncio.sleep(full_wait)
                 else:
                     remaining = full_wait
                     while remaining > 0.0 and not getattr(self, "_stopped", False):
-                        if not self._has_fast_occupancy_targets():
+                        has_occ = self._has_fast_occupancy_targets()
+                        has_vrf = self._has_fast_vrf_targets()
+                        if not has_occ and not has_vrf:
                             await asyncio.sleep(remaining)
                             break
-                        step = min(remaining, FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1))
+                        step_occ = (
+                            FAST_OCCUPANCY_POLL_S * random.uniform(0.9, 1.1)
+                            if has_occ
+                            else remaining
+                        )
+                        step_vrf = self._next_fast_vrf_delay() if has_vrf else remaining
+                        step = min(remaining, step_occ, step_vrf)
                         await asyncio.sleep(step)
                         remaining -= step
                         if getattr(self, "_stopped", False):
                             break
                         if remaining > 1.0:
-                            await self.async_poll_fast_occupancy_once()
+                            if has_occ:
+                                await self.async_poll_fast_occupancy_once()
+                            if has_vrf:
+                                await self.async_poll_fast_vrf_once()
                 if getattr(self, "_stopped", False):
                     break
                 await self.async_poll_once()
@@ -2143,6 +2158,533 @@ class UniHomeRuntime:
                 _back_off(did)
         return ok_count
 
+    def _vrf_tracker(self) -> _vrf_poll.VrfPilotTracker:
+        tracker = getattr(self, "_vrf_pilot", None)
+        if tracker is None:
+            tracker = self._vrf_pilot = _vrf_poll.VrfPilotTracker()
+        return tracker
+
+    def vrf_pilot_diagnostics(self) -> dict[str, Any] | None:
+        tracker = getattr(self, "_vrf_pilot", None)
+        if tracker is None:
+            return None
+        return tracker.snapshot(time.monotonic())
+
+    def _vrf_local_transport(
+        self, did: str, local_transports: list[Any], router: Any
+    ) -> tuple[Any | None, str | None]:
+        if int(getattr(self, "_poll_interval", 0) or 0) <= 0:
+            return (None, "poll_disabled")
+        if did in (getattr(self, "excluded", ()) or ()):
+            return (None, "excluded")
+        rt_pins = getattr(self, "pins", None)
+        r_pins = getattr(router, "_pins", None) if router is not None else None
+        pin_name = (
+            (r_pins.get(did) if isinstance(r_pins, Mapping) else None)
+            or (rt_pins.get(did) if isinstance(rt_pins, Mapping) else None)
+        )
+        pin_base: str | None = None
+        if pin_name:
+            pin_base = sa.kind_str(pin_name).split("#", 1)[0]
+            if pin_base not in LOCAL_KINDS:
+                return (None, "pinned_non_local")
+        stats_name = getattr(router, "stats_name", None) if router is not None else None
+        t_breakers = getattr(router, "_transport_breakers", None) if router is not None else None
+        d_breakers = getattr(router, "_breakers", None) if router is not None else None
+        first_reason: str | None = None
+        for t in local_transports:
+            tkind = sa.kind_str(getattr(t, "kind", ""))
+            tname = None
+            if callable(stats_name):
+                with contextlib.suppress(Exception):
+                    tname = stats_name(t)
+            if pin_name:
+                if "#" in str(pin_name):
+                    if tname != pin_name:
+                        continue
+                elif tkind != pin_base:
+                    continue
+            h = getattr(t, "health", None)
+            if h is not None and getattr(h, "connected", True) is False:
+                first_reason = first_reason or "local_disconnected"
+                continue
+            is_sb = getattr(t, "is_standby_for", None)
+            if callable(is_sb):
+                with contextlib.suppress(Exception):
+                    if is_sb(did):
+                        first_reason = first_reason or "local_standby"
+                        continue
+            push_only = getattr(t, "is_push_only_read", None)
+            if callable(push_only):
+                with contextlib.suppress(Exception):
+                    if push_only(did):
+                        first_reason = first_reason or "local_push_only"
+                        continue
+            if tname and isinstance(t_breakers, Mapping):
+                tbr = t_breakers.get(tname)
+                if tbr is not None and str(getattr(getattr(tbr, "state", None), "name", "") or "") == "OPEN":
+                    first_reason = first_reason or "breaker_open"
+                    continue
+            if tname and isinstance(d_breakers, Mapping):
+                dbr = d_breakers.get((tname, did))
+                if dbr is not None and str(getattr(getattr(dbr, "state", None), "name", "") or "") == "OPEN":
+                    first_reason = first_reason or "breaker_open"
+                    continue
+            can_reach = getattr(t, "can_reach", None)
+            if callable(can_reach):
+                try:
+                    if not can_reach(did):
+                        first_reason = first_reason or "local_unreachable"
+                        continue
+                except Exception:
+                    first_reason = first_reason or "local_unreachable"
+                    continue
+            return (t, None)
+        return (None, first_reason or "no_local")
+
+    def _vrf_collect_targets(
+        self,
+        local_transports: list[Any],
+        router: Any,
+        *,
+        only_dids: set[str] | None = None,
+    ) -> list[
+        tuple[
+            str,
+            Any,
+            Any,
+            tuple[tuple[int, int], ...],
+            float,
+            tuple[tuple[int, int], ...],
+            float,
+        ]
+    ]:
+        if getattr(self, "_stopped", False):
+            return []
+        poll_interval = int(getattr(self, "_poll_interval", 0) or 0)
+        if poll_interval <= 0:
+            return []
+        hub = getattr(self, "hub", None)
+        stack = getattr(self, "stack", None)
+        if hub is None or stack is None:
+            return []
+        devices_map = getattr(hub, "devices", None)
+        if not isinstance(devices_map, Mapping) or not devices_map:
+            return []
+        get_sources = getattr(hub, "sources_view", None)
+        if not callable(get_sources):
+            get_sources = getattr(hub, "sources", None)
+        spec_for = getattr(hub, "spec_for", None)
+        if not callable(get_sources) or not callable(spec_for):
+            return []
+        excluded = getattr(self, "excluded", ()) or ()
+        active_keys_fn = getattr(self, "_active_refresh_keys", None)
+        tracker = self._vrf_tracker()
+        targets: list[
+            tuple[
+                str,
+                Any,
+                Any,
+                tuple[tuple[int, int], ...],
+                float,
+                tuple[tuple[int, int], ...],
+                float,
+            ]
+        ] = []
+        groups_by_parent: dict[str, list[str]] = {}
+        core_iv = _vrf_poll.FAST_VRF_CORE_INTERVAL_S
+        for did, info in list(devices_map.items()):
+            if only_dids is not None and did not in only_dids:
+                continue
+            if did in excluded or not _vrf_poll.is_pilot_vrf(did, info):
+                continue
+            if not get_sources(did):
+                continue
+            spec = spec_for(did)
+            if spec is None:
+                continue
+            local_tr, skip_reason = self._vrf_local_transport(did, local_transports, router)
+            if local_tr is None:
+                tracker.note_skip(skip_reason or "no_local")
+                continue
+            model = str(getattr(info, "model", "") or "")
+            core_pairs, core_interval, slow_pairs, slow_interval = _vrf_poll.resolve_groups(
+                did, model, spec, poll_interval, active_keys_fn
+            )
+            if not core_pairs and not slow_pairs:
+                continue
+            core_iv = core_interval
+            parent_did = _vrf_poll.parent_did_of(did, info)
+            groups_by_parent.setdefault(parent_did, []).append(did)
+            targets.append(
+                (did, info, local_tr, core_pairs, core_interval, slow_pairs, slow_interval)
+            )
+        if targets:
+            tracker.ensure_stagger(groups_by_parent, core_iv, time.monotonic())
+        return targets
+
+    def _has_fast_vrf_targets(self) -> bool:
+        if getattr(self, "_stopped", False) or int(getattr(self, "_poll_interval", 0) or 0) <= 0:
+            return False
+        hub = getattr(self, "hub", None)
+        stack = getattr(self, "stack", None)
+        if hub is None or stack is None:
+            return False
+        devices_map = getattr(hub, "devices", None)
+        if not isinstance(devices_map, Mapping) or not devices_map:
+            return False
+        excluded = getattr(self, "excluded", ()) or ()
+        if not any(
+            did not in excluded and _vrf_poll.is_pilot_vrf(did, info)
+            for did, info in list(devices_map.items())
+        ):
+            return False
+        _, _, _, local_transports, router, *_ = self._poll_transport_context()
+        return bool(self._vrf_collect_targets(local_transports, router))
+
+    def _next_fast_vrf_delay(self) -> float:
+        tracker = getattr(self, "_vrf_pilot", None)
+        if tracker is None:
+            return _vrf_poll.FAST_VRF_CORE_INTERVAL_S
+        _, _, _, local_transports, router, *_ = self._poll_transport_context()
+        targets = self._vrf_collect_targets(local_transports, router)
+        if not targets:
+            return _vrf_poll.FAST_VRF_CORE_INTERVAL_S
+        return tracker.next_delay(
+            [
+                (did, core_pairs, core_interval, slow_pairs, slow_interval)
+                for did, _info, _tr, core_pairs, core_interval, slow_pairs, slow_interval in targets
+            ],
+            time.monotonic(),
+        )
+
+    async def _vrf_read_local(
+        self, did: str, local_tr: Any, pairs: tuple[tuple[int, int], ...]
+    ) -> list[Any] | None:
+        from unihome.core.types import PropKey
+
+        keys = [PropKey(did, s, p) for s, p in pairs]
+        if not keys:
+            return []
+        hub = self.hub
+        is_real_hub = callable(getattr(hub, "_store", None)) and "get_props" not in getattr(
+            hub, "__dict__", {}
+        )
+        if is_real_hub and not callable(getattr(local_tr, "get_props", None)):
+            return []
+        use_direct = is_real_hub
+        reader = local_tr.get_props if use_direct else hub.get_props
+        cached_fn = getattr(hub, "cached", None)
+        out: list[Any] | None = None
+        changed_pairs: list[tuple[int, int]] = []
+        for idx in range(0, len(keys), 10):
+            chunk = keys[idx : idx + 10]
+            real_read_t0 = sys.modules["time"].monotonic()
+            res = await reader(chunk)
+            if res is None:
+                continue
+            if out is None:
+                out = []
+            for pv in res:
+                out.append(pv)
+                k = getattr(pv, "key", None)
+                if use_direct:
+                    prev = cached_fn(k) if (k is not None and callable(cached_fn)) else None
+                    stored = hub._store(pv, kind="read", read_t0=real_read_t0)
+                    if k is not None and getattr(pv, "code", -1) == 0 and stored:
+                        cur = cached_fn(k) if callable(cached_fn) else pv
+                        cur_val = getattr(cur, "value", getattr(pv, "value", None))
+                        if (
+                            prev is None
+                            or getattr(prev, "code", -1) != 0
+                            or prev.value != cur_val
+                        ):
+                            changed_pairs.append((k.siid, k.piid))
+                elif k is not None and getattr(pv, "code", -1) == 0:
+                    changed_pairs.append((k.siid, k.piid))
+        if changed_pairs:
+            with contextlib.suppress(Exception):
+                self._notify_props_batch(did, list(dict.fromkeys(changed_pairs)))
+        return out
+
+    async def _run_vrf_targets(
+        self,
+        targets: list[
+            tuple[
+                str,
+                Any,
+                Any,
+                tuple[tuple[int, int], ...],
+                float,
+                tuple[tuple[int, int], ...],
+                float,
+            ]
+        ],
+    ) -> int:
+        if not targets or getattr(self, "_stopped", False):
+            return 0
+        tracker = self._vrf_tracker()
+        inflight = getattr(self, "_vrf_inflight", None)
+        if inflight is None:
+            inflight = self._vrf_inflight = set()
+        now = time.monotonic()
+        by_parent: dict[
+            str,
+            list[
+                tuple[
+                    str,
+                    Any,
+                    tuple[tuple[int, int], ...],
+                    float,
+                    str,
+                ]
+            ],
+        ] = {}
+        for did, info, local_tr, core_pairs, core_interval, slow_pairs, slow_interval in targets:
+            if did in inflight:
+                tracker.note_skip("in_flight")
+                continue
+            pairs, kind = tracker.plan_due(
+                did, core_pairs, core_interval, slow_pairs, slow_interval, now
+            )
+            if not pairs or kind is None:
+                continue
+            parent = _vrf_poll.parent_did_of(did, info)
+            by_parent.setdefault(parent, []).append((did, local_tr, pairs, core_interval, kind))
+        if not by_parent:
+            return 0
+
+        sem = asyncio.Semaphore(4)
+
+        async def _run_one(
+            did: str,
+            local_tr: Any,
+            pairs: tuple[tuple[int, int], ...],
+            core_interval: float,
+            kind: str,
+        ) -> int:
+            if getattr(self, "_stopped", False):
+                return 0
+            inflight.add(did)
+            try:
+                tracker.record_read_attempt(kind)
+                res = await self._vrf_read_local(did, local_tr, pairs)
+            except Exception as err:
+                _LOG.debug("vrf %s poll failed for %s: %s", kind, did, type(err).__name__)
+                tracker.record_failure(did, core_interval, time.monotonic())
+                return 0
+            finally:
+                inflight.discard(did)
+
+            if res is None:
+                tracker.record_read(did, pairs, time.monotonic())
+                return 1
+            ok_pvs = [
+                pv
+                for pv in res
+                if getattr(pv, "code", -1) == 0 and getattr(pv, "key", None) is not None
+            ]
+            if not ok_pvs:
+                tracker.record_failure(did, core_interval, time.monotonic())
+                return 0
+            ok_values = {
+                (pv.key.siid, pv.key.piid): getattr(pv, "value", None) for pv in ok_pvs
+            }
+            tracker.record_read(did, ok_values.keys(), time.monotonic())
+            tracker.clear_unconfirmed_matching(did, ok_values)
+            return 1
+
+        async def _run_parent(
+            jobs: list[tuple[str, Any, tuple[tuple[int, int], ...], float, str]]
+        ) -> int:
+            ok = 0
+            async with sem:
+                for did, local_tr, pairs, core_interval, kind in jobs:
+                    ok += await _run_one(did, local_tr, pairs, core_interval, kind)
+            return ok
+
+        counts = await asyncio.gather(*(_run_parent(jobs) for jobs in by_parent.values()))
+        return sum(counts)
+
+    async def async_poll_fast_vrf_once(self) -> int:
+        if getattr(self, "_stopped", False):
+            return 0
+        _, _, _, local_transports, router, *_ = self._poll_transport_context()
+        targets = self._vrf_collect_targets(local_transports, router)
+        if not targets:
+            return 0
+        return await self._run_vrf_targets(targets)
+
+    def _cancel_vrf_confirm_timers(self, did: str | None = None) -> None:
+        handles = getattr(self, "_vrf_confirm_handles", None)
+        tasks = getattr(self, "_vrf_confirm_tasks", None)
+        if did is None:
+            if handles:
+                for h in list(handles.values()):
+                    h.cancel()
+                handles.clear()
+            if tasks:
+                cur = None
+                with contextlib.suppress(RuntimeError):
+                    cur = asyncio.current_task()
+                for t in list(tasks.values()):
+                    if t is not cur and not t.done():
+                        t.cancel()
+                tasks.clear()
+            return
+        if handles:
+            h = handles.pop(did, None)
+            if h is not None:
+                h.cancel()
+        if tasks:
+            t = tasks.pop(did, None)
+            cur = None
+            with contextlib.suppress(RuntimeError):
+                cur = asyncio.current_task()
+            if t is not None and t is not cur and not t.done():
+                t.cancel()
+
+    def schedule_vrf_write_confirm(
+        self, did: str, values: Mapping[tuple[int, int], Any]
+    ) -> None:
+        """Schedule read-only local verification (3s then 8s) after a pilot VRF write."""
+        if getattr(self, "_stopped", False) or not values:
+            return
+        if int(getattr(self, "_poll_interval", 0) or 0) <= 0:
+            return
+        if did in (getattr(self, "excluded", ()) or ()):
+            return
+        hub = getattr(self, "hub", None)
+        dev_fn = getattr(hub, "device", None) if hub is not None else None
+        info = dev_fn(did) if callable(dev_fn) else None
+        if not _vrf_poll.is_pilot_vrf(did, info):
+            return
+        _, _, _, local_transports, router, *_ = self._poll_transport_context()
+        local_tr, skip_reason = self._vrf_local_transport(did, local_transports, router)
+        tracker = self._vrf_tracker()
+        if local_tr is None:
+            tracker.note_skip(skip_reason or "no_local")
+            return
+        self._cancel_vrf_confirm_timers(did)
+        delays = _vrf_poll.FAST_VRF_CONFIRM_DELAYS_S
+        if not delays:
+            return
+        spec_for = getattr(hub, "spec_for", None)
+        spec = spec_for(did) if callable(spec_for) else None
+        core_pairs: tuple[tuple[int, int], ...] = tuple(values)
+        if spec is not None:
+            resolved_core, _, _, _ = _vrf_poll.resolve_groups(
+                did,
+                str(getattr(info, "model", "") or ""),
+                spec,
+                int(getattr(self, "_poll_interval", 60) or 60),
+                getattr(self, "_active_refresh_keys", None),
+            )
+            if resolved_core:
+                core_pairs = resolved_core
+        token = tracker.begin_confirm(did, values, time.monotonic())
+        try:
+            loop = getattr(getattr(self, "hass", None), "loop", None) or asyncio.get_running_loop()
+        except RuntimeError:
+            tracker.cancel_confirm(did)
+            return
+        handles = getattr(self, "_vrf_confirm_handles", None)
+        if handles is None:
+            handles = self._vrf_confirm_handles = {}
+        tasks = getattr(self, "_vrf_confirm_tasks", None)
+        if tasks is None:
+            tasks = self._vrf_confirm_tasks = {}
+
+        def _schedule_step(step_idx: int, delay_s: float) -> None:
+            if getattr(self, "_stopped", False):
+                return
+            late = loop.call_later(max(0.01, float(delay_s)), _fire_step, step_idx)
+            handles[did] = late
+
+        def _fire_step(step_idx: int) -> None:
+            handles.pop(did, None)
+            if getattr(self, "_stopped", False):
+                return
+            task = loop.create_task(_verify_step(step_idx))
+            tasks[did] = task
+
+            def _cleanup(done: asyncio.Task[Any]) -> None:
+                if tasks.get(did) is done:
+                    tasks.pop(did, None)
+
+            task.add_done_callback(_cleanup)
+
+        async def _verify_step(step_idx: int) -> None:
+            if getattr(self, "_stopped", False):
+                return
+            if int(getattr(self, "_poll_interval", 0) or 0) <= 0 or did in (
+                getattr(self, "excluded", ()) or ()
+            ):
+                tracker.cancel_confirm(did)
+                return
+            pending_keys = tracker.confirm_keys(did, token)
+            if not pending_keys:
+                return
+            _, _, _, cur_local, cur_router, *_ = self._poll_transport_context()
+            cur_tr, cur_reason = self._vrf_local_transport(did, cur_local, cur_router)
+            if cur_tr is None:
+                tracker.note_skip(cur_reason or "no_local")
+                tracker.finish_confirm_unconfirmed(did, token)
+                return
+            read_pairs = tuple(dict.fromkeys((*core_pairs, *pending_keys)))[:10]
+            read_started_at = time.monotonic()
+            from unihome.core.types import PropKey
+
+            uw_map = getattr(self.hub, "_unconfirmed_writes", None)
+            saved_uw: dict[PropKey, tuple[float, Any]] = {}
+            if isinstance(uw_map, dict):
+                for sp in pending_keys:
+                    pk = PropKey(did, sp[0], sp[1])
+                    if pk in uw_map:
+                        saved_uw[pk] = uw_map[pk]
+            ok_values: dict[tuple[int, int], Any] = {}
+            inflight = getattr(self, "_vrf_inflight", None)
+            if inflight is None:
+                inflight = self._vrf_inflight = set()
+            inflight.add(did)
+            try:
+                res = await self._vrf_read_local(did, cur_tr, read_pairs)
+            except Exception as err:
+                _LOG.debug("vrf write confirm read failed for %s: %s", did, type(err).__name__)
+                res = []
+            finally:
+                inflight.discard(did)
+
+            if res is not None:
+                ok_values = {
+                    (pv.key.siid, pv.key.piid): getattr(pv, "value", None)
+                    for pv in res
+                    if getattr(pv, "code", -1) == 0 and getattr(pv, "key", None) is not None
+                }
+                if ok_values:
+                    tracker.record_read(did, ok_values.keys(), time.monotonic())
+            active, completed = tracker.reconcile_confirm(did, token, ok_values, read_started_at)
+            if not completed and saved_uw and isinstance(uw_map, dict):
+                for pk, entry_val in saved_uw.items():
+                    if (pk.siid, pk.piid) in tracker.confirm_keys(did, token) and pk not in uw_map:
+                        uw_map[pk] = entry_val
+            if completed or not active:
+                return
+            cur_delays = _vrf_poll.FAST_VRF_CONFIRM_DELAYS_S
+            if step_idx + 1 < len(cur_delays):
+                next_wait = float(cur_delays[step_idx + 1]) - float(cur_delays[step_idx])
+                _schedule_step(step_idx + 1, max(0.01, next_wait))
+                return
+            leftover = tracker.finish_confirm_unconfirmed(did, token)
+            if leftover:
+                _LOG.debug(
+                    "VRF write for %s left unconfirmed after confirm reads: %s",
+                    did,
+                    sorted(leftover),
+                )
+
+        _schedule_step(0, float(delays[0]))
+
     def _sleepy_cloud_http_available(self, did: str) -> bool:
         """Return True when an active, non-standby, non-broken cloud_http transport can reach *did*."""
         stack = getattr(self, "stack", None)
@@ -2314,6 +2856,7 @@ class UniHomeRuntime:
         meter_srcs: dict[str, set[str]] = {}
         unpushed_dids: list[str] = []
         local_mips_push_dids: list[str] = []
+        vrf_pilot_dids: set[str] = set()
 
         def _has_local_mips_push(tdid: str, tsrcs: set[str]) -> bool:
             for t in wide_push:
@@ -2348,6 +2891,17 @@ class UniHomeRuntime:
                     if backoff is None or now >= backoff[1]:
                         local_mips_push_dids.append(did)
                 continue      # transport-wide push covers every prop of the device
+            if (
+                poll_interval > 0
+                and _vrf_poll.is_pilot_vrf(did, info)
+                and callable(hub_spec_for)
+                and hub_spec_for(did) is not None
+            ):
+                local_tr, skip_reason = self._vrf_local_transport(did, local_transports, router)
+                if local_tr is not None:
+                    vrf_pilot_dids.add(did)
+                    continue
+                self._vrf_tracker().note_skip(skip_reason or "no_local")
             is_sleepy = _is_sleepy_or_passive_device(self.hub, did, info)
             sleepy_spec = (
                 hub_spec_for(did)
@@ -2573,7 +3127,12 @@ class UniHomeRuntime:
                     continue
                 catchup_jobs.append((did, need_keys))
 
-        if not eligible and not meter_jobs and not unpushed_jobs and not catchup_jobs:
+        vrf_targets = (
+            self._vrf_collect_targets(local_transports, router, only_dids=vrf_pilot_dids)
+            if vrf_pilot_dids
+            else []
+        )
+        if not eligible and not meter_jobs and not unpushed_jobs and not catchup_jobs and not vrf_targets:
             return 0
 
         def _is_cloud_routed(did: str, srcs: set[str]) -> bool:
@@ -2755,6 +3314,8 @@ class UniHomeRuntime:
         ]
         if all_cloud_keys:
             ops.append(_run_cloud_batch())
+        if vrf_targets:
+            ops.append(self._run_vrf_targets(vrf_targets))
         if not ops:
             return 0
         results = await asyncio.gather(*ops)
@@ -2895,6 +3456,13 @@ class UniHomeRuntime:
             except Exception:
                 _LOG.debug("poll task raised during stop", exc_info=True)
         self._cancel_auto_trim_handle()
+        self._cancel_vrf_confirm_timers()
+        vrf_inflight = getattr(self, "_vrf_inflight", None)
+        if vrf_inflight is not None:
+            vrf_inflight.clear()
+        vrf_pilot = getattr(self, "_vrf_pilot", None)
+        if vrf_pilot is not None:
+            vrf_pilot.clear()
         self._poll_backoff.clear()
         fast_bo = getattr(self, "_fast_occ_backoff", None)
         if fast_bo is not None:
@@ -5000,6 +5568,31 @@ class UniHomeRuntime:
             )
         if self._poll_backoff:
             self._poll_backoff.pop(did, None)
+        if did.startswith("proxy."):
+            hub_ref = getattr(self, "hub", None)
+            dev_fn = getattr(hub_ref, "device", None) if hub_ref is not None else None
+            info = dev_fn(did) if callable(dev_fn) else None
+            if _vrf_poll.is_pilot_vrf(did, info):
+                tracker = self._vrf_tracker()
+                core_pairs: tuple[tuple[int, int], ...] = ()
+                spec_fn = getattr(hub_ref, "spec_for", None) if hub_ref is not None else None
+                spec = spec_fn(did) if callable(spec_fn) else None
+                if spec is not None:
+                    core_pairs, _, _, _ = _vrf_poll.resolve_groups(
+                        did,
+                        str(getattr(info, "model", "") or ""),
+                        spec,
+                        int(getattr(self, "_poll_interval", 60) or 60),
+                        getattr(self, "_active_refresh_keys", None),
+                    )
+                if tracker.record_push(
+                    did,
+                    (key.siid, key.piid),
+                    getattr(pv, "value", None),
+                    time.monotonic(),
+                    core_pairs=core_pairs,
+                ):
+                    self._cancel_vrf_confirm_timers(did)
         self.supervisor.reads.note_push(did)
         self.last_seen[did] = time.time()
         if len(self.last_seen) > 4096:
@@ -7116,6 +7709,7 @@ class UniHomeRuntime:
             note = getattr(reads, "note_push", None)
             if callable(note):
                 note(did)
+            self.schedule_vrf_write_confirm(did, values)
         if bad or not res:
             code = bad[0].code if bad else -1
             raise HomeAssistantError(f"UniHome: device {did} rejected the write (code {code})")

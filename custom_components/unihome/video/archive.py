@@ -307,7 +307,7 @@ def _storage_probe_sync(
 ) -> dict[str, Any]:
     root = resolve_archive_dir(hass, raw_dir, validate_writable=False)
     default_dir = str(default_archive_dir(hass).resolve(strict=False))
-    clips = _scan_clips_sync(root, read_sidecars=False)
+    clips = _scan_clips_sync(root, read_sidecars=False, did_filter=did_filter)
     total_bytes = sum(int(c["size_bytes"]) for c in clips)
     clip_count = len(clips)
 
