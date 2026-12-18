@@ -20,12 +20,13 @@ from urllib.parse import urljoin
 
 from aiohttp import ClientTimeout, web
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.legacy import _is_allowed_xiaomi_url
 from unihome.transports.cloud.regions import CloudEndpoints
 
-from .._util import run_blocking
+from .._util import get_device_by_did, iter_entity_entries, run_blocking
 from ..const import DOMAIN
 from .go2rtc import scrub_media_url
 
@@ -40,7 +41,9 @@ DEFAULT_ARCHIVE_OPTIONS: dict[str, Any] = {
     "max_mb": 2048,
     "max_days": 30,
     "max_files": 0,
+    "selection_mode": "all",
     "devices": [],
+    "device_overrides": {},
     "poll_interval_s": 300,
     "save_thumbnail": True,
 }
@@ -130,13 +133,50 @@ def normalize_archive_options(raw: Any) -> dict[str, Any]:
                 if len(devices) >= 64:
                     break
 
+    raw_mode = str(src.get("selection_mode") or "").strip().lower()
+    selection_mode = raw_mode if raw_mode in ("all", "selected") else ("selected" if devices else "all")
+
+    raw_ov_map = src.get("device_overrides")
+    device_overrides: dict[str, dict[str, int]] = {}
+    if isinstance(raw_ov_map, Mapping):
+        for raw_did, raw_ov in raw_ov_map.items():
+            did_k = str(raw_did or "").strip()[:64]
+            if not did_k or not isinstance(raw_ov, Mapping):
+                continue
+            cleaned: dict[str, int] = {}
+            v_mb = raw_ov.get("max_mb")
+            if v_mb not in (None, "", 0, "0"):
+                clamped_mb = _clamp_int(v_mb, 0, 50, 1_048_576)
+                if clamped_mb > 0:
+                    cleaned["max_mb"] = clamped_mb
+            v_days = raw_ov.get("max_days")
+            if v_days not in (None, ""):
+                try:
+                    if int(v_days) >= 0:
+                        cleaned["max_days"] = _clamp_int(v_days, 30, 0, 3650)
+                except (TypeError, ValueError):
+                    pass
+            v_files = raw_ov.get("max_files")
+            if v_files not in (None, ""):
+                try:
+                    if int(v_files) >= 0:
+                        cleaned["max_files"] = _clamp_int(v_files, 0, 0, 100_000)
+                except (TypeError, ValueError):
+                    pass
+            if cleaned:
+                device_overrides[did_k] = cleaned
+                if len(device_overrides) >= 64:
+                    break
+
     return {
         "enabled": bool(src.get("enabled", False)),
         "storage_dir": raw_dir,
         "max_mb": max_mb,
         "max_days": max_days,
         "max_files": max_files,
+        "selection_mode": selection_mode,
         "devices": devices,
+        "device_overrides": device_overrides,
         "poll_interval_s": poll_s,
         "save_thumbnail": bool(src.get("save_thumbnail", True)),
     }
@@ -270,6 +310,26 @@ def _storage_probe_sync(
     total_bytes = sum(int(c["size_bytes"]) for c in clips)
     clip_count = len(clips)
 
+    by_did: dict[str, dict[str, Any]] = {}
+    for c in clips:
+        sdid = str(c["did"])
+        sz = int(c["size_bytes"])
+        row = by_did.get(sdid)
+        if row is None:
+            by_did[sdid] = {
+                "did": sdid,
+                "name": str(c.get("name") or sdid),
+                "model": str(c.get("model") or ""),
+                "clip_count": 1,
+                "total_bytes": sz,
+                "last_clip_time_ms": int(c.get("create_time_ms") or 0),
+                "last_event_type": str(c.get("event_type") or ""),
+                "last_filename": str(c.get("filename") or ""),
+            }
+        else:
+            row["clip_count"] += 1
+            row["total_bytes"] += sz
+
     filtered = clips
     if did_filter:
         sdid = sanitize_did(did_filter)
@@ -295,6 +355,7 @@ def _storage_probe_sync(
         "total_bytes": total_bytes,
         "disk_free_bytes": disk_free,
         "disk_total_bytes": disk_total,
+        "by_did": by_did,
         "clips": filtered,
     }
 
@@ -493,37 +554,92 @@ def prune_archive_sync(
     max_mb: int,
     max_days: int,
     max_files: int,
+    device_overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, int]:
-    """Enforce retention caps (days, file count, capacity) oldest-first on managed clip files."""
+    """Enforce per-device overrides and global retention caps oldest-first."""
     clips = _scan_clips_sync(root)
     if not clips:
         return {"deleted": 0, "freed_bytes": 0, "clip_count": 0, "total_bytes": 0}
 
-    oldest_first = list(reversed(clips))
-    total_bytes = sum(int(c["size_bytes"]) for c in oldest_first)
-    remaining = len(oldest_first)
+    ov_by_sdid: dict[str, dict[str, int]] = {}
+    if isinstance(device_overrides, Mapping):
+        for raw_did, raw_ov in device_overrides.items():
+            if not isinstance(raw_ov, Mapping):
+                continue
+            sdid = sanitize_did(str(raw_did or ""))
+            parsed_ov: dict[str, int] = {}
+            for k in ("max_mb", "max_days", "max_files"):
+                if k in raw_ov and raw_ov[k] is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        parsed_ov[k] = int(raw_ov[k])
+            if parsed_ov:
+                ov_by_sdid[sdid] = parsed_ov
+
+    active: list[dict[str, Any] | None] = [dict(c) for c in reversed(clips)]
+    total_bytes = sum(int(c["size_bytes"]) for c in active if c is not None)
+    remaining = len(active)
+    dev_counts: dict[str, int] = {}
+    dev_bytes: dict[str, int] = {}
+    for c in active:
+        if c is None:
+            continue
+        sd = str(c["did"])
+        dev_counts[sd] = dev_counts.get(sd, 0) + 1
+        dev_bytes[sd] = dev_bytes.get(sd, 0) + int(c["size_bytes"])
+
     deleted = 0
     freed = 0
-    cutoff_ms = int(time.time() * 1000) - int(max_days) * 86_400_000 if max_days > 0 else 0
+    now_ms = int(time.time() * 1000)
     max_bytes = int(max_mb) * 1024 * 1024 if max_mb > 0 else 0
 
-    for idx, clip in enumerate(oldest_first):
-        drop = False
-        if cutoff_ms > 0 and int(clip["create_time_ms"]) < cutoff_ms:
-            drop = True
-        elif max_files > 0 and remaining > max_files:
-            drop = True
-        elif max_bytes > 0 and total_bytes > max_bytes and remaining > 1:
-            drop = True
-        if not drop:
-            continue
-        _unlink_clip_group_sync(root, str(clip["did"]), str(clip["stem"]))
+    def _drop_idx(idx: int) -> None:
+        nonlocal total_bytes, remaining, deleted, freed
+        clip = active[idx]
+        if clip is None:
+            return
+        sd = str(clip["did"])
+        _unlink_clip_group_sync(root, sd, str(clip["stem"]))
         sz = int(clip["size_bytes"])
         total_bytes = max(0, total_bytes - sz)
+        dev_bytes[sd] = max(0, dev_bytes.get(sd, 0) - sz)
+        dev_counts[sd] = max(0, dev_counts.get(sd, 0) - 1)
         remaining -= 1
         deleted += 1
         freed += sz
-        oldest_first[idx] = {}
+        active[idx] = None
+
+    # Pass 1: age check (per-device max_days override if present, else global max_days)
+    # and per-device count/size caps.
+    for idx, clip in enumerate(active):
+        if clip is None:
+            continue
+        sd = str(clip["did"])
+        ov = ov_by_sdid.get(sd, {})
+        eff_days = ov["max_days"] if "max_days" in ov else int(max_days)
+        cutoff_ms = now_ms - eff_days * 86_400_000 if eff_days > 0 else 0
+        ov_files = ov.get("max_files", 0)
+        ov_bytes = ov["max_mb"] * 1024 * 1024 if ov.get("max_mb", 0) > 0 else 0
+        drop = False
+        if cutoff_ms > 0 and int(clip["create_time_ms"]) < cutoff_ms:
+            drop = True
+        elif ov_files > 0 and dev_counts.get(sd, 0) > ov_files:
+            drop = True
+        elif ov_bytes > 0 and dev_bytes.get(sd, 0) > ov_bytes and dev_counts.get(sd, 0) > 1:
+            drop = True
+        if drop:
+            _drop_idx(idx)
+
+    # Pass 2: global file count & total capacity caps oldest-first.
+    for idx, clip in enumerate(active):
+        if clip is None:
+            continue
+        drop = False
+        if max_files > 0 and remaining > max_files:
+            drop = True
+        elif max_bytes > 0 and total_bytes > max_bytes and remaining > 1:
+            drop = True
+        if drop:
+            _drop_idx(idx)
 
     return {
         "deleted": deleted,
@@ -545,6 +661,45 @@ def delete_clip_sync(root: Path, did: str, filename: str) -> bool:
         return False
     _unlink_clip_group_sync(root_res, did, mp4_path.stem)
     return True
+
+
+def _delete_clip_with_meta_sync(
+    root: Path, did: str, filename: str
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Delete one clip and return ``(deleted, file_id, newest_remaining_for_did)``."""
+    if not SAFE_DID_RE.match(did) or not CLIP_FILE_RE.match(filename) or not filename.endswith(".mp4"):
+        raise ValueError("invalid clip identifier")
+    root_res = root.resolve(strict=False)
+    mp4_path = (root_res / did / filename).resolve(strict=False)
+    if not mp4_path.is_relative_to(root_res) or mp4_path.is_symlink():
+        raise ValueError("invalid clip path")
+    if not mp4_path.is_file():
+        return False, "", None
+
+    stem = mp4_path.stem
+    fid = stem.split("_", 2)[-1]
+    json_path = mp4_path.with_suffix(".json")
+    if json_path.is_file() and not json_path.is_symlink():
+        with contextlib.suppress(OSError, ValueError):
+            if json_path.stat().st_size <= _MAX_SIDECAR_BYTES:
+                meta = json.loads(json_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("file_id"):
+                    fid = str(meta["file_id"])
+
+    _unlink_clip_group_sync(root_res, did, stem)
+
+    remaining = _scan_clips_sync(root_res)
+    newest: dict[str, Any] | None = None
+    for c in remaining:
+        if str(c.get("did") or "") == did:
+            newest = {
+                "create_time_ms": c["create_time_ms"],
+                "event_type": c["event_type"],
+                "media_content_id": c["media_content_id"],
+                "duration_s": c["duration_s"],
+            }
+            break
+    return True, fid, newest
 
 
 def resolve_clip_file_sync(root: Path, did: str, filename: str) -> tuple[Path, str] | None:
@@ -697,6 +852,7 @@ class VideoClipArchive:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._active_procs: set[asyncio.subprocess.Process] = set()
         self._seen: dict[str, tuple[float, bool]] = {}
+        self._deleted_fids: set[str] = set()
         self._seen_loaded = False
         self._last_dir_key: str | None = None
         self._last_clip_by_did: dict[str, dict[str, Any]] = {}
@@ -773,6 +929,8 @@ class VideoClipArchive:
         cur_dir = str(cfg.get("storage_dir") or "")
         if self._last_dir_key is not None and self._last_dir_key != cur_dir:
             self._seen.clear()
+            self._deleted_fids.clear()
+            self._last_clip_by_did.clear()
             self._seen_loaded = False
         self._last_dir_key = cur_dir
         if cfg["enabled"] and not self._stopped:
@@ -819,7 +977,13 @@ class VideoClipArchive:
     def eligible_devices(self) -> list[dict[str, str]]:
         """Return candidate Xiaomi camera/doorbell/cateye devices for UI selection."""
         return [
-            {"did": did, "name": name, "model": model}
+            {
+                "did": did,
+                "sanitized_did": sanitize_did(did),
+                "name": name,
+                "model": model,
+                "entity_id": self._find_camera_entity_id(did),
+            }
             for did, name, model in self._eligible_entries()
         ]
 
@@ -827,6 +991,7 @@ class VideoClipArchive:
         cfg = self.config()
         eligible = {did: (did, name, model) for did, name, model in self._eligible_entries()}
         selected = cfg.get("devices") or []
+        mode = str(cfg.get("selection_mode") or ("selected" if selected else "all")).strip().lower()
         if only_did:
             hit = eligible.get(only_did)
             if hit is not None:
@@ -834,9 +999,14 @@ class VideoClipArchive:
             hub = getattr(self.runtime, "hub", None)
             info = getattr(hub, "devices", {}).get(only_did) if hub is not None else None
             if info is not None:
-                return [(only_did, str(getattr(info, "name", "") or only_did), str(getattr(info, "model", "") or ""))]
+                src_fn = getattr(hub, "sources", None)
+                spec_fn = getattr(hub, "spec_for", None)
+                srcs = src_fn(only_did) if callable(src_fn) else None
+                spec = spec_fn(only_did) if callable(spec_fn) else None
+                if is_xiaomi_archive_candidate(only_did, info, srcs, spec):
+                    return [(only_did, str(getattr(info, "name", "") or only_did), str(getattr(info, "model", "") or ""))]
             return []
-        if selected:
+        if mode == "selected":
             return [eligible[d] for d in selected if d in eligible]
         return list(eligible.values())
 
@@ -875,6 +1045,9 @@ class VideoClipArchive:
         with contextlib.suppress(OSError, ValueError):
             root = resolve_archive_dir(self.hass, self.config()["storage_dir"])
             await run_blocking(self.hass, _cleanup_stale_tmp_sync, root)
+            await self._ensure_seen_loaded(root)
+            for did in list(self._last_clip_by_did):
+                self._notify_camera_state(did)
         await self._async_bg_sync(did=None)
 
     async def _async_bg_sync(self, *, did: str | None) -> None:
@@ -887,10 +1060,23 @@ class VideoClipArchive:
         if self._seen_loaded:
             return
         existing = await run_blocking(self.hass, _scan_clips_sync, root)
+        eligible_by_sdid = {sanitize_did(did): did for did, _n, _m in self._eligible_entries()}
         for c in existing:
             fid = str(c.get("file_id") or "")
             if fid:
                 self._seen[fid] = (float(c.get("duration_s") or 0.0), bool(c.get("is_over", True)))
+            sdid = str(c.get("did") or "")
+            if sdid:
+                summary = {
+                    "create_time_ms": c.get("create_time_ms") or 0,
+                    "event_type": c.get("event_type") or "Event",
+                    "media_content_id": c.get("media_content_id") or "",
+                    "duration_s": c.get("duration_s") or 0.0,
+                }
+                self._last_clip_by_did.setdefault(sdid, summary)
+                raw_did = eligible_by_sdid.get(sdid)
+                if raw_did and raw_did != sdid:
+                    self._last_clip_by_did.setdefault(raw_did, summary)
         self._seen_loaded = True
 
     async def _resolve_key_bytes(
@@ -1127,13 +1313,44 @@ class VideoClipArchive:
         finally:
             await run_blocking(self.hass, shutil.rmtree, work_dir, True)
 
+    def _find_camera_entity(self, did: str) -> tuple[Any | None, str]:
+        mgr = getattr(self.runtime, "manager", None)
+        objs = getattr(mgr, "objects", None)
+        by_did = getattr(mgr, "_known_by_did", None)
+        if isinstance(by_did, Mapping) and isinstance(objs, Mapping):
+            for uid in by_did.get(did, ()):
+                ent = objs.get(uid)
+                eid = str(getattr(ent, "entity_id", "") or "")
+                if eid.startswith("camera."):
+                    return ent, eid
+        if isinstance(objs, Mapping):
+            for ent in objs.values():
+                if getattr(ent, "did", None) == did:
+                    eid = str(getattr(ent, "entity_id", "") or "")
+                    if eid.startswith("camera."):
+                        return ent, eid
+        if self.hass is not None:
+            with contextlib.suppress(Exception):
+                dev_reg = dr.async_get(self.hass)
+                ent_reg = er.async_get(self.hass)
+                dev = get_device_by_did(dev_reg, did)
+                dev_id = getattr(dev, "id", None) if dev is not None else None
+                if dev_id:
+                    for ent in iter_entity_entries(ent_reg):
+                        eid = str(getattr(ent, "entity_id", "") or "")
+                        if eid.startswith("camera.") and getattr(ent, "device_id", None) == dev_id:
+                            return None, eid
+        return None, ""
+
     def _find_camera_entity_id(self, did: str) -> str:
-        entities = getattr(getattr(self.runtime, "manager", None), "known", None)
-        if isinstance(entities, Mapping):
-            for eid, ent in entities.items():
-                if getattr(ent, "did", None) == did and str(eid).startswith("camera."):
-                    return str(eid)
-        return ""
+        return self._find_camera_entity(did)[1]
+
+    def _notify_camera_state(self, did: str) -> None:
+        ent, _eid = self._find_camera_entity(did)
+        write_state = getattr(ent, "async_write_ha_state", None) if ent is not None else None
+        if callable(write_state):
+            with contextlib.suppress(Exception):
+                write_state()
 
     async def async_sync(
         self,
@@ -1196,6 +1413,9 @@ class VideoClipArchive:
                         self._schedule_debounced_sync(t_did, _INCOMPLETE_RETRY_S)
                         skipped += 1
                         continue
+                    if fid in self._deleted_fids:
+                        skipped += 1
+                        continue
                     prev = self._seen.get(fid)
                     if prev is not None:
                         prev_dur, prev_over = prev
@@ -1236,6 +1456,7 @@ class VideoClipArchive:
                         "duration_s": saved_row["duration_s"],
                     }
                     self.manager.xiaomi.invalidate_still(t_did)
+                    self._notify_camera_state(t_did)
 
                     bus = getattr(self.hass, "bus", None)
                     fire = getattr(bus, "async_fire", None)
@@ -1281,6 +1502,7 @@ class VideoClipArchive:
             max_mb=int(cfg["max_mb"]),
             max_days=int(cfg["max_days"]),
             max_files=int(cfg["max_files"]),
+            device_overrides=cfg.get("device_overrides") or None,
         )
 
     async def async_resolve_clip_file(self, did: str, filename: str) -> tuple[Path, str] | None:
@@ -1293,7 +1515,27 @@ class VideoClipArchive:
         """Delete one archived ``.mp4`` clip and its paired thumbnail/metadata."""
         cfg = self.config()
         root = await run_blocking(self.hass, resolve_archive_dir, self.hass, cfg["storage_dir"], validate_writable=False)
-        return await run_blocking(self.hass, delete_clip_sync, root, did, filename)
+        deleted, fid, newest = await run_blocking(
+            self.hass, _delete_clip_with_meta_sync, root, did, filename
+        )
+        if deleted:
+            if fid:
+                self._seen.pop(fid, None)
+                if len(self._deleted_fids) >= 4096:
+                    self._deleted_fids.clear()
+                self._deleted_fids.add(fid)
+            sdid = sanitize_did(did)
+            keys = [did, sdid]
+            for e_did, _n, _m in self._eligible_entries():
+                if sanitize_did(e_did) == sdid and e_did not in keys:
+                    keys.append(e_did)
+            for k in keys:
+                if newest is not None:
+                    self._last_clip_by_did[k] = newest
+                else:
+                    self._last_clip_by_did.pop(k, None)
+            self._notify_camera_state(did)
+        return deleted
 
     async def async_list_clips(
         self,
@@ -1342,10 +1584,50 @@ class VideoClipArchive:
         return out
 
     async def async_status(self) -> dict[str, Any]:
-        """Return archive settings, disk usage, ffmpeg readiness, and eligible devices."""
+        """Return archive settings, disk usage, ffmpeg readiness, and per-device stats."""
         cfg = self.config()
         await self.manager.supervisor.async_has_ffmpeg()
         snap = await run_blocking(self.hass, _storage_probe_sync, self.hass, cfg["storage_dir"])
+        by_did = snap.get("by_did") or {}
+        selected_set = set(cfg.get("devices") or [])
+        mode = str(cfg.get("selection_mode") or ("selected" if selected_set else "all")).strip().lower()
+        overrides = cfg.get("device_overrides") or {}
+        eligible_rows: list[dict[str, Any]] = []
+        eligible_sdids: set[str] = set()
+        eligible_by_sdid: dict[str, str] = {}
+        for dev in self.eligible_devices():
+            sdid = dev["sanitized_did"]
+            eligible_sdids.add(sdid)
+            eligible_by_sdid[sdid] = dev["did"]
+            per_dev = by_did.get(sdid) or {}
+            eligible_rows.append({
+                **dev,
+                "selected": mode == "all" or dev["did"] in selected_set,
+                "clip_count": int(per_dev.get("clip_count") or 0),
+                "total_bytes": int(per_dev.get("total_bytes") or 0),
+                "last_clip_time_ms": int(per_dev.get("last_clip_time_ms") or 0),
+                "last_event_type": str(per_dev.get("last_event_type") or ""),
+                "override": dict(overrides.get(dev["did"]) or {}),
+            })
+        for c in snap.get("clips") or ():
+            sdid = str(c.get("did") or "")
+            if not sdid:
+                continue
+            summary = {
+                "create_time_ms": c.get("create_time_ms") or 0,
+                "event_type": c.get("event_type") or "Event",
+                "media_content_id": c.get("media_content_id") or "",
+                "duration_s": c.get("duration_s") or 0.0,
+            }
+            self._last_clip_by_did.setdefault(sdid, summary)
+            raw_did = eligible_by_sdid.get(sdid)
+            if raw_did and raw_did != sdid:
+                self._last_clip_by_did.setdefault(raw_did, summary)
+        archived_only = [
+            dict(row)
+            for sdid, row in sorted(by_did.items())
+            if sdid not in eligible_sdids
+        ]
         return {
             "config": cfg,
             "resolved_dir": snap["resolved_dir"],
@@ -1357,10 +1639,48 @@ class VideoClipArchive:
             "ffmpeg_available": bool(self.manager.supervisor.ffmpeg_path),
             "last_sync_at": self._last_sync_at,
             "last_error": self._last_error,
-            "eligible_devices": self.eligible_devices(),
+            "eligible_devices": eligible_rows,
+            "archived_only_devices": archived_only,
+            "by_did": by_did,
             "busy": self._lock.locked(),
+        }
+
+    async def async_device_summary(self, did: str) -> dict[str, Any]:
+        """Return archive quota, clip count, and latest clip summary for one camera did."""
+        cfg = self.config()
+        sdid = sanitize_did(did)
+        snap = await run_blocking(
+            self.hass,
+            _storage_probe_sync,
+            self.hass,
+            cfg["storage_dir"],
+            did_filter=sdid,
+            limit=1,
+        )
+        eligible_map = {d: (n, m) for d, n, m in self._eligible_entries()}
+        is_eligible = did in eligible_map
+        selected_list = cfg.get("devices") or []
+        mode = str(cfg.get("selection_mode") or ("selected" if selected_list else "all")).strip().lower()
+        is_selected = is_eligible and (mode == "all" or did in selected_list)
+        per_dev = (snap.get("by_did") or {}).get(sdid) or {}
+        return {
+            "did": did,
+            "sanitized_did": sdid,
+            "name": eligible_map[did][0] if is_eligible else str(per_dev.get("name") or did),
+            "model": eligible_map[did][1] if is_eligible else str(per_dev.get("model") or ""),
+            "entity_id": self._find_camera_entity_id(did),
+            "eligible": is_eligible,
+            "enabled": bool(cfg.get("enabled", False)),
+            "selection_mode": mode,
+            "selected": is_selected,
+            "override": dict((cfg.get("device_overrides") or {}).get(did) or {}),
+            "clip_count": int(per_dev.get("clip_count") or 0),
+            "total_bytes": int(per_dev.get("total_bytes") or 0),
+            "last_clip_time_ms": int(per_dev.get("last_clip_time_ms") or 0),
+            "last_event_type": str(per_dev.get("last_event_type") or ""),
+            "last_filename": str(per_dev.get("last_filename") or ""),
         }
 
     def last_clip(self, did: str) -> dict[str, Any] | None:
         """Return metadata of the most recently archived clip for *did* if known."""
-        return self._last_clip_by_did.get(did)
+        return self._last_clip_by_did.get(did) or self._last_clip_by_did.get(sanitize_did(did))

@@ -749,6 +749,15 @@ class Hub:
         cur = dmap.get(sp_key) if dmap is not None else None
         ts = pv.ts
         if cur is not None and cur.ts > ts:
+            if _LOG.isEnabledFor(logging.DEBUG):
+                _LOG.debug(
+                    "hub prop drop stale %s %d:%d=%r src=%s",
+                    did,
+                    siid,
+                    key.piid,
+                    pv.value,
+                    getattr(pv.source, "value", pv.source),
+                )
             return
         val = pv.value
         dev_specs = self._dev_specs
@@ -756,6 +765,15 @@ class Hub:
             spec = dev_specs.get(did)
             if spec is not None:
                 pv, _ = _decode_pv_with_spec(spec, key, pv, val)
+        if _LOG.isEnabledFor(logging.DEBUG):
+            _LOG.debug(
+                "hub prop %s %d:%d=%r src=%s",
+                did,
+                siid,
+                key.piid,
+                pv.value,
+                getattr(pv.source, "value", pv.source),
+            )
         if dmap is None:
             did_values[did] = {sp_key: pv}
         else:
@@ -1046,9 +1064,24 @@ class Hub:
                     if p is not None:
                         check_readable(p)
             read_t0 = time.monotonic()
-            for pv in await self.router.get_props(need):
+            fetched = await self.router.get_props(need)
+            for pv in fetched:
                 self._store(pv, kind="read", read_t0=read_t0)
                 result[pv.key] = (self._get_pv(pv.key) or pv) if pv.code == 0 else pv
+            if _LOG.isEnabledFor(logging.DEBUG):
+                dids = list(dict.fromkeys(k.did for k in need))[:6]
+                errs = [
+                    (pv.key.did, pv.key.siid, pv.key.piid, pv.code)
+                    for pv in fetched
+                    if pv.code != 0
+                ][:6]
+                _LOG.debug(
+                    "hub get_props n=%d %.0fms dids=%s errs=%s",
+                    len(need),
+                    (time.monotonic() - read_t0) * 1000.0,
+                    dids,
+                    errs,
+                )
         return [result.get(k) or PropValue(key=k, value=None, code=-1) for k in keys]
 
     async def get(self, did: str, siid: int, piid: int, *, max_age: float | None = None) -> Any:
@@ -1087,6 +1120,14 @@ class Hub:
             return []
         t0 = time.monotonic()
         res = await self.router.set_props(out)
+        if _LOG.isEnabledFor(logging.DEBUG):
+            _LOG.debug(
+                "hub set_props %s n=%d %.0fms res=%s",
+                did,
+                len(out),
+                (time.monotonic() - t0) * 1000.0,
+                [(r.key.siid, r.key.piid, r.code, getattr(r.source, "value", r.source)) for r in res],
+            )
         sent = {pv.key: pv for pv in out}
         now = time.monotonic()
         if self._write_ts:

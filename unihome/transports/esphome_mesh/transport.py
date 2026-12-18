@@ -40,6 +40,7 @@ DEFAULT_ACK_TIMEOUT_S = 3.0
 _BATCH_ACK_TIMEOUT_CAP_S = 0.8
 _GET_CONCURRENCY = 3
 _MAX_CACHED_PROPS = 2048
+_SLEEPY_CACHE_TTL_S = 60.0
 _MISSING = object()
 _ST_HB_LE = struct.Struct("<HB")
 _ST_HhB_LE = struct.Struct("<HhB")
@@ -274,10 +275,12 @@ class EspHomeMeshTransport(Transport):
         }
         self._heard_dids: set[str] = set()
         self._heard_prop_dids: set[str] = set()
+        self._heard_prop_keys: dict[str, set[tuple[int, int]]] = {}
         self._unreachable_dids: set[str] = set()
         self._reset_dids: set[str] = set()
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str]] = collections.OrderedDict()
         self._cached_props: collections.OrderedDict[tuple[str, int, int], Any] = collections.OrderedDict()
+        self._cached_prop_ts: dict[tuple[str, int, int], float] = {}
         self.avg_ack_ms: float | None = None
         self._write_locks: dict[str, asyncio.Lock] = {}
         self._seq_alloc_lock = asyncio.Lock()
@@ -326,8 +329,10 @@ class EspHomeMeshTransport(Transport):
         if pkey in self._cached_props:
             self._cached_props.move_to_end(pkey)
         self._cached_props[pkey] = value
+        self._cached_prop_ts[pkey] = time.monotonic()
         while len(self._cached_props) > _MAX_CACHED_PROPS:
-            self._cached_props.popitem(last=False)
+            evicted_k, _ = self._cached_props.popitem(last=False)
+            self._cached_prop_ts.pop(evicted_k, None)
 
     def _prune_write_locks(self) -> None:
         for did in [d for d, lk in self._write_locks.items() if d not in self.state.devices and not lk.locked()]:
@@ -341,11 +346,13 @@ class EspHomeMeshTransport(Transport):
             self._write_locks.pop(did, None)
         self._heard_dids.discard(did)
         self._heard_prop_dids.discard(did)
+        self._heard_prop_keys.pop(did, None)
         self._unreachable_dids.discard(did)
         self._reset_dids.discard(did)
         self._last_tx_meta.pop(did, None)
         for pk in [k for k in self._cached_props if k[0] == did]:
             self._cached_props.pop(pk, None)
+            self._cached_prop_ts.pop(pk, None)
         for vk in [k for k in self._pending_cmd_verify if k[0] == did]:
             self._cancel_pending_verify(vk)
         self._sync_mesh_to_adapter()
@@ -354,6 +361,7 @@ class EspHomeMeshTransport(Transport):
         if did and (emit or did not in self._heard_dids):
             self._heard_dids.discard(did)
             self._heard_prop_dids.discard(did)
+            self._heard_prop_keys.pop(did, None)
             self._unreachable_dids.add(did)
             if emit:
                 self.bus.publish(AVAILABILITY, AvailEvent(did, False, self.kind, origin=self))
@@ -363,6 +371,10 @@ class EspHomeMeshTransport(Transport):
             self._reset_dids.add(did)
             self._heard_dids.discard(did)
             self._heard_prop_dids.discard(did)
+            self._heard_prop_keys.pop(did, None)
+            for pk in [k for k in self._cached_props if k[0] == did]:
+                self._cached_props.pop(pk, None)
+                self._cached_prop_ts.pop(pk, None)
             self.bus.publish(AVAILABILITY, AvailEvent(did, False, self.kind, origin=self))
 
     def clear_device_reset(self, did: str) -> None:
@@ -456,7 +468,7 @@ class EspHomeMeshTransport(Transport):
             return await self.pool.send_mesh_pdus_detailed(pdus)
 
     def _learn_from_message(self, msg: meshmod.MeshMessage, _source_node: str) -> None:
-        self.correlator.resolve(msg)
+        resolved = self.correlator.resolve(msg)
         hit = self.state.device_by_address(msg.src)
         if hit is None:
             return
@@ -545,13 +557,24 @@ class EspHomeMeshTransport(Transport):
                 )
         elif msg.kind == "light_hsl":
             _ensure_sig_rule(2, 4, "uint32", elem_idx, "8278")
-        self._record_verify_message(dev, elem_idx, msg)
+        self._record_verify_message(dev, elem_idx, msg, unsolicited=not bool(resolved))
         if msg.kind in ("miot_status", "miot_event", "onoff", "lightness", "ctl", "ctl_temp", "light_hsl"):
             self._heard_prop_dids.add(dev.did)
         if self._mark_device_heard(dev.did):
             self.bus.publish(AVAILABILITY, AvailEvent(dev.did, True, self.kind, origin=self))
 
-    def _check_verify_prop(self, dev: MeshDeviceSpec, siid: int, piid: int, val: Any) -> None:
+    def _check_verify_prop(
+        self, dev: MeshDeviceSpec, siid: int, piid: int, val: Any, *, unsolicited: bool = True
+    ) -> None:
+        if _LOG.isEnabledFor(logging.DEBUG):
+            _LOG.debug("esphome_mesh prop %s %d:%d=%r unsolicited=%s", dev.did, siid, piid, val, unsolicited)
+        if unsolicited:
+            keys = self._heard_prop_keys.get(dev.did)
+            if keys is None:
+                if len(self._heard_prop_keys) < 8192:
+                    self._heard_prop_keys[dev.did] = {(int(siid), int(piid))}
+            elif len(keys) < 256:
+                keys.add((int(siid), int(piid)))
         self._cache_prop_value(dev.did, siid, piid, val)
         pending = self._pending_cmd_verify.get((dev.did, siid, piid))
         if pending is None:
@@ -570,18 +593,20 @@ class EspHomeMeshTransport(Transport):
             if tx_meta is not None:
                 self._record_ack_rtt(dev.did, (time.monotonic() - tx_meta[0]) * 1000.0, bearer=tx_meta[1])
 
-    def _record_verify_message(self, dev: MeshDeviceSpec, elem_idx: int, msg: meshmod.MeshMessage) -> None:
+    def _record_verify_message(
+        self, dev: MeshDeviceSpec, elem_idx: int, msg: meshmod.MeshMessage, *, unsolicited: bool = True
+    ) -> None:
         d = msg.data
         kind = msg.kind
         if kind == "onoff":
-            self._check_verify_prop(dev, 2 + elem_idx, 1, bool(d.get("on")))
+            self._check_verify_prop(dev, 2 + elem_idx, 1, bool(d.get("on")), unsolicited=unsolicited)
         elif kind == "miot_status":
             siid = int(d["siid"])
             piid = int(d["piid"])
             fmt = dev.formats.get((siid, piid), "")
             val = meshmod.decode_miot_value(fmt, bytes(d.get("raw") or b""), miot_type=d.get("miot_type"))
             if val is not None:
-                self._check_verify_prop(dev, siid, piid, val)
+                self._check_verify_prop(dev, siid, piid, val, unsolicited=unsolicited)
         elif kind == "lightness":
             bri = meshmod.sig_lightness_to_miot(
                 d["lightness"],
@@ -590,7 +615,7 @@ class EspHomeMeshTransport(Transport):
                 (2, 2),
                 pct_scale=meshmod.is_pct_sig_lightness_model(getattr(dev, "model", "")),
             )
-            self._check_verify_prop(dev, 2, 2, bri)
+            self._check_verify_prop(dev, 2, 2, bri, unsolicited=unsolicited)
         elif kind == "ctl":
             bri = meshmod.sig_lightness_to_miot(
                 d["lightness"],
@@ -599,16 +624,16 @@ class EspHomeMeshTransport(Transport):
                 (2, 2),
                 pct_scale=meshmod.is_pct_sig_lightness_model(getattr(dev, "model", "")),
             )
-            self._check_verify_prop(dev, 2, 2, bri)
-            self._check_verify_prop(dev, 2, 3, d["temperature"])
+            self._check_verify_prop(dev, 2, 2, bri, unsolicited=unsolicited)
+            self._check_verify_prop(dev, 2, 3, d["temperature"], unsolicited=unsolicited)
         elif kind == "ctl_temp":
-            self._check_verify_prop(dev, 2, 3, d["temperature"])
+            self._check_verify_prop(dev, 2, 3, d["temperature"], unsolicited=unsolicited)
         elif kind == "light_hsl":
             bri = meshmod.sig_lightness_to_miot(
                 d["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
             )
-            self._check_verify_prop(dev, 2, 2, bri)
-            self._check_verify_prop(dev, 2, 4, d["rgb"])
+            self._check_verify_prop(dev, 2, 2, bri, unsolicited=unsolicited)
+            self._check_verify_prop(dev, 2, 4, d["rgb"], unsolicited=unsolicited)
 
     def _cancel_pending_verify(self, key: tuple[str, int, int]) -> None:
         prev = self._pending_cmd_verify.pop(key, None)
@@ -767,7 +792,15 @@ class EspHomeMeshTransport(Transport):
     def supports_push(self) -> bool:
         return True
 
+    def _all_proxies_conflicted(self) -> bool:
+        return bool(
+            self.pool.has_connected_proxy
+            and not getattr(self.pool, "has_unconflicted_proxy", True)
+        )
+
     def has_push(self, did: str) -> bool:
+        if self._all_proxies_conflicted():
+            return False
         return bool(
             self.health.connected
             and self.can_reach(did)
@@ -777,6 +810,13 @@ class EspHomeMeshTransport(Transport):
     def has_verified_push(self, did: str) -> bool:
         """Return True only after receiving a live Mesh state/event message for *did*."""
         return bool(self.has_push(did) and did in self._heard_prop_dids)
+
+    def has_pushed_key(self, did: str, siid: int, piid: int) -> bool:
+        """Return True when live push is active and *(siid, piid)* was heard for *did*."""
+        return bool(
+            self.has_verified_push(did)
+            and (int(siid), int(piid)) in self._heard_prop_keys.get(did, ())
+        )
 
     @property
     def channel(self) -> str:
@@ -848,6 +888,7 @@ class EspHomeMeshTransport(Transport):
         self.health.connected = False
         self.health.state = "idle"
         self._write_locks.clear()
+        self._heard_prop_keys.clear()
         for d in self.state.devices.values():
             self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
 
@@ -946,15 +987,39 @@ class EspHomeMeshTransport(Transport):
             if meshmod.is_group_address(dev.pri_address):
                 raise NotSupported(f"mesh group address does not support get_props: {k.did}")
             if _is_sleepy_mesh_device(dev):
-                cached = self._cached_props.get((k.did, k.siid, k.piid), _MISSING)
-                if cached is not _MISSING:
+                pkey = (k.did, int(k.siid), int(k.piid))
+                cached = self._cached_props.get(pkey, _MISSING)
+                ts = self._cached_prop_ts.get(pkey)
+                if (
+                    cached is not _MISSING
+                    and not self._all_proxies_conflicted()
+                    and ts is not None
+                    and (time.monotonic() - ts) <= _SLEEPY_CACHE_TTL_S
+                ):
                     results[idx] = PropValue(key=k, value=cached, code=0, source=self.kind)
                     continue
+                if _LOG.isEnabledFor(logging.DEBUG) and cached is not _MISSING:
+                    _LOG.debug(
+                        "esphome_mesh sleepy cache bypass %s %d:%d (conflicted=%s age=%s)",
+                        k.did,
+                        k.siid,
+                        k.piid,
+                        self._all_proxies_conflicted(),
+                        f"{time.monotonic() - ts:.1f}s" if ts is not None else "none",
+                    )
                 raise NotSupported(f"passive/battery mesh device does not support active get_props: {k.did}")
             active_items.append((idx, k, dev))
 
         if not active_items:
             return [r for r in results if r is not None]
+
+        if self._all_proxies_conflicted():
+            if _LOG.isEnabledFor(logging.DEBUG):
+                _LOG.debug(
+                    "esphome_mesh get_props failover: all connected proxies report subscription_conflict (%s)",
+                    [k.did for _, k, _ in active_items[:6]],
+                )
+            raise TransportError("all ESPHome BLE proxies report advertisement subscription conflict")
 
         async with self._seq_alloc_lock:
             await self._async_prepare_seq(max(1, len(active_items) * 2))

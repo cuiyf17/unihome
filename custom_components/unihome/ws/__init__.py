@@ -326,6 +326,7 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
             "pair_lock",
             "hibernate",
             "archive_save",
+            "archive_device_save",
             "archive_sync",
             "archive_list",
             "archive_delete",

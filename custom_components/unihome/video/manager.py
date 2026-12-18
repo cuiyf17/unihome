@@ -2282,33 +2282,131 @@ class VideoManager:
                 await self.archive.async_prune()
             return {"ok": True, "video": await self.async_build_panel_summary()}
 
-        if action == "archive_sync":
-            did_s = str(raw_cfg.get("did") or "").strip() or None
-            res = await self.archive.async_sync(did=did_s)
+        if action == "archive_device_save":
+            did_s = str(raw_cfg.get("did") or "").strip()[:64]
+            if not did_s:
+                raise ValueError("did is required")
+            cur_arc = normalize_archive_options(cfg.get("archive"))
+            eligible_dids = [e["did"] for e in self.archive.eligible_devices()]
+            mode = str(cur_arc.get("selection_mode") or "all")
+            devs = list(cur_arc.get("devices") or [])
+            ov_map = {k: dict(v) for k, v in (cur_arc.get("device_overrides") or {}).items()}
+            next_enabled = bool(cur_arc.get("enabled", False))
+
+            has_toggle = "selected" in raw_cfg or "enabled" in raw_cfg
+            if has_toggle:
+                want = bool(raw_cfg.get("selected") if "selected" in raw_cfg else raw_cfg.get("enabled"))
+                if want:
+                    if did_s not in eligible_dids:
+                        raise ValueError("device is not eligible for Xiaomi event clip archiving")
+                    if not next_enabled and not devs and mode == "all":
+                        # Turning on a specific camera when global archive was off selects just this camera.
+                        next_enabled = True
+                        mode = "selected"
+                        devs = [did_s]
+                    else:
+                        next_enabled = True
+                        if mode == "selected" and did_s not in devs:
+                            devs.append(did_s)
+                else:
+                    if mode == "all":
+                        mode = "selected"
+                        devs = [d for d in eligible_dids if d != did_s]
+                    else:
+                        devs = [d for d in devs if d != did_s]
+
+            if "override" in raw_cfg:
+                raw_ov = raw_cfg.get("override")
+                if isinstance(raw_ov, Mapping):
+                    ov_map[did_s] = dict(raw_ov)
+                else:
+                    ov_map.pop(did_s, None)
+            elif any(k in raw_cfg for k in ("max_mb", "max_days", "max_files")):
+                dev_ov = dict(ov_map.get(did_s) or {})
+                for k in ("max_mb", "max_days", "max_files"):
+                    if k in raw_cfg:
+                        val = raw_cfg.get(k)
+                        if val in (None, "") or (k == "max_mb" and val in (0, "0")):
+                            dev_ov.pop(k, None)
+                        else:
+                            dev_ov[k] = val
+                if dev_ov:
+                    ov_map[did_s] = dev_ov
+                else:
+                    ov_map.pop(did_s, None)
+
+            next_arc = normalize_archive_options({
+                **cur_arc,
+                "enabled": next_enabled,
+                "selection_mode": mode,
+                "devices": devs,
+                "device_overrides": ov_map,
+            })
+            await run_blocking(
+                self.hass,
+                resolve_archive_dir,
+                self.hass,
+                next_arc["storage_dir"],
+                validate_writable=bool(next_arc["enabled"]),
+            )
+            self._save_config({**cfg, "archive": next_arc})
+            if next_arc["enabled"]:
+                await self.archive.async_prune()
             return {
-                **res,
+                "ok": True,
                 "video": await self.async_build_panel_summary(),
-                "clips": await self.archive.async_list_clips(limit=60),
+                "device": await self.archive.async_device_summary(did_s),
             }
 
-        if action == "archive_list":
+        if action == "archive_sync":
             did_s = str(raw_cfg.get("did") or "").strip() or None
+            filter_did = str(raw_cfg.get("filter_did") or "").strip() or None
             try:
                 lim = min(200, max(1, int(raw_cfg.get("limit") or 60)))
             except (TypeError, ValueError):
                 lim = 60
-            return {"ok": True, "clips": await self.archive.async_list_clips(did=did_s, limit=lim)}
+            res = await self.archive.async_sync(did=did_s)
+            out: dict[str, Any] = {
+                **res,
+                "video": await self.async_build_panel_summary(),
+                "clips": await self.archive.async_list_clips(did=filter_did, limit=lim),
+            }
+            if did_s:
+                out["device"] = await self.archive.async_device_summary(did_s)
+            elif filter_did:
+                out["device"] = await self.archive.async_device_summary(filter_did)
+            return out
+
+        if action == "archive_list":
+            did_s = str(raw_cfg.get("filter_did") or raw_cfg.get("did") or "").strip() or None
+            try:
+                lim = min(200, max(1, int(raw_cfg.get("limit") or 60)))
+            except (TypeError, ValueError):
+                lim = 60
+            out_list: dict[str, Any] = {
+                "ok": True,
+                "clips": await self.archive.async_list_clips(did=did_s, limit=lim),
+            }
+            if did_s:
+                out_list["device"] = await self.archive.async_device_summary(did_s)
+            return out_list
 
         if action == "archive_delete":
             did_s = str(raw_cfg.get("did") or "").strip()
             fn_s = str(raw_cfg.get("filename") or "").strip()
+            filter_did = str(raw_cfg.get("filter_did") or "").strip() or None
             if not did_s or not fn_s:
                 raise ValueError("did and filename are required")
+            try:
+                lim = min(200, max(1, int(raw_cfg.get("limit") or 60)))
+            except (TypeError, ValueError):
+                lim = 60
             deleted = await self.archive.async_delete_clip(did_s, fn_s)
             return {
                 "ok": deleted,
                 "video": await self.async_build_panel_summary(),
-                "clips": await self.archive.async_list_clips(limit=60),
+                "clips": await self.archive.async_list_clips(did=filter_did, limit=lim),
+                "device": await self.archive.async_device_summary(filter_did or did_s),
             }
 
         raise ValueError(f"unsupported video action: {action}")

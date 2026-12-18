@@ -193,3 +193,32 @@ def test_kpi_tiles_and_camera_archive_shortcuts():
     assert "export function openCameraArchive(" in utils_src
     assert 'data-fn="set_open_cameras"' in root_src
     assert 'data-fn="go_cam_archive"' in dev_src
+
+
+def test_per_camera_archive_ui_contracts():
+    utils_src = (FE / "view-utils.js").read_text(encoding="utf-8")
+    eco_src = (FE / "ecosystems-view.js").read_text(encoding="utf-8")
+    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    for fn_name in (
+        "safeClipUrl",
+        "fmtClipBytes",
+        "fmtClipTime",
+        "fmtClipDuration",
+        "fmtClipEventType",
+        "arcDraftKey",
+        "getClipCacheVersion",
+        "bumpClipCacheVersion",
+    ):
+        assert f"export function {fn_name}(" in utils_src
+    assert 's.startsWith("https://")' not in utils_src.split("export function safeClipUrl", 1)[1].split("}", 1)[0]
+    assert ".cam-arc-row{" in eco_src
+    assert 'role="tablist"' in eco_src
+    assert 'eb("vid_arc_del_arm"' in eco_src
+    assert 'data-fn="vid_open_cam_arc"' in eco_src
+    assert "d.eco_rtc_eid" in eco_src and "panel._s.ecosystems" not in eco_src and "ecoRtcEid" not in eco_src
+    assert "vid_arc_loaded_ver" in eco_src
+    assert "_resolveArchiveCam" in dev_src and "_renderDeviceClipsCard" in dev_src
+    assert 'data-fn="dev_clip_play"' in dev_src and 'data-mode="dev_arc_toggle"' in dev_src
+    assert "archiveDid ?" in dev_src
+    assert "xiaomi_p2p_webrtc" in dev_src
+    assert "panel._s?.ecosystems" not in dev_src and "panel?._s?.ecosystems" not in dev_src

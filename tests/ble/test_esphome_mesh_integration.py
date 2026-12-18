@@ -1410,3 +1410,77 @@ def test_pool_build_proxy_row_preserves_host_for_shared_node() -> None:
     assert row["host"] == "10.10.10.200"
     assert row["port"] == 6053
     assert row["subscription_conflict"] is True
+
+
+@pytest.mark.asyncio
+async def test_esphome_mesh_pushed_key_and_conflict_failover(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unihome.transports._common import mark_connected
+    from unihome.transports.base import NotSupported, TransportError
+
+    bus = EventBus()
+    state = MeshStateStore(
+        net_key=NET,
+        app_key=APP,
+        unicast_address=0x0001,
+        seq=50,
+        devices={
+            "hb01_1": MeshDeviceSpec(
+                did="hb01_1",
+                mac=MAC1,
+                pri_address=0x0040,
+                model="linp.sensor_occupy.hb01",
+                category="sensor",
+            ),
+            "sleepy_1": MeshDeviceSpec(
+                did="sleepy_1",
+                mac="AA:BB:CC:DD:EE:02",
+                pri_address=0x0041,
+                model="lumi.sensor_motion.agl02",
+                category="motion_sensor",
+            ),
+        },
+    )
+    adapter = BleAdapter(bus)
+    tr = EspHomeMeshTransport(bus, state, adapter=adapter)
+    mark_connected(tr)
+    try:
+        # Receiving illuminance (2, 5) must NOT mark occupancy (2, 1) as pushed.
+        pdu_lux = mesh.build_unsegmented_access_pdu(
+            net_key=NET,
+            app_key=APP,
+            iv_index=0,
+            seq=12,
+            src=0x0040,
+            dst=state.unicast_address,
+            access=mesh.OP_MIOT_STATUS + bytes([2, 5]) + b"\x20\x00\x00\x00" + bytes([5, mesh.MIOT_TYPE_NUMBER]),
+        )
+        adapter.ingest_mesh_pdu(pdu_lux, source=TransportKind.BLE, source_node="ha_bt")
+        assert tr.has_verified_push("hb01_1") is True
+        assert tr.has_pushed_key("hb01_1", 2, 5) is True
+        assert tr.has_pushed_key("hb01_1", 2, 1) is False
+
+        # All connected proxies reporting subscription_conflict disables has_push and fails over get_props.
+        tr.pool._clients["p1"] = SimpleNamespace(
+            connected=True, subscription_conflict=True, close=lambda: asyncio.sleep(0)
+        )
+        assert tr.pool.has_unconflicted_proxy is False
+        assert tr.has_push("hb01_1") is False
+        assert tr.has_verified_push("hb01_1") is False
+        assert tr.has_pushed_key("hb01_1", 2, 5) is False
+        with pytest.raises(TransportError, match="subscription conflict"):
+            await tr.get_props([PropKey("hb01_1", 2, 1)])
+
+        # Clear conflict: sleepy cache valid within 60s, bypassed once older than 60s.
+        tr.pool._clients["p1"].subscription_conflict = False
+        assert tr.pool.has_unconflicted_proxy is True
+        assert tr.has_pushed_key("hb01_1", 2, 5) is True
+
+        tr._cache_prop_value("sleepy_1", 2, 1, True)
+        res = await tr.get_props([PropKey("sleepy_1", 2, 1)])
+        assert res and res[0].value is True
+
+        tr._cached_prop_ts[("sleepy_1", 2, 1)] -= 120.0
+        with pytest.raises(NotSupported, match="passive/battery mesh device"):
+            await tr.get_props([PropKey("sleepy_1", 2, 1)])
+    finally:
+        await tr.stop()

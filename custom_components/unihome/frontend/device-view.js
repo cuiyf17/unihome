@@ -1,5 +1,5 @@
 // Lazy-loaded device control and settings dialog view.
-import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openCameraArchive, openMoreInfo, opt, pickLocale, rangeSlider, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
+import { bumpClipCacheVersion, COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtClipBytes, fmtClipDuration, fmtClipEventType, fmtClipTime, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, getClipCacheVersion, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openCameraArchive, openMoreInfo, opt, pickLocale, rangeSlider, safeClipUrl, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
 
 export { fmtBytes, fmtScaledValUnit, fmtUnit, fmtUptime };
 
@@ -815,6 +815,11 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .dev-log-empty{padding:16px;text-align:center;font-size:12.5px;color:var(--uh-sec)}
 .dev-log-shimmer{padding:12px 16px;display:grid;gap:8px}
 .dev-log-shimmer i{display:block;height:14px;border-radius:6px;background:linear-gradient(90deg,color-mix(in oklab,var(--uh-sec) 8%,transparent) 25%,color-mix(in oklab,var(--uh-sec) 15%,transparent) 50%,color-mix(in oklab,var(--uh-sec) 8%,transparent) 75%);background-size:200% 100%;animation:htShimmer 1.3s infinite linear}
+.dev-clip-list{display:grid;gap:8px;padding:10px 14px}
+.dev-clip-row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;border:1px solid var(--uh-div);background:color-mix(in oklab,var(--uh-s2) 32%,var(--uh-s1))}
+.dev-clip-thumb{width:96px;height:54px;object-fit:cover;border-radius:8px;background:var(--uh-s1);flex:none}
+.dev-clip-player{padding:10px 14px;border-bottom:1px solid var(--uh-div)}
+.dev-clip-player video{width:100%;max-height:300px;border-radius:10px;background:#000;display:block}
 @media (max-width:600px){
   dialog.dev-dlg{width:100%;max-width:100%;height:85vh;height:85dvh;max-height:92vh;max-height:92dvh;margin:auto 0 0;border-radius:24px 24px 0 0}
   dialog.dev-dlg[open]{animation:none}
@@ -823,6 +828,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
   .dlg-grab{display:block}
   .mi-scenes{grid-template-columns:repeat(2,minmax(0,1fr))}
   .bento-grid,.raw-grid,.aq-grid{grid-template-columns:1fr}
+  .dev-clip-row{flex-wrap:wrap}
   .route-flow{flex-wrap:wrap;gap:6px}
   .route-flow .line{min-width:12px}
   .ios-row-top .spark{display:none}
@@ -1336,7 +1342,7 @@ function buildCamProxyUrl(panel, camEid, ts) {
   return `${base}${base.includes("?") ? "&" : "?"}t=${encodeURIComponent(ts)}`;
 }
 
-function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
+function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh, archiveDid = "" }) {
   if (!camEid) return "";
   const isRtc = draft.rtc_eid === camEid;
   const rtcSt = isRtc ? (draft.rtc_state || "connecting") : "idle";
@@ -1362,11 +1368,11 @@ function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
       : `<button type="button" class="btn pri sm" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">${icon("play", 15)}${esc(s.cam_webrtc_play)}</button>`}
     <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="cam_refresh" data-eid="${esc(camEid)}" ${camBusy ? "disabled" : ""}>${icon("refresh", 15, camBusy ? "spin" : "")}${esc(s.cam_refresh)}</button>
     <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="more_info" data-eid="${esc(camEid)}">${icon("camera-outline", 15)}${esc(s.cam_stream)}</button>
-    <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="go_cam_archive">${icon("tune", 15)}${esc(isZh ? "本地录像" : "Local Archive")}</button>
+    ${archiveDid ? `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="go_cam_archive" data-did="${esc(archiveDid)}">${icon("tune", 15)}${esc(isZh ? "本地录像" : "Local Archive")}</button>` : ""}
   </div>`;
 }
 
-function renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, draft = {}) {
+function renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, draft = {}, archiveDid = "") {
   const camEnt = (dev.entities || []).find((e) => !e.disabled && e.platform === "camera" && e.entity_id) || null;
   const evEnt = sensEnts.find((se) => !se.disabled && (se.platform === "event" || isIsoTimestamp(entState(panel, se).state))) || null;
   const motionEnt = sensEnts.find((se) => !se.disabled && se.platform === "binary_sensor") || null;
@@ -1385,7 +1391,7 @@ function renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, dr
   if (batVal != null && hasValState(batVal) && !isNaN(Number(batVal))) subParts.push(`${s.battery || (isZh ? "电量" : "Battery")} ${batVal}%`);
   if (dev.protocol) subParts.push(connLabel(dev.protocol, isZh));
   const stripHtml = buildHeroStrip(dev, sensEnts.filter((se) => se !== evEnt), panel, esc, icon, isZh, true, "camera");
-  const rtcHtml = camEnt ? renderRtcStageBox(camEnt.entity_id, dev.name, draft, panel, s, esc, icon, { isZh }) : "";
+  const rtcHtml = camEnt ? renderRtcStageBox(camEnt.entity_id, dev.name, draft, panel, s, esc, icon, { isZh, archiveDid }) : "";
   return `<section class="mi-stage ${dev.online ? "lit" : ""}">
     <div class="mi-stage-top">
       <div class="mi-lamp-orb ${dev.online ? "on" : ""}">${icon("camera-outline", 32)}</div>
@@ -1654,8 +1660,9 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const evSt = evEnt ? entState(panel, evEnt) : null;
     const evTxt = evSt && hasValState(evSt.state) ? `${s.recent_unlock}: ${[fmtEventType(evSt.attributes?.event_type || "", isZh), fmtEventTime(evSt.state, isZh)].filter(Boolean).join(" · ")}` : "";
     const lockSub = [cleanEntName(prim, isZh, dev && dev.name), doorTxt, evTxt].filter(Boolean).join(" · ");
+    const arcCam = _resolveArchiveCam(dev, panel);
     const lockCamHtml = dev.lock_camera_eid
-      ? `<div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, draft, panel, s, esc, icon, { isZh })}</div>`
+      ? `<div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, draft, panel, s, esc, icon, { isZh, archiveDid: arcCam.did })}</div>`
       : "";
     return `<section class="mi-stage lit">
       <div class="mi-stage-top">
@@ -1710,7 +1717,8 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const ptzBtn = (ent, ic, extraStyle = "") => ent?.entity_id
       ? `<button type="button" class="icb" data-a="svc" data-domain="button" data-svc="press" data-eid="${esc(ent.entity_id)}" title="${esc(cleanEntName(ent, isZh, dev.name))}" aria-label="${esc(cleanEntName(ent, isZh, dev.name))}"${extraStyle ? ` style="${extraStyle}"` : ""}>${icon(ic, 16)}</button>`
       : "<span></span>";
-    const rtcBox = eid ? renderRtcStageBox(eid, dev.name, draft, panel, s, esc, icon, { isZh }) : "";
+    const arcCam = _resolveArchiveCam(dev, panel);
+    const rtcBox = eid ? renderRtcStageBox(eid, dev.name, draft, panel, s, esc, icon, { isZh, archiveDid: arcCam.did }) : "";
     return `<section class="mi-stage ${isOn ? "lit" : ""}">
       <div class="mi-stage-top">
         <div class="mi-lamp-orb ${isOn ? "on" : ""}">${icon("camera-outline", 32)}</div>
@@ -2497,6 +2505,170 @@ function _clearDevLogCache(did) {
   for (const k of [..._LOG_CACHE.keys()]) if (k.startsWith(pfx)) _LOG_CACHE.delete(k);
 }
 
+const _CLIP_CACHE = new Map();
+const _CLIP_INFLIGHT = new Map();
+const _CLIP_TTL_MS = 30_000;
+
+function _clipCacheKey(did) {
+  return `${did}@v${getClipCacheVersion()}`;
+}
+
+function _setDevClipsCache(did, clips, device) {
+  const key = _clipCacheKey(did);
+  if (_CLIP_CACHE.has(key)) _CLIP_CACHE.delete(key);
+  else if (_CLIP_CACHE.size >= _LOG_MAX) _CLIP_CACHE.delete(_CLIP_CACHE.keys().next().value);
+  _CLIP_CACHE.set(key, { at: Date.now(), clips: Array.isArray(clips) ? clips : [], device: device || null });
+}
+
+function _resolveArchiveCam(dev, panel) {
+  if (!dev) return { did: "", eid: "" };
+  const ecoArc = panel?._s?.eco?.video?.archive;
+  const hasEligible = Boolean(ecoArc && Array.isArray(ecoArc.eligible_devices));
+  const eligible = hasEligible ? ecoArc.eligible_devices : [];
+  const lockEid = String(dev.lock_camera_eid || "").trim();
+  const camEnt = (dev.entities || []).find((e) => !e.disabled && e.platform === "camera" && e.entity_id) || null;
+  const isDisallowed = (dObj) => {
+    if (!dObj) return true;
+    const dId = String(dObj.did || "").trim();
+    const proto = String(dObj.protocol || "").toLowerCase();
+    const mdl = String(dObj.model || "").toLowerCase();
+    if (!dId || dObj.ha_entity_card || dObj.bridged_ha) return true;
+    if (["ha_entity", "esphome", "haier", "haier_lan", "homeconnect", "zhonghong", "sgcc", "zigbee", "matter", "hap", "homekit"].includes(proto)) return true;
+    if (/^(lumi\.|aqara|tp-link|tplink|tl-|tapo|ezviz|hikvision|dahua|reolink|imou)/i.test(mdl)) return true;
+    if (/^(blt\.|ir\.|group\.|ha:|esphome:)/i.test(dId)) return true;
+    return false;
+  };
+  if (lockEid) {
+    const hit = eligible.find((x) => x.entity_id === lockEid);
+    if (hit?.did) return { did: hit.did, eid: lockEid };
+    if (hasEligible) return { did: "", eid: "" };
+    const matchedDev = (panel?._s?.devices || []).find((d2) => d2 && d2.did !== dev.did && (d2.entities || []).some((e) => e.entity_id === lockEid));
+    if (matchedDev && !isDisallowed(matchedDev)) {
+      return { did: matchedDev.did, eid: lockEid };
+    }
+    return { did: "", eid: "" };
+  }
+  const devDid = String(dev.did || "").trim();
+  if (!devDid) return { did: "", eid: "" };
+  const hitByDid = eligible.find((x) => x.did === devDid || (camEnt && x.entity_id === camEnt.entity_id));
+  if (hitByDid?.did) return { did: hitByDid.did, eid: camEnt?.entity_id || hitByDid.entity_id || "" };
+  if (hasEligible) return { did: "", eid: "" };
+  const camAttrs = camEnt ? (panel?._hass?.states?.[camEnt.entity_id]?.attributes || null) : null;
+  if (camAttrs && (camAttrs.video_mode === "xiaomi_p2p_webrtc" || camAttrs.last_clip_media_source_id)) {
+    return { did: devDid, eid: camEnt.entity_id };
+  }
+  if (isDisallowed(dev)) return { did: "", eid: "" };
+  const looksCam = Boolean(camEnt || /cateye|doorbell|camera/i.test(`${dev.category || ""} ${dev.model || ""}`));
+  if (looksCam && !dev.lock_camera_eid) {
+    return { did: devDid, eid: camEnt?.entity_id || "" };
+  }
+  return { did: "", eid: "" };
+}
+
+function _ensureDevClips(panel, did, openDid) {
+  if (!panel || typeof panel._ws !== "function" || !did) return { status: "empty", clips: [], device: null };
+  const key = _clipCacheKey(did);
+  const cached = _CLIP_CACHE.get(key);
+  if (cached && (Date.now() - cached.at) < _CLIP_TTL_MS) {
+    return { status: "ready", clips: cached.clips, device: cached.device };
+  }
+  if (_CLIP_INFLIGHT.has(key)) {
+    return { status: cached ? "ready" : "loading", clips: cached ? cached.clips : [], device: cached ? cached.device : null };
+  }
+  const p = (async () => {
+    const res = await panel._ws("unihome/ecosystem_action", {
+      protocol: "video",
+      action: "archive_list",
+      config: { filter_did: did, limit: 24 },
+    });
+    _setDevClipsCache(did, res?.clips || [], res?.device || null);
+  })().catch(() => {
+    _setDevClipsCache(did, [], null);
+  }).finally(() => {
+    _CLIP_INFLIGHT.delete(key);
+    if (panel?._s?.devDid === openDid) {
+      if (typeof panel._renderDlg === "function") panel._renderDlg();
+      else if (typeof panel._render === "function") panel._render(1);
+    }
+  });
+  _CLIP_INFLIGHT.set(key, p);
+  return { status: "loading", clips: cached ? cached.clips : [], device: cached ? cached.device : null };
+}
+
+function _renderDeviceClipsCard(dev, arcCam, panel, draft, s, esc, icon, isZh) {
+  if (!arcCam || !arcCam.did) return "";
+  const did = arcCam.did;
+  const st = _ensureDevClips(panel, did, dev.did);
+  const devInfo = st.device;
+  if (devInfo && devInfo.eligible === false && (!st.clips || !st.clips.length)) return "";
+  const clips = Array.isArray(st.clips) ? st.clips : [];
+  const isDevEnabled = !!(devInfo ? (devInfo.enabled && devInfo.selected) : false);
+  const busy = panel._busy;
+  const syncBusy = !!(busy && (busy.has(`clip:${did}:sync`) || busy.has(`clip:${did}:del`)));
+  const showAll = !!draft.clip_all;
+  const visible = showAll ? clips : clips.slice(0, 6);
+  const playUrl = draft.dev_clip_did === did ? safeClipUrl(draft.dev_clip_playing) : "";
+  const playPoster = draft.dev_clip_did === did ? safeClipUrl(draft.dev_clip_poster) : "";
+  const delConfirm = String(draft.dev_clip_del_confirm || "");
+
+  const hdr = `<div class="ios-row"><div class="ios-row-top" style="flex-wrap:wrap;gap:8px">
+    <div style="display:flex;align-items:center;gap:8px;min-inline-size:0">
+      <span class="pill ${isDevEnabled ? "ok" : ""}">${esc(isDevEnabled ? (isZh ? "已开启归档" : "Archiving") : (isZh ? "未开启归档" : "Off"))}</span>
+      <span class="muted" style="font-size:12px">${esc(isZh ? `${devInfo ? Number(devInfo.clip_count || clips.length) : clips.length} 条${devInfo && devInfo.total_bytes ? ` · ${fmtClipBytes(devInfo.total_bytes)}` : ""}` : `${devInfo ? Number(devInfo.clip_count || clips.length) : clips.length} clip(s)`)}</span>
+    </div>
+    <span class="f1"></span>
+    ${(!devInfo || devInfo.eligible !== false) ? `<label class="tog-row" style="margin:0"><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="dev_arc_toggle" data-did="${esc(did)}"${isDevEnabled ? " checked" : ""}><span>${esc(isZh ? "自动保存" : "Auto-Save")}</span></label>` : ""}
+    <div class="acts">
+      <button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="dev_clip_sync" data-did="${esc(did)}" ${syncBusy ? "disabled" : ""}>${icon("refresh", 14, syncBusy ? "spin" : "")}${esc(isZh ? "立即拉取" : "Sync")}</button>
+      <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="dev_clip_refresh" data-did="${esc(did)}" ${st.status === "loading" ? "disabled" : ""}>${icon("refresh", 14, st.status === "loading" ? "spin" : "")}${esc(isZh ? "刷新" : "Refresh")}</button>
+      <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="go_cam_archive" data-did="${esc(did)}">${icon("tune", 14)}${esc(isZh ? "全部录像" : "Archive")}</button>
+    </div>
+  </div></div>`;
+
+  const player = playUrl
+    ? `<div class="dev-clip-player">
+        <div class="kv mb8" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <span>${icon("play", 15)} <b>${esc(draft.dev_clip_title || (isZh ? "本地录像回放" : "Clip Playback"))}</b></span>
+          <span class="acts">
+            <a class="btn sm" href="${esc(playUrl)}" download>${icon("arrow-down", 14)}${esc(isZh ? "下载" : "Save")}</a>
+            <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="dev_clip_stop">${icon("close", 14)}${esc(isZh ? "关闭" : "Close")}</button>
+          </span>
+        </div>
+        <video controls playsinline preload="metadata"${playPoster ? ` poster="${esc(playPoster)}"` : ""} src="${esc(playUrl)}"></video>
+      </div>`
+    : "";
+
+  let body = "";
+  if (st.status === "loading" && !clips.length) {
+    body = `<div class="ios-row"><span class="muted" style="font-size:12.5px">${esc(isZh ? "正在加载该设备的事件录像…" : "Loading event clips…")}</span></div>`;
+  } else if (!clips.length) {
+    body = `<div class="ios-row"><span class="muted" style="font-size:12.5px">${esc(isZh ? "暂无已归档事件录像，开启「自动保存」或点击「立即拉取」即可保存到本地。" : "No archived clips for this device yet.")}</span></div>`;
+  } else {
+    body = `<div class="dev-clip-list">${visible.map((c) => {
+      const u = safeClipUrl(c.url);
+      const tu = safeClipUrl(c.thumb_url);
+      const evLabel = fmtClipEventType(c.event_type, isZh);
+      const durLabel = fmtClipDuration(c.duration_s, isZh);
+      const title = `${fmtClipTime(c.create_time_ms)} · ${evLabel}`;
+      const meta = `${durLabel ? `${durLabel} · ` : ""}${fmtClipBytes(c.size_bytes)}`;
+      const cKey = `${c.did}:${c.filename}`;
+      const armed = delConfirm === cKey;
+      return `<div class="dev-clip-row">
+        ${tu ? `<img class="dev-clip-thumb" loading="lazy" width="96" height="54" src="${esc(tu)}" alt="${esc(evLabel)}">` : ""}
+        <div class="ios-info"><b>${esc(title)}</b><small>${esc(meta)}</small></div>
+        <div class="acts">
+          ${u ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="dev_clip_play" data-did="${esc(did)}" data-url="${esc(u)}" data-poster="${esc(tu)}" data-title="${esc(title)}">${icon("play", 14)}${esc(isZh ? "播放" : "Play")}</button>` : ""}
+          ${u ? `<a class="btn sm" href="${esc(u)}" download="${esc(c.filename || "clip.mp4")}">${icon("arrow-down", 14)}${esc(isZh ? "下载" : "Save")}</a>` : ""}
+          ${armed
+            ? `<button type="button" class="btn sm err" data-a="lazy" data-mod="device" data-fn="dev_clip_del" data-did="${esc(c.did)}" data-filename="${esc(c.filename)}" data-filter-did="${esc(did)}">${icon("delete-outline", 14)}${esc(isZh ? "确认删除" : "Confirm")}</button>`
+            : `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="dev_clip_del_arm" data-did="${esc(c.did)}" data-filename="${esc(c.filename)}">${icon("delete-outline", 14)}${esc(isZh ? "删除" : "Delete")}</button>`}
+        </div>
+      </div>`;
+    }).join("")}${clips.length > 6 ? `<button type="button" class="btn sm" style="justify-self:start" data-a="lazy" data-mod="device" data-fn="dev_clip_more">${esc(showAll ? (isZh ? "收起" : "Show Less") : (isZh ? `显示全部 ${clips.length} 条` : `Show All (${clips.length})`))}</button>` : ""}</div>`;
+  }
+  return iosGroup(icon("play", 15), isZh ? "事件录像" : "Event Clips", `${hdr}${player}${body}`);
+}
+
 function _fmtControlStatusMeta(dev, e, panel, s, isZh) {
   const ss = entState(panel, e);
   const sa = ss.attributes || {};
@@ -3225,6 +3397,8 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     } else if (prim) {
       const heroHtml = renderHero(dev, prim, primSt, sensEnts, panel, s, esc, icon, lang, ctlEnts, d, deviceIcon);
       if (heroHtml) activeBody += heroHtml;
+      const arcCamCtl = _resolveArchiveCam(dev, panel);
+      if (arcCamCtl.did) activeBody += _renderDeviceClipsCard(dev, arcCamCtl, panel, d, s, esc, icon, isZh);
       if (dev.protocol === "light_group" || (Array.isArray(dev.light_group_entities) && dev.light_group_entities.length)) {
         activeBody += renderLightGroupMembersControl(dev, panel, esc, icon, isZh);
       }
@@ -3302,8 +3476,10 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       }
       return `<div class="ios-row"><div class="ios-row-top"><div class="ios-ic">${icon(entIcon(e), 16)}</div><div class="ios-info"><b title="${esc(e.name)}">${esc(cleanEntName(e, isZh, dev.name))}</b></div>${rightVal}${e.disabled && e.entity_id ? db("enable_ent", esc(s.enable_ent), { attrs: `data-eid="${esc(e.entity_id)}"` }) : ""}${haInfoBtn(e, esc, icon, s)}</div></div>`;
     };
-    const cateyeHero = !hasControls && /cateye|doorbell/i.test(dev.model || "") ? renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, d) : "";
-    const lockDoorHero = !hasControls && dev.lock_camera_eid && isLockDev ? `<section class="mi-stage lit"><div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, d, panel, s, esc, icon, { isZh })}</div></section>` : "";
+    const arcCamSens = _resolveArchiveCam(dev, panel);
+    const cateyeHero = !hasControls && /cateye|doorbell/i.test(dev.model || "") ? renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, d, arcCamSens.did) : "";
+    const lockDoorHero = !hasControls && dev.lock_camera_eid && isLockDev ? `<section class="mi-stage lit"><div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, d, panel, s, esc, icon, { isZh, archiveDid: arcCamSens.did })}</div></section>` : "";
+    const devClipsCard = !hasControls && arcCamSens.did ? _renderDeviceClipsCard(dev, arcCamSens, panel, d, s, esc, icon, isZh) : "";
     const aqRes = isAqDev ? renderAirQualityStage(dev, sensEnts, ctlEnts, featEnts, panel, s, esc, icon, isZh) : null;
     const isHtDev = !aqRes && !cateyeHero && !lockDoorHero && isTempHumidityDevice(dev, sensEnts, isAqDev, hasControls);
     const htRes = isHtDev ? renderTempHumiditySection(dev, sensEnts, panel, d, s, esc, icon, isZh) : null;
@@ -3322,8 +3498,8 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     const diagGroup = diagActive.length ? iosGroup(icon("information-outline", 15), esc(s.diag_title), diagActive.map(diagRow).join("")) : "";
     const sensFold = disabledFold([...sensDisabled, ...diagDisabled], "information-outline", diagRow, "sens_dis_open", s.hidden_sens_disabled);
     const quickActs = !hasControls && !aqRes && !htRes ? `<div class="acts" style="margin-top:12px">${featTabCount > 0 ? db("tab", `${icon("tune", 14)}${esc(s.tab_settings)} (${featTabCount})`, { attrs: 'data-tab="settings"' }) : ""}${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}`, { attrs: 'data-tab="link"' })}</div>` : "";
-    activeBody = aqHero || htHero || cateyeHero || lockDoorHero || statusGroup || sensGrid || logCard || diagGroup || sensFold
-      ? `${aqHero}${htHero}${cateyeHero}${lockDoorHero}${statusGroup}${sensGrid}${logCard}${diagGroup}${sensFold}${quickActs}`
+    activeBody = aqHero || htHero || cateyeHero || lockDoorHero || devClipsCard || statusGroup || sensGrid || logCard || diagGroup || sensFold
+      ? `${aqHero}${htHero}${cateyeHero}${lockDoorHero}${devClipsCard}${statusGroup}${sensGrid}${logCard}${diagGroup}${sensFold}${quickActs}`
       : `<div class="empty" style="padding:32px 16px">${icon("thermometer", 36)}<p>${esc(s.sens_empty)}</p></div>${quickActs}`;
   } else {
     const specBusy = busy && busy.has("spec:" + dev.did);
@@ -4027,7 +4203,12 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
 function closeDlg(panel) {
   stopAllHaWebRtc("dlg:", panel);
   panel._s.devDid = "";
-  if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
+  const devDraft = panel._s?.lazyDraft?.device;
+  if (devDraft) {
+    for (const k of ["lg_return", "dev_clip_playing", "dev_clip_poster", "dev_clip_title", "dev_clip_did", "dev_clip_del_confirm"]) {
+      delete devDraft[k];
+    }
+  }
   panel._tsC = null;
   if (panel._closeDlg) panel._closeDlg();
   else if (panel._dlg && panel._dlg.open) panel._dlg.close();
@@ -4102,7 +4283,9 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   if (actSpec) return panel._hass.callService(actSpec[0], actSpec[1], { entity_id: ds.eid, ...actSpec[2](ds) });
   switch (fn) {
     case "tab": {
-      stopAllHaWebRtc("dlg:", panel); draft.rtc_eid = ""; panel._s.devTab = ds.tab || "control";
+      stopAllHaWebRtc("dlg:", panel); draft.rtc_eid = "";
+      for (const k of ["dev_clip_playing", "dev_clip_poster", "dev_clip_title", "dev_clip_did", "dev_clip_del_confirm"]) delete draft[k];
+      panel._s.devTab = ds.tab || "control";
       const b = panel._dlg?.querySelector?.(".dlg-body"); if (b) b.scrollTop = 0;
       return renderDlg();
     }
@@ -4134,6 +4317,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       const camEid = ds.eid || "";
       if (!camEid) return;
       stopAllHaWebRtc("dlg:", panel);
+      delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
       const openDid = panel._s?.devDid;
       draft._did = openDid; draft.rtc_eid = camEid; draft.rtc_state = "connecting"; draft.rtc_err = "";
       renderDlg();
@@ -4175,7 +4359,84 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       if (ds.model) panel._s.lazyDraft.customizes = { ...(panel._s.lazyDraft.customizes || {}), model: ds.model, scope: "home" };
       return panel._go("customizes");
     case "go_keys": closeDlg(panel); return panel._go("keys");
-    case "go_cam_archive": clearRtc(); closeDlg(panel); return openCameraArchive(panel, WS);
+    case "go_cam_archive": clearRtc(); closeDlg(panel); return openCameraArchive(panel, WS, ds.did ? { did: ds.did, tab: "clips" } : {});
+    case "dev_clip_play": {
+      const url = safeClipUrl(ds.url);
+      if (!url) return;
+      clearRtc();
+      delete draft.dev_clip_del_confirm;
+      draft.dev_clip_did = String(ds.did || "");
+      draft.dev_clip_playing = url;
+      draft.dev_clip_poster = safeClipUrl(ds.poster);
+      draft.dev_clip_title = String(ds.title || "");
+      return renderDlg();
+    }
+    case "dev_clip_stop":
+      delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
+      return renderDlg();
+    case "dev_clip_more":
+      draft.clip_all = !draft.clip_all;
+      return renderDlg();
+    case "dev_clip_refresh":
+      bumpClipCacheVersion();
+      delete draft.dev_clip_del_confirm;
+      return renderDlg();
+    case "dev_clip_sync": {
+      const targetDid = String(ds.did || "").trim();
+      if (!targetDid) return;
+      const busy = (panel._busy ||= new Set());
+      const bKey = `clip:${targetDid}:sync`;
+      busy.add(bKey);
+      renderDlg();
+      try {
+        const res = await panel._ws("unihome/ecosystem_action", {
+          protocol: "video",
+          action: "archive_sync",
+          config: { did: targetDid, filter_did: targetDid, limit: 24 },
+        });
+        bumpClipCacheVersion();
+        _setDevClipsCache(targetDid, res?.clips || [], res?.device || null);
+        if (res?.video && panel._s?.eco) panel._s.eco.video = res.video;
+        const sc = Number(res?.saved || 0);
+        panel._toast(isZh ? (sc > 0 ? `已归档 ${sc} 条新录像` : "同步完成，暂无新录像") : (sc > 0 ? `Archived ${sc} new clip(s)` : "Up to date"));
+      } finally {
+        busy.delete(bKey);
+        renderDlg();
+      }
+      return;
+    }
+    case "dev_clip_del_arm":
+      if (ds.did && ds.filename) draft.dev_clip_del_confirm = `${ds.did}:${ds.filename}`;
+      return renderDlg();
+    case "dev_clip_del": {
+      const cDid = String(ds.did || "").trim();
+      const cFn = String(ds.filename || "").trim();
+      const fDid = String(ds.filterDid || cDid).trim();
+      if (!cDid || !cFn) return;
+      delete draft.dev_clip_del_confirm;
+      const busy = (panel._busy ||= new Set());
+      const bKey = `clip:${fDid}:del`;
+      busy.add(bKey);
+      renderDlg();
+      try {
+        const res = await panel._ws("unihome/ecosystem_action", {
+          protocol: "video",
+          action: "archive_delete",
+          config: { did: cDid, filename: cFn, filter_did: fDid, limit: 24 },
+        });
+        if (draft.dev_clip_playing && String(draft.dev_clip_playing).includes(cFn)) {
+          delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
+        }
+        bumpClipCacheVersion();
+        _setDevClipsCache(fDid, res?.clips || [], res?.device || null);
+        if (res?.video && panel._s?.eco) panel._s.eco.video = res.video;
+        panel._toast(s.saved);
+      } finally {
+        busy.delete(bKey);
+        renderDlg();
+      }
+      return;
+    }
     case "copy_txt": return copyText(ds.txt || "", panel, s.copied);
     case "light_scene": {
       if (ds.fx) return panel._hass.callService("light", "turn_on", { entity_id: ds.eid, effect: ds.fx });
@@ -4703,6 +4964,29 @@ export async function handleChange({ el, ds, panel }) {
     case "lg_all_mode": {
       const draft = lazyDraft(panel, "device");
       draft.lg_all_mode = !!el.checked;
+      return panel._renderDlg ? panel._renderDlg() : panel._render(1);
+    }
+    case "dev_arc_toggle": {
+      const targetDid = String(ds.did || "").trim();
+      if (!targetDid) return;
+      const prev = _CLIP_CACHE.get(_clipCacheKey(targetDid));
+      let res;
+      try {
+        res = await panel._ws("unihome/ecosystem_action", {
+          protocol: "video",
+          action: "archive_device_save",
+          config: { did: targetDid, selected: !!el.checked },
+        });
+      } catch (err) {
+        el.checked = !el.checked;
+        if (panel._renderDlg) panel._renderDlg();
+        else panel._render(1);
+        throw err;
+      }
+      bumpClipCacheVersion();
+      if (prev) _setDevClipsCache(targetDid, prev.clips, res?.device || null);
+      if (res?.video && panel._s?.eco) panel._s.eco.video = res.video;
+      panel._toast(s.saved);
       return panel._renderDlg ? panel._renderDlg() : panel._render(1);
     }
     case "lg_sync_on_off": {

@@ -24,6 +24,9 @@
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/elvin-li/unihome/issues",
+  "loggers": [
+    "unihome"
+  ],
   "requirements": [],
   "single_config_entry": true,
   "version": "0.6.10",

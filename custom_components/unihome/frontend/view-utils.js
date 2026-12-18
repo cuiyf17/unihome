@@ -1006,19 +1006,121 @@ export function detailsCss(cls, extra = "") {
 }
 
 
-export function openCameraArchive(panel, WS) {
+let _CLIP_CACHE_VER = 1;
+
+export function getClipCacheVersion() {
+  return _CLIP_CACHE_VER;
+}
+
+export function bumpClipCacheVersion() {
+  _CLIP_CACHE_VER += 1;
+  return _CLIP_CACHE_VER;
+}
+
+export function safeClipUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.includes("..")) return "";
+  return /^\/api\/unihome\/video\/clip\/[A-Za-z0-9._-]+\/\d{8}_\d{6}_[A-Za-z0-9_-]+\.(?:mp4|jpg)(?:\?authSig=[^\s"'<>]+)?$/.test(s) ? s : "";
+}
+
+export function fmtClipBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 MB";
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+export function fmtClipTime(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return "–";
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return "–";
+  const p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export function fmtClipDuration(sec, isZh = false) {
+  const v = Number(sec || 0);
+  if (!Number.isFinite(v) || v <= 0) return "";
+  const s = Math.round(v * 10) / 10;
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = Math.round(s % 60);
+    return isZh ? `${m}分${rem ? `${rem}秒` : ""}` : `${m}m${rem ? ` ${rem}s` : ""}`;
+  }
+  return isZh ? `${s}秒` : `${s}s`;
+}
+
+const _CLIP_EV_ZH = {
+  "pass:stay": "经过/停留",
+  pass: "有人经过",
+  stay: "门前逗留",
+  motion: "移动侦测",
+  doorbell: "按铃",
+  bell: "按铃",
+  ring: "按铃",
+  face: "人脸识别",
+  pet: "宠物",
+  package: "包裹",
+  babycry: "婴儿啼哭",
+  event: "事件录像",
+};
+
+const _CLIP_EV_EN = {
+  "pass:stay": "Pass & Stay",
+  pass: "Passerby",
+  stay: "Loitering",
+  motion: "Motion",
+  doorbell: "Doorbell",
+  bell: "Doorbell",
+  ring: "Doorbell",
+  face: "Face",
+  pet: "Pet",
+  package: "Package",
+  babycry: "Baby Cry",
+  event: "Event",
+};
+
+export function fmtClipEventType(evType, isZh = false) {
+  const raw = String(evType || "").trim();
+  const dict = isZh ? _CLIP_EV_ZH : _CLIP_EV_EN;
+  if (!raw) return dict.event;
+  const low = raw.toLowerCase();
+  if (dict[low]) return dict[low];
+  if (raw.includes(":")) {
+    const parts = raw.split(":").map((p) => dict[p.trim().toLowerCase()] || p.trim()).filter(Boolean);
+    if (parts.length) return parts.join(isZh ? "/" : " & ");
+  }
+  return raw;
+}
+
+export function arcDraftKey(did) {
+  return String(did || "").replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16)}_`);
+}
+
+export function openCameraArchive(panel, WS, opts = {}) {
   const s = (panel._s ||= {});
   const ecoD = lazyDraft(panel, "ecosystems");
+  const activeDid = (opts && typeof opts === "object" && opts.did) ? String(opts.did).trim() : "";
+  const wantTab = opts && typeof opts === "object" && opts.tab ? String(opts.tab) : (activeDid ? "clips" : (ecoD.vid_arc_tab || "clips"));
   s.ecoTab = "cameras";
   ecoD.vid_archive_open = true;
+  ecoD.vid_arc_tab = wantTab === "settings" ? "settings" : "clips";
+  ecoD.vid_arc_filter_did = activeDid;
   delete ecoD.vid_arc_err;
   panel._go("ecosystems");
-  if (!Array.isArray(ecoD.vid_arc_clips) && typeof panel._ws === "function") {
+  const curVer = getClipCacheVersion();
+  if ((!Array.isArray(ecoD.vid_arc_clips) || ecoD.vid_arc_loaded_did !== activeDid || ecoD.vid_arc_loaded_ver !== curVer) && typeof panel._ws === "function") {
     const cmd = WS?.ECOSYSTEM_ACTION || "unihome/ecosystem_action";
     const load = async () => {
       try {
-        const r = await panel._ws(cmd, { protocol: "video", action: "archive_list", config: { limit: 60 } });
+        const cfg = { limit: 60 };
+        if (activeDid) cfg.filter_did = activeDid;
+        const r = await panel._ws(cmd, { protocol: "video", action: "archive_list", config: cfg });
         ecoD.vid_arc_clips = r && Array.isArray(r.clips) ? r.clips : [];
+        ecoD.vid_arc_loaded_did = activeDid;
+        ecoD.vid_arc_loaded_ver = getClipCacheVersion();
       } catch (err) {
         ecoD.vid_arc_clips = [];
         ecoD.vid_arc_err = String(err?.message || err || "");

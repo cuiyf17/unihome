@@ -1543,6 +1543,13 @@ class EspHomeProxyPool:
         return any(bool(getattr(c, "connected", False)) for c in self._clients.values())
 
     @property
+    def has_unconflicted_proxy(self) -> bool:
+        return any(
+            bool(getattr(c, "connected", False)) and not bool(getattr(c, "subscription_conflict", False))
+            for c in self._clients.values()
+        )
+
+    @property
     def has_adv_tx(self) -> bool:
         return any(
             bool(getattr(c, "connected", False) and getattr(c, "supports_adv_tx", False))

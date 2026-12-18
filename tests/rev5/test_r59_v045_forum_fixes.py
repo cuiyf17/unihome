@@ -82,9 +82,18 @@ def test_log_buffer_uppercase_and_apply_log_level() -> None:
         _apply_log_level("debug")
         assert lg_core.level == logging.DEBUG
         assert lg_cc.level == logging.DEBUG
+        _apply_log_level("warning", preserve_more_verbose=True)
+        assert lg_core.level == logging.DEBUG
+        assert lg_cc.level == logging.DEBUG
         _apply_log_level("warning")
         assert lg_core.level == logging.WARNING
         assert lg_cc.level == logging.WARNING
+
+        import json
+        manifest = json.loads((_ROOT / "custom_components" / "unihome" / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["loggers"] == ["unihome"]
+        rest_keys = [k for k in manifest if k not in ("domain", "name")]
+        assert rest_keys == sorted(rest_keys)
     finally:
         lg_core.setLevel(old_core)
         lg_cc.setLevel(old_cc)

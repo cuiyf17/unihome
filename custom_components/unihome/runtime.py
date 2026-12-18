@@ -4846,6 +4846,15 @@ class UniHomeRuntime:
         if key is None or getattr(pv, "code", 0) != 0 or key.did in self.excluded:
             return
         did = key.did
+        if _LOG.isEnabledFor(logging.DEBUG):
+            _LOG.debug(
+                "rt prop %s %d:%d=%r src=%s",
+                did,
+                key.siid,
+                key.piid,
+                getattr(pv, "value", None),
+                getattr(getattr(pv, "source", None), "value", getattr(pv, "source", None)),
+            )
         if self._poll_backoff:
             self._poll_backoff.pop(did, None)
         self.supervisor.reads.note_push(did)

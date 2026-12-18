@@ -164,6 +164,7 @@ async def ws_ecosystems(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
         "pair_lock",
         "hibernate",
         "archive_save",
+        "archive_device_save",
         "archive_sync",
         "archive_list",
         "archive_delete",

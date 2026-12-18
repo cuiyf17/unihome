@@ -154,7 +154,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         sanitize_stored_lan_brands(hass, entry)
     options = merged_options(dict(entry.options))
     options[CONF_MODE] = entry.data.get(CONF_MODE, MODE_LOCAL)
-    _apply_log_level(options["log_level"])
+    _apply_log_level(options["log_level"], preserve_more_verbose=True)
 
     account = (data.get(INJECT_ACCOUNT) or _account)(hass, entry)
     rt: UniHomeRuntime | None = None
@@ -404,10 +404,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         raise
 
 
-def _apply_log_level(level: Any) -> None:
-    lvl = str(level or "warning").strip().upper()
+def _apply_log_level(level: Any, *, preserve_more_verbose: bool = False) -> None:
+    lvl_name = str(level or "warning").strip().upper()
+    target = getattr(logging, lvl_name, logging.WARNING)
+    if not isinstance(target, int):
+        target = logging.WARNING
     for name in ("unihome", "custom_components.unihome"):
-        logging.getLogger(name).setLevel(lvl)
+        lg = logging.getLogger(name)
+        if preserve_more_verbose and lg.level != logging.NOTSET and lg.level < target:
+            continue
+        lg.setLevel(target)
 
 
 def _attached_ai(rt: Any) -> Any:

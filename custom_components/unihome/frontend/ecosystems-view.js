@@ -1,7 +1,9 @@
 // Lazy-loaded multi-protocol hub, ESPHome, appliances, Haier, cameras, and Matter/Google/SmartCore bridge view.
 import { renderSmartCoreCard } from "./smartcore-view.js";
 import {
+  arcDraftKey,
   bannerHtml,
+  bumpClipCacheVersion,
   busyCall,
   COMMON_STATE_ZH,
   copyText,
@@ -11,21 +13,28 @@ import {
   draftOr,
   esc as _esc,
   fieldHtml,
+  fmtClipBytes,
+  fmtClipDuration,
+  fmtClipEventType,
+  fmtClipTime,
   fmtFloat,
   fmtIsoFinishTime,
   fmtOptionLabel,
   fmtScaledValUnit,
   fmtUnit,
   fmtUptime,
+  getClipCacheVersion,
   handleRouterBleAction,
   hasValState,
   isZhLang,
   lazyDraft,
   loadingMarkup,
   NO_AUTO,
+  openCameraArchive,
   openMoreInfo,
   opt,
   pickLocale,
+  safeClipUrl,
   safeHrefUrl,
   safeImgSrc,
   safeSvgImg,
@@ -1158,8 +1167,20 @@ const ECO_CSS = `
 @media (max-width:720px){.cur-substeps{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:640px){.cur-create-row,.cur-pol-top{grid-template-columns:minmax(0,1fr)}.cur-foot{flex-direction:column;align-items:stretch}.cur-foot .acts{justify-content:flex-end;flex-wrap:wrap}.cur-assign-item{flex-wrap:wrap}.cur-assign-act{width:100%;justify-content:flex-end}}
 .mb6{margin-bottom:6px}.mb8{margin-bottom:8px}.mb10{margin-bottom:10px}.mb12{margin-bottom:12px}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}.my6{margin:6px 0}.my8{margin:8px 0}.my10{margin:10px 0}.eco-note{margin:0 0 10px;font-size:13px}.eco-sub-hdr{font-weight:600;font-size:13px;margin-bottom:6px}
+.cam-arc-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:7px 10px;border-radius:10px;background:color-mix(in oklab,var(--uh-s2) 48%,transparent);border:1px solid var(--uh-div);margin-top:4px;font-size:12.5px}
+.cam-arc-meta{color:var(--uh-sec);font-size:12px;font-variant-numeric:tabular-nums}
+.arc-tabs{display:inline-flex;gap:4px;background:var(--uh-s2);padding:3px;border-radius:10px;border:1px solid var(--uh-div)}
+.arc-tabs [role="tab"]{border:0;background:transparent;color:var(--uh-sec);font:inherit;font-size:12.5px;font-weight:600;padding:5px 12px;border-radius:8px;cursor:pointer;white-space:nowrap}
+.arc-tabs [role="tab"][aria-selected="true"]{background:var(--uh-s1);color:var(--uh-fg);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.arc-dev-list{display:grid;gap:8px;margin:8px 0}
+.arc-dev-card{padding:10px;border-radius:10px;border:1px solid var(--uh-div);background:color-mix(in oklab,var(--uh-s2) 32%,var(--uh-s1));display:flex;flex-direction:column;gap:8px}
+.arc-dev-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.arc-ov-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.arc-clip-list{display:grid;gap:8px;max-height:420px;overflow:auto;margin-top:10px}
+.arc-clip-row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;border:1px solid var(--uh-div);background:color-mix(in oklab,var(--uh-s2) 24%,var(--uh-s1))}
+.arc-clip-thumb{width:112px;height:63px;object-fit:cover;border-radius:8px;background:var(--uh-s1);flex:none}
 ${detailsCss("eco-details")}
-@media (max-width:640px){.eco-page .gd,.eco-cam-grid,.eco-node-grid,.eco-page .proto-grid,.eco-page .form-grid{grid-template-columns:minmax(0,1fr)}.eco-page .card>h2{flex-wrap:wrap;row-gap:6px}.eco-page .card:is(.eco-proto-card,.eco-cam-card,.eco-node-card)>h2{flex-wrap:nowrap}.eco-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .row{flex-wrap:wrap;gap:8px}.eco-page .row .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .btn,.eco-page .pill{white-space:nowrap}.eco-page code{overflow-wrap:anywhere}}
+@media (max-width:640px){.eco-page .gd,.eco-cam-grid,.eco-node-grid,.eco-page .proto-grid,.eco-page .form-grid,.arc-ov-grid{grid-template-columns:minmax(0,1fr)}.eco-page .arc-clip-row{flex-wrap:wrap}.eco-page .card>h2{flex-wrap:wrap;row-gap:6px}.eco-page .card:is(.eco-proto-card,.eco-cam-card,.eco-node-card)>h2{flex-wrap:nowrap}.eco-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .row{flex-wrap:wrap;gap:8px}.eco-page .row .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.eco-page .btn,.eco-page .pill{white-space:nowrap}.eco-page code{overflow-wrap:anywhere}}
 `;
 
 const PROTO_ICONS = {
@@ -1384,29 +1405,6 @@ function buildUnifiedCameras(data) {
   return unified;
 }
 
-function safeClipUrl(raw) {
-  const s = String(raw ?? "").trim();
-  if (!s || s.includes("..")) return "";
-  return /^\/api\/unihome\/video\/clip\/[A-Za-z0-9._-]+\/\d{8}_\d{6}_[A-Za-z0-9_-]+\.(?:mp4|jpg)(?:\?authSig=[^\s"'<>]+)?$/.test(s) ? s : "";
-}
-
-function fmtClipBytes(bytes) {
-  const n = Number(bytes || 0);
-  if (!Number.isFinite(n) || n <= 0) return "0 MB";
-  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(n / 1024))} KB`;
-}
-
-function fmtClipTime(ms) {
-  const n = Number(ms || 0);
-  if (!Number.isFinite(n) || n <= 0) return "–";
-  const d = new Date(n);
-  if (Number.isNaN(d.getTime())) return "–";
-  const pad = (x) => String(x).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
 function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
   if (!hd.vid_archive_open) return "";
   const arc = (vid && vid.archive) || {};
@@ -1419,8 +1417,12 @@ function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
   const arcMaxFiles = draftOr(hd, "vid_arc_max_files", arcCfg.max_files ?? 0);
   const arcPollS = draftOr(hd, "vid_arc_poll_s", arcCfg.poll_interval_s ?? 300);
   const eligibleDevs = Array.isArray(arc.eligible_devices) ? arc.eligible_devices : [];
+  const archivedOnly = Array.isArray(arc.archived_only_devices) ? arc.archived_only_devices : [];
+  const defaultMode = arcCfg.selection_mode || ((Array.isArray(arcCfg.devices) && arcCfg.devices.length) ? "selected" : "all");
+  const arcMode = draftOr(hd, "vid_arc_mode", defaultMode) === "selected" ? "selected" : "all";
   const selectedDevs = Array.isArray(hd.vid_arc_devices) ? hd.vid_arc_devices : (Array.isArray(arcCfg.devices) ? arcCfg.devices : []);
   const selSet = new Set(selectedDevs);
+  const cfgOverrides = (arcCfg.device_overrides && typeof arcCfg.device_overrides === "object") ? arcCfg.device_overrides : {};
   const totalBytes = Number(arc.total_bytes || 0);
   const capBytes = Math.max(1, Number(arcCfg.max_mb || 2048) * 1024 * 1024);
   const pct = Math.min(100, Math.round((totalBytes / capBytes) * 100));
@@ -1431,26 +1433,37 @@ function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
   const arcErr = hd.vid_arc_err || "";
   const syncBusy = !!(busy && (busy.has("vid:vid_arc_sync") || busy.has("vid:vid_arc_save")));
   const listBusy = !!(busy && busy.has("vid:vid_arc_list"));
+  const arcTab = hd.vid_arc_tab === "settings" ? "settings" : "clips";
+  const filterDid = String(hd.vid_arc_filter_did || "").trim();
+  const delConfirm = String(hd.vid_arc_del_confirm || "");
 
   const capLabel = isZh
     ? `已保存 ${Number(arc.clip_count || 0)} 条 · 已用 ${fmtClipBytes(totalBytes)} / ${Number(arcCfg.max_mb || 2048)} MB (${pct}%)${freeBytes > 0 ? ` · 分区剩余 ${fmtClipBytes(freeBytes)}` : ""}`
     : `${Number(arc.clip_count || 0)} clips · ${fmtClipBytes(totalBytes)} / ${Number(arcCfg.max_mb || 2048)} MB (${pct}%)${freeBytes > 0 ? ` · Free ${fmtClipBytes(freeBytes)}` : ""}`;
 
-  const devChips = eligibleDevs.length
-    ? `<div class="my8">
-        <div class="muted mb6" style="font-size:12px">${esc(isZh ? "归档设备范围（都不选 = 自动归档全部米家猫眼 / 门铃 / 摄像机）" : "Archive devices (none selected = all Xiaomi cateyes / doorbells / cameras)")}</div>
-        <div class="chips">${eligibleDevs.map((dev) => {
-          const on = selSet.has(dev.did);
-          return `<button type="button" class="chip ${on ? "on" : ""}" aria-pressed="${on ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_dev" data-did="${esc(dev.did)}">${esc(dev.name || dev.did)}</button>`;
-        }).join("")}</div>
-      </div>`
-    : "";
+  const filterChips = [];
+  if (eligibleDevs.length || archivedOnly.length || filterDid) {
+    filterChips.push(`<button type="button" class="chip ${!filterDid ? "on" : ""}" aria-pressed="${!filterDid ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_filter" data-did="">${esc(isZh ? `全部 (${Number(arc.clip_count || 0)})` : `All (${Number(arc.clip_count || 0)})`)}</button>`);
+    for (const dev of eligibleDevs) {
+      const on = filterDid === dev.did || (!!dev.sanitized_did && filterDid === dev.sanitized_did);
+      filterChips.push(`<button type="button" class="chip ${on ? "on" : ""}" aria-pressed="${on ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_filter" data-did="${esc(dev.did)}">${esc(dev.name || dev.did)} (${Number(dev.clip_count || 0)})</button>`);
+    }
+    for (const dev of archivedOnly) {
+      const on = filterDid === dev.did;
+      const lbl = `${dev.name || dev.did} (${isZh ? "已移除" : "Removed"}) (${Number(dev.clip_count || 0)})`;
+      filterChips.push(`<button type="button" class="chip ${on ? "on" : ""}" aria-pressed="${on ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_filter" data-did="${esc(dev.did)}">${esc(lbl)}</button>`);
+    }
+  }
+  const filterRow = filterChips.length ? `<div class="chips my8">${filterChips.join("")}</div>` : "";
 
   const playerHtml = playUrl
     ? `<div class="sub-card mt10" style="padding:10px">
         <div class="kv mb8">
           <span>${icon("play", 15)} <b>${esc(hd.vid_arc_play_title || (isZh ? "本地录像回放" : "Clip Playback"))}</b></span>
-          ${eb("vid_arc_stop", esc(isZh ? "关闭播放" : "Close"), { ic: icon("close", 14) })}
+          <span class="acts">
+            <a class="btn sm" href="${esc(playUrl)}" download>${icon("arrow-down", 14)}${esc(isZh ? "下载" : "Download")}</a>
+            ${eb("vid_arc_stop", esc(isZh ? "关闭" : "Close"), { ic: icon("close", 14) })}
+          </span>
         </div>
         <video controls playsinline loading="lazy" preload="metadata" width="640" height="360"${playPoster ? ` poster="${esc(playPoster)}"` : ""} src="${esc(playUrl)}" style="width:100%;max-width:640px;height:auto;border-radius:10px;background:#000"></video>
       </div>`
@@ -1459,26 +1472,126 @@ function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
   const clipsHtml = clips === null
     ? `<p class="muted mt8" style="font-size:12px;margin-bottom:0">${esc(isZh ? "正在加载已归档录像列表…" : "Loading archived clips…")}</p>`
     : (!clips.length
-      ? `<p class="muted mt8" style="font-size:12px;margin-bottom:0">${esc(isZh ? "当前目录下暂无已归档录像，开启后会在猫眼/门铃触发事件时自动保存到本地。" : "No archived clips yet. Events will be downloaded automatically when enabled.")}</p>`
-      : `<div class="mt10" style="display:grid;gap:8px;max-height:360px;overflow:auto">${clips.map((c) => {
+      ? `<p class="muted mt8" style="font-size:12px;margin-bottom:0">${esc(filterDid
+          ? (isZh ? "该设备暂无已归档事件录像，可点击上方「立即拉取」同步。" : "No archived clips for this device yet.")
+          : (isZh ? "当前目录下暂无已归档录像，开启后会在猫眼/门铃触发事件时自动保存到本地。" : "No archived clips yet. Events will be downloaded automatically when enabled."))}</p>`
+      : `<div class="arc-clip-list">${clips.map((c) => {
           const u = safeClipUrl(c.url);
           const tu = safeClipUrl(c.thumb_url);
+          const evLabel = fmtClipEventType(c.event_type, isZh);
+          const durLabel = fmtClipDuration(c.duration_s, isZh);
           const title = `${fmtClipTime(c.create_time_ms)} · ${c.name || c.did || ""}`;
-          const meta = `${c.event_type || "Event"} · ${Number(c.duration_s || 0).toFixed(1)}s · ${fmtClipBytes(c.size_bytes)}`;
-          return `<div class="row" style="align-items:center;gap:10px">
-            ${tu ? `<img loading="lazy" width="112" height="63" src="${esc(tu)}" alt="${esc(c.name || c.filename || "clip")}" style="width:112px;height:63px;object-fit:cover;border-radius:8px;background:var(--uh-s1);flex:none">` : ""}
+          const meta = `${evLabel}${durLabel ? ` · ${durLabel}` : ""} · ${fmtClipBytes(c.size_bytes)}`;
+          const cKey = `${c.did}:${c.filename}`;
+          const armed = delConfirm === cKey;
+          return `<div class="arc-clip-row">
+            ${tu ? `<img class="arc-clip-thumb" loading="lazy" width="112" height="63" src="${esc(tu)}" alt="${esc(c.name || c.filename || "clip")}">` : ""}
             <div class="name"><b>${esc(title)}</b><small>${esc(meta)}</small></div>
             <div class="acts">
               ${u ? eb("vid_arc_play", esc(isZh ? "播放" : "Play"), { cls: "pri", ic: icon("play", 14), attrs: `data-url="${esc(u)}" data-poster="${esc(tu)}" data-title="${esc(title)}"` }) : ""}
-              ${eb("vid_arc_del", esc(isZh ? "删除" : "Delete"), { cls: "danger-ghost", ic: icon("delete-outline", 14), attrs: `data-did="${esc(c.did)}" data-filename="${esc(c.filename)}"` })}
+              ${u ? `<a class="btn sm" href="${esc(u)}" download="${esc(c.filename || "clip.mp4")}">${icon("arrow-down", 14)}${esc(isZh ? "下载" : "Save")}</a>` : ""}
+              ${armed
+                ? eb("vid_arc_del", esc(isZh ? "确认删除" : "Confirm"), { cls: "err", ic: icon("delete-outline", 14), attrs: `data-did="${esc(c.did)}" data-filename="${esc(c.filename)}"` })
+                : eb("vid_arc_del_arm", esc(isZh ? "删除" : "Delete"), { cls: "danger-ghost", ic: icon("delete-outline", 14), attrs: `data-did="${esc(c.did)}" data-filename="${esc(c.filename)}"` })}
             </div>
           </div>`;
         }).join("")}</div>`);
 
+  const filterIsArchivedOnly = !!filterDid && !eligibleDevs.some((x) => x.did === filterDid || (x.sanitized_did && x.sanitized_did === filterDid));
+
+  const clipsTabBody = `
+    ${filterRow}
+    <div class="acts">
+      ${eb("vid_arc_sync", esc(filterDid ? (isZh ? "同步当前设备" : "Sync Device") : (isZh ? "立即拉取" : "Sync Now")), { cls: "pri", ic: icon("refresh", 14, syncBusy ? "spin" : ""), attrs: filterDid ? `data-did="${esc(filterDid)}"` : "", dis: syncBusy || !xm.ready || filterIsArchivedOnly })}
+      ${eb("vid_arc_list", esc(isZh ? "刷新列表" : "Refresh"), { ic: icon("refresh", 14, listBusy ? "spin" : ""), dis: listBusy })}
+    </div>
+    ${playerHtml}
+    ${clipsHtml}`;
+
+  const devSettingsList = eligibleDevs.length
+    ? `<div class="my8">
+        <div class="kv mb6">
+          <span class="muted" style="font-size:12px"><b>${esc(isZh ? "设备归档规则与单独配额" : "Per-Device Rules & Quotas")}</b></span>
+          <span class="acts">
+            <button type="button" class="chip ${arcMode === "all" ? "on" : ""}" aria-pressed="${arcMode === "all" ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_mode" data-mode="all">${esc(isZh ? "自动包含全部米家设备" : "All Xiaomi Devices")}</button>
+            <button type="button" class="chip ${arcMode === "selected" ? "on" : ""}" aria-pressed="${arcMode === "selected" ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_mode" data-mode="selected">${esc(isZh ? "仅保存已勾选设备" : "Selected Only")}</button>
+          </span>
+        </div>
+        <div class="arc-dev-list">${eligibleDevs.map((dev) => {
+          const dk = arcDraftKey(dev.did);
+          const svOv = cfgOverrides[dev.did] || {};
+          const ovMb = draftOr(hd, `vid_arc_ov_${dk}_mb`, svOv.max_mb ?? "");
+          const ovDays = draftOr(hd, `vid_arc_ov_${dk}_days`, svOv.max_days ?? "");
+          const ovFiles = draftOr(hd, `vid_arc_ov_${dk}_files`, svOv.max_files ?? "");
+          const isOn = arcMode === "all" || selSet.has(dev.did);
+          const hasOv = String(ovMb).trim() !== "" || String(ovDays).trim() !== "" || String(ovFiles).trim() !== "";
+          const devStat = isZh
+            ? `${Number(dev.clip_count || 0)} 条 · ${fmtClipBytes(dev.total_bytes || 0)}${dev.last_clip_time_ms ? ` · 最近 ${fmtClipTime(dev.last_clip_time_ms)}` : ""}`
+            : `${Number(dev.clip_count || 0)} clips · ${fmtClipBytes(dev.total_bytes || 0)}${dev.last_clip_time_ms ? ` · Last ${fmtClipTime(dev.last_clip_time_ms)}` : ""}`;
+          return `<div class="arc-dev-card">
+            <div class="arc-dev-top">
+              <div style="min-inline-size:0">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="chip ${isOn ? "on" : ""}" aria-pressed="${isOn ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_dev" data-did="${esc(dev.did)}">${icon(isOn ? "check" : "close", 13)}${esc(dev.name || dev.did)}</button>
+                  ${dev.model ? `<code>${esc(dev.model)}</code>` : ""}
+                  ${arcMode === "all" ? `<span class="pill ok">${esc(isZh ? "全部模式自动包含" : "Auto-Included")}</span>` : ""}
+                </div>
+                <div class="cam-arc-meta mt6">${esc(devStat)}</div>
+              </div>
+              <div class="acts">
+                ${eb("vid_arc_sync", esc(isZh ? "立即同步" : "Sync"), { ic: icon("refresh", 14, syncBusy ? "spin" : ""), attrs: `data-did="${esc(dev.did)}"`, dis: syncBusy || !xm.ready })}
+              </div>
+            </div>
+            ${detailsBox("eco-details", `lazy.ecosystems.vid_arc_ov_open_${dk}`, hasOv || !!hd[`vid_arc_ov_open_${dk}`],
+              `${icon("tune", 14)}<span>${esc(isZh ? "单独配额（留空沿用全局）" : "Per-Device Quota (blank = global)")}</span>${hasOv ? `<span class="pill pri">${esc(isZh ? "已自定义" : "Custom")}</span>` : ""}`,
+              `<div class="arc-ov-grid mt6">
+                ${bf(esc, isZh ? "上限 (MB)" : "Cap (MB)", `vid_arc_ov_${dk}_mb`, ovMb, { type: "number", ph: `${arcMaxMb}`, attrs: 'min="50" max="1048576" inputmode="numeric"' })}
+                ${bf(esc, isZh ? "天数 (0=不限)" : "Days (0=unlim.)", `vid_arc_ov_${dk}_days`, ovDays, { type: "number", ph: `${arcMaxDays}`, attrs: 'min="0" max="3650" inputmode="numeric"' })}
+                ${bf(esc, isZh ? "条数 (0=不限)" : "Files (0=unlim.)", `vid_arc_ov_${dk}_files`, ovFiles, { type: "number", ph: `${arcMaxFiles}`, attrs: 'min="0" max="100000" inputmode="numeric"' })}
+              </div>`,
+              "margin-top:0")}
+          </div>`;
+        }).join("")}</div>
+      </div>`
+    : "";
+
+  const nonXiaomiNote = detailsBox(
+    "eco-details",
+    "lazy.ecosystems.vid_arc_non_xm_note",
+    !!hd.vid_arc_non_xm_note,
+    `${icon("information-outline", 15)}<span>${esc(isZh ? "为何未列出 TP-Link / Aqara G2H / ONVIF 摄像机？" : "Why aren't TP-Link / Aqara G2H / ONVIF cameras listed?")}</span>`,
+    `<p class="muted" style="font-size:12px;margin:8px 0 0">${esc(isZh
+      ? "本地事件录像归档面向米家云存事件（猫眼 / 门铃 / 小米摄像机），通过小米事件 API 自动拉取免唤醒片段。TP-Link / Aqara G2H / 通用 RTSP 摄像机采用本地 RTSP 实时流接入，目前提供 WebRTC 无损预览；本地 RTSP 连续/移动侦测录影（NVR）不在本次米家事件归档范围内。"
+      : "Event clip archiving pulls Xiaomi cloud motion/doorbell events without waking battery devices. Local RTSP / Aqara G2H / ONVIF cameras provide live WebRTC playback and do not use Xiaomi cloud event storage.")}</p>`,
+  );
+
+  const settingsTabBody = `
+    ${swRow('data-bind="lazy.ecosystems.vid_arc_enabled"', !!arcEnabled, isZh ? "启用小米事件录像本地归档（事件驱动 + 低频兜底，不唤醒电池设备）" : "Enable Xiaomi event clip archiving (zero battery wake)", esc)}
+    <div class="form-grid mt8">
+      ${bf(esc, isZh ? "存储路径（留空 = HA 默认 media 目录，兼容 NAS 网络存储）" : "Storage Directory (blank = HA default media dir / NAS)", "vid_arc_dir", arcDir, { fCls: "span2", ph: arc.default_dir || "", attrs: `${NO_AUTO} aria-describedby="vid-arc-dir-help"` })}
+      ${bf(esc, isZh ? "全局容量上限 (MB)" : "Global Capacity Cap (MB)", "vid_arc_max_mb", arcMaxMb, { type: "number", attrs: 'min="50" max="1048576" inputmode="numeric"' })}
+      ${bf(esc, isZh ? "保留天数（0 = 不限）" : "Retention Days (0 = unlimited)", "vid_arc_max_days", arcMaxDays, { type: "number", attrs: 'min="0" max="3650" inputmode="numeric"' })}
+      ${bf(esc, isZh ? "最大条数（0 = 不限）" : "Max Clips (0 = unlimited)", "vid_arc_max_files", arcMaxFiles, { type: "number", attrs: 'min="0" max="100000" inputmode="numeric"' })}
+      ${bf(esc, isZh ? "兜底巡检间隔 (秒，0 = 仅事件触发)" : "Fallback Poll (sec, 0 = event-only)", "vid_arc_poll_s", arcPollS, { type: "number", attrs: 'min="0" max="86400" inputmode="numeric"' })}
+    </div>
+    <small id="vid-arc-dir-help" class="muted" style="display:block;margin-top:4px;font-size:11.5px">${esc(isZh ? `当前生效目录：${arc.resolved_dir || arc.default_dir || ""} · 每次保存会触发 unihome_video_clip_saved 事件，也可在「媒体 → UniHome」直接浏览。` : `Active directory: ${arc.resolved_dir || arc.default_dir || ""} · Fires unihome_video_clip_saved and exposes clips under Media -> UniHome.`)}</small>
+    ${devSettingsList}
+    <div class="acts mt8">
+      ${eb("vid_arc_save", esc(isZh ? "保存设置" : "Save Settings"), { cls: "pri", ic: icon("check", 14), dis: syncBusy })}
+      ${eb("vid_arc_sync", esc(isZh ? "立即拉取全部" : "Sync All"), { ic: icon("refresh", 14, syncBusy ? "spin" : ""), dis: syncBusy || !xm.ready })}
+    </div>
+    ${nonXiaomiNote}`;
+
   return `<div class="sub-card mb12" style="padding:12px">
-    <div class="kv">
-      <span>${icon("tune", 15)} <b>${esc(isZh ? "小米事件录像本地归档（免费云存本地滚动备份）" : "Xiaomi Event Clip Local Archive")}</b></span>
-      <span class="pill ${arcEnabled ? "ok" : ""}">${esc(arcEnabled ? (isZh ? "已启用" : "Enabled") : (isZh ? "未启用" : "Disabled"))}</span>
+    <div class="kv" style="flex-wrap:wrap;gap:8px">
+      <span>${icon("tune", 15)} <b>${esc(isZh ? "小米事件录像本地归档" : "Xiaomi Event Clip Local Archive")}</b></span>
+      <span class="acts">
+        <div class="arc-tabs" role="tablist" aria-label="${esc(isZh ? "归档视图切换" : "Archive tabs")}">
+          <button type="button" role="tab" aria-selected="${arcTab === "clips" ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_tab" data-tab="clips">${esc(isZh ? `录像回放 (${Number(arc.clip_count || 0)})` : `Clips (${Number(arc.clip_count || 0)})`)}</button>
+          <button type="button" role="tab" aria-selected="${arcTab === "settings" ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_tab" data-tab="settings">${esc(isZh ? "归档设置" : "Settings")}</button>
+        </div>
+        <span class="pill ${arcEnabled ? "ok" : ""}">${esc(arcEnabled ? (isZh ? "已启用" : "Enabled") : (isZh ? "未启用" : "Disabled"))}</span>
+      </span>
     </div>
     <p class="muted" style="font-size:12px;margin:6px 0">${esc(capLabel)}</p>
     <progress value="${Math.min(capBytes, totalBytes)}" max="${capBytes}" style="width:100%;height:6px;margin-bottom:8px;accent-color:var(--uh-pri)"></progress>
@@ -1486,23 +1599,7 @@ function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
     ${arc.ffmpeg_available === false ? bannerHtml(icon, "warn", esc(isZh ? "未检测到 ffmpeg，无法拼接多分段事件视频。" : "ffmpeg binary not found; multi-segment clips cannot be muxed."), { style: "margin:0 0 8px", size: 15 }) : ""}
     ${arc.last_error ? bannerHtml(icon, "err", esc(arc.last_error), { style: "margin:0 0 8px", size: 15 }) : ""}
     ${arcErr ? `<div role="status" aria-live="polite">${bannerHtml(icon, "err", esc(arcErr), { style: "margin:0 0 8px", size: 15 })}</div>` : ""}
-    ${swRow('data-bind="lazy.ecosystems.vid_arc_enabled"', !!arcEnabled, isZh ? "启用小米事件录像本地归档（事件驱动 + 低频兜底，不唤醒电池设备）" : "Enable Xiaomi event clip archiving (zero battery wake)", esc)}
-    <div class="form-grid mt8">
-      ${bf(esc, isZh ? "存储路径（留空 = HA 默认 media 目录，兼容 NAS 网络存储）" : "Storage Directory (blank = HA default media dir / NAS)", "vid_arc_dir", arcDir, { fCls: "span2", ph: arc.default_dir || "", attrs: `${NO_AUTO} aria-describedby="vid-arc-dir-help"` })}
-      ${bf(esc, isZh ? "容量上限 (MB)" : "Capacity Cap (MB)", "vid_arc_max_mb", arcMaxMb, { type: "number", attrs: 'min="50" max="1048576" inputmode="numeric"' })}
-      ${bf(esc, isZh ? "保留天数（0 = 不限）" : "Retention Days (0 = unlimited)", "vid_arc_max_days", arcMaxDays, { type: "number", attrs: 'min="0" max="3650" inputmode="numeric"' })}
-      ${bf(esc, isZh ? "最大条数（0 = 不限）" : "Max Clips (0 = unlimited)", "vid_arc_max_files", arcMaxFiles, { type: "number", attrs: 'min="0" max="100000" inputmode="numeric"' })}
-      ${bf(esc, isZh ? "兜底巡检间隔 (秒，0 = 仅事件触发)" : "Fallback Poll (sec, 0 = event-only)", "vid_arc_poll_s", arcPollS, { type: "number", attrs: 'min="0" max="86400" inputmode="numeric"' })}
-    </div>
-    <small id="vid-arc-dir-help" class="muted" style="display:block;margin-top:4px;font-size:11.5px">${esc(isZh ? `当前生效目录：${arc.resolved_dir || arc.default_dir || ""} · 每次保存会触发 unihome_video_clip_saved 事件，也可在「媒体 → UniHome」直接浏览。` : `Active directory: ${arc.resolved_dir || arc.default_dir || ""} · Fires unihome_video_clip_saved and exposes clips under Media -> UniHome.`)}</small>
-    ${devChips}
-    <div class="acts mt8">
-      ${eb("vid_arc_save", esc(isZh ? "保存设置" : "Save Settings"), { cls: "pri", ic: icon("check", 14), dis: syncBusy })}
-      ${eb("vid_arc_sync", esc(isZh ? "立即拉取" : "Sync Now"), { ic: icon("refresh", 14, syncBusy ? "spin" : ""), dis: syncBusy || !xm.ready })}
-      ${eb("vid_arc_list", esc(isZh ? "刷新列表" : "Refresh"), { ic: icon("refresh", 14, listBusy ? "spin" : ""), dis: listBusy })}
-    </div>
-    ${playerHtml}
-    ${clipsHtml}
+    ${arcTab === "settings" ? settingsTabBody : clipsTabBody}
   </div>`;
 }
 
@@ -1600,11 +1697,24 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
     return `${toolbar}${xmDrawer}${addDrawer}${archiveDrawer}<p class="muted" style="margin:6px 0">${esc(s.no_cameras)}</p>`;
   }
 
+  const arcState = (vid && vid.archive) || {};
+  const arcGlobalEnabled = !!(arcState.config && arcState.config.enabled);
+  const arcEligibleList = Array.isArray(arcState.eligible_devices) ? arcState.eligible_devices : [];
+  const arcByDid = new Map();
+  const arcByEid = new Map();
+  for (const d of arcEligibleList) {
+    if (d && d.did) arcByDid.set(d.did, d);
+    if (d && d.entity_id) arcByEid.set(d.entity_id, d);
+  }
+
   const cardsHtml = items.map(({ src, cam }) => {
     const sid = src ? src.id : "";
     const isG2h = !!(src && src.kind === "g2h_ram");
     const isPro = !!(src && src.kind === "aqara_rtsp");
     const primaryEid = (src && src.entity_id) || (cam && cam.entity_id) || "";
+    const arcDev = (!isG2h && !isPro)
+      ? ((cam && cam.did && arcByDid.get(cam.did)) || (primaryEid && arcByEid.get(primaryEid)) || null)
+      : null;
     const streams = (cam && Array.isArray(cam.streams) && cam.streams.length)
       ? cam.streams
       : (cam && cam.entity_id ? [{ entity_id: cam.entity_id, name: cam.name || cam.entity_id, state: cam.state ?? "–", domain: "camera" }] : []);
@@ -1765,8 +1875,15 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
           : (!multiStream ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="ecosystems" data-fn="vid_rtc_start" data-eid="${esc(primaryEid)}">${icon("play", 14)}${esc(s.cam_webrtc_play)}</button>` : "")}
         <button type="button" class="btn sm" data-a="lazy" data-mod="ecosystems" data-fn="open_entity" data-eid="${esc(primaryEid)}">${icon("camera-outline", 14)}${esc(s.cam_open)}</button>
       </div>` : "";
-    const camBottomHtml = (cfgDrawer || statDrawer || camFootHtml)
-      ? `<div class="eco-card-bottom">${statDrawer}${cfgDrawer}${camFootHtml}</div>`
+    const arcRowHtml = arcDev ? `<div class="cam-arc-row">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-inline-size:0">
+        <label class="tog-row" style="margin:0"><input type="checkbox" role="switch" class="sw" data-ch="eco_ctl" data-mode="cam_arc_toggle" data-did="${esc(arcDev.did)}"${(arcGlobalEnabled && arcDev.selected) ? " checked" : ""}><span>${esc(isZh ? "事件录像" : "Event Clips")}</span></label>
+        <span class="cam-arc-meta">${esc(isZh ? `${Number(arcDev.clip_count || 0)} 条 · ${fmtClipBytes(arcDev.total_bytes || 0)}` : `${Number(arcDev.clip_count || 0)} · ${fmtClipBytes(arcDev.total_bytes || 0)}`)}</span>
+      </div>
+      <button type="button" class="btn sm" data-a="lazy" data-mod="ecosystems" data-fn="vid_open_cam_arc" data-did="${esc(arcDev.did)}">${icon("play", 14)}${esc(isZh ? `录像 (${Number(arcDev.clip_count || 0)})` : `Clips (${Number(arcDev.clip_count || 0)})`)}</button>
+    </div>` : "";
+    const camBottomHtml = (cfgDrawer || statDrawer || arcRowHtml || camFootHtml)
+      ? `<div class="eco-card-bottom">${arcRowHtml}${statDrawer}${cfgDrawer}${camFootHtml}</div>`
       : "";
     return `<article class="card eco-cam-card">
       <h2>${icon("camera-outline", 20)}<span class="eco-hd-title" title="${esc(cardName)}">${esc(cardName)}</span><span class="eco-hd-ctl">${roomName ? `<span class="pill">${esc(roomName)}</span>` : ""}<span class="pill pri">${esc(typeBadge)}</span></span></h2>
@@ -3644,6 +3761,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
         if (panel._xmQrTimer) { clearInterval(panel._xmQrTimer); panel._xmQrTimer = 0; }
         delete d.xm_login_id; delete d.xm_qr_img;
         delete d.eco_rtc_eid; delete d.eco_rtc_st; delete d.eco_rtc_err;
+        delete d.vid_arc_playing; delete d.vid_arc_poster; delete d.vid_arc_play_title; delete d.vid_arc_del_confirm;
       }
       if (!keep("protocols")) {
         delete d.aqara_password;
@@ -3680,6 +3798,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     const eid = (ds && ds.eid) || "";
     if (!eid) return;
     stopAllHaWebRtc("eco:", panel);
+    delete d.vid_arc_playing; delete d.vid_arc_poster; delete d.vid_arc_play_title;
     d.eco_rtc_eid = eid;
     d.eco_rtc_st = "connecting";
     d.eco_rtc_err = "";
@@ -3722,30 +3841,97 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   }
   if (fn === "vid_toggle_archive") {
     d.vid_archive_open = !d.vid_archive_open;
-    if (d.vid_archive_open && !Array.isArray(d.vid_arc_clips)) {
+    const curVer = getClipCacheVersion();
+    if (d.vid_archive_open && (!Array.isArray(d.vid_arc_clips) || d.vid_arc_loaded_did !== String(d.vid_arc_filter_did || "") || d.vid_arc_loaded_ver !== curVer)) {
       panel._render();
       return busyCall(panel, "vid:vid_arc_list", async () => {
-        const r = await ecoWs("video", "archive_list", { config: { limit: 60 } });
-        if (r && Array.isArray(r.clips)) d.vid_arc_clips = r.clips;
+        const fDid = String(d.vid_arc_filter_did || "").trim();
+        const cfg = { limit: 60 };
+        if (fDid) cfg.filter_did = fDid;
+        const r = await ecoWs("video", "archive_list", { config: cfg });
+        if (r && Array.isArray(r.clips)) {
+          d.vid_arc_clips = r.clips;
+          d.vid_arc_loaded_did = fDid;
+          d.vid_arc_loaded_ver = getClipCacheVersion();
+        }
       });
     }
     return panel._render();
   }
+  if (fn === "vid_open_cam_arc") {
+    const did = String((ds && ds.did) || "").trim();
+    if (!did) return;
+    delete d.vid_arc_del_confirm;
+    openCameraArchive(panel, WS, { did, tab: "clips" });
+    return panel._render();
+  }
+  if (fn === "vid_arc_tab") {
+    const tab = String((ds && ds.tab) || "clips");
+    d.vid_arc_tab = tab === "settings" ? "settings" : "clips";
+    delete d.vid_arc_del_confirm;
+    return panel._render();
+  }
+  if (fn === "vid_arc_mode") {
+    const mode = String((ds && ds.mode) || "") === "selected" ? "selected" : "all";
+    d.vid_arc_mode = mode;
+    if (mode === "selected" && !Array.isArray(d.vid_arc_devices)) {
+      const arcCfg = (eco.video && eco.video.archive && eco.video.archive.config) || {};
+      const eligibleList = (eco.video && eco.video.archive && Array.isArray(eco.video.archive.eligible_devices)) ? eco.video.archive.eligible_devices : [];
+      const curDevs = Array.isArray(arcCfg.devices) ? arcCfg.devices : [];
+      d.vid_arc_devices = curDevs.length ? [...curDevs] : eligibleList.map((x) => x.did);
+    }
+    return panel._render();
+  }
+  if (fn === "vid_arc_filter") {
+    const fDid = String((ds && ds.did) || "").trim();
+    d.vid_arc_filter_did = fDid;
+    delete d.vid_arc_del_confirm;
+    delete d.vid_arc_err;
+    panel._render();
+    return busyCall(panel, "vid:vid_arc_list", async () => {
+      const cfg = { limit: 60 };
+      if (fDid) cfg.filter_did = fDid;
+      const r = await ecoWs("video", "archive_list", { config: cfg });
+      if (r && Array.isArray(r.clips)) {
+        d.vid_arc_clips = r.clips;
+        d.vid_arc_loaded_did = fDid;
+        d.vid_arc_loaded_ver = getClipCacheVersion();
+      }
+    });
+  }
   if (fn === "vid_arc_dev") {
     const did = String((ds && ds.did) || "").trim();
     if (!did) return;
+    const arcCfg = (eco.video && eco.video.archive && eco.video.archive.config) || {};
+    const curMode = String(d.vid_arc_mode || arcCfg.selection_mode || ((Array.isArray(arcCfg.devices) && arcCfg.devices.length) ? "selected" : "all"));
+    const eligibleList = (eco.video && eco.video.archive && Array.isArray(eco.video.archive.eligible_devices)) ? eco.video.archive.eligible_devices : [];
     const base = Array.isArray(d.vid_arc_devices)
       ? [...d.vid_arc_devices]
-      : [...((eco.video && eco.video.archive && eco.video.archive.config && eco.video.archive.config.devices) || [])];
+      : (curMode === "all"
+        ? eligibleList.map((x) => x.did)
+        : [...(Array.isArray(arcCfg.devices) ? arcCfg.devices : [])]);
+    if (curMode === "all") d.vid_arc_mode = "selected";
     const idx = base.indexOf(did);
     if (idx >= 0) base.splice(idx, 1);
     else base.push(did);
     d.vid_arc_devices = base;
     return panel._render();
   }
+  if (fn === "vid_arc_del_arm") {
+    const cDid = String((ds && ds.did) || "").trim();
+    const cFn = String((ds && ds.filename) || "").trim();
+    if (!cDid || !cFn) return;
+    d.vid_arc_del_confirm = `${cDid}:${cFn}`;
+    return panel._render();
+  }
   if (fn === "vid_arc_play") {
     const url = safeClipUrl(ds && ds.url);
     if (!url) return;
+    delete d.vid_arc_del_confirm;
+    if (d.eco_rtc_eid) {
+      stopAllHaWebRtc("eco:", panel);
+      delete d.eco_rtc_eid; delete d.eco_rtc_st; delete d.eco_rtc_err;
+    }
     d.vid_arc_playing = url;
     d.vid_arc_poster = safeClipUrl(ds && ds.poster);
     d.vid_arc_play_title = String((ds && ds.title) || "");
@@ -3884,6 +4070,8 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       } else if (fn === "vid_arc_save") {
         act = "archive_save";
         const arcCfg = (eco.video && eco.video.archive && eco.video.archive.config) || {};
+        const eligibleList = (eco.video && eco.video.archive && Array.isArray(eco.video.archive.eligible_devices)) ? eco.video.archive.eligible_devices : [];
+        const cfgOverrides = (arcCfg.device_overrides && typeof arcCfg.device_overrides === "object") ? arcCfg.device_overrides : {};
         const maxMb = parseInt(d.vid_arc_max_mb ?? arcCfg.max_mb ?? 2048, 10);
         const maxDays = parseInt(d.vid_arc_max_days ?? arcCfg.max_days ?? 30, 10);
         const maxFiles = parseInt(d.vid_arc_max_files ?? arcCfg.max_files ?? 0, 10);
@@ -3900,6 +4088,43 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           d.vid_arc_err = panel._zh ? "最大条数需在 0 至 100000 之间" : "Max clips must be between 0 and 100000";
           return;
         }
+        const devOverrides = { ...cfgOverrides };
+        for (const dev of eligibleList) {
+          const dk = arcDraftKey(dev.did);
+          const sv = cfgOverrides[dev.did] || {};
+          const rawMb = d[`vid_arc_ov_${dk}_mb`] !== undefined ? d[`vid_arc_ov_${dk}_mb`] : (sv.max_mb ?? "");
+          const rawDays = d[`vid_arc_ov_${dk}_days`] !== undefined ? d[`vid_arc_ov_${dk}_days`] : (sv.max_days ?? "");
+          const rawFiles = d[`vid_arc_ov_${dk}_files`] !== undefined ? d[`vid_arc_ov_${dk}_files`] : (sv.max_files ?? "");
+          const nextOv = {};
+          if (String(rawMb).trim() !== "") {
+            const v = parseInt(rawMb, 10);
+            if (!Number.isFinite(v) || v < 50 || v > 1048576) {
+              d.vid_arc_err = panel._zh ? `${dev.name || dev.did} 容量上限需在 50 至 1048576 MB 之间` : "Per-device cap must be 50..1048576 MB";
+              return;
+            }
+            nextOv.max_mb = v;
+          }
+          if (String(rawDays).trim() !== "") {
+            const v = parseInt(rawDays, 10);
+            if (!Number.isFinite(v) || v < 0 || v > 3650) {
+              d.vid_arc_err = panel._zh ? `${dev.name || dev.did} 保留天数需在 0 至 3650 之间` : "Per-device days must be 0..3650";
+              return;
+            }
+            nextOv.max_days = v;
+          }
+          if (String(rawFiles).trim() !== "") {
+            const v = parseInt(rawFiles, 10);
+            if (!Number.isFinite(v) || v < 0 || v > 100000) {
+              d.vid_arc_err = panel._zh ? `${dev.name || dev.did} 最大条数需在 0 至 100000 之间` : "Per-device max files must be 0..100000";
+              return;
+            }
+            nextOv.max_files = v;
+          }
+          if (Object.keys(nextOv).length) devOverrides[dev.did] = nextOv;
+          else delete devOverrides[dev.did];
+        }
+        const defaultMode = arcCfg.selection_mode || ((Array.isArray(arcCfg.devices) && arcCfg.devices.length) ? "selected" : "all");
+        const mode = String(d.vid_arc_mode || defaultMode) === "selected" ? "selected" : "all";
         cfg = {
           enabled: d.vid_arc_enabled !== undefined ? !!d.vid_arc_enabled : !!arcCfg.enabled,
           storage_dir: String(d.vid_arc_dir !== undefined ? d.vid_arc_dir : (arcCfg.storage_dir || "")).trim(),
@@ -3908,19 +4133,35 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           max_files: maxFiles,
           poll_interval_s: Number.isFinite(pollS) ? (pollS <= 0 ? 0 : Math.max(60, Math.min(86400, pollS))) : 300,
           save_thumbnail: true,
+          selection_mode: mode,
           devices: Array.isArray(d.vid_arc_devices) ? d.vid_arc_devices : (Array.isArray(arcCfg.devices) ? arcCfg.devices : []),
+          device_overrides: devOverrides,
         };
         delete d.vid_arc_err;
       } else if (fn === "vid_arc_sync") {
         act = "archive_sync";
+        const fDid = String(d.vid_arc_filter_did || "").trim();
+        cfg = {
+          did: String((ds && ds.did) || "").trim(),
+          filter_did: fDid,
+          limit: 60,
+        };
         delete d.vid_arc_err;
       } else if (fn === "vid_arc_list") {
         act = "archive_list";
-        cfg = { limit: 60 };
+        const fDid = String(d.vid_arc_filter_did || "").trim();
+        cfg = fDid ? { limit: 60, filter_did: fDid } : { limit: 60 };
         delete d.vid_arc_err;
       } else if (fn === "vid_arc_del") {
         act = "archive_delete";
-        cfg = { did: String((ds && ds.did) || ""), filename: String((ds && ds.filename) || "") };
+        const fDid = String(d.vid_arc_filter_did || "").trim();
+        cfg = {
+          did: String((ds && ds.did) || ""),
+          filename: String((ds && ds.filename) || ""),
+          filter_did: fDid,
+          limit: 60,
+        };
+        delete d.vid_arc_del_confirm;
         delete d.vid_arc_err;
       } else if (fn === "vid_add_custom") {
         act = "save_source";
@@ -3943,16 +4184,29 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       };
       const r = await ecoWs("video", act, { config: cfg });
       if (r && r.video) eco.video = r.video;
-      if (r && Array.isArray(r.clips)) d.vid_arc_clips = r.clips;
+      if (r && Array.isArray(r.clips)) {
+        d.vid_arc_clips = r.clips;
+        d.vid_arc_loaded_did = String(cfg.filter_did || d.vid_arc_filter_did || "");
+        d.vid_arc_loaded_ver = getClipCacheVersion();
+      }
       if (fn === "vid_arc_save") {
-        for (const k of ["vid_arc_enabled", "vid_arc_dir", "vid_arc_max_mb", "vid_arc_max_days", "vid_arc_max_files", "vid_arc_poll_s", "vid_arc_devices"]) delete d[k];
+        for (const k of ["vid_arc_enabled", "vid_arc_dir", "vid_arc_max_mb", "vid_arc_max_days", "vid_arc_max_files", "vid_arc_poll_s", "vid_arc_devices", "vid_arc_mode"]) delete d[k];
+        for (const dk of Object.keys(d)) {
+          if (dk.startsWith("vid_arc_ov_")) delete d[dk];
+        }
+        bumpClipCacheVersion();
+        d.vid_arc_loaded_ver = getClipCacheVersion();
         panel._toast(panel.t.saved);
       } else if (fn === "vid_arc_del") {
         if (d.vid_arc_playing && cfg.filename && String(d.vid_arc_playing).includes(cfg.filename)) {
           delete d.vid_arc_playing; delete d.vid_arc_poster; delete d.vid_arc_play_title;
         }
+        bumpClipCacheVersion();
+        d.vid_arc_loaded_ver = getClipCacheVersion();
         panel._toast(panel.t.saved);
       } else if (fn === "vid_arc_sync") {
+        bumpClipCacheVersion();
+        d.vid_arc_loaded_ver = getClipCacheVersion();
         const sc = Number((r && r.saved) || 0);
         panel._toast(panel._zh ? (sc > 0 ? `已归档 ${sc} 条新录像` : "同步完成，暂无新录像") : (sc > 0 ? `Archived ${sc} new clip(s)` : "Up to date"));
       } else if (fn === "vid_xm_qr" && r) {
@@ -5164,8 +5418,32 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   });
 }
 
-export async function handleChange({ el, ds, panel }) {
-  if (!ds || ds.mode !== "sel_opt" || !ds.eid || !panel._hass || typeof panel._hass.callService !== "function") return;
+export async function handleChange({ el, ds, panel, WS }) {
+  if (!ds) return;
+  if (ds.mode === "cam_arc_toggle" && ds.did) {
+    const cmd = (WS && WS.ECOSYSTEM_ACTION) || "unihome/ecosystem_action";
+    let r;
+    try {
+      r = await panel._ws(cmd, {
+        protocol: "video",
+        action: "archive_device_save",
+        config: { did: String(ds.did), selected: !!el.checked },
+      });
+    } catch (err) {
+      el.checked = !el.checked;
+      panel._render?.();
+      throw err;
+    }
+    const s = (panel._s ||= {});
+    const eco = (s.eco ||= {});
+    const d = lazyDraft(panel, "ecosystems");
+    if (r && r.video) eco.video = r.video;
+    for (const k of ["vid_arc_enabled", "vid_arc_mode", "vid_arc_devices"]) delete d[k];
+    bumpClipCacheVersion();
+    panel._toast?.(panel.t?.saved || "Saved");
+    return panel._render();
+  }
+  if (ds.mode !== "sel_opt" || !ds.eid || !panel._hass || typeof panel._hass.callService !== "function") return;
   await panel._hass.callService("select", "select_option", { entity_id: ds.eid, option: el.value });
   _updateEntityState(panel._s || {}, ds.eid, el.value);
   return panel._render();

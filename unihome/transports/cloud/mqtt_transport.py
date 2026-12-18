@@ -603,7 +603,11 @@ class CloudMqttTransport(Transport):
                     model=self._device_models.get(did),
                     allow_none=False,
                 ):
+                    if _LOG.isEnabledFor(logging.DEBUG):
+                        _LOG.debug("cloud mqtt prop dedup %s %d:%d=%r", did, siid, piid, params)
                     return
+                if _LOG.isEnabledFor(logging.DEBUG):
+                    _LOG.debug("cloud mqtt prop %s %d:%d=%r", did, siid, piid, params)
                 self.bus.publish(topics.PROP, PropValue(PropKey(did, siid, piid), params, source=self.kind))
             return
         items = params if isinstance(params, list) else (params,)
@@ -628,7 +632,11 @@ class CloudMqttTransport(Transport):
                 model=self._device_models.get(item_did),
                 allow_none=True,
             ):
+                if _LOG.isEnabledFor(logging.DEBUG):
+                    _LOG.debug("cloud mqtt prop dedup %s %d:%d=%r", item_did, item_siid, item_piid, val)
                 continue
+            if _LOG.isEnabledFor(logging.DEBUG):
+                _LOG.debug("cloud mqtt prop %s %d:%d=%r", item_did, item_siid, item_piid, val)
             self.bus.publish(topics.PROP, PropValue(
                 PropKey(item_did, item_siid, item_piid),
                 val, source=self.kind))
