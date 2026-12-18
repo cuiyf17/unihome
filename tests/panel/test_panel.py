@@ -175,3 +175,21 @@ def test_central_ssh_card_redesign():
     panel_py = (CC / "panel.py").read_text()
     assert "{PANEL_STATIC_URL}/{ver}/{PANEL_FILE}" in panel_py
     assert "/unihome_static/${name}-view.js" in src
+
+
+
+def test_kpi_tiles_and_camera_archive_shortcuts():
+    panel_src = (FE / "unihome-panel.js").read_text(encoding="utf-8")
+    mig_src = (FE / "migration-view.js").read_text(encoding="utf-8")
+    root_src = (FE / "root-view.js").read_text(encoding="utf-8")
+    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    utils_src = (FE / "view-utils.js").read_text(encoding="utf-8")
+    assert ".tile>:not(.ic){flex:1 1 0;min-inline-size:0}" in panel_src
+    assert "white-space:normal;overflow-wrap:break-word" in panel_src
+    assert ".mig-page .opt-kpis{grid-template-columns:repeat(4,minmax(0,1fr))" in mig_src
+    assert "@container(max-width:760px){.mig-page .opt-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}" in mig_src
+    assert ".mig-page .opt-kpis .tile .n.opt-n-sm{" in mig_src
+    assert 's.opt_alloc, esc, "opt-n-sm"' in mig_src
+    assert "export function openCameraArchive(" in utils_src
+    assert 'data-fn="set_open_cameras"' in root_src
+    assert 'data-fn="go_cam_archive"' in dev_src

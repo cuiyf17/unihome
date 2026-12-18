@@ -1004,3 +1004,28 @@ export function detailsBox(cls, bind, open, summaryHtml, bodyHtml, style = "") {
 export function detailsCss(cls, extra = "") {
   return `.${cls}{margin-top:12px;border:1px solid var(--uh-div);border-radius:12px;background:color-mix(in oklab,var(--uh-s2) 28%,var(--uh-s1))${extra}}.${cls}>summary{list-style:none;display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:pointer;font-size:13.5px;font-weight:600}.${cls}>summary::-webkit-details-marker{display:none}.${cls}>summary .chev{transition:rotate .2s}.${cls}[open]>summary .chev{rotate:180deg}.${cls}-body{padding:0 12px 12px;border-top:1px solid var(--uh-div)}details.${cls}::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout}details.${cls}:not([open])::details-content{block-size:0}@media(prefers-reduced-motion:no-preference){details.${cls}::details-content{transition:block-size,content-visibility,display;transition-duration:.25s;transition-timing-function:ease-in-out;transition-behavior:allow-discrete}}`;
 }
+
+
+export function openCameraArchive(panel, WS) {
+  const s = (panel._s ||= {});
+  const ecoD = lazyDraft(panel, "ecosystems");
+  s.ecoTab = "cameras";
+  ecoD.vid_archive_open = true;
+  delete ecoD.vid_arc_err;
+  panel._go("ecosystems");
+  if (!Array.isArray(ecoD.vid_arc_clips) && typeof panel._ws === "function") {
+    const cmd = WS?.ECOSYSTEM_ACTION || "unihome/ecosystem_action";
+    const load = async () => {
+      try {
+        const r = await panel._ws(cmd, { protocol: "video", action: "archive_list", config: { limit: 60 } });
+        ecoD.vid_arc_clips = r && Array.isArray(r.clips) ? r.clips : [];
+      } catch (err) {
+        ecoD.vid_arc_clips = [];
+        ecoD.vid_arc_err = String(err?.message || err || "");
+      }
+      panel._render?.();
+    };
+    if (typeof panel._withBusy === "function") panel._withBusy("vid:vid_arc_list", load);
+    else load();
+  }
+}

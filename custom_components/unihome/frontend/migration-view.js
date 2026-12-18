@@ -326,6 +326,14 @@ const MIG_CSS = `
 .mig-page .kv-rows .kv{padding:6px 0;gap:8px}
 .mig-page .kv-rows .kv>span:first-child{white-space:nowrap;flex-shrink:0}
 .opt-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.mig-page .opt-kpis{grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.mig-page .opt-kpis .tile{padding:14px 12px;gap:10px}
+.mig-page .opt-kpis .tile .ic{width:40px;height:40px;border-radius:10px}
+.mig-page .opt-kpis .tile .n{font-size:clamp(1.125rem,11.5cqi,1.625rem)}
+.mig-page .opt-kpis .tile .n.opt-n-sm{font-size:clamp(.875rem,8.6cqi,1.125rem);line-height:1.25;letter-spacing:-.01em;font-variant-numeric:normal}
+.mig-page .opt-kpis .tile .l{font-size:12px}
+@container(max-width:760px){.mig-page .opt-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container(max-width:390px){.mig-page .opt-kpis{grid-template-columns:minmax(0,1fr)}}
 .opt-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .opt-code{margin:8px 0 0;padding:10px 12px;border-radius:10px;background:color-mix(in oklab,var(--uh-s2) 65%,var(--uh-s0));border:1px solid var(--uh-div);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;overflow-x:auto;white-space:pre}
 @media (max-width:640px){.mig-page .gd,.mig-page .form-grid{grid-template-columns:minmax(0,1fr)}.mig-page .card>h2{flex-wrap:wrap;row-gap:6px}.mig-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.mig-page .row{gap:8px}.mig-page .row .acts{justify-content:flex-start}.mig-page .btn{white-space:nowrap}}
@@ -363,10 +371,10 @@ function fmtRefType(rt, isZh) {
   return REF_TYPE_ZH[s.trim().toLowerCase()] || s;
 }
 
-function renderKpi(icon, cls, num, label, esc) {
+function renderKpi(icon, cls, num, label, esc, numCls = "") {
   return `<div class="card tile">
     <div class="ic ${cls}">${icon}</div>
-    <div><div class="n num">${esc(num)}</div><div class="l">${esc(label)}</div></div>
+    <div><div class="n ${numCls || "num"}">${esc(num)}</div><div class="l">${esc(label)}</div></div>
   </div>`;
 }
 
@@ -540,11 +548,11 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
     ${lastTrim ? `<div class="banner">${icon("check", 18)}<div><b>${esc(s.opt_freed_msg.replace("{freed}", String(lastTrim.freed_mb ?? 0)).replace("{before}", String(lastTrim.rss_before_mb ?? "–")).replace("{after}", String(lastTrim.rss_after_mb ?? "–")).replace("{alloc}", String(lastTrim.allocator_info?.allocator || "unknown")))}</b></div></div>` : ""}
     ${!opt ? `<div class="empty" style="padding:20px 16px"><p>${esc(s.opt_not_scanned)}</p></div>` : `
       ${opt.esphome_mdns_warning ? `<div class="banner warn">${icon("alert-outline", 18)}<div>${esc(s.opt_esphome_warn)}</div></div>` : ""}
-      <div class="grid g4" style="margin-bottom:14px">
-        ${renderKpi(icon("server-network", 22), "", fmtMb(mem.rss_mb), s.opt_rss, esc)}
-        ${renderKpi(icon("timer-outline", 22), Number(mem.swap_mb || 0) > 0 ? "warn" : "", fmtMb(mem.swap_mb), s.opt_swap, esc)}
-        ${renderKpi(icon("cog-outline", 22), "", mem.threads ?? "–", s.opt_threads, esc)}
-        ${renderKpi(icon("flash", 22), "ok", `${mem.python_alloc || "pymalloc"} / ${mem.c_allocator || "unknown"}`, s.opt_alloc, esc)}
+      <div class="grid g4 opt-kpis" style="margin-bottom:14px">
+        ${renderKpi(icon("server-network", 20), "", fmtMb(mem.rss_mb), s.opt_rss, esc)}
+        ${renderKpi(icon("timer-outline", 20), Number(mem.swap_mb || 0) > 0 ? "warn" : "", fmtMb(mem.swap_mb), s.opt_swap, esc)}
+        ${renderKpi(icon("cog-outline", 20), "", mem.threads ?? "–", s.opt_threads, esc)}
+        ${renderKpi(icon("flash", 20), "ok", `${mem.python_alloc || "pymalloc"} / ${mem.c_allocator || "unknown"}`, s.opt_alloc, esc, "opt-n-sm")}
       </div>
       ${iohub ? `<div style="margin-bottom:10px"><span class="muted" style="font-size:12.5px">${esc(s.opt_iohub_title)}:</span><div class="opt-pills"><span class="pill ${iohub.active ? "ok" : ""}">${iohub.active ? "ACTIVE" : "IDLE"}</span><span class="pill num">ESPHome: ${esc(iohub.esphome_conns ?? 0)}</span><span class="pill num">HCI Taps: ${esc(iohub.hci_taps ?? 0)}</span><span class="pill num">BLE Filtered/Dedup: ${esc((iohub.ble_dropped_filter || 0) + (iohub.ble_dropped_dedup || 0))}</span><span class="pill num">Bridge-Only: ${esc(iohub.bridge_only_count ?? 0)}</span></div></div>` : ""}
       <div>
@@ -646,11 +654,11 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
     </span>
   </h2>
   <p class="muted">${esc(s.hint)}</p>
-  <div class="grid g4" style="margin-bottom:14px">
-    ${renderKpi(icon("devices", 22), "", `${counts.matched_devices ?? 0}/${counts.source_devices ?? 0}`, s.devices, esc)}
-    ${renderKpi(icon("check", 22), "ok", counts.matched_entities ?? 0, s.exact, esc)}
-    ${renderKpi(icon("alert-outline", 22), counts.cross_domain ? "warn" : "", counts.cross_domain ?? 0, s.cross, esc)}
-    ${renderKpi(icon("information-outline", 22), refWarn ? "warn" : "ok", `${refPreserved}/${refTotal}`, s.refs, esc)}
+  <div class="grid g4 opt-kpis" style="margin-bottom:14px">
+    ${renderKpi(icon("devices", 20), "", `${counts.matched_devices ?? 0}/${counts.source_devices ?? 0}`, s.devices, esc)}
+    ${renderKpi(icon("check", 20), "ok", counts.matched_entities ?? 0, s.exact, esc)}
+    ${renderKpi(icon("alert-outline", 20), counts.cross_domain ? "warn" : "", counts.cross_domain ?? 0, s.cross, esc)}
+    ${renderKpi(icon("information-outline", 20), refWarn ? "warn" : "ok", `${refPreserved}/${refTotal}`, s.refs, esc)}
   </div>
   <div class="form-grid" style="gap:6px 18px;margin-bottom:12px">
     ${[

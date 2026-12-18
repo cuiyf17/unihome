@@ -1529,7 +1529,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
     <span class="acts">
       ${eb("vid_scan", esc(s.vid_scan), { cls: "pri", ic: scanBusy ? icon("refresh", 14, "spin") : icon("magnify", 14), dis: scanBusy })}
       ${eb("vid_toggle_xm", esc(xm.ready ? (isZh ? "米家 P2P 设置" : "Mi P2P") : (isZh ? "米家 P2P 扫码" : "Mi P2P QR")), { ic: icon("qrcode", 14) })}
-      ${eb("vid_toggle_archive", esc(isZh ? "本地录像" : "Local Archive"), { ic: icon("tune", 14), attrs: `aria-expanded="${arcOpen ? "true" : "false"}"` })}
+      ${eb("vid_toggle_archive", esc(isZh ? "本地录像" : "Local Archive"), { cls: arcOpen ? "pri" : "", ic: icon("tune", 14), attrs: `aria-expanded="${arcOpen ? "true" : "false"}"` })}
       ${eb("vid_toggle_add", esc(isZh ? "添加 RTSP" : "Add RTSP"), { ic: icon("plus", 14) })}
       ${engRunning ? eb("vid_hibernate", esc(s.vid_hibernate), { ic: icon("stop", 14) }) : ""}
     </span>

@@ -1,5 +1,5 @@
 // Lazy-loaded device control and settings dialog view.
-import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openMoreInfo, opt, pickLocale, rangeSlider, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
+import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openCameraArchive, openMoreInfo, opt, pickLocale, rangeSlider, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
 
 export { fmtBytes, fmtScaledValUnit, fmtUnit, fmtUptime };
 
@@ -1362,6 +1362,7 @@ function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
       : `<button type="button" class="btn pri sm" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">${icon("play", 15)}${esc(s.cam_webrtc_play)}</button>`}
     <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="cam_refresh" data-eid="${esc(camEid)}" ${camBusy ? "disabled" : ""}>${icon("refresh", 15, camBusy ? "spin" : "")}${esc(s.cam_refresh)}</button>
     <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="more_info" data-eid="${esc(camEid)}">${icon("camera-outline", 15)}${esc(s.cam_stream)}</button>
+    <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="go_cam_archive">${icon("tune", 15)}${esc(isZh ? "本地录像" : "Local Archive")}</button>
   </div>`;
 }
 
@@ -4088,7 +4089,7 @@ async function _applyLightGroupSync(panel, res, fallbackItem, prevRev) {
   }
 }
 
-export async function handleAction({ fn, el, ds, panel }) {
+export async function handleAction({ fn, el, ds, panel, WS }) {
   const isZh = isZhLang(panel._effLang && panel._effLang());
   const s = loc(panel._effLang && panel._effLang());
   const draft = lazyDraft(panel, "device");
@@ -4174,6 +4175,7 @@ export async function handleAction({ fn, el, ds, panel }) {
       if (ds.model) panel._s.lazyDraft.customizes = { ...(panel._s.lazyDraft.customizes || {}), model: ds.model, scope: "home" };
       return panel._go("customizes");
     case "go_keys": closeDlg(panel); return panel._go("keys");
+    case "go_cam_archive": clearRtc(); closeDlg(panel); return openCameraArchive(panel, WS);
     case "copy_txt": return copyText(ds.txt || "", panel, s.copied);
     case "light_scene": {
       if (ds.fx) return panel._hass.callService("light", "turn_on", { entity_id: ds.eid, effect: ds.fx });
