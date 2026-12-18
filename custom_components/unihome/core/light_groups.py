@@ -1012,6 +1012,14 @@ class UniHomeLightGroupEntity(LightEntity):
         await super().async_added_to_hass()
         self._refresh_consensus()
         self._resubscribe()
+        try:
+            from ..primary_label import ensure_primary_label
+
+            ensure_primary_label(self.hass, self.entity_id)
+        except Exception:
+            _LOG.debug(
+                "cannot tag UniHome light group %s", self.entity_id, exc_info=True
+            )
 
     async def async_will_remove_from_hass(self) -> None:
         self._unsub()

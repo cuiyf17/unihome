@@ -38,8 +38,6 @@ _ENTITY_CAT_MAP: dict[str, EntityCategory] = {
     "config": EntityCategory.CONFIG,
     "diagnostic": EntityCategory.DIAGNOSTIC,
 }
-_PRIMARY_LABEL_ID = "unihome_primary"
-_PRIMARY_LABEL_NAME = "UniHome Primary"
 _NONE_TYPE = type(None)
 _SNAP_AVAIL: tuple[bool] = (True,)
 _SNAP_UNAVAIL: tuple[bool] = (False,)
@@ -645,24 +643,9 @@ class UniHomeEntity(Entity):
         ):
             return
         try:
-            from homeassistant.helpers import entity_registry as er
-            from homeassistant.helpers import label_registry as lr
+            from .primary_label import ensure_primary_label
 
-            ent_reg = er.async_get(self.hass)
-            entry = ent_reg.async_get(self.entity_id)
-            if entry is None:
-                return
-            lreg = lr.async_get(self.hass)
-            if lreg.async_get_label(_PRIMARY_LABEL_ID) is None:
-                lreg.async_create(
-                    _PRIMARY_LABEL_NAME,
-                    icon="mdi:star",
-                    description="Primary entity declared by the UniHome integration",
-                )
-            labels = set(entry.labels or ())
-            if _PRIMARY_LABEL_ID not in labels:
-                labels.add(_PRIMARY_LABEL_ID)
-                ent_reg.async_update_entity(self.entity_id, labels=labels)
+            ensure_primary_label(self.hass, self.entity_id)
         except Exception:
             _LOG.debug(
                 "cannot tag UniHome primary entity %s", self.entity_id, exc_info=True
