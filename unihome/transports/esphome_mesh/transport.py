@@ -1013,7 +1013,7 @@ class EspHomeMeshTransport(Transport):
         if not active_items:
             return [r for r in results if r is not None]
 
-        if self._all_proxies_conflicted():
+        if self._all_proxies_conflicted() and not getattr(self.pool, "has_gatt_proxy", False):
             if _LOG.isEnabledFor(logging.DEBUG):
                 _LOG.debug(
                     "esphome_mesh get_props failover: all connected proxies report subscription_conflict (%s)",

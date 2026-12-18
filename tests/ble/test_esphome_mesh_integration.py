@@ -1459,11 +1459,19 @@ async def test_esphome_mesh_pushed_key_and_conflict_failover(monkeypatch: pytest
         assert tr.has_pushed_key("hb01_1", 2, 5) is True
         assert tr.has_pushed_key("hb01_1", 2, 1) is False
 
-        # All connected proxies reporting subscription_conflict disables has_push and fails over get_props.
+        # All connected proxies reporting subscription_conflict disables has_push and fails over get_props
+        # when no active GATT proxy connection slots are available.
         tr.pool._clients["p1"] = SimpleNamespace(
             connected=True, subscription_conflict=True, close=lambda: asyncio.sleep(0)
         )
         assert tr.pool.has_unconflicted_proxy is False
+        assert tr.pool.has_gatt_proxy is False
+        tr.pool._clients["p1"].supports_active_connections = True
+        tr.pool._clients["p1"].connections_free = 1
+        assert tr.pool.has_gatt_proxy is True
+        tr.pool._clients["p1"].supports_active_connections = False
+        tr.pool._clients["p1"].connections_free = 0
+        assert tr.pool.has_gatt_proxy is False
         assert tr.has_push("hb01_1") is False
         assert tr.has_verified_push("hb01_1") is False
         assert tr.has_pushed_key("hb01_1", 2, 5) is False

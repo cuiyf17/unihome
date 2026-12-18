@@ -1550,6 +1550,19 @@ class EspHomeProxyPool:
         )
 
     @property
+    def has_gatt_proxy(self) -> bool:
+        if self.active_session is not None:
+            return True
+        for c in self._clients.values():
+            if not bool(getattr(c, "connected", False)):
+                continue
+            flags = int(getattr(getattr(c, "device_info_obj", None), "bluetooth_proxy_feature_flags", 0) or 0)
+            active_ok = bool(getattr(c, "supports_active_connections", flags & BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS))
+            if active_ok and int(getattr(c, "connections_free", 0) or 0) > 0:
+                return True
+        return False
+
+    @property
     def has_adv_tx(self) -> bool:
         return any(
             bool(getattr(c, "connected", False) and getattr(c, "supports_adv_tx", False))
