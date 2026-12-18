@@ -773,7 +773,8 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .ht-svg-wrap{position:relative;touch-action:pan-y;user-select:none}
 .ht-svg{display:block;width:100%;height:auto;overflow:visible}
 .ht-tooltip{position:absolute;top:6px;inset-inline-start:10px;z-index:3;pointer-events:none;padding:4px 9px;border-radius:9px;font-size:11.5px;font-weight:500;background:color-mix(in oklab,var(--uh-s1) 94%,var(--uh-s0));border:1px solid var(--uh-div);box-shadow:0 3px 10px rgba(15,23,42,.12);white-space:nowrap}
-.ht-tooltip[hidden]{display:none !important}
+.ht-tooltip[hidden],.ht-svg [hidden]{display:none !important}
+.ht-note{margin:2px 0 0;font-size:11.5px;text-align:center;color:var(--uh-sec)}
 .ht-shimmer{height:152px;border-radius:12px;background:linear-gradient(90deg,color-mix(in oklab,var(--uh-sec) 8%,transparent) 25%,color-mix(in oklab,var(--uh-sec) 15%,transparent) 50%,color-mix(in oklab,var(--uh-sec) 8%,transparent) 75%);background-size:200% 100%;animation:htShimmer 1.3s infinite linear}
 @keyframes htShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .ht-empty{min-height:110px;display:flex;align-items:center;justify-content:center;font-size:12.5px;color:var(--uh-sec);border-radius:12px;border:1px dashed var(--uh-div)}
@@ -967,8 +968,14 @@ export function initDialog(dlg, panel) {
     if (lo > 0 && Math.abs(pts[lo - 1].x - vbX) <= Math.abs(best.x - vbX)) best = pts[lo - 1];
     const { line, dot1, dot2, tip } = st;
     if (line) { line.setAttribute("x1", best.x.toFixed(1)); line.setAttribute("x2", best.x.toFixed(1)); line.removeAttribute("hidden"); }
-    if (dot1 && best.y1 != null) { dot1.setAttribute("cx", best.x.toFixed(1)); dot1.setAttribute("cy", best.y1.toFixed(1)); dot1.removeAttribute("hidden"); }
-    if (dot2 && best.y2 != null) { dot2.setAttribute("cx", best.x.toFixed(1)); dot2.setAttribute("cy", best.y2.toFixed(1)); dot2.removeAttribute("hidden"); }
+    if (dot1) {
+      if (best.y1 != null) { dot1.setAttribute("cx", best.x.toFixed(1)); dot1.setAttribute("cy", best.y1.toFixed(1)); dot1.removeAttribute("hidden"); }
+      else dot1.setAttribute("hidden", "");
+    }
+    if (dot2) {
+      if (best.y2 != null) { dot2.setAttribute("cx", best.x.toFixed(1)); dot2.setAttribute("cy", best.y2.toFixed(1)); dot2.removeAttribute("hidden"); }
+      else dot2.setAttribute("hidden", "");
+    }
     if (tip) {
       tip.textContent = best.label || "";
       tip.hidden = false;
@@ -2375,8 +2382,9 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
       secSvg = `<circle cx="${c2[0].x.toFixed(1)}" cy="${c2[0].y.toFixed(1)}" r="3.5" fill="${secColor}"/>`;
     }
 
-    const xTicks = [0, 0.5, 1].map((f) => {
-      const ts = minTs + f * (maxTs - minTs);
+    const tickFracs = singleTs ? [0.5] : [0, 0.5, 1];
+    const xTicks = tickFracs.map((f) => {
+      const ts = singleTs ? minTs : minTs + f * (maxTs - minTs);
       const anchor = f === 0 ? "start" : (f === 1 ? "end" : "middle");
       const tx = f === 0 ? padL : (f === 1 ? W - padR : padL + f * plotW);
       return `<text x="${tx.toFixed(1)}" y="${H - 5}" text-anchor="${anchor}" font-size="10" fill="currentColor" fill-opacity="0.55">${esc(_fmtHtTick(ts, range))}</text>`;
@@ -2399,6 +2407,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     });
 
     const ttlId = `uh-ht-ttl-${String(dev.did || "").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const singleNote = singleTs ? `<p class="ht-note">${esc(isZh ? "当前仅 1 条记录，待下次数值变化后自动连成曲线" : "Only 1 data point so far; a line will appear after the next reading.")}</p>` : "";
     chartBody = `<div class="ht-svg-wrap" data-pts="${esc(JSON.stringify(scrubPts))}">
       <div class="ht-tooltip" hidden></div>
       <svg class="ht-svg" role="img" viewBox="0 0 ${W} ${H}" aria-labelledby="${ttlId}">
@@ -2408,14 +2417,14 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
         ${gridLines}${ribbon}
         ${area1 ? `<path d="${area1}" fill="url(#${gradId})"/>` : ""}
         ${c1.length >= 2 ? `<path d="${path1}" fill="none" stroke="${mainColor}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
-        ${c1.length === 1 ? `<circle cx="${c1[0].x.toFixed(1)}" cy="${c1[0].y.toFixed(1)}" r="4" fill="${mainColor}"/>` : ""}
+        ${c1.length === 1 ? `<line x1="${padL}" y1="${c1[0].y.toFixed(1)}" x2="${W - padR}" y2="${c1[0].y.toFixed(1)}" stroke="${mainColor}" stroke-opacity="0.32" stroke-dasharray="4 4" stroke-width="1.5"/><circle cx="${c1[0].x.toFixed(1)}" cy="${c1[0].y.toFixed(1)}" r="4" fill="${mainColor}"/>` : ""}
         ${secSvg}
         <line data-ht-cross x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="2 2" hidden/>
         <circle data-ht-dot1 cx="0" cy="0" r="4" fill="${mainColor}" stroke="#fff" stroke-width="1.5" hidden/>
         <circle data-ht-dot2 cx="0" cy="0" r="3.5" fill="${secColor}" stroke="#fff" stroke-width="1.5" hidden/>
         ${xTicks}
       </svg>
-    </div>`;
+    </div>${singleNote}`;
   }
 
   const primaryMoreEid = (metric === "hum" && humEnt?.entity_id) || tempEnt?.entity_id || humEnt?.entity_id || "";
@@ -3483,7 +3492,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     const lockDoorHero = !hasControls && dev.lock_camera_eid && isLockDev ? `<section class="mi-stage lit"><div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, d, panel, s, esc, icon, { isZh, archiveDid: arcCamSens.did })}</div></section>` : "";
     const devClipsCard = !hasControls && arcCamSens.did ? _renderDeviceClipsCard(dev, arcCamSens, panel, d, s, esc, icon, isZh) : "";
     const aqRes = isAqDev ? renderAirQualityStage(dev, sensEnts, ctlEnts, featEnts, panel, s, esc, icon, isZh) : null;
-    const isHtDev = !aqRes && !cateyeHero && !lockDoorHero && isTempHumidityDevice(dev, sensEnts, isAqDev, hasControls);
+    const isHtDev = !aqRes && !cateyeHero && !lockDoorHero && !isLockDev && isTempHumidityDevice(dev, sensEnts, isAqDev, hasControls);
     const htRes = isHtDev ? renderTempHumiditySection(dev, sensEnts, panel, d, s, esc, icon, isZh) : null;
     let aqChartHtml = "";
     if (aqRes) {

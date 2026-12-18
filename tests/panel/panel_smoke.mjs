@@ -1460,6 +1460,38 @@ try {
     assert.match(htHtml, /data-fn="ht_range" data-val="30d"/);
     assert.match(htHtml, /<svg[^>]+ht-svg[^>]*>[\s\S]*<path d="M /);
     assert.doesNotMatch(htHtml, /undefined|NaN|\[object /);
+
+    // HT CSS hides SVG [hidden] scrub overlay; single-point renders 1 X-axis tick, guide line, and note; lock device skips HT hero
+    assert.match(readFileSync(`${dir}/device-view.js`, "utf8"), /\.ht-svg \[hidden\]\{display:none !important\}/);
+    const htSingleDev = {
+      did: "ht_single_1", name: "厨房温湿度", model: "linp.sensor_ht.ks2bb", room: "厨房",
+      protocol: "ble", online: true, path: "ble_mesh",
+      entities: [
+        { key: "temp", platform: "sensor", name: "温度", device_class: "temperature", unit: "°C", entity_id: "sensor.ht_s_temp" },
+        { key: "hum", platform: "sensor", name: "湿度", device_class: "humidity", unit: "%", entity_id: "sensor.ht_s_hum" },
+      ],
+    };
+    hass.states["sensor.ht_s_temp"] = { state: "21.8", attributes: { unit_of_measurement: "°C" }, last_updated: new Date().toISOString() };
+    hass.states["sensor.ht_s_hum"] = { state: "75", attributes: { unit_of_measurement: "%" }, last_updated: new Date().toISOString() };
+    hass.connection.sendMessagePromise = async (m) => m.type === "history/history_during_period"
+      ? { "sensor.ht_s_temp": [{ s: "21.8", lu: nowSec }], "sensor.ht_s_hum": [{ s: "75", lu: nowSec }] }
+      : origSend(m);
+    Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    await new Promise((r) => setTimeout(r, 20));
+    const htSingleHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    assert.match(htSingleHtml, /ht-note/);
+    assert.match(htSingleHtml, /stroke-dasharray="4 4"/);
+    const svgMatch = htSingleHtml.match(/<svg[^>]+ht-svg[^>]*>[\s\S]*?<\/svg>/);
+    assert.ok(svgMatch);
+    assert.equal((svgMatch[0].match(/y="163"/g) || []).length, 1);
+
+    const lockNoCamDev = {
+      did: "lock_no_cam_1", name: "入户门锁", model: "lumi.lock.bmcn04", room: "客厅",
+      protocol: "ble", online: true, path: "xiaomihub", lock_camera_eid: "",
+      entities: htSens,
+    };
+    const lockHtml = Dev.renderDeviceDialog({ dev: lockNoCamDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    assert.doesNotMatch(lockHtml, /ht-stage|ht-chart-card/);
   } finally {
     hass.connection.sendMessagePromise = origSend;
   }
