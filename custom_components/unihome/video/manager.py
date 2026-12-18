@@ -20,11 +20,18 @@ from .._util import (
     iter_entity_entries,
     norm_host as _norm_host,
     norm_mac_colon as _norm_mac_colon,
+    run_blocking,
     update_entry_options,
 )
 from ..const import DOMAIN
 from ..core.redact import MASK
 from ._still_cache import StillImageCache
+from .archive import (
+    DEFAULT_ARCHIVE_OPTIONS,
+    VideoClipArchive,
+    normalize_archive_options,
+    resolve_archive_dir,
+)
 from .g2h import (
     _RAW_G2H_NAME_RE,
     async_enable_g2h_ram_rtsp,
@@ -53,6 +60,7 @@ DEFAULT_VIDEO_OPTIONS: dict[str, Any] = {
     "idle_ttl_s": 45,
     "sources": {},
     "lock_cameras": {},
+    "archive": dict(DEFAULT_ARCHIVE_OPTIONS),
 }
 
 _ALLOWED_KINDS = ("g2h_ram", "aqara_rtsp", "rtsp")
@@ -232,6 +240,7 @@ def normalize_video_options(raw: Any) -> dict[str, Any]:
         "idle_ttl_s": ttl,
         "sources": sources,
         "lock_cameras": lock_cams,
+        "archive": normalize_archive_options(src_map.get("archive")),
     }
 
 
@@ -252,6 +261,7 @@ class VideoManager:
         cfg = self.config()
         self.supervisor = Go2RtcSupervisor(hass, idle_ttl_s=float(cfg["idle_ttl_s"]))
         self.xiaomi = XiaomiVideoAuth(hass, runtime, token_store=token_store)
+        self.archive = VideoClipArchive(hass, self, runtime)
         self.provider: UniHomeWebRTCProvider | None = None
         self._provider_unsub: Callable[[], None] | None = None
         self._camera_adder: Callable[[list[Any]], None] | None = None
@@ -355,6 +365,7 @@ class VideoManager:
                             self._initial_scan_task = asyncio.create_task(self._async_initial_scan())
 
                     self._initial_scan_handle = loop.call_later(0.05, _kick)
+        self.archive.start()
 
     async def _async_initial_scan(self) -> None:
         with contextlib.suppress(Exception):
@@ -423,6 +434,7 @@ class VideoManager:
         if self.provider is not None:
             await self.provider.async_close_all_sessions()
         await self.supervisor.async_stop()
+        await self.archive.async_stop()
         await self.xiaomi.async_close()
         self._direct_entities.clear()
         self._camera_adder = None
@@ -1206,7 +1218,12 @@ class VideoManager:
         self._direct_still_source_sigs = new_sigs
         self.supervisor.idle_ttl_s = float(cfg["idle_ttl_s"])
         self.sync_direct_cameras()
+        self.archive.apply_options()
         self._last_applied_cfg = cfg
+
+    def note_device_event(self, did: str) -> None:
+        """Notify the event clip archive when a camera/doorbell event arrives."""
+        self.archive.note_device_event(did)
 
     def apply_options_if_needed(self) -> None:
         """Apply live video options only when normalized config has changed since last application."""
@@ -1954,6 +1971,7 @@ class VideoManager:
                     item["entity_id"] = ent.entity_id
 
         xm_status = await self.xiaomi.async_status()
+        arc_status = await self.archive.async_status()
         return {
             "enabled": cfg["enabled"],
             "engine": self.supervisor.status_dict(),
@@ -1961,6 +1979,7 @@ class VideoManager:
             "sources": sorted(merged.values(), key=lambda r: (str(r.get("kind") or ""), str(r.get("name") or "").lower())),
             "lock_cameras": dict(cfg["lock_cameras"]),
             "camera_choices": self.list_camera_choices(),
+            "archive": arc_status,
         }
 
     def _save_config(self, cfg: dict[str, Any]) -> None:
@@ -2248,5 +2267,48 @@ class VideoManager:
                 raise ValueError("source id is required")
             res = await self.async_set_source_ir_led(sid, bool(raw_cfg.get("enabled", True)))
             return {**res, "video": await self.async_build_panel_summary()}
+
+        if action == "archive_save":
+            next_arc = normalize_archive_options(raw_cfg)
+            await run_blocking(
+                self.hass,
+                resolve_archive_dir,
+                self.hass,
+                next_arc["storage_dir"],
+                validate_writable=bool(next_arc["enabled"]),
+            )
+            self._save_config({**cfg, "archive": next_arc})
+            if next_arc["enabled"]:
+                await self.archive.async_prune()
+            return {"ok": True, "video": await self.async_build_panel_summary()}
+
+        if action == "archive_sync":
+            did_s = str(raw_cfg.get("did") or "").strip() or None
+            res = await self.archive.async_sync(did=did_s)
+            return {
+                **res,
+                "video": await self.async_build_panel_summary(),
+                "clips": await self.archive.async_list_clips(limit=60),
+            }
+
+        if action == "archive_list":
+            did_s = str(raw_cfg.get("did") or "").strip() or None
+            try:
+                lim = min(200, max(1, int(raw_cfg.get("limit") or 60)))
+            except (TypeError, ValueError):
+                lim = 60
+            return {"ok": True, "clips": await self.archive.async_list_clips(did=did_s, limit=lim)}
+
+        if action == "archive_delete":
+            did_s = str(raw_cfg.get("did") or "").strip()
+            fn_s = str(raw_cfg.get("filename") or "").strip()
+            if not did_s or not fn_s:
+                raise ValueError("did and filename are required")
+            deleted = await self.archive.async_delete_clip(did_s, fn_s)
+            return {
+                "ok": deleted,
+                "video": await self.async_build_panel_summary(),
+                "clips": await self.archive.async_list_clips(limit=60),
+            }
 
         raise ValueError(f"unsupported video action: {action}")

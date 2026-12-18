@@ -1384,14 +1384,139 @@ function buildUnifiedCameras(data) {
   return unified;
 }
 
+function safeClipUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.includes("..")) return "";
+  return /^\/api\/unihome\/video\/clip\/[A-Za-z0-9._-]+\/\d{8}_\d{6}_[A-Za-z0-9_-]+\.(?:mp4|jpg)(?:\?authSig=[^\s"'<>]+)?$/.test(s) ? s : "";
+}
+
+function fmtClipBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 MB";
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+function fmtClipTime(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return "–";
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return "–";
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
+  if (!hd.vid_archive_open) return "";
+  const arc = (vid && vid.archive) || {};
+  const arcCfg = arc.config || {};
+  const xm = (vid && vid.xiaomi_auth) || {};
+  const arcEnabled = draftOr(hd, "vid_arc_enabled", !!arcCfg.enabled);
+  const arcDir = draftOr(hd, "vid_arc_dir", arcCfg.storage_dir || "");
+  const arcMaxMb = draftOr(hd, "vid_arc_max_mb", arcCfg.max_mb ?? 2048);
+  const arcMaxDays = draftOr(hd, "vid_arc_max_days", arcCfg.max_days ?? 30);
+  const arcMaxFiles = draftOr(hd, "vid_arc_max_files", arcCfg.max_files ?? 0);
+  const arcPollS = draftOr(hd, "vid_arc_poll_s", arcCfg.poll_interval_s ?? 300);
+  const eligibleDevs = Array.isArray(arc.eligible_devices) ? arc.eligible_devices : [];
+  const selectedDevs = Array.isArray(hd.vid_arc_devices) ? hd.vid_arc_devices : (Array.isArray(arcCfg.devices) ? arcCfg.devices : []);
+  const selSet = new Set(selectedDevs);
+  const totalBytes = Number(arc.total_bytes || 0);
+  const capBytes = Math.max(1, Number(arcCfg.max_mb || 2048) * 1024 * 1024);
+  const pct = Math.min(100, Math.round((totalBytes / capBytes) * 100));
+  const freeBytes = Number(arc.disk_free_bytes || 0);
+  const clips = Array.isArray(hd.vid_arc_clips) ? hd.vid_arc_clips : null;
+  const playUrl = safeClipUrl(hd.vid_arc_playing);
+  const playPoster = safeClipUrl(hd.vid_arc_poster);
+  const arcErr = hd.vid_arc_err || "";
+  const syncBusy = !!(busy && (busy.has("vid:vid_arc_sync") || busy.has("vid:vid_arc_save")));
+  const listBusy = !!(busy && busy.has("vid:vid_arc_list"));
+
+  const capLabel = isZh
+    ? `已保存 ${Number(arc.clip_count || 0)} 条 · 已用 ${fmtClipBytes(totalBytes)} / ${Number(arcCfg.max_mb || 2048)} MB (${pct}%)${freeBytes > 0 ? ` · 分区剩余 ${fmtClipBytes(freeBytes)}` : ""}`
+    : `${Number(arc.clip_count || 0)} clips · ${fmtClipBytes(totalBytes)} / ${Number(arcCfg.max_mb || 2048)} MB (${pct}%)${freeBytes > 0 ? ` · Free ${fmtClipBytes(freeBytes)}` : ""}`;
+
+  const devChips = eligibleDevs.length
+    ? `<div class="my8">
+        <div class="muted mb6" style="font-size:12px">${esc(isZh ? "归档设备范围（都不选 = 自动归档全部米家猫眼 / 门铃 / 摄像机）" : "Archive devices (none selected = all Xiaomi cateyes / doorbells / cameras)")}</div>
+        <div class="chips">${eligibleDevs.map((dev) => {
+          const on = selSet.has(dev.did);
+          return `<button type="button" class="chip ${on ? "on" : ""}" aria-pressed="${on ? "true" : "false"}" data-a="lazy" data-mod="ecosystems" data-fn="vid_arc_dev" data-did="${esc(dev.did)}">${esc(dev.name || dev.did)}</button>`;
+        }).join("")}</div>
+      </div>`
+    : "";
+
+  const playerHtml = playUrl
+    ? `<div class="sub-card mt10" style="padding:10px">
+        <div class="kv mb8">
+          <span>${icon("play", 15)} <b>${esc(hd.vid_arc_play_title || (isZh ? "本地录像回放" : "Clip Playback"))}</b></span>
+          ${eb("vid_arc_stop", esc(isZh ? "关闭播放" : "Close"), { ic: icon("close", 14) })}
+        </div>
+        <video controls playsinline loading="lazy" preload="metadata" width="640" height="360"${playPoster ? ` poster="${esc(playPoster)}"` : ""} src="${esc(playUrl)}" style="width:100%;max-width:640px;height:auto;border-radius:10px;background:#000"></video>
+      </div>`
+    : "";
+
+  const clipsHtml = clips === null
+    ? `<p class="muted mt8" style="font-size:12px;margin-bottom:0">${esc(isZh ? "正在加载已归档录像列表…" : "Loading archived clips…")}</p>`
+    : (!clips.length
+      ? `<p class="muted mt8" style="font-size:12px;margin-bottom:0">${esc(isZh ? "当前目录下暂无已归档录像，开启后会在猫眼/门铃触发事件时自动保存到本地。" : "No archived clips yet. Events will be downloaded automatically when enabled.")}</p>`
+      : `<div class="mt10" style="display:grid;gap:8px;max-height:360px;overflow:auto">${clips.map((c) => {
+          const u = safeClipUrl(c.url);
+          const tu = safeClipUrl(c.thumb_url);
+          const title = `${fmtClipTime(c.create_time_ms)} · ${c.name || c.did || ""}`;
+          const meta = `${c.event_type || "Event"} · ${Number(c.duration_s || 0).toFixed(1)}s · ${fmtClipBytes(c.size_bytes)}`;
+          return `<div class="row" style="align-items:center;gap:10px">
+            ${tu ? `<img loading="lazy" width="112" height="63" src="${esc(tu)}" alt="${esc(c.name || c.filename || "clip")}" style="width:112px;height:63px;object-fit:cover;border-radius:8px;background:var(--uh-s1);flex:none">` : ""}
+            <div class="name"><b>${esc(title)}</b><small>${esc(meta)}</small></div>
+            <div class="acts">
+              ${u ? eb("vid_arc_play", esc(isZh ? "播放" : "Play"), { cls: "pri", ic: icon("play", 14), attrs: `data-url="${esc(u)}" data-poster="${esc(tu)}" data-title="${esc(title)}"` }) : ""}
+              ${eb("vid_arc_del", esc(isZh ? "删除" : "Delete"), { cls: "danger-ghost", ic: icon("delete-outline", 14), attrs: `data-did="${esc(c.did)}" data-filename="${esc(c.filename)}"` })}
+            </div>
+          </div>`;
+        }).join("")}</div>`);
+
+  return `<div class="sub-card mb12" style="padding:12px">
+    <div class="kv">
+      <span>${icon("tune", 15)} <b>${esc(isZh ? "小米事件录像本地归档（免费云存本地滚动备份）" : "Xiaomi Event Clip Local Archive")}</b></span>
+      <span class="pill ${arcEnabled ? "ok" : ""}">${esc(arcEnabled ? (isZh ? "已启用" : "Enabled") : (isZh ? "未启用" : "Disabled"))}</span>
+    </div>
+    <p class="muted" style="font-size:12px;margin:6px 0">${esc(capLabel)}</p>
+    <progress value="${Math.min(capBytes, totalBytes)}" max="${capBytes}" style="width:100%;height:6px;margin-bottom:8px;accent-color:var(--uh-pri)"></progress>
+    ${!xm.ready ? bannerHtml(icon, "warn", esc(isZh ? "需先点击上方「米家 P2P 扫码」完成授权，才能自动拉取云端事件录像。" : "Complete Mi P2P auth above before archiving Xiaomi cloud event clips."), { style: "margin:0 0 8px", size: 15 }) : ""}
+    ${arc.ffmpeg_available === false ? bannerHtml(icon, "warn", esc(isZh ? "未检测到 ffmpeg，无法拼接多分段事件视频。" : "ffmpeg binary not found; multi-segment clips cannot be muxed."), { style: "margin:0 0 8px", size: 15 }) : ""}
+    ${arc.last_error ? bannerHtml(icon, "err", esc(arc.last_error), { style: "margin:0 0 8px", size: 15 }) : ""}
+    ${arcErr ? `<div role="status" aria-live="polite">${bannerHtml(icon, "err", esc(arcErr), { style: "margin:0 0 8px", size: 15 })}</div>` : ""}
+    ${swRow('data-bind="lazy.ecosystems.vid_arc_enabled"', !!arcEnabled, isZh ? "启用小米事件录像本地归档（事件驱动 + 低频兜底，不唤醒电池设备）" : "Enable Xiaomi event clip archiving (zero battery wake)", esc)}
+    <div class="form-grid mt8">
+      ${bf(esc, isZh ? "存储路径（留空 = HA 默认 media 目录，兼容 NAS 网络存储）" : "Storage Directory (blank = HA default media dir / NAS)", "vid_arc_dir", arcDir, { fCls: "span2", ph: arc.default_dir || "", attrs: `${NO_AUTO} aria-describedby="vid-arc-dir-help"` })}
+      ${bf(esc, isZh ? "容量上限 (MB)" : "Capacity Cap (MB)", "vid_arc_max_mb", arcMaxMb, { type: "number", attrs: 'min="50" max="1048576" inputmode="numeric"' })}
+      ${bf(esc, isZh ? "保留天数（0 = 不限）" : "Retention Days (0 = unlimited)", "vid_arc_max_days", arcMaxDays, { type: "number", attrs: 'min="0" max="3650" inputmode="numeric"' })}
+      ${bf(esc, isZh ? "最大条数（0 = 不限）" : "Max Clips (0 = unlimited)", "vid_arc_max_files", arcMaxFiles, { type: "number", attrs: 'min="0" max="100000" inputmode="numeric"' })}
+      ${bf(esc, isZh ? "兜底巡检间隔 (秒，0 = 仅事件触发)" : "Fallback Poll (sec, 0 = event-only)", "vid_arc_poll_s", arcPollS, { type: "number", attrs: 'min="0" max="86400" inputmode="numeric"' })}
+    </div>
+    <small id="vid-arc-dir-help" class="muted" style="display:block;margin-top:4px;font-size:11.5px">${esc(isZh ? `当前生效目录：${arc.resolved_dir || arc.default_dir || ""} · 每次保存会触发 unihome_video_clip_saved 事件，也可在「媒体 → UniHome」直接浏览。` : `Active directory: ${arc.resolved_dir || arc.default_dir || ""} · Fires unihome_video_clip_saved and exposes clips under Media -> UniHome.`)}</small>
+    ${devChips}
+    <div class="acts mt8">
+      ${eb("vid_arc_save", esc(isZh ? "保存设置" : "Save Settings"), { cls: "pri", ic: icon("check", 14), dis: syncBusy })}
+      ${eb("vid_arc_sync", esc(isZh ? "立即拉取" : "Sync Now"), { ic: icon("refresh", 14, syncBusy ? "spin" : ""), dis: syncBusy || !xm.ready })}
+      ${eb("vid_arc_list", esc(isZh ? "刷新列表" : "Refresh"), { ic: icon("refresh", 14, listBusy ? "spin" : ""), dis: listBusy })}
+    </div>
+    ${playerHtml}
+    ${clipsHtml}
+  </div>`;
+}
+
 function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "", rtcSt = "", rtcErr = "", unified = null, panel = null }) {
   const vid = data.video || {};
   const eng = vid.engine || {};
   const xm = vid.xiaomi_auth || {};
+  const arc = vid.archive || {};
+  const arcCfg = arc.config || {};
   const engRunning = !!eng.running;
   const scanBusy = !!(busy && busy.has("vid:vid_scan"));
   const xmOpen = !!hd.vid_xm_open || !!hd.xm_qr_img;
   const addOpen = !!hd.vid_add_open;
+  const arcOpen = !!hd.vid_archive_open;
   const items = unified || buildUnifiedCameras(data);
 
   const toolbar = `<div class="mb12" style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:12px;background:color-mix(in oklab,var(--uh-s0) 76%,var(--uh-s1));border:1px solid var(--uh-div);gap:10px;flex-wrap:wrap">
@@ -1399,10 +1524,12 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
       ${icon("lan-connect", 16)} <b>${esc(engRunning ? s.vid_engine_live : s.vid_engine_idle)}</b>
       ${engRunning ? `<span class="pill ok num">${esc(eng.active_sessions || 0)}</span>` : ""}
       <span class="pill ${xm.ready ? "ok" : "warn"}">${esc(xm.ready ? s.vid_xm_ready : (isZh ? "米家 P2P 待授权" : "Mi P2P Unpaired"))}</span>
+      ${arcCfg.enabled ? `<span class="pill ok num">${esc(isZh ? `录像归档 · ${Number(arc.clip_count || 0)} 条` : `Archive · ${Number(arc.clip_count || 0)}`)}</span>` : ""}
     </span>
     <span class="acts">
       ${eb("vid_scan", esc(s.vid_scan), { cls: "pri", ic: scanBusy ? icon("refresh", 14, "spin") : icon("magnify", 14), dis: scanBusy })}
       ${eb("vid_toggle_xm", esc(xm.ready ? (isZh ? "米家 P2P 设置" : "Mi P2P") : (isZh ? "米家 P2P 扫码" : "Mi P2P QR")), { ic: icon("qrcode", 14) })}
+      ${eb("vid_toggle_archive", esc(isZh ? "本地录像" : "Local Archive"), { ic: icon("tune", 14), attrs: `aria-expanded="${arcOpen ? "true" : "false"}"` })}
       ${eb("vid_toggle_add", esc(isZh ? "添加 RTSP" : "Add RTSP"), { ic: icon("plus", 14) })}
       ${engRunning ? eb("vid_hibernate", esc(s.vid_hibernate), { ic: icon("stop", 14) }) : ""}
     </span>
@@ -1467,8 +1594,10 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
     <div class="acts mt8">${eb("vid_add_custom", esc(s.vid_save_enable), { cls: "pri", ic: icon("plus", 14) })}</div>
   </div>` : "";
 
+  const archiveDrawer = renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh });
+
   if (!items.length) {
-    return `${toolbar}${xmDrawer}${addDrawer}<p class="muted" style="margin:6px 0">${esc(s.no_cameras)}</p>`;
+    return `${toolbar}${xmDrawer}${addDrawer}${archiveDrawer}<p class="muted" style="margin:6px 0">${esc(s.no_cameras)}</p>`;
   }
 
   const cardsHtml = items.map(({ src, cam }) => {
@@ -1652,7 +1781,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
     </article>`;
   }).join("");
 
-  return `${toolbar}${xmDrawer}${addDrawer}<div class="grid eco-cam-grid">${cardsHtml}</div>`;
+  return `${toolbar}${xmDrawer}${addDrawer}${archiveDrawer}<div class="grid eco-cam-grid">${cardsHtml}</div>`;
 }
 
 function protoFields(pid, cfg, hints, d, s, esc) {
@@ -3591,6 +3720,41 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     d.vid_add_open = !d.vid_add_open;
     return panel._render();
   }
+  if (fn === "vid_toggle_archive") {
+    d.vid_archive_open = !d.vid_archive_open;
+    if (d.vid_archive_open && !Array.isArray(d.vid_arc_clips)) {
+      panel._render();
+      return busyCall(panel, "vid:vid_arc_list", async () => {
+        const r = await ecoWs("video", "archive_list", { config: { limit: 60 } });
+        if (r && Array.isArray(r.clips)) d.vid_arc_clips = r.clips;
+      });
+    }
+    return panel._render();
+  }
+  if (fn === "vid_arc_dev") {
+    const did = String((ds && ds.did) || "").trim();
+    if (!did) return;
+    const base = Array.isArray(d.vid_arc_devices)
+      ? [...d.vid_arc_devices]
+      : [...((eco.video && eco.video.archive && eco.video.archive.config && eco.video.archive.config.devices) || [])];
+    const idx = base.indexOf(did);
+    if (idx >= 0) base.splice(idx, 1);
+    else base.push(did);
+    d.vid_arc_devices = base;
+    return panel._render();
+  }
+  if (fn === "vid_arc_play") {
+    const url = safeClipUrl(ds && ds.url);
+    if (!url) return;
+    d.vid_arc_playing = url;
+    d.vid_arc_poster = safeClipUrl(ds && ds.poster);
+    d.vid_arc_play_title = String((ds && ds.title) || "");
+    return panel._render();
+  }
+  if (fn === "vid_arc_stop") {
+    delete d.vid_arc_playing; delete d.vid_arc_poster; delete d.vid_arc_play_title;
+    return panel._render();
+  }
   if (fn === "vid_preset") {
     const p = (el && el.value) || d.vid_new_preset || "custom";
     const map = {
@@ -3669,7 +3833,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       }
     }, 2500);
   };
-  if (fn === "vid_scan" || fn === "vid_hibernate" || fn === "vid_xm_qr" || fn === "vid_xm_poll" || fn === "vid_xm_pwd_login" || fn === "vid_xm_verify_2fa" || fn === "vid_xm_logout" || fn === "vid_g2h_enable" || fn === "vid_g2h_restore" || fn === "vid_probe_src" || fn === "vid_save_src" || fn === "vid_disable_src" || fn === "vid_add_custom") {
+  if (fn === "vid_scan" || fn === "vid_hibernate" || fn === "vid_xm_qr" || fn === "vid_xm_poll" || fn === "vid_xm_pwd_login" || fn === "vid_xm_verify_2fa" || fn === "vid_xm_logout" || fn === "vid_g2h_enable" || fn === "vid_g2h_restore" || fn === "vid_probe_src" || fn === "vid_save_src" || fn === "vid_disable_src" || fn === "vid_add_custom" || fn === "vid_arc_save" || fn === "vid_arc_sync" || fn === "vid_arc_list" || fn === "vid_arc_del") {
     const sid = (ds && ds.sid) || "";
     const srcList = (eco.video && Array.isArray(eco.video.sources)) ? eco.video.sources : [];
     const curSrc = srcList.find((x) => x.id === sid) || {};
@@ -3717,6 +3881,47 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
           keep_password: !d[`vid_p_${sid}`],
           enabled: true,
         };
+      } else if (fn === "vid_arc_save") {
+        act = "archive_save";
+        const arcCfg = (eco.video && eco.video.archive && eco.video.archive.config) || {};
+        const maxMb = parseInt(d.vid_arc_max_mb ?? arcCfg.max_mb ?? 2048, 10);
+        const maxDays = parseInt(d.vid_arc_max_days ?? arcCfg.max_days ?? 30, 10);
+        const maxFiles = parseInt(d.vid_arc_max_files ?? arcCfg.max_files ?? 0, 10);
+        const pollS = parseInt(d.vid_arc_poll_s ?? arcCfg.poll_interval_s ?? 300, 10);
+        if (!Number.isFinite(maxMb) || maxMb < 50 || maxMb > 1048576) {
+          d.vid_arc_err = panel._zh ? "容量上限需在 50 至 1048576 MB 之间" : "Capacity cap must be between 50 and 1048576 MB";
+          return;
+        }
+        if (!Number.isFinite(maxDays) || maxDays < 0 || maxDays > 3650) {
+          d.vid_arc_err = panel._zh ? "保留天数需在 0 至 3650 之间" : "Retention days must be between 0 and 3650";
+          return;
+        }
+        if (!Number.isFinite(maxFiles) || maxFiles < 0 || maxFiles > 100000) {
+          d.vid_arc_err = panel._zh ? "最大条数需在 0 至 100000 之间" : "Max clips must be between 0 and 100000";
+          return;
+        }
+        cfg = {
+          enabled: d.vid_arc_enabled !== undefined ? !!d.vid_arc_enabled : !!arcCfg.enabled,
+          storage_dir: String(d.vid_arc_dir !== undefined ? d.vid_arc_dir : (arcCfg.storage_dir || "")).trim(),
+          max_mb: maxMb,
+          max_days: maxDays,
+          max_files: maxFiles,
+          poll_interval_s: Number.isFinite(pollS) ? (pollS <= 0 ? 0 : Math.max(60, Math.min(86400, pollS))) : 300,
+          save_thumbnail: true,
+          devices: Array.isArray(d.vid_arc_devices) ? d.vid_arc_devices : (Array.isArray(arcCfg.devices) ? arcCfg.devices : []),
+        };
+        delete d.vid_arc_err;
+      } else if (fn === "vid_arc_sync") {
+        act = "archive_sync";
+        delete d.vid_arc_err;
+      } else if (fn === "vid_arc_list") {
+        act = "archive_list";
+        cfg = { limit: 60 };
+        delete d.vid_arc_err;
+      } else if (fn === "vid_arc_del") {
+        act = "archive_delete";
+        cfg = { did: String((ds && ds.did) || ""), filename: String((ds && ds.filename) || "") };
+        delete d.vid_arc_err;
       } else if (fn === "vid_add_custom") {
         act = "save_source";
         cfg = {
@@ -3738,7 +3943,19 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       };
       const r = await ecoWs("video", act, { config: cfg });
       if (r && r.video) eco.video = r.video;
-      if (fn === "vid_xm_qr" && r) {
+      if (r && Array.isArray(r.clips)) d.vid_arc_clips = r.clips;
+      if (fn === "vid_arc_save") {
+        for (const k of ["vid_arc_enabled", "vid_arc_dir", "vid_arc_max_mb", "vid_arc_max_days", "vid_arc_max_files", "vid_arc_poll_s", "vid_arc_devices"]) delete d[k];
+        panel._toast(panel.t.saved);
+      } else if (fn === "vid_arc_del") {
+        if (d.vid_arc_playing && cfg.filename && String(d.vid_arc_playing).includes(cfg.filename)) {
+          delete d.vid_arc_playing; delete d.vid_arc_poster; delete d.vid_arc_play_title;
+        }
+        panel._toast(panel.t.saved);
+      } else if (fn === "vid_arc_sync") {
+        const sc = Number((r && r.saved) || 0);
+        panel._toast(panel._zh ? (sc > 0 ? `已归档 ${sc} 条新录像` : "同步完成，暂无新录像") : (sc > 0 ? `Archived ${sc} new clip(s)` : "Up to date"));
+      } else if (fn === "vid_xm_qr" && r) {
         delete d.xm_qr_err;
         d.xm_qr_img = r.qr || ""; d.xm_login_id = r.login_id || ""; d.xm_login_url = r.login_url || ""; d.xm_expires_in = r.expires_in || 240;
         if (d.xm_login_id) startXmQrPoll();

@@ -1163,7 +1163,12 @@ class UniHomeRuntime:
         vid_opt = self.option("video")
         if self.attached_video is not None or (
             isinstance(vid_opt, Mapping)
-            and (vid_opt.get("sources") or vid_opt.get("lock_cameras") or vid_opt.get("enabled") is True)
+            and (
+                vid_opt.get("sources")
+                or vid_opt.get("lock_cameras")
+                or vid_opt.get("enabled") is True
+                or (isinstance(vid_opt.get("archive"), Mapping) and vid_opt["archive"].get("enabled"))
+            )
         ):
             self.video.start()
         self._start_seed_load()
@@ -4904,6 +4909,8 @@ class UniHomeRuntime:
             for stale in [k for k in self.last_seen if k not in devs]:
                 self.last_seen.pop(stale, None)
         self._notify(did, "event", ev)
+        if (vid := self.attached_video) is not None:
+            vid.note_device_event(did)
 
     @callback
     def _on_avail(self, payload: Any) -> None:

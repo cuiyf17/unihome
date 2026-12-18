@@ -598,6 +598,11 @@ class Go2RtcSupervisor:
             self._ffmpeg_checked = True
         return bool(self._ffmpeg)
 
+    @property
+    def ffmpeg_path(self) -> str | None:
+        """Return the resolved ``ffmpeg`` binary path (call ``async_has_ffmpeg()`` first)."""
+        return self._ffmpeg
+
     def _cancel_idle_timer(self) -> None:
         if self._idle_handle is not None:
             self._idle_handle.cancel()

@@ -222,6 +222,12 @@ class UniHomeCamera(UniHomeEntity, Camera):
             attrs["video_mode"] = "xiaomi_p2p_webrtc"
             attrs["zero_wake_idle"] = True
             attrs["p2p_auth_ready"] = bool(video is not None and video.xiaomi.is_ready())
+            if video is not None:
+                lc = video.archive.last_clip(self.did)
+                if lc:
+                    attrs["last_clip_time"] = lc.get("create_time_ms")
+                    attrs["last_clip_type"] = lc.get("event_type")
+                    attrs["last_clip_media_source_id"] = lc.get("media_content_id")
         return attrs or None
 
     def _on_push(self, kind: Any, payload: Any = None) -> None:
@@ -234,6 +240,7 @@ class UniHomeCamera(UniHomeEntity, Camera):
             video = getattr(self.rt, "video", None)
             if video is not None:
                 video.xiaomi.invalidate_still(self.did)
+                video.note_device_event(self.did)
         super()._on_push(kind, payload)
 
     async def _set_motion_detection(self, enabled: bool) -> None:

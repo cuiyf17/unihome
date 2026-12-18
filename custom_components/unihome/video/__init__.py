@@ -4,6 +4,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .archive import (
+        DEFAULT_ARCHIVE_OPTIONS,
+        VideoClipArchive,
+        normalize_archive_options,
+        parse_hls_playlist,
+        resolve_archive_dir,
+    )
     from .g2h import (
         async_enable_g2h_ram_rtsp,
         async_probe_rtsp,
@@ -28,6 +35,11 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_ARCHIVE_OPTIONS": (".archive", "DEFAULT_ARCHIVE_OPTIONS"),
+    "VideoClipArchive": (".archive", "VideoClipArchive"),
+    "normalize_archive_options": (".archive", "normalize_archive_options"),
+    "parse_hls_playlist": (".archive", "parse_hls_playlist"),
+    "resolve_archive_dir": (".archive", "resolve_archive_dir"),
     "async_enable_g2h_ram_rtsp": (".g2h", "async_enable_g2h_ram_rtsp"),
     "async_probe_rtsp": (".g2h", "async_probe_rtsp"),
     "async_restore_g2h_ram_binary": (".g2h", "async_restore_g2h_ram_binary"),
@@ -54,7 +66,9 @@ def __getattr__(name: str) -> Any:
     if hit is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = hit
-    if mod_name == ".g2h":
+    if mod_name == ".archive":
+        from . import archive as mod
+    elif mod_name == ".g2h":
         from . import g2h as mod
     elif mod_name == ".go2rtc":
         from . import go2rtc as mod
@@ -68,9 +82,11 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "DEFAULT_ARCHIVE_OPTIONS",
     "DEFAULT_VIDEO_OPTIONS",
     "Go2RtcSupervisor",
     "UniHomeWebRTCProvider",
+    "VideoClipArchive",
     "VideoManager",
     "XiaomiVideoAuth",
     "async_enable_g2h_ram_rtsp",
@@ -82,8 +98,11 @@ __all__ = [
     "find_g2h_patch_offsets",
     "generate_x25519_keypair_hex",
     "is_battery_p2p_model",
+    "normalize_archive_options",
     "normalize_video_options",
+    "parse_hls_playlist",
     "patch_g2h_camera_binary",
     "redact_video_options",
+    "resolve_archive_dir",
     "scrub_media_url",
 ]

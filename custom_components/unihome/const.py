@@ -200,6 +200,16 @@ DEFAULT_OPTIONS: dict[str, Any] = {
         "idle_ttl_s": 45,
         "sources": {},
         "lock_cameras": {},
+        "archive": {
+            "enabled": False,
+            "storage_dir": "",
+            "max_mb": 2048,
+            "max_days": 30,
+            "max_files": 0,
+            "devices": [],
+            "poll_interval_s": 300,
+            "save_thumbnail": True,
+        },
     },
     "platforms": {},                            # raw build_stack platform options (plugins)
     "smartcore": {},                            # SmartCore HAP / Matter / Gemini options
