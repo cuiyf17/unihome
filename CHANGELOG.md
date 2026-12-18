@@ -7,6 +7,19 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.11] - 2026-12-18
+
+### Added & Changed
+
+- **SmartCoreIoHub Native Transport Offload (Part I.2)**: Routed `cloud_mqtt`, `central_mips` (plain and leaf-pinned mTLS, keeping CA-chain verification on OpenSSL), `zhonghong` UDP/TCP (with Rust-side idle poll deduplication), and `homeconnect` LAN WebSocket (plain and TLS-PSK with ECDHE-PSK and bounded aiohttp fallback) through the lazy Rust `SmartCoreIoHub` (`smarthome-core@d706d0b7654e`), with zero new external crates and per-transport escape hatches via `UNIHOME_DISABLE_IO_HUB_TRANSPORTS`.
+- **SmartCoreIoHub BLE/RTT/Stagger & Bridge-Only Filtering**: Wired Rust-hosted ESPHome/HCI-tap BLE fan-in, RTT/stagger optimizations, optional `bridge_only` entity filtering (`Switchboard`), and System Optimizer live transport counters (`mqtt_conns`, `tcp_conns`, `udp_conns`, `ws_conns`) into the panel (`frontend/migration-view.js`, `frontend/root-view.js`).
+
+### Fixed
+
+- **Cloud-Only `blt.*` Sensor Periodic Polling (#120)**: Extended `_sleepy_wifi_cloud_pollable()` so `blt.*` devices whose sole source is `cloud_http` (`srcs == {"cloud_http"}`), with a loaded spec, no mains actuator service (`_MAINS_ACTUATOR_SERVICES` such as `yeelink.light.nl1`), no `unreadable` hint, and at least one readable property outside `device-information`, participate in the 600s batched sleepy cloud poll in both startup `_initial_refresh` and periodic `async_poll_once`, while keeping local-source `blt.*` devices and active verified `cloud_mqtt` push devices skipped.
+- **SmartCoreIoHub MQTT & Event-Loop Hardening**: Added disjoint Rust/Python QoS 2 packet-ID ownership tracking to prevent `DUP=1` retransmission split-brain, preserved `CONNACK` frames coalesced with trailing oversized packets and same-batch early closes, forwarded pre-`CONNACK` non-`CONNACK` packets directly, flushed queued `DISCONNECT` frames on graceful cancel, aligned `central_mips` prop-diff topic prefixes (`appMsg/notify/iot/`), preserved terminal `TapClosed`/`Disconnected` BLE event ordering, normalized bracketed IPv6 hosts across TCP/UDP/WS/MQTT, mapped native `send_mqtt` `RuntimeError` disconnects cleanly to `ConnectionResetError`, and tightened `pinned_mtls` fallback to TLS incompatibilities (with TLS 1.3 pre-`CONNACK` `InvalidData` tagging).
+- **Codex Stability & UI Audit Fixes**: Fixed removed-device command purge, Hub control timeout state revert and mismatch confirmation loop, monotonic state timestamps, bounded command queue backpressure, rerouted stagger transport updates, atomic video cleanup / lazy clip listing, and light-group UI navigation.
+
 ## [0.6.10] - 2026-12-18
 
 ### Added
