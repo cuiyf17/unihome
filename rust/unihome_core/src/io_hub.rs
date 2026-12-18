@@ -187,6 +187,42 @@ impl PySmartCoreIoHub {
         self.inner.set_allow_discovery_ads(allow);
     }
 
+    #[pyo3(signature = (max_age_ms = 180000))]
+    pub fn rssi_snapshot<'py>(&self, py: Python<'py>, max_age_ms: u64) -> PyResult<Bound<'py, PyList>> {
+        let snap = py.allow_threads(|| self.inner.rssi_snapshot(max_age_ms));
+        let out = PyList::empty_bound(py);
+        for (mac, sid, rssi, age_ms, count) in snap {
+            let tup = PyTuple::new_bound(
+                py,
+                &[
+                    mac.into_py(py),
+                    sid.into_py(py),
+                    rssi.into_py(py),
+                    age_ms.into_py(py),
+                    count.into_py(py),
+                ],
+            );
+            out.append(tup)?;
+        }
+        Ok(out)
+    }
+
+    pub fn ingest_external_ble(
+        &self,
+        py: Python<'_>,
+        source_id: u64,
+        mac: u64,
+        rssi: i32,
+        raw_ad: BytesLike,
+    ) -> bool {
+        let data = raw_ad.as_slice().to_vec();
+        py.allow_threads(|| self.inner.ingest_external_ble(source_id, mac, rssi, &data))
+    }
+
+    pub fn esphome_rtt_ms(&self, py: Python<'_>, conn_id: u64) -> Option<f64> {
+        py.allow_threads(|| self.inner.esphome_rtt_ms(conn_id))
+    }
+
     #[pyo3(signature = (conn_id, host, port, noise_psk = None, connect_timeout_ms = 10000))]
     pub fn open_esphome(
         &self,
@@ -218,6 +254,29 @@ impl PySmartCoreIoHub {
 
     pub fn close_esphome(&self, py: Python<'_>, conn_id: u64) {
         py.allow_threads(|| self.inner.close_esphome(conn_id));
+    }
+
+    #[pyo3(signature = (tap_id, host, port, auth_token = None, heartbeat_timeout_ms = 90000))]
+    pub fn open_hci_tap_tcp(
+        &self,
+        py: Python<'_>,
+        tap_id: u64,
+        host: String,
+        port: u16,
+        auth_token: Option<String>,
+        heartbeat_timeout_ms: u64,
+    ) -> PyResult<()> {
+        py.allow_threads(|| {
+            self.inner
+                .open_hci_tap_tcp(tap_id, host, port, auth_token, heartbeat_timeout_ms)
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn send_hci_tap(&self, py: Python<'_>, tap_id: u64, data: BytesLike) -> PyResult<()> {
+        let buf = data.as_slice().to_vec();
+        py.allow_threads(|| self.inner.send_hci_tap(tap_id, buf))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     #[pyo3(signature = (tap_id, raw_fd, initial_bytes = None, heartbeat_timeout_ms = 75000))]

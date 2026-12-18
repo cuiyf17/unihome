@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
@@ -306,16 +307,19 @@ def _storage_probe_sync(
 ) -> dict[str, Any]:
     root = resolve_archive_dir(hass, raw_dir, validate_writable=False)
     default_dir = str(default_archive_dir(hass).resolve(strict=False))
-    clips = _scan_clips_sync(root)
+    clips = _scan_clips_sync(root, read_sidecars=False)
     total_bytes = sum(int(c["size_bytes"]) for c in clips)
     clip_count = len(clips)
 
+    hydrated_ids: set[int] = set()
     by_did: dict[str, dict[str, Any]] = {}
     for c in clips:
         sdid = str(c["did"])
         sz = int(c["size_bytes"])
         row = by_did.get(sdid)
         if row is None:
+            _apply_sidecar_meta(c, Path(str(c["path"])).with_suffix(".json"))
+            hydrated_ids.add(id(c))
             by_did[sdid] = {
                 "did": sdid,
                 "name": str(c.get("name") or sdid),
@@ -336,6 +340,12 @@ def _storage_probe_sync(
         filtered = [c for c in clips if c["did"] == sdid]
     if limit > 0:
         filtered = filtered[:limit]
+        for c in filtered:
+            if id(c) not in hydrated_ids:
+                _apply_sidecar_meta(c, Path(str(c["path"])).with_suffix(".json"))
+                hydrated_ids.add(id(c))
+        if len(filtered) > 1:
+            filtered.sort(key=lambda c: (int(c["create_time_ms"]), str(c["stem"])), reverse=True)
 
     disk_free = 0
     disk_total = 0
@@ -452,100 +462,217 @@ def _write_bytes_atomic(target: Path, data: bytes) -> None:
         raise
 
 
-def _scan_clips_sync(root: Path, *, limit: int = 0) -> list[dict[str, Any]]:
+def _apply_sidecar_meta(
+    clip: dict[str, Any],
+    json_path: Path,
+    json_bytes: int | None = None,
+) -> dict[str, Any]:
+    if json_bytes is None:
+        try:
+            st = json_path.lstat()
+        except OSError:
+            return clip
+        if not stat.S_ISREG(st.st_mode):
+            return clip
+        json_bytes = int(st.st_size)
+    if not (0 < json_bytes <= _MAX_SIDECAR_BYTES):
+        return clip
+    meta: dict[str, Any] = {}
+    with contextlib.suppress(OSError, ValueError):
+        parsed = json.loads(json_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            meta = parsed
+    if not meta:
+        return clip
+    sdid = str(clip["did"])
+    stem = str(clip["stem"])
+    with contextlib.suppress(TypeError, ValueError):
+        c_ms = int(meta.get("create_time_ms") or 0)
+        if c_ms > 0:
+            clip["create_time_ms"] = c_ms
+    with contextlib.suppress(TypeError, ValueError):
+        clip["duration_s"] = round(max(0.0, float(meta.get("duration_s") or 0.0)), 1)
+    clip["name"] = str(meta.get("name") or sdid)
+    clip["model"] = str(meta.get("model") or "")
+    clip["file_id"] = str(meta.get("file_id") or stem.split("_", 2)[-1])
+    clip["event_type"] = str(meta.get("event_type") or "Event")
+    clip["is_over"] = bool(meta.get("is_over", True))
+    return clip
+
+
+def _scan_clips_sync(
+    root: Path,
+    *,
+    limit: int = 0,
+    did_filter: str | None = None,
+    read_sidecars: bool = True,
+) -> list[dict[str, Any]]:
     if not root.is_dir() or root.is_symlink():
         return []
-    clips: list[dict[str, Any]] = []
-    try:
-        did_dirs = list(root.iterdir())
-    except OSError:
-        return []
-
-    for d_entry in did_dirs:
-        if d_entry.name.startswith(".") or d_entry.is_symlink() or not d_entry.is_dir():
-            continue
-        if not SAFE_DID_RE.match(d_entry.name):
-            continue
+    did_dirs: list[tuple[str, Path]] = []
+    if did_filter:
+        sdid = sanitize_did(did_filter)
+        if not SAFE_DID_RE.match(sdid):
+            return []
+        cand_dir = root / sdid
         try:
-            files = list(d_entry.iterdir())
+            dst = cand_dir.lstat()
+        except OSError:
+            return []
+        if not stat.S_ISDIR(dst.st_mode):
+            return []
+        did_dirs.append((sdid, cand_dir))
+    else:
+        try:
+            with os.scandir(root) as it:
+                for d_entry in it:
+                    if d_entry.name.startswith(".") or not SAFE_DID_RE.match(d_entry.name):
+                        continue
+                    try:
+                        if not d_entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    did_dirs.append((d_entry.name, Path(d_entry.path)))
+        except OSError:
+            return []
+
+    candidates: list[tuple[int, str, str, Path, int, int, int, Path]] = []
+    for d_name, d_path in did_dirs:
+        mp4_rows: list[tuple[str, Path, os.stat_result]] = []
+        jpg_sizes: dict[str, int] = {}
+        json_info: dict[str, tuple[int, Path]] = {}
+        try:
+            with os.scandir(d_path) as it:
+                for f_entry in it:
+                    name = f_entry.name
+                    if name.startswith("."):
+                        continue
+                    try:
+                        if not f_entry.is_file(follow_symlinks=False):
+                            continue
+                        fst = f_entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if name.endswith(".mp4"):
+                        if not CLIP_FILE_RE.match(name):
+                            continue
+                        stem = name[:-4]
+                        if not CLIP_STEM_RE.match(stem):
+                            continue
+                        mp4_rows.append((stem, Path(f_entry.path), fst))
+                    elif name.endswith(".jpg"):
+                        stem = name[:-4]
+                        if CLIP_STEM_RE.match(stem):
+                            jpg_sizes[stem] = int(fst.st_size)
+                    elif name.endswith(".json"):
+                        stem = name[:-5]
+                        if CLIP_STEM_RE.match(stem):
+                            json_info[stem] = (int(fst.st_size), Path(f_entry.path))
         except OSError:
             continue
-        for f_entry in files:
-            if f_entry.is_symlink() or not f_entry.is_file():
-                continue
-            if not f_entry.name.endswith(".mp4") or not CLIP_FILE_RE.match(f_entry.name):
-                continue
-            stem = f_entry.stem
-            if not CLIP_STEM_RE.match(stem):
-                continue
+
+        for stem, mp4_path, mp4_stat in mp4_rows:
             try:
-                mp4_stat = f_entry.stat()
-            except OSError:
-                continue
+                sort_ts_ms = int(datetime.strptime(stem[:15], "%Y%m%d_%H%M%S").timestamp() * 1000)
+            except ValueError:
+                sort_ts_ms = int(mp4_stat.st_mtime_ns // 1_000_000)
             mp4_bytes = int(mp4_stat.st_size)
-            total_bytes = mp4_bytes
+            jpg_bytes = jpg_sizes.get(stem, -1)
+            json_bytes, json_path = json_info.get(stem, (0, d_path / f"{stem}.json"))
+            candidates.append((sort_ts_ms, stem, d_name, mp4_path, mp4_bytes, jpg_bytes, json_bytes, json_path))
 
-            jpg_path = d_entry / f"{stem}.jpg"
-            has_thumb = False
-            if jpg_path.is_file() and not jpg_path.is_symlink():
-                has_thumb = True
-                with contextlib.suppress(OSError):
-                    total_bytes += int(jpg_path.stat().st_size)
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    if limit > 0:
+        candidates = candidates[:limit]
 
-            json_path = d_entry / f"{stem}.json"
-            meta: dict[str, Any] = {}
-            if json_path.is_file() and not json_path.is_symlink():
-                with contextlib.suppress(OSError, ValueError):
-                    jst = json_path.stat()
-                    total_bytes += int(jst.st_size)
-                    if jst.st_size <= _MAX_SIDECAR_BYTES:
-                        parsed = json.loads(json_path.read_text(encoding="utf-8"))
-                        if isinstance(parsed, dict):
-                            meta = parsed
+    clips: list[dict[str, Any]] = []
+    for sort_ts_ms, stem, d_name, mp4_path, mp4_bytes, jpg_bytes, json_bytes, json_path in candidates:
+        has_thumb = jpg_bytes >= 0
+        total_bytes = mp4_bytes + max(0, jpg_bytes) + max(0, json_bytes)
+        clip: dict[str, Any] = {
+            "did": d_name,
+            "filename": mp4_path.name,
+            "stem": stem,
+            "name": d_name,
+            "model": "",
+            "file_id": stem.split("_", 2)[-1],
+            "event_type": "Event",
+            "create_time_ms": sort_ts_ms,
+            "duration_s": 0.0,
+            "is_over": True,
+            "mp4_bytes": mp4_bytes,
+            "size_bytes": total_bytes,
+            "has_thumb": has_thumb,
+            "path": str(mp4_path),
+            "media_content_id": f"media-source://{DOMAIN}/clips/{d_name}/{mp4_path.name}",
+        }
+        if read_sidecars and 0 < json_bytes <= _MAX_SIDECAR_BYTES:
+            _apply_sidecar_meta(clip, json_path, json_bytes)
+        clips.append(clip)
 
-            create_ms = 0
-            with contextlib.suppress(TypeError, ValueError):
-                create_ms = int(meta.get("create_time_ms") or 0)
-            if create_ms <= 0:
-                create_ms = int(mp4_stat.st_mtime * 1000)
-
-            dur_s = 0.0
-            with contextlib.suppress(TypeError, ValueError):
-                dur_s = max(0.0, float(meta.get("duration_s") or 0.0))
-
-            clips.append({
-                "did": d_entry.name,
-                "filename": f_entry.name,
-                "stem": stem,
-                "name": str(meta.get("name") or d_entry.name),
-                "model": str(meta.get("model") or ""),
-                "file_id": str(meta.get("file_id") or stem.split("_", 2)[-1]),
-                "event_type": str(meta.get("event_type") or "Event"),
-                "create_time_ms": create_ms,
-                "duration_s": round(dur_s, 1),
-                "is_over": bool(meta.get("is_over", True)),
-                "mp4_bytes": mp4_bytes,
-                "size_bytes": total_bytes,
-                "has_thumb": has_thumb,
-                "path": str(f_entry),
-                "media_content_id": f"media-source://{DOMAIN}/clips/{d_entry.name}/{f_entry.name}",
-            })
-
-    clips.sort(key=lambda c: (int(c["create_time_ms"]), str(c["stem"])), reverse=True)
-    return clips[:limit] if limit > 0 else clips
+    if limit == 0 or len(clips) > 1:
+        clips.sort(key=lambda c: (int(c["create_time_ms"]), str(c["stem"])), reverse=True)
+    return clips
 
 
-def _unlink_clip_group_sync(root: Path, did: str, stem: str) -> None:
+def _unlink_clip_group_sync(root: Path, did: str, stem: str) -> dict[str, Any]:
     d_dir = root / did
-    for ext in (".mp4", ".jpg", ".json"):
-        p = d_dir / f"{stem}{ext}"
-        if p.is_file() and not p.is_symlink():
-            with contextlib.suppress(OSError):
-                p.unlink()
+    mp4_path = d_dir / f"{stem}.mp4"
+    jpg_path = d_dir / f"{stem}.jpg"
+    json_path = d_dir / f"{stem}.json"
+
+    sizes: dict[Path, tuple[bool, int]] = {}
+    for p in (mp4_path, jpg_path, json_path):
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            sizes[p] = (False, 0)
+        except OSError as err:
+            if p == mp4_path:
+                _LOG.warning("failed to stat clip mp4 %s: %s", p, err)
+                return {"mp4_deleted": False, "freed_bytes": 0, "errors": [str(err)]}
+            _LOG.warning("failed to stat clip sidecar %s: %s", p, err)
+            sizes[p] = (False, 0)
+        else:
+            if stat.S_ISREG(st.st_mode):
+                sizes[p] = (True, int(st.st_size))
+            else:
+                if p == mp4_path:
+                    return {"mp4_deleted": False, "freed_bytes": 0, "errors": ["not a regular file"]}
+                sizes[p] = (False, 0)
+
+    freed_bytes = 0
+    errors: list[str] = []
+    mp4_exists, mp4_sz = sizes[mp4_path]
+    if mp4_exists:
+        try:
+            mp4_path.unlink()
+            freed_bytes += mp4_sz
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            _LOG.warning("failed to unlink clip mp4 %s: %s", mp4_path, err)
+            return {"mp4_deleted": False, "freed_bytes": 0, "errors": [str(err)]}
+
+    for side_path in (jpg_path, json_path):
+        side_exists, side_sz = sizes[side_path]
+        if not side_exists:
+            continue
+        try:
+            side_path.unlink()
+            freed_bytes += side_sz
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            _LOG.warning("failed to unlink clip sidecar %s: %s", side_path, err)
+            errors.append(str(err))
+
     if d_dir.is_dir() and not d_dir.is_symlink():
         with contextlib.suppress(OSError):
             if not any(d_dir.iterdir()):
                 d_dir.rmdir()
+    return {"mp4_deleted": True, "freed_bytes": freed_bytes, "errors": errors}
 
 
 def prune_archive_sync(
@@ -559,7 +686,7 @@ def prune_archive_sync(
     """Enforce per-device overrides and global retention caps oldest-first."""
     clips = _scan_clips_sync(root)
     if not clips:
-        return {"deleted": 0, "freed_bytes": 0, "clip_count": 0, "total_bytes": 0}
+        return {"deleted": 0, "freed_bytes": 0, "clip_count": 0, "total_bytes": 0, "failed": 0}
 
     ov_by_sdid: dict[str, dict[str, int]] = {}
     if isinstance(device_overrides, Mapping):
@@ -589,24 +716,30 @@ def prune_archive_sync(
 
     deleted = 0
     freed = 0
+    failed = 0
+    failed_dev_cap: set[str] = set()
     now_ms = int(time.time() * 1000)
     max_bytes = int(max_mb) * 1024 * 1024 if max_mb > 0 else 0
 
-    def _drop_idx(idx: int) -> None:
-        nonlocal total_bytes, remaining, deleted, freed
+    def _drop_idx(idx: int) -> bool:
+        nonlocal total_bytes, remaining, deleted, freed, failed
         clip = active[idx]
         if clip is None:
-            return
+            return False
         sd = str(clip["did"])
-        _unlink_clip_group_sync(root, sd, str(clip["stem"]))
-        sz = int(clip["size_bytes"])
-        total_bytes = max(0, total_bytes - sz)
-        dev_bytes[sd] = max(0, dev_bytes.get(sd, 0) - sz)
+        res = _unlink_clip_group_sync(root, sd, str(clip["stem"]))
+        if not res["mp4_deleted"]:
+            failed += 1
+            return False
+        freed_actual = int(res["freed_bytes"])
+        total_bytes = max(0, total_bytes - freed_actual)
+        dev_bytes[sd] = max(0, dev_bytes.get(sd, 0) - freed_actual)
         dev_counts[sd] = max(0, dev_counts.get(sd, 0) - 1)
         remaining -= 1
         deleted += 1
-        freed += sz
+        freed += freed_actual
         active[idx] = None
+        return True
 
     # Pass 1: age check (per-device max_days override if present, else global max_days)
     # and per-device count/size caps.
@@ -622,12 +755,14 @@ def prune_archive_sync(
         drop = False
         if cutoff_ms > 0 and int(clip["create_time_ms"]) < cutoff_ms:
             drop = True
-        elif ov_files > 0 and dev_counts.get(sd, 0) > ov_files:
-            drop = True
-        elif ov_bytes > 0 and dev_bytes.get(sd, 0) > ov_bytes and dev_counts.get(sd, 0) > 1:
-            drop = True
+        elif sd not in failed_dev_cap:
+            if ov_files > 0 and dev_counts.get(sd, 0) > ov_files:
+                drop = True
+            elif ov_bytes > 0 and dev_bytes.get(sd, 0) > ov_bytes and dev_counts.get(sd, 0) > 1:
+                drop = True
         if drop:
-            _drop_idx(idx)
+            if not _drop_idx(idx):
+                failed_dev_cap.add(sd)
 
     # Pass 2: global file count & total capacity caps oldest-first.
     for idx, clip in enumerate(active):
@@ -639,13 +774,15 @@ def prune_archive_sync(
         elif max_bytes > 0 and total_bytes > max_bytes and remaining > 1:
             drop = True
         if drop:
-            _drop_idx(idx)
+            if not _drop_idx(idx):
+                break
 
     return {
         "deleted": deleted,
         "freed_bytes": freed,
         "clip_count": remaining,
         "total_bytes": total_bytes,
+        "failed": failed,
     }
 
 
@@ -659,8 +796,8 @@ def delete_clip_sync(root: Path, did: str, filename: str) -> bool:
         raise ValueError("invalid clip path")
     if not mp4_path.is_file():
         return False
-    _unlink_clip_group_sync(root_res, did, mp4_path.stem)
-    return True
+    res = _unlink_clip_group_sync(root_res, did, mp4_path.stem)
+    return bool(res["mp4_deleted"])
 
 
 def _delete_clip_with_meta_sync(
@@ -686,19 +823,20 @@ def _delete_clip_with_meta_sync(
                 if isinstance(meta, dict) and meta.get("file_id"):
                     fid = str(meta["file_id"])
 
-    _unlink_clip_group_sync(root_res, did, stem)
+    res = _unlink_clip_group_sync(root_res, did, stem)
+    if not res["mp4_deleted"]:
+        return False, "", None
 
-    remaining = _scan_clips_sync(root_res)
+    remaining = _scan_clips_sync(root_res, limit=1, did_filter=did)
     newest: dict[str, Any] | None = None
-    for c in remaining:
-        if str(c.get("did") or "") == did:
-            newest = {
-                "create_time_ms": c["create_time_ms"],
-                "event_type": c["event_type"],
-                "media_content_id": c["media_content_id"],
-                "duration_s": c["duration_s"],
-            }
-            break
+    if remaining:
+        c = remaining[0]
+        newest = {
+            "create_time_ms": c["create_time_ms"],
+            "event_type": c["event_type"],
+            "media_content_id": c["media_content_id"],
+            "duration_s": c["duration_s"],
+        }
     return True, fid, newest
 
 
@@ -744,14 +882,28 @@ def _replace_clip_outputs_sync(
     dst_json: Path,
 ) -> int:
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(out_mp4, dst_mp4)
-    total = int(dst_mp4.stat().st_size)
-    if thumb_bytes:
-        _write_bytes_atomic(dst_thumb, thumb_bytes)
-        total += len(thumb_bytes)
-    side_bytes = json.dumps(sidecar, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    _write_bytes_atomic(dst_json, side_bytes)
-    total += len(side_bytes)
+    wrote_thumb = False
+    wrote_json = False
+    total = 0
+    try:
+        if thumb_bytes:
+            _write_bytes_atomic(dst_thumb, thumb_bytes)
+            wrote_thumb = True
+            total += len(thumb_bytes)
+        side_bytes = json.dumps(sidecar, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _write_bytes_atomic(dst_json, side_bytes)
+        wrote_json = True
+        total += len(side_bytes)
+        os.replace(out_mp4, dst_mp4)
+    except BaseException:
+        if wrote_json:
+            with contextlib.suppress(OSError):
+                dst_json.unlink()
+        if wrote_thumb:
+            with contextlib.suppress(OSError):
+                dst_thumb.unlink()
+        raise
+    total += int(dst_mp4.stat().st_size)
     return total
 
 
@@ -1547,16 +1699,22 @@ class VideoClipArchive:
         """List archived clips newest-first with signed playback/thumbnail URLs."""
         ensure_clip_view_registered(self.hass)
         cfg = self.config()
-        snap = await run_blocking(
+        root = await run_blocking(
             self.hass,
-            _storage_probe_sync,
+            resolve_archive_dir,
             self.hass,
             cfg["storage_dir"],
+            validate_writable=False,
+        )
+        clips = await run_blocking(
+            self.hass,
+            _scan_clips_sync,
+            root,
             limit=limit,
             did_filter=did,
         )
         out: list[dict[str, Any]] = []
-        for c in snap["clips"]:
+        for c in clips:
             sdid = str(c["did"])
             stem = str(c["stem"])
             mp4_url = f"{CLIP_VIEW_URL_PREFIX}/{sdid}/{c['filename']}"

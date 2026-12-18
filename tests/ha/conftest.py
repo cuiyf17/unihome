@@ -222,9 +222,13 @@ class FakeConfigEntries:
 class FakeHttp:
     def __init__(self) -> None:
         self.static: list[Any] = []
+        self.views: list[Any] = []
 
     async def async_register_static_paths(self, configs) -> None:
         self.static.extend(configs)
+
+    def register_view(self, view: Any) -> None:
+        self.views.append(view)
 
 
 class MemStore:

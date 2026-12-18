@@ -50,6 +50,7 @@ class SmartCoreOmniManager:
         "_drain_pending",
         "_drain_running",
         "_drain_task",
+        "_eid_to_ent_desc",
         "_entity_meta",
         "_er_mod",
         "_gemini",
@@ -61,7 +62,9 @@ class SmartCoreOmniManager:
         "_matter",
         "_mdns",
         "_native",
+        "_objs_index_sig",
         "_self_ctx",
+        "_stagger",
         "_started",
         "_stopped",
         "_switchboard",
@@ -77,6 +80,7 @@ class SmartCoreOmniManager:
         self._native: Any = None
         self._switchboard: Any = None
         self._mdns: Any = None
+        self._stagger: Any = None
         self._hap: Any = None
         self._matter: Any = None
         self._gemini: Any = None
@@ -91,6 +95,8 @@ class SmartCoreOmniManager:
         self._self_ctx: dict[str, float] = {}
         self._entity_meta: dict[str, dict[str, Any]] = {}
         self._did_to_eids: dict[str, tuple[str, ...]] = {}
+        self._eid_to_ent_desc: dict[str, tuple[str, Any, Any]] = {}
+        self._objs_index_sig: tuple[int, int] | None = None
         self._bridge_only_desc_map: dict[str, tuple[str, Any]] = {}
         self._bridge_refresh_pending = False
         self._last_pushed: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -106,11 +112,70 @@ class SmartCoreOmniManager:
             self._native = nat
             self._switchboard = nat.OmniSwitchboard(1500)
             self._mdns = nat.MdnsAdvertiser(self._switchboard)
+            stagger_cls = getattr(nat, "BatchStaggerQueue", None)
+            if callable(stagger_cls):
+                with suppress(Exception):
+                    self._stagger = stagger_cls()
             with suppress(Exception):
                 from unihome.net.io_hub import bind_switchboard
 
                 bind_switchboard(self._switchboard)
         return self._switchboard
+
+    def _invalidate_entity_index(self, eid: str | None = None) -> None:
+        if eid is None:
+            self._eid_to_ent_desc.clear()
+            self._objs_index_sig = None
+            return
+        self._eid_to_ent_desc.pop(eid, None)
+        for d_key, eids in list(self._did_to_eids.items()):
+            if eid in eids:
+                kept = tuple(item for item in eids if item != eid)
+                if kept:
+                    self._did_to_eids[d_key] = kept
+                else:
+                    self._did_to_eids.pop(d_key, None)
+        stagger = self._stagger
+        if stagger is not None and callable(getattr(stagger, "remove_target", None)):
+            with suppress(Exception):
+                stagger.remove_target(eid)
+
+    def _resolve_ent_desc(self, did: str, eid: str) -> tuple[str, Any, Any]:
+        mgr = getattr(self.rt, "manager", None)
+        objs = getattr(mgr, "objects", None) if mgr is not None else None
+        if isinstance(objs, Mapping):
+            sig = (id(objs), len(objs))
+            if self._objs_index_sig != sig:
+                idx: dict[str, tuple[str, Any, Any]] = {}
+                for ent in objs.values():
+                    ent_eid = getattr(ent, "entity_id", None)
+                    ent_did = str(getattr(ent, "did", "") or "")
+                    ent_desc = getattr(ent, "desc", None)
+                    if isinstance(ent_eid, str) and ent_eid and ent_desc is not None:
+                        idx[ent_eid] = (ent_did, ent_desc, ent)
+                self._eid_to_ent_desc = idx
+                self._objs_index_sig = sig
+            hit = self._eid_to_ent_desc.get(eid)
+            if hit is not None:
+                h_did, h_desc, h_ent = hit
+                if (not did or h_did == did) and getattr(h_ent, "entity_id", None) == eid:
+                    return (did or h_did), h_desc, h_ent
+        bo_entry = self._bridge_only_desc_map.get(eid)
+        if bo_entry is not None and (not did or bo_entry[0] == did):
+            bo_did, bo_desc = bo_entry
+            ent_obj = objs.get(f"{bo_did}_{getattr(bo_desc, 'key', '')}") if isinstance(objs, Mapping) else None
+            return bo_did, bo_desc, ent_obj
+        if mgr is not None and hasattr(mgr, "entity_rows"):
+            with suppress(Exception):
+                rows = mgr.entity_rows(did)
+                matched = next((r for r in rows if r.get("entity_id") == eid), None)
+                if matched is not None:
+                    descs = (getattr(mgr, "descs", None) or {}).get(did, ())
+                    desc = next((d for d in descs if getattr(d, "key", None) == matched.get("key")), None)
+                    if desc is not None:
+                        ent_obj = objs.get(f"{did}_{getattr(desc, 'key', '')}") if isinstance(objs, Mapping) else None
+                        return did, desc, ent_obj
+        return did, None, None
 
     @property
     def switchboard(self) -> Any:
@@ -189,9 +254,11 @@ class SmartCoreOmniManager:
                 sets.append(frozenset(str(e) for e in target if e))
         if not any_running or unbounded:
             self._tracked_eids = None
+            self._invalidate_entity_index()
             return
         tracked = frozenset().union(*sets) if sets else frozenset()
         self._tracked_eids = tracked
+        self._invalidate_entity_index()
         if self._last_pushed:
             self._last_pushed = {k: v for k, v in self._last_pushed.items() if k in tracked}
 
@@ -574,6 +641,7 @@ class SmartCoreOmniManager:
         *,
         snapshots: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
+        self._invalidate_entity_index()
         sb = self._ensure_rust_core()
         snaps = self.build_entity_snapshots() if snapshots is None else snapshots
         self._push_snapshots_to_switchboard(sb, snaps, origin)
@@ -912,6 +980,7 @@ class SmartCoreOmniManager:
         if new_st is None:
             self._entity_meta.pop(eid, None)
             self._last_pushed.pop(eid, None)
+            self._invalidate_entity_index(eid)
             with suppress(Exception):
                 self._switchboard.remove_device(eid)
             return
@@ -1148,75 +1217,55 @@ class SmartCoreOmniManager:
                 await asyncio.sleep(idle_sleep)
                 idle_sleep = min(_DRAIN_IDLE_MAX_S, idle_sleep * 1.5)
 
+    async def _readback_prop_bg(self, hub: Any, did: str, key: tuple[int, int]) -> None:
+        with suppress(Exception):
+            await hub.get_props(did, [key])
+
     async def _try_hub_fast_path(
         self,
         did: str,
         eid: str,
         service: str,
         params: Mapping[str, Any],
-    ) -> bool:
+        *,
+        generation: int = 0,
+        command_id: int = 0,
+    ) -> tuple[str, tuple[int, int] | None]:
         """Dispatch directly through UniHome's in-memory Hub when verified in ``mgr.descs``."""
         if not did:
-            return False
+            return ("not_handled", None)
         hub = getattr(self.rt, "hub", None)
-        mgr = getattr(self.rt, "manager", None)
-        if hub is None or mgr is None or not callable(getattr(hub, "set_props", None)):
-            return False
-        desc: Any = None
-        ent_obj: Any = None
-        objs = getattr(mgr, "objects", None)
-        if isinstance(objs, Mapping) and objs:
-            ent_obj = next(
-                (
-                    e
-                    for e in objs.values()
-                    if getattr(e, "did", None) == did and getattr(e, "entity_id", None) == eid
-                ),
-                None,
-            )
-            if ent_obj is not None:
-                desc = getattr(ent_obj, "desc", None)
+        if hub is None or not callable(getattr(hub, "set_props", None)):
+            return ("not_handled", None)
+        did, desc, ent_obj = self._resolve_ent_desc(did, eid)
         if desc is None:
-            bo_entry = self._bridge_only_desc_map.get(eid)
-            if bo_entry is not None and (not did or bo_entry[0] == did):
-                did, desc = bo_entry
-        if desc is None and hasattr(mgr, "entity_rows"):
-            with suppress(Exception):
-                rows = mgr.entity_rows(did)
-                matched = next((r for r in rows if r.get("entity_id") == eid), None)
-                if matched is not None:
-                    descs = (getattr(mgr, "descs", None) or {}).get(did, ())
-                    desc = next((d for d in descs if getattr(d, "key", None) == matched.get("key")), None)
-        if desc is None:
-            return False
-        if ent_obj is None and isinstance(objs, Mapping):
-            ent_obj = objs.get(f"{did}_{getattr(desc, 'key', '')}")
+            return ("not_handled", None)
         props = getattr(desc, "props", None) or {}
         svc = service.lower()
         ref: Any = None
         val: Any = None
         if svc in ("turn_on", "turn_off"):
             if params:
-                return False
+                return ("not_handled", None)
             ref = props.get("on")
             if ref is None:
-                return False
+                return ("not_handled", None)
             inverted = bool(getattr(ent_obj, "_invert", False)) or bool(
                 (getattr(desc, "options", None) or {}).get("invert", False)
             )
             val = (svc == "turn_off") if inverted else (svc == "turn_on")
         elif svc == "set_temperature":
             if "temperature" not in params or len(params) != 1:
-                return False
+                return ("not_handled", None)
             raw_t = params["temperature"]
             if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)) or not math.isfinite(raw_t):
-                return False
+                return ("not_handled", None)
             ref = props.get("target_temperature") or props.get("temperature")
             if ref is None:
-                return False
+                return ("not_handled", None)
             val = raw_t
         else:
-            return False
+            return ("not_handled", None)
 
         siid = getattr(ref, "siid", None)
         piid = getattr(ref, "piid", None)
@@ -1228,7 +1277,7 @@ class SmartCoreOmniManager:
             or siid <= 0
             or piid <= 0
         ):
-            return False
+            return ("not_handled", None)
         spec_fn = getattr(hub, "spec_for", None)
         spec = spec_fn(did) if callable(spec_fn) else None
         if spec is not None and callable(getattr(spec, "prop", None)):
@@ -1236,19 +1285,30 @@ class SmartCoreOmniManager:
             if prop is not None:
                 fmt = str(getattr(prop, "format", None) or getattr(prop, "fmt", "") or "").lower()
                 if svc in ("turn_on", "turn_off") and fmt and fmt != "bool":
-                    return False
+                    return ("not_handled", None)
                 if svc == "set_temperature" and fmt in ("bool", "string"):
-                    return False
+                    return ("not_handled", None)
+
+        sb = self._switchboard
+        if sb is not None and (generation > 0 or command_id > 0):
+            valid_fn = getattr(sb, "is_command_valid", None)
+            if callable(valid_fn) and not valid_fn(eid, did, generation):
+                return ("stale", None)
         try:
             await hub.set_props(did, {(siid, piid): val})
-            return True
+            return ("ok", (siid, piid))
         except NotImplementedError:
-            return False
+            return ("not_handled", None)
+        except TimeoutError:
+            _LOG.debug("Fast-path set_props timeout for %s (%s)", eid, did)
+            return ("timeout", (siid, piid))
         except Exception as err:
             _LOG.debug("Fast-path set_props error for %s (%s): %s", eid, did, type(err).__name__)
-            return True
+            return ("failed", (siid, piid))
 
     async def _execute_outbound_command(self, cmd: Mapping[str, Any]) -> None:
+        if self._stopped:
+            return
         eid = str(cmd.get("entity_id") or "").strip()
         did = str(cmd.get("did") or "").strip()
         domain = str(cmd.get("domain") or (eid.split(".", 1)[0] if "." in eid else "")).strip().lower()
@@ -1256,6 +1316,17 @@ class SmartCoreOmniManager:
         params = dict(cmd.get("params") or {}) if isinstance(cmd.get("params"), Mapping) else {}
         if not eid or not domain or not service:
             return
+        tracked = self._tracked_eids
+        if tracked is not None and eid not in tracked:
+            return
+        cmd_id = int(cmd.get("id") or 0)
+        gen = int(cmd.get("generation") or 0)
+        sb = self._switchboard
+        if sb is not None and (cmd_id > 0 or gen > 0):
+            valid_fn = getattr(sb, "is_command_valid", None)
+            if callable(valid_fn) and not valid_fn(eid, did, gen):
+                return
+
         origin = str(cmd.get("origin") or "").strip().lower()
         if origin == "gemini":
             allowlist = self._gemini_exposed_allowlist()
@@ -1263,10 +1334,29 @@ class SmartCoreOmniManager:
                 _LOG.debug("Blocked Gemini outbound command for unexposed entity %s", eid)
                 return
 
-        if await self._try_hub_fast_path(did, eid, service, params):
+        status, readback_key = await self._try_hub_fast_path(
+            did, eid, service, params, generation=gen, command_id=cmd_id
+        )
+        if status in ("ok", "stale"):
+            return
+        if status in ("timeout", "failed"):
+            if sb is not None and cmd_id > 0:
+                report_fn = getattr(sb, "report_command_outcome", None)
+                if callable(report_fn):
+                    with suppress(Exception):
+                        report_fn(cmd_id, status, status)
+            self._last_pushed.pop(eid, None)
+            if status == "timeout" and readback_key is not None and did:
+                hub = getattr(self.rt, "hub", None)
+                if hub is not None and callable(getattr(hub, "get_props", None)):
+                    self._spawn_bg(self._readback_prop_bg(hub, did, readback_key))
             return
         if eid in self._bridge_only_desc_map:
             return
+        if sb is not None and (cmd_id > 0 or gen > 0):
+            valid_fn = getattr(sb, "is_command_valid", None)
+            if callable(valid_fn) and not valid_fn(eid, did, gen):
+                return
 
         ctx_id = f"sc_{uuid.uuid4().hex[:20]}"
         now_m = time.monotonic()
@@ -1277,7 +1367,7 @@ class SmartCoreOmniManager:
         svc_data = {"entity_id": eid, **params}
         svcs = getattr(self.hass, "services", None)
         if svcs is not None and hasattr(svcs, "async_call"):
-            with suppress(Exception):
+            try:
                 await svcs.async_call(
                     domain,
                     service,
@@ -1285,6 +1375,16 @@ class SmartCoreOmniManager:
                     blocking=False,
                     context=Context(id=ctx_id),
                 )
+            except TimeoutError:
+                if sb is not None and cmd_id > 0 and callable(getattr(sb, "report_command_outcome", None)):
+                    with suppress(Exception):
+                        sb.report_command_outcome(cmd_id, "timeout", "ha_service_timeout")
+                self._last_pushed.pop(eid, None)
+            except Exception:
+                if sb is not None and cmd_id > 0 and callable(getattr(sb, "report_command_outcome", None)):
+                    with suppress(Exception):
+                        sb.report_command_outcome(cmd_id, "failed", "ha_service_error")
+                self._last_pushed.pop(eid, None)
 
     def dispatch_command(
         self,

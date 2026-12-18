@@ -78,8 +78,11 @@ async def test_panel_registered(hass, harness):
     panel = hass.data["_panels"]["unihome"]
     assert panel["webcomponent_name"] == "unihome-panel"
     assert panel["require_admin"] is True
-    assert hass.http.static[0].url_path == "/unihome_static"
-    assert hass.http.static[0].cache_headers is False
-    assert hass.http.static[1].url_path.startswith("/unihome_static/")
-    assert hass.http.static[1].cache_headers is True
-    assert panel["module_url"] == f"{hass.http.static[1].url_path}/unihome-panel.js"
+    assert len(hass.http.static) == 1
+    assert hass.http.static[0].url_path.startswith("/unihome_static/")
+    assert hass.http.static[0].cache_headers is True
+    assert panel["module_url"] == f"{hass.http.static[0].url_path}/unihome-panel.js"
+    assert {v.url for v in hass.http.views} == {
+        "/unihome_static/version.json",
+        "/unihome_static/{filename}",
+    }

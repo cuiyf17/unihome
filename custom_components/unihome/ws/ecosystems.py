@@ -636,6 +636,7 @@ def _collect_proxies(hass: HomeAssistant, rt: Any) -> list[dict[str, Any]]:
             "connected": bool(node.get("connected")),
             "supports_adv_tx": bool(node.get("supports_mesh_service")),
             "connections_free": node.get("ble_slots_free"),
+            "connections_limit": node.get("ble_slots_limit"),
             "source": "esphome",
         }
         if nid in by_key:
@@ -667,7 +668,9 @@ def _collect_proxies(hass: HomeAssistant, rt: Any) -> list[dict[str, Any]]:
                     "role",
                     "supports_adv_tx",
                     "connections_free",
+                    "connections_limit",
                     "rssi",
+                    "ema_rssi",
                     "ema_ack_ms",
                     "assigned_devices",
                     "subscription_conflict",
@@ -678,6 +681,8 @@ def _collect_proxies(hass: HomeAssistant, rt: Any) -> list[dict[str, Any]]:
                 ):
                     if p.get(opt_k) is not None:
                         row[opt_k] = p[opt_k]
+                if row.get("rssi") is None and row.get("ema_rssi") is not None:
+                    row["rssi"] = row["ema_rssi"]
                 by_key[pid] = row
             else:
                 pid = str(getattr(p, "proxy_id", None) or getattr(p, "node_id", None) or getattr(p, "host", "") or "")

@@ -8,6 +8,7 @@ import contextlib
 from dataclasses import dataclass, field
 import hmac
 import inspect
+import json
 import logging
 import math
 import time
@@ -459,7 +460,22 @@ class SharedProxyAdapter:
     def rtt_ms(self) -> float | None:
         client = self._client
         live = _finite_float(getattr(client, "rtt_ms", None)) if client is not None else None
-        return live if live is not None else self._rtt_ms
+        if live is not None:
+            self._rtt_ms = live
+            return live
+        if client is not None:
+            cid = int(getattr(client, "_native_conn_id", 0) or 0)
+            if cid > 0:
+                with contextlib.suppress(Exception):
+                    from unihome.net.io_hub import get_io_hub
+
+                    hub = get_io_hub()
+                    if hub is not None and callable(getattr(hub, "esphome_rtt_ms", None)):
+                        hub_rtt = _finite_float(hub.esphome_rtt_ms(cid))
+                        if hub_rtt is not None:
+                            self._rtt_ms = hub_rtt
+                            return hub_rtt
+        return self._rtt_ms
 
     @rtt_ms.setter
     def rtt_ms(self, value: float | None) -> None:
@@ -468,6 +484,86 @@ class SharedProxyAdapter:
     @property
     def _client(self) -> Any | None:
         return self._mgr.get_client(self.name)
+
+    @property
+    def device_info_obj(self) -> Any | None:
+        client = self._client
+        return getattr(client, "device_info_obj", None) if client is not None else None
+
+    @property
+    def host(self) -> str:
+        client = self._client
+        if client is not None:
+            h = str(getattr(client, "host", "") or "").strip()
+            if h:
+                return h
+        health = self._mgr.node_health(self.name)
+        return str(health.get("host") or "") if isinstance(health, Mapping) else ""
+
+    @property
+    def port(self) -> int:
+        client = self._client
+        if client is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                p = int(getattr(client, "port", 0) or 0)
+                if p > 0:
+                    return p
+        health = self._mgr.node_health(self.name)
+        with contextlib.suppress(TypeError, ValueError):
+            if isinstance(health, Mapping):
+                p = int(health.get("port") or 6053)
+                if p > 0:
+                    return p
+        return 6053
+
+    @property
+    def supports_active_ble(self) -> bool:
+        client = self._client
+        if client is not None and hasattr(client, "supports_active_ble"):
+            return bool(client.supports_active_ble)
+        fn = getattr(self._mgr, "ble_feature_flags", None)
+        if callable(fn):
+            flags = int(fn(self.name))
+            return bool(flags & BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS)
+        health = self._mgr.node_health(self.name)
+        flags = int(health.get("bluetooth_proxy_feature_flags") or 0) if isinstance(health, Mapping) else 0
+        return bool(flags & BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS)
+
+    @property
+    def supports_active_connections(self) -> bool:
+        return self.supports_active_ble
+
+    @property
+    def connections_limit(self) -> int:
+        client = self._client
+        if client is not None and hasattr(client, "connections_limit"):
+            with contextlib.suppress(TypeError, ValueError):
+                return max(0, int(client.connections_limit or 0))
+        health = self._mgr.node_health(self.name)
+        if isinstance(health, Mapping):
+            with contextlib.suppress(TypeError, ValueError):
+                return max(0, int(health.get("ble_slots_limit") or 0))
+        return 0
+
+    @property
+    def subscription_confirmed(self) -> bool:
+        client = self._client
+        return bool(getattr(client, "subscription_confirmed", False)) if client is not None else False
+
+    @property
+    def subscription_conflict(self) -> bool:
+        client = self._client
+        return bool(getattr(client, "subscription_conflict", False)) if client is not None else False
+
+    @property
+    def scanner_state(self) -> Any:
+        client = self._client
+        return getattr(client, "scanner_state", None) if client is not None else None
+
+    @property
+    def scanner_mode(self) -> Any:
+        client = self._client
+        return getattr(client, "scanner_mode", None) if client is not None else None
 
     @property
     def connected(self) -> bool:
@@ -496,13 +592,16 @@ class SharedProxyAdapter:
         if callable(fn):
             return int(fn(self.name))
         health = self._mgr.node_health(self.name)
-        free = int(health.get("ble_slots_free") or 0)
-        if free > 0:
-            return free
+        if isinstance(health, Mapping) and health.get("ble_slots_free") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                limit = int(health.get("ble_slots_limit") or 0)
+                free = int(health["ble_slots_free"])
+                if free > 0 or limit > 0:
+                    return max(0, free)
         client = self._client
         if client is not None and hasattr(client, "connections_free"):
-            return int(client.connections_free or 0)
-        flags = int(health.get("bluetooth_proxy_feature_flags") or 0)
+            return max(0, int(client.connections_free or 0))
+        flags = int(health.get("bluetooth_proxy_feature_flags") or 0) if isinstance(health, Mapping) else 0
         return 1 if (flags & 0x02) and int(health.get("ble_slots_limit") or 0) == 0 else 0
 
     @property
@@ -884,7 +983,14 @@ class EspHomeProxyPool:
     def is_excluded_source(self, source_node: str | None) -> bool:
         """Return True for non-ESPHome proxy sources (e.g. local radio or SSH router taps)."""
         s = str(source_node or "").strip()
-        return not s or s == "local" or s.startswith("router_ble:") or s in self._excluded_sources
+        sl = s.lower()
+        return (
+            not s
+            or sl == "local"
+            or sl == "core bluetooth"
+            or s.startswith("router_ble:")
+            or s in self._excluded_sources
+        )
 
     def set_excluded_sources(self, sources: Iterable[str] | None) -> None:
         """Exclude non-ESPHome BLE source IDs (e.g. router SSH proxies) and purge stale caches."""
@@ -1603,6 +1709,7 @@ class EspHomeProxyPool:
             "room": cfg.room if cfg is not None else (str(getattr(client, "room", "") or "") if client is not None else ""),
             "connected": bool(getattr(client, "connected", False)),
             "connections_free": int(getattr(client, "connections_free", 0) or 0) if client is not None else 0,
+            "connections_limit": int(getattr(client, "connections_limit", 0) or 0) if client is not None else 0,
             "supports_adv_tx": bool(getattr(client, "supports_adv_tx", False)) if client is not None else False,
             "breaker": br.state.value if br is not None else BreakerState.CLOSED.value,
             "rtt_ms": round(float(rtt), 1) if isinstance(rtt, (int, float)) else None,
@@ -1892,6 +1999,9 @@ class EspHomeProxyPool:
         gen = self._proxy_gens.pop(node_id, None)
         adapter = self._clients.pop(node_id, None)
         if isinstance(adapter, SharedProxyAdapter):
+            snap_rtt = _finite_float(adapter.rtt_ms)
+            if snap_rtt is not None:
+                self._health_seeds.setdefault(node_id, {})["rtt_ms"] = round(max(1.0, min(2000.0, snap_rtt)), 2)
             adapter.close_sync()
         lk = self._proxy_tx_locks.get(node_id)
         if lk is not None and not lk.locked():
@@ -1899,6 +2009,30 @@ class EspHomeProxyPool:
         self._clear_session(proxy_key=node_id, notify=True, expected_gen=gen)
         self._refresh_proxy_aliases()
         self.elect_cluster_roles()
+
+    def coalesce_stagger_batch(
+        self,
+        items: Sequence[tuple[str, str, Any, str, str]],
+        *,
+        now_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Coalesce and stagger a burst of `(target_id, attr, val, lane, gw_key)` commands via Rust."""
+        stagger = getattr(self, "_stagger_q", None)
+        if stagger is None:
+            try:
+                from unihome.core.native import get_native_core
+
+                cls = getattr(get_native_core(), "BatchStaggerQueue", None)
+                if not callable(cls):
+                    return []
+                stagger = cls()
+                self._stagger_q = stagger
+            except Exception:
+                return []
+        ts = int(now_ms if now_ms is not None else time.time() * 1000)
+        for target_id, attr, value, lane, gw_key in items:
+            stagger.enqueue(str(target_id), str(attr), json.dumps(value), str(lane), str(gw_key), ts)
+        return json.loads(stagger.pop_ready_json(ts, len(items) + 16))
 
     def set_proxies(self, proxies: list[ProxyConfig]) -> None:
         """Configure standalone proxy endpoints (skips nodes already shared by ``EspHomeManager``)."""

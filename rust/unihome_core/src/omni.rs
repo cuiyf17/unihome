@@ -161,6 +161,32 @@ impl OmniSwitchboard {
         py.allow_threads(|| self.inner.remove_device(entity_id));
     }
 
+    #[pyo3(signature = (entity_id, did="", generation=0))]
+    pub fn is_command_valid(&self, py: Python<'_>, entity_id: &str, did: &str, generation: u64) -> bool {
+        py.allow_threads(|| self.inner.is_command_valid(entity_id, did, generation))
+    }
+
+    pub fn device_generation(&self, py: Python<'_>, entity_id: &str) -> u64 {
+        py.allow_threads(|| self.inner.device_generation(entity_id))
+    }
+
+    #[pyo3(signature = (command_id, outcome, reason=""))]
+    pub fn report_command_outcome(
+        &self,
+        py: Python<'_>,
+        command_id: u64,
+        outcome: &str,
+        reason: &str,
+    ) -> Vec<String> {
+        let notified = py.allow_threads(|| self.inner.report_command_outcome(command_id, outcome, reason));
+        notified.into_iter().map(|t| t.as_str().to_string()).collect()
+    }
+
+    pub fn enable_ecosystem_queue(&self, py: Python<'_>, target: &str, enabled: bool) {
+        let tag = OriginTag::parse(target);
+        py.allow_threads(|| self.inner.enable_ecosystem_queue(tag, enabled));
+    }
+
     pub fn get_device_json(&self, py: Python<'_>, entity_id: &str) -> PyResult<Option<String>> {
         let snap = py.allow_threads(|| self.inner.get_device(entity_id));
         match snap {
@@ -218,6 +244,7 @@ impl OmniSwitchboard {
             dict_set!(py, d, "context_id", cmd.context_id);
             dict_set!(py, d, "fast_path", cmd.fast_path);
             dict_set!(py, d, "ts_ms", cmd.ts_ms);
+            dict_set!(py, d, "generation", cmd.generation);
             out.append(d)?;
         }
         Ok(out)
@@ -254,6 +281,16 @@ impl OmniSwitchboard {
         dict_set!(py, d, "ha_fanout", m.ha_fanout);
         dict_set!(py, d, "pending_driver_commands", m.pending_driver_commands);
         dict_set!(py, d, "graph_revision", m.graph_revision);
+        dict_set!(py, d, "pending_confirmations", m.pending_confirmations);
+        dict_set!(py, d, "commands_rejected_full", m.commands_rejected_full);
+        dict_set!(py, d, "commands_coalesced", m.commands_coalesced);
+        dict_set!(py, d, "stale_state_dropped", m.stale_state_dropped);
+        dict_set!(py, d, "stale_commands_dropped", m.stale_commands_dropped);
+        dict_set!(py, d, "command_timeouts", m.command_timeouts);
+        dict_set!(py, d, "command_failures", m.command_failures);
+        dict_set!(py, d, "oldest_command_wait_ms", m.oldest_command_wait_ms);
+        dict_set!(py, d, "poll_queue_overflows", m.poll_queue_overflows);
+        dict_set!(py, d, "broadcast_receivers", m.broadcast_receivers);
         dict_set!(py, d, "runtime_running", running);
         Ok(d)
     }
@@ -307,6 +344,24 @@ impl BatchStaggerQueue {
             serde_json::to_string(&items)
         });
         res.map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn peek_next_ready_ms(&self, py: Python<'_>) -> Option<u64> {
+        py.allow_threads(|| self.inner.peek_next_ready_ms())
+    }
+
+    pub fn remove_target(&self, py: Python<'_>, target_id: &str) -> usize {
+        py.allow_threads(|| self.inner.remove_target(target_id))
+    }
+
+    pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (pending, coalesced, rerouted, dropped) = py.allow_threads(|| self.inner.stats());
+        let d = PyDict::new_bound(py);
+        dict_set!(py, d, "pending", pending);
+        dict_set!(py, d, "coalesced", coalesced);
+        dict_set!(py, d, "rerouted", rerouted);
+        dict_set!(py, d, "dropped", dropped);
+        Ok(d)
     }
 
     pub fn __len__(&self, py: Python<'_>) -> usize {

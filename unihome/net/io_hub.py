@@ -304,6 +304,68 @@ class AsyncIoHub:
             self._native.close_hci_tap(tid)
         self.refresh_tracked_macs()
 
+    def open_hci_tap_tcp(
+        self,
+        host: str,
+        port: int,
+        auth_token: str | None = None,
+        heartbeat_timeout_ms: int = 90_000,
+        *,
+        on_adv: Callable[[tuple[Any, ...]], Any],
+        on_hb: Callable[[], Any] | None = None,
+        on_closed: Callable[[str], Any],
+        tracked_provider: TrackedProvider | None = None,
+    ) -> int:
+        if self._closed:
+            raise RuntimeError("io_hub closed")
+        native_open = getattr(self._native, "open_hci_tap_tcp", None)
+        if not callable(native_open):
+            raise NotImplementedError("open_hci_tap_tcp unavailable in native library")
+        tap_id = self._alloc_id()
+        tok = auth_token.strip() if isinstance(auth_token, str) and auth_token.strip() else None
+        hb_ms = int(heartbeat_timeout_ms)
+        if hb_ms < 0:
+            raise ValueError(f"invalid heartbeat_timeout_ms {hb_ms}")
+        self._taps[tap_id] = _TapEntry(on_adv=on_adv, on_hb=on_hb, on_closed=on_closed)
+        if tracked_provider is not None:
+            self._tracked_providers[("tap", tap_id)] = tracked_provider
+        self.refresh_tracked_macs()
+        try:
+            native_open(tap_id, str(host), int(port), tok, hb_ms)
+        except BaseException:
+            self._taps.pop(tap_id, None)
+            self._tracked_providers.pop(("tap", tap_id), None)
+            self.refresh_tracked_macs()
+            raise
+        return tap_id
+
+    def send_hci_tap(self, tap_id: int, data: bytes) -> None:
+        if self._closed:
+            raise RuntimeError("io_hub closed")
+        send_fn = getattr(self._native, "send_hci_tap", None)
+        if callable(send_fn):
+            send_fn(int(tap_id), data)
+
+    def esphome_rtt_ms(self, conn_id: int) -> float | None:
+        if self._closed:
+            return None
+        fn = getattr(self._native, "esphome_rtt_ms", None)
+        return fn(int(conn_id)) if callable(fn) else None
+
+    def rssi_snapshot(self, max_age_ms: int = 180_000) -> list[tuple[Any, ...]]:
+        if self._closed:
+            return []
+        fn = getattr(self._native, "rssi_snapshot", None)
+        return list(fn(int(max_age_ms))) if callable(fn) else []
+
+    def ingest_external_ble(self, source_id: int, mac_u64: int, rssi: int, raw_ad: bytes) -> bool:
+        if self._closed:
+            return False
+        fn = getattr(self._native, "ingest_external_ble", None)
+        if not callable(fn):
+            return False
+        return bool(fn(int(source_id), int(mac_u64), int(rssi), raw_ad))
+
     def refresh_tracked_macs(self) -> None:
         if self._closed:
             return

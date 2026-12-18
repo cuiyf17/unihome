@@ -463,3 +463,85 @@ async def test_smartcore_tracked_filter_dedup_and_jsonwire_utf8(harness, tmp_pat
     assert push_calls == [("ha", "cover.tracked_one")]
 
     await rt.smartcore.async_stop()
+
+
+async def test_codex_switchboard_lifecycle_timeout_echo_and_stagger_regressions(hass) -> None:
+    """Regression suite covering Switchboard deletion, timeout revert, echo mismatch, timestamps, backpressure & stagger."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from custom_components.unihome.bridges.omni_bridge import SmartCoreOmniManager
+    from unihome.core.native import get_native_core
+
+    nat = get_native_core()
+    sb = nat.OmniSwitchboard(500)
+    try:
+        # 1. Opposite physical confirmation notifies HAP & clears echo suppression for Matter retry
+        sb.update_state_json(json.dumps({"entity_id": "light.r", "did": "did_r", "state": "off", "updated_at_ms": 500}), "driver")
+        r_hap = json.loads(sb.dispatch_command_json(json.dumps({"entity_id": "light.r", "service": "turn_on", "origin": "hap"})))
+        assert r_hap["dispatched"] is True
+        notified = sb.update_state_json(json.dumps({"entity_id": "light.r", "did": "did_r", "state": "off", "updated_at_ms": 501}), "driver")
+        assert "hap" in notified
+        r_mat = json.loads(sb.dispatch_command_json(json.dumps({"entity_id": "light.r", "service": "turn_on", "origin": "matter"})))
+        assert r_mat["dispatched"] is True and r_mat["suppressed_echo"] is False
+
+        # 2. Stale same-origin timestamp cannot overwrite newer state; same-ms & cross-origin pass
+        sb.update_state_json(json.dumps({"entity_id": "light.r", "did": "did_r", "state": "off", "updated_at_ms": 501}), "driver")
+        sb.update_state_json(json.dumps({"entity_id": "light.r", "did": "did_r", "state": "on", "updated_at_ms": 500}), "driver")
+        assert json.loads(sb.get_device_json("light.r"))["state"] == "off"
+        assert sb.metrics()["stale_state_dropped"] >= 1
+
+        # 3. Removed device purges outbound commands and blocks in-batch execution via is_command_valid
+        hub = SimpleNamespace(
+            set_props=AsyncMock(side_effect=TimeoutError("timeout")),
+            get_props=AsyncMock(return_value={}),
+        )
+        desc = SimpleNamespace(key="lamp", props={"on": SimpleNamespace(siid=2, piid=1)}, options={})
+        ent = SimpleNamespace(did="did_f", entity_id="light.f", desc=desc)
+        mgr = SmartCoreOmniManager(hass, SimpleNamespace(hub=hub, manager=SimpleNamespace(objects={"l": ent})))
+        mgr._switchboard = sb
+        sb.update_state_json(json.dumps({"entity_id": "light.f", "did": "did_f", "state": "off", "updated_at_ms": 100}), "driver")
+        sb.dispatch_command_json(json.dumps({"entity_id": "light.f", "service": "turn_on", "origin": "hap"}))
+        await mgr._drain_once()
+        await asyncio.sleep(0)
+        assert hub.set_props.await_count == 1
+        assert json.loads(sb.get_device_json("light.f"))["state"] == "off"
+        assert sb.metrics()["pending_confirmations"] >= 1
+        assert sb.metrics()["command_timeouts"] >= 1
+        assert hub.get_props.await_count >= 1
+
+        sb.dispatch_command_json(json.dumps({"entity_id": "light.f", "service": "turn_off", "origin": "hap"}))
+        sb.remove_device("light.f")
+        await mgr._drain_once()
+        assert hub.set_props.await_count == 1
+
+        # 4. Full command queue rejects 4097th command without dropping first command
+        sb_full = nat.OmniSwitchboard(500)
+        try:
+            sb_full.update_state_json(json.dumps({"entity_id": "light.first", "did": "d0", "state": "on"}), "driver")
+            r0 = json.loads(sb_full.dispatch_command_json(json.dumps({"entity_id": "light.first", "service": "turn_off", "origin": "hap"})))
+            assert r0["dispatched"] is True
+            for i in range(1, 4096):
+                eid = f"light.q_{i}"
+                sb_full.update_state_json(json.dumps({"entity_id": eid, "did": f"d{i}", "state": "off"}), "driver")
+                assert json.loads(sb_full.dispatch_command_json(json.dumps({"entity_id": eid, "service": "turn_on", "origin": "hap"})))["dispatched"] is True
+            sb_full.update_state_json(json.dumps({"entity_id": "light.ov", "did": "dov", "state": "off"}), "driver")
+            rov = json.loads(sb_full.dispatch_command_json(json.dumps({"entity_id": "light.ov", "service": "turn_on", "origin": "matter"})))
+            assert rov["dispatched"] is False and rov["queue_full"] is True and rov["status"] == "busy"
+            drained = sb_full.drain_driver_commands_py(4100)
+            assert len(drained) == 4096 and drained[0]["id"] == r0["command_id"] and drained[0]["service"] == "turn_off"
+        finally:
+            sb_full.shutdown()
+
+        # 5. BatchStaggerQueue route change updates lane, gateway_key, ready_at_ms & supports remove_target
+        stagger = nat.BatchStaggerQueue()
+        stagger.enqueue("target_1", "brightness", "1", "ble_mesh", "A", 100)
+        stagger.enqueue("target_1", "brightness", "2", "lan", "B", 101)
+        ready = json.loads(stagger.pop_ready_json(101, 10))
+        assert len(ready) == 1 and ready[0]["lane"] == "lan" and ready[0]["gateway_key"] == "B" and ready[0]["ready_at_ms"] == 101
+        stagger.enqueue("target_2", "on", "true", "ble_mesh", "A", 200)
+        assert stagger.remove_target("target_2") == 1
+        assert len(stagger) == 0
+    finally:
+        sb.shutdown()

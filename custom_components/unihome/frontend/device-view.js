@@ -3424,11 +3424,13 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     }
     if (!activeBody) activeBody = `<div class="empty" style="padding:32px 16px">${icon("tune", 36)}<p>${esc(s.no_controls)}</p></div>`;
   } else if (activeTab === "settings") {
+    const isLightGroup = dev.protocol === "light_group" || (Array.isArray(dev.light_group_entities) && dev.light_group_entities.length > 0);
+    const lgMembersHtml = isLightGroup ? renderLightGroupMembersControl(dev, panel, esc, icon, isZh, "settings") : "";
     const { main: featMain, sched: featSched, dis: featDisabled } = splitEnts(featEnts);
     const featBody = featMain.length
       ? `<div class="ios-row hint"><small class="muted">${esc(s.cfg_hint)}</small></div>${featMain.map(ctlRow).join("")}`
-      : (!featSched.length && !featDisabled.length && !dispCount ? `<div class="ios-row"><span class="muted" style="font-size:13px">${esc(s.cfg_empty)}</span><div class="acts" style="margin-top:4px">${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}${devSetTabCount ? ` (${devSetTabCount})` : ""}`, { cls: "btn sm pri", attrs: 'data-tab="link"' })}${hasControls ? db("tab", `${icon("tune", 14)}${esc(s.tab_control)}`, { attrs: 'data-tab="control"' }) : ""}</div></div>` : "");
-    activeBody = `${featBody ? iosGroup(icon("tune", 15), esc(s.cfg_title), featBody) : ""}${schedFold(featSched, "cfg_sched_open")}${disabledFold(featDisabled, "tune", ctlRow, "cfg_dis_open", s.hidden_feat_disabled)}${renderDispBlock(dev, s, esc, icon, isZh, panel)}`;
+      : (!featSched.length && !featDisabled.length && !dispCount && !lgMembersHtml ? `<div class="ios-row"><span class="muted" style="font-size:13px">${esc(s.cfg_empty)}</span><div class="acts" style="margin-top:4px">${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}${devSetTabCount ? ` (${devSetTabCount})` : ""}`, { cls: "btn sm pri", attrs: 'data-tab="link"' })}${hasControls ? db("tab", `${icon("tune", 14)}${esc(s.tab_control)}`, { attrs: 'data-tab="control"' }) : ""}</div></div>` : "");
+    activeBody = `${lgMembersHtml}${featBody ? iosGroup(icon("tune", 15), esc(s.cfg_title), featBody) : ""}${schedFold(featSched, "cfg_sched_open")}${disabledFold(featDisabled, "tune", ctlRow, "cfg_dis_open", s.hidden_feat_disabled)}${renderDispBlock(dev, s, esc, icon, isZh, panel)}`;
   } else if (activeTab === "sensors") {
     const sensActive = sensEnts.filter((e) => !e.disabled), sensDisabled = sensEnts.filter((e) => e.disabled);
     const diagActive = diagEnts.filter((e) => !e.disabled), diagDisabled = diagEnts.filter((e) => e.disabled);
@@ -3808,8 +3810,9 @@ function collectLightGroupCandidates(panel, isZh = true) {
   return out;
 }
 
-function renderLightGroupMembersControl(dev, panel, esc, icon, isZh) {
+function renderLightGroupMembersControl(dev, panel, esc, icon, isZh, mode = "control") {
   const s = loc(isZh ? "zh" : "en");
+  const isSettings = mode === "settings";
   const eids = Array.isArray(dev.light_group_entities) && dev.light_group_entities.length
     ? dev.light_group_entities
     : (dev.entities?.[0]?.attributes?.entity_id || []);
@@ -3837,15 +3840,21 @@ function renderLightGroupMembersControl(dev, panel, esc, icon, isZh) {
       <div class="ios-info"><b>${esc(label)}</b><small>${subParts.join(" · ")}</small></div>
       <div class="lg-mem-acts">
         <span class="pill ${unavail ? "err" : (isOn ? "ok" : "")}">${esc(unavail ? (isZh ? "离线" : "Unavailable") : (isOn ? `${isZh ? "已开启" : "On"}${br}` : (isZh ? "已关闭" : "Off")))}</span>
-        <button type="button" class="btn sm lg-set-btn" data-a="lazy" data-mod="device" data-fn="lg_member_settings" data-eid="${esc(eid || rawEid)}" title="${esc(ref ? s.lg_member_set_tip : s.lg_member_missing)}" aria-label="${esc(setAria)}">${icon("cog-outline", 14)}<span>${esc(s.lg_member_set)}</span></button>
+        <button type="button" class="btn sm${isSettings ? " pri" : ""} lg-set-btn" data-a="lazy" data-mod="device" data-fn="lg_member_settings" data-eid="${esc(eid || rawEid)}" title="${esc(ref ? s.lg_member_set_tip : s.lg_member_missing)}" aria-label="${esc(setAria)}">${icon("cog-outline", 14)}<span>${esc(s.lg_member_set)}</span></button>
         <button type="button" class="btn sm ${isOn ? "" : "pri"}" ${unavail ? "disabled" : ""} data-a="svc" data-domain="${dom}" data-svc="${isOn ? "turn_off" : "turn_on"}" data-eid="${esc(eid || rawEid)}">${esc(isOn ? (isZh ? "关闭" : "Off") : (isZh ? "开启" : "On"))}</button>
       </div>
     </div></div>`;
   }).join("");
+  const hintRow = isSettings
+    ? `<div class="ios-row hint"><small class="muted">${esc(isZh ? "点击成员右侧「设置」将进入该灯具的功能设置页，顶部提供一键返回当前灯组按钮。" : "Click Settings on a member to open its device settings with a 1-click return button at the top.")}</small></div>`
+    : "";
+  const heading = isSettings
+    ? (isZh ? "成员灯具功能设置" : "Member Light Settings")
+    : (isZh ? "组内成员灯具快捷控制" : "Member Lights");
   return iosGroup(
     icon("lightbulb", 15),
-    `${isZh ? "组内成员灯具快捷控制" : "Member Lights"} (${eids.length})`,
-    rows,
+    `${heading} (${eids.length})`,
+    `${hintRow}${rows}`,
     `<span style="flex:1"></span><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="tab" data-tab="link">${icon("tune", 14)}${esc(isZh ? "管理成员" : "Edit Members")}</button>`,
   );
 }
@@ -4751,6 +4760,8 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       const retLabel = fromCfg
         ? String(draft.lg_name || "").trim()
         : String(curDev?.name || draft.lg_name || curDid).trim();
+      const b = panel._dlg?.querySelector?.(".dlg-body, .dlg-b");
+      const ts = panel._dlg?.querySelector?.(".dev-tabs");
       const retCtx = (fromCfg || curDid)
         ? {
             devDid: fromCfg ? "" : curDid,
@@ -4758,6 +4769,8 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
             devCfg: fromCfg ? 1 : 0,
             label: retLabel,
             memberEid: eid,
+            scrollTop: b ? Number(b.scrollTop) || 0 : 0,
+            tabsScrollLeft: ts ? Number(ts.scrollLeft) || 0 : 0,
             draft: _cloneLgDraft(draft),
           }
         : null;
@@ -4767,9 +4780,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       panel._s.devCfg = 0;
       panel._s.devDid = targetDid;
       panel._s.devTab = "settings";
-      const b = panel._dlg?.querySelector?.(".dlg-body");
       if (b) b.scrollTop = 0;
-      const ts = panel._dlg?.querySelector?.(".dev-tabs");
       if (ts) ts.scrollLeft = 0;
       return renderDlg();
     }
@@ -4790,11 +4801,16 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       panel._s.devCfg = ret.devCfg ? 1 : 0;
       panel._s.devDid = ret.devCfg ? "" : String(ret.devDid || "");
       panel._s.devTab = ret.devCfg ? "" : String(ret.devTab || "control");
-      const b = panel._dlg?.querySelector?.(".dlg-body");
-      if (b) b.scrollTop = 0;
-      const ts = panel._dlg?.querySelector?.(".dev-tabs");
-      if (ts) ts.scrollLeft = 0;
-      return renderDlg();
+      const restoreScroll = () => {
+        const nb = panel._dlg?.querySelector?.(".dlg-body, .dlg-b");
+        if (nb) nb.scrollTop = Number(ret.scrollTop) || 0;
+        const nt = panel._dlg?.querySelector?.(".dev-tabs");
+        if (nt) nt.scrollLeft = Number(ret.tabsScrollLeft) || 0;
+      };
+      const res = panel._renderDlg ? panel._renderDlg(1) : renderDlg();
+      restoreScroll();
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restoreScroll);
+      return res;
     }
     case "lg_toggle_ent": {
       const eid = String(ds.eid || "").trim().toLowerCase();

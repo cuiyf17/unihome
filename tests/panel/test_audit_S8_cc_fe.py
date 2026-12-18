@@ -27,8 +27,11 @@ def _run_node(script: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_panel_static_allowlist_excludes_demo_html(monkeypatch) -> None:
-    """[4] StaticPathConfig serves only allowlisted _ASSET_FILES, never demo.html."""
+async def test_panel_static_allowlist_excludes_demo_html(monkeypatch, tmp_path) -> None:
+    """[4] StaticPathConfig and live fallback view serve only allowlisted _ASSET_FILES with no-store."""
+    import json
+    from aiohttp import web
+
     class _FakeHass:
         def __init__(self) -> None:
             self.data: dict = {}
@@ -38,14 +41,54 @@ async def test_panel_static_allowlist_excludes_demo_html(monkeypatch) -> None:
     monkeypatch.setattr(panel_mod, "_VERSION", None)
     await panel_mod.async_register_panel(hass)
 
-    assert len(hass.http.static) == 2
-    for cfg in hass.http.static:
-        served = Path(cfg.path)
-        assert served != FE
-        names = {p.name for p in served.iterdir()}
-        assert "demo.html" not in names
-        assert names <= set(panel_mod._ASSET_FILES)
-        assert "unihome-panel.js" in names
+    assert len(hass.http.static) == 1
+    cfg = hass.http.static[0]
+    served = Path(cfg.path)
+    assert served != FE
+    names = {p.name for p in served.iterdir()}
+    assert "demo.html" not in names
+    assert names <= set(panel_mod._ASSET_FILES)
+    assert "unihome-panel.js" in names
+    assert (served / "view-utils.js").stat().st_mtime > 1_700_000_000
+
+    views = {v.url: v for v in hass.http.views}
+    assert set(views) == {"/unihome_static/version.json", "/unihome_static/{filename}"}
+
+    class _Req:
+        app: dict = {}
+
+    ver_view = views["/unihome_static/version.json"]
+    resp = await ver_view.get(_Req())
+    assert resp.status == 200
+    assert json.loads(resp.text)["version"] == hass.data[panel_mod.DOMAIN]["panel_ver"]
+    assert "no-store" in resp.headers.get("Cache-Control", "")
+    assert resp.headers.get("CDN-Cache-Control") == "no-store"
+    hresp = await ver_view.head(_Req())
+    assert hresp.status == 200
+    assert int(hresp.headers["Content-Length"]) == len(resp.text.encode("utf-8"))
+
+    # Tracks live panel_ver updates
+    hass.data[panel_mod.DOMAIN]["panel_ver"] = "0.6.11-testver1"
+    resp2 = await ver_view.get(_Req())
+    assert json.loads(resp2.text)["version"] == "0.6.11-testver1"
+
+    live_view = views["/unihome_static/{filename}"]
+    js_resp = await live_view.get(_Req(), "view-utils.js")
+    assert "no-store" in js_resp.headers.get("Cache-Control", "")
+    assert js_resp.headers.get("CDN-Cache-Control") == "no-store"
+    assert js_resp.content_type == "text/javascript"
+    js_head = await live_view.head(_Req(), "view-utils.js")
+    assert js_head.status == 200
+    assert "no-store" in js_head.headers.get("Cache-Control", "")
+
+    for forbidden in ("demo.html", "../panel.py", "missing.js"):
+        with pytest.raises(web.HTTPNotFound):
+            await live_view.get(_Req(), forbidden)
+
+    # _sync_asset_dir writes fresh bytes so copied files do not inherit old zip timestamps
+    dst = tmp_path / "sync"
+    panel_mod._sync_asset_dir(dst)
+    assert (dst / "view-utils.js").stat().st_mtime > 1_700_000_000
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
@@ -402,5 +445,239 @@ const impHtml = rootMod.renderImport({
 assert.ok(impHtml.includes("LightA"));
 assert.ok(!impHtml.includes("LightB"));
 assert.ok(impHtml.includes("SwitchOld"));
+
+// Panel lazy-module skew recovery & page-level error UI
+const origFetch = globalThis.fetch;
+const origSessionStorage = globalThis.sessionStorage;
+const origLocation = globalThis.location;
+try {
+  const skewPanel = new UniHomePanel();
+  assert.equal(skewPanel._panelVerFromUrl("https://ha.local/unihome_static/0.6.9-abc123/unihome-panel.js?x=1"), "0.6.9-abc123");
+  assert.equal(skewPanel._panelVerFromUrl("/unihome_static/../bad/unihome-panel.js"), "");
+
+  globalThis.fetch = async (url) => ({
+    ok: String(url).includes("/unihome_static/version.json"),
+    json: async () => ({ version: "0.6.10-429f1bbb" }),
+  });
+  assert.equal(await skewPanel._latestPanelVer(), "0.6.10-429f1bbb");
+
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ version: "../bad" }) });
+  skewPanel._hass = { panels: { unihome: { config: { _panel_custom: { module_url: "/unihome_static/0.6.10-fallback1/unihome-panel.js" } } } } };
+  assert.equal(await skewPanel._latestPanelVer(), "0.6.10-fallback1");
+
+  const store = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  let reloads = 0;
+  globalThis.location = { reload: () => { reloads++; } };
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ version: "0.6.10-new99999" }) });
+  skewPanel._panelUrl = () => "http://ha/unihome_static/0.6.9-old11111/unihome-panel.js";
+  const imported = [];
+  skewPanel._imp = async (spec) => {
+    imported.push(spec);
+    if (String(spec).startsWith("./")) throw new Error("404");
+    return { render: () => "ok" };
+  };
+  const pending = skewPanel._lazyMod("migration");
+  const raced = await Promise.race([pending.then(() => "resolved"), new Promise((r) => setTimeout(() => r("pending"), 25))]);
+  assert.equal(raced, "pending");
+  assert.equal(reloads, 1);
+  assert.equal(store.get("uh_panel_reload_ver"), "0.6.10-new99999");
+
+  // Second attempt with same target version in sessionStorage does NOT reload loop; imports version-pinned URL
+  skewPanel._mods = {};
+  const loadedMod = await skewPanel._lazyMod("migration");
+  assert.equal(reloads, 1);
+  assert.equal(loadedMod.render(), "ok");
+  assert.ok(imported.includes("/unihome_static/0.6.10-new99999/migration-view.js"));
+
+  // _lp error sets s.pgErr and _paint renders retry/refresh banner instead of stuck spinner
+  const errPanel = new UniHomePanel();
+  errPanel._hass = { language: "zh", states: {} };
+  errPanel._s.status = { ok: true };
+  errPanel._s.page = "migrate";
+  errPanel._lazyMod = async () => { throw new Error("module export missing"); };
+  errPanel._ws = async () => ({});
+  errPanel._render = () => {};
+  await errPanel._lp("migrate");
+  assert.equal(errPanel._s.pgErr?.pg, "migrate");
+  assert.ok(errPanel._s.pgErr?.msg.includes("module export missing"));
+  errPanel.isConnected = true;
+  let renderedHtml = "";
+  errPanel.shadowRoot = {
+    innerHTML: "",
+    querySelector: () => null,
+    activeElement: null,
+  };
+  Object.defineProperty(errPanel.shadowRoot, "innerHTML", {
+    get: () => renderedHtml,
+    set: (v) => { renderedHtml = String(v); },
+  });
+  errPanel._paint();
+  assert.ok(renderedHtml.includes('data-a="retry_pg"'));
+  assert.ok(renderedHtml.includes('data-a="hard_reload"'));
+  assert.ok(!renderedHtml.includes('class="empty sm"><svg class="spin"'));
+} finally {
+  globalThis.fetch = origFetch;
+  globalThis.sessionStorage = origSessionStorage;
+  globalThis.location = origLocation;
+}
+"""
+    _run_node(script)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_mobile_polish_and_light_group_settings_regressions() -> None:
+    """Regressions for demo light_group, settings-tab members + scroll restore, smartcore wrap, mob_flt/_scrollNavActive, and proxy slots limit."""
+    demo_html = (FE / "demo.html").read_text(encoding="utf-8")
+    assert re.search(
+        r'D\("group\.uh_living"[\s\S]*?light_group:\s*true[\s\S]*?light_group_entities:\s*\["light\.demo_2"\]',
+        demo_html,
+    )
+    assert 'light_group_entities: ["light.demo_1"]' not in demo_html
+    assert "light_group: !!more.light_group" in demo_html
+    assert "parent_did: more.parent_did || null" in demo_html
+
+    sc_js = (FE / "smartcore-view.js").read_text(encoding="utf-8")
+    assert "@container(max-width:420px){.sc-tablist{flex-wrap:wrap}" in sc_js
+
+    panel_js = (FE / "unihome-panel.js").read_text(encoding="utf-8")
+    assert "_scrollNavActive()" in panel_js
+    assert 'data-a="mob_flt"' in panel_js
+    assert ".mob-flt-btn{display:none}" in panel_js
+
+    eco_js = (FE / "ecosystems-view.js").read_text(encoding="utf-8")
+    assert "const limitSlots = p.connections_limit ?? p.slots_limit;" in eco_js
+
+    script = r"""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const fe = process.argv[1];
+const panelMod = await import(pathToFileURL(`${fe}/unihome-panel.js`));
+const devMod = await import(pathToFileURL(`${fe}/device-view.js`));
+const ecoMod = await import(pathToFileURL(`${fe}/ecosystems-view.js`));
+const { UniHomePanel } = panelMod;
+
+// (b) device-view.js renders lg_member_settings in settings tab instead of cfg_empty, and saves/restores scrollTop & tabsScrollLeft
+const p = new UniHomePanel();
+p._hass = {
+  language: "zh",
+  states: {
+    "light.lg1": { state: "on", attributes: { brightness: 200 } },
+    "light.mem1": { state: "on", attributes: { brightness: 160 } },
+  },
+};
+const lgDev = {
+  did: "group.uh_living",
+  name: "客厅主灯组",
+  model: "unihome.light_group",
+  room: "客厅",
+  protocol: "light_group",
+  online: true,
+  path: "xiaomihub",
+  light_group: true,
+  light_group_entities: ["light.mem1"],
+  entities: [{ entity_id: "light.lg1", platform: "light", key: "light", primary: true }],
+};
+const memDev = {
+  did: "100001",
+  name: "客厅吸顶灯",
+  model: "yeelink.light.ceiling22",
+  room: "客厅",
+  protocol: "wifi",
+  online: true,
+  path: "xiaomihub",
+  entities: [{ entity_id: "light.mem1", platform: "light", key: "light", primary: true }],
+};
+p._setDevices({ devices: [lgDev, memDev], rooms: ["客厅"] });
+p._s.devDid = lgDev.did;
+p._s.devTab = "settings";
+p._s.lazyDraft = { device: {} };
+
+const setHtmlZh = devMod.renderDeviceDialog({
+  dev: lgDev,
+  panel: p,
+  esc: panelMod.esc,
+  icon: panelMod.icon,
+  sparkline: panelMod.sparkline,
+  localityOf: panelMod.localityOf,
+  deviceType: panelMod.deviceType,
+  deviceIcon: panelMod.deviceIcon,
+  KIND_ICONS: panelMod.KIND_ICONS,
+  lang: "zh",
+  tab: "settings",
+  draft: p._s.lazyDraft.device,
+  busy: new Set(),
+});
+assert.ok(setHtmlZh.includes("成员灯具功能设置"));
+assert.ok(setHtmlZh.includes('class="btn sm pri lg-set-btn"'));
+assert.ok(setHtmlZh.includes('data-fn="lg_member_settings"'));
+assert.ok(!setHtmlZh.includes("该设备暂无可调节的功能设置项"));
+
+const fakeBody = { scrollTop: 142 };
+const fakeTabs = { scrollLeft: 88 };
+p._dlg = {
+  querySelector: (sel) => (sel.includes(".dlg-body") ? fakeBody : sel.includes(".dev-tabs") ? fakeTabs : null),
+};
+p._renderDlg = () => {};
+await devMod.handleAction({ fn: "lg_member_settings", ds: { eid: "light.mem1" }, panel: p });
+assert.equal(p._s.devDid, "100001");
+assert.equal(p._s.devTab, "settings");
+assert.equal(p._s.lazyDraft.device.lg_return.scrollTop, 142);
+assert.equal(p._s.lazyDraft.device.lg_return.tabsScrollLeft, 88);
+assert.equal(fakeBody.scrollTop, 0);
+assert.equal(fakeTabs.scrollLeft, 0);
+
+await devMod.handleAction({ fn: "lg_return", ds: {}, panel: p });
+assert.equal(p._s.devDid, "group.uh_living");
+assert.equal(p._s.devTab, "settings");
+assert.equal(fakeBody.scrollTop, 142);
+assert.equal(fakeTabs.scrollLeft, 88);
+
+// (d) unihome-panel.js _scrollNavActive and mob_flt
+const navBtn = { offsetLeft: 320, offsetWidth: 80 };
+const fakeNav = {
+  scrollWidth: 600,
+  clientWidth: 360,
+  scrollLeft: 0,
+  querySelector: () => navBtn,
+};
+p._mount = { querySelectorAll: () => [fakeNav] };
+p._dlg = null;
+p._scrollNavActive();
+assert.ok(fakeNav.scrollLeft > 0, "_scrollNavActive should reveal off-screen active nav tab");
+
+p._s.home = "我的家";
+p._s.room = "客厅";
+p._s.cat = "light";
+const dtHtml = p._dt().h;
+assert.ok(dtHtml.includes('data-a="mob_flt"'));
+assert.ok(dtHtml.includes('<span class="num">3</span>'));
+await p._act("mob_flt", { dataset: {} });
+assert.equal(p._s.mFltOpen, true);
+await p._act("mob_flt", { dataset: {} });
+assert.equal(p._s.mFltOpen, false);
+
+// (e) ecosystems-view.js renders freeSlots/limitSlots with connections_limit
+const ecoHtml = ecoMod.renderEcosystems({
+  data: {
+    ecosystems: [],
+    mesh_pool: {
+      proxies: [
+        { proxy_id: "p1", name: "Proxy 1", host: "10.0.0.50", connected: true, connections_free: 1, connections_limit: 2 },
+        { proxy_id: "p2", name: "Proxy 2", host: "10.0.0.51", connected: true, connections_free: 2, slots_limit: 2 },
+      ],
+    },
+  },
+  busy: new Set(),
+  icon: () => "",
+  lang: "zh",
+  draft: {},
+  panel: { shadowRoot: { querySelector: () => null }, _s: {} },
+});
+assert.ok(ecoHtml.includes("空闲槽位") && ecoHtml.includes("1/2") && ecoHtml.includes("2/2"));
 """
     _run_node(script)

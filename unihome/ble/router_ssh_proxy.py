@@ -1791,6 +1791,15 @@ class RouterBleProxyClient:
             return False
         if not self.connected:
             return False
+        if self.active_mode == "lan_direct" and self._direct_writer is None and self._native_tap_id and self._io_hub is not None:
+            send_fn = getattr(self._io_hub, "send_hci_tap", None)
+            if callable(send_fn):
+                try:
+                    send_fn(self._native_tap_id, f"M {','.join(macs)}\n".encode("ascii"))
+                    self._last_pushed_macs = macs
+                    return True
+                except Exception:
+                    return False
         target = (
             self._direct_writer
             if self.active_mode == "lan_direct" and self._direct_writer is not None
@@ -2103,6 +2112,110 @@ class RouterBleProxyClient:
         reader: Any = None
         writer: Any = None
         try:
+            use_native_tcp = self._spawn_fn is None and sys.platform != "win32"
+            hub: Any = None
+            if use_native_tcp:
+                with contextlib.suppress(Exception):
+                    from unihome.net.io_hub import get_io_hub
+
+                    hub = get_io_hub()
+            if hub is not None and callable(getattr(hub, "open_hci_tap_tcp", None)):
+                async def _run_native_direct(token: str) -> None:
+                    nonlocal reached_connected
+                    closed_fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+                    def _on_native_adv(adv_tuple: tuple[Any, ...]) -> None:
+                        now = time.monotonic()
+                        mac, rssi, atype, name, svc, mfr, mesh_msgs, mesh_bcns = adv_tuple
+                        self.last_heartbeat_ts = now
+                        adv = Advertisement(
+                            mac=mac,
+                            rssi=rssi,
+                            address_type=atype,
+                            name=name,
+                            service_data=svc,
+                            manufacturer_data=mfr,
+                            mesh_messages=mesh_msgs,
+                            mesh_beacons=mesh_bcns,
+                            source_node=self.proxy_id,
+                            rx_mono=now,
+                        )
+                        self.adv_count += 1
+                        self.last_adv_ts = now
+                        self.last_rssi = rssi
+                        self._on_adv(adv, self.proxy_id)
+
+                    def _on_native_hb() -> None:
+                        nonlocal reached_connected
+                        self.last_heartbeat_ts = time.monotonic()
+                        if not reached_connected:
+                            reached_connected = True
+                            self.active_mode = "lan_direct"
+                            self.connected = True
+                            self._last_pushed_macs = ()
+                            self.last_error = ""
+                            self.push_tracked_macs()
+
+                    def _on_native_closed(reason: str) -> None:
+                        if not closed_fut.done():
+                            closed_fut.set_result(reason)
+
+                    tap_id = hub.open_hci_tap_tcp(
+                        cfg.host,
+                        cfg.lan_port,
+                        auth_token=token,
+                        heartbeat_timeout_ms=int(_HEARTBEAT_TIMEOUT_S * 1000),
+                        on_adv=_on_native_adv,
+                        on_hb=_on_native_hb,
+                        on_closed=_on_native_closed,
+                        tracked_provider=self._resolve_tracked_macs_or_none,
+                    )
+                    self._io_hub = hub
+                    self._native_tap_id = tap_id
+                    stop_task = asyncio.create_task(self._stop_ev.wait())
+                    try:
+                        await asyncio.wait(
+                            {closed_fut, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not stop_task.done():
+                            stop_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await stop_task
+                        hub.close_hci_tap(tap_id)
+                        self._native_tap_id = 0
+                        self._io_hub = None
+                    if closed_fut.done() and not self._stop_ev.is_set():
+                        reason = closed_fut.result() or "lan_direct stream EOF"
+                        if "timeout" in reason.lower():
+                            raise TimeoutError(reason)
+                        raise ConnectionError(self._err_tail.strip() or reason or "lan_direct stream EOF")
+
+                native_ok = True
+                try:
+                    if self._direct_token:
+                        try:
+                            await _run_native_direct(self._direct_token)
+                        except NotImplementedError:
+                            raise
+                        except Exception:
+                            if reached_connected:
+                                raise
+                    if not reached_connected and not self._stop_ev.is_set():
+                        if not self._direct_token:
+                            self._direct_token = secrets.token_hex(24)
+                        try:
+                            await self._ensure_direct_oneshot(self._direct_token)
+                            await _run_native_direct(self._direct_token)
+                        except Exception:
+                            self._direct_token = secrets.token_hex(24)
+                            raise
+                except NotImplementedError:
+                    native_ok = False
+                if native_ok:
+                    return
+
             if self._direct_token:
                 with contextlib.suppress(Exception):
                     reader, writer = await _try_connect(self._direct_token)

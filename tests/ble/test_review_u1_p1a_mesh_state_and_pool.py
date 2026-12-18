@@ -514,3 +514,60 @@ async def test_u1_p1a_combo_proxy_refresh_and_seq_write_failure_restart(tmp_path
     finally:
         old_release.set()
         await tr.stop()
+
+
+def test_shared_proxy_adapter_properties_zero_slots_and_io_hub_rssi_snapshot() -> None:
+    """Verify SharedProxyAdapter exposes limits/zero-slots cleanly and SmartCoreIoHub records RSSI pre-dedup."""
+    from types import SimpleNamespace
+    from unihome.core.native import get_native_core
+    from unihome.transports.esphome_mesh.pool import SharedProxyAdapter
+
+    client = SimpleNamespace(
+        device_info_obj=SimpleNamespace(name="p1"),
+        supports_active_ble=True,
+        connections_free=0,
+        connections_limit=3,
+        subscription_confirmed=True,
+        subscription_conflict=False,
+        scanner_state="running",
+        scanner_mode="passive",
+        host="192.168.1.50",
+        port=6053,
+        rtt_ms=12.4,
+    )
+    mgr = SimpleNamespace(
+        get_client=lambda _name: client,
+        ble_connections_free=lambda _name: 0,
+        node_health=lambda _name: {"ble_slots_free": 0, "ble_slots_limit": 3, "host": "192.168.1.50", "port": 6053},
+        ble_feature_flags=lambda _name: 0x02,
+        has_service=lambda _n, _s: True,
+        list_services=lambda _n: ["send_mesh_pdu"],
+    )
+    sa = SharedProxyAdapter(mgr, "p1", lambda *_a: None)
+    assert sa.connections_free == 0
+    assert sa.connections_limit == 3
+    assert sa.supports_active_ble is True
+    assert sa.supports_active_connections is True
+    assert sa.device_info_obj is client.device_info_obj
+    assert sa.subscription_confirmed is True
+    assert sa.scanner_state == "running"
+    assert sa.scanner_mode == "passive"
+    assert sa.host == "192.168.1.50" and sa.port == 6053
+    assert sa.rtt_ms == pytest.approx(12.4)
+
+    pool = EspHomeProxyPool(BleAdapter(EventBus()), MeshStateStore())
+    assert pool.is_excluded_source("Core Bluetooth") is True
+    staggered = pool.coalesce_stagger_batch([("d1", "b", 10, "ble", "g1"), ("d1", "b", 80, "ble", "g1")], now_ms=1000)
+    assert len(staggered) == 1 and staggered[0]["value"] == 80
+
+    hub = get_native_core().SmartCoreIoHub(None, 1500, 10)
+    try:
+        hub.set_allow_discovery_ads(True)
+        # MiBeacon 0xFE95 payload accepted once, duplicate external observation still updates RSSI
+        mibeacon = bytes([0x09, 0x16, 0x95, 0xFE, 0x50, 0x30, 0x01, 0x00, 0x00, 0x01])
+        assert hub.ingest_external_ble(1, 0x112233445566, -58, mibeacon) is True
+        assert hub.ingest_external_ble(1, 0x112233445566, -58, mibeacon) is False
+        snap = hub.rssi_snapshot(60_000)
+        assert any(mac == 0x112233445566 and -60.0 < rssi < -55.0 and count == 2 for mac, _sid, rssi, _age, count in snap)
+    finally:
+        hub.shutdown()

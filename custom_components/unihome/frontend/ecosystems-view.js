@@ -3023,6 +3023,7 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
     const isActive = !!(activeProxy && (activeProxy === pid || activeProxy === p.node_id || activeProxy === p.host));
     const isVoicePe = !!(p.assist_satellite || p.kind_hint === "esphome" || /voice|satellite|pe\b/i.test(`${label} ${pid}`));
     const freeSlots = p.connections_free ?? p.free_slots;
+    const limitSlots = p.connections_limit ?? p.slots_limit;
     const gattOk = isActive || (p.connected && (freeSlots == null || freeSlots > 0));
     const hasAdvTx = !!p.supports_adv_tx;
     const slotConflict = !!p.subscription_conflict;
@@ -3046,7 +3047,7 @@ function renderMeshPoolCard(data, d, busy, s, esc, icon) {
         ${hasAdvTx ? `<span class="pill ok">${esc(s.mp_bearer_adv)}</span>` : ""}
         ${slotConflict ? `<span class="pill warn">${esc(isZh ? "BLE 广告槽冲突" : "BLE adv slot conflict")}</span>` : ""}
         ${zeroFreeGatt ? `<span class="pill warn">${esc(isZh ? "无空闲 GATT 槽" : "0 free GATT slots")}</span>` : ""}
-        <small>${p.host ? `<code>${esc(p.host)}:${esc(p.port ?? 6053)}</code>` : `<code>${esc(pid)}</code>`}${rssi != null ? ` · ${esc(s.mp_rssi)} <span class="num">${esc(rssi)} dBm</span>` : ""}${freeSlots != null ? ` · ${esc(s.mp_slots)} <span class="num">${esc(freeSlots)}</span>` : ""}${p.ema_ack_ms != null ? ` · <span class="num">${esc(p.ema_ack_ms)} ms</span>` : ""}${p.assigned_devices > 0 ? ` · <span class="num">${esc(p.assigned_devices)} ${esc(s.devices)}</span>` : ""}</small>
+        <small>${p.host ? `<code>${esc(p.host)}:${esc(p.port ?? 6053)}</code>` : `<code>${esc(pid)}</code>`}${rssi != null ? ` · ${esc(s.mp_rssi)} <span class="num">${esc(rssi)} dBm</span>` : ""}${freeSlots != null ? ` · ${esc(s.mp_slots)} <span class="num">${esc(freeSlots)}${Number(limitSlots) > 0 ? `/${esc(limitSlots)}` : ""}</span>` : ""}${p.ema_ack_ms != null ? ` · <span class="num">${esc(p.ema_ack_ms)} ms</span>` : ""}${p.assigned_devices > 0 ? ` · <span class="num">${esc(p.assigned_devices)} ${esc(s.devices)}</span>` : ""}</small>
       </div>
       <div class="acts">
         ${!p.connected && !isActive ? eb("mp_enable", esc(s.mp_enable), { cls: "pri", ic: icon("lan-connect", 14), attrs: `data-pid="${esc(pid)}" data-host="${esc(p.host || "")}" data-port="${esc(p.port ?? 6053)}" data-name="${esc(label)}"`, dis: mpBusy }) : ""}

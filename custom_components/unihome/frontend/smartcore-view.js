@@ -54,6 +54,7 @@ dialog.sc-dlg::backdrop{background:rgba(0,0,0,.48)}
 dialog.sc-dlg h3{margin:0 0 8px;font-size:16px}
 dialog.sc-dlg .sc-dlg-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 @container(max-width:500px){.sc-field.span2{grid-column:auto}}
+@container(max-width:420px){.sc-tablist{flex-wrap:wrap}.sc-tab{padding:7px 10px;font-size:12.5px}}
 @media (forced-colors:active){
   .sc-tab[aria-selected="true"]{color:Highlight}
   .sc-tab[aria-selected="true"]::after{border-block-end-color:Highlight}

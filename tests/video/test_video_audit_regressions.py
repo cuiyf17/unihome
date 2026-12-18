@@ -626,12 +626,16 @@ def test_resolve_lock_camera_entity_explicit_and_same_room_priority(
         "dev_doorbell": SimpleNamespace(id="dev_doorbell", area_id="area_entry", model="loock.doorbell.v1"),
         "dev_living": SimpleNamespace(id="dev_living", area_id="area_living", model="loock.cateye.v2"),
     }
-    entities = {
+    class _FakeEntityMap(dict):
+        def get_entries_for_config_entry_id(self, _cid: str) -> list[Any]:
+            return []
+
+    entities = _FakeEntityMap({
         "camera.entry_generic": SimpleNamespace(entity_id="camera.entry_generic", device_id="dev_generic", area_id=None),
         "camera.entry_doorbell": SimpleNamespace(entity_id="camera.entry_doorbell", device_id="dev_doorbell", area_id=None),
         "camera.entry_maoyan": SimpleNamespace(entity_id="camera.entry_maoyan", device_id=None, area_id="area_entry"),
         "camera.living_cateye": SimpleNamespace(entity_id="camera.living_cateye", device_id="dev_living", area_id=None),
-    }
+    })
     states = [
         SimpleNamespace(entity_id="light.entry_bulb"),
         SimpleNamespace(entity_id="camera.living_cateye"),
@@ -641,7 +645,16 @@ def test_resolve_lock_camera_entity_explicit_and_same_room_priority(
 
     monkeypatch.setattr(ar, "async_get", lambda _h: SimpleNamespace(async_get_area=areas.get), raising=False)
     monkeypatch.setattr(dr, "async_get", lambda _h: SimpleNamespace(async_get=devices.get), raising=False)
-    monkeypatch.setattr(er, "async_get", lambda _h: SimpleNamespace(async_get=entities.get), raising=False)
+    monkeypatch.setattr(
+        er,
+        "async_get",
+        lambda _h: SimpleNamespace(
+            async_get=entities.get,
+            entities=entities,
+            get_entries_for_config_entry_id=lambda _cid: [],
+        ),
+        raising=False,
+    )
 
     hass = SimpleNamespace(
         data={},

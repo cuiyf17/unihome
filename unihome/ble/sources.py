@@ -369,6 +369,31 @@ class NativeMacosBleSource:
                 continue
 
             rssi_val = rssi if (isinstance(rssi, int) and not isinstance(rssi, bool) and rssi != 127) else -75
+            mac_int = (
+                mac_u64
+                if isinstance(mac_u64, int) and not isinstance(mac_u64, bool) and mac_u64 != 0
+                else 0
+            )
+            if mac_int:
+                with contextlib.suppress(Exception):
+                    from unihome.net.io_hub import get_io_hub
+
+                    hub = get_io_hub()
+                    if hub is not None and callable(getattr(hub, "ingest_external_ble", None)):
+                        parts = bytearray()
+                        for u16, raw_val in sdata.items():
+                            item = bytes((len(raw_val) + 3, 0x16, u16 & 0xFF, (u16 >> 8) & 0xFF)) + raw_val
+                            if len(item) <= 255:
+                                parts.extend(item)
+                        for cid, raw_val in mdata.items():
+                            item = bytes((len(raw_val) + 3, 0xFF, cid & 0xFF, (cid >> 8) & 0xFF)) + raw_val
+                            if len(item) <= 255:
+                                parts.extend(item)
+                        for bcn in beacons:
+                            if len(bcn) + 1 <= 255:
+                                parts.extend(bytes((len(bcn) + 1, 0x2B)) + bcn)
+                        if parts:
+                            hub.ingest_external_ble(1, mac_int, int(rssi_val), bytes(parts))
             adv = Advertisement(
                 mac=mac,
                 rssi=rssi_val,

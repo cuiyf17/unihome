@@ -903,12 +903,12 @@ class EspHomeManager:
         rt = self._nodes.get(node_id)
         if rt is None:
             return 0
-        if rt.ble_slots_free > 0:
-            return rt.ble_slots_free
+        if rt.ble_slots_free > 0 or rt.ble_slots_limit > 0:
+            return max(0, rt.ble_slots_free)
         client = rt.client if rt.connected else None
         if client is not None and hasattr(client, "connections_free"):
             with contextlib.suppress(TypeError, ValueError):
-                return int(client.connections_free or 0)
+                return max(0, int(client.connections_free or 0))
         flags = int(rt.device_info.get("bluetooth_proxy_feature_flags") or 0)
         return 1 if (flags & 0x02) and rt.ble_slots_limit == 0 else 0
 

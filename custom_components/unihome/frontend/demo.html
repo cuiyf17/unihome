@@ -77,6 +77,9 @@ const D = (did, name, model, room, protocol, path, p50, entities, more = {}) => 
   p50_ms: p50, p95_ms: p50 ? +(p50 * 1.9).toFixed(1) : null, circuit: more.circuit || "closed",
   fallbacks: more.fallbacks || [], paths: more.paths || (path ? paths([path, p50]) : []), entities, pinned: more.pinned || null,
   ip: more.ip || null, mac: more.mac || null, bindkey: more.bindkey, bindkey_source: more.bindkey_source,
+  light_group: !!more.light_group, light_group_sync_on_off: !!more.light_group_sync_on_off,
+  light_group_hide_members: !!more.light_group_hide_members,
+  light_group_entities: more.light_group_entities || [], parent_did: more.parent_did || null,
   badge: badge(path, more),
 });
 // what router.explain() would say (fake): locality + reason + order
@@ -90,7 +93,7 @@ function badge(path, more) {
 const DEVICES = [
   D("group.uh_living", "客厅主灯组", "unihome.light_group", "客厅", "light_group", "xiaomihub", 1.8, [
     ent("light", "客厅主灯组", "on", { brightness: 210, color_temp_kelvin: 4200, min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500, supported_color_modes: ["color_temp"] }),
-  ], { light_group: true, light_group_sync_on_off: true, light_group_hide_members: true, light_group_entities: ["light.demo_1"] }),
+  ], { light_group: true, light_group_sync_on_off: true, light_group_hide_members: true, light_group_entities: ["light.demo_2"] }),
   D("100001", "客厅吸顶灯", "yeelink.light.ceiling22", "客厅", "wifi", "xiaomihub", 1.8, [
     ent("light", "灯", "on", { brightness: 178, color_temp_kelvin: 4000, min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500, supported_color_modes: ["color_temp", "rgb"], rgb_color: [255, 214, 150], effect_list: ["明亮日光", "温馨暖光", "专注阅读", "柔和夜灯"], effect: "明亮日光" }),
     { ...ent("switch", "上电默认开关", "on", {}), entity_category: "config", siid: 3, piid: 1 },
