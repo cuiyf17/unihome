@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from homeassistant.components._base import Entity, IntFlag, StrEnum
+from homeassistant.exceptions import HomeAssistantError
 
 
 class MediaPlayerState(StrEnum):
@@ -56,3 +57,23 @@ class MediaPlayerEntity(Entity):
     @property
     def source_list(self) -> list[str] | None:
         return self._attr_source_list
+
+
+class BrowseError(HomeAssistantError):
+    pass
+
+
+class MediaClass(StrEnum):
+    DIRECTORY = "directory"
+    VIDEO = "video"
+    IMAGE = "image"
+    MUSIC = "music"
+    TRACK = "track"
+    URL = "url"
+
+
+class MediaType(StrEnum):
+    VIDEO = "video"
+    IMAGE = "image"
+    MUSIC = "music"
+    URL = "url"
