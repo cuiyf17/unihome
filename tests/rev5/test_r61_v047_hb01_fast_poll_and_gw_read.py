@@ -1,6 +1,7 @@
 """Regression tests for Hassbian #315 (hb01 gateway_root active read + 5s fast occupancy polling)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -477,3 +478,125 @@ async def test_poll_loop_uses_5s_fast_slices_and_reverts_when_pushed(monkeypatch
     assert len(slept) == 4
     assert all(s <= FAST_OCCUPANCY_POLL_S * 1.15 for s in slept[:3])
     assert slept[3] > 30.0
+
+
+@pytest.mark.asyncio
+async def test_esphome_mesh_is_push_only_read_and_hb01_stale_key_reconciliation(
+    hass,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passive/conflicted esphome_mesh yields to cloud for unpushed (2,1) and stale (>300s) keys."""
+    hb01_did = "1161972700"
+    sleepy_did = "1161972799"
+    bus = EventBus()
+    hb01 = DeviceInfo(did=hb01_did, model="linp.sensor_occupy.hb01", protocol="ble_mesh", online=True)
+    spec_mains = _make_occ_spec(with_battery=False)
+    mesh_store = MeshStateStore(
+        net_key=bytes(range(16)),
+        app_key=bytes(range(16, 32)),
+        devices={
+            hb01_did: MeshDeviceSpec(did=hb01_did, pri_address=0x0022, model="linp.sensor_occupy.hb01", category="sensor"),
+            sleepy_did: MeshDeviceSpec(did=sleepy_did, pri_address=0x0023, model="miaomiaoce.sensor_ht.t2", category="sensor"),
+        },
+    )
+    mesh_tr = EspHomeMeshTransport(bus, mesh_store, adapter=BleAdapter(bus))
+    mesh_tr.health.connected = True
+    cloud_tr = _DummyCloudHttp(val=1)
+    router = TransportRouter([mesh_tr, cloud_tr], bus)
+
+    try:
+        # 1. is_push_only_read matrix
+        assert mesh_tr.is_push_only_read(sleepy_did) is True
+        assert mesh_tr.is_push_only_read(hb01_did) is True  # passive pool (no adv_tx or gatt_proxy)
+
+        mesh_tr.pool._clients["px1"] = SimpleNamespace(
+            connected=True,
+            subscription_conflict=False,
+            supports_adv_tx=True,
+            supports_active_connections=False,
+            connections_free=0,
+            close=lambda: asyncio.sleep(0),
+        )
+        assert mesh_tr.is_push_only_read(hb01_did) is False
+
+        mesh_tr.pool._clients["px1"].subscription_conflict = True
+        assert mesh_tr.is_push_only_read(hb01_did) is True
+
+        mesh_tr.pool._clients["px1"].supports_active_connections = True
+        mesh_tr.pool._clients["px1"].connections_free = 1
+        assert mesh_tr.is_push_only_read(hb01_did) is False
+
+        # Back to passive pool (connected proxy without adv_tx or active GATT)
+        mesh_tr.pool._clients["px1"].subscription_conflict = False
+        mesh_tr.pool._clients["px1"].supports_adv_tx = False
+        mesh_tr.pool._clients["px1"].supports_active_connections = False
+        mesh_tr.pool._clients["px1"].connections_free = 0
+        assert mesh_tr.is_push_only_read(hb01_did) is True
+
+        # 2. poll_only_if_no_local=True + passive esphome_mesh that heard (3,24) and (2,4), NOT (2,1)
+        mesh_tr._learn_from_message(
+            meshmod.MeshMessage(0x0022, 0x0001, "miot_status", {"siid": 3, "piid": 24, "raw": b"\x58\x00\x00\x00"}),
+            "px1",
+        )
+        mesh_tr._learn_from_message(
+            meshmod.MeshMessage(0x0022, 0x0001, "miot_status", {"siid": 2, "piid": 4, "raw": b"\x01\x00\x00\x00"}),
+            "px1",
+        )
+
+        get_props_mock = AsyncMock(
+            side_effect=lambda keys: [
+                PropValue(key=k, value=1, code=0, source=TransportKind.CLOUD_HTTP)
+                for k in keys
+            ]
+        )
+        rt = UniHomeRuntime.__new__(UniHomeRuntime)
+        rt.excluded = set()
+        rt._stopped = False
+        rt._poll_interval = 60
+        rt._fast_occ_backoff = {}
+        rt._poll_backoff = {}
+        rt._unpushed_poll_at = {}
+        rt._meter_poll_at = {}
+        rt._catchup_poll_at = {}
+        rt.pins = {}
+        rt.pending_pins = {}
+        rt.last_seen = {}
+        rt.option = lambda k, default=False: True if k == "poll_only_if_no_local" else default
+        rt.stack = SimpleNamespace(transports=[mesh_tr, cloud_tr], router=router)
+        rt.hub = SimpleNamespace(
+            devices={hb01_did: hb01},
+            device=lambda d: hb01 if d == hb01_did else None,
+            sources=lambda _d: [TransportKind.ESPHOME_MESH, TransportKind.CLOUD_HTTP],
+            spec_for=lambda d: spec_mains if d == hb01_did else None,
+            get_props=get_props_mock,
+            select_catchup_keys=lambda *_a, **_kw: ([], None),
+        )
+        rt._notify_props_batch = lambda *_a: None
+
+        plan = rt._fast_occupancy_plan()
+        assert [(d, [(k.siid, k.piid) for k in ks]) for d, ks in plan] == [(hb01_did, [(2, 1)])]
+
+        # 3. Heard (2,1) & (2,5): fresh within 300s -> 0 polls; after 300s only occupancy (2,1) expires -> unpushed_jobs reconciles (2,1)
+        t_mono = [5000.0]
+        monkeypatch.setattr("unihome.transports.esphome_mesh.transport.time.monotonic", lambda: t_mono[0])
+        monkeypatch.setattr("custom_components.unihome.runtime.time.monotonic", lambda: t_mono[0])
+        mesh_tr._learn_from_message(
+            meshmod.MeshMessage(0x0022, 0x0001, "miot_status", {"siid": 2, "piid": 5, "raw": b"\x20\x00\x00\x00"}),
+            "px1",
+        )
+        mesh_tr._learn_from_message(
+            meshmod.MeshMessage(0x0022, 0x0001, "miot_status", {"siid": 2, "piid": 1, "raw": b"\x01"}),
+            "px1",
+        )
+        assert mesh_tr.has_pushed_key(hb01_did, 2, 1, max_age_s=300.0) is True
+        assert await rt.async_poll_once() == 0
+        assert get_props_mock.await_count == 0
+
+        t_mono[0] = 5305.0
+        assert mesh_tr.has_pushed_key(hb01_did, 2, 1, max_age_s=300.0) is False
+        assert await rt.async_poll_once() == 0
+        assert get_props_mock.await_count == 1
+        polled = get_props_mock.await_args.args[0]
+        assert [(k.did, k.siid, k.piid) for k in polled] == [(hb01_did, 2, 1)]
+    finally:
+        await mesh_tr.stop()

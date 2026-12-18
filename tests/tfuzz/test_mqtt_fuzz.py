@@ -153,8 +153,13 @@ async def _hostile_broker_run(frames: list[bytes], version: int) -> tuple[list, 
                 writer.write(f)
             await writer.drain()
             await asyncio.sleep(0.01)
+        except (ConnectionError, OSError, asyncio.IncompleteReadError):
+            pass
         finally:
-            writer.close()
+            try:
+                writer.close()
+            except (ConnectionError, OSError):
+                pass
 
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]

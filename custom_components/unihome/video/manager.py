@@ -18,6 +18,7 @@ from .._util import (
     get_device_by_did,
     iter_device_entries,
     iter_entity_entries,
+    iter_pairs,
     norm_host as _norm_host,
     norm_mac_colon as _norm_mac_colon,
     run_blocking,
@@ -2029,8 +2030,8 @@ class VideoManager:
                     dev_id = getattr(reg_e, "device_id", None) if reg_e is not None else None
                     if dev_id:
                         dev = dr.async_get(self.hass).async_get(dev_id)
-                        for ns, ident in (getattr(dev, "identifiers", ()) or ()):
-                            if ns == DOMAIN and isinstance(ident, str) and not ident.startswith("video_"):
+                        for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                            if ns == DOMAIN and ident and not ident.startswith("video_"):
                                 self.xiaomi.invalidate_still(ident)
                                 inval_did = True
             if not inval_did and not inval_direct and not is_third_party:

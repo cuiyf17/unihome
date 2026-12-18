@@ -990,3 +990,71 @@ async def test_issue120_sleepy_blt_cloud_only_sensor_polled_on_cooldown(
     assert await rt.async_poll_once() == 0
     assert len(get_props_calls) == 1
 
+    # blt.* with [CLOUD_HTTP, CLOUD_MQTT] polls when cloud_mqtt is not verified
+    cm_pushed = False
+    sources_map[blt_did] = [TransportKind.CLOUD_HTTP, TransportKind.CLOUD_MQTT]
+    assert _sleepy_wifi_cloud_pollable(blt_info, sources_map[blt_did], blt_spec) is True
+    t_mono[0] += _SLEEPY_CLOUD_POLL_INTERVAL_S
+    assert await rt.async_poll_once() == 1
+    assert len(get_props_calls) == 2
+
+    # blt.* with [CLOUD_HTTP, XIAOMIHUB]: offline/unverified xiaomihub falls back to cloud_http,
+    # while verified push skips polling; disconnected xiaomihub also falls back to cloud_http.
+    xh_did = "blt.3.xh001"
+    xh_info = DeviceInfo(
+        did=xh_did,
+        model="miaomiaoce.sensor_ht.t2",
+        name="XhTemp",
+        urn=blt_info.urn,
+        protocol="ble",
+        online=True,
+    )
+    specs[xh_did] = blt_spec
+    rt.hub.devices[xh_did] = xh_info
+    rt.hub.device = lambda d: rt.hub.devices.get(d)
+    sources_map[xh_did] = [TransportKind.CLOUD_HTTP, TransportKind.XIAOMIHUB]
+    xh_state = {"connected": True, "verified": False}
+    xiaomihub_tr = SimpleNamespace(
+        kind=TransportKind.XIAOMIHUB,
+        supports_push=True,
+        health=SimpleNamespace(connected=True),
+        can_reach=lambda d: d == xh_did,
+        is_push_only_read=lambda d: d == xh_did,
+        has_push=lambda d: d == xh_did and xh_state["verified"],
+        has_verified_push=lambda d: d == xh_did and xh_state["verified"],
+    )
+    rt.stack.transports.append(xiaomihub_tr)
+    rt.stack.router = SimpleNamespace(
+        has_recent_push=lambda _d: False,
+        is_push_active_for=lambda _t, _d: (cm_connected if _t is cloud_mqtt else xh_state["connected"]),
+    )
+
+    refreshes.clear()
+    rt._refreshed.discard(xh_did)
+    rt._refreshing.add(xh_did)
+    await rt._initial_refresh(xh_did)
+    assert refreshes == [xh_did]
+
+    t_mono[0] += _SLEEPY_CLOUD_POLL_INTERVAL_S
+    get_props_calls.clear()
+    assert await rt.async_poll_once() == 2
+    assert {k.did for ks in get_props_calls for k in ks} == {blt_did, xh_did}
+
+    # Verified xiaomihub push skips xh_did while unverified blt_did keeps polling
+    xh_state["verified"] = True
+    t_mono[0] += _SLEEPY_CLOUD_POLL_INTERVAL_S
+    get_props_calls.clear()
+    assert await rt.async_poll_once() == 1
+    assert {k.did for ks in get_props_calls for k in ks} == {blt_did}
+
+    # Disconnected xiaomihub falls back to cloud_http even if previously verified
+    xiaomihub_tr.health.connected = False
+    xh_state["connected"] = False
+    t_mono[0] += _SLEEPY_CLOUD_POLL_INTERVAL_S
+    get_props_calls.clear()
+    assert await rt.async_poll_once() == 2
+    assert {k.did for ks in get_props_calls for k in ks} == {blt_did, xh_did}
+    # mesh_did (with ESPHOME_MESH absent from stack.transports) remains skipped throughout
+    assert mesh_did not in refreshes
+    assert all(k.did != mesh_did for ks in get_props_calls for k in ks)
+

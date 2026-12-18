@@ -530,7 +530,7 @@ def _sleepy_wifi_cloud_pollable(info: Any, srcs: Iterable[Any], spec: Any = None
         return False
     src_kinds = {sa.kind_str(s) for s in (srcs or ())}
     if did.startswith("blt."):
-        if src_kinds != {"cloud_http"} or spec is None:
+        if "cloud_http" not in src_kinds or not (src_kinds <= {"cloud_http", "cloud_mqtt"}) or spec is None:
             return False
         from unihome.core.customizes.hints import device_hints
 
@@ -2175,6 +2175,64 @@ class UniHomeRuntime:
             return True
         return False
 
+    def _sleepy_blt_effective_srcs(self, did: str, raw_srcs: Iterable[Any]) -> set[str]:
+        """Drop offline or unverified push-only local sources so cloud_http can poll dead/offline blt.* sensors."""
+        srcs = {sa.kind_str(s) for s in (raw_srcs or ())}
+        if not did.startswith("blt.") or "cloud_http" not in srcs:
+            return srcs
+        stack = getattr(self, "stack", None)
+        transports = getattr(stack, "transports", None) or ()
+        if not transports:
+            return srcs
+        router = getattr(stack, "router", None)
+        is_push_active = getattr(router, "is_push_active_for", None) if router is not None else None
+        by_kind: dict[str, list[Any]] = {}
+        for t in transports:
+            by_kind.setdefault(sa.kind_str(t.kind), []).append(t)
+
+        def _transport_active_for_blt(t: Any) -> bool:
+            h = getattr(t, "health", None)
+            if h is not None and getattr(h, "connected", True) is False:
+                return False
+            is_sb = getattr(t, "is_standby_for", None)
+            if callable(is_sb):
+                with contextlib.suppress(Exception):
+                    if is_sb(did):
+                        return False
+            can_reach = getattr(t, "can_reach", None)
+            if callable(can_reach):
+                with contextlib.suppress(Exception):
+                    if not can_reach(did):
+                        return False
+            push_only = getattr(t, "is_push_only_read", None)
+            if callable(push_only):
+                is_po = False
+                with contextlib.suppress(Exception):
+                    is_po = bool(push_only(did))
+                if is_po:
+                    if callable(is_push_active):
+                        with contextlib.suppress(Exception):
+                            if not bool(is_push_active(t, did)):
+                                return False
+                    has_vp = getattr(t, "has_verified_push", None)
+                    if callable(has_vp):
+                        with contextlib.suppress(Exception):
+                            return bool(has_vp(did))
+                        return False
+                    has_p = getattr(t, "has_push", None)
+                    if callable(has_p):
+                        with contextlib.suppress(Exception):
+                            return bool(has_p(did))
+                        return False
+            return True
+
+        for kind in list(srcs):
+            if kind in ("cloud_http", "cloud_mqtt") or kind not in by_kind:
+                continue
+            if not any(_transport_active_for_blt(t) for t in by_kind[kind]):
+                srcs.discard(kind)
+        return srcs
+
     def _has_active_verified_push(self, did: str, raw_srcs: Iterable[Any]) -> bool:
         """Return True when *did* already has an active verified push transport or recent push."""
         (
@@ -2296,7 +2354,12 @@ class UniHomeRuntime:
                 if is_sleepy and did.startswith("blt.") and callable(hub_spec_for)
                 else None
             )
-            sleepy_pollable = is_sleepy and _sleepy_wifi_cloud_pollable(info, srcs, sleepy_spec)
+            eff_sleepy_srcs = (
+                self._sleepy_blt_effective_srcs(did, srcs)
+                if is_sleepy and did.startswith("blt.")
+                else srcs
+            )
+            sleepy_pollable = is_sleepy and _sleepy_wifi_cloud_pollable(info, eff_sleepy_srcs, sleepy_spec)
             if is_sleepy and not sleepy_pollable:
                 continue
             if sleepy_pollable and not self._sleepy_cloud_http_available(did):
@@ -2425,10 +2488,34 @@ class UniHomeRuntime:
                 ]
                 if not active_checkers:
                     continue
+                info = devices_map.get(did) if isinstance(devices_map, Mapping) else (hub_dev(did) if callable(hub_dev) else None)
+                model_low = str(getattr(info, "model", "") or "").strip().lower() if info is not None else ""
+                is_mains_occ = model_low in _MAINS_OCCUPANCY_MODELS
+
+                def _checker_has_key(
+                    t: Any,
+                    k: Any,
+                    _did: str = did,
+                    _spec: Any = spec,
+                    _is_mains_occ: bool = is_mains_occ,
+                ) -> bool:
+                    max_age_s: float | None = None
+                    if sa.kind_str(t.kind) == "esphome_mesh":
+                        prop_obj = _spec.prop(k.siid, k.piid) if hasattr(_spec, "prop") else None
+                        pname = str(getattr(getattr(prop_obj, "urn", None), "name", "") or getattr(prop_obj, "name", "") or "").lower()
+                        if pname in _OCCUPANCY_PROP_NAMES or (_is_mains_occ and (k.siid, k.piid) == (2, 1)):
+                            max_age_s = 300.0
+                    if max_age_s is not None:
+                        try:
+                            return bool(t.has_pushed_key(_did, k.siid, k.piid, max_age_s=max_age_s))
+                        except TypeError:
+                            pass
+                    return bool(t.has_pushed_key(_did, k.siid, k.piid))
+
                 missing_keys = [
                     k
                     for k in rkeys
-                    if not any(t.has_pushed_key(did, k.siid, k.piid) for t in active_checkers)
+                    if not any(_checker_has_key(t, k) for t in active_checkers)
                 ]
                 if missing_keys:
                     unpushed_jobs.append((did, missing_keys))
@@ -4853,8 +4940,13 @@ class UniHomeRuntime:
                 if did.startswith("blt.") and callable(spec_fn)
                 else None
             )
+            eff_sleepy_srcs = (
+                self._sleepy_blt_effective_srcs(did, srcs)
+                if did.startswith("blt.")
+                else srcs
+            )
             if not (
-                _sleepy_wifi_cloud_pollable(info, srcs, sleepy_spec)
+                _sleepy_wifi_cloud_pollable(info, eff_sleepy_srcs, sleepy_spec)
                 and self._sleepy_cloud_http_available(did)
                 and not self._has_active_verified_push(did, srcs)
             ):

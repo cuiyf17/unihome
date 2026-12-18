@@ -440,8 +440,8 @@ async def async_get_device_diagnostics(
         return {}
     from .const import DOMAIN
 
-    for dom, did in getattr(device, "identifiers", set()):
-        if dom == DOMAIN and (info := rt.hub.device(did)) is not None:
+    for dom, did in _util.iter_pairs(getattr(device, "identifiers", set())):
+        if dom == DOMAIN and did and (info := rt.hub.device(did)) is not None:
             customizes_data = await _async_customizes(
                 hass, rt.hub.spec_for(did), info.model
             )

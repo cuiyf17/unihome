@@ -18,6 +18,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from .._util import (
     iter_device_entries,
+    iter_pairs,
     norm_host as _norm_host,
     norm_mac_colon as _norm_mac_colon,
     run_blocking,
@@ -912,9 +913,9 @@ def _extract_host(val: Any) -> str:
 
 
 def _mac_from_dev(dev: Any) -> str:
-    for c_kind, c_val in getattr(dev, "connections", ()) or ():
-        if str(c_kind) == "mac" and c_val:
-            return _norm_mac_colon(str(c_val))
+    for c_kind, c_val in iter_pairs(getattr(dev, "connections", ())):
+        if c_kind == "mac" and c_val:
+            return _norm_mac_colon(c_val)
     return ""
 
 
@@ -1416,8 +1417,9 @@ def discover_local_video_candidates(
         dev_by_ident: dict[tuple[str, str], Any] = {}
         for d_list in dev_by_entry.values():
             for dev in d_list:
-                for i_dom, i_val in getattr(dev, "identifiers", ()) or ():
-                    dev_by_ident[(str(i_dom).lower(), str(i_val))] = dev
+                for i_dom, i_val in iter_pairs(getattr(dev, "identifiers", ())):
+                    if i_dom and i_val:
+                        dev_by_ident[(i_dom.lower(), i_val)] = dev
 
         for entry in entries:
             with contextlib.suppress(Exception):

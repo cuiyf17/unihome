@@ -276,6 +276,7 @@ class EspHomeMeshTransport(Transport):
         self._heard_dids: set[str] = set()
         self._heard_prop_dids: set[str] = set()
         self._heard_prop_keys: dict[str, set[tuple[int, int]]] = {}
+        self._heard_prop_key_ts: dict[tuple[str, int, int], float] = {}
         self._unreachable_dids: set[str] = set()
         self._reset_dids: set[str] = set()
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str]] = collections.OrderedDict()
@@ -347,6 +348,8 @@ class EspHomeMeshTransport(Transport):
         self._heard_dids.discard(did)
         self._heard_prop_dids.discard(did)
         self._heard_prop_keys.pop(did, None)
+        for hk in [k for k in self._heard_prop_key_ts if k[0] == did]:
+            self._heard_prop_key_ts.pop(hk, None)
         self._unreachable_dids.discard(did)
         self._reset_dids.discard(did)
         self._last_tx_meta.pop(did, None)
@@ -362,6 +365,8 @@ class EspHomeMeshTransport(Transport):
             self._heard_dids.discard(did)
             self._heard_prop_dids.discard(did)
             self._heard_prop_keys.pop(did, None)
+            for hk in [k for k in self._heard_prop_key_ts if k[0] == did]:
+                self._heard_prop_key_ts.pop(hk, None)
             self._unreachable_dids.add(did)
             if emit:
                 self.bus.publish(AVAILABILITY, AvailEvent(did, False, self.kind, origin=self))
@@ -372,6 +377,8 @@ class EspHomeMeshTransport(Transport):
             self._heard_dids.discard(did)
             self._heard_prop_dids.discard(did)
             self._heard_prop_keys.pop(did, None)
+            for hk in [k for k in self._heard_prop_key_ts if k[0] == did]:
+                self._heard_prop_key_ts.pop(hk, None)
             for pk in [k for k in self._cached_props if k[0] == did]:
                 self._cached_props.pop(pk, None)
                 self._cached_prop_ts.pop(pk, None)
@@ -569,12 +576,18 @@ class EspHomeMeshTransport(Transport):
         if _LOG.isEnabledFor(logging.DEBUG):
             _LOG.debug("esphome_mesh prop %s %d:%d=%r unsolicited=%s", dev.did, siid, piid, val, unsolicited)
         if unsolicited:
+            sk = (int(siid), int(piid))
             keys = self._heard_prop_keys.get(dev.did)
             if keys is None:
                 if len(self._heard_prop_keys) < 8192:
-                    self._heard_prop_keys[dev.did] = {(int(siid), int(piid))}
+                    self._heard_prop_keys[dev.did] = {sk}
+                    keys = self._heard_prop_keys[dev.did]
             elif len(keys) < 256:
-                keys.add((int(siid), int(piid)))
+                keys.add(sk)
+            if keys is not None and sk in keys:
+                ts_key = (dev.did, sk[0], sk[1])
+                if len(self._heard_prop_key_ts) < 65536 or ts_key in self._heard_prop_key_ts:
+                    self._heard_prop_key_ts[ts_key] = time.monotonic()
         self._cache_prop_value(dev.did, siid, piid, val)
         pending = self._pending_cmd_verify.get((dev.did, siid, piid))
         if pending is None:
@@ -811,12 +824,37 @@ class EspHomeMeshTransport(Transport):
         """Return True only after receiving a live Mesh state/event message for *did*."""
         return bool(self.has_push(did) and did in self._heard_prop_dids)
 
-    def has_pushed_key(self, did: str, siid: int, piid: int) -> bool:
+    def has_pushed_key(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        max_age_s: float | None = None,
+    ) -> bool:
         """Return True when live push is active and *(siid, piid)* was heard for *did*."""
-        return bool(
-            self.has_verified_push(did)
-            and (int(siid), int(piid)) in self._heard_prop_keys.get(did, ())
-        )
+        si = int(siid)
+        pi = int(piid)
+        if not (self.has_verified_push(did) and (si, pi) in self._heard_prop_keys.get(did, ())):
+            return False
+        if max_age_s is not None:
+            ts = self._heard_prop_key_ts.get((did, si, pi))
+            if ts is None or (time.monotonic() - ts) > float(max_age_s):
+                return False
+        return True
+
+    def is_push_only_read(self, did: str) -> bool:
+        """Return True when active Mesh reads for *did* cannot run on the current proxy pool."""
+        dev = self.state.devices.get(did)
+        if dev is None or _is_sleepy_mesh_device(dev):
+            return True
+        has_gatt = bool(getattr(self.pool, "has_gatt_proxy", False))
+        has_adv_tx = bool(getattr(self.pool, "has_adv_tx", False))
+        if not (has_gatt or has_adv_tx):
+            return True
+        if self._all_proxies_conflicted() and not has_gatt:
+            return True
+        return False
 
     @property
     def channel(self) -> str:
@@ -889,6 +927,7 @@ class EspHomeMeshTransport(Transport):
         self.health.state = "idle"
         self._write_locks.clear()
         self._heard_prop_keys.clear()
+        self._heard_prop_key_ts.clear()
         for d in self.state.devices.values():
             self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
 

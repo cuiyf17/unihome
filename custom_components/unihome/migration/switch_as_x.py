@@ -16,6 +16,7 @@ from .._util import (
     get_entity_entry,
     ha_config_dir,
     iter_entity_entries,
+    iter_pairs,
     maybe_await,
     run_blocking,
     update_entry_options,
@@ -76,9 +77,9 @@ def _resolve_did(hass: Any, uh_entry: Any, src_ent: Any, target_uid: str) -> str
             dev_reg = dr.async_get(hass)
             dev = dev_reg.async_get(dev_id)
             if dev is not None:
-                for dom, val in getattr(dev, "identifiers", ()) or ():
+                for dom, val in iter_pairs(getattr(dev, "identifiers", ())):
                     if dom == DOMAIN and val:
-                        return str(val)
+                        return val
 
     hub = getattr(rt, "hub", None) if rt is not None else None
     devices = getattr(hub, "devices", None) if hub is not None else None

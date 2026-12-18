@@ -692,3 +692,56 @@ def test_resolve_lock_camera_entity_explicit_and_same_room_priority(
     assert mgr.resolve_lock_camera_entity("lock.other", "玄关") == "camera.entry_mao_yan"
     # 5. Unmatched room returns ""
     assert mgr.resolve_lock_camera_entity("lock.other", "卧室") == ""
+
+
+def test_discover_local_video_candidates_handles_three_tuple_identifiers_and_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3-tuple HomeKit bridge identifiers and connections must not raise ValueError."""
+    from homeassistant.helpers import device_registry as dr
+
+    from custom_components.unihome.video.g2h import discover_local_video_candidates
+
+    devices = [
+        SimpleNamespace(
+            id="hk_bridge_1",
+            config_entries={"entry_hk"},
+            identifiers={("homekit", "entry_hk", "homekit.bridge")},
+            connections={("mac", "aa:bb:cc:dd:ee:ff", "extra_field")},
+            name="HASS Bridge:21064",
+            name_by_user=None,
+            model=None,
+            area_id=None,
+            configuration_url=None,
+        ),
+        SimpleNamespace(
+            id="onvif_cam_1",
+            config_entries={"entry_onvif"},
+            identifiers={("onvif", "00:11:22:33:44:55")},
+            connections={("mac", "00:11:22:33:44:55")},
+            name="Porch ONVIF",
+            name_by_user=None,
+            model="IPC",
+            area_id=None,
+            configuration_url=None,
+        ),
+    ]
+    entries = [
+        SimpleNamespace(
+            entry_id="entry_onvif",
+            domain="onvif",
+            source="user",
+            disabled_by=None,
+            title="Porch ONVIF",
+            data={"host": "192.168.1.77", "port": 80},
+            options={},
+        ),
+    ]
+    monkeypatch.setattr(dr, "async_get", lambda _hass: SimpleNamespace(devices={"hk_bridge_1": devices[0], "onvif_cam_1": devices[1]}))
+    hass = SimpleNamespace(
+        data={},
+        config_entries=SimpleNamespace(async_entries=lambda: entries),
+    )
+
+    cands = discover_local_video_candidates(hass, {}, None)
+    assert any(c.get("host") == "192.168.1.77" and c.get("mac") == "00:11:22:33:44:55" for c in cands)

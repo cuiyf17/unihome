@@ -135,6 +135,7 @@ class XiaomiHubTransport(Transport):
         self._devices_handle: asyncio.TimerHandle | None = None
         self._inflight: dict[tuple[str, int, int], list[_PendingWrite]] = {}
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._pushed_event_dids: set[str] = set()
         self._ssl_ctx_cache: dict[tuple[str, bool], ssl.SSLContext] = {}
         self._unsub: Any = None
 
@@ -154,6 +155,34 @@ class XiaomiHubTransport(Transport):
 
     def is_local_mips_push(self, did: str) -> bool:
         return False
+
+    def is_push_only_read(self, did: str) -> bool:
+        """True when reads for *did* only consult local push cache."""
+        node = self._nodes.get(P.nid_for_did(did))
+        real = node.did if node is not None else did
+        return real.startswith("blt.") or (node is not None and not node.mesh)
+
+    def has_push(self, did: str) -> bool:
+        """True when push updates can deliver state for *did*."""
+        if not self.can_reach(did):
+            return False
+        node = self._nodes.get(P.nid_for_did(did))
+        if node is None:
+            return False
+        if self.is_push_only_read(did):
+            return bool(node.online is True or node.last or node.did in self._pushed_event_dids)
+        return True
+
+    def has_verified_push(self, did: str) -> bool:
+        """True when live online push state or events have been received for *did*."""
+        if not self.can_reach(did):
+            return False
+        node = self._nodes.get(P.nid_for_did(did))
+        if node is None:
+            return False
+        if self.is_push_only_read(did):
+            return bool(node.online is not False and (bool(node.last) or node.did in self._pushed_event_dids))
+        return True
 
     def has_pushed_key(
         self,
@@ -493,6 +522,7 @@ class XiaomiHubTransport(Transport):
                     w.fut.cancel()
         self._inflight.clear()
         self._last_op_rtt_ms.clear()
+        self._pushed_event_dids.clear()
         if self._state == "connected":
             self._state = "searching"
         self.health.state = self._state
@@ -568,6 +598,10 @@ class XiaomiHubTransport(Transport):
         """Skip excluded DIDs in reachability checks and push decoding."""
         self._excluded = normalize_excluded(excluded)
         self._excluded_nids = {P.nid_for_did(d) for d in self._excluded}
+        if self._pushed_event_dids:
+            self._pushed_event_dids = {
+                dk for dk in self._pushed_event_dids if not self._is_excluded(dk)
+            }
 
     def _is_excluded(self, did: str, nid: str | None = None) -> bool:
         if not self._excluded:
@@ -673,6 +707,8 @@ class XiaomiHubTransport(Transport):
             self._resolve_inflight(nid, siid, piid, val, now)
         for siid, eiid in upd.events:
             args = upd.event_args.get((siid, eiid), [])
+            if len(self._pushed_event_dids) < 8192:
+                self._pushed_event_dids.add(node.did)
             self.bus.publish(busmod.EVENT, Event(node.did, siid, eiid, args, now, self.kind))
         self.health.last_ok = now
 

@@ -93,6 +93,7 @@ class LinkedXiaomiHubTransport(Transport):
         self._switches = 0
         self._last_op_rtt_ms: dict[str, float] = {}
         self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
+        self._pushed_event_dids: set[str] = set()
 
     def pop_op_rtt_ms(self, did: str) -> float | None:
         """Return and clear the latest wire RTT (ms) measured for *did*."""
@@ -118,6 +119,57 @@ class LinkedXiaomiHubTransport(Transport):
             return dev is not None and dev.extra.get("writable") is not False
         fb = self._fb_connected()
         return bool(fb and fb.is_local_mips_push(did))
+
+    def _is_link_ble(self, real: str, dev: DeviceInfo | None) -> bool:
+        return real.startswith("blt.") or (
+            dev is not None and str(getattr(dev, "protocol", "") or "").strip().lower() in ("ble", "bt")
+        )
+
+    def is_push_only_read(self, did: str) -> bool:
+        """True when reads for *did* only consult local push cache."""
+        if self._link() is not None:
+            real = self._resolve(did)
+            if real is None:
+                return did.startswith("blt.")
+            return self._is_link_ble(real, self._devs.get(real))
+        fb = self._fb_connected()
+        if fb is not None:
+            return fb.is_push_only_read(did)
+        return did.startswith("blt.")
+
+    def has_push(self, did: str) -> bool:
+        """True when push updates can deliver state for *did*."""
+        if not self.can_reach(did):
+            return False
+        if self._link() is not None:
+            real = self._resolve(did) or did
+            dev = self._devs.get(real)
+            if self._is_link_ble(real, dev):
+                return bool(
+                    (dev is not None and self._link_online(dev))
+                    or self._pushed_keys.get(real)
+                    or real in self._pushed_event_dids
+                )
+            return True
+        fb = self._fb_connected()
+        return bool(fb and fb.has_push(did))
+
+    def has_verified_push(self, did: str) -> bool:
+        """True when live online push state or events have been received for *did*."""
+        if not self.can_reach(did):
+            return False
+        if self._link() is not None:
+            real = self._resolve(did) or did
+            dev = self._devs.get(real)
+            if self._is_link_ble(real, dev):
+                return bool(
+                    dev is not None
+                    and self._link_online(dev)
+                    and (bool(self._pushed_keys.get(real)) or real in self._pushed_event_dids)
+                )
+            return True
+        fb = self._fb_connected()
+        return bool(fb and fb.has_verified_push(did))
 
     def has_pushed_key(
         self,
@@ -196,6 +248,7 @@ class LinkedXiaomiHubTransport(Transport):
         self._known_dids.clear()
         self._did_by_nid.clear()
         self._pushed_keys.clear()
+        self._pushed_event_dids.clear()
         self._active = None
         self._last_op_rtt_ms.clear()
         self.health.connected = False
@@ -426,6 +479,11 @@ class LinkedXiaomiHubTransport(Transport):
         """Skip excluded DIDs in reachability checks and push decoding, including fallback."""
         self._excluded = normalize_excluded(excluded)
         self._excluded_nids = {P.nid_for_did(d) for d in self._excluded}
+        if self._pushed_keys:
+            for dk in [dk for dk in self._pushed_keys if self._is_excluded(dk)]:
+                del self._pushed_keys[dk]
+        if self._pushed_event_dids:
+            self._pushed_event_dids = {dk for dk in self._pushed_event_dids if not self._is_excluded(dk)}
         if self._fallback is not None:
             self._fallback.set_excluded(self._excluded)
 
@@ -516,6 +574,8 @@ class LinkedXiaomiHubTransport(Transport):
         if self._pushed_keys:
             for dk in [dk for dk in self._pushed_keys if dk not in devs]:
                 del self._pushed_keys[dk]
+        if self._pushed_event_dids:
+            self._pushed_event_dids &= devs.keys()
 
     def _cache_set(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
         self._cache[(did, siid, piid)] = (val, now)
@@ -531,12 +591,14 @@ class LinkedXiaomiHubTransport(Transport):
     def _apply_snapshot(self, snap: Any) -> None:
         if not isinstance(snap, dict):
             raise LinkError("bad snapshot")
-        b = snap.get("bridge_online")
-        self._bridge_online = b if isinstance(b, bool) else None
-        self._set_devices(snap.get("devices") or [])
         props = snap.get("props")
         if props is not None and not isinstance(props, (list, tuple)):
             raise LinkError("bad snapshot")
+        b = snap.get("bridge_online")
+        self._bridge_online = b if isinstance(b, bool) else None
+        self._pushed_keys.clear()
+        self._pushed_event_dids.clear()
+        self._set_devices(snap.get("devices") or [])
         now = time.monotonic()
         for rec in props or ():
             if isinstance(rec, (list, tuple)) and len(rec) >= 4:
@@ -587,6 +649,8 @@ class LinkedXiaomiHubTransport(Transport):
                 and isinstance(body[2], int)
             ):
                 args = P.clean_event_args(body[3] if len(body) > 3 else None)
+                if len(self._pushed_event_dids) < 8192:
+                    self._pushed_event_dids.add(did)
                 self.bus.publish(busmod.EVENT, Event(did, body[1], body[2], args, now, self.kind))
         elif ftype == C.AVAIL and isinstance(body, list):
             for rec in body:
@@ -671,6 +735,8 @@ class LinkedXiaomiHubTransport(Transport):
                             )
                         else:
                             es, ee = r.spec_id
+                            if len(self._pushed_event_dids) < 8192:
+                                self._pushed_event_dids.add(did)
                             self.bus.publish(
                                 busmod.EVENT,
                                 Event(did, es, ee, event_args(r.value, r.key), now, self.kind),

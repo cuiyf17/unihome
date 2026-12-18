@@ -643,6 +643,7 @@ def test_homeconnect_entry_platform_options_dedups_ip_and_mdns_same_ha_id() -> N
 async def test_homeconnect_client_connect_uses_threaded_resolver_and_strips_ssl_repr(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("UNIHOME_DISABLE_IO_HUB", "1")
     psk64 = base64.b64encode(b"k" * 32).decode("ascii")
     captured_connectors: list[aiohttp.TCPConnector] = []
 

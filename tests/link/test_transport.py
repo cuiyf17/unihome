@@ -434,3 +434,70 @@ async def test_link_skips_stateless_siid0_snapshot_replay_but_processes_live_pus
     before_events = len(rig.events)
     t._activate_link()
     assert len(rig.events) == before_events
+
+
+async def test_link_push_capabilities_for_ble_vs_mesh_and_reconnect_reset(world):
+    _, _, rig, make, serve_unix, _ = world
+    srv = await serve_unix()
+    t = await make()
+
+    # 1. Offline blt.* with no props/events -> push-only, reachable while bridge online, not verified
+    srv.add("blt.3.sleep_off", "miaomiaoce.sensor_ht.t2", name="SleepOff", protocol="ble", writable=False).online = False
+    srv.add("blt.3.sleep_on", "miaomiaoce.sensor_ht.t2", name="SleepOn", protocol="ble", writable=False).online = True
+    srv.inject_devices()
+    assert await until(lambda: t.can_reach("blt.3.sleep_off") and t.can_reach("blt.3.sleep_on"))
+
+    assert t.can_reach("blt.3.sleep_off") is True
+    assert t.is_push_only_read("blt.3.sleep_off") is True
+    assert t.has_push("blt.3.sleep_off") is False
+    assert t.has_verified_push("blt.3.sleep_off") is False
+
+    # 2. Online blt.* with no props/events yet -> has_push=True, has_verified_push=False
+    assert t.is_push_only_read("blt.3.sleep_on") is True
+    assert t.has_push("blt.3.sleep_on") is True
+    assert t.has_verified_push("blt.3.sleep_on") is False
+
+    # 3. Prop arrives on online blt.* -> has_verified_push=True; C.AVAIL False drops verified while can_reach stays True
+    srv.inject_props("blt.3.sleep_on", {(90, 1): 23.4})
+    assert await until(lambda: t.has_verified_push("blt.3.sleep_on"))
+    srv.inject_avail("blt.3.sleep_on", False)
+    assert await until(lambda: t._devs["blt.3.sleep_on"].online is False)
+    assert t.can_reach("blt.3.sleep_on") is True
+    assert t.has_verified_push("blt.3.sleep_on") is False
+
+    # 4. Event-only push also verifies an online blt.* device
+    srv.add("blt.3.btn_ev", "lumi.remote.b186acn01", name="BtnEv", protocol="ble", writable=False).online = True
+    srv.inject_devices()
+    assert await until(lambda: "blt.3.btn_ev" in t._devs)
+    assert t.has_verified_push("blt.3.btn_ev") is False
+    srv.inject_event("blt.3.btn_ev", 6, 1, [{"action": "single"}])
+    assert await until(lambda: t.has_verified_push("blt.3.btn_ev"))
+
+    # 5. Mains mesh device -> is_push_only_read=False, has_push=True, has_verified_push=True
+    assert t.is_push_only_read("5001") is False
+    assert t.has_push("5001") is True
+    assert t.has_verified_push("5001") is True
+
+    # 6. set_excluded prunes _pushed_keys and _pushed_event_dids
+    srv.inject_avail("blt.3.sleep_on", True)
+    assert await until(lambda: t.has_verified_push("blt.3.sleep_on"))
+    t.set_excluded(["blt.3.sleep_on", "blt.3.btn_ev"])
+    assert "blt.3.sleep_on" not in t._pushed_keys
+    assert "blt.3.btn_ev" not in t._pushed_event_dids
+    t.set_excluded([])
+
+    # 7. Fresh C.SUB snapshot clears stale pushed event/key state
+    srv.inject_event("blt.3.btn_ev", 6, 1, [{"action": "double"}])
+    assert await until(lambda: "blt.3.btn_ev" in t._pushed_event_dids)
+    t._apply_snapshot({
+        "bridge_online": True,
+        "devices": [
+            [1, "5001", "xiaomi.switch.t1", "lamp", "mesh", True],
+            [2, "blt.3.btn_ev", "lumi.remote.b186acn01", "BtnEv", "ble", True],
+        ],
+        "props": [],
+    })
+    assert "blt.3.btn_ev" not in t._pushed_event_dids
+    assert t.has_verified_push("blt.3.btn_ev") is False
+    del rig
+

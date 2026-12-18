@@ -25,7 +25,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Context, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .._util import get_device_by_did, iter_device_entries, iter_entity_entries
+from .._util import get_device_by_did, iter_device_entries, iter_entity_entries, iter_pairs
 from ..const import DOMAIN
 from .light_group_state import GroupMemberStore
 
@@ -707,9 +707,9 @@ class UniHomeLightGroupEntity(LightEntity):
                     dev = dreg.async_get(reg_e.device_id) if hasattr(dreg, "async_get") else None
                     if dev is None:
                         continue
-                    for ns, ident in getattr(dev, "identifiers", ()) or ():
-                        if ns == DOMAIN and isinstance(ident, str) and ident.strip():
-                            out[eid] = ident.strip()
+                    for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                        if ns == DOMAIN and ident:
+                            out[eid] = ident
                             break
                     else:
                         if getattr(dev, "id", None):
@@ -796,8 +796,8 @@ class UniHomeLightGroupEntity(LightEntity):
                 if dev_id and dreg is not None and hasattr(dreg, "async_get"):
                     with contextlib.suppress(Exception):
                         dev = dreg.async_get(dev_id)
-                        for ns, ident in (getattr(dev, "identifiers", ()) or ()):
-                            if ns == DOMAIN and isinstance(ident, str):
+                        for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                            if ns == DOMAIN and ident:
                                 did = ident
                                 break
         if not did:
@@ -2005,8 +2005,8 @@ class LightGroupManager:
             )
             rm_dev = getattr(dreg, "async_remove_device", None)
             for dev in dev_entries:
-                for ns, ident in getattr(dev, "identifiers", ()) or ():
-                    if ns == DOMAIN and isinstance(ident, str) and ident.startswith("group.uh_"):
+                for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                    if ns == DOMAIN and ident.startswith("group.uh_"):
                         if ident not in valid_dev_idents and callable(rm_dev):
                             rm_dev(dev.id)
                         break
@@ -2091,8 +2091,8 @@ class LightGroupManager:
                         eid_area_room[eid] = area_map[aid]
                     if eid in eid_to_did or dev is None:
                         continue
-                    for ns, ident in getattr(dev, "identifiers", ()) or ():
-                        if ns == DOMAIN and isinstance(ident, str):
+                    for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                        if ns == DOMAIN and ident:
                             eid_to_did[eid] = ident
                             break
                     else:
