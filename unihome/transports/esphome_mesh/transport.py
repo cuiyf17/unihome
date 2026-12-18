@@ -47,8 +47,10 @@ _ST_HHhB_LE = struct.Struct("<HHhB")
 _LIGHT_SET_NOTIFY = {1: "8204", 2: "824E", 3: "8266", 4: "8278"}
 
 
-def _pct_to_lightness(pct: int) -> int:
+def _pct_to_lightness(pct: int, *, pct_scale: bool = False) -> int:
     val = max(0, min(100, int(pct)))
+    if pct_scale:
+        return val
     return 0 if val == 0 else max(1, min(65535, round(val * 65535 / 100)))
 
 
@@ -106,7 +108,11 @@ def _encode_set_access(
         op = meshmod.OP_LIGHTNESS_SET_UNACK if is_grp else meshmod.OP_LIGHTNESS_SET
         eff_formats = dev.formats if (siid, piid) in dev.formats else ({(siid, piid): fmt} if fmt else {})
         lightness_u16 = meshmod.miot_to_sig_lightness(
-            int(value), eff_formats, getattr(dev, "prop_ranges", None), (siid, piid)
+            int(value),
+            eff_formats,
+            getattr(dev, "prop_ranges", None),
+            (siid, piid),
+            pct_scale=meshmod.is_pct_sig_lightness_model(dev.model),
         )
         return dst, op + meshmod._U16_LE.pack(lightness_u16) + bytes([t]), "824E"
     if notify in ("8266", "8260"):
@@ -391,6 +397,7 @@ class EspHomeMeshTransport(Transport):
                 ele_num=d.ele_num,
                 category=d.category,
                 mac=d.mac,
+                model=d.model,
                 prop_ranges=dict(getattr(d, "prop_ranges", None) or {}),
             )
             for d in self.state.devices.values()
@@ -577,12 +584,20 @@ class EspHomeMeshTransport(Transport):
                 self._check_verify_prop(dev, siid, piid, val)
         elif kind == "lightness":
             bri = meshmod.sig_lightness_to_miot(
-                d["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+                d["lightness"],
+                dev.formats,
+                getattr(dev, "prop_ranges", None),
+                (2, 2),
+                pct_scale=meshmod.is_pct_sig_lightness_model(dev.model),
             )
             self._check_verify_prop(dev, 2, 2, bri)
         elif kind == "ctl":
             bri = meshmod.sig_lightness_to_miot(
-                d["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+                d["lightness"],
+                dev.formats,
+                getattr(dev, "prop_ranges", None),
+                (2, 2),
+                pct_scale=meshmod.is_pct_sig_lightness_model(dev.model),
             )
             self._check_verify_prop(dev, 2, 2, bri)
             self._check_verify_prop(dev, 2, 3, d["temperature"])
@@ -1021,9 +1036,10 @@ class EspHomeMeshTransport(Transport):
         if msg.kind == "miot_status":
             fmt = dev.formats.get((siid, piid), "")
             return meshmod.decode_miot_value(fmt, bytes(msg.data.get("raw") or b""), miot_type=msg.data.get("miot_type"))
+        pct_scale = meshmod.is_pct_sig_lightness_model(dev.model)
         if msg.kind == "lightness":
             return meshmod.sig_lightness_to_miot(
-                msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+                msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2), pct_scale=pct_scale
             )
         if msg.kind == "ctl_temp":
             return int(msg.data["temperature"])
@@ -1032,7 +1048,7 @@ class EspHomeMeshTransport(Transport):
                 int(msg.data["temperature"])
                 if piid == 3
                 else meshmod.sig_lightness_to_miot(
-                    msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
+                    msg.data["lightness"], dev.formats, getattr(dev, "prop_ranges", None), (2, 2), pct_scale=pct_scale
                 )
             )
         if msg.kind == "light_hsl":
@@ -1059,6 +1075,7 @@ class EspHomeMeshTransport(Transport):
         rgb_u32: int | None = None,
         color_piid: int | None = None,
         sig_hsl: bool = False,
+        pct_scale: bool = False,
     ) -> list[bytes]:
         """Build unacknowledged AppKey-encrypted Mesh Network PDUs for a group address (``0xC000..0xFEFF``)."""
         if self.decoder is None or not self.state.keys_ready or not meshmod.is_group_address(group_addr):
@@ -1071,13 +1088,13 @@ class EspHomeMeshTransport(Transport):
             pdus.extend(self._build_pdus(group_addr, access))
         if brightness_pct is not None and color_temp_k is not None:
             used_explicit = True
-            lightness_u16 = _pct_to_lightness(int(brightness_pct))
+            lightness_u16 = _pct_to_lightness(int(brightness_pct), pct_scale=pct_scale)
             kelvin = max(800, min(20000, int(color_temp_k)))
             access = meshmod.OP_CTL_SET_UNACK + _ST_HHhB_LE.pack(lightness_u16, kelvin, 0, self.state.next_tid())
             pdus.extend(self._build_pdus(group_addr, access))
         elif brightness_pct is not None:
             used_explicit = True
-            lightness_u16 = _pct_to_lightness(int(brightness_pct))
+            lightness_u16 = _pct_to_lightness(int(brightness_pct), pct_scale=pct_scale)
             access = meshmod.OP_LIGHTNESS_SET_UNACK + _ST_HB_LE.pack(lightness_u16, self.state.next_tid())
             pdus.extend(self._build_pdus(group_addr, access))
         elif color_temp_k is not None:

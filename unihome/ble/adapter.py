@@ -161,6 +161,7 @@ class MeshNode:
     ele_num: int = 1
     category: str = ""
     mac: str = ""
+    model: str = ""
     prop_ranges: dict[tuple[int, int], tuple[float, float]] = field(default_factory=dict)
 
 
@@ -1554,12 +1555,20 @@ class BleAdapter:
             return self._publish_prop(node.did, 2 + elem_idx, 1, d["on"], src)
         if m.kind == "lightness":
             bri = meshmod.sig_lightness_to_miot(
-                d["lightness"], node.formats, getattr(node, "prop_ranges", None), (2, 2)
+                d["lightness"],
+                node.formats,
+                getattr(node, "prop_ranges", None),
+                (2, 2),
+                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(node, "model", "")),
             )
             return self._publish_prop(node.did, 2, 2, bri, src)
         if m.kind == "ctl":
             bri = meshmod.sig_lightness_to_miot(
-                d["lightness"], node.formats, getattr(node, "prop_ranges", None), (2, 2)
+                d["lightness"],
+                node.formats,
+                getattr(node, "prop_ranges", None),
+                (2, 2),
+                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(node, "model", "")),
             )
             return (
                 self._publish_prop(node.did, 2, 2, bri, src)

@@ -193,3 +193,90 @@ def test_stack_backfills_prop_ranges_and_heals_stale_uint8_rule(tmp_path) -> Non
     assert dev.prop_ranges[(2, 2)] == (1.0, 65535.0)
     assert dev.learned_rules[(2, 2)].fmt == "uint16"
     assert stack.ble._mesh_nodes[55].prop_ranges[(2, 2)] == (1.0, 65535.0)
+
+
+def test_pct_scale_sig_lightness_models() -> None:
+    fmt8 = {(2, 2): "uint8"}
+    assert meshmod.is_pct_sig_lightness_model("lemesh.light.wy0c15") is True
+    assert meshmod.is_pct_sig_lightness_model("trzn.light.wy0a01") is True
+    assert meshmod.is_pct_sig_lightness_model("yeelink.light.stripf") is False
+    assert meshmod.is_pct_sig_lightness_model("lemesh.light.rgba04") is False
+
+    assert meshmod.miot_to_sig_lightness(25, fmt8, None, pct_scale=True) == 25
+    assert meshmod.sig_lightness_to_miot(25, fmt8, None, pct_scale=True) == 25
+    assert meshmod.miot_to_sig_lightness(25, fmt8, None, pct_scale=False) == 16384
+    assert meshmod.sig_lightness_to_miot(32768, fmt8, None, pct_scale=False) == 50
+
+    bus = busmod.EventBus()
+    rec = _PropRec(bus)
+    adapter = BleAdapter(bus)
+    state = MeshStateStore(net_key=NET, app_key=APP, iv_index=0, unicast_address=1)
+    dev_pct = MeshDeviceSpec(
+        did="wy0c15_1",
+        mac="D4:F0:EA:F2:50:12",
+        pri_address=0x4E,
+        ele_num=2,
+        pdid=13525,
+        model="lemesh.light.wy0c15",
+        category="light",
+        learned_proto="sig",
+        learned_rules={(2, 2): MeshRule(siid=2, piid=2, fmt="uint8", index=0, notify="824E")},
+        formats={(2, 2): "uint8", (2, 3): "uint16"},
+    )
+    dev_std = MeshDeviceSpec(
+        did="stripf_1",
+        mac="DC:ED:83:78:A1:B7",
+        pri_address=0x92,
+        ele_num=2,
+        pdid=11901,
+        model="yeelink.light.stripf",
+        category="light",
+        learned_proto="sig",
+        learned_rules={(2, 2): MeshRule(siid=2, piid=2, fmt="uint8", index=0, notify="824E")},
+        formats={(2, 2): "uint8", (2, 3): "uint16"},
+    )
+    state.register_device(dev_pct)
+    state.register_device(dev_std)
+    tr = EspHomeMeshTransport(bus=bus, state=state, adapter=adapter)
+
+    _, acc_pct, _ = _encode_set_access(dev_pct, 2, 2, 25, tid=1)
+    _, acc_std, _ = _encode_set_access(dev_std, 2, 2, 25, tid=2)
+    assert struct.unpack("<H", acc_pct[2:4])[0] == 25
+    assert struct.unpack("<H", acc_std[2:4])[0] == 16384
+
+    assert adapter.ingest_mesh_pdu(_mesh_pdu(meshmod.OP_LIGHTNESS_STATUS + struct.pack("<H", 25), 1, 0x4E)) == 1
+    assert adapter.ingest_mesh_pdu(_mesh_pdu(meshmod.OP_CTL_STATUS + struct.pack("<HH", 75, 4000), 2, 0x4E)) == 2
+    assert (
+        adapter.ingest_mesh_pdu(
+            meshmod.build_unsegmented_access_pdu(
+                net_key=NET,
+                app_key=APP,
+                iv_index=0,
+                seq=3,
+                src=0x4E,
+                dst=0x0001,
+                access=meshmod.OP_LIGHT_HSL_STATUS + struct.pack("<HHH", 50, 0, 0),
+            )
+        )
+        == 2
+    )
+    assert adapter.ingest_mesh_pdu(_mesh_pdu(meshmod.OP_LIGHTNESS_STATUS + struct.pack("<H", 32768), 4, 0x92)) == 1
+
+    pct_bri = [p.value for p in rec.props if p.key.did == "wy0c15_1" and p.key.piid == 2]
+    std_bri = [p.value for p in rec.props if p.key.did == "stripf_1" and p.key.piid == 2]
+    # 0x8278 HSL stays 16-bit (raw 50 -> 0%) while 0x824E/0x8260 decode 0..100 directly.
+    assert pct_bri == [25, 75, 0]
+    assert std_bri == [50]
+
+    msg_pct = meshmod.MeshMessage(src=0x4E, dst=1, kind="lightness", data={"lightness": 25})
+    assert tr._extract_reply_value(dev_pct, 2, 2, msg_pct) == 25
+
+    grp_pdus = tr.build_group_command_pdus(0xC001, brightness_pct=50, pct_scale=True)
+    assert len(grp_pdus) == 1
+    net_grp = meshmod.decrypt_network_pdu(grp_pdus[0], NET, 0)
+    assert net_grp is not None
+    acc_grp = meshmod.decrypt_access(
+        APP, dev=False, iv_index=0, seq=net_grp.seq, src=net_grp.src, dst=net_grp.dst, enc=net_grp.transport_pdu[1:]
+    )
+    assert acc_grp is not None and acc_grp.startswith(meshmod.OP_LIGHTNESS_SET_UNACK)
+    assert struct.unpack("<H", acc_grp[2:4])[0] == 50

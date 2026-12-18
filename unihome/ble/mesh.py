@@ -863,6 +863,20 @@ def decode_access(src: int, dst: int, access: bytes) -> MeshMessage | None:
     return MeshMessage(src, dst, "sig", {"opcode": f"{b0:02x}", "params": access[1:].hex()})
 
 
+SIG_LIGHTNESS_PCT_MODELS: frozenset[str] = frozenset({
+    "lemesh.light.wy0c09",
+    "lemesh.light.wy0c15",
+    "lemesh.light.wy0d02",
+    "trzn.light.wy0a01",
+})
+
+
+def is_pct_sig_lightness_model(model: str) -> bool:
+    """Return True for OEM BLE Mesh light models whose 0x824C/0x824E uses 0..100."""
+    m = (model or "").strip().lower()
+    return m in SIG_LIGHTNESS_PCT_MODELS
+
+
 def sig_lightness_scale(
     formats: Mapping[tuple[int, int], str] | None,
     prop_ranges: Mapping[tuple[int, int], tuple[float, float]] | None = None,
@@ -893,11 +907,15 @@ def sig_lightness_to_miot(
     formats: Mapping[tuple[int, int], str] | None,
     prop_ranges: Mapping[tuple[int, int], tuple[float, float]] | None = None,
     key: tuple[int, int] = (2, 2),
+    *,
+    pct_scale: bool = False,
 ) -> int:
     """Convert raw SIG Mesh Lightness (`0..65535`) to the device's MIoT scale."""
     v = max(0, min(65535, int(lightness_u16)))
     _lo, hi = sig_lightness_scale(formats, prop_ranges, key)
     if hi >= 65535.0:
+        return v
+    if pct_scale and hi <= 100.0 and v <= 100:
         return v
     return round(v * hi / 65535.0)
 
@@ -907,6 +925,8 @@ def miot_to_sig_lightness(
     formats: Mapping[tuple[int, int], str] | None,
     prop_ranges: Mapping[tuple[int, int], tuple[float, float]] | None = None,
     key: tuple[int, int] = (2, 2),
+    *,
+    pct_scale: bool = False,
 ) -> int:
     """Convert a device MIoT brightness value to raw SIG Mesh Lightness (`0..65535`)."""
     val = int(raw_bri)
@@ -914,6 +934,8 @@ def miot_to_sig_lightness(
     if hi >= 65535.0:
         return max(0, min(65535, val))
     clamped = max(0, min(round(hi), val))
+    if pct_scale and hi <= 100.0:
+        return clamped
     return 0 if clamped == 0 else max(1, min(65535, round(clamped * 65535.0 / hi)))
 
 
