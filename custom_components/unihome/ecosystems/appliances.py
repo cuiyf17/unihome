@@ -522,7 +522,7 @@ def _extract_ha_device_entities(
             "unit": str(attrs.get("unit_of_measurement") or ""),
             "cur_val": st_val,
             "state": st_val,
-            "disabled": False,
+            "disabled": getattr(ent, "disabled_by", None) is not None,
             "supported_features": int(attrs.get("supported_features") or getattr(ent, "supported_features", 0) or 0),
         }
         if source_domain:

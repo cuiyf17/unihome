@@ -125,6 +125,19 @@ def _resolve_entity_room(hass: Any, entity_id: str, cfg_room: str) -> str:
     return ""
 
 
+def _is_entity_disabled(hass: Any, entity_id: str) -> bool:
+    if not entity_id:
+        return False
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        ent_reg = er.async_get(hass)
+        ent_entry = ent_reg.async_get(entity_id) if ent_reg is not None else None
+        return ent_entry is not None and getattr(ent_entry, "disabled_by", None) is not None
+    except Exception:
+        return False
+
+
 def _card_category(domain: str) -> str:
     if domain in ("input_boolean", "valve"):
         return "switch"
@@ -206,7 +219,7 @@ def build_ha_entity_card_row(
                 "unit": attrs.get("unit_of_measurement"),
                 "assumed_state": bool(attrs.get("assumed_state")),
                 "entity_category": None,
-                "disabled": False,
+                "disabled": _is_entity_disabled(hass, eid),
             }
         ],
     }

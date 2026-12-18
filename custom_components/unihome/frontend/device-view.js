@@ -775,6 +775,13 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .ht-tooltip{position:absolute;top:6px;inset-inline-start:10px;z-index:3;pointer-events:none;padding:4px 9px;border-radius:9px;font-size:11.5px;font-weight:500;background:color-mix(in oklab,var(--uh-s1) 94%,var(--uh-s0));border:1px solid var(--uh-div);box-shadow:0 3px 10px rgba(15,23,42,.12);white-space:nowrap}
 .ht-tooltip[hidden],.ht-svg [hidden]{display:none !important}
 .ht-note{margin:2px 0 0;font-size:11.5px;text-align:center;color:var(--uh-sec)}
+.ht-stat-pair{display:grid;gap:3px;margin-top:2px}
+.ht-sv{display:flex;align-items:baseline;gap:4px;min-inline-size:0;flex-wrap:wrap}
+.ht-sv b{font-size:12.5px}
+.ht-sv em{font-style:normal;font-size:10.5px;color:var(--uh-sec);margin-inline-start:auto}
+.ht-dot{width:6px;height:6px;border-radius:50%;flex:none;align-self:center}
+.ht-ax-t{fill:light-dark(#c2410c,#fb923c)}
+.ht-ax-h{fill:light-dark(#0369a1,#38bdf8)}
 .ht-shimmer{height:152px;border-radius:12px;background:linear-gradient(90deg,color-mix(in oklab,var(--uh-sec) 8%,transparent) 25%,color-mix(in oklab,var(--uh-sec) 15%,transparent) 50%,color-mix(in oklab,var(--uh-sec) 8%,transparent) 75%);background-size:200% 100%;animation:htShimmer 1.3s infinite linear}
 @keyframes htShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .ht-empty{min-height:110px;display:flex;align-items:center;justify-content:center;font-size:12.5px;color:var(--uh-sec);border-radius:12px;border:1px dashed var(--uh-div)}
@@ -1154,6 +1161,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
   const hint = entHint(e, st, activeInHa, isZh);
   const metaHtml = [
     !activeInHa && e.siid != null ? `<span class="pill pri">${esc(s.miot_direct)}</span>${tag ? `<code>${esc(tag)}</code>` : ""}` : "",
+    !activeInHa && e.video_sid && e.key === "ir_led" ? `<span class="pill pri">${esc(isZh ? "G2H 直连" : "G2H Direct")}</span>` : "",
     hint ? `<span>${esc(hint)}</span>` : "",
   ].filter(Boolean).join("");
 
@@ -1194,6 +1202,10 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
         return wrap(`<button type="button" class="tog ${on ? "on" : ""}" aria-pressed="${!!on}" data-a="lazy" data-mod="device" data-fn="miot_toggle" ${miotA} data-piid="${e.piid}" data-cur="${on ? "1" : "0"}"></button>`);
       }
     }
+  }
+  if (!activeInHa && e.video_sid && e.key === "ir_led") {
+    const on = e.cur_val === true || e.cur_val === "on" || st.state === "on";
+    return wrap(`<button type="button" class="tog ${on ? "on" : ""}" aria-pressed="${on}" data-a="lazy" data-mod="device" data-fn="g2h_ir_toggle" data-sid="${esc(e.video_sid)}" data-did="${esc(did)}" data-cur="${on ? "1" : "0"}"></button>`);
   }
 
   const eidAttr = `data-eid="${esc(eid)}"`;
@@ -1713,7 +1725,7 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const isOn = hasValState(st.state) && st.state !== "off" && st.state !== "standby";
     const sleepEnt = ctlEnts.find((ce) => !ce.disabled && ce.platform === "switch" && /sleep|privacy|休眠|隐私/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const motionEnt = ctlEnts.find((ce) => !ce.disabled && ce.platform === "switch" && /motion|detect|移动|侦测/i.test(`${ce.key || ""} ${ce.name || ""}`));
-    const irEnt = ctlEnts.find((ce) => !ce.disabled && ce.platform === "switch" && /ir_led|night_vision|红外|补光|夜视/i.test(`${ce.key || ""} ${ce.name || ""}`));
+    const irEnt = ctlEnts.find((ce) => (!ce.disabled || (ce.key === "ir_led" && ce.video_sid)) && ce.platform === "switch" && /ir_led|night_vision|红外|补光|夜视/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const snapBtn = ctlEnts.find((ce) => !ce.disabled && ce.platform === "button" && /snap|photo|capture|抓拍/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const ptzUp = ctlEnts.find((ce) => !ce.disabled && ce.platform === "button" && /up|tilt_up|上/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const ptzDn = ctlEnts.find((ce) => !ce.disabled && ce.platform === "button" && /down|tilt_down|下/i.test(`${ce.key || ""} ${ce.name || ""}`));
@@ -1737,7 +1749,15 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
         ${snapBtn?.entity_id ? `<button type="button" class="btn sm" data-a="svc" data-domain="button" data-svc="press" data-eid="${esc(snapBtn.entity_id)}">${icon("camera-outline", 15)}${esc(s.cam_snap)}</button>` : ""}
         ${sleepEnt?.entity_id ? (() => { const on2 = entState(panel, sleepEnt).state === "on"; return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(sleepEnt.entity_id)}">${esc(s.cam_sleep)}</button>`; })() : ""}
         ${motionEnt?.entity_id ? (() => { const on2 = entState(panel, motionEnt).state === "on"; return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(motionEnt.entity_id)}">${icon("motion-sensor", 14)}${esc(s.cam_motion)}</button>`; })() : ""}
-        ${irEnt?.entity_id ? (() => { const on2 = entState(panel, irEnt).state === "on"; return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(irEnt.entity_id)}">${icon("brightness-6", 14)}${esc(s.cam_ir)}</button>`; })() : ""}
+        ${irEnt ? (() => {
+          const irSt = entState(panel, irEnt);
+          const directG2h = !!(irEnt.video_sid && (irEnt.disabled || !irEnt.entity_id || irSt.state === "unavailable"));
+          const on2 = directG2h ? (irEnt.cur_val === true || irEnt.cur_val === "on" || irSt.state === "on") : irSt.state === "on";
+          if (directG2h) {
+            return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" aria-pressed="${on2}" data-a="lazy" data-mod="device" data-fn="g2h_ir_toggle" data-sid="${esc(irEnt.video_sid)}" data-did="${esc(dev.did)}" data-cur="${on2 ? "1" : "0"}">${icon("brightness-6", 14)}${esc(s.cam_ir)}</button>`;
+          }
+          return irEnt.entity_id ? `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" aria-pressed="${on2}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(irEnt.entity_id)}">${icon("brightness-6", 14)}${esc(s.cam_ir)}</button>` : "";
+        })() : ""}
       </div>
       ${hasPtz ? `<div class="uh-ctl-block"><div class="uh-ctl-hd"><span>${esc(s.cam_ptz)}</span></div><div class="mi-ptz"><span></span>${ptzBtn(ptzUp, "arrow-up")}<span></span>${ptzBtn(ptzL, "chevron-right", "transform:scaleX(-1)")}${ptzBtn(ptzHome, "radiobox-marked")}${ptzBtn(ptzR, "chevron-right")}<span></span>${ptzBtn(ptzDn, "arrow-down")}<span></span></div></div>` : ""}
       ${stripHtml}
@@ -2291,7 +2311,12 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
 
   const activePts = metric === "hum" ? hPts : tPts;
   const activeUnit = metric === "hum" ? humUnit : tempUnit;
-  const st = _buildHtSeriesStats(activePts);
+  const isBoth = metric === "both" && hasBoth;
+  const fmtHum = (v) => { const r = Number(v.toFixed(1)); return Number.isInteger(r) ? String(r) : r.toFixed(1); };
+  const fmtActive = (v) => (metric === "hum" ? fmtHum(v) : v.toFixed(1));
+  const tSt = _buildHtSeriesStats(tPts);
+  const hSt = _buildHtSeriesStats(hPts);
+  const st = metric === "hum" ? hSt : tSt;
 
   const metricTabs = hasBoth
     ? `<div class="ht-seg" role="group" aria-label="${esc(isZh ? "图表指标" : "Chart metric")}">
@@ -2303,23 +2328,28 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     ${[["24h", isZh ? "24小时" : "24h"], ["7d", isZh ? "7天" : "7d"], ["30d", isZh ? "30天" : "30d"]].map(([id, lbl]) => `<button type="button" aria-pressed="${range === id}" data-a="lazy" data-mod="device" data-fn="ht_range" data-val="${id}">${esc(lbl)}</button>`).join("")}
   </div>`;
 
-  const statsHtml = st ? `<div class="ht-stats">
-    <div class="ht-stat"><small>${esc(isZh ? "最高" : "High")}</small><b class="num">${st.max.toFixed(1)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.maxTs, range))}</small></div>
-    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><b class="num">${st.avg.toFixed(1)}${esc(activeUnit)}</b><small>${esc(metric === "hum" ? (isZh ? "相对湿度" : "Humidity") : (isZh ? "均值" : "Mean"))}</small></div>
-    <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><b class="num">${st.min.toFixed(1)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.minTs, range))}</small></div>
-  </div>` : "";
+  const svRow = (color, valTxt, unitTxt, noteTxt) => `<div class="ht-sv"><span class="ht-dot" style="background:${color}"></span><b class="num">${valTxt}${esc(unitTxt)}</b><em>${esc(noteTxt)}</em></div>`;
+  const statsHtml = isBoth && (tSt || hSt) ? `<div class="ht-stats">
+    <div class="ht-stat"><small>${esc(isZh ? "最高" : "High")}</small><div class="ht-stat-pair">${tSt ? svRow("#f97316", tSt.max.toFixed(1), tempUnit, _fmtHtTick(tSt.maxTs, range)) : ""}${hSt ? svRow("#0ea5e9", fmtHum(hSt.max), humUnit, _fmtHtTick(hSt.maxTs, range)) : ""}</div></div>
+    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><div class="ht-stat-pair">${tSt ? svRow("#f97316", tSt.avg.toFixed(1), tempUnit, isZh ? "温度" : "Temp") : ""}${hSt ? svRow("#0ea5e9", fmtHum(hSt.avg), humUnit, isZh ? "湿度" : "Hum") : ""}</div></div>
+    <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><div class="ht-stat-pair">${tSt ? svRow("#f97316", tSt.min.toFixed(1), tempUnit, _fmtHtTick(tSt.minTs, range)) : ""}${hSt ? svRow("#0ea5e9", fmtHum(hSt.min), humUnit, _fmtHtTick(hSt.minTs, range)) : ""}</div></div>
+  </div>` : (st ? `<div class="ht-stats">
+    <div class="ht-stat"><small>${esc(isZh ? "最高" : "High")}</small><b class="num">${fmtActive(st.max)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.maxTs, range))}</small></div>
+    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><b class="num">${fmtActive(st.avg)}${esc(activeUnit)}</b><small>${esc(metric === "hum" ? (isZh ? "相对湿度" : "Humidity") : (isZh ? "均值" : "Mean"))}</small></div>
+    <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><b class="num">${fmtActive(st.min)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.minTs, range))}</small></div>
+  </div>` : "");
 
   let chartBody;
   if (hist.status === "loading" && !tPts.length && !hPts.length) {
     chartBody = `<div class="ht-shimmer" aria-label="${esc(isZh ? "加载历史记录…" : "Loading history…")}"></div>`;
-  } else if ((metric === "both" && !tPts.length && !hPts.length) || (metric !== "both" && !activePts.length)) {
+  } else if ((isBoth && !tPts.length && !hPts.length) || (!isBoth && !activePts.length)) {
     chartBody = `<div class="ht-empty">${esc(isZh ? "暂无历史记录" : "No history recorded yet")}</div>`;
   } else {
-    const W = 480, H = 168, padL = 38, padR = 14, padT = 14, padB = 24;
+    const W = 480, H = isBoth ? 176 : 168, padL = 48, padR = isBoth ? 44 : 14, padT = isBoth ? 24 : 14, padB = 24;
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const isF = _isTempF(tempUnit);
     const tComfLo = isF ? 64.4 : 18, tComfHi = isF ? 78.8 : 26;
-    const timePts = metric === "both" ? [...tPts, ...hPts] : (metric === "hum" ? hPts : tPts);
+    const timePts = isBoth ? [...tPts, ...hPts] : (metric === "hum" ? hPts : tPts);
     let minTs = Infinity, maxTs = -Infinity;
     for (const p of timePts) {
       if (p.ts < minTs) minTs = p.ts;
@@ -2330,7 +2360,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     const singleTs = timePts.every((p) => p.ts === minTs);
     const xOf = (ts) => singleTs ? padL + plotW / 2 : padL + ((ts - minTs) / (maxTs - minTs)) * plotW;
 
-    const boundsFor = (pts, comfortMin, comfortMax) => {
+    const boundsFor = (pts, comfortMin, comfortMax, clampPct = false) => {
       if (!pts.length) return { lo: comfortMin, hi: comfortMax };
       let lo = Infinity, hi = -Infinity;
       for (const p of pts) {
@@ -2339,10 +2369,19 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
       }
       if (hi - lo < 2) { const mid = (lo + hi) / 2; lo = mid - 2; hi = mid + 2; }
       const pad = (hi - lo) * 0.14;
-      return { lo: lo - pad, hi: hi + pad };
+      let outLo = lo - pad, outHi = hi + pad;
+      if (clampPct) {
+        outLo = Math.max(0, outLo);
+        outHi = Math.min(100, outHi);
+        if (outHi - outLo < 2) {
+          outLo = Math.max(0, outHi - 4);
+          outHi = Math.min(100, outLo + 4);
+        }
+      }
+      return { lo: outLo, hi: outHi };
     };
-    const b1 = boundsFor(metric === "hum" ? hPts : tPts, metric === "hum" ? 40 : tComfLo, metric === "hum" ? 60 : tComfHi);
-    const b2 = boundsFor(hPts, 40, 60);
+    const b1 = boundsFor(metric === "hum" ? hPts : tPts, metric === "hum" ? 40 : tComfLo, metric === "hum" ? 60 : tComfHi, metric === "hum");
+    const b2 = boundsFor(hPts, 40, 60, true);
     const yOf = (v, b) => padT + plotH - ((v - b.lo) / Math.max(0.01, b.hi - b.lo)) * plotH;
 
     const isHumMain = metric === "hum";
@@ -2357,10 +2396,21 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
       return bot > top + 2 ? `<rect x="${padL}" y="${top.toFixed(1)}" width="${plotW}" height="${(bot - top).toFixed(1)}" fill="rgba(16,185,129,0.08)" rx="2"/>` : "";
     })();
 
+    const axisHeaders = isBoth
+      ? `<text x="${padL}" y="11" text-anchor="start" font-size="10" font-weight="600" class="ht-ax-t">${esc(`${isZh ? "温度" : "Temp"}(${tempUnit})`)}</text><text x="${W - padR}" y="11" text-anchor="end" font-size="10" font-weight="600" class="ht-ax-h">${esc(`${isZh ? "湿度" : "Hum"}(${humUnit})`)}</text>`
+      : "";
+
     const gridLines = [0, 0.5, 1].map((f) => {
       const y = padT + f * plotH;
       const v = b1.hi - f * (b1.hi - b1.lo);
-      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3"/><text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.55">${v.toFixed(isHumMain ? 0 : 1)}</text>`;
+      const lTxt = `${isHumMain ? Math.round(v) : v.toFixed(1)}${esc(activeUnit)}`;
+      const lAttr = isBoth ? `class="ht-ax-t" fill-opacity="0.9"` : `fill="currentColor" fill-opacity="0.55"`;
+      let rLbl = "";
+      if (isBoth) {
+        const v2 = b2.hi - f * (b2.hi - b2.lo);
+        rLbl = `<text x="${W - padR + 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="start" font-size="9.5" class="ht-ax-h" fill-opacity="0.9">${Math.round(v2)}${esc(humUnit)}</text>`;
+      }
+      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3"/><text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="9.5" ${lAttr}>${lTxt}</text>${rLbl}`;
     }).join("");
 
     const c1 = (metric === "hum" ? hPts : tPts).map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b1), p }));
@@ -2375,11 +2425,16 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     }
 
     let secSvg = "";
-    const c2 = metric === "both" ? hPts.map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b2), p })) : [];
+    const c2 = isBoth ? hPts.map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b2), p })) : [];
+    const overlapSingle = isBoth && c1.length === 1 && c2.length === 1 && Math.abs(c1[0].y - c2[0].y) <= 4;
     if (c2.length >= 2) {
       secSvg = `<path d="${_smoothSvgPath(c2)}" fill="none" stroke="${secColor}" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 3"/>`;
     } else if (c2.length === 1) {
-      secSvg = `<circle cx="${c2[0].x.toFixed(1)}" cy="${c2[0].y.toFixed(1)}" r="3.5" fill="${secColor}"/>`;
+      const secGuide = (!c1.length || Math.abs(c2[0].y - c1[0].y) > 4)
+        ? `<line x1="${padL}" y1="${c2[0].y.toFixed(1)}" x2="${W - padR}" y2="${c2[0].y.toFixed(1)}" stroke="${secColor}" stroke-opacity="0.32" stroke-dasharray="4 4" stroke-width="1.5"/>`
+        : "";
+      const c2x = overlapSingle ? c2[0].x + 5 : c2[0].x;
+      secSvg = `${secGuide}<circle cx="${c2x.toFixed(1)}" cy="${c2[0].y.toFixed(1)}" r="${overlapSingle ? "4.5" : "3.5"}" fill="${secColor}"${overlapSingle ? ' stroke="#fff" stroke-width="1.4"' : ""}/>`;
     }
 
     const tickFracs = singleTs ? [0.5] : [0, 0.5, 1];
@@ -2400,24 +2455,25 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
         }
       }
       const tStr = _fmtHtTick(c.p.ts, range);
-      const lbl = metric === "both" && near2
-        ? `${tStr} · ${c.p.val.toFixed(1)}${tempUnit} / ${near2.p.val.toFixed(0)}${humUnit}`
-        : `${tStr} · ${c.p.val.toFixed(isHumMain ? 0 : 1)}${activeUnit}${c.p.min != null && c.p.max != null && range !== "24h" ? ` (${c.p.min.toFixed(0)}–${c.p.max.toFixed(0)})` : ""}`;
+      const lbl = isBoth && near2
+        ? `${tStr} · ${c.p.val.toFixed(1)}${tempUnit} / ${fmtHum(near2.p.val)}${humUnit}`
+        : `${tStr} · ${fmtActive(c.p.val)}${activeUnit}${c.p.min != null && c.p.max != null && range !== "24h" ? ` (${fmtActive(c.p.min)}–${fmtActive(c.p.max)})` : ""}`;
       return { x: Number(c.x.toFixed(1)), y1: Number(c.y.toFixed(1)), y2: near2 ? Number(near2.y.toFixed(1)) : null, label: lbl };
     });
 
     const ttlId = `uh-ht-ttl-${String(dev.did || "").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     const singleNote = singleTs ? `<p class="ht-note">${esc(isZh ? "当前仅 1 条记录，待下次数值变化后自动连成曲线" : "Only 1 data point so far; a line will appear after the next reading.")}</p>` : "";
+    const c1x = overlapSingle ? c1[0].x - 5 : (c1.length === 1 ? c1[0].x : 0);
     chartBody = `<div class="ht-svg-wrap" data-pts="${esc(JSON.stringify(scrubPts))}">
       <div class="ht-tooltip" hidden></div>
       <svg class="ht-svg" role="img" viewBox="0 0 ${W} ${H}" aria-labelledby="${ttlId}">
         <title id="${ttlId}">${esc(`${dev.name || dev.did} ${isZh ? "历史趋势" : "History"}`)}</title>
         <defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${mainColor}" stop-opacity="0.24"/><stop offset="100%" stop-color="${mainColor}" stop-opacity="0.01"/></linearGradient></defs>
-        ${metric !== "both" ? cBand : ""}
-        ${gridLines}${ribbon}
+        ${!isBoth ? cBand : ""}
+        ${axisHeaders}${gridLines}${ribbon}
         ${area1 ? `<path d="${area1}" fill="url(#${gradId})"/>` : ""}
         ${c1.length >= 2 ? `<path d="${path1}" fill="none" stroke="${mainColor}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
-        ${c1.length === 1 ? `<line x1="${padL}" y1="${c1[0].y.toFixed(1)}" x2="${W - padR}" y2="${c1[0].y.toFixed(1)}" stroke="${mainColor}" stroke-opacity="0.32" stroke-dasharray="4 4" stroke-width="1.5"/><circle cx="${c1[0].x.toFixed(1)}" cy="${c1[0].y.toFixed(1)}" r="4" fill="${mainColor}"/>` : ""}
+        ${c1.length === 1 ? `<line x1="${padL}" y1="${c1[0].y.toFixed(1)}" x2="${W - padR}" y2="${c1[0].y.toFixed(1)}" stroke="${mainColor}" stroke-opacity="0.32" stroke-dasharray="4 4" stroke-width="1.5"/><circle cx="${c1x.toFixed(1)}" cy="${c1[0].y.toFixed(1)}" r="${overlapSingle ? "4.5" : "4"}" fill="${mainColor}"${overlapSingle ? ' stroke="#fff" stroke-width="1.4"' : ""}/>` : ""}
         ${secSvg}
         <line data-ht-cross x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="2 2" hidden/>
         <circle data-ht-dot1 cx="0" cy="0" r="4" fill="${mainColor}" stroke="#fff" stroke-width="1.5" hidden/>
@@ -3265,9 +3321,10 @@ export function classifyDeviceEntities(dev, ents, panel) {
       devSetEnts.push(e);
       continue;
     }
+    const isDirectG2hIr = e.key === "ir_led" && !!e.video_sid;
     if (
       e.entity_category === "config"
-      || e.disabled
+      || (e.disabled && !isDirectG2hIr)
       || (!e.primary && !/dual_heater/i.test(txt) && !/^resn\d+/i.test(e.key || "") && _FEAT_SET_RE.test(txt))
     ) {
       featEnts.push(e);
@@ -3331,8 +3388,9 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     return panel && typeof panel._pathLabel === "function" ? panel._pathLabel(n) : n;
   };
 
-  const activeCtlCount = ctlEnts.filter((e) => !e.disabled).length;
-  const statusEnts = ctlEnts.filter((e) => !e.disabled && !_STATELESS_CTL_PLATFORMS.has(e.platform));
+  const isLiveCtl = (e) => !e.disabled || (e.key === "ir_led" && !!e.video_sid);
+  const activeCtlCount = ctlEnts.filter(isLiveCtl).length;
+  const statusEnts = ctlEnts.filter((e) => isLiveCtl(e) && !_STATELESS_CTL_PLATFORMS.has(e.platform));
   const hasControls = Boolean(activeCtlCount || isSpeaker || children.length);
   const sensCount = sensEnts.length + diagEnts.length;
   const sensTabCount = statusEnts.length + sensCount;
@@ -3359,7 +3417,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const isSchedEnt = (e) => /预约\d|定时\d|定时器|resn\d|schedule|timer|start_in_relative/i.test(`${e.name || ""} ${e.key || ""} ${e.entity_id || ""}`);
   const splitEnts = (list) => {
     const main = [], sched = [], dis = [];
-    for (const e of list) (e.disabled ? dis : isSchedEnt(e) ? sched : main).push(e);
+    for (const e of list) ((e.disabled && !(e.key === "ir_led" && e.video_sid)) ? dis : isSchedEnt(e) ? sched : main).push(e);
     return { main, sched, dis };
   };
   const schedFold = (list, bindKey = "sched_open") => {
@@ -4599,6 +4657,29 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       setMiotCurVal(panel, ds.did, ds.siid, ds.piid, next);
       panel._toast(s.saved);
       return panel._render();
+    }
+    case "g2h_ir_toggle": {
+      const sid = String(ds.sid || "").trim();
+      const next = ds.cur !== "1";
+      const res = await panel._ws("unihome/ecosystem_action", {
+        protocol: "video",
+        action: "g2h_ir_led",
+        config: { id: sid, enabled: next },
+      });
+      const irOn = res && typeof res.ir_on === "boolean" ? res.ir_on : next;
+      const irState = irOn ? "on" : "off";
+      for (const list of [panel._devs, panel._s?.devices]) {
+        if (!Array.isArray(list)) continue;
+        const dev = list.find((d) => d && d.did === ds.did);
+        const ent = dev?.entities?.find((e) => e && e.key === "ir_led");
+        if (ent) { ent.cur_val = irState; ent.state = irState; }
+      }
+      if (res && res.video && panel._s) {
+        if (!panel._s.eco) panel._s.eco = {};
+        panel._s.eco.video = res.video;
+      }
+      panel._toast(`${s.cam_ir} · ${irOn ? s.power_on : s.power_off}`);
+      return renderDlg();
     }
     case "miot_action":
       await panel._hass.callService("unihome", "call_action", { did: ds.did, siid: Number(ds.siid), aiid: Number(ds.aiid), params: [] });

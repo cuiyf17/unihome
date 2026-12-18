@@ -2254,6 +2254,11 @@ class LightGroupManager:
                 "hide_members": bool(cfg_row.get("hide_members", False)),
                 "group_id": gid,
             }
+        lg_disabled = False
+        if eid and ereg is not None:
+            with contextlib.suppress(Exception):
+                ent_reg_obj = ereg.async_get(eid)
+                lg_disabled = ent_reg_obj is not None and getattr(ent_reg_obj, "disabled_by", None) is not None
         ent_list = [{
             "key": "light",
             "entity_id": eid,
@@ -2261,7 +2266,7 @@ class LightGroupManager:
             "platform": "light",
             "domain": "light",
             "primary": True,
-            "disabled": False,
+            "disabled": lg_disabled,
             "cur_val": st_val,
             "state": st_val,
             "attributes": attrs,

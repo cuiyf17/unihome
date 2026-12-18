@@ -1492,6 +1492,38 @@ try {
     };
     const lockHtml = Dev.renderDeviceDialog({ dev: lockNoCamDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
     assert.doesNotMatch(lockHtml, /ht-stage|ht-chart-card/);
+
+    // Dual-axis mode renders both temp and humidity stats, dual Y-axis units/headers, and offsets overlapping single dots
+    const htBothHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: { ht_metric: "both", ht_range: "24h" }, busy: new Set() });
+    assert.match(htBothHtml, /ht-stat-pair/);
+    const htStatsMatch = htBothHtml.match(/<div class="ht-stats">[\s\S]*?<\/div>\s*<div class="ht-svg-wrap"/);
+    assert.ok(htStatsMatch);
+    assert.match(htStatsMatch[0], /°C/);
+    assert.match(htStatsMatch[0], /%/);
+    const htBothSvg = htBothHtml.match(/<svg[^>]+ht-svg[^>]*>[\s\S]*?<\/svg>/);
+    assert.ok(htBothSvg);
+    assert.match(htBothSvg[0], /ht-ax-t/);
+    assert.match(htBothSvg[0], /ht-ax-h/);
+    assert.match(htBothSvg[0], /class="ht-ax-h"[^>]*>\d+%/);
+    assert.match(htBothSvg[0], /stroke="#fff" stroke-width="1\.4"/);
+    assert.doesNotMatch(htBothHtml, /undefined|NaN|\[object /);
+
+    // G2H camera with disabled HA IR switch renders direct g2h_ir_toggle instead of broken switch.turn_on
+    const g2hDev = {
+      did: "video_g2h_120", name: "客厅摄像头", model: "G2H", room: "客厅",
+      protocol: "webrtc_direct", category: "camera", online: true, path: "G2H 内存直通",
+      entities: [
+        { key: "camera", entity_id: "camera.ke_ting_g2h", name: "客厅摄像头", platform: "camera", domain: "camera", primary: true, disabled: false, cur_val: "idle", state: "idle" },
+        { key: "ir_led", entity_id: "switch.ke_ting_ir", name: "红外夜视补光", platform: "switch", domain: "switch", primary: false, disabled: true, video_sid: "g2h_120", cur_val: "off", state: "off" },
+      ],
+    };
+    hass.states["camera.ke_ting_g2h"] = { state: "idle", attributes: {} };
+    const g2hHtml = Dev.renderDeviceDialog({ dev: g2hDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "control", draft: {}, busy: new Set() });
+    assert.match(g2hHtml, /data-fn="g2h_ir_toggle"/);
+    assert.match(g2hHtml, /data-sid="g2h_120"/);
+    assert.match(g2hHtml, /data-fn="enable_ent"/);
+    assert.doesNotMatch(g2hHtml, /data-svc="turn_on"[^>]*data-eid="switch\.ke_ting_ir"/);
+    assert.doesNotMatch(g2hHtml, /data-eid="switch\.ke_ting_ir"[^>]*data-svc="turn_on"/);
   } finally {
     hass.connection.sendMessagePromise = origSend;
   }

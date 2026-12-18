@@ -1190,6 +1190,90 @@ def test_g2h_ir_led_switch_and_ws_action(monkeypatch):
     assert any(e["key"] == "ir_led" and e["entity_id"] == "switch.er_tong_fang_ir" for e in rows[0]["entities"])
 
 
+def test_g2h_panel_row_reports_disabled_ir_switch_and_video_sid(monkeypatch):
+    import sys
+    import types
+    from custom_components.unihome.core.ha_entity_cards import build_ha_entity_card_row
+    from custom_components.unihome.ecosystems.appliances import _extract_ha_device_entities
+
+    reg_entries = {
+        "camera.ke_ting_she_xiang_tou": SimpleNamespace(entity_id="camera.ke_ting_she_xiang_tou", disabled_by=None),
+        "switch.ke_ting_ir": SimpleNamespace(entity_id="switch.ke_ting_ir", disabled_by="user"),
+        "switch.ha_card_disabled": SimpleNamespace(entity_id="switch.ha_card_disabled", disabled_by="user", domain="switch", name="Disabled Switch"),
+    }
+
+    class _FakeEntityReg:
+        def async_get(self, entity_id: str):
+            return reg_entries.get(entity_id)
+
+        def async_get_entity_id(self, domain: str, platform: str, unique_id: str):
+            if domain == "camera" and unique_id.endswith("g2h_120"):
+                return "camera.ke_ting_she_xiang_tou"
+            if domain == "switch" and unique_id == "unihome_video_ir_g2h_120":
+                return "switch.ke_ting_ir"
+            return None
+
+    fake_er = types.ModuleType("homeassistant.helpers.entity_registry")
+    fake_er.async_get = lambda _hass: _FakeEntityReg()
+    fake_dr = types.ModuleType("homeassistant.helpers.device_registry")
+    fake_dr.async_get = lambda _hass: SimpleNamespace(async_get_device=lambda **_kw: None, async_get=lambda _id: None)
+    fake_ar = types.ModuleType("homeassistant.helpers.area_registry")
+    fake_ar.async_get = lambda _hass: SimpleNamespace(async_list_areas=lambda: [], async_get_area=lambda _id: None)
+    fake_helpers = types.ModuleType("homeassistant.helpers")
+    fake_helpers.entity_registry = fake_er
+    fake_helpers.device_registry = fake_dr
+    fake_helpers.area_registry = fake_ar
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers", fake_helpers)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.entity_registry", fake_er)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.device_registry", fake_dr)
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.area_registry", fake_ar)
+
+    opts: dict[str, Any] = {
+        "video": {
+            "enabled": True,
+            "sources": {
+                "g2h_120": {
+                    "id": "g2h_120",
+                    "kind": "g2h_ram",
+                    "name": "客厅摄像头",
+                    "host": "10.0.0.120",
+                    "port": 554,
+                    "path": "/14",
+                    "mac": "54:ef:44:20:51:f7",
+                    "enabled": True,
+                }
+            },
+            "lock_cameras": {},
+        }
+    }
+    rt = SimpleNamespace(
+        options=opts,
+        language="zh-Hans",
+        option=lambda k, d=None: opts.get(k, d),
+        excluded=set(),
+        _bridged_ha_cache={},
+        panel_push=lambda _ev, _data: None,
+    )
+    hass = SimpleNamespace(data={}, states={})
+    mgr = VideoManager(hass, SimpleNamespace(options=opts, entry_id="e1"), rt, token_store=MemoryTokenStore())
+    mgr._direct_entities["g2h_120"] = SimpleNamespace(entity_id="camera.ke_ting_she_xiang_tou")
+    mgr._ir_switches["g2h_120"] = SimpleNamespace(entity_id="switch.ke_ting_ir")
+    mgr._ir_state_by_sid["g2h_120"] = False
+
+    rows = mgr.collect_panel_device_rows(allow_recheck=False)
+    assert len(rows) == 1
+    by_key = {e["key"]: e for e in rows[0]["entities"]}
+    assert by_key["camera"]["disabled"] is False
+    assert by_key["ir_led"]["disabled"] is True
+    assert by_key["ir_led"]["video_sid"] == "g2h_120"
+
+    card = build_ha_entity_card_row(hass, "switch.ha_card_disabled")
+    assert card["entities"][0]["disabled"] is True
+
+    extracted, _avail = _extract_ha_device_entities([reg_entries["switch.ha_card_disabled"]], hass.states)
+    assert extracted[0]["disabled"] is True
+
+
 def test_camera_action_method_resolves_p2p_stream_safely():
     spec = parse_spec({
         "type": "urn:miot-spec-v2:device:video-doorbell:0000A03A:loock-v02:1",

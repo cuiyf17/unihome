@@ -1094,6 +1094,14 @@ class VideoManager:
                 if not ir_eid and ereg is not None:
                     with contextlib.suppress(Exception):
                         ir_eid = ereg.async_get_entity_id("switch", DOMAIN, f"unihome_video_ir_{sid}") or ""
+            def _is_reg_disabled(entity_id: str) -> bool:
+                if not entity_id or ereg is None:
+                    return False
+                with contextlib.suppress(Exception):
+                    entry_obj = ereg.async_get(entity_id)
+                    return entry_obj is not None and getattr(entry_obj, "disabled_by", None) is not None
+                return False
+
             ent_list = [{
                 "key": "camera",
                 "entity_id": eid,
@@ -1101,7 +1109,7 @@ class VideoManager:
                 "platform": "camera",
                 "domain": "camera",
                 "primary": True,
-                "disabled": False,
+                "disabled": _is_reg_disabled(eid),
                 "cur_val": state_val,
                 "state": state_val,
             }] if eid else []
@@ -1111,17 +1119,20 @@ class VideoManager:
                 if ir_val is None and sid in self._ir_state_by_sid:
                     ir_val = "on" if self._ir_state_by_sid[sid] else "off"
                 ir_val = str(ir_val or "unknown")
-                ent_list.append({
+                ir_row: dict[str, Any] = {
                     "key": "ir_led",
                     "entity_id": ir_eid,
                     "name": "红外夜视补光",
                     "platform": "switch",
                     "domain": "switch",
                     "primary": False,
-                    "disabled": False,
+                    "disabled": _is_reg_disabled(ir_eid),
                     "cur_val": ir_val,
                     "state": ir_val,
-                })
+                }
+                if kind == "g2h_ram":
+                    ir_row["video_sid"] = sid
+                ent_list.append(ir_row)
             did = f"video_{sid}"
             rows.append({
                 "did": did,
