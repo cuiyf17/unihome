@@ -641,12 +641,12 @@ async def test_per_device_target_ws_actions_hydration_delete_and_entity_lookup(
     assert lc0 is not None
     assert "f_new" in str(lc0["media_content_id"])
 
-    # Delete newest clip promotes f_old and remembers f_new in _deleted_fids
+    # Delete newest clip promotes f_old and remembers ("397000173", "f_new") in _deleted_fids
     new_fn = f"{build_clip_stem(now_ms - 5_000, 'f_new')}.mp4"
     deleted = await mgr.archive.async_delete_clip("397000173", new_fn)
     assert deleted is True
-    assert "f_new" in mgr.archive._deleted_fids
-    assert "f_new" not in mgr.archive._seen
+    assert ("397000173", "f_new") in mgr.archive._deleted_fids
+    assert ("397000173", "f_new") not in mgr.archive._seen
     assert "f_old" in str(mgr.archive.last_clip("397000173")["media_content_id"])
     assert writes  # _notify_camera_state invoked
 

@@ -2601,11 +2601,25 @@ class UniHomeRuntime:
         ) -> int:
             if getattr(self, "_stopped", False) or did in (getattr(self, "excluded", ()) or ()):
                 return 0
+            real_asyncio = sys.modules["asyncio"]
             gen = tracker.generation(did)
             inflight.add(did)
+            read_task = real_asyncio.create_task(self._vrf_read_local(did, local_tr, pairs))
             try:
                 tracker.record_read_attempt(kind)
-                res = await self._vrf_read_local(did, local_tr, pairs)
+                async with real_asyncio.timeout(15.0):
+                    res = await read_task
+            except real_asyncio.CancelledError:
+                if not read_task.done():
+                    read_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await read_task
+                cur = self._current_asyncio_task()
+                if not getattr(self, "_stopped", False) and (
+                    cur is None or not cur.cancelling()
+                ):
+                    return 0
+                raise
             except Exception as err:
                 _LOG.debug("vrf %s poll failed for %s: %s", kind, did, type(err).__name__)
                 if (

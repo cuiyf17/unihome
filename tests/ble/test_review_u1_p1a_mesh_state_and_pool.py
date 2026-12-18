@@ -571,3 +571,49 @@ def test_shared_proxy_adapter_properties_zero_slots_and_io_hub_rssi_snapshot() -
         assert any(mac == 0x112233445566 and -60.0 < rssi < -55.0 and count == 2 for mac, _sid, rssi, _age, count in snap)
     finally:
         hub.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_meta_cap_boundary_and_corrupt_meta_write_protection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Metadata exact cap loads cleanly; +1 byte or corrupt JSON is preserved read-only on flush."""
+    import unihome.transports.esphome_mesh.state as state_mod
+
+    p = tmp_path / "mesh_meta_cap.json"
+    st = MeshStateStore(
+        p,
+        seq=500,
+        net_key=NET_KEY,
+        app_key=APP_KEY,
+        unicast_address=420,
+        iv_index=2,
+        devices={"d1": MeshDeviceSpec(did="d1", mac="AA:BB:CC:11:22:33", pri_address=0x0010)},
+    )
+    st.save(fsync=True)
+    assert st.meta_path is not None
+    raw_bytes = st.meta_path.read_bytes()
+
+    # Exact cap loads cleanly.
+    monkeypatch.setattr(state_mod, "_MAX_META_BYTES", len(raw_bytes))
+    exact = MeshStateStore(p, net_key=NET_KEY, app_key=APP_KEY, unicast_address=420, iv_index=2)
+    assert exact.meta_corrupted is False
+    assert "d1" in exact.devices
+
+    # 1 byte below file size -> oversize -> fail-closed read-only protection across seed update & flush.
+    monkeypatch.setattr(state_mod, "_MAX_META_BYTES", len(raw_bytes) - 1)
+    over = MeshStateStore(p, net_key=NET_KEY, app_key=APP_KEY, unicast_address=420, iv_index=2)
+    assert over.meta_corrupted is True
+    assert over.meta_unavailable_reason
+    over.update_proxy_health_seeds({"p1": {"rtt_ms": 120}}, schedule=False)
+    await over.flush(fsync=False)
+    assert st.meta_path.read_bytes() == raw_bytes
+
+    # Corrupt `{` metadata -> meta_corrupted=True and preserved intact.
+    st.meta_path.write_bytes(b"{")
+    corrupt = MeshStateStore(p, net_key=NET_KEY, app_key=APP_KEY, unicast_address=420, iv_index=2)
+    assert corrupt.meta_corrupted is True
+    corrupt.update_proxy_health_seeds({"p1": {"rtt_ms": 120}}, schedule=False)
+    await corrupt.flush(fsync=False)
+    assert st.meta_path.read_bytes() == b"{"

@@ -548,13 +548,12 @@ class SgccHub:
             return updated_ids
         finally:
             ver_after = getattr(self._store, "version", None)
-            self._account_data_changed = (
-                (ver_before is None and bool(updated_ids))
-                or (ver_before != ver_after)
-            )
+            if (ver_before is None and bool(updated_ids)) or (ver_before != ver_after):
+                self._account_data_changed = True
             if supports_save and self._account_data_changed and (save or not succeeded):
                 with contextlib.suppress(Exception):
                     self._flush_store_sync()
+                    self._account_data_changed = False
             self.cooldown_until = max(self.cooldown_until, float(api.cooldown_until or 0.0))
             # one SGCCApi (cookie jar, HTTP opener) per sync: release it, also after a failure
             close = getattr(api, "close", None)
@@ -718,7 +717,6 @@ class SgccHub:
 
     def _persist_sync_meta_sync(self, synced_at: float) -> None:
         data_changed = self._account_data_changed
-        self._account_data_changed = False
         compact_stats = self._compact_published_stats()
         compact_segs = self._compact_published_segments()
         load_fn = getattr(self._store, "load", None)
@@ -742,6 +740,7 @@ class SgccHub:
                         meta["last_sync_at"] = synced_at
                 if dirty:
                     save_fn()
+                self._account_data_changed = False
             return
         put_meta = getattr(self._store, "put_meta", None)
         if callable(put_meta):
@@ -754,6 +753,7 @@ class SgccHub:
                 not callable(get_meta) or get_meta("published_stat_segments") != compact_segs
             )
             if not (data_changed or stats_dirty or segs_dirty or not has_last):
+                self._account_data_changed = False
                 return
             if _util.accepts_kw(put_meta, "save"):
                 if compact_stats is not None:
@@ -767,6 +767,9 @@ class SgccHub:
                 if compact_segs is not None:
                     put_meta("published_stat_segments", compact_segs)
                 put_meta("last_sync_at", synced_at)
+            self._account_data_changed = False
+        elif not data_changed:
+            self._account_data_changed = False
 
     def _prepare_sync_outputs(
         self,

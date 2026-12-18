@@ -20,6 +20,7 @@ from typing import Any
 from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, EventBus
 from unihome.core.codes import ACTION_AMBIGUOUS_CODES, ACTION_UNSUPPORTED_CODES
 from unihome.core.types import (
+    CLIENT_FILLED_ORIGIN,
     ActionCall,
     DeviceInfo,
     PropKey,
@@ -2207,7 +2208,8 @@ class MiioLanTransport(Transport):
                         pv = got[v.key]
                         res.append(PropValue(key=v.key, value=v.value,
                                              code=0 if is_write_ok(pv.code) else pv.code,
-                                             source=self.kind))
+                                             source=self.kind,
+                                             origin=CLIENT_FILLED_ORIGIN))
                 return res
             if dev.map_task is not None:
                 await self._ensure_legacy_map(dev)
@@ -2239,7 +2241,8 @@ class MiioLanTransport(Transport):
                     pv = got[v.key]
                     res.append(PropValue(key=v.key, value=v.value,
                                          code=0 if is_write_ok(pv.code) else pv.code,
-                                         source=self.kind))
+                                         source=self.kind,
+                                         origin=CLIENT_FILLED_ORIGIN))
             return res
 
         parts = await asyncio.gather(*(one(targets[d], vs) for d, vs in by_dev.items()))

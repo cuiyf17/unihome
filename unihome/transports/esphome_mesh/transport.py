@@ -926,6 +926,8 @@ class EspHomeMeshTransport(Transport):
         self.health.connected = False
         self.health.state = "idle"
         self._write_locks.clear()
+        self._heard_dids.clear()
+        self._heard_prop_dids.clear()
         self._heard_prop_keys.clear()
         self._heard_prop_key_ts.clear()
         for d in self.state.devices.values():

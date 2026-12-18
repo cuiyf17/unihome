@@ -15,7 +15,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
-from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
+from unihome.core.types import ActionCall, CLIENT_FILLED_ORIGIN, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.transports._common import coerce_int, is_strict_int
 from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, TransportError
 
@@ -593,7 +593,15 @@ class CloudApi(abc.ABC):
                 # MIoT code 1 means "accepted, executing asynchronously" (standard for BLE Mesh).
                 if code == 1:
                     code = 0
-                out.append(PropValue(v.key, v.value, code=code, source=source))
+                out.append(
+                    PropValue(
+                        v.key,
+                        v.value,
+                        code=code,
+                        source=source,
+                        origin=CLIENT_FILLED_ORIGIN,
+                    )
+                )
         return out
 
     # ---- account-level reads used by sync_account ----

@@ -940,6 +940,29 @@ class UniHomeLightGroupEntity(LightEntity):
 
         task.add_done_callback(_done)
 
+    async def _async_run_branch_calls(
+        self, calls: Sequence[Any], *, label: str
+    ) -> list[BaseException]:
+        if not calls:
+            return []
+        tasks = [asyncio.ensure_future(c) for c in calls]
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        errors: list[BaseException] = []
+        for res in results:
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            if isinstance(res, BaseException):
+                errors.append(res)
+                _LOG.warning("light group %s %s branch failed: %s", self.group_id, label, res)
+        return errors
+
     async def _async_call_eids_on_off(self, eids: Sequence[str], turn_on: bool) -> None:
         hass = getattr(self, "hass", None)
         svcs = getattr(hass, "services", None) if hass is not None else None
@@ -956,8 +979,9 @@ class UniHomeLightGroupEntity(LightEntity):
             tasks.append(svcs.async_call("light", svc, {"entity_id": light_eids}, blocking=True, context=ctx))
         if sw_eids:
             tasks.append(svcs.async_call("switch", svc, {"entity_id": sw_eids}, blocking=True, context=ctx))
-        if tasks:
-            await asyncio.gather(*tasks)
+        errors = await self._async_run_branch_calls(tasks, label=f"sync_{svc}")
+        if errors:
+            raise errors[0]
 
     async def _async_enforce_sync_on_off(self) -> None:
         if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
@@ -1508,16 +1532,19 @@ class UniHomeLightGroupEntity(LightEntity):
                     context=ctx,
                 )
             )
+        errors: list[BaseException] = []
         self._group_cmd_count += 1
         self._group_cmd_inflight = True
         try:
             if tasks:
-                await asyncio.gather(*tasks)
+                errors = await self._async_run_branch_calls(tasks, label="turn_on")
         finally:
             self._group_cmd_count = max(0, self._group_cmd_count - 1)
             self._group_cmd_inflight = self._group_cmd_count > 0
         if self._sync_on_off and not self._disabled:
             self._schedule_sync_check(_SYNC_CMD_VERIFY_S)
+        if errors:
+            raise errors[0]
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         hass = getattr(self, "hass", None)
@@ -1549,16 +1576,19 @@ class UniHomeLightGroupEntity(LightEntity):
             tasks.append(
                 hass.services.async_call("switch", "turn_off", {"entity_id": sw_eids}, blocking=True, context=ctx)
             )
+        errors: list[BaseException] = []
         self._group_cmd_count += 1
         self._group_cmd_inflight = True
         try:
             if tasks:
-                await asyncio.gather(*tasks)
+                errors = await self._async_run_branch_calls(tasks, label="turn_off")
         finally:
             self._group_cmd_count = max(0, self._group_cmd_count - 1)
             self._group_cmd_inflight = self._group_cmd_count > 0
         if self._sync_on_off and not self._disabled:
             self._schedule_sync_check(_SYNC_CMD_VERIFY_S)
+        if errors:
+            raise errors[0]
 
 
 class LightGroupManager:

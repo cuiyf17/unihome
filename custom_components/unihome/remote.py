@@ -7,6 +7,7 @@ miio path can reach the hub or a local call fails.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 from collections.abc import Iterable
@@ -71,12 +72,22 @@ class IrCodeStore:
             "freq": raw_freq if raw_freq > 0 else DEFAULT_IR_FREQ,
         }
         async with self._lock:
-            dev_map = self._data.setdefault(did, {}).setdefault(device, {})
-            if dev_map.get(command) == entry:
+            existing_dev = (self._data.get(did) or {}).get(device) or {}
+            if existing_dev.get(command) == entry:
                 return False
-            dev_map[command] = entry
             if save:
-                await self._persist(delay=delay_save)
+                staged = copy.deepcopy(self._data)
+                staged.setdefault(did, {}).setdefault(device, {})[command] = entry
+                if delay_save:
+                    delay_fn = getattr(self._store, "async_delay_save", None)
+                    if callable(delay_fn):
+                        self._data = staged
+                        delay_fn(lambda: self._data, 1.0)
+                        return True
+                await self._store.async_save(staged)
+                self._data = staged
+                return True
+            self._data.setdefault(did, {}).setdefault(device, {})[command] = entry
             return True
 
     async def _persist(self, *, delay: bool = False) -> None:
@@ -93,20 +104,22 @@ class IrCodeStore:
 
     async def async_delete(self, did: str, device: str, commands: Iterable[str]) -> int:
         await self.async_load()
-        removed = 0
         async with self._lock:
             dev_map = (self._data.get(did) or {}).get(device)
             if not dev_map:
                 return 0
-            for cmd in commands:
-                if cmd in dev_map:
-                    del dev_map[cmd]
-                    removed += 1
-            if not dev_map and did in self._data and device in self._data[did]:
-                del self._data[did][device]
-            if removed:
-                await self._store.async_save(self._data)
-        return removed
+            to_remove = [cmd for cmd in dict.fromkeys(commands) if cmd in dev_map]
+            if not to_remove:
+                return 0
+            staged = copy.deepcopy(self._data)
+            staged_dev = staged[did][device]
+            for cmd in to_remove:
+                staged_dev.pop(cmd, None)
+            if not staged_dev:
+                staged[did].pop(device, None)
+            await self._store.async_save(staged)
+            self._data = staged
+        return len(to_remove)
 
 
 def _get_ir_store(hass: Any) -> IrCodeStore:

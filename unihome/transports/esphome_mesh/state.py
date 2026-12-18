@@ -23,6 +23,7 @@ SEQ_PERSIST_STEP = 32
 SEQ_BLOCK_RESERVE = 4096
 SEQ_REFILL_WATERMARK = 1024
 _MAX_STATE_BYTES = 256 * 1024
+_MAX_META_BYTES = 4 * 1024 * 1024
 _META_DEBOUNCE_S = 60.0
 
 
@@ -138,7 +139,9 @@ def _serialize_payload(payload: dict[str, Any]) -> bytes:
 _atomic_write_bytes = atomic_write_bytes
 
 
-def _read_json_capped_ex(path: Path) -> tuple[str, dict[str, Any] | None, str]:
+def _read_json_capped_ex(
+    path: Path, *, max_bytes: int = _MAX_STATE_BYTES
+) -> tuple[str, dict[str, Any] | None, str]:
     try:
         st_l = os.lstat(path)
     except FileNotFoundError:
@@ -161,7 +164,7 @@ def _read_json_capped_ex(path: Path) -> tuple[str, dict[str, Any] | None, str]:
             return ("corrupt", None, "not a regular file")
         chunks: list[bytes] = []
         total = 0
-        limit = _MAX_STATE_BYTES + 1
+        limit = max_bytes + 1
         while total < limit:
             part = os.read(fd, limit - total)
             if not part:
@@ -176,8 +179,8 @@ def _read_json_capped_ex(path: Path) -> tuple[str, dict[str, Any] | None, str]:
             os.close(fd)
     if not raw:
         return ("corrupt", None, "empty file")
-    if len(raw) > _MAX_STATE_BYTES:
-        return ("corrupt", None, "file exceeds maximum size")
+    if len(raw) > max_bytes:
+        return ("oversize", None, "file exceeds maximum size")
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
@@ -221,11 +224,13 @@ class MeshStateStore:
         "_legacy_migrated",
         "_loaded",
         "_lock",
+        "_meta_corrupted",
         "_meta_debounce_s",
         "_meta_dirty",
         "_meta_gen",
         "_meta_save_handle",
         "_meta_save_task",
+        "_meta_unavailable_reason",
         "_meta_unfsynced",
         "_persisted_iv",
         "_persisted_meta_gen",
@@ -295,6 +300,8 @@ class MeshStateStore:
         self._rev = 0
         self._loaded = False
         self._seq_corrupted = False
+        self._meta_corrupted = False
+        self._meta_unavailable_reason = ""
         self._seq_paused = False
         self._seq_unavailable_reason = ""
         self._seq_write_error = ""
@@ -331,6 +338,16 @@ class MeshStateStore:
     def seq_corrupted(self) -> bool:
         """Return True when an existing critical SEQ file failed integrity validation."""
         return self._seq_corrupted
+
+    @property
+    def meta_corrupted(self) -> bool:
+        """Return True when an existing metadata/rules file failed size or JSON validation."""
+        return self._meta_corrupted
+
+    @property
+    def meta_unavailable_reason(self) -> str:
+        """Explicit reason when metadata persistence is paused due to unreadable state."""
+        return self._meta_unavailable_reason
 
     def _has_reserved_seq_locked(self, count: int = 1) -> bool:
         if self.path is None:
@@ -894,10 +911,36 @@ class MeshStateStore:
             return
         with self._io_lock:
             with self._lock:
-                if self._seq_corrupted or (not self._loaded and self.path is not None and os.path.lexists(self.path)):
+                if self._seq_corrupted or self._meta_corrupted:
+                    _LOG.warning(
+                        "Refusing to overwrite protected mesh metadata file %s (%s)",
+                        self.meta_path,
+                        self._meta_unavailable_reason or "corrupted state",
+                    )
+                    return
+                if not self._loaded and (
+                    (self.path is not None and os.path.lexists(self.path))
+                    or os.path.lexists(self.meta_path)
+                ):
+                    _LOG.warning("Refusing to overwrite unloaded mesh metadata file: %s", self.meta_path)
                     return
                 payload, snap_gen = self._build_meta_snapshot_locked()
             raw = _serialize_payload(payload)
+            if len(raw) > _MAX_META_BYTES:
+                raw = (
+                    json.dumps(payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+                    + "\n"
+                ).encode("utf-8")
+            if len(raw) > _MAX_META_BYTES:
+                _LOG.error(
+                    "Refusing to write oversize mesh metadata (%d > %d bytes): %s",
+                    len(raw),
+                    _MAX_META_BYTES,
+                    self.meta_path,
+                )
+                with self._lock:
+                    self._meta_dirty = True
+                return
             if not (raw == self._last_meta_raw and not (fsync and self._meta_unfsynced)):
                 _atomic_write_bytes(self.meta_path, raw, mode=0o600, fsync=fsync)
                 self._last_meta_raw = raw
@@ -916,7 +959,7 @@ class MeshStateStore:
                 _LOG.warning("Refusing to overwrite unloaded or corrupted mesh state file: %s", self.path)
                 return
             need_seq = self._has_pending_seq_write_locked(fsync=fsync)
-            need_meta = self._meta_dirty and self.meta_path is not None
+            need_meta = self._meta_dirty and self.meta_path is not None and not self._meta_corrupted
         if need_seq or (not need_meta and self._last_seq_raw is None):
             self.save_seq(fsync=fsync)
         if need_meta:
@@ -1086,7 +1129,9 @@ class MeshStateStore:
                 need_lexists_check = True
             else:
                 need_seq = self._has_pending_seq_write_locked(fsync=fsync)
-                need_meta = bool(self.meta_path is not None and self._meta_dirty)
+                need_meta = bool(
+                    self.meta_path is not None and self._meta_dirty and not self._meta_corrupted
+                )
         if need_lexists_check:
             if self.path is not None and await asyncio.to_thread(os.path.lexists, self.path):
                 return
@@ -1094,7 +1139,9 @@ class MeshStateStore:
                 if self._seq_corrupted:
                     return
                 need_seq = self._has_pending_seq_write_locked(fsync=fsync)
-                need_meta = bool(self.meta_path is not None and self._meta_dirty)
+                need_meta = bool(
+                    self.meta_path is not None and self._meta_dirty and not self._meta_corrupted
+                )
         if need_seq:
             await asyncio.to_thread(self.save_seq, fsync=fsync)
         if need_meta:
@@ -1161,9 +1208,11 @@ class MeshStateStore:
     def load(self) -> None:
         if self.path is None:
             return
-        seq_status, doc, seq_err = _read_json_capped_ex(self.path)
-        meta_status, meta_doc, _ = (
-            _read_json_capped_ex(self.meta_path) if self.meta_path is not None else ("missing", None, "")
+        seq_status, doc, seq_err = _read_json_capped_ex(self.path, max_bytes=_MAX_STATE_BYTES)
+        meta_status, meta_doc, meta_err = (
+            _read_json_capped_ex(self.meta_path, max_bytes=_MAX_META_BYTES)
+            if self.meta_path is not None
+            else ("missing", None, "")
         )
         if seq_status == "ok" and doc is not None:
             valid, v_err = _validate_seq_doc(doc)
@@ -1172,7 +1221,7 @@ class MeshStateStore:
                 seq_err = v_err
                 doc = None
 
-        if seq_status == "corrupt":
+        if seq_status in ("corrupt", "oversize"):
             with self._lock:
                 self._seq_corrupted = True
                 self._seq_unavailable_reason = f"corrupted mesh SEQ state file ({self.path}): {seq_err}"
@@ -1195,6 +1244,19 @@ class MeshStateStore:
             self._seq_paused = False
             self._seq_unavailable_reason = ""
             self._seq_write_error = ""
+            if meta_status in ("corrupt", "oversize"):
+                self._meta_corrupted = True
+                self._meta_unavailable_reason = f"unreadable mesh metadata ({self.meta_path}): {meta_err}"
+                self._meta_dirty = False
+                self._last_meta_raw = None
+                _LOG.warning(
+                    "Refusing to load unreadable mesh metadata file %s (%s); preserving file on disk",
+                    self.meta_path,
+                    meta_err,
+                )
+            else:
+                self._meta_corrupted = False
+                self._meta_unavailable_reason = ""
             if seq_status == "missing":
                 if meta_status == "ok" and meta_doc is not None:
                     self._load_meta_fields_locked(meta_doc)

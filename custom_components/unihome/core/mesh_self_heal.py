@@ -672,18 +672,23 @@ class MeshResetSelfHealer:
             return
         self._cancel_save_timer()
         async with self._save_lock:
-            payload = self._build_persist_payload()
-            sig = _self_heal_payload_sig(payload)
-            if sig == self._persisted_sig:
-                self._save_dirty = False
-                return
-            try:
-                await st.async_save(payload)
-            except Exception:
+            for _ in range(3):
+                payload = self._build_persist_payload()
+                sig = _self_heal_payload_sig(payload)
+                if sig == self._persisted_sig:
+                    self._save_dirty = False
+                    return
+                try:
+                    await st.async_save(payload)
+                except Exception:
+                    self._save_dirty = True
+                    return
+                self._persisted_sig = sig
+                cur_sig = _self_heal_payload_sig(self._build_persist_payload())
+                if cur_sig == sig:
+                    self._save_dirty = False
+                    return
                 self._save_dirty = True
-                return
-            self._persisted_sig = sig
-            self._save_dirty = False
 
     def _schedule_save(self, *, delay_s: float = _SAVE_DEBOUNCE_S) -> None:
         self._save_dirty = True
@@ -707,7 +712,7 @@ class MeshResetSelfHealer:
         if self._save_task is not None and not self._save_task.done():
             with contextlib.suppress(Exception):
                 await self._save_task
-        if self._save_dirty:
+        if self._save_dirty or _self_heal_payload_sig(self._build_persist_payload()) != self._persisted_sig:
             await self.async_save()
 
     async_close = async_flush_save

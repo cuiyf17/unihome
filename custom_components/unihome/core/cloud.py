@@ -103,6 +103,7 @@ SNAPSHOT_KEY = "unihome.cloud_account"
 TOKEN_KEY = "unihome.cloud_token"
 STORE_VERSION = 1
 QR_MAX_BYTES = 256 * 1024
+_STALE_SNAPSHOT = object()
 QR_TIMEOUT_S = 10.0
 MAX_ACTIVE_LOGINS = 16
 MAX_DONE_LOGINS = 32
@@ -934,6 +935,7 @@ class CloudAccountManager:
         allow_session: bool | None = None,
         expected_epoch: int | None = None,
         expected_api: Any = _MISSING,
+        expected_version: int | None = None,
     ) -> Any:
         old = None
         async with self._coord.commit_lock:
@@ -945,6 +947,8 @@ class CloudAccountManager:
                 or not self._allow_session
             ):
                 raise LoginError("cloud session changed during sync")
+            if expected_version is not None and self._coord.snapshot_version != expected_version:
+                return _STALE_SNAPSHOT
             if self._closed:
                 return None
             self._cancel_pending_save()
@@ -2800,6 +2804,7 @@ class CloudAccountManager:
         if self._closed or self.api is None or not self._allow_session:
             raise LoginError("not logged in to the Xiaomi cloud")
         start_epoch = self._coord.session_epoch
+        start_ver = self._coord.snapshot_version
         start_api = self.api
         region = self.data.get("region", "cn")
         old_uid = str(self.data.get("user_id") or "")
@@ -2822,12 +2827,19 @@ class CloudAccountManager:
             or not self._allow_session
         ):
             raise LoginError("cloud session changed during sync")
+        if self._coord.snapshot_version != start_ver:
+            return self.summary()
         merged = snapshot_to_dict(snap)
         new_uid = str(merged.get("user_id") or "")
         same_user = not old_uid or not new_uid or old_uid == new_uid
         if same_user:
             self._merge_same_user(merged, self.data)
-        await self._commit_snapshot(merged, expected_epoch=start_epoch, expected_api=start_api)
+        await self._commit_snapshot(
+            merged,
+            expected_epoch=start_epoch,
+            expected_api=start_api,
+            expected_version=start_ver,
+        )
         return self.summary()
 
     async def _run_sync(

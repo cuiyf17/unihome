@@ -58,6 +58,9 @@ _MAX_SEGMENT_BYTES = 16 * 1024 * 1024
 _MAX_CLIP_BYTES_HARD = 128 * 1024 * 1024
 _MAX_KEY_BYTES = 64
 _MAX_SIDECAR_BYTES = 4096
+_MAX_SEEN_CLIPS = 8192
+_MAX_DELETED_CLIPS = 4096
+_FOLLOWUP_HANDLE_KEY = "__followup__"
 _EVENT_DEBOUNCE_S = 12.0
 _INCOMPLETE_RETRY_S = 15.0
 _INITIAL_SYNC_DELAY_S = 5.0
@@ -675,6 +678,26 @@ def _unlink_clip_group_sync(root: Path, did: str, stem: str) -> dict[str, Any]:
     return {"mp4_deleted": True, "freed_bytes": freed_bytes, "errors": errors}
 
 
+def _clip_present_on_disk_sync(
+    root: Path, sdid: str, create_ms: int, fid: str
+) -> bool:
+    """Return True if a completed ``.mp4`` and ``.json`` pair already exists on disk."""
+    if create_ms <= 0 or not fid or not SAFE_DID_RE.match(sdid):
+        return False
+    stem = build_clip_stem(create_ms, fid)
+    dev_dir = root / sdid
+    mp4_path = dev_dir / f"{stem}.mp4"
+    json_path = dev_dir / f"{stem}.json"
+    tmp_path = dev_dir / f"{stem}.mp4.tmp"
+    return (
+        mp4_path.is_file()
+        and not mp4_path.is_symlink()
+        and json_path.is_file()
+        and not json_path.is_symlink()
+        and not tmp_path.exists()
+    )
+
+
 def prune_archive_sync(
     root: Path,
     *,
@@ -682,6 +705,7 @@ def prune_archive_sync(
     max_days: int,
     max_files: int,
     device_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    affected_out: dict[str, dict[str, Any] | None] | None = None,
 ) -> dict[str, int]:
     """Enforce per-device overrides and global retention caps oldest-first."""
     clips = _scan_clips_sync(root)
@@ -718,6 +742,7 @@ def prune_archive_sync(
     freed = 0
     failed = 0
     failed_dev_cap: set[str] = set()
+    dropped_sdids: set[str] = set()
     now_ms = int(time.time() * 1000)
     max_bytes = int(max_mb) * 1024 * 1024 if max_mb > 0 else 0
 
@@ -735,6 +760,7 @@ def prune_archive_sync(
         total_bytes = max(0, total_bytes - freed_actual)
         dev_bytes[sd] = max(0, dev_bytes.get(sd, 0) - freed_actual)
         dev_counts[sd] = max(0, dev_counts.get(sd, 0) - 1)
+        dropped_sdids.add(sd)
         remaining -= 1
         deleted += 1
         freed += freed_actual
@@ -776,6 +802,21 @@ def prune_archive_sync(
         if drop:
             if not _drop_idx(idx):
                 break
+
+    if affected_out is not None and dropped_sdids:
+        for sd in dropped_sdids:
+            affected_out[sd] = None
+        for c in reversed(active):
+            if c is None:
+                continue
+            sd = str(c["did"])
+            if sd in dropped_sdids and affected_out[sd] is None:
+                affected_out[sd] = {
+                    "create_time_ms": c.get("create_time_ms") or 0,
+                    "event_type": c.get("event_type") or "Event",
+                    "media_content_id": c.get("media_content_id") or "",
+                    "duration_s": c.get("duration_s") or 0.0,
+                }
 
     return {
         "deleted": deleted,
@@ -1003,8 +1044,10 @@ class VideoClipArchive:
         self._event_handles: dict[str, asyncio.TimerHandle] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._active_procs: set[asyncio.subprocess.Process] = set()
-        self._seen: dict[str, tuple[float, bool]] = {}
-        self._deleted_fids: set[str] = set()
+        self._seen: dict[tuple[str, str], tuple[float, bool]] = {}
+        self._deleted_fids: dict[tuple[str, str], None] = {}
+        self._pending_sync_dids: set[str] = set()
+        self._pending_sync_all: bool = False
         self._seen_loaded = False
         self._last_dir_key: str | None = None
         self._last_clip_by_did: dict[str, dict[str, Any]] = {}
@@ -1031,6 +1074,8 @@ class VideoClipArchive:
         for h in self._event_handles.values():
             h.cancel()
         self._event_handles.clear()
+        self._pending_sync_dids.clear()
+        self._pending_sync_all = False
 
     def _arm_poll_timer(self, interval_s: int) -> None:
         if self._poll_handle is not None:
@@ -1202,8 +1247,72 @@ class VideoClipArchive:
                 self._notify_camera_state(did)
         await self._async_bg_sync(did=None)
 
+    def _record_seen(self, sdid: str, fid: str, dur_s: float, is_over: bool) -> None:
+        key = (sdid, fid)
+        self._seen.pop(key, None)
+        self._seen[key] = (dur_s, is_over)
+        while len(self._seen) > _MAX_SEEN_CLIPS:
+            self._seen.pop(next(iter(self._seen)))
+
+    def _set_last_clip_for_did(self, did: str, newest: dict[str, Any] | None) -> None:
+        sdid = sanitize_did(did)
+        keys = [did, sdid]
+        for e_did, _n, _m in self._eligible_entries():
+            if sanitize_did(e_did) == sdid and e_did not in keys:
+                keys.append(e_did)
+        for k in keys:
+            if newest is not None:
+                self._last_clip_by_did[k] = newest
+            else:
+                self._last_clip_by_did.pop(k, None)
+        self._notify_camera_state(did)
+
+    def _schedule_followup_sync(self, delay_s: float = 0.05) -> None:
+        if self._stopped or self.hass is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if _FOLLOWUP_HANDLE_KEY in self._event_handles and delay_s > 0.0:
+            return
+        prev = self._event_handles.pop(_FOLLOWUP_HANDLE_KEY, None)
+        if prev is not None:
+            prev.cancel()
+
+        def _fire() -> None:
+            self._event_handles.pop(_FOLLOWUP_HANDLE_KEY, None)
+            if self._stopped or not self.config()["enabled"]:
+                self._pending_sync_dids.clear()
+                self._pending_sync_all = False
+                return
+            if self._lock.locked():
+                self._schedule_followup_sync(delay_s=0.5)
+                return
+            self._spawn(self._async_drain_pending_sync(), name="unihome_video_archive_followup")
+
+        self._event_handles[_FOLLOWUP_HANDLE_KEY] = loop.call_later(max(0.0, delay_s), _fire)
+
+    async def _async_drain_pending_sync(self) -> None:
+        if self._stopped or self._lock.locked():
+            return
+        run_all = self._pending_sync_all
+        dids = sorted(self._pending_sync_dids)
+        self._pending_sync_all = False
+        self._pending_sync_dids.clear()
+        if run_all or len(dids) > 1:
+            await self._async_bg_sync(did=None)
+        elif dids:
+            await self._async_bg_sync(did=dids[0])
+
     async def _async_bg_sync(self, *, did: str | None) -> None:
         if self._lock.locked():
+            if did is None:
+                self._pending_sync_all = True
+                self._pending_sync_dids.clear()
+            elif not self._pending_sync_all:
+                self._pending_sync_dids.add(did)
+            self._schedule_followup_sync(delay_s=0.05)
             return
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await self.async_sync(did=did, skip_if_busy=True)
@@ -1214,10 +1323,7 @@ class VideoClipArchive:
         existing = await run_blocking(self.hass, _scan_clips_sync, root)
         eligible_by_sdid = {sanitize_did(did): did for did, _n, _m in self._eligible_entries()}
         for c in existing:
-            fid = str(c.get("file_id") or "")
-            if fid:
-                self._seen[fid] = (float(c.get("duration_s") or 0.0), bool(c.get("is_over", True)))
-            sdid = str(c.get("did") or "")
+            sdid = sanitize_did(str(c.get("did") or ""))
             if sdid:
                 summary = {
                     "create_time_ms": c.get("create_time_ms") or 0,
@@ -1229,6 +1335,16 @@ class VideoClipArchive:
                 raw_did = eligible_by_sdid.get(sdid)
                 if raw_did and raw_did != sdid:
                     self._last_clip_by_did.setdefault(raw_did, summary)
+        for c in reversed(existing[:_MAX_SEEN_CLIPS]):
+            fid = str(c.get("file_id") or "")
+            if fid:
+                sdid = sanitize_did(str(c.get("did") or ""))
+                self._record_seen(
+                    sdid,
+                    fid,
+                    float(c.get("duration_s") or 0.0),
+                    bool(c.get("is_over", True)),
+                )
         self._seen_loaded = True
 
     async def _resolve_key_bytes(
@@ -1516,146 +1632,172 @@ class VideoClipArchive:
         """Download newly completed SmartCamera event clips and enforce capacity caps."""
         if skip_if_busy and self._lock.locked():
             return {"ok": True, "busy": True, "saved": 0, "skipped": 0, "errors": 0}
-        async with self._lock:
-            cfg = self.config()
-            if not self.manager.xiaomi.is_ready():
-                return {"ok": True, "saved": 0, "skipped": 0, "errors": 0, "reason": "xiaomi_auth_unready"}
-            root = await run_blocking(self.hass, resolve_archive_dir, self.hass, cfg["storage_dir"], validate_writable=True)
-            ensure_clip_view_registered(self.hass)
-            await self._ensure_seen_loaded(root)
+        try:
+            async with self._lock:
+                cfg = self.config()
+                if not self.manager.xiaomi.is_ready():
+                    return {"ok": True, "saved": 0, "skipped": 0, "errors": 0, "reason": "xiaomi_auth_unready"}
+                root = await run_blocking(self.hass, resolve_archive_dir, self.hass, cfg["storage_dir"], validate_writable=True)
+                ensure_clip_view_registered(self.hass)
+                await self._ensure_seen_loaded(root)
 
-            targets = self._target_entries(only_did=did)
-            if not targets:
-                return {"ok": True, "saved": 0, "skipped": 0, "errors": 0}
+                targets = self._target_entries(only_did=did)
+                if not targets:
+                    return {"ok": True, "saved": 0, "skipped": 0, "errors": 0}
 
-            await self.manager.supervisor.async_has_ffmpeg()
-            ffmpeg_bin = self.manager.supervisor.ffmpeg_path
-            endpoints = self.manager.xiaomi._endpoints()
-            max_clip_bytes = min(_MAX_CLIP_BYTES_HARD, int(cfg["max_mb"]) * 1024 * 1024)
+                await self.manager.supervisor.async_has_ffmpeg()
+                ffmpeg_bin = self.manager.supervisor.ffmpeg_path
+                endpoints = self.manager.xiaomi._endpoints()
+                max_clip_bytes = min(_MAX_CLIP_BYTES_HARD, int(cfg["max_mb"]) * 1024 * 1024)
 
-            if session is None:
-                from homeassistant.helpers.aiohttp_client import async_get_clientsession
+                if session is None:
+                    from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-                session = async_get_clientsession(self.hass)
+                    session = async_get_clientsession(self.hass)
 
-            now_ms = int(time.time() * 1000)
-            begin_ms = max(0, now_ms - max(1, int(lookback_h)) * 3600_000)
-            saved = 0
-            skipped = 0
-            errors = 0
-            last_err = ""
+                now_ms = int(time.time() * 1000)
+                begin_ms = max(0, now_ms - max(1, int(lookback_h)) * 3600_000)
+                saved = 0
+                skipped = 0
+                errors = 0
+                last_err = ""
 
-            for t_did, t_name, t_model in targets:
-                try:
-                    events = await self.manager.xiaomi.async_list_cloud_events(
-                        t_did, t_model, begin_ms=begin_ms, end_ms=now_ms + 60_000, limit=limit
-                    )
-                except Exception as err:
-                    errors += 1
-                    last_err = scrub_media_url(str(err) or type(err).__name__)[:200]
-                    _LOG.warning("video archive eventlist failed for %s (%s)", t_did, type(err).__name__)
-                    continue
-
-                for ev in sorted(events, key=lambda e: int(e.get("create_time_ms") or 0)):
-                    fid = str(ev["file_id"])
-                    dur_s = float(ev.get("duration_s") or 0.0)
-                    is_over = bool(ev.get("is_over", True))
-                    create_ms = int(ev.get("create_time_ms") or 0)
-                    if not is_over and create_ms > 0 and (now_ms - create_ms) < 120_000:
-                        self._schedule_debounced_sync(t_did, _INCOMPLETE_RETRY_S)
-                        skipped += 1
-                        continue
-                    if fid in self._deleted_fids:
-                        skipped += 1
-                        continue
-                    prev = self._seen.get(fid)
-                    if prev is not None:
-                        prev_dur, prev_over = prev
-                        if prev_over or (dur_s < prev_dur + 2.0 and not is_over):
-                            skipped += 1
-                            continue
+                for t_did, t_name, t_model in targets:
+                    sdid = sanitize_did(t_did)
                     try:
-                        saved_row = await self._download_and_save_clip(
-                            root=root,
-                            ev=ev,
-                            name=t_name,
-                            endpoints=endpoints,
-                            ffmpeg_bin=ffmpeg_bin,
-                            max_clip_bytes=max_clip_bytes,
-                            save_thumb=bool(cfg["save_thumbnail"]),
-                            sess=session,
+                        events = await self.manager.xiaomi.async_list_cloud_events(
+                            t_did, t_model, begin_ms=begin_ms, end_ms=now_ms + 60_000, limit=limit
                         )
-                    except asyncio.CancelledError:
-                        raise
                     except Exception as err:
                         errors += 1
                         last_err = scrub_media_url(str(err) or type(err).__name__)[:200]
-                        _LOG.warning(
-                            "video archive clip download failed for %s (%s)",
-                            t_did,
-                            type(err).__name__,
-                        )
+                        _LOG.warning("video archive eventlist failed for %s (%s)", t_did, type(err).__name__)
                         continue
 
-                    saved += 1
-                    self._seen[fid] = (dur_s, is_over)
-                    if len(self._seen) > 8192:
-                        self._seen.pop(next(iter(self._seen)))
-                    self._last_clip_by_did[t_did] = {
-                        "create_time_ms": saved_row["create_time_ms"],
-                        "event_type": saved_row["event_type"],
-                        "media_content_id": saved_row["media_content_id"],
-                        "duration_s": saved_row["duration_s"],
-                    }
-                    self.manager.xiaomi.invalidate_still(t_did)
-                    self._notify_camera_state(t_did)
+                    for ev in sorted(events, key=lambda e: int(e.get("create_time_ms") or 0)):
+                        fid = str(ev["file_id"])
+                        skey = (sdid, fid)
+                        dur_s = float(ev.get("duration_s") or 0.0)
+                        is_over = bool(ev.get("is_over", True))
+                        create_ms = int(ev.get("create_time_ms") or 0)
+                        if not is_over and create_ms > 0 and (now_ms - create_ms) < 120_000:
+                            self._schedule_debounced_sync(t_did, _INCOMPLETE_RETRY_S)
+                            skipped += 1
+                            continue
+                        if skey in self._deleted_fids:
+                            skipped += 1
+                            continue
+                        prev = self._seen.get(skey)
+                        if prev is not None:
+                            prev_dur, prev_over = prev
+                            if prev_over or (dur_s < prev_dur + 2.0 and not is_over):
+                                skipped += 1
+                                continue
+                        elif (
+                            is_over
+                            and create_ms > 0
+                            and await run_blocking(
+                                self.hass, _clip_present_on_disk_sync, root, sdid, create_ms, fid
+                            )
+                        ):
+                            self._record_seen(sdid, fid, dur_s, True)
+                            skipped += 1
+                            continue
+                        try:
+                            saved_row = await self._download_and_save_clip(
+                                root=root,
+                                ev=ev,
+                                name=t_name,
+                                endpoints=endpoints,
+                                ffmpeg_bin=ffmpeg_bin,
+                                max_clip_bytes=max_clip_bytes,
+                                save_thumb=bool(cfg["save_thumbnail"]),
+                                sess=session,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as err:
+                            errors += 1
+                            last_err = scrub_media_url(str(err) or type(err).__name__)[:200]
+                            _LOG.warning(
+                                "video archive clip download failed for %s (%s)",
+                                t_did,
+                                type(err).__name__,
+                            )
+                            continue
 
-                    bus = getattr(self.hass, "bus", None)
-                    fire = getattr(bus, "async_fire", None)
-                    if callable(fire):
-                        fire(
-                            EVENT_CLIP_SAVED,
-                            {
-                                "did": t_did,
-                                "name": t_name,
-                                "model": t_model,
-                                "entity_id": self._find_camera_entity_id(t_did),
-                                "file_id": fid,
-                                "event_type": saved_row["event_type"],
-                                "create_time_ms": saved_row["create_time_ms"],
-                                "duration_s": saved_row["duration_s"],
-                                "size_bytes": saved_row["size_bytes"],
-                                "filename": saved_row["filename"],
-                                "path": saved_row["path"],
-                                "media_content_id": saved_row["media_content_id"],
-                                "thumbnail_url": saved_row["thumbnail_url"],
-                            },
-                        )
+                        saved += 1
+                        self._record_seen(sdid, fid, dur_s, is_over)
+                        self._last_clip_by_did[t_did] = {
+                            "create_time_ms": saved_row["create_time_ms"],
+                            "event_type": saved_row["event_type"],
+                            "media_content_id": saved_row["media_content_id"],
+                            "duration_s": saved_row["duration_s"],
+                        }
+                        self.manager.xiaomi.invalidate_still(t_did)
+                        self._notify_camera_state(t_did)
 
-            prune_res = await self.async_prune()
-            self._last_sync_at = time.time()
-            self._last_error = last_err if errors > 0 else ""
-            return {
-                "ok": True,
-                "saved": saved,
-                "skipped": skipped,
-                "errors": errors,
-                "pruned": prune_res,
-            }
+                        bus = getattr(self.hass, "bus", None)
+                        fire = getattr(bus, "async_fire", None)
+                        if callable(fire):
+                            fire(
+                                EVENT_CLIP_SAVED,
+                                {
+                                    "did": t_did,
+                                    "name": t_name,
+                                    "model": t_model,
+                                    "entity_id": self._find_camera_entity_id(t_did),
+                                    "file_id": fid,
+                                    "event_type": saved_row["event_type"],
+                                    "create_time_ms": saved_row["create_time_ms"],
+                                    "duration_s": saved_row["duration_s"],
+                                    "size_bytes": saved_row["size_bytes"],
+                                    "filename": saved_row["filename"],
+                                    "path": saved_row["path"],
+                                    "media_content_id": saved_row["media_content_id"],
+                                    "thumbnail_url": saved_row["thumbnail_url"],
+                                },
+                            )
+
+                prune_res = await self.async_prune()
+                self._last_sync_at = time.time()
+                self._last_error = last_err if errors > 0 else ""
+                return {
+                    "ok": True,
+                    "saved": saved,
+                    "skipped": skipped,
+                    "errors": errors,
+                    "pruned": prune_res,
+                }
+        finally:
+            if (
+                not self._stopped
+                and (self._pending_sync_all or self._pending_sync_dids)
+                and self.config()["enabled"]
+            ):
+                self._schedule_followup_sync(delay_s=0.0)
 
     async def async_prune(self) -> dict[str, int]:
         """Run retention cleanup on the current archive directory."""
         cfg = self.config()
         root = await run_blocking(self.hass, resolve_archive_dir, self.hass, cfg["storage_dir"], validate_writable=False)
-        return await run_blocking(
-            self.hass,
-            prune_archive_sync,
-            root,
-            max_mb=int(cfg["max_mb"]),
-            max_days=int(cfg["max_days"]),
-            max_files=int(cfg["max_files"]),
-            device_overrides=cfg.get("device_overrides") or None,
-        )
+
+        def _run() -> tuple[dict[str, int], dict[str, dict[str, Any] | None]]:
+            affected: dict[str, dict[str, Any] | None] = {}
+            res = prune_archive_sync(
+                root,
+                max_mb=int(cfg["max_mb"]),
+                max_days=int(cfg["max_days"]),
+                max_files=int(cfg["max_files"]),
+                device_overrides=cfg.get("device_overrides") or None,
+                affected_out=affected,
+            )
+            return res, affected
+
+        res, affected = await run_blocking(self.hass, _run)
+        for sdid, newest in affected.items():
+            self._set_last_clip_for_did(sdid, newest)
+        return res
 
     async def async_resolve_clip_file(self, did: str, filename: str) -> tuple[Path, str] | None:
         """Resolve one archived ``.mp4`` or ``.jpg`` file path safely inside executor."""
@@ -1672,21 +1814,12 @@ class VideoClipArchive:
         )
         if deleted:
             if fid:
-                self._seen.pop(fid, None)
-                if len(self._deleted_fids) >= 4096:
-                    self._deleted_fids.clear()
-                self._deleted_fids.add(fid)
-            sdid = sanitize_did(did)
-            keys = [did, sdid]
-            for e_did, _n, _m in self._eligible_entries():
-                if sanitize_did(e_did) == sdid and e_did not in keys:
-                    keys.append(e_did)
-            for k in keys:
-                if newest is not None:
-                    self._last_clip_by_did[k] = newest
-                else:
-                    self._last_clip_by_did.pop(k, None)
-            self._notify_camera_state(did)
+                dkey = (sanitize_did(did), fid)
+                self._seen.pop(dkey, None)
+                self._deleted_fids[dkey] = None
+                while len(self._deleted_fids) > _MAX_DELETED_CLIPS:
+                    self._deleted_fids.pop(next(iter(self._deleted_fids)), None)
+            self._set_last_clip_for_did(did, newest)
         return deleted
 
     async def async_list_clips(
