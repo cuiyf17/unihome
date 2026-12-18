@@ -15,8 +15,23 @@ _LOG = logging.getLogger(__name__)
 
 _DRAIN_BATCH_SIZE = 256
 _MAX_DRAIN_BATCHES = 4
+_TRUTHY = ("1", "true", "yes", "on")
 
 TrackedProvider = Callable[[], Iterable[str | int] | None]
+
+
+def io_hub_enabled(kind: str | None = None) -> bool:
+    """Return True if SmartCoreIoHub (and optional transport *kind*) is enabled."""
+    flag = str(os.environ.get("UNIHOME_DISABLE_IO_HUB", "") or "").strip().lower()
+    if flag in _TRUTHY:
+        return False
+    if kind:
+        raw_disabled = str(os.environ.get("UNIHOME_DISABLE_IO_HUB_TRANSPORTS", "") or "").strip()
+        if raw_disabled:
+            disabled = {tok.strip().lower() for tok in raw_disabled.split(",") if tok.strip()}
+            if kind.strip().lower() in disabled:
+                return False
+    return True
 
 
 def _is_unfiltered_empty_provider(provider: TrackedProvider) -> bool:
@@ -35,6 +50,12 @@ def _is_unfiltered_empty_provider(provider: TrackedProvider) -> bool:
         except Exception:
             return True
     return False
+
+
+def _connect_exc(reason: str) -> OSError:
+    if "connection refused" in reason.lower():
+        return ConnectionRefusedError(reason)
+    return OSError(reason)
 
 
 def _mac_to_int(val: str | int) -> int | None:
@@ -69,6 +90,38 @@ class _TapEntry:
     on_closed: Callable[[str], Any]
 
 
+@dataclass(slots=True)
+class _MqttEntry:
+    conn_fut: asyncio.Future[bytes] | None
+    on_frame: Callable[[int, int, str | None, int | None, bytes, bytes], Any]
+    on_ping_rtt: Callable[[float], Any] | None
+    on_closed: Callable[[str], Any]
+    connected: bool = False
+
+
+@dataclass(slots=True)
+class _TcpEntry:
+    conn_fut: asyncio.Future[int] | None
+    on_data: Callable[[bytes], Any]
+    on_closed: Callable[[str], Any]
+    connected: bool = False
+
+
+@dataclass(slots=True)
+class _UdpEntry:
+    on_datagram: Callable[[bytes], Any]
+    on_closed: Callable[[str], Any]
+
+
+@dataclass(slots=True)
+class _WsEntry:
+    conn_fut: asyncio.Future[int] | None
+    on_msg: Callable[[bool, bytes], Any]
+    on_pong: Callable[[float], Any] | None
+    on_closed: Callable[[str], Any]
+    connected: bool = False
+
+
 class AsyncIoHub:
     """Per-event-loop coordinator for Tokio-hosted ESPHome and router HCI BLE taps."""
 
@@ -84,6 +137,10 @@ class AsyncIoHub:
         self._next_id = 1
         self._conns: dict[int, _ConnEntry] = {}
         self._taps: dict[int, _TapEntry] = {}
+        self._mqtts: dict[int, _MqttEntry] = {}
+        self._tcps: dict[int, _TcpEntry] = {}
+        self._udps: dict[int, _UdpEntry] = {}
+        self._wss: dict[int, _WsEntry] = {}
         self._tracked_providers: dict[tuple[str, int], TrackedProvider] = {}
         self._last_tracked_macs: frozenset[int] | None = None
         self._last_allow_untracked: bool | None = None
@@ -168,6 +225,131 @@ class AsyncIoHub:
             self.refresh_tracked_macs()
             if tap is not None:
                 tap.on_closed(reason)
+            return
+
+        if kind == "mqtt_connected":
+            cid = int(ev[1])
+            peer_der = bytes(ev[2]) if ev[2] else b""
+            m_entry = self._mqtts.get(cid)
+            if m_entry is None:
+                return
+            m_entry.connected = True
+            fut = m_entry.conn_fut
+            m_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_result(peer_der)
+            return
+
+        if kind == "mqtt_frame":
+            cid = int(ev[1])
+            m_entry = self._mqtts.get(cid)
+            if m_entry is not None:
+                m_entry.on_frame(int(ev[2]), int(ev[3]), ev[4], ev[5], ev[6], ev[7])
+            return
+
+        if kind == "mqtt_ping_rtt":
+            cid = int(ev[1])
+            m_entry = self._mqtts.get(cid)
+            if m_entry is not None and m_entry.on_ping_rtt is not None:
+                m_entry.on_ping_rtt(float(ev[2]))
+            return
+
+        if kind == "mqtt_closed":
+            cid, reason = int(ev[1]), str(ev[2] or "closed")
+            m_entry = self._mqtts.pop(cid, None)
+            if m_entry is None:
+                return
+            fut = m_entry.conn_fut
+            m_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(_connect_exc(reason))
+            else:
+                m_entry.on_closed(reason)
+            return
+
+        if kind == "tcp_connected":
+            cid = int(ev[1])
+            t_entry = self._tcps.get(cid)
+            if t_entry is None:
+                return
+            t_entry.connected = True
+            fut = t_entry.conn_fut
+            t_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_result(cid)
+            return
+
+        if kind == "tcp_data":
+            cid = int(ev[1])
+            t_entry = self._tcps.get(cid)
+            if t_entry is not None:
+                t_entry.on_data(ev[2])
+            return
+
+        if kind == "tcp_closed":
+            cid, reason = int(ev[1]), str(ev[2] or "eof")
+            t_entry = self._tcps.pop(cid, None)
+            if t_entry is None:
+                return
+            fut = t_entry.conn_fut
+            t_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(_connect_exc(reason))
+            else:
+                t_entry.on_closed(reason)
+            return
+
+        if kind == "udp_datagram":
+            sid = int(ev[1])
+            u_entry = self._udps.get(sid)
+            if u_entry is not None:
+                u_entry.on_datagram(ev[2])
+            return
+
+        if kind == "udp_closed":
+            sid, reason = int(ev[1]), str(ev[2] or "closed")
+            u_entry = self._udps.pop(sid, None)
+            if u_entry is not None:
+                u_entry.on_closed(reason)
+            return
+
+        if kind == "ws_connected":
+            cid = int(ev[1])
+            w_entry = self._wss.get(cid)
+            if w_entry is None:
+                return
+            w_entry.connected = True
+            fut = w_entry.conn_fut
+            w_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_result(cid)
+            return
+
+        if kind == "ws_msg":
+            cid = int(ev[1])
+            w_entry = self._wss.get(cid)
+            if w_entry is not None:
+                w_entry.on_msg(bool(ev[2]), ev[3])
+            return
+
+        if kind == "ws_pong":
+            cid = int(ev[1])
+            w_entry = self._wss.get(cid)
+            if w_entry is not None and w_entry.on_pong is not None:
+                w_entry.on_pong(float(ev[2]))
+            return
+
+        if kind == "ws_closed":
+            cid, reason = int(ev[1]), str(ev[2] or "closed")
+            w_entry = self._wss.pop(cid, None)
+            if w_entry is None:
+                return
+            fut = w_entry.conn_fut
+            w_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(_connect_exc(reason))
+            else:
+                w_entry.on_closed(reason)
 
     def _on_wakeup(self) -> None:
         if self._closed:
@@ -366,6 +548,306 @@ class AsyncIoHub:
             return False
         return bool(fn(int(source_id), int(mac_u64), int(rssi), raw_ad))
 
+    def _require_native(self, method: str) -> Any:
+        if self._closed:
+            raise RuntimeError("io_hub closed")
+        if self._wakeup_fd is None or self._wakeup_fd < 0:
+            raise NotImplementedError("io_hub wakeup fd unavailable")
+        fn = getattr(self._native, method, None)
+        if not callable(fn):
+            raise NotImplementedError(f"{method} unavailable in native library")
+        return fn
+
+    async def open_mqtt(
+        self,
+        host: str,
+        port: int,
+        *,
+        tls_mode: str = "plain",
+        cert_pem: bytes | None = None,
+        key_pem: bytes | None = None,
+        pins_sha256: Iterable[str | bytes] | None = None,
+        sni_host: str | None = None,
+        connect_timeout: float = 5.0,
+        protocol_version: int = 4,
+        max_packet: int = 1_048_576,
+        keepalive: float = 60.0,
+        ping_tick: float = 30.0,
+        ping_idle: float | None = None,
+        dead_after: float | None = None,
+        ack_timeout: float = 5.0,
+        on_frame: Callable[[int, int, str | None, int | None, bytes, bytes], Any],
+        on_ping_rtt: Callable[[float], Any] | None = None,
+        on_closed: Callable[[str], Any],
+    ) -> tuple[int, bytes]:
+        native_open = self._require_native("open_mqtt")
+        cid = self._alloc_id()
+        conn_fut: asyncio.Future[bytes] = self._loop.create_future()
+        self._mqtts[cid] = _MqttEntry(
+            conn_fut=conn_fut,
+            on_frame=on_frame,
+            on_ping_rtt=on_ping_rtt,
+            on_closed=on_closed,
+        )
+        timeout_ms = int(max(0.2, float(connect_timeout)) * 1000.0)
+        keepalive_ms = int(max(0.0, float(keepalive)) * 1000.0)
+        ping_tick_ms = int(max(0.0, float(ping_tick)) * 1000.0)
+        ping_idle_ms = int(max(0.0, float(ping_idle)) * 1000.0) if ping_idle is not None else None
+        dead_after_ms = int(max(0.0, float(dead_after)) * 1000.0) if dead_after is not None else None
+        ack_timeout_ms = int(max(1.0, float(ack_timeout)) * 1000.0)
+        pins_list = list(pins_sha256) if pins_sha256 is not None else None
+        try:
+            native_open(
+                cid,
+                str(host),
+                int(port),
+                tls_mode,
+                cert_pem,
+                key_pem,
+                pins_list,
+                sni_host,
+                timeout_ms,
+                int(protocol_version),
+                int(max_packet),
+                keepalive_ms,
+                ping_tick_ms,
+                ping_idle_ms,
+                dead_after_ms,
+                ack_timeout_ms,
+            )
+            peer_der = await asyncio.wait_for(conn_fut, timeout=float(connect_timeout) + 1.0)
+            _LOG.info("SmartCoreIoHub opened native mqtt conn#%d (%s:%d, tls=%s)", cid, host, port, tls_mode)
+            return cid, peer_der
+        except BaseException:
+            self.close_mqtt(cid)
+            raise
+
+    def send_mqtt(self, conn_id: int, data: bytes) -> None:
+        native_send = self._require_native("send_mqtt")
+        native_send(int(conn_id), data)
+
+    def close_mqtt(self, conn_id: int) -> None:
+        cid = int(conn_id)
+        entry = self._mqtts.pop(cid, None)
+        if entry is not None:
+            fut = entry.conn_fut
+            entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("connection closed"))
+        if self._closed:
+            return
+        fn = getattr(self._native, "close_mqtt", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(cid)
+
+    def mqtt_rtt_ms(self, conn_id: int) -> float | None:
+        fn = self._require_native("mqtt_rtt_ms")
+        return fn(int(conn_id))
+
+    def mqtt_set_prop_diff(
+        self,
+        conn_id: int,
+        mode: str = "off",
+        client_id: str = "",
+        local_bus: bool = False,
+        eligible_dids: Iterable[str] | None = None,
+        excluded_dids: Iterable[str] | None = None,
+    ) -> None:
+        fn = self._require_native("mqtt_set_prop_diff")
+        fn(
+            int(conn_id),
+            str(mode),
+            str(client_id),
+            bool(local_bus),
+            list(eligible_dids) if eligible_dids is not None else None,
+            list(excluded_dids) if excluded_dids is not None else None,
+        )
+
+    def mqtt_invalidate_prop(self, conn_id: int, did: str, siid: int, piid: int) -> None:
+        fn = self._require_native("mqtt_invalidate_prop")
+        fn(int(conn_id), str(did), int(siid), int(piid))
+
+    def mqtt_clear_prop_diff(self, conn_id: int) -> None:
+        fn = self._require_native("mqtt_clear_prop_diff")
+        fn(int(conn_id))
+
+    async def open_tcp(
+        self,
+        host: str,
+        port: int,
+        *,
+        connect_timeout: float = 5.0,
+        on_data: Callable[[bytes], Any],
+        on_closed: Callable[[str], Any],
+    ) -> int:
+        native_open = self._require_native("open_tcp")
+        cid = self._alloc_id()
+        conn_fut: asyncio.Future[int] = self._loop.create_future()
+        self._tcps[cid] = _TcpEntry(conn_fut=conn_fut, on_data=on_data, on_closed=on_closed)
+        timeout_ms = int(max(0.2, float(connect_timeout)) * 1000.0)
+        try:
+            native_open(cid, str(host), int(port), timeout_ms)
+            res_cid = await asyncio.wait_for(conn_fut, timeout=float(connect_timeout) + 1.0)
+            _LOG.info("SmartCoreIoHub opened native tcp conn#%d (%s:%d)", cid, host, port)
+            return res_cid
+        except BaseException:
+            self.close_tcp(cid)
+            raise
+
+    def send_tcp(self, conn_id: int, data: bytes) -> None:
+        fn = self._require_native("send_tcp")
+        fn(int(conn_id), data)
+
+    def close_tcp(self, conn_id: int) -> None:
+        cid = int(conn_id)
+        entry = self._tcps.pop(cid, None)
+        if entry is not None:
+            fut = entry.conn_fut
+            entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("connection closed"))
+        if self._closed:
+            return
+        fn = getattr(self._native, "close_tcp", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(cid)
+
+    def open_udp(
+        self,
+        host: str,
+        port: int,
+        *,
+        on_datagram: Callable[[bytes], Any],
+        on_closed: Callable[[str], Any],
+    ) -> int:
+        native_open = self._require_native("open_udp")
+        sid = self._alloc_id()
+        self._udps[sid] = _UdpEntry(on_datagram=on_datagram, on_closed=on_closed)
+        try:
+            native_open(sid, str(host), int(port))
+        except BaseException:
+            self._udps.pop(sid, None)
+            raise
+        _LOG.info("SmartCoreIoHub opened native udp sock#%d (%s:%d)", sid, host, port)
+        return sid
+
+    def send_udp(self, sock_id: int, data: bytes, *, expect_reply: bool = False) -> None:
+        fn = self._require_native("send_udp")
+        fn(int(sock_id), data, bool(expect_reply))
+
+    def configure_udp_poll(
+        self,
+        sock_id: int,
+        *,
+        dedup_enabled: bool = False,
+        interval_ms: int | None = None,
+        primary_payload: bytes | None = None,
+        secondary_every: int = 0,
+        secondary_payload: bytes | None = None,
+        probe_timeout_ms: int = 1000,
+        max_failures: int = 3,
+    ) -> None:
+        fn = self._require_native("configure_udp_poll")
+        fn(
+            int(sock_id),
+            bool(dedup_enabled),
+            int(interval_ms) if interval_ms is not None else None,
+            primary_payload,
+            int(secondary_every),
+            secondary_payload,
+            int(probe_timeout_ms),
+            int(max_failures),
+        )
+
+    def close_udp(self, sock_id: int) -> None:
+        sid = int(sock_id)
+        self._udps.pop(sid, None)
+        if self._closed:
+            return
+        fn = getattr(self._native, "close_udp", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(sid)
+
+    def udp_rtt_ms(self, sock_id: int) -> float | None:
+        fn = self._require_native("udp_rtt_ms")
+        return fn(int(sock_id))
+
+    async def open_ws(
+        self,
+        host: str,
+        port: int,
+        *,
+        path: str = "/",
+        psk_identity: str | None = None,
+        psk_bytes: bytes | None = None,
+        sni_host: str | None = None,
+        connect_timeout: float = 8.0,
+        max_message_bytes: int = 4_194_304,
+        on_msg: Callable[[bool, bytes], Any],
+        on_pong: Callable[[float], Any] | None = None,
+        on_closed: Callable[[str], Any],
+    ) -> int:
+        native_open = self._require_native("open_ws")
+        cid = self._alloc_id()
+        conn_fut: asyncio.Future[int] = self._loop.create_future()
+        self._wss[cid] = _WsEntry(
+            conn_fut=conn_fut,
+            on_msg=on_msg,
+            on_pong=on_pong,
+            on_closed=on_closed,
+        )
+        timeout_ms = int(max(0.2, float(connect_timeout)) * 1000.0)
+        try:
+            native_open(
+                cid,
+                str(host),
+                int(port),
+                str(path or "/"),
+                psk_identity,
+                psk_bytes,
+                sni_host,
+                timeout_ms,
+                int(max_message_bytes),
+            )
+            res_cid = await asyncio.wait_for(conn_fut, timeout=float(connect_timeout) + 1.0)
+            _LOG.info(
+                "SmartCoreIoHub opened native ws conn#%d (%s:%d, tls_psk=%s)",
+                cid,
+                host,
+                port,
+                bool(psk_bytes),
+            )
+            return res_cid
+        except BaseException:
+            self.close_ws(cid)
+            raise
+
+    def send_ws(self, conn_id: int, kind: str, data: bytes | None = None) -> None:
+        fn = self._require_native("send_ws")
+        fn(int(conn_id), str(kind), data)
+
+    def close_ws(self, conn_id: int) -> None:
+        cid = int(conn_id)
+        entry = self._wss.pop(cid, None)
+        if entry is not None:
+            fut = entry.conn_fut
+            entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("connection closed"))
+        if self._closed:
+            return
+        fn = getattr(self._native, "close_ws", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(cid)
+
+    def ws_rtt_ms(self, conn_id: int) -> float | None:
+        fn = self._require_native("ws_rtt_ms")
+        return fn(int(conn_id))
+
     def refresh_tracked_macs(self) -> None:
         if self._closed:
             return
@@ -428,8 +910,21 @@ class AsyncIoHub:
             entry.conn_fut = None
             if fut is not None and not fut.done():
                 fut.set_exception(OSError("io_hub closed"))
+        for pending_entry in (
+            *self._mqtts.values(),
+            *self._tcps.values(),
+            *self._wss.values(),
+        ):
+            fut = pending_entry.conn_fut
+            pending_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("io_hub closed"))
         self._conns.clear()
         self._taps.clear()
+        self._mqtts.clear()
+        self._tcps.clear()
+        self._udps.clear()
+        self._wss.clear()
         self._tracked_providers.clear()
         self._last_tracked_macs = None
         self._last_allow_untracked = None
@@ -469,8 +964,7 @@ def unbind_switchboard(switchboard: Any) -> None:
 def get_io_hub() -> AsyncIoHub | None:
     """Return the active per-loop ``AsyncIoHub`` singleton, or ``None`` if unavailable/disabled."""
     global _singleton
-    flag = str(os.environ.get("UNIHOME_DISABLE_IO_HUB", "") or "").strip().lower()
-    if flag in ("1", "true", "yes", "on"):
+    if not io_hub_enabled():
         return None
     try:
         loop = asyncio.get_running_loop()

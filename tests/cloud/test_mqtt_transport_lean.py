@@ -295,7 +295,8 @@ async def _connack_then_drain(r: asyncio.StreamReader, w: asyncio.StreamWriter) 
         w.close()
 
 
-async def test_mqtt_session_open_enables_so_keepalive() -> None:
+async def test_mqtt_session_open_enables_so_keepalive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UNIHOME_DISABLE_IO_HUB", "1")
     server = await asyncio.start_server(_connack_then_drain, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     session = net_mqtt.MqttSession("ka-test", keepalive=0)

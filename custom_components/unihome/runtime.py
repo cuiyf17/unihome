@@ -38,7 +38,7 @@ HISTORY = 60                 # latency samples kept per path (panel sparkline)
 SAMPLE_S = 10.0              # how often a latency sample is taken while the panel is open
 HEAVY_PROP_TTL_S = 300.0     # min refresh interval (s) for cached heavy router/diagnostic props
 FAST_OCCUPANCY_POLL_S = 5.0  # fast sync cadence (s) for unpushed mains-powered occupancy sensors
-_SLEEPY_CLOUD_POLL_INTERVAL_S = 600.0  # periodic cloud_http cooldown (s) for sleepy Wi-Fi devices without push
+_SLEEPY_CLOUD_POLL_INTERVAL_S = 600.0  # periodic cloud_http cooldown (s) for sleepy Wi-Fi / cloud-only blt.* devices without push
 _MAINS_OCCUPANCY_MODELS = frozenset({
     "linp.sensor_occupy.hb01",
     "linp.sensor_occupy.es4b",
@@ -521,17 +521,56 @@ def _is_sleepy_or_passive_device(hub: Any, did: str, info: Any = None) -> bool:
     return _sup_sleepy(info, spec)
 
 
-def _sleepy_wifi_cloud_pollable(info: Any, srcs: Iterable[Any]) -> bool:
-    """Return True for sleepy Wi-Fi devices (e.g. cateye/doorbell) pollable via cloud_http."""
+def _sleepy_wifi_cloud_pollable(info: Any, srcs: Iterable[Any], spec: Any = None) -> bool:
+    """Return True for sleepy Wi-Fi or cloud-only blt.* sensors pollable via cloud_http."""
     if info is None:
         return False
     did = str(getattr(info, "did", "") or "")
-    if not did or did.startswith("blt."):
+    if not did:
         return False
+    src_kinds = {sa.kind_str(s) for s in (srcs or ())}
+    if did.startswith("blt."):
+        if src_kinds != {"cloud_http"} or spec is None:
+            return False
+        from unihome.core.customizes.hints import device_hints
+
+        from .core.supervisor import _MAINS_ACTUATOR_SERVICES
+
+        model = str(getattr(info, "model", "") or "").strip()
+        hints = None
+        if model:
+            with contextlib.suppress(Exception):
+                spec_arg = spec if hasattr(spec, "services") else None
+                hints = device_hints(spec_arg, model)
+        if hints is not None and bool(getattr(hints, "unreadable", False)):
+            return False
+        services = getattr(spec, "services", None)
+        if isinstance(services, Mapping):
+            svc_names = {
+                str(getattr(svc, "name", "") or "").lower()
+                for svc in services.values()
+            }
+            if svc_names & _MAINS_ACTUATOR_SERVICES:
+                return False
+            dev_info_siids = {
+                str(getattr(svc, "siid", k))
+                for k, svc in services.items()
+                if str(getattr(svc, "name", "") or "").lower() == "device-information"
+            }
+        else:
+            dev_info_siids = set()
+        iter_props = getattr(spec, "iter_props", None)
+        if not callable(iter_props):
+            return False
+        return any(
+            bool(getattr(p, "readable", False))
+            and str(getattr(p, "siid", "")) not in dev_info_siids
+            for p in iter_props()
+        )
     proto = str(getattr(info, "protocol", "") or "").strip().lower()
     if proto != "wifi":
         return False
-    return "cloud_http" in {sa.kind_str(s) for s in (srcs or ())}
+    return "cloud_http" in src_kinds
 
 
 class _CompiledFilterFallback:
@@ -2234,6 +2273,7 @@ class UniHomeRuntime:
                                 return True
             return False
 
+        hub_spec_for = getattr(self.hub, "spec_for", None)
         devices_map = self.hub.devices
         for did in list(devices_map):
             raw_srcs = get_sources(did)
@@ -2251,7 +2291,12 @@ class UniHomeRuntime:
                         local_mips_push_dids.append(did)
                 continue      # transport-wide push covers every prop of the device
             is_sleepy = _is_sleepy_or_passive_device(self.hub, did, info)
-            sleepy_pollable = is_sleepy and _sleepy_wifi_cloud_pollable(info, srcs)
+            sleepy_spec = (
+                hub_spec_for(did)
+                if is_sleepy and did.startswith("blt.") and callable(hub_spec_for)
+                else None
+            )
+            sleepy_pollable = is_sleepy and _sleepy_wifi_cloud_pollable(info, srcs, sleepy_spec)
             if is_sleepy and not sleepy_pollable:
                 continue
             if sleepy_pollable and not self._sleepy_cloud_http_available(did):
@@ -4802,8 +4847,14 @@ class UniHomeRuntime:
             get_sources = sources_view if callable(sources_view) else getattr(self.hub, "sources", None)
             raw_srcs = get_sources(did) if callable(get_sources) else ()
             srcs: Iterable[Any] = raw_srcs if isinstance(raw_srcs, Iterable) else ()
+            spec_fn = getattr(self.hub, "spec_for", None)
+            sleepy_spec = (
+                spec_fn(did)
+                if did.startswith("blt.") and callable(spec_fn)
+                else None
+            )
             if not (
-                _sleepy_wifi_cloud_pollable(info, srcs)
+                _sleepy_wifi_cloud_pollable(info, srcs, sleepy_spec)
                 and self._sleepy_cloud_http_available(did)
                 and not self._has_active_verified_push(did, srcs)
             ):

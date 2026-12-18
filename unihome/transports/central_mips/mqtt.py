@@ -111,11 +111,17 @@ class MqttClient:
     async def connect(self, host: str, port: int, *, ssl_ctx: ssl.SSLContext | None,
                       timeout: float = 5.0, username: str | None = None,
                       password: str | None = None,
-                      expected_peer_sha256: Any = None) -> None:
+                      expected_peer_sha256: Any = None,
+                      native_tls: str | None = None,
+                      native_cert_pem: bytes | None = None,
+                      native_key_pem: bytes | None = None) -> None:
         try:
             await self._s.open(host, port, ssl=ssl_ctx, server_hostname=host, timeout=timeout,
                                username=username, password=password,
-                               expected_peer_sha256=expected_peer_sha256)
+                               expected_peer_sha256=expected_peer_sha256,
+                               native_tls=native_tls,
+                               native_cert_pem=native_cert_pem,
+                               native_key_pem=native_key_pem)
         except _n.ConnectRefused as exc:
             raise MqttError(f"CONNACK refused rc={exc.rc}", auth=exc.auth, code=exc.rc) from None
         except MqttError:

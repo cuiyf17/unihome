@@ -35,7 +35,12 @@ from unihome.net.engine import (
     spawn_bg_task,
     tcp_probe,
 )
-from unihome.transports._common import is_strict_int, normalize_excluded, should_emit_prop
+from unihome.transports._common import (
+    is_presence_model,
+    is_strict_int,
+    normalize_excluded,
+    should_emit_prop,
+)
 from unihome.transports.base import AmbiguousTransportError, NotSupported, Transport, TransportError
 
 from . import mdns, protocol as P
@@ -717,6 +722,9 @@ class CentralMipsTransport(Transport):
         first_exc: MqttError | None = None
         last_exc: MqttError | None = None
         connected_port = port
+        use_native_pinned_mtls = bool(
+            use_tls and bundle is not None and ctx is not None and expected_pin
+        )
         for cand_port in ports:
             cand_client = MqttClient(
                 self.client_id, keepalive=self.keepalive,
@@ -727,8 +735,14 @@ class CentralMipsTransport(Transport):
             )
             try:
                 await cand_client.connect(
-                    host, cand_port, ssl_ctx=ctx, timeout=self.connect_timeout,
+                    host,
+                    cand_port,
+                    ssl_ctx=ctx,
+                    timeout=self.connect_timeout,
                     expected_peer_sha256=expected_pin,
+                    native_tls="pinned_mtls" if use_native_pinned_mtls else None,
+                    native_cert_pem=bundle.cert_pem if use_native_pinned_mtls else None,
+                    native_key_pem=bundle.key_pem if use_native_pinned_mtls else None,
                 )
                 client = cand_client
                 connected_port = cand_port
@@ -853,6 +867,7 @@ class CentralMipsTransport(Transport):
             self.state = "idle"
             raise TransportError(f"session setup failed: {exc}") from exc
         self.state = "connected"
+        self._sync_native_prop_diff()
         record_connected(self.health, state="connected")
         self._ever_connected = True
         self._last_good_endpoint = (host, port)
@@ -889,6 +904,9 @@ class CentralMipsTransport(Transport):
         self._subscribed.clear()
         self._pushed_keys.clear()
         self._prop_diff.clear()
+        sess = getattr(client, "_s", None)
+        if callable(getattr(sess, "clear_prop_diff", None)):
+            sess.clear_prop_diff()
         self._deferred_devices = None
         self._last_op_rtt_ms.clear()
         self._rtt_spike_pending = False
@@ -1121,6 +1139,33 @@ class CentralMipsTransport(Transport):
         await self._sync_subscriptions()
         self._publish_devices(old, merged)
 
+    def _sync_native_prop_diff(self) -> None:
+        sess = getattr(self._mqtt, "_s", None)
+        setter = getattr(sess, "set_prop_diff", None)
+        if not callable(setter):
+            return
+        eligible = [
+            did
+            for did, d in self._devices.items()
+            if did not in self._excluded
+            and getattr(d, "model", None)
+            and not is_presence_model(getattr(d, "model", None))
+        ]
+        mode = "off" if _LOG.isEnabledFor(logging.DEBUG) else "central_mips"
+        setter(
+            mode,
+            client_id=self.client_id,
+            local_bus=self._local_bus,
+            eligible_dids=eligible,
+            excluded_dids=self._excluded,
+        )
+
+    def _invalidate_native_prop(self, did: str, siid: int, piid: int) -> None:
+        sess = getattr(self._mqtt, "_s", None)
+        inv = getattr(sess, "invalidate_prop", None)
+        if callable(inv):
+            inv(did, siid, piid)
+
     def _apply_devices(self, new: dict[str, DeviceInfo], *, publish: bool = True) -> None:
         old = self._devices
         self._devices = new
@@ -1131,6 +1176,7 @@ class CentralMipsTransport(Transport):
             lock = self._did_locks.get(did)
             if lock is not None and not lock.locked():
                 self._did_locks.pop(did, None)
+        self._sync_native_prop_diff()
         if publish:
             self._publish_devices(old, new)
 
@@ -1147,6 +1193,7 @@ class CentralMipsTransport(Transport):
     async def set_excluded(self, excluded: Iterable[str]) -> None:
         """Stop MQTT subscriptions for excluded DIDs and re-subscribe newly included ones."""
         self._excluded = normalize_excluded(excluded)
+        self._sync_native_prop_diff()
         if self._mqtt is not None and self.connected:
             try:
                 await self._sync_subscriptions()
@@ -1323,6 +1370,7 @@ class CentralMipsTransport(Transport):
         for pv in out:
             if pv.code == 0:
                 self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+                self._invalidate_native_prop(pv.key.did, pv.key.siid, pv.key.piid)
         return out
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
@@ -1332,6 +1380,7 @@ class CentralMipsTransport(Transport):
         for v in values:
             self._check(v.key.did)
             self._prop_diff.invalidate_key(v.key.did, v.key.siid, v.key.piid)
+            self._invalidate_native_prop(v.key.did, v.key.siid, v.key.piid)
 
         rtt_by_did: dict[str, list[float]] = {}
         batch_rids: set[int] = set()
@@ -1418,6 +1467,7 @@ class CentralMipsTransport(Transport):
     def _on_bus_prop(self, pv: Any) -> None:
         if isinstance(pv, PropValue) and pv.code == 0 and pv.source is not self.kind:
             self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+            self._invalidate_native_prop(pv.key.did, pv.key.siid, pv.key.piid)
 
     # ------------------------------------------------------------------ push
     def _on_message(self, topic: str, payload: bytes) -> None:

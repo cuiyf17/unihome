@@ -1,7 +1,10 @@
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
-use smartcore_omni::{IoEvent, SmartCoreIoHub as InnerIoHub, SmartCoreRuntime};
+use smartcore_omni::{
+    IoEvent, MqttPropDiffMode, MqttTlsMode, SmartCoreIoHub as InnerIoHub, SmartCoreRuntime,
+    UdpPollConfig, WsOutCmd,
+};
 
 use crate::ble::{adv_is_empty, parsed_hci_adv_to_py};
 use crate::omni::OmniSwitchboard;
@@ -165,6 +168,162 @@ impl PySmartCoreIoHub {
                     );
                     out.append(tup)?;
                 }
+                IoEvent::MqttConnected {
+                    conn_id,
+                    peer_cert_der,
+                } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "mqtt_connected".into_py(py),
+                            conn_id.into_py(py),
+                            PyBytes::new_bound(py, &peer_cert_der).into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::MqttFrame {
+                    conn_id,
+                    packet_type,
+                    flags,
+                    topic,
+                    packet_id,
+                    payload,
+                    raw_remaining,
+                } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "mqtt_frame".into_py(py),
+                            conn_id.into_py(py),
+                            packet_type.into_py(py),
+                            flags.into_py(py),
+                            topic.into_py(py),
+                            packet_id.into_py(py),
+                            PyBytes::new_bound(py, &payload).into_py(py),
+                            PyBytes::new_bound(py, &raw_remaining).into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::MqttPingRtt { conn_id, rtt_ms } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "mqtt_ping_rtt".into_py(py),
+                            conn_id.into_py(py),
+                            rtt_ms.into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::MqttClosed { conn_id, reason } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "mqtt_closed".into_py(py),
+                            conn_id.into_py(py),
+                            reason.into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::TcpConnected { conn_id } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &["tcp_connected".into_py(py), conn_id.into_py(py)],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::TcpData { conn_id, data } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "tcp_data".into_py(py),
+                            conn_id.into_py(py),
+                            PyBytes::new_bound(py, &data).into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::TcpClosed { conn_id, reason } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "tcp_closed".into_py(py),
+                            conn_id.into_py(py),
+                            reason.into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::UdpDatagram { sock_id, data } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "udp_datagram".into_py(py),
+                            sock_id.into_py(py),
+                            PyBytes::new_bound(py, &data).into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::UdpClosed { sock_id, reason } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "udp_closed".into_py(py),
+                            sock_id.into_py(py),
+                            reason.into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::WsConnected { conn_id } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &["ws_connected".into_py(py), conn_id.into_py(py)],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::WsMessage {
+                    conn_id,
+                    is_binary,
+                    data,
+                } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "ws_msg".into_py(py),
+                            conn_id.into_py(py),
+                            is_binary.into_py(py),
+                            PyBytes::new_bound(py, &data).into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::WsPong { conn_id, rtt_ms } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "ws_pong".into_py(py),
+                            conn_id.into_py(py),
+                            rtt_ms.into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
+                IoEvent::WsClosed { conn_id, reason } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            "ws_closed".into_py(py),
+                            conn_id.into_py(py),
+                            reason.into_py(py),
+                        ],
+                    );
+                    out.append(tup)?;
+                }
             }
         }
         Ok(out)
@@ -317,11 +476,369 @@ impl PySmartCoreIoHub {
         py.allow_threads(|| self.inner.close_hci_tap(tap_id));
     }
 
+    #[pyo3(signature = (
+        conn_id,
+        host,
+        port,
+        tls_mode = "plain",
+        cert_pem = None,
+        key_pem = None,
+        pins_sha256 = None,
+        sni_host = None,
+        connect_timeout_ms = 5000,
+        protocol_version = 4,
+        max_packet = 1048576,
+        keepalive_ms = 60000,
+        ping_tick_ms = 30000,
+        ping_idle_ms = None,
+        dead_after_ms = None,
+        ack_timeout_ms = 5000,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_mqtt(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        host: String,
+        port: u16,
+        tls_mode: &str,
+        cert_pem: Option<BytesLike>,
+        key_pem: Option<BytesLike>,
+        pins_sha256: Option<&Bound<'_, PyAny>>,
+        sni_host: Option<String>,
+        connect_timeout_ms: u64,
+        protocol_version: u8,
+        max_packet: usize,
+        keepalive_ms: u64,
+        ping_tick_ms: u64,
+        ping_idle_ms: Option<u64>,
+        dead_after_ms: Option<u64>,
+        ack_timeout_ms: u64,
+    ) -> PyResult<()> {
+        let mode = match tls_mode {
+            "plain" => MqttTlsMode::Plain,
+            "system" => MqttTlsMode::SystemTls,
+            "pinned_mtls" => {
+                let c = cert_pem
+                    .ok_or_else(|| PyValueError::new_err("pinned_mtls requires cert_pem"))?
+                    .as_slice()
+                    .to_vec();
+                let k = key_pem
+                    .ok_or_else(|| PyValueError::new_err("pinned_mtls requires key_pem"))?
+                    .as_slice()
+                    .to_vec();
+                let raw_pins = pins_sha256
+                    .ok_or_else(|| PyValueError::new_err("pinned_mtls requires pins_sha256"))?;
+                let mut pins = Vec::new();
+                for item in raw_pins.iter()? {
+                    let obj = item?;
+                    let pin_bytes: [u8; 32] = if let Ok(s) = obj.extract::<String>() {
+                        let cleaned = s.trim();
+                        if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(PyValueError::new_err("invalid SHA-256 hex pin"));
+                        }
+                        let mut out = [0u8; 32];
+                        for (idx, chunk) in cleaned.as_bytes().chunks_exact(2).enumerate() {
+                            let h = std::str::from_utf8(chunk)
+                                .map_err(|_| PyValueError::new_err("invalid hex pin"))?;
+                            out[idx] = u8::from_str_radix(h, 16)
+                                .map_err(|_| PyValueError::new_err("invalid hex pin"))?;
+                        }
+                        out
+                    } else {
+                        let b = obj.extract::<Vec<u8>>()?;
+                        b.try_into()
+                            .map_err(|_| PyValueError::new_err("SHA-256 pin must be 32 bytes"))?
+                    };
+                    pins.push(pin_bytes);
+                }
+                if pins.is_empty() {
+                    return Err(PyValueError::new_err("pins_sha256 cannot be empty"));
+                }
+                MqttTlsMode::PinnedMtls {
+                    cert_pem: c,
+                    key_pem: k,
+                    pins_sha256: pins,
+                }
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported mqtt tls_mode {other:?}"
+                )))
+            }
+        };
+        py.allow_threads(|| {
+            self.inner.open_mqtt(
+                conn_id,
+                host,
+                port,
+                mode,
+                sni_host,
+                connect_timeout_ms,
+                protocol_version,
+                max_packet,
+                keepalive_ms,
+                ping_tick_ms,
+                ping_idle_ms,
+                dead_after_ms,
+                ack_timeout_ms,
+            )
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn send_mqtt(&self, py: Python<'_>, conn_id: u64, data: BytesLike) -> PyResult<()> {
+        let buf = data.as_slice().to_vec();
+        py.allow_threads(|| self.inner.send_mqtt(conn_id, buf))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn close_mqtt(&self, py: Python<'_>, conn_id: u64) {
+        py.allow_threads(|| self.inner.close_mqtt(conn_id));
+    }
+
+    #[pyo3(signature = (
+        conn_id,
+        mode = "off",
+        client_id = "",
+        local_bus = false,
+        eligible_dids = None,
+        excluded_dids = None,
+    ))]
+    pub fn mqtt_set_prop_diff(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        mode: &str,
+        client_id: &str,
+        local_bus: bool,
+        eligible_dids: Option<&Bound<'_, PyAny>>,
+        excluded_dids: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let parsed_mode = match mode {
+            "off" => MqttPropDiffMode::Off,
+            "cloud_mqtt" => MqttPropDiffMode::CloudMqtt,
+            "central_mips" => MqttPropDiffMode::CentralMips {
+                client_id: client_id.to_string(),
+                local_bus,
+            },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported mqtt prop_diff mode {other:?}"
+                )))
+            }
+        };
+        let mut eligible = Vec::new();
+        if let Some(seq) = eligible_dids {
+            for item in seq.iter()? {
+                eligible.push(item?.extract::<String>()?);
+            }
+        }
+        let mut excluded = Vec::new();
+        if let Some(seq) = excluded_dids {
+            for item in seq.iter()? {
+                excluded.push(item?.extract::<String>()?);
+            }
+        }
+        py.allow_threads(|| {
+            self.inner
+                .mqtt_set_prop_diff(conn_id, parsed_mode, eligible, excluded)
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn mqtt_invalidate_prop(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        did: &str,
+        siid: i32,
+        piid: i32,
+    ) {
+        py.allow_threads(|| self.inner.mqtt_invalidate_prop(conn_id, did, siid, piid));
+    }
+
+    pub fn mqtt_clear_prop_diff(&self, py: Python<'_>, conn_id: u64) {
+        py.allow_threads(|| self.inner.mqtt_clear_prop_diff(conn_id));
+    }
+
+    pub fn mqtt_rtt_ms(&self, py: Python<'_>, conn_id: u64) -> Option<f64> {
+        py.allow_threads(|| self.inner.mqtt_rtt_ms(conn_id))
+    }
+
+    #[pyo3(signature = (conn_id, host, port, connect_timeout_ms = 5000))]
+    pub fn open_tcp(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        host: String,
+        port: u16,
+        connect_timeout_ms: u64,
+    ) -> PyResult<()> {
+        py.allow_threads(|| self.inner.open_tcp(conn_id, host, port, connect_timeout_ms))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn send_tcp(&self, py: Python<'_>, conn_id: u64, data: BytesLike) -> PyResult<()> {
+        let buf = data.as_slice().to_vec();
+        py.allow_threads(|| self.inner.send_tcp(conn_id, buf))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn close_tcp(&self, py: Python<'_>, conn_id: u64) {
+        py.allow_threads(|| self.inner.close_tcp(conn_id));
+    }
+
+    pub fn open_udp(&self, py: Python<'_>, sock_id: u64, host: String, port: u16) -> PyResult<()> {
+        py.allow_threads(|| self.inner.open_udp(sock_id, host, port))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (sock_id, data, expect_reply = false))]
+    pub fn send_udp(
+        &self,
+        py: Python<'_>,
+        sock_id: u64,
+        data: BytesLike,
+        expect_reply: bool,
+    ) -> PyResult<()> {
+        let buf = data.as_slice().to_vec();
+        py.allow_threads(|| self.inner.send_udp(sock_id, buf, expect_reply))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (
+        sock_id,
+        dedup_enabled = false,
+        interval_ms = None,
+        primary_payload = None,
+        secondary_every = 0,
+        secondary_payload = None,
+        probe_timeout_ms = 1000,
+        max_failures = 3,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_udp_poll(
+        &self,
+        py: Python<'_>,
+        sock_id: u64,
+        dedup_enabled: bool,
+        interval_ms: Option<u64>,
+        primary_payload: Option<BytesLike>,
+        secondary_every: u32,
+        secondary_payload: Option<BytesLike>,
+        probe_timeout_ms: u64,
+        max_failures: u32,
+    ) -> PyResult<()> {
+        let poll = interval_ms.map(|iv| UdpPollConfig {
+            interval_ms: iv,
+            primary_payload: primary_payload
+                .map(|b| b.as_slice().to_vec())
+                .unwrap_or_default(),
+            secondary_every,
+            secondary_payload: secondary_payload
+                .map(|b| b.as_slice().to_vec())
+                .unwrap_or_default(),
+            probe_timeout_ms,
+            max_failures,
+        });
+        py.allow_threads(|| self.inner.configure_udp_poll(sock_id, dedup_enabled, poll))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn close_udp(&self, py: Python<'_>, sock_id: u64) {
+        py.allow_threads(|| self.inner.close_udp(sock_id));
+    }
+
+    pub fn udp_rtt_ms(&self, py: Python<'_>, sock_id: u64) -> Option<f64> {
+        py.allow_threads(|| self.inner.udp_rtt_ms(sock_id))
+    }
+
+    #[pyo3(signature = (
+        conn_id,
+        host,
+        port,
+        path = "/",
+        psk_identity = None,
+        psk_bytes = None,
+        sni_host = None,
+        connect_timeout_ms = 8000,
+        max_message_bytes = 4194304,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_ws(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        host: String,
+        port: u16,
+        path: &str,
+        psk_identity: Option<String>,
+        psk_bytes: Option<BytesLike>,
+        sni_host: Option<String>,
+        connect_timeout_ms: u64,
+        max_message_bytes: usize,
+    ) -> PyResult<()> {
+        let psk = psk_bytes.map(|b| b.as_slice().to_vec());
+        let path_owned = path.to_string();
+        py.allow_threads(|| {
+            self.inner.open_ws(
+                conn_id,
+                host,
+                port,
+                path_owned,
+                psk_identity,
+                psk,
+                sni_host,
+                connect_timeout_ms,
+                max_message_bytes,
+            )
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (conn_id, kind, data = None))]
+    pub fn send_ws(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        kind: &str,
+        data: Option<BytesLike>,
+    ) -> PyResult<()> {
+        let raw = data.map(|b| b.as_slice().to_vec()).unwrap_or_default();
+        let cmd = match kind {
+            "text" => WsOutCmd::Text(raw),
+            "binary" => WsOutCmd::Binary(raw),
+            "ping" => WsOutCmd::Ping(raw),
+            "pong" => WsOutCmd::Pong(raw),
+            "close" => WsOutCmd::Close,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported ws send kind {other:?}"
+                )))
+            }
+        };
+        py.allow_threads(|| self.inner.send_ws(conn_id, cmd))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn close_ws(&self, py: Python<'_>, conn_id: u64) {
+        py.allow_threads(|| self.inner.close_ws(conn_id));
+    }
+
+    pub fn ws_rtt_ms(&self, py: Python<'_>, conn_id: u64) -> Option<f64> {
+        py.allow_threads(|| self.inner.ws_rtt_ms(conn_id))
+    }
+
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = py.allow_threads(|| self.inner.metrics());
         let d = PyDict::new_bound(py);
         dict_set!(py, d, "esphome_conns", m.esphome_conns);
         dict_set!(py, d, "hci_taps", m.hci_taps);
+        dict_set!(py, d, "mqtt_conns", m.mqtt_conns);
+        dict_set!(py, d, "tcp_conns", m.tcp_conns);
+        dict_set!(py, d, "udp_conns", m.udp_conns);
+        dict_set!(py, d, "ws_conns", m.ws_conns);
         dict_set!(py, d, "ble_rx_total", m.ble_rx_total);
         dict_set!(py, d, "ble_dropped_filter", m.ble_dropped_filter);
         dict_set!(py, d, "ble_dropped_dedup", m.ble_dropped_dedup);

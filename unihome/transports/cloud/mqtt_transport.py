@@ -20,8 +20,10 @@ from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
 from unihome.net.engine import cancel_tasks, finish_cleanup, record_connected
 from unihome.net.jsonwire import loads
+from unihome.net.mqtt import MqttClient as _BaseMqttClient, can_use_native_mqtt
 from unihome.transports._common import (
     coerce_int,
+    is_presence_model,
     normalize_excluded,
     parse_devices_bus_payload,
     should_emit_prop,
@@ -193,6 +195,9 @@ class CloudMqttTransport(Transport):
             self._pushed_dids.clear()
             self._pushed_keys.clear()
             self._prop_diff.clear()
+            sess = getattr(self.client, "session", None)
+            if callable(getattr(sess, "clear_prop_diff", None)):
+                sess.clear_prop_diff()
             await self.client.stop()
             await self.client.start()
 
@@ -235,6 +240,21 @@ class CloudMqttTransport(Transport):
             if callable(reset):
                 reset()
 
+    def _sync_native_prop_diff(self) -> None:
+        sess = getattr(self.client, "session", None)
+        setter = getattr(sess, "set_prop_diff", None)
+        if not callable(setter):
+            return
+        eligible = [
+            did
+            for did in self._known_dids
+            if did not in self._excluded
+            and (model := self._device_models.get(did))
+            and not is_presence_model(model)
+        ]
+        mode = "off" if _LOG.isEnabledFor(logging.DEBUG) else "cloud_mqtt"
+        setter(mode, eligible_dids=eligible, excluded_dids=self._excluded)
+
     def _on_connect(self) -> None:
         self._auth_paused = False
         self._auth_retried_once = False
@@ -243,6 +263,7 @@ class CloudMqttTransport(Transport):
             for did in self._known_dids - self._excluded - self._watched:
                 if all(t in subs for t in device_topics(did)):
                     self._watched.add(did)
+        self._sync_native_prop_diff()
         record_connected(self.health, state="connected")
 
     def _on_disconnect(self, err: BaseException | None) -> None:
@@ -251,6 +272,9 @@ class CloudMqttTransport(Transport):
         self._pushed_dids.clear()
         self._pushed_keys.clear()
         self._prop_diff.clear()
+        sess = getattr(self.client, "session", None)
+        if callable(getattr(sess, "clear_prop_diff", None)):
+            sess.clear_prop_diff()
         # The client reconnects on its own with a bounded backoff. Until stop() the path is
         # trying, not idle (unless paused on dead refresh token awaiting reauth).
         self.health.state = "idle" if self._stopped else ("error" if self._auth_paused else "connecting")
@@ -269,6 +293,10 @@ class CloudMqttTransport(Transport):
     def _on_bus_prop(self, pv: Any) -> None:
         if isinstance(pv, PropValue) and pv.code == 0 and pv.source is not self.kind:
             self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+            sess = getattr(self.client, "session", None)
+            inv = getattr(sess, "invalidate_prop", None)
+            if callable(inv):
+                inv(pv.key.did, pv.key.siid, pv.key.piid)
 
     def _on_bus_devices(self, payload: Any) -> None:
         parsed = parse_devices_bus_payload(payload)
@@ -294,6 +322,8 @@ class CloudMqttTransport(Transport):
                 continue
             seen.add(did)
             dids.append(did)
+        if getattr(self.client, "connected", False):
+            self._sync_native_prop_diff()
         if not dids:
             return
         try:
@@ -336,7 +366,11 @@ class CloudMqttTransport(Transport):
 
     async def _start(self) -> None:
         if self._need_default_ssl and getattr(self.client, "ssl", None) is None:
-            self.client.ssl = await asyncio.to_thread(_ssl.create_default_context)
+            if isinstance(self.client, _BaseMqttClient) and can_use_native_mqtt():
+                self.client._native_tls = "system"
+                self.client._ssl_factory = lambda: asyncio.to_thread(_ssl.create_default_context)
+            else:
+                self.client.ssl = await asyncio.to_thread(_ssl.create_default_context)
         if self._unsub_devices is None:
             self._unsub_devices = self.bus.subscribe(topics.DEVICES, self._on_bus_devices)
         if self._unsub_prop is None:
@@ -357,6 +391,7 @@ class CloudMqttTransport(Transport):
                     if isinstance(did, str) and did and isinstance(model, str) and model:
                         self._device_models[did] = model
                 await self.watch(d.did for d in devs)
+                self._sync_native_prop_diff()
 
     async def stop(self) -> None:
         self._stopped = True
@@ -376,6 +411,9 @@ class CloudMqttTransport(Transport):
         self._pushed_dids.clear()
         self._pushed_keys.clear()
         self._prop_diff.clear()
+        sess = getattr(self.client, "session", None)
+        if callable(getattr(sess, "clear_prop_diff", None)):
+            sess.clear_prop_diff()
         await self.client.stop()
         self.health.connected = False
         self.health.state = "idle"
@@ -396,6 +434,7 @@ class CloudMqttTransport(Transport):
             )
         if add_back:
             await self.watch(add_back)
+        self._sync_native_prop_diff()
 
     async def _unsubscribe_topics(self, topic_list: list[str]) -> None:
         if not topic_list:
@@ -498,12 +537,14 @@ class CloudMqttTransport(Transport):
                             await self._unsubscribe_topics(device_topics(did))
         finally:
             self._pending_watch.difference_update(raw_dids)
+        self._sync_native_prop_diff()
 
     async def unwatch(self, did: str) -> None:
         self._known_dids.discard(did)
         self._pending_watch.discard(did)
         self._pushed_dids.discard(did)
         self._pushed_keys.pop(did, None)
+        self._sync_native_prop_diff()
         async with self._watch_lock:
             if did in self._watched:
                 self._watched.discard(did)

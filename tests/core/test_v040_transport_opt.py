@@ -300,8 +300,11 @@ async def test_mqtt_deliver_before_ack_and_fast_write_and_ack_nonblocking() -> N
     await s2.close(send_disconnect=False)
 
 
-async def test_mqtt_ping_timeout_blackhole_and_v5_puback_error() -> None:
-    # Blackhole ping timeout with zero extra packets
+async def test_mqtt_ping_timeout_blackhole_and_v5_puback_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Blackhole ping timeout with zero extra packets (exercises Python _ping_loop)
+    monkeypatch.setenv("UNIHOME_DISABLE_IO_HUB", "1")
     srv_writers: list[asyncio.StreamWriter] = []
 
     async def silent_server(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
