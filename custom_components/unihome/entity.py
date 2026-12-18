@@ -504,6 +504,8 @@ class UniHomeEntity(Entity):
             if isinstance(icon, str) and icon.strip():
                 self._attr_icon = icon.strip()
             cat = opts.get("entity_category")
+            if not cat and opts.get("settings_group") == "feature":
+                cat = "config"
             if cat == "config" and kind_str(getattr(desc, "platform", "")) in ("sensor", "binary_sensor", "event"):
                 cat = "diagnostic"
             ec = _ENTITY_CAT_MAP.get(cat) if isinstance(cat, str) else None
