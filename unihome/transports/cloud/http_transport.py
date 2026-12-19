@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 
 from unihome.core import bus as topics
 from unihome.core.bus import EventBus
+from unihome.core.device_classify import is_sleepy_device_info
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.net.backoff import Backoff
 from unihome.net.engine import cancel_tasks, clamp_rtt_spike, finish_cleanup
@@ -289,6 +290,8 @@ class CloudHttpTransport(Transport):
             if dev is None:
                 continue
             if codes and all(c in DEVICE_OFFLINE_CODES for c in codes):
+                if not allow_online and is_sleepy_device_info(dev):
+                    continue
                 self._confirmed_online_dids.pop(did, None)
                 if dev.online is not False:
                     dev.online = False

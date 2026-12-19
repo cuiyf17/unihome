@@ -1352,7 +1352,6 @@ class MiioLanTransport(Transport):
                     dev.fails = max(dev.fails, self.offline_after)
                     if not was_offline:
                         dev.online = False
-                        self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
                     if (now - self._last_rediscover) >= self._rediscover_cooldown(30.0):
                         self._spawn(self.rediscover_stale(min_interval=30.0))
                 else:
@@ -1502,7 +1501,8 @@ class MiioLanTransport(Transport):
                 dev.dead_until = now + 300.0
             if dev.online is not False:
                 dev.online = False
-                self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
+                if dev.last_seen > 0.0:
+                    self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
                 self._refresh_transport_rtt()
                 if self._udp is not None and (now - self._last_rediscover) >= self._rediscover_cooldown(60.0):
                     self._spawn(self.rediscover_stale(min_interval=60.0))

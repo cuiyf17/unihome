@@ -16,7 +16,7 @@ from typing import Any
 
 from unihome.core import bus as B
 from unihome.core.bus import EventBus
-from unihome.core.device_classify import NON_MIOT_DID_PREFIXES
+from unihome.core.device_classify import NON_MIOT_DID_PREFIXES, is_sleepy_wifi_device_info
 from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
@@ -1188,6 +1188,19 @@ class CentralMipsTransport(Transport):
         """Return True once *did* has live push/read/write/action confirmation within TTL."""
         ts = self._confirmed_online_dids.get(did)
         return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
+
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return False when link is down or *did* is unmanaged/sleepy-Wi-Fi on this hub."""
+        if not self.connected:
+            return False
+        dev = self._devices.get(did)
+        if dev is None:
+            return True
+        if not _flag_enabled(dev.extra.get("specV2Access")) and not _flag_enabled(dev.extra.get("pushAvailable")):
+            return False
+        if is_sleepy_wifi_device_info(dev):
+            return False
+        return True
 
     def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
         if not did:

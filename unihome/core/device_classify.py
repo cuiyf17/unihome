@@ -7,6 +7,9 @@ safely from any layer without circular dependencies.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 MAINS_OCCUPANCY_MODELS: frozenset[str] = frozenset({
     "090615.sensor_occupy.mw",
     "090615.sensor_occupy.xw",
@@ -198,6 +201,54 @@ def is_battery_p2p_model(model: str | None) -> bool:
     return bool(m) and any(tok in m for tok in BATTERY_P2P_MODEL_TOKENS)
 
 
+_ZIGBEE_SLEEPY_URNS: tuple[str, ...] = (":lock:", ":video-doorbell:", ":doorbell:", ":cateye:")
+
+
+def is_sleepy_device_info(info: Any) -> bool:
+    """Return True for sleepy/battery-powered devices based on device metadata alone."""
+    if info is None:
+        return False
+    did = str(getattr(info, "did", "") or "")
+    if did.startswith("blt."):
+        return True
+    extra = getattr(info, "extra", None)
+    if isinstance(extra, Mapping) and (
+        extra.get("sleepy") or extra.get("battery_powered") or extra.get("passive")
+    ):
+        return True
+    model = str(getattr(info, "model", "") or "").strip().lower()
+    if model in MAINS_OCCUPANCY_MODELS:
+        return False
+    proto = str(getattr(info, "protocol", "") or "").strip().lower()
+    if proto in ("ble", "bt"):
+        return True
+    urn = str(getattr(info, "urn", "") or "").strip().lower()
+    if proto == "zigbee":
+        return (
+            model.startswith("lock.")
+            or any(tok in model for tok in ZIGBEE_SLEEPY_MODELS)
+            or any(tok in urn for tok in _ZIGBEE_SLEEPY_URNS)
+        )
+    if (
+        model.startswith("lock.")
+        or any(tok in model for tok in SLEEPY_MODEL_TOKENS)
+        or any(tok in model for tok in BATTERY_P2P_MODEL_TOKENS)
+    ):
+        return True
+    if any(tok in urn for tok in SLEEPY_URN_TOKENS):
+        return True
+    return False
+
+
+def is_sleepy_wifi_device_info(info: Any) -> bool:
+    """Return True for sleepy/battery-powered Wi-Fi (non-BLE/Mesh/Zigbee) devices."""
+    if not is_sleepy_device_info(info):
+        return False
+    did = str(getattr(info, "did", "") or "")
+    proto = str(getattr(info, "protocol", "") or "").strip().lower()
+    return not did.startswith("blt.") and proto not in ("ble", "bt", "mesh", "zigbee")
+
+
 __all__ = [
     "APPLIANCE_DID_PREFIXES",
     "AQARA_CAMERA_HUB_MODELS",
@@ -224,5 +275,7 @@ __all__ = [
     "is_lumi_presence_model",
     "is_mains_occupancy_model",
     "is_non_miot_did",
+    "is_sleepy_device_info",
+    "is_sleepy_wifi_device_info",
     "is_zigbee_or_lumi_device",
 ]

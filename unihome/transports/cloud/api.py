@@ -21,6 +21,7 @@ from unihome.core.device_classify import (
     MESH_MODEL_PREFIXES,
     WIFI_OVERRIDE_MODELS,
     is_lumi_motion_model,
+    is_sleepy_device_info,
 )
 from unihome.core.types import ActionCall, CLIENT_FILLED_ORIGIN, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.transports._common import coerce_int, is_strict_int
@@ -333,16 +334,30 @@ class CloudApi(abc.ABC):
         return True
 
     def register_device_models(self, devices: Iterable[DeviceInfo]) -> None:
-        """Cache ``did -> model`` so ``prop_get`` scopes model-specific workarounds cleanly."""
+        """Cache ``did -> model`` and sleepy DIDs so ``prop_get`` scopes workarounds cleanly."""
         models: dict[str, str] | None = getattr(self, "_did_models", None)
         if models is None:
             models = {}
             self._did_models = models
+        sleepy: set[str] | None = getattr(self, "_sleepy_dids", None)
+        if sleepy is None:
+            sleepy = set()
+            self._sleepy_dids = sleepy
         for d in devices:
             did = getattr(d, "did", None)
+            if not did:
+                continue
+            did_s = str(did)
             model = getattr(d, "model", None)
-            if did and model:
-                models[str(did)] = str(model)
+            if model:
+                models[did_s] = str(model)
+            if is_sleepy_device_info(d):
+                sleepy.add(did_s)
+            else:
+                sleepy.discard(did_s)
+
+    def _is_sleepy_did(self, did: str) -> bool:
+        return did.startswith("blt.") or did in (getattr(self, "_sleepy_dids", None) or ())
 
     @abc.abstractmethod
     async def _call(self, path: str, payload: dict[str, Any]) -> Any: ...
@@ -464,9 +479,32 @@ class CloudApi(abc.ABC):
                 raise
             except DeviceOffline as e:
                 # the cloud reached us and says the device is offline: a per-prop answer
+                sleepy_chunk = [k for k in chunk if self._is_sleepy_did(k.did)] if datasource != 2 else []
+                offline_code = e.code or CODE_NO_RESULT
                 for k in chunk:
-                    local_offline[(k.did, k.siid, k.piid)] = e.code or CODE_NO_RESULT
-                return {}, local_offline
+                    if not sleepy_chunk or not self._is_sleepy_did(k.did):
+                        local_offline[(k.did, k.siid, k.piid)] = offline_code
+                chunk_by_key_fb: dict[tuple[str, int, int], tuple[Any, int, float | None]] = {}
+                if sleepy_chunk:
+                    retry_params = [{"did": k.did, "siid": k.siid, "piid": k.piid} for k in sleepy_chunk]
+                    try:
+                        res2 = _result(
+                            await self._call(self.path_prop_get, {"datasource": 2, "params": retry_params}),
+                            "prop/get",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except (DeviceOffline, CloudError, TransportError) as exc:
+                        _LOG.debug("cloud prop/get sleepy datasource=2 fallback failed: %s", type(exc).__name__)
+                    else:
+                        chunk_by_key_fb = self._parse_prop_rows(res2)
+                    for k in sleepy_chunk:
+                        kt = (k.did, k.siid, k.piid)
+                        got2 = chunk_by_key_fb.get(kt)
+                        if got2 is None or got2[1] != 0:
+                            local_offline[kt] = got2[1] if got2 is not None else offline_code
+                            chunk_by_key_fb.pop(kt, None)
+                return chunk_by_key_fb, local_offline
             chunk_by_key = self._parse_prop_rows(res)
             retry_keys = (
                 []
@@ -480,7 +518,7 @@ class CloudApi(abc.ABC):
                         if (got := chunk_by_key.get((k.did, k.siid, k.piid))) is None
                         or (
                             got[1] != 0
-                            and got[1] not in DEVICE_OFFLINE_CODES
+                            and (got[1] not in DEVICE_OFFLINE_CODES or self._is_sleepy_did(k.did))
                             and got[1] not in _PERMANENT_PROP_ERRORS
                         )
                     ]

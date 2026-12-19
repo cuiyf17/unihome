@@ -326,6 +326,19 @@ class _HubStateView(MutableMapping[PropKey, PropValue]):
         return dmap is not None and (siid, piid) in dmap
 
 
+def _offline_vote_is_authoritative(orig: Any, did: str) -> bool:
+    """Return False when *orig* is disconnected or explicitly declines offline authority for *did*."""
+    if orig is None:
+        return True
+    auth_fn = getattr(orig, "is_device_offline_authoritative", None)
+    if callable(auth_fn):
+        return bool(auth_fn(did))
+    health = getattr(orig, "health", None)
+    if health is not None and getattr(health, "connected", True) is False:
+        return False
+    return True
+
+
 class Hub:
     """Merges discovery from all transports and fronts control calls."""
 
@@ -641,52 +654,44 @@ class Hub:
             for sk in stale:
                 avail.pop(sk, None)
                 cleared = True
-        avail_orig = self._avail_origins.get(key[1]) if isinstance(key, tuple) else None
-        if (
-            not cleared
-            and avail.get(key) is online
-            and not (
-                online
-                and rec.info.online is False
-                and (
-                    source is TransportKind.ESPHOME_MESH
-                    or (
-                        avail_orig is not None
-                        and avail_orig.is_device_confirmed_online(rec.info.did)
-                    )
-                )
-            )
-            and not (not online and rec.info.online is True)
-        ):
+        if not cleared and avail.get(key) is online and rec.info.online is online:
             return False
         avail[key] = online
         if len(avail) == 1:
             merged = online
         else:
             has_confirmed = False
+            has_unconfirmed_true = False
+            has_active_false = False
             unconfirmed_mesh: list[Any] = []
             for k, v in avail.items():
-                if v is not True:
-                    continue
-                is_mesh = k is TransportKind.ESPHOME_MESH or (
-                    isinstance(k, tuple) and k[0] is TransportKind.ESPHOME_MESH
-                )
-                orig = self._avail_origins.get(k[1]) if isinstance(k, tuple) else None
-                if orig is not None and not orig.is_device_confirmed_online(rec.info.did):
-                    if is_mesh:
-                        unconfirmed_mesh.append(orig)
-                else:
-                    has_confirmed = True
+                if v is True:
+                    is_mesh = k is TransportKind.ESPHOME_MESH or (
+                        isinstance(k, tuple) and k[0] is TransportKind.ESPHOME_MESH
+                    )
+                    orig = self._avail_origins.get(k[1]) if isinstance(k, tuple) else None
+                    if orig is not None and not orig.is_device_confirmed_online(rec.info.did):
+                        has_unconfirmed_true = True
+                        if is_mesh:
+                            unconfirmed_mesh.append(orig)
+                    else:
+                        has_confirmed = True
+                elif v is False:
+                    orig_all = self._all_origins.get(k[1]) if isinstance(k, tuple) else None
+                    if _offline_vote_is_authoritative(orig_all, rec.info.did):
+                        has_active_false = True
             if has_confirmed:
                 merged = True
-            elif any(v is False for v in avail.values()):
+            elif has_active_false:
                 merged = False
                 for orig in unconfirmed_mesh:
                     mark = getattr(orig, "mark_device_unreachable", None)
                     if callable(mark):
                         mark(rec.info.did, emit=False)
+            elif has_unconfirmed_true:
+                merged = True
             else:
-                merged = any(avail.values())
+                merged = False
         now = time.monotonic()
         rec.availability_state.touch(source, now)
         if merged is True:

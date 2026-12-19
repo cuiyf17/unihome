@@ -47,6 +47,7 @@ _NON_CLOUD_DID_PREFIXES = (
 _RC_SESSION_TAKEN_OVER = 0x8E
 _REFUSED_RETRY_S = 60.0
 _MAX_UNWATCHED_DIDS = 4096
+_CONFIRMED_ONLINE_TTL_S = 1800.0
 
 
 def _is_cloud_watchable_did(did: str) -> bool:
@@ -132,6 +133,9 @@ class CloudMqttTransport(Transport):
         self._intent_ver: dict[str, int] = {}
         self._known_dids: set[str] = set(self._initial_dids)
         self._online_dids: set[str] = set()
+        self._explicit_offline_dids: set[str] = set()
+        self._disconnect_offline_dids: set[str] = set()
+        self._confirmed_online_dids: dict[str, float] = {}
         self._unwatched_dids: set[str] = set()
         self._device_models: dict[str, str] = {}
         self._excluded: set[str] = set()
@@ -453,11 +457,36 @@ class CloudMqttTransport(Transport):
         self._sync_native_prop_diff()
         record_connected(self.health, state="connected")
 
+    def is_device_confirmed_online(self, did: str) -> bool:
+        """Return True while connected and *did* had live MQTT push/online within TTL."""
+        if not self.health.connected:
+            return False
+        ts = self._confirmed_online_dids.get(did)
+        return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
+
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return True only when connected and the broker explicitly reported *did* offline."""
+        return bool(self.health.connected) and did in self._explicit_offline_dids
+
+    def _note_live_traffic(self, did: str) -> None:
+        if not did or did in self._excluded:
+            return
+        if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
+            self._confirmed_online_dids.clear()
+        self._confirmed_online_dids[did] = time.monotonic()
+        if did in self._explicit_offline_dids or did in self._disconnect_offline_dids:
+            self._explicit_offline_dids.discard(did)
+            self._disconnect_offline_dids.discard(did)
+            self._online_dids.add(did)
+            self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, True, self.kind, origin=self))
+
     def _mark_all_offline(self) -> None:
+        self._confirmed_online_dids.clear()
         if not self._online_dids:
             return
         dids = list(self._online_dids)
         self._online_dids.clear()
+        self._disconnect_offline_dids.update(dids)
         for did in dids:
             self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, False, self.kind, origin=self))
 
@@ -936,6 +965,7 @@ class CloudMqttTransport(Transport):
     def _prop(self, did: str, siid: int | None, piid: int | None, params: Any) -> None:
         if siid is not None and piid is not None and params is not None and not isinstance(params, (dict, list)):
             if did not in self._excluded:
+                self._note_live_traffic(did)
                 self._record_pushed(did, siid, piid)
                 if not should_emit_prop(
                     self._prop_diff,
@@ -964,6 +994,7 @@ class CloudMqttTransport(Transport):
             if target is None:
                 continue
             item_did, item_siid, item_piid = target
+            self._note_live_traffic(item_did)
             self._record_pushed(item_did, item_siid, item_piid)
             val = item["value"]
             if not should_emit_prop(
@@ -997,6 +1028,7 @@ class CloudMqttTransport(Transport):
                 continue
             ev_did, ev_siid, ev_eiid = target
             args = item.get("arguments", item.get("args", []))
+            self._note_live_traffic(ev_did)
             self._pushed_dids.add(ev_did)
             self.bus.publish(topics.EVENT, Event(
                 did=ev_did, siid=ev_siid, eiid=ev_eiid,
@@ -1008,9 +1040,17 @@ class CloudMqttTransport(Transport):
         if ev in ("online", "offline"):
             online = ev == "online"
             if online:
+                self._explicit_offline_dids.discard(did)
+                self._disconnect_offline_dids.discard(did)
                 self._online_dids.add(did)
+                if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
+                    self._confirmed_online_dids.clear()
+                self._confirmed_online_dids[did] = time.monotonic()
             else:
                 self._online_dids.discard(did)
+                self._disconnect_offline_dids.discard(did)
+                self._confirmed_online_dids.pop(did, None)
+                self._explicit_offline_dids.add(did)
             self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, online, self.kind, origin=self))
 
     # ---- Transport contract: push only ----
