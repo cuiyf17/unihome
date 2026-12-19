@@ -17,7 +17,8 @@ KETTLE_DEFAULT_TARGET = 55
 KETTLE_MIN_TEMP = 40
 KETTLE_MAX_TEMP = 99
 KETTLE_BOIL_TEMP = 99
-KETTLE_KEEP_WARM_MINUTES = 1440
+KETTLE_KEEP_WARM_MINUTES = 480
+KETTLE_BOIL_MODE = "boil"
 
 
 class UniHomeWaterHeater(UniHomeEntity, WaterHeaterEntity):
@@ -83,7 +84,10 @@ class UniHomeWaterHeater(UniHomeEntity, WaterHeaterEntity):
 class UniHomeKettleWaterHeater(UniHomeWaterHeater):
     """Thermostatic kettle such as ``yunmi.kettle.v19``.
 
-    The kettle has no ``on`` property. It leaves ``Idle`` only when
+    The kettle has no ``on`` property. Keep-warm is capped at 8 hours and
+    the device stops itself; a dedicated ``boil`` operation performs a
+    one-shot boil without entering the keep-warm state machine. It leaves
+    ``Idle`` only when
     ``target-temperature``, ``auto-keep-warm``, ``keep-warm-temperature``,
     ``keep-warm-time``, ``target-mode`` and ``heat-mode``/``boil-mode`` arrive in one
     ``set_properties`` frame, so every start is written as a single bundle.
@@ -97,7 +101,7 @@ class UniHomeKettleWaterHeater(UniHomeWaterHeater):
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
-        self._attr_operation_list = [STATE_OFF, DEFAULT_MODE]
+        self._attr_operation_list = [STATE_OFF, DEFAULT_MODE, KETTLE_BOIL_MODE]
         self._attr_supported_features = F.TARGET_TEMPERATURE | F.ON_OFF | F.OPERATION_MODE
 
     @property
@@ -121,6 +125,8 @@ class UniHomeKettleWaterHeater(UniHomeWaterHeater):
     async def async_set_operation_mode(self, operation_mode: str) -> None:
         if operation_mode == STATE_OFF:
             await self.async_turn_off()
+        elif operation_mode == KETTLE_BOIL_MODE:
+            await self._async_boil()
         else:
             await self.async_turn_on()
 
@@ -129,6 +135,10 @@ class UniHomeKettleWaterHeater(UniHomeWaterHeater):
         if raw is None or raw < 60:
             return KETTLE_KEEP_WARM_MINUTES
         return min(KETTLE_KEEP_WARM_MINUTES, int(raw))
+
+    async def _async_boil(self) -> None:
+        """Start a one-shot boil without enabling keep-warm."""
+        await self.async_set_roles({"heat_temperature": KETTLE_BOIL_TEMP})
 
     async def _async_start(self, target: Any) -> None:
         raw = safe_float(target)

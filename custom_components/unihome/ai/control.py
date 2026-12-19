@@ -453,8 +453,9 @@ class AiManager:
                     continue
                 name, room = name_and_room(did, info, _dev_reg=dev_reg, _area_reg=area_reg)
                 ai_dev = device_from_spec(did, name, spec, room=room or "", state=state_fn(did))
-                # 用户为这台设备打开了「允许语音直接控制」开关 → 目录里不再标风险，
-                # 计划里的 needs_confirm 随之变 False，语音可以一步执行（补丁 0008）
+                # 设备带 ai_direct 标签 → 目录里不再标风险，计划里的
+                # needs_confirm 随之变 False，语音可以一步执行。标签显式保存在
+                # HA device registry，重启/迁移后不会丢失。
                 if ai_dev.risk is not None and _ai_direct_on(self.hass, did):
                     ai_dev = replace(ai_dev, risk=None)
                 devices.append(ai_dev)
@@ -920,8 +921,8 @@ class AiManager:
                         display_name,
                     )
                     cache[did] = (spec, display_name, risk)
-            # 用户为某台设备打开了「允许语音直接控制」开关时，就不再把它当成高风险设备：
-            # 约定 input_boolean.ai_direct_<did>（did 里的点/冒号写成下划线）
+            # 设备带 ai_direct 标签时，不再把它当成高风险设备。策略显式保存在
+            # HA device registry，可在设备页开关，重启不丢失。
             if risk is not None and _ai_direct_on(self.hass, did):
                 risk = None
             out.append({
@@ -943,14 +944,24 @@ def attach(hass: HomeAssistant, rt: Any) -> AiManager:
 
 __all__ = ["PRIVACY", "AiError", "AiManager", "RuleError", "ai_options", "attach"]
 
+AI_DIRECT_LABEL = "ai_direct"
+
+
 def _ai_direct_on(hass: Any, did: str) -> bool:
-    """是否允许这台设备绕过「风险确认」直接执行（由 input_boolean 开关控制）。"""
+    """是否允许这台设备绕过「风险确认」直接执行（由设备标签 ai_direct 控制）。"""
     if hass is None:
         return False
-    name = str(did).strip().lower()
-    slug = "".join(ch if ch.isalnum() else "_" for ch in name).strip("_")
-    for cand in (f"input_boolean.ai_direct_{name}", f"input_boolean.ai_direct_{slug}"):
-        state = hass.states.get(cand)
-        if state is not None:
-            return state.state == "on"
-    return False
+    try:
+        from homeassistant.helpers import device_registry as dr
+
+        raw = str(did).strip()
+        registry = dr.async_get(hass)
+        device = None
+        for key in {raw, raw.lower(), "".join(ch if ch.isalnum() else "_" for ch in raw.lower()).strip("_")}:
+            device = registry.async_get_device(identifiers={(DOMAIN, key)})
+            if device is not None:
+                break
+    except Exception:
+        _LOG.debug("cannot check %s label for %s", AI_DIRECT_LABEL, did, exc_info=True)
+        return False
+    return device is not None and AI_DIRECT_LABEL in (device.labels or ())
