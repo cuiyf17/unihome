@@ -678,24 +678,40 @@ def _unlink_clip_group_sync(root: Path, did: str, stem: str) -> dict[str, Any]:
     return {"mp4_deleted": True, "freed_bytes": freed_bytes, "errors": errors}
 
 
-def _clip_present_on_disk_sync(
+def _read_disk_clip_state_sync(
     root: Path, sdid: str, create_ms: int, fid: str
-) -> bool:
-    """Return True if a completed ``.mp4`` and ``.json`` pair already exists on disk."""
+) -> tuple[float, bool] | None:
+    """Read ``(duration_s, is_over)`` for an on-disk clip pair if present and valid."""
     if create_ms <= 0 or not fid or not SAFE_DID_RE.match(sdid):
-        return False
+        return None
     stem = build_clip_stem(create_ms, fid)
     dev_dir = root / sdid
     mp4_path = dev_dir / f"{stem}.mp4"
     json_path = dev_dir / f"{stem}.json"
     tmp_path = dev_dir / f"{stem}.mp4.tmp"
-    return (
+    if not (
         mp4_path.is_file()
         and not mp4_path.is_symlink()
         and json_path.is_file()
         and not json_path.is_symlink()
         and not tmp_path.exists()
-    )
+    ):
+        return None
+    try:
+        meta = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(meta, dict) or str(meta.get("file_id") or "") != fid:
+        return None
+    return (float(meta.get("duration_s") or 0.0), bool(meta.get("is_over", True)))
+
+
+def _clip_present_on_disk_sync(
+    root: Path, sdid: str, create_ms: int, fid: str
+) -> bool:
+    """Return True if a completed ``.mp4`` and ``.json`` pair already exists on disk."""
+    st = _read_disk_clip_state_sync(root, sdid, create_ms, fid)
+    return bool(st is not None and st[1])
 
 
 def prune_archive_sync(
@@ -1054,6 +1070,7 @@ class VideoClipArchive:
         self._pending_sync_all: bool = False
         self._seen_loaded = False
         self._last_dir_key: str | None = None
+        self._dir_gen: int = 0
         self._last_clip_by_did: dict[str, dict[str, Any]] = {}
         self._last_sync_at: float | None = None
         self._last_error: str = ""
@@ -1101,10 +1118,22 @@ class VideoClipArchive:
 
         self._poll_handle = loop.call_later(float(interval_s), _on_poll)
 
+    def _sync_dir_key(self, cur_dir: str) -> None:
+        if self._last_dir_key is None:
+            self._last_dir_key = cur_dir
+        elif self._last_dir_key != cur_dir:
+            self._seen.clear()
+            self._deleted_fids.clear()
+            self._last_clip_by_did.clear()
+            self._seen_loaded = False
+            self._dir_gen += 1
+            self._last_dir_key = cur_dir
+
     def start(self) -> None:
         """Arm periodic/initial event clip backfill when enabled."""
         self._stopped = False
         cfg = self.config()
+        self._sync_dir_key(str(cfg.get("storage_dir") or ""))
         if not cfg["enabled"]:
             return
         ensure_clip_view_registered(self.hass)
@@ -1127,13 +1156,7 @@ class VideoClipArchive:
         """Re-apply changed archive settings cleanly without duplicating timers."""
         self._cancel_timers()
         cfg = self.config()
-        cur_dir = str(cfg.get("storage_dir") or "")
-        if self._last_dir_key is not None and self._last_dir_key != cur_dir:
-            self._seen.clear()
-            self._deleted_fids.clear()
-            self._last_clip_by_did.clear()
-            self._seen_loaded = False
-        self._last_dir_key = cur_dir
+        self._sync_dir_key(str(cfg.get("storage_dir") or ""))
         if cfg["enabled"] and not self._stopped:
             self.start()
 
@@ -1657,10 +1680,14 @@ class VideoClipArchive:
         try:
             async with self._lock:
                 cfg = self.config()
+                self._sync_dir_key(str(cfg.get("storage_dir") or ""))
+                dir_gen = self._dir_gen
                 if not self.manager.xiaomi.is_ready():
                     return {"ok": True, "saved": 0, "skipped": 0, "errors": 0, "reason": "xiaomi_auth_unready"}
                 root = await run_blocking(self.hass, resolve_archive_dir, self.hass, cfg["storage_dir"], validate_writable=True)
                 ensure_clip_view_registered(self.hass)
+                if self._dir_gen != dir_gen:
+                    return {"ok": True, "saved": 0, "skipped": 0, "errors": 0}
                 await self._ensure_seen_loaded(root)
 
                 targets = self._target_entries(only_did=did)
@@ -1715,16 +1742,16 @@ class VideoClipArchive:
                             if prev_over or (dur_s < prev_dur + 2.0 and not is_over):
                                 skipped += 1
                                 continue
-                        elif (
-                            is_over
-                            and create_ms > 0
-                            and await run_blocking(
-                                self.hass, _clip_present_on_disk_sync, root, sdid, create_ms, fid
+                        elif create_ms > 0:
+                            disk_state = await run_blocking(
+                                self.hass, _read_disk_clip_state_sync, root, sdid, create_ms, fid
                             )
-                        ):
-                            self._record_seen(sdid, fid, dur_s, True)
-                            skipped += 1
-                            continue
+                            if disk_state is not None:
+                                disk_dur, disk_over = disk_state
+                                if disk_over or (dur_s < disk_dur + 2.0 and not is_over):
+                                    self._record_seen(sdid, fid, disk_dur, disk_over)
+                                    skipped += 1
+                                    continue
                         try:
                             saved_row = await self._download_and_save_clip(
                                 root=root,
@@ -1748,14 +1775,19 @@ class VideoClipArchive:
                             )
                             continue
 
+                        if self._dir_gen != dir_gen:
+                            return {"ok": True, "saved": saved, "skipped": skipped, "errors": errors}
                         saved += 1
                         self._record_seen(sdid, fid, dur_s, is_over)
-                        self._last_clip_by_did[t_did] = {
-                            "create_time_ms": saved_row["create_time_ms"],
-                            "event_type": saved_row["event_type"],
-                            "media_content_id": saved_row["media_content_id"],
-                            "duration_s": saved_row["duration_s"],
-                        }
+                        existing_latest = self._last_clip_by_did.get(t_did) or self._last_clip_by_did.get(sdid)
+                        new_ts = int(saved_row["create_time_ms"] or 0)
+                        if existing_latest is None or new_ts >= int(existing_latest.get("create_time_ms") or 0):
+                            self._last_clip_by_did[t_did] = {
+                                "create_time_ms": saved_row["create_time_ms"],
+                                "event_type": saved_row["event_type"],
+                                "media_content_id": saved_row["media_content_id"],
+                                "duration_s": saved_row["duration_s"],
+                            }
                         self.manager.xiaomi.invalidate_still(t_did)
                         self._notify_camera_state(t_did)
 

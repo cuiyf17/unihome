@@ -13,7 +13,7 @@ import logging
 import secrets
 import ssl as _ssl
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from unihome.core import bus as topics
@@ -129,6 +129,7 @@ class CloudMqttTransport(Transport):
         self._refused_retry_at: dict[str, float] = {}
         self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
         self._pending_watch: set[str] = set()
+        self._intent_ver: dict[str, int] = {}
         self._known_dids: set[str] = set(self._initial_dids)
         self._unwatched_dids: set[str] = set()
         self._device_models: dict[str, str] = {}
@@ -328,7 +329,6 @@ class CloudMqttTransport(Transport):
         codes: Any,
     ) -> set[str]:
         sent_list = list(sent_topics)
-        sent_set = set(sent_list)
         refused: set[str] = set()
         if codes is None:
             self._confirmed_topics.update(sent_list)
@@ -367,12 +367,6 @@ class CloudMqttTransport(Transport):
                 self._watched.add(did)
             else:
                 self._watched.discard(did)
-                if any(t in sent_set for t in d_topics):
-                    missing = [t for t in d_topics if t not in self._confirmed_topics]
-                    if missing:
-                        self._record_refused(did, missing)
-                    if isinstance(retry_map, dict) and (did in retry_map or len(retry_map) < 4096):
-                        retry_map[did] = now + _REFUSED_RETRY_S
         return refused
 
     def _clear_push_state(self, did: str, *, clear_native: bool = True) -> None:
@@ -402,15 +396,23 @@ class CloudMqttTransport(Transport):
         sub_map = subs if isinstance(subs, dict) else ()
         return [t for t in d_topics if t in self._confirmed_topics or t in sub_map]
 
+    def _bump_intent(self, did: str) -> int:
+        ver = self._intent_ver.get(did, 0) + 1
+        self._intent_ver[did] = ver
+        return ver
+
     def _on_connect(self) -> None:
         self._auth_paused = False
         self._auth_retried_once = False
         ref_map = getattr(self, "_refused_topics", None)
         if ref_map is not None:
             ref_map.clear()
+        now_mono = time.monotonic()
         retry_map = getattr(self, "_refused_retry_at", None)
-        if retry_map is not None:
-            retry_map.clear()
+        if isinstance(retry_map, dict):
+            for rd, ts in list(retry_map.items()):
+                if ts <= now_mono:
+                    retry_map.pop(rd, None)
         self._confirmed_topics.clear()
         restore_res = getattr(self.client, "last_restore_results", None)
         if isinstance(restore_res, dict):
@@ -422,18 +424,6 @@ class CloudMqttTransport(Transport):
                 restore_res.keys(),
                 list(restore_res.values()),
             )
-            subs = getattr(self.client, "_subs", None)
-            if isinstance(subs, dict):
-                ref_dids = ref_map if isinstance(ref_map, dict) else {}
-                delta_dids = [
-                    did
-                    for did in sorted(self._known_dids - self._excluded)
-                    if did not in self._watched
-                    and did not in ref_dids
-                    and any(t in subs and t not in restore_res for t in device_topics(did))
-                ]
-                if delta_dids:
-                    self._schedule_watch(delta_dids)
         else:
             subs = getattr(self.client, "_subs", None)
             if isinstance(subs, dict):
@@ -444,6 +434,21 @@ class CloudMqttTransport(Transport):
                         self._watched.add(did)
                     else:
                         self._watched.discard(did)
+        ref_dids = ref_map if isinstance(ref_map, dict) else {}
+        missing_dids = [
+            did
+            for did in sorted(self._known_dids - self._excluded)
+            if did not in self._watched
+            and did not in ref_dids
+            and did not in self._pending_watch
+            and now_mono >= self._refused_retry_at.get(did, 0.0)
+            and any(t not in self._confirmed_topics for t in device_topics(did))
+        ]
+        if missing_dids:
+            self._schedule_watch(
+                missing_dids,
+                expected_versions={d: self._intent_ver.get(d, 0) for d in missing_dids},
+            )
         self._sync_native_prop_diff()
         record_connected(self.health, state="connected")
 
@@ -451,7 +456,6 @@ class CloudMqttTransport(Transport):
         was_connected = bool(self.health.connected)
         self.health.connected = False
         self._confirmed_topics.clear()
-        self._refused_retry_at.clear()
         self._pushed_dids.clear()
         self._pushed_keys.clear()
         self._prop_diff.clear()
@@ -496,6 +500,8 @@ class CloudMqttTransport(Transport):
             model = getattr(d, "model", None)
             if isinstance(model, str) and model:
                 self._device_models[did] = model
+            if did not in self._known_dids:
+                self._bump_intent(did)
             self._known_dids.add(did)
             self._unwatched_dids.discard(did)
             if time.monotonic() < self._refused_retry_at.get(did, 0.0):
@@ -513,9 +519,17 @@ class CloudMqttTransport(Transport):
             self._sync_native_prop_diff()
         if not dids:
             return
-        self._schedule_watch(dids)
+        self._schedule_watch(
+            dids,
+            expected_versions={d: self._intent_ver.get(d, 0) for d in dids},
+        )
 
-    def _schedule_watch(self, dids: list[str]) -> None:
+    def _schedule_watch(
+        self,
+        dids: list[str],
+        *,
+        expected_versions: Mapping[str, int] | None = None,
+    ) -> None:
         if not dids or self._stopped:
             return
         try:
@@ -530,7 +544,7 @@ class CloudMqttTransport(Transport):
                     _LOG.debug("cloud mqtt: background watch failed: %s", exc)
 
         self._pending_watch.update(dids)
-        task = loop.create_task(self.watch(dids))
+        task = loop.create_task(self._watch_impl(dids, expected_versions=expected_versions))
         self._watch_tasks.add(task)
         task.add_done_callback(_on_watch_done)
 
@@ -688,14 +702,32 @@ class CloudMqttTransport(Transport):
 
     async def watch(self, dids: Iterable[str]) -> None:
         raw_dids = [did for did in dids if _is_cloud_watchable_did(did)]
-        self._known_dids.update(raw_dids)
-        self._unwatched_dids.difference_update(raw_dids)
+        expected_versions: dict[str, int] = {}
+        for did in dict.fromkeys(raw_dids):
+            self._known_dids.add(did)
+            self._unwatched_dids.discard(did)
+            expected_versions[did] = self._bump_intent(did)
+        await self._watch_impl(raw_dids, expected_versions=expected_versions)
+
+    async def _watch_impl(
+        self,
+        raw_dids: list[str],
+        *,
+        expected_versions: Mapping[str, int] | None = None,
+    ) -> None:
+        def _is_stale(d: str) -> bool:
+            if d not in self._known_dids or d in self._excluded:
+                return True
+            if expected_versions is not None and self._intent_ver.get(d, 0) != expected_versions.get(d, 0):
+                return True
+            return False
+
         try:
             async with self._watch_lock:
                 did_list = [
                     did
                     for did in dict.fromkeys(raw_dids)
-                    if did in self._known_dids and did not in self._excluded and did not in self._watched
+                    if not _is_stale(did) and did not in self._watched
                 ]
                 if not did_list:
                     return
@@ -719,7 +751,7 @@ class CloudMqttTransport(Transport):
                                     stale_topics = [
                                         t
                                         for d in batch_dids
-                                        if d not in self._known_dids or d in self._excluded
+                                        if _is_stale(d)
                                         for t in device_topics(d)
                                     ]
                                     if stale_topics:
@@ -733,16 +765,14 @@ class CloudMqttTransport(Transport):
                                 else:
                                     failed_sub = False
                                 if not failed_sub:
+                                    active_batch = [d for d in batch_dids if not _is_stale(d)]
                                     refused = self._apply_suback_results(
-                                        batch_dids, new_subs.keys(), codes
+                                        active_batch, new_subs.keys(), codes
                                     )
                             else:
-                                refused = self._apply_suback_results(batch_dids, (), [])
-                            dropped = [
-                                d
-                                for d in batch_dids
-                                if d not in self._known_dids or d in self._excluded
-                            ]
+                                active_batch = [d for d in batch_dids if not _is_stale(d)]
+                                refused = self._apply_suback_results(active_batch, (), [])
+                            dropped = [d for d in batch_dids if _is_stale(d)]
                             if dropped:
                                 drop_topics: list[str] = []
                                 for d in dropped:
@@ -754,13 +784,11 @@ class CloudMqttTransport(Transport):
                                 if drop_topics:
                                     await self._unsubscribe_topics(list(dict.fromkeys(drop_topics)))
                         else:
-                            self._watched.update(
-                                d for d in batch_dids if d in self._known_dids and d not in self._excluded
-                            )
+                            self._watched.update(d for d in batch_dids if not _is_stale(d))
                 else:
                     ref_map = getattr(self, "_refused_topics", None)
                     for did in did_list:
-                        if did not in self._known_dids or did in self._excluded:
+                        if _is_stale(did):
                             continue
                         d_refused: list[str] = []
                         d_topics = device_topics(did)
@@ -779,7 +807,7 @@ class CloudMqttTransport(Transport):
                             self._record_refused(did, d_refused)
                             if did in self._refused_retry_at or len(self._refused_retry_at) < 4096:
                                 self._refused_retry_at[did] = time.monotonic() + _REFUSED_RETRY_S
-                        elif did in self._known_dids and did not in self._excluded:
+                        elif not _is_stale(did):
                             if ref_map is not None:
                                 ref_map.pop(did, None)
                             self._refused_retry_at.pop(did, None)
@@ -794,6 +822,7 @@ class CloudMqttTransport(Transport):
         self._sync_native_prop_diff()
 
     async def unwatch(self, did: str) -> None:
+        self._bump_intent(did)
         self._known_dids.discard(did)
         self._pending_watch.discard(did)
         self._refused_retry_at.pop(did, None)

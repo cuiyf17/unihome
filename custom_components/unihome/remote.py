@@ -37,7 +37,13 @@ class IrCodeStore:
         self._store = store
         self._data: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
         self._loaded = False
+        self._rev: int = 0
+        self._persisted_rev: int = 0
         self._lock = asyncio.Lock()
+
+    @property
+    def has_unpersisted(self) -> bool:
+        return self._rev != self._persisted_rev
 
     async def async_load(self) -> None:
         async with self._lock:
@@ -74,7 +80,26 @@ class IrCodeStore:
         async with self._lock:
             existing_dev = (self._data.get(did) or {}).get(device) or {}
             if existing_dev.get(command) == entry:
-                return False
+                if self._rev == self._persisted_rev:
+                    return False
+                if not save:
+                    return True
+                staged = copy.deepcopy(self._data)
+                if delay_save:
+                    delay_fn = getattr(self._store, "async_delay_save", None)
+                    if callable(delay_fn):
+                        snap_rev = self._rev
+
+                        def _dump() -> dict[str, Any]:
+                            self._persisted_rev = max(self._persisted_rev, snap_rev)
+                            return self._data
+
+                        delay_fn(_dump, 1.0)
+                        return True
+                snap_rev = self._rev
+                await self._store.async_save(staged)
+                self._persisted_rev = max(self._persisted_rev, snap_rev)
+                return True
             if save:
                 staged = copy.deepcopy(self._data)
                 staged.setdefault(did, {}).setdefault(device, {})[command] = entry
@@ -82,21 +107,37 @@ class IrCodeStore:
                     delay_fn = getattr(self._store, "async_delay_save", None)
                     if callable(delay_fn):
                         self._data = staged
-                        delay_fn(lambda: self._data, 1.0)
+                        self._rev += 1
+                        snap_rev = self._rev
+
+                        def _dump_new() -> dict[str, Any]:
+                            self._persisted_rev = max(self._persisted_rev, snap_rev)
+                            return self._data
+
+                        delay_fn(_dump_new, 1.0)
                         return True
                 await self._store.async_save(staged)
                 self._data = staged
+                self._rev += 1
+                self._persisted_rev = self._rev
                 return True
             self._data.setdefault(did, {}).setdefault(device, {})[command] = entry
+            self._rev += 1
             return True
 
     async def _persist(self, *, delay: bool = False) -> None:
+        snap_rev = self._rev
         if delay:
             delay_fn = getattr(self._store, "async_delay_save", None)
             if callable(delay_fn):
-                delay_fn(lambda: self._data, 1.0)
+                def _dump() -> dict[str, Any]:
+                    self._persisted_rev = max(self._persisted_rev, snap_rev)
+                    return self._data
+
+                delay_fn(_dump, 1.0)
                 return
         await self._store.async_save(self._data)
+        self._persisted_rev = max(self._persisted_rev, snap_rev)
 
     async def async_flush(self, *, delay: bool = True) -> None:
         async with self._lock:
@@ -287,7 +328,7 @@ class UniHomeRemote(UniHomeEntity, RemoteEntity):
                 if await self._store.async_put(self.did, device, name, code, freq, save=False):
                     dirty = True
         finally:
-            if dirty:
+            if dirty or self._store.has_unpersisted:
                 await self._store.async_flush(delay=len(cmds) > 1)
                 self.async_write_ha_state()
 

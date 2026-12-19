@@ -49,6 +49,7 @@ class PropKey(NamedTuple):
 
 
 CLIENT_FILLED_ORIGIN = "client_filled"
+SUPERSEDED_WRITE_ORIGIN = "superseded_write"
 
 
 @dataclass(slots=True)

@@ -74,6 +74,7 @@ from unihome.core.codes import ACTION_AMBIGUOUS_CODES, ACTION_UNSUPPORTED_CODES,
 from unihome.core.native import get_native_core
 from unihome.core.types import (
     CLIENT_FILLED_ORIGIN,
+    SUPERSEDED_WRITE_ORIGIN,
     ActionCall,
     Event,
     PropKey,
@@ -3045,22 +3046,26 @@ class TransportRouter:
                 out = []
                 for v in vals:
                     r = by_key.get(v.key)
+                    superseded = v.key in merged and not _same_val(merged[v.key].value, v.value)
                     has_echo = (
                         r is not None
                         and r.code == 0
                         and r.value is not None
                         and r.origin != CLIENT_FILLED_ORIGIN
-                        and v.key in merged
-                        and _same_val(merged[v.key].value, v.value)
+                        and not superseded
                     )
                     val = r.value if has_echo and r is not None else v.value
                     origin = (
-                        r.origin
-                        if has_echo and r is not None
+                        SUPERSEDED_WRITE_ORIGIN
+                        if superseded and r is not None and r.code in (0, 1)
                         else (
-                            CLIENT_FILLED_ORIGIN
-                            if r is not None and r.code == 0
-                            else (r.origin if r is not None else None)
+                            r.origin
+                            if has_echo and r is not None
+                            else (
+                                CLIENT_FILLED_ORIGIN
+                                if r is not None and r.code == 0
+                                else (r.origin if r is not None else None)
+                            )
                         )
                     )
                     out.append(

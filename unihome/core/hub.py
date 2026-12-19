@@ -43,6 +43,7 @@ from unihome.core.scale_s400 import (
 from unihome.core.spec import _PLACEHOLDER_SPEC_PREFIXES, INT_FORMATS, DeviceSpec, SpecError, SpecLoader
 from unihome.core.types import (
     CLIENT_FILLED_ORIGIN,
+    SUPERSEDED_WRITE_ORIGIN,
     DEFAULT_PRIORITY,
     ActionCall,
     DeviceInfo,
@@ -322,6 +323,9 @@ class Hub:
         self._children_idx: dict[str, list[DeviceInfo]] | None = None
         self._did_values: dict[str, dict[tuple[int, int], PropValue]] = {}
         self._write_ts: dict[PropKey, float] = {}
+        self._write_seq: int = 0
+        self._last_write_seq: dict[PropKey, int] = {}
+        self._last_device_ts: dict[PropKey, float] = {}
         self._unconfirmed_writes: dict[PropKey, tuple[float, Any]] = {}
         self._recovery_dirty: dict[str, float] = {}
         self._spec_tasks: dict[str, asyncio.Future] = {}
@@ -779,6 +783,8 @@ class Hub:
             did_values[did] = {sp_key: pv}
         else:
             dmap[sp_key] = pv
+        if ts >= self._last_device_ts.get(key, 0.0):
+            self._last_device_ts[key] = ts
         if self._unconfirmed_writes:
             self._unconfirmed_writes.pop(key, None)
 
@@ -921,6 +927,10 @@ class Hub:
             did_values[did] = {sp_key: pv}
         else:
             dmap[sp_key] = pv
+        if kind != "write" or pv.origin != CLIENT_FILLED_ORIGIN:
+            prev_dev_ts = self._last_device_ts.get(key, 0.0)
+            if ts >= prev_dev_ts:
+                self._last_device_ts[key] = ts
         if is_push:
             self._unconfirmed_writes.pop(key, None)
         elif kind == "read":
@@ -1119,6 +1129,8 @@ class Hub:
             out.append(PropValue(key=PropKey(did, siid, piid), value=v))
         if not out:
             return []
+        self._write_seq += 1
+        write_seq = self._write_seq
         t0 = time.monotonic()
         res = await self.router.set_props(out)
         if _LOG.isEnabledFor(logging.DEBUG):
@@ -1138,13 +1150,27 @@ class Hub:
                 continue
             rk = r.key
             if r.code in (0, 1):
+                if r.origin == SUPERSEDED_WRITE_ORIGIN:
+                    continue
+                if write_seq < self._last_write_seq.get(rk, 0):
+                    continue
+                self._last_write_seq[rk] = write_seq
                 self._write_ts[rk] = now
                 echoed = r.code == 0 and r.value is not None and r.origin != CLIENT_FILLED_ORIGIN
                 val = r.value if echoed else sent[rk].value
                 self._unconfirmed_writes[rk] = (now, val)
-                cur = None if echoed else self._get_pv(rk)
-                if echoed or cur is None or cur.ts < t0:
-                    self._store(PropValue(key=rk, value=val, source=r.source, ts=now), kind="write")
+                last_dev_ts = self._last_device_ts.get(rk, 0.0)
+                if echoed or last_dev_ts < t0:
+                    self._store(
+                        PropValue(
+                            key=rk,
+                            value=val,
+                            source=r.source,
+                            ts=now,
+                            origin=r.origin if echoed else CLIENT_FILLED_ORIGIN,
+                        ),
+                        kind="write",
+                    )
         return res
 
     # ------------------------------------------------- push catch-up state

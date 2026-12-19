@@ -195,6 +195,107 @@ def _read_json_capped(path: Path) -> dict[str, Any] | None:
     return doc if status == "ok" else None
 
 
+def _require_int(val: Any, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field}: expected int, got {type(val).__name__}")
+    return int(val)
+
+
+def _parse_meta_fields(
+    src_meta: dict[str, Any],
+) -> tuple[dict[str, dict[str, float]] | None, dict[str, Any] | None, list[MeshDeviceSpec]]:
+    seeds: dict[str, dict[str, float]] | None = None
+    raw_seeds = src_meta.get("proxy_health_seeds")
+    if raw_seeds is not None:
+        if not isinstance(raw_seeds, dict):
+            raise ValueError(f"proxy_health_seeds: expected dict, got {type(raw_seeds).__name__}")
+        seeds = {
+            str(k): {
+                str(mk): float(mv)
+                for mk, mv in v.items()
+                if mk in ("rtt_ms", "ema_rssi", "success_rate")
+                and isinstance(mv, (int, float))
+                and not isinstance(mv, bool)
+            }
+            for k, v in raw_seeds.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, dict)
+        }
+    stats: dict[str, Any] | None = None
+    raw_stats = src_meta.get("runtime_stats")
+    if raw_stats is not None:
+        if not isinstance(raw_stats, dict):
+            raise ValueError(f"runtime_stats: expected dict, got {type(raw_stats).__name__}")
+        stats = dict(raw_stats)
+    parsed_devices: list[MeshDeviceSpec] = []
+    raw_devices = src_meta.get("devices")
+    if raw_devices is not None:
+        if not isinstance(raw_devices, list):
+            raise ValueError(f"devices: expected list, got {type(raw_devices).__name__}")
+        for idx_dev, item in enumerate(raw_devices):
+            if not isinstance(item, dict):
+                raise ValueError(f"devices[{idx_dev}]: expected dict, got {type(item).__name__}")
+            raw_did = item.get("did")
+            if not isinstance(raw_did, str) or not raw_did.strip():
+                raise ValueError(f"devices[{idx_dev}].did: expected non-empty str")
+            did = raw_did
+            pri_address = (
+                _require_int(item["pri_address"], f"devices[{idx_dev}].pri_address")
+                if "pri_address" in item and item["pri_address"] is not None
+                else 0
+            )
+            ele_num = (
+                _require_int(item["ele_num"], f"devices[{idx_dev}].ele_num")
+                if "ele_num" in item and item["ele_num"] is not None
+                else 1
+            )
+            pdid = (
+                _require_int(item["pdid"], f"devices[{idx_dev}].pdid")
+                if "pdid" in item and item["pdid"] is not None
+                else 0
+            )
+            rules: dict[tuple[int, int], MeshRule] = {}
+            formats: dict[tuple[int, int], str] = {}
+            raw_rules = item.get("learned_rules")
+            if raw_rules is not None:
+                if not isinstance(raw_rules, list):
+                    raise ValueError(
+                        f"devices[{idx_dev}].learned_rules: expected list, got {type(raw_rules).__name__}"
+                    )
+                for idx_r, raw_r in enumerate(raw_rules):
+                    if not isinstance(raw_r, dict):
+                        raise ValueError(
+                            f"devices[{idx_dev}].learned_rules[{idx_r}]: expected dict, got {type(raw_r).__name__}"
+                        )
+                    siid = _require_int(raw_r.get("siid"), f"devices[{idx_dev}].learned_rules[{idx_r}].siid")
+                    piid = _require_int(raw_r.get("piid"), f"devices[{idx_dev}].learned_rules[{idx_r}].piid")
+                    fmt = str(raw_r.get("fmt") or "bool")
+                    idx = (
+                        _require_int(raw_r["index"], f"devices[{idx_dev}].learned_rules[{idx_r}].index")
+                        if "index" in raw_r and raw_r["index"] is not None
+                        else 0
+                    )
+                    notify = str(raw_r.get("notify") or "C5")
+                    if siid > 0 and piid > 0:
+                        rules[(siid, piid)] = MeshRule(siid=siid, piid=piid, fmt=fmt, index=idx, notify=notify)
+                        formats[(siid, piid)] = fmt
+            parsed_devices.append(
+                MeshDeviceSpec(
+                    did=did,
+                    mac=str(item.get("mac") or ""),
+                    pri_address=pri_address,
+                    ele_num=max(1, min(16, ele_num)),
+                    pdid=pdid,
+                    model=str(item.get("model") or ""),
+                    category=str(item.get("category") or "switch"),
+                    proto=str(item.get("proto") or "auto"),
+                    learned_proto=str(item.get("learned_proto") or ""),
+                    learned_rules=rules,
+                    formats=formats,
+                )
+            )
+    return seeds, stats, parsed_devices
+
+
 def _validate_seq_doc(doc: dict[str, Any]) -> tuple[bool, str]:
     raw_seq = doc.get("seq")
     if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 1 or raw_seq > 0xFFFFFF:
@@ -1148,62 +1249,22 @@ class MeshStateStore:
             await asyncio.to_thread(self.save_meta, fsync=False)
 
     def _load_meta_fields_locked(self, src_meta: dict[str, Any]) -> None:
-        raw_seeds = src_meta.get("proxy_health_seeds")
-        if isinstance(raw_seeds, dict):
-            self.proxy_health_seeds = {
-                str(k): {
-                    str(mk): float(mv)
-                    for mk, mv in v.items()
-                    if mk in ("rtt_ms", "ema_rssi", "success_rate")
-                    and isinstance(mv, (int, float))
-                    and not isinstance(mv, bool)
-                }
-                for k, v in raw_seeds.items()
-                if isinstance(k, str) and k.strip() and isinstance(v, dict)
-            }
-        raw_stats = src_meta.get("runtime_stats")
-        if isinstance(raw_stats, dict):
-            self.runtime_stats = dict(raw_stats)
-        for item in src_meta.get("devices") or ():
-            if not isinstance(item, dict) or not item.get("did"):
-                continue
-            did = str(item["did"])
-            rules: dict[tuple[int, int], MeshRule] = {}
-            formats: dict[tuple[int, int], str] = {}
-            for raw_r in item.get("learned_rules") or ():
-                if not isinstance(raw_r, dict):
-                    continue
-                siid = int(raw_r.get("siid", 0))
-                piid = int(raw_r.get("piid", 0))
-                fmt = str(raw_r.get("fmt") or "bool")
-                idx = int(raw_r.get("index", 0))
-                notify = str(raw_r.get("notify") or "C5")
-                if siid > 0 and piid > 0:
-                    rules[(siid, piid)] = MeshRule(siid=siid, piid=piid, fmt=fmt, index=idx, notify=notify)
-                    formats[(siid, piid)] = fmt
-            existing = self.devices.get(did)
+        seeds, stats, parsed_devices = _parse_meta_fields(src_meta)
+        if seeds is not None:
+            self.proxy_health_seeds = seeds
+        if stats is not None:
+            self.runtime_stats = stats
+        for spec in parsed_devices:
+            existing = self.devices.get(spec.did)
             if existing is not None:
-                existing.learned_rules.update(rules)
-                existing.formats.update(formats)
-                if not existing.learned_proto and item.get("learned_proto"):
-                    existing.learned_proto = str(item["learned_proto"])
+                existing.learned_rules.update(spec.learned_rules)
+                existing.formats.update(spec.formats)
+                if not existing.learned_proto and spec.learned_proto:
+                    existing.learned_proto = spec.learned_proto
                 normalize_single_light_sig_rules(existing)
             else:
-                spec = MeshDeviceSpec(
-                    did=did,
-                    mac=str(item.get("mac") or ""),
-                    pri_address=int(item.get("pri_address") or 0),
-                    ele_num=max(1, min(16, int(item.get("ele_num") or 1))),
-                    pdid=int(item.get("pdid") or 0),
-                    model=str(item.get("model") or ""),
-                    category=str(item.get("category") or "switch"),
-                    proto=str(item.get("proto") or "auto"),
-                    learned_proto=str(item.get("learned_proto") or ""),
-                    learned_rules=rules,
-                    formats=formats,
-                )
                 normalize_single_light_sig_rules(spec)
-                self.devices[did] = spec
+                self.devices[spec.did] = spec
 
     def load(self) -> None:
         if self.path is None:
@@ -1259,12 +1320,24 @@ class MeshStateStore:
                 self._meta_unavailable_reason = ""
             if seq_status == "missing":
                 if meta_status == "ok" and meta_doc is not None:
-                    self._load_meta_fields_locked(meta_doc)
-                    self._addr_cache.clear()
-                    self._rev += 1
-                    meta_payload, _ = self._build_meta_snapshot_locked()
-                    self._last_meta_raw = _serialize_payload(meta_payload)
-                    self._meta_dirty = False
+                    try:
+                        self._load_meta_fields_locked(meta_doc)
+                    except (ValueError, TypeError) as exc:
+                        self._meta_corrupted = True
+                        self._meta_unavailable_reason = f"invalid mesh metadata ({self.meta_path}): {exc}"
+                        self._meta_dirty = False
+                        self._last_meta_raw = None
+                        _LOG.warning(
+                            "Refusing to load invalid mesh metadata file %s (%s); preserving file on disk",
+                            self.meta_path,
+                            exc,
+                        )
+                    else:
+                        self._addr_cache.clear()
+                        self._rev += 1
+                        meta_payload, _ = self._build_meta_snapshot_locked()
+                        self._last_meta_raw = _serialize_payload(meta_payload)
+                        self._meta_dirty = False
                 self._loaded = True
                 return
 
@@ -1285,7 +1358,21 @@ class MeshStateStore:
             is_v2 = doc.get("schema") == 2
             src_meta = meta_doc if (meta_status == "ok" and meta_doc is not None) else (doc if not is_v2 else {})
             if src_meta:
-                self._load_meta_fields_locked(src_meta)
+                try:
+                    self._load_meta_fields_locked(src_meta)
+                except (ValueError, TypeError) as exc:
+                    if src_meta is meta_doc:
+                        self._meta_corrupted = True
+                        self._meta_unavailable_reason = f"invalid mesh metadata ({self.meta_path}): {exc}"
+                        self._meta_dirty = False
+                        self._last_meta_raw = None
+                        _LOG.warning(
+                            "Refusing to load invalid mesh metadata file %s (%s); preserving file on disk",
+                            self.meta_path,
+                            exc,
+                        )
+                    else:
+                        _LOG.warning("Ignoring invalid legacy mesh metadata in %s (%s)", self.path, exc)
 
             self._addr_cache.clear()
             self._rev += 1
