@@ -77,6 +77,7 @@ CODE_TIMEOUT = -704001   # request timed out (local code, not from the hub)
 CODE_NO_RESULT = -704002  # hub reply did not mention this property
 
 _SUB_CHUNK = 32
+_CONFIRMED_ONLINE_TTL_S = 1800.0
 _REFRESH_RETRY_MIN = 0.5   # s, first retry of a failed devListChange re-read
 _REFRESH_RETRY_MAX = 30.0
 _NON_MIOT_PREFIXES = NON_MIOT_DID_PREFIXES
@@ -237,6 +238,7 @@ class CentralMipsTransport(Transport):
         self._rtt_spike_pending: bool = False
         self._deferred_devices: tuple[dict[str, DeviceInfo], dict[str, DeviceInfo]] | None = None
         self._devices: dict[str, DeviceInfo] = {}
+        self._confirmed_online_dids: dict[str, float] = {}
         self._subscribed: set[str] = set()
         self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
         self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
@@ -903,6 +905,7 @@ class CentralMipsTransport(Transport):
         self._subscribed.clear()
         self._pushed_keys.clear()
         self._prop_diff.clear()
+        self._confirmed_online_dids.clear()
         sess = getattr(client, "_s", None)
         clear_fn: Any = getattr(sess, "clear_prop_diff", None)
         if callable(clear_fn):
@@ -1173,6 +1176,7 @@ class CentralMipsTransport(Transport):
         for did in old.keys() - self._devices.keys():
             self._last_op_rtt_ms.pop(did, None)
             self._pushed_keys.pop(did, None)
+            self._confirmed_online_dids.pop(did, None)
             lock = self._did_locks.get(did)
             if lock is not None and not lock.locked():
                 self._did_locks.pop(did, None)
@@ -1180,13 +1184,39 @@ class CentralMipsTransport(Transport):
         if publish:
             self._publish_devices(old, new)
 
+    def is_device_confirmed_online(self, did: str) -> bool:
+        """Return True once *did* has live push/read/write/action confirmation within TTL."""
+        ts = self._confirmed_online_dids.get(did)
+        return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
+
+    def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
+        if not did:
+            return False
+        now = time.monotonic()
+        was_confirmed = self.is_device_confirmed_online(did)
+        if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
+            self._confirmed_online_dids.clear()
+        self._confirmed_online_dids[did] = now
+        if was_confirmed:
+            return False
+        if emit and did not in self._excluded:
+            dev = self._devices.get(did)
+            if dev is not None and dev.online is not False:
+                self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, True, self.kind, origin=self))
+        return True
+
     def _publish_devices(self, old: dict[str, DeviceInfo], new: dict[str, DeviceInfo]) -> None:
         devs = list(new.values())
         for d in devs:
             prev = old.get(d.did)
+            if d.online is False:
+                self._confirmed_online_dids.pop(d.did, None)
+            elif prev is not None and prev.online is False and d.online is True:
+                self._mark_confirmed_online(d.did, emit=False)
             if d.online is not None and (prev is None or prev.online != d.online):
                 self.bus.publish(B.AVAILABILITY, B.AvailEvent(d.did, d.online, self.kind, origin=self))
         for did in old.keys() - new.keys():
+            self._confirmed_online_dids.pop(did, None)
             self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, False, self.kind, origin=self))
         self.bus.publish(B.DEVICES, B.DevicesEvent(self.kind, list(devs), origin=self))
 
@@ -1371,6 +1401,7 @@ class CentralMipsTransport(Transport):
             if pv.code == 0:
                 self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
                 self._invalidate_native_prop(pv.key.did, pv.key.siid, pv.key.piid)
+                self._mark_confirmed_online(pv.key.did)
         return out
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
@@ -1430,6 +1461,9 @@ class CentralMipsTransport(Transport):
                     raise TransportError(f"set_props timed out: {msg}") from cause
                 raise TransportError(f"set_props failed: {msg}") from cause
             raise TransportError("set_props timed out: hub could not reach device")
+        for pv in out:
+            if pv.code in (0, 1):
+                self._mark_confirmed_online(pv.key.did)
         return out
 
     async def call_action(self, call: ActionCall) -> dict:
@@ -1440,7 +1474,10 @@ class CentralMipsTransport(Transport):
                              self._next_rpc_id(), local_bus=self._local_bus),
         )
         if isinstance(res, dict) and isinstance(res.get("result"), dict) and "code" in res["result"]:
-            return dict(res["result"])
+            body = dict(res["result"])
+            if body.get("code") == 0:
+                self._mark_confirmed_online(call.did)
+            return body
         if isinstance(res, dict) and isinstance(res.get("error"), dict):
             err = dict(res["error"])
             err.setdefault("code", CODE_NO_RESULT)
@@ -1511,11 +1548,13 @@ class CentralMipsTransport(Transport):
                     continue
                 self.bus.publish(B.PROP, PropValue(key=PropKey(n.did, n.siid, n.iid),
                                                    value=val, source=self.kind))
+                self._mark_confirmed_online(n.did)
             else:
                 args = n.body.get("arguments", [])
                 self.bus.publish(B.EVENT, Event(did=n.did, siid=n.siid, eiid=n.iid,
                                                 args=args if isinstance(args, list) else [],
                                                 source=self.kind))
+                self._mark_confirmed_online(n.did)
 
     def _schedule_refresh(self, dids: list[str]) -> None:
         self._changed.update(dids)

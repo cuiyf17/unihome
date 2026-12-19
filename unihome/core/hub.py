@@ -653,6 +653,7 @@ class Hub:
                     )
                 )
             )
+            and not (not online and rec.info.online is True)
         ):
             return False
         avail[key] = online
