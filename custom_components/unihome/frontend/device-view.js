@@ -1,5 +1,5 @@
 // Lazy-loaded device control and settings dialog view.
-import { bumpClipCacheVersion, COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtClipBytes, fmtClipDuration, fmtClipEventType, fmtClipTime, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, getClipCacheVersion, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openCameraArchive, openMoreInfo, opt, pickLocale, rangeSlider, safeClipUrl, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
+import { areClipUrlsFresh, bumpClipCacheVersion, COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtClipBytes, fmtClipDuration, fmtClipEventType, fmtClipTime, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, getClipCacheVersion, haFormatState, hasValState, isClipUrlFresh, isIsoTimestamp, isZhLang, lazyDraft, openCameraArchive, openMoreInfo, opt, pickLocale, rangeSlider, safeClipUrl, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
 
 export { fmtBytes, fmtScaledValUnit, fmtUnit, fmtUptime };
 
@@ -2637,11 +2637,12 @@ function _ensureDevClips(panel, did, openDid) {
   if (!panel || typeof panel._ws !== "function" || !did) return { status: "empty", clips: [], device: null };
   const key = _clipCacheKey(did);
   const cached = _CLIP_CACHE.get(key);
-  if (cached && (Date.now() - cached.at) < _CLIP_TTL_MS) {
+  const cacheFresh = Boolean(cached && areClipUrlsFresh(cached.clips));
+  if (cached && cacheFresh && (Date.now() - cached.at) < _CLIP_TTL_MS) {
     return { status: "ready", clips: cached.clips, device: cached.device };
   }
   if (_CLIP_INFLIGHT.has(key)) {
-    return { status: cached ? "ready" : "loading", clips: cached ? cached.clips : [], device: cached ? cached.device : null };
+    return { status: cacheFresh ? "ready" : "loading", clips: cacheFresh ? cached.clips : [], device: cached ? cached.device : null };
   }
   const p = (async () => {
     const res = await panel._ws("unihome/ecosystem_action", {
@@ -2660,7 +2661,7 @@ function _ensureDevClips(panel, did, openDid) {
     }
   });
   _CLIP_INFLIGHT.set(key, p);
-  return { status: "loading", clips: cached ? cached.clips : [], device: cached ? cached.device : null };
+  return { status: "loading", clips: cacheFresh ? cached.clips : [], device: cached ? cached.device : null };
 }
 
 function _renderDeviceClipsCard(dev, arcCam, panel, draft, s, esc, icon, isZh) {
@@ -2675,8 +2676,8 @@ function _renderDeviceClipsCard(dev, arcCam, panel, draft, s, esc, icon, isZh) {
   const syncBusy = !!(busy && (busy.has(`clip:${did}:sync`) || busy.has(`clip:${did}:del`)));
   const showAll = !!draft.clip_all;
   const visible = showAll ? clips : clips.slice(0, 6);
-  const playUrl = draft.dev_clip_did === did ? safeClipUrl(draft.dev_clip_playing) : "";
-  const playPoster = draft.dev_clip_did === did ? safeClipUrl(draft.dev_clip_poster) : "";
+  const playUrl = draft.dev_clip_did === did && isClipUrlFresh(draft.dev_clip_playing) ? safeClipUrl(draft.dev_clip_playing) : "";
+  const playPoster = draft.dev_clip_did === did && isClipUrlFresh(draft.dev_clip_poster) ? safeClipUrl(draft.dev_clip_poster) : "";
   const delConfirm = String(draft.dev_clip_del_confirm || "");
 
   const hdr = `<div class="ios-row"><div class="ios-row-top" style="flex-wrap:wrap;gap:8px">
@@ -2714,7 +2715,7 @@ function _renderDeviceClipsCard(dev, arcCam, panel, draft, s, esc, icon, isZh) {
   } else {
     body = `<div class="dev-clip-list">${visible.map((c) => {
       const u = safeClipUrl(c.url);
-      const tu = safeClipUrl(c.thumb_url);
+      const tu = isClipUrlFresh(c.thumb_url) ? safeClipUrl(c.thumb_url) : "";
       const evLabel = fmtClipEventType(c.event_type, isZh);
       const durLabel = fmtClipDuration(c.duration_s, isZh);
       const title = `${fmtClipTime(c.create_time_ms)} · ${evLabel}`;
@@ -4442,6 +4443,11 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     case "dev_clip_play": {
       const url = safeClipUrl(ds.url);
       if (!url) return;
+      if (!isClipUrlFresh(url)) {
+        delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
+        bumpClipCacheVersion();
+        return renderDlg();
+      }
       clearRtc();
       delete draft.dev_clip_del_confirm;
       draft.dev_clip_did = String(ds.did || "");
@@ -5093,7 +5099,7 @@ export async function handleChange({ el, ds, panel }) {
         throw err;
       }
       bumpClipCacheVersion();
-      if (prev) _setDevClipsCache(targetDid, prev.clips, res?.device || null);
+      if (prev && areClipUrlsFresh(prev.clips)) _setDevClipsCache(targetDid, prev.clips, res?.device || null);
       if (res?.video && panel._s?.eco) panel._s.eco.video = res.video;
       panel._toast(s.saved);
       return panel._renderDlg ? panel._renderDlg() : panel._render(1);

@@ -312,3 +312,61 @@ async def test_archive_initial_sync_offloads_resolve_archive_dir(
     assert offloaded[0] == "resolve_archive_dir"
     assert root.exists()
     ar._async_bg_sync.assert_awaited_once_with(did=None)
+
+
+async def test_clip_view_returns_403_without_auth_header_and_401_with_bearer(
+    tmp_path: Path,
+) -> None:
+    from aiohttp import web
+
+    ar, root = _make_archive(tmp_path)
+    clip_dir = root / "397000173"
+    clip_dir.mkdir(parents=True, exist_ok=True)
+    jpg_name = "20261218_181309_601937536809697280.jpg"
+    (clip_dir / jpg_name).write_bytes(b"\xff\xd8\xff\xd9")
+
+    views: list[Any] = []
+    ar.hass.http = SimpleNamespace(register_view=lambda v: views.append(v))
+    entry = SimpleNamespace(
+        runtime_data=SimpleNamespace(attached_video=SimpleNamespace(archive=ar))
+    )
+    ar.hass.config_entries = SimpleNamespace(
+        async_loaded_entries=lambda dom: [entry] if dom == "unihome" else []
+    )
+
+    archive_mod.ensure_clip_view_registered(ar.hass)
+    assert len(views) == 1
+    view = views[0]
+    assert view.requires_auth is False
+
+    def _make_req(*, authenticated: bool = False, auth_header: str | None = None) -> Any:
+        headers = {"Authorization": auth_header} if auth_header is not None else {}
+        return SimpleNamespace(
+            app={"hass": ar.hass},
+            headers=headers,
+            get=lambda k, default=None: authenticated if k == "ha_authenticated" else default,
+        )
+
+    # Expired/missing ?authSig= without Authorization header -> 403 (never triggers IP ban).
+    for method in (view.get, view.head):
+        with pytest.raises(web.HTTPForbidden):
+            await method(_make_req(authenticated=False), "397000173", jpg_name)
+        with pytest.raises(web.HTTPForbidden):
+            await method(_make_req(authenticated=False), "397000173", "missing.jpg")
+
+    # Invalid Authorization Bearer header -> 401 (counted by HA ban middleware).
+    for method in (view.get, view.head):
+        with pytest.raises(web.HTTPUnauthorized):
+            await method(
+                _make_req(authenticated=False, auth_header="Bearer invalid"),
+                "397000173",
+                jpg_name,
+            )
+
+    # Authenticated GET and HEAD succeed with 200.
+    resp_get = await view.get(_make_req(authenticated=True), "397000173", jpg_name)
+    assert isinstance(resp_get, web.FileResponse)
+    assert resp_get.headers.get("Content-Type") == "image/jpeg"
+    resp_head = await view.head(_make_req(authenticated=True), "397000173", jpg_name)
+    assert resp_head.status == 200
+    assert resp_head.content_type == "image/jpeg"

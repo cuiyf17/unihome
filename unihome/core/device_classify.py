@@ -141,7 +141,11 @@ SLEEPY_URN_TOKENS: tuple[str, ...] = (
 
 ZIGBEE_SLEEPY_MODELS: tuple[str, ...] = (".lock.", "doorbell", "cateye")
 
-WIFI_OVERRIDE_MODELS: frozenset[str] = frozenset({"xiaomi.light.bar2"})
+WIFI_OVERRIDE_MODELS: frozenset[str] = frozenset({
+    "jdjz.light.grf2",
+    "xiaomi.light.bar2",
+    "xiaomi.light.lamp34",
+})
 MESH_MODEL_PREFIXES: tuple[str, ...] = (
     "linp.sensor_occupy.",
     "lemesh.",

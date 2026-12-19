@@ -156,6 +156,11 @@ class XiaomiHubTransport(Transport):
     def is_local_mips_push(self, did: str) -> bool:
         return False
 
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return False when disconnected or the xiaomihub bridge itself is offline."""
+        del did
+        return bool(self.health.connected) and self._bridge_online is not False
+
     def is_push_only_read(self, did: str) -> bool:
         """True when reads for *did* only consult local push cache."""
         node = self._nodes.get(P.nid_for_did(did))

@@ -203,6 +203,9 @@ def test_per_camera_archive_ui_contracts():
     dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
     for fn_name in (
         "safeClipUrl",
+        "clipAuthSigExpMs",
+        "isClipUrlFresh",
+        "areClipUrlsFresh",
         "fmtClipBytes",
         "fmtClipTime",
         "fmtClipDuration",
@@ -213,6 +216,9 @@ def test_per_camera_archive_ui_contracts():
     ):
         assert f"export function {fn_name}(" in utils_src
     assert 's.startsWith("https://")' not in utils_src.split("export function safeClipUrl", 1)[1].split("}", 1)[0]
+    assert "areClipUrlsFresh(" in utils_src and "isClipUrlFresh(" in utils_src
+    assert "areClipUrlsFresh(" in dev_src and "isClipUrlFresh(" in dev_src
+    assert "areClipUrlsFresh(" in eco_src and "isClipUrlFresh(" in eco_src
     assert ".cam-arc-row{" in eco_src
     assert 'role="tablist"' in eco_src
     assert 'eb("vid_arc_del_arm"' in eco_src
@@ -234,3 +240,49 @@ def test_thermometer_battery_tile_preserved_and_clickable():
     assert 'data-fn="more_info"' in sec
     assert 'data-eid="${esc(batEnt.entity_id)}"' in sec
     assert ': "–"' in sec
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_clip_auth_sig_freshness_helpers():
+    script = f"""
+import assert from "node:assert/strict";
+import {{ clipAuthSigExpMs, isClipUrlFresh, areClipUrlsFresh }} from {json.dumps((FE / "view-utils.js").as_uri())};
+
+const b64url = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+const mkUrl = (exp, ext = "jpg") =>
+  `/api/unihome/video/clip/397000173/20261218_181309_abc123.${{ext}}?authSig=hdr.${{b64url({{ exp }})}}.sig`;
+const nowSec = Math.floor(Date.now() / 1000);
+
+const freshUrl = mkUrl(nowSec + 3600);
+const nearExpUrl = mkUrl(nowSec + 30);
+const expiredUrl = mkUrl(nowSec - 60);
+const malformedUrl = "/api/unihome/video/clip/397000173/20261218_181309_abc123.jpg?authSig=not-a-jwt";
+const unsignedUrl = "/api/unihome/video/clip/397000173/20261218_181309_abc123.jpg";
+
+assert.equal(clipAuthSigExpMs(freshUrl), (nowSec + 3600) * 1000);
+assert.equal(clipAuthSigExpMs(unsignedUrl), null);
+assert.equal(clipAuthSigExpMs(malformedUrl), 0);
+
+assert.equal(isClipUrlFresh(freshUrl), true);
+assert.equal(isClipUrlFresh(nearExpUrl), false);
+assert.equal(isClipUrlFresh(expiredUrl), false);
+assert.equal(isClipUrlFresh(malformedUrl), false);
+assert.equal(isClipUrlFresh(unsignedUrl), true);
+assert.equal(isClipUrlFresh("javascript:alert(1)"), false);
+
+assert.equal(areClipUrlsFresh(null), false);
+assert.equal(areClipUrlsFresh([]), true);
+assert.equal(areClipUrlsFresh([{{ url: mkUrl(nowSec + 3600, "mp4"), thumb_url: freshUrl }}]), true);
+assert.equal(areClipUrlsFresh([
+  {{ url: mkUrl(nowSec + 3600, "mp4"), thumb_url: freshUrl }},
+  {{ url: mkUrl(nowSec + 3600, "mp4"), thumb_url: expiredUrl }},
+]), false);
+assert.equal(areClipUrlsFresh([{{ url: mkUrl(nowSec - 10, "mp4"), thumb_url: "" }}]), false);
+console.log("freshness ok");
+"""
+    r = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "freshness ok" in r.stdout

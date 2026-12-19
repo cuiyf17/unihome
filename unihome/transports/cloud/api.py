@@ -173,11 +173,13 @@ def infer_device_protocol(
     did_s = str(did or "")
     if did_s.startswith("blt."):
         return "ble"
+    pid_s = str(pid).strip() if pid is not None else ""
+    if pid_s in ("0", "8") and ip:
+        return "wifi"
     urn_s = str(urn or "")
     if urn_s and _MESH_URN_RE.search(urn_s):
         return "mesh"
-    if pid is not None:
-        pid_s = str(pid).strip()
+    if pid_s:
         if pid_s == "8":
             return "wifi" if ip else "mesh"
         if pid_s == "17":

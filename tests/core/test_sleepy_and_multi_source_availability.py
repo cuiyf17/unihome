@@ -511,3 +511,248 @@ def test_hub_ignores_disconnected_origin_offline_vote_and_recovers() -> None:
         assert hub.device(did).online is True
     finally:
         hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_esphome_mesh_skips_pri_zero_and_requires_active_tx_for_offline_authority() -> None:
+    from unihome.transports.esphome_mesh import state as mesh_state
+    from unihome.transports.esphome_mesh import transport as mesh_transport
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    net_hex = "11" * 16
+    app_hex = "22" * 16
+    state = mesh_state.MeshStateStore(
+        net_key=bytes.fromhex(net_hex),
+        app_key=bytes.fromhex(app_hex),
+        devices={
+            # Simulate legacy persisted pri_address == 0 entry for dual-mode Wi-Fi lamp.
+            "845917354": mesh_state.MeshDeviceSpec(
+                did="845917354",
+                mac="E8:4A:54:A7:9F:AF",
+                pri_address=0,
+                model="jdjz.light.grf2",
+                category="light",
+            )
+        },
+    )
+
+    class _KeyProv:
+        def ble_mesh_keys(self) -> dict[str, Any]:
+            return {
+                "830287674": {
+                    "net_key": net_hex,
+                    "app_key": app_hex,
+                    "iv_index": 0,
+                    "mac": "C4:93:BB:E2:45:FF",
+                    "model": "xiaomi.light.lamp34",
+                },
+                "1089505014": {
+                    "net_key": net_hex,
+                    "app_key": app_hex,
+                    "iv_index": 0,
+                    "pri_address": 84,
+                    "mac": "B8:50:D8:16:E8:25",
+                    "model": "giot.plug.v6shsm",
+                },
+            }
+
+    tr = mesh_transport.EspHomeMeshTransport(
+        bus,
+        state,
+        key_provider=_KeyProv(),
+        health_monitor=False,
+    )
+    avails: list[Any] = []
+    devs_events: list[Any] = []
+    bus.subscribe(topics.AVAILABILITY, avails.append)
+    bus.subscribe(topics.DEVICES, devs_events.append)
+
+    try:
+        # Unconfirmed online votes from central_mips + cloud_http at boot.
+        cm_origin = _FakeOrigin(connected=True, confirmed=False)
+        ch_origin = _FakeOrigin(connected=True, confirmed=False)
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.CLOUD_HTTP,
+                [
+                    DeviceInfo(did="845917354", model="jdjz.light.grf2", protocol="wifi", online=True),
+                    DeviceInfo(did="830287674", model="xiaomi.light.lamp34", protocol="wifi", online=True),
+                ],
+                origin=ch_origin,
+            ),
+        )
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.CENTRAL_MIPS,
+                [
+                    DeviceInfo(did="845917354", model="jdjz.light.grf2", protocol="wifi", online=True),
+                    DeviceInfo(did="830287674", model="xiaomi.light.lamp34", protocol="wifi", online=True),
+                ],
+                origin=cm_origin,
+            ),
+        )
+        avails.clear()
+        devs_events.clear()
+
+        await tr.start()
+        # _ingest_key_provider must NOT register pri_address==0 & no dev_key lamp34.
+        assert "830287674" not in tr.state.devices
+        assert "1089505014" in tr.state.devices
+
+        # _device_infos() / start() must NOT emit persisted pri_address==0 entry 845917354.
+        emitted_dids = {d.did for ev in devs_events for d in ev[1]}
+        assert "845917354" not in emitted_dids
+        assert "830287674" not in emitted_dids
+        assert "1089505014" in emitted_dids
+        assert all(ev[0] != "845917354" for ev in avails)
+
+        # Without connected proxy/TX, offline authority is False even for real mesh device.
+        assert tr.is_device_offline_authoritative("845917354") is False
+        assert tr.is_device_offline_authoritative("1089505014") is False
+
+        # Both lamps stay online in Hub despite esphome_mesh passive/no-proxy state.
+        assert hub.device("845917354").online is True
+        assert hub.device("830287674").online is True
+
+        # Even if a legacy offline event arrives for 845917354, Hub rejects it.
+        bus.publish(
+            topics.AVAILABILITY,
+            topics.AvailEvent("845917354", False, TransportKind.ESPHOME_MESH, origin=tr),
+        )
+        assert hub.device("845917354").online is True
+
+        # With an active TX proxy, unreachable/reset real mesh device IS offline-authoritative.
+        async def _noop_close() -> None:
+            return None
+
+        tr.pool._clients = {
+            "px1": SimpleNamespace(connected=True, connections_free=1, supports_adv_tx=True, close=_noop_close)
+        }
+        assert tr.is_device_offline_authoritative("1089505014") is False
+        tr.mark_device_unreachable("1089505014", emit=False)
+        assert tr.is_device_offline_authoritative("1089505014") is True
+        assert tr.is_device_offline_authoritative("845917354") is False
+
+        # Disconnect/stop must NOT emit offline for pri_address==0 entry.
+        avails.clear()
+        tr.pool._clients = {}
+        tr._on_gatt_disconnected()
+        assert all(ev[0] != "845917354" for ev in avails)
+        assert any(ev[0] == "1089505014" and ev[1] is False for ev in avails)
+
+        avails.clear()
+        await tr.stop()
+        assert all(ev[0] != "845917354" for ev in avails)
+        assert tr.is_device_offline_authoritative("1089505014") is False
+    finally:
+        hub.stop()
+
+
+def test_infer_device_protocol_dual_mode_wifi_vs_mesh() -> None:
+    from unihome.transports.cloud.api import infer_device_protocol, parse_device
+
+    # Unknown future model with pid=8 or pid=0 + localip + :0000C801 URN -> wifi.
+    for pid in (0, 8, "0", "8"):
+        dev = parse_device({
+            "did": "900001",
+            "model": "vendor.light.future1",
+            "spec_type": "urn:miot-spec-v2:device:light:0000A001:vendor-future1:1:0000C801",
+            "localip": "192.0.2.40",
+            "pid": pid,
+            "token": FAKE_TOKEN,
+        })
+        assert dev is not None and dev.protocol == "wifi"
+
+    # Cached jdjz.light.grf2 and xiaomi.light.lamp34 (explicit="mesh", no pid) heal to wifi.
+    assert infer_device_protocol(
+        "845917354",
+        urn="urn:miot-spec-v2:device:light:0000A001:jdjz-grf2:1:0000C801",
+        model="jdjz.light.grf2",
+        explicit="mesh",
+        ip="192.0.2.41",
+    ) == "wifi"
+    assert infer_device_protocol(
+        "830287674",
+        urn="urn:miot-spec-v2:device:light:0000A001:xiaomi-lamp34:1:0000C801",
+        model="xiaomi.light.lamp34",
+        explicit="mesh",
+        ip="192.0.2.42",
+    ) == "wifi"
+
+    # Pure BLE Mesh bulb without pid still resolves to mesh.
+    assert infer_device_protocol(
+        "1003233046",
+        urn="urn:miot-spec-v2:device:light:0000A001:yeelink-mbulb3:1:0000C802",
+        model="yeelink.light.mbulb3",
+        ip="192.0.2.43",
+    ) == "mesh"
+
+
+@pytest.mark.asyncio
+async def test_xiaomihub_and_miio_lan_offline_authority() -> None:
+    from unihome.transports.xiaomihub.link.transport import LinkedXiaomiHubTransport
+    from unihome.transports.xiaomihub.transport import XiaomiHubTransport
+
+    bus = EventBus()
+
+    xh = XiaomiHubTransport(bus)
+    xh._client = SimpleNamespace(is_connected=lambda: True)  # type: ignore[assignment]
+    xh._state = "connected"
+    xh.health.connected = True
+    xh._bridge_online = False
+    assert xh.is_device_offline_authoritative("845917354") is False
+    xh._bridge_online = True
+    assert xh.is_device_offline_authoritative("845917354") is True
+    xh.health.connected = False
+    assert xh.is_device_offline_authoritative("845917354") is False
+
+    xhl = LinkedXiaomiHubTransport(bus)
+    xhl.health.connected = True
+    xhl._active = "link"
+    xhl._bridge_online = False
+    assert xhl.is_device_offline_authoritative("845917354") is False
+    xhl._bridge_online = True
+    assert xhl.is_device_offline_authoritative("845917354") is True
+    xhl._active = "mqtt"
+    xhl._fallback = xh
+    xh.health.connected = True
+    xh._bridge_online = False
+    assert xhl.is_device_offline_authoritative("845917354") is False
+    xh._bridge_online = True
+    assert xhl.is_device_offline_authoritative("845917354") is True
+
+    cateye = DeviceInfo(
+        did="397000173",
+        model="loock.cateye.v02",
+        protocol="wifi",
+        ip="192.0.2.50",
+        token=FAKE_TOKEN,
+    )
+    lamp = DeviceInfo(
+        did="845917354",
+        model="jdjz.light.grf2",
+        protocol="wifi",
+        ip="192.0.2.51",
+        token=FAKE_TOKEN,
+    )
+    miio_tr = MiioLanTransport(
+        bus, [cateye, lamp], subscribe=False, offline_after=2, timeout=0.05, retries=0
+    )
+    await miio_tr.start()
+    try:
+        miio_tr.health.connected = True
+        assert miio_tr.is_device_offline_authoritative("unknown") is False
+        assert miio_tr.is_device_offline_authoritative("845917354") is False  # never seen on LAN
+        miio_tr._devs["845917354"].last_seen = 123.0
+        assert miio_tr.is_device_offline_authoritative("845917354") is True
+        miio_tr._devs["397000173"].last_seen = 123.0
+        assert miio_tr.is_device_offline_authoritative("397000173") is False  # sleepy device
+        miio_tr.health.connected = False
+        assert miio_tr.is_device_offline_authoritative("845917354") is False
+    finally:
+        await miio_tr.stop()

@@ -2,6 +2,7 @@
 import { renderSmartCoreCard } from "./smartcore-view.js";
 import {
   arcDraftKey,
+  areClipUrlsFresh,
   bannerHtml,
   bumpClipCacheVersion,
   busyCall,
@@ -26,6 +27,7 @@ import {
   getClipCacheVersion,
   handleRouterBleAction,
   hasValState,
+  isClipUrlFresh,
   isZhLang,
   lazyDraft,
   loadingMarkup,
@@ -1405,7 +1407,7 @@ function buildUnifiedCameras(data) {
   return unified;
 }
 
-function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
+function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh, panel = null }) {
   if (!hd.vid_archive_open) return "";
   const arc = (vid && vid.archive) || {};
   const arcCfg = arc.config || {};
@@ -1427,14 +1429,40 @@ function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
   const capBytes = Math.max(1, Number(arcCfg.max_mb || 2048) * 1024 * 1024);
   const pct = Math.min(100, Math.round((totalBytes / capBytes) * 100));
   const freeBytes = Number(arc.disk_free_bytes || 0);
-  const clips = Array.isArray(hd.vid_arc_clips) ? hd.vid_arc_clips : null;
-  const playUrl = safeClipUrl(hd.vid_arc_playing);
-  const playPoster = safeClipUrl(hd.vid_arc_poster);
+  const listBusy = !!(busy && busy.has("vid:vid_arc_list"));
+  const filterDid = String(hd.vid_arc_filter_did || "").trim();
+  const rawClips = Array.isArray(hd.vid_arc_clips) ? hd.vid_arc_clips : null;
+  const clipsFresh = rawClips !== null && areClipUrlsFresh(rawClips);
+  const clips = clipsFresh ? rawClips : null;
+  if (rawClips !== null && !clipsFresh) {
+    hd.vid_arc_clips = null;
+    if (!listBusy && panel && typeof panel._ws === "function") {
+      const refreshDid = filterDid;
+      queueMicrotask(() => {
+        if (panel._busy?.has("vid:vid_arc_list")) return;
+        busyCall(panel, "vid:vid_arc_list", async () => {
+          try {
+            const cfg = { limit: 60 };
+            if (refreshDid) cfg.filter_did = refreshDid;
+            const r = await panel._ws("unihome/ecosystem_action", { protocol: "video", action: "archive_list", config: cfg });
+            if (r && Array.isArray(r.clips)) {
+              hd.vid_arc_clips = r.clips;
+              hd.vid_arc_loaded_did = refreshDid;
+              hd.vid_arc_loaded_ver = getClipCacheVersion();
+            }
+          } catch (err) {
+            hd.vid_arc_clips = [];
+            hd.vid_arc_err = String(err?.message || err || "");
+          }
+        });
+      });
+    }
+  }
+  const playUrl = isClipUrlFresh(hd.vid_arc_playing) ? safeClipUrl(hd.vid_arc_playing) : "";
+  const playPoster = isClipUrlFresh(hd.vid_arc_poster) ? safeClipUrl(hd.vid_arc_poster) : "";
   const arcErr = hd.vid_arc_err || "";
   const syncBusy = !!(busy && (busy.has("vid:vid_arc_sync") || busy.has("vid:vid_arc_save")));
-  const listBusy = !!(busy && busy.has("vid:vid_arc_list"));
   const arcTab = hd.vid_arc_tab === "settings" ? "settings" : "clips";
-  const filterDid = String(hd.vid_arc_filter_did || "").trim();
   const delConfirm = String(hd.vid_arc_del_confirm || "");
 
   const capLabel = isZh
@@ -1477,7 +1505,7 @@ function renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh }) {
           : (isZh ? "当前目录下暂无已归档录像，开启后会在猫眼/门铃触发事件时自动保存到本地。" : "No archived clips yet. Events will be downloaded automatically when enabled."))}</p>`
       : `<div class="arc-clip-list">${clips.map((c) => {
           const u = safeClipUrl(c.url);
-          const tu = safeClipUrl(c.thumb_url);
+          const tu = isClipUrlFresh(c.thumb_url) ? safeClipUrl(c.thumb_url) : "";
           const evLabel = fmtClipEventType(c.event_type, isZh);
           const durLabel = fmtClipDuration(c.duration_s, isZh);
           const title = `${fmtClipTime(c.create_time_ms)} · ${c.name || c.did || ""}`;
@@ -1691,7 +1719,7 @@ function renderUnifiedCameras(data, hd, busy, s, { esc, icon, isZh, rtcEid = "",
     <div class="acts mt8">${eb("vid_add_custom", esc(s.vid_save_enable), { cls: "pri", ic: icon("plus", 14) })}</div>
   </div>` : "";
 
-  const archiveDrawer = renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh });
+  const archiveDrawer = renderVideoArchiveDrawer(vid, hd, busy, { esc, icon, isZh, panel });
 
   if (!items.length) {
     return `${toolbar}${xmDrawer}${addDrawer}${archiveDrawer}<p class="muted" style="margin:6px 0">${esc(s.no_cameras)}</p>`;
@@ -3843,10 +3871,12 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   if (fn === "vid_toggle_archive") {
     d.vid_archive_open = !d.vid_archive_open;
     const curVer = getClipCacheVersion();
-    if (d.vid_archive_open && (!Array.isArray(d.vid_arc_clips) || d.vid_arc_loaded_did !== String(d.vid_arc_filter_did || "") || d.vid_arc_loaded_ver !== curVer)) {
+    const fDid = String(d.vid_arc_filter_did || "").trim();
+    const clipsFresh = areClipUrlsFresh(d.vid_arc_clips);
+    if (d.vid_archive_open && (!Array.isArray(d.vid_arc_clips) || !clipsFresh || d.vid_arc_loaded_did !== fDid || d.vid_arc_loaded_ver !== curVer)) {
+      if (!clipsFresh || d.vid_arc_loaded_did !== fDid) d.vid_arc_clips = null;
       panel._render();
       return busyCall(panel, "vid:vid_arc_list", async () => {
-        const fDid = String(d.vid_arc_filter_did || "").trim();
         const cfg = { limit: 60 };
         if (fDid) cfg.filter_did = fDid;
         const r = await ecoWs("video", "archive_list", { config: cfg });
@@ -3870,6 +3900,21 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
     const tab = String((ds && ds.tab) || "clips");
     d.vid_arc_tab = tab === "settings" ? "settings" : "clips";
     delete d.vid_arc_del_confirm;
+    if (d.vid_arc_tab === "clips" && d.vid_archive_open && (!Array.isArray(d.vid_arc_clips) || !areClipUrlsFresh(d.vid_arc_clips))) {
+      d.vid_arc_clips = null;
+      panel._render();
+      const fDid = String(d.vid_arc_filter_did || "").trim();
+      return busyCall(panel, "vid:vid_arc_list", async () => {
+        const cfg = { limit: 60 };
+        if (fDid) cfg.filter_did = fDid;
+        const r = await ecoWs("video", "archive_list", { config: cfg });
+        if (r && Array.isArray(r.clips)) {
+          d.vid_arc_clips = r.clips;
+          d.vid_arc_loaded_did = fDid;
+          d.vid_arc_loaded_ver = getClipCacheVersion();
+        }
+      });
+    }
     return panel._render();
   }
   if (fn === "vid_arc_mode") {
@@ -3886,6 +3931,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   if (fn === "vid_arc_filter") {
     const fDid = String((ds && ds.did) || "").trim();
     d.vid_arc_filter_did = fDid;
+    d.vid_arc_clips = null;
     delete d.vid_arc_del_confirm;
     delete d.vid_arc_err;
     panel._render();
@@ -3928,6 +3974,22 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   if (fn === "vid_arc_play") {
     const url = safeClipUrl(ds && ds.url);
     if (!url) return;
+    if (!isClipUrlFresh(url)) {
+      d.vid_arc_clips = null;
+      delete d.vid_arc_playing; delete d.vid_arc_poster; delete d.vid_arc_play_title;
+      panel._render();
+      const fDid = String(d.vid_arc_filter_did || "").trim();
+      return busyCall(panel, "vid:vid_arc_list", async () => {
+        const cfg = { limit: 60 };
+        if (fDid) cfg.filter_did = fDid;
+        const r = await ecoWs("video", "archive_list", { config: cfg });
+        if (r && Array.isArray(r.clips)) {
+          d.vid_arc_clips = r.clips;
+          d.vid_arc_loaded_did = fDid;
+          d.vid_arc_loaded_ver = getClipCacheVersion();
+        }
+      });
+    }
     delete d.vid_arc_del_confirm;
     if (d.eco_rtc_eid) {
       stopAllHaWebRtc("eco:", panel);

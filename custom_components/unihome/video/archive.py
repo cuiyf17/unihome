@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
-from aiohttp import ClientTimeout, web
+from aiohttp import ClientTimeout, hdrs, web
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
@@ -1009,17 +1009,32 @@ def ensure_clip_view_registered(hass: Any) -> None:
         from homeassistant.components.http import HomeAssistantView
     except ImportError:
         return
+    try:
+        from homeassistant.helpers.http import KEY_AUTHENTICATED
+    except ImportError:
+        KEY_AUTHENTICATED = "ha_authenticated"
 
     class UniHomeVideoClipView(HomeAssistantView):
         """Serve locally archived clip ``.mp4`` and ``.jpg`` files with HA auth."""
 
         url = f"{CLIP_VIEW_URL_PREFIX}/{{did}}/{{filename}}"
         name = "api:unihome:video:clip"
-        requires_auth = True
+        requires_auth = False
+
+        def _check_auth(self, request: web.Request) -> None:
+            if request.get(KEY_AUTHENTICATED, False):
+                return
+            if hdrs.AUTHORIZATION in request.headers:
+                # Real Bearer auth attempt: return 401 so ban middleware counts it.
+                raise web.HTTPUnauthorized
+            # No Authorization header: likely an expired ?authSig= from an open browser tab.
+            # Return 403 so access is still denied without triggering HA IP bans.
+            raise web.HTTPForbidden
 
         async def _resolve(
             self, request: web.Request, did: str, filename: str
         ) -> tuple[Path, str]:
+            self._check_auth(request)
             hass_inst = getattr(request, "app", {}).get("hass") or hass
             arc = _active_archive_from_hass(hass_inst)
             if arc is None:

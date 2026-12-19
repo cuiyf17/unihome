@@ -1023,6 +1023,42 @@ export function safeClipUrl(raw) {
   return /^\/api\/unihome\/video\/clip\/[A-Za-z0-9._-]+\/\d{8}_\d{6}_[A-Za-z0-9_-]+\.(?:mp4|jpg)(?:\?authSig=[^\s"'<>]+)?$/.test(s) ? s : "";
 }
 
+export function clipAuthSigExpMs(url) {
+  const s = String(url ?? "").trim();
+  const m = /[?&]authSig=([^&#]+)/.exec(s);
+  if (!m) return null;
+  try {
+    const token = decodeURIComponent(m[1]);
+    const parts = token.split(".");
+    if (parts.length < 2 || !parts[1]) return 0;
+    let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    const payload = JSON.parse(atob(b64));
+    const exp = Number(payload?.exp);
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function isClipUrlFresh(url, skewMs = 60_000) {
+  if (!safeClipUrl(url)) return false;
+  const expMs = clipAuthSigExpMs(url);
+  if (expMs === null) return true;
+  if (expMs <= 0) return false;
+  return (expMs - Date.now()) > skewMs;
+}
+
+export function areClipUrlsFresh(clips, skewMs = 60_000) {
+  if (!Array.isArray(clips)) return false;
+  for (const c of clips) {
+    if (!c) continue;
+    if (c.thumb_url && !isClipUrlFresh(c.thumb_url, skewMs)) return false;
+    if (c.url && !isClipUrlFresh(c.url, skewMs)) return false;
+  }
+  return true;
+}
+
 export function fmtClipBytes(bytes) {
   const n = Number(bytes || 0);
   if (!Number.isFinite(n) || n <= 0) return "0 MB";
@@ -1110,8 +1146,14 @@ export function openCameraArchive(panel, WS, opts = {}) {
   ecoD.vid_arc_filter_did = activeDid;
   delete ecoD.vid_arc_err;
   panel._go("ecosystems");
+  if (ecoD.vid_arc_playing && !isClipUrlFresh(ecoD.vid_arc_playing)) {
+    delete ecoD.vid_arc_playing; delete ecoD.vid_arc_poster; delete ecoD.vid_arc_play_title;
+  }
   const curVer = getClipCacheVersion();
-  if ((!Array.isArray(ecoD.vid_arc_clips) || ecoD.vid_arc_loaded_did !== activeDid || ecoD.vid_arc_loaded_ver !== curVer) && typeof panel._ws === "function") {
+  const clipsFresh = areClipUrlsFresh(ecoD.vid_arc_clips);
+  const needRefresh = !Array.isArray(ecoD.vid_arc_clips) || !clipsFresh || ecoD.vid_arc_loaded_did !== activeDid || ecoD.vid_arc_loaded_ver !== curVer;
+  if (needRefresh && typeof panel._ws === "function") {
+    if (!clipsFresh || ecoD.vid_arc_loaded_did !== activeDid) ecoD.vid_arc_clips = null;
     const cmd = WS?.ECOSYSTEM_ACTION || "unihome/ecosystem_action";
     const load = async () => {
       try {

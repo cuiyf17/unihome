@@ -365,6 +365,14 @@ class EspHomeMeshTransport(Transport):
             return False
         return True
 
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return True only when a proxy/TX path is active and *did* was confirmed unreachable/reset."""
+        if self._stopped or not self.can_reach(did):
+            return False
+        if not (self.pool.has_connected_proxy or self.channel != "passive"):
+            return False
+        return did in self._unreachable_dids or did in self._reset_dids
+
     def _mark_device_heard(self, did: str) -> bool:
         was_confirmed = self.is_device_confirmed_online(did)
         self._heard_dids.add(did)
@@ -1062,7 +1070,8 @@ class EspHomeMeshTransport(Transport):
         if not self.pool.has_connected_proxy and not self.pool.has_adv_tx:
             self._lifeguard.set_proxy_state(False, conflict=False)
             for d in self.state.devices.values():
-                self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
+                if d.pri_address > 0:
+                    self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
 
     @property
     def supports_push(self) -> bool:
@@ -1207,7 +1216,8 @@ class EspHomeMeshTransport(Transport):
         self._heard_prop_keys.clear()
         self._heard_prop_key_ts.clear()
         for d in self.state.devices.values():
-            self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
+            if d.pri_address > 0:
+                self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
 
     def _device_infos(self) -> list[DeviceInfo]:
         online = self.pool.has_connected_proxy or self.channel != "passive"
@@ -1221,6 +1231,7 @@ class EspHomeMeshTransport(Transport):
                 online=False if (d.did in self._reset_dids or d.did in self._unreachable_dids) else online,
             )
             for d in self.state.devices.values()
+            if d.pri_address > 0
         ]
 
     async def list_devices(self) -> list[DeviceInfo]:
@@ -1875,7 +1886,7 @@ class EspHomeMeshTransport(Transport):
                     changed = True
                 if normalize_single_light_sig_rules(existing):
                     changed = True
-            elif pri_addr > 0 or dkey is not None or norm_mac:
+            elif pri_addr > 0 or dkey is not None:
                 cat = raw_cat or _infer_mesh_category(model)
                 self.state.register_device(
                     MeshDeviceSpec(

@@ -19,6 +19,7 @@ from typing import Any
 
 from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.codes import ACTION_AMBIGUOUS_CODES, ACTION_UNSUPPORTED_CODES
+from unihome.core.device_classify import is_sleepy_device_info
 from unihome.core.types import (
     CLIENT_FILLED_ORIGIN,
     ActionCall,
@@ -1478,6 +1479,15 @@ class MiioLanTransport(Transport):
         )
         if parent_wire_ms is not None:
             self._last_op_rtt_ms[child_did] = parent_wire_ms
+
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return True only when connected, *did* was seen on LAN, and *did* is not sleepy."""
+        if not self.health.connected:
+            return False
+        dev = self._devs.get(did)
+        if dev is None:
+            return False
+        return dev.last_seen > 0.0 and not is_sleepy_device_info(dev.info)
 
     def _mark(self, dev: _Dev, ok: bool, err: str = "", *, now: float | None = None) -> None:
         if now is None:

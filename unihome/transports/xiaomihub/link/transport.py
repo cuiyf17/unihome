@@ -108,6 +108,12 @@ class LinkedXiaomiHubTransport(Transport):
         ts = self._confirmed_online_dids.get(did)
         return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
 
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return False when disconnected or the underlying xiaomihub bridge is offline."""
+        if self._active == "mqtt" and self._fallback is not None:
+            return self._fallback.is_device_offline_authoritative(did)
+        return bool(self.health.connected) and self._active == "link" and self._bridge_online is not False
+
     def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
         now = time.monotonic()
         was_confirmed = self.is_device_confirmed_online(did)
