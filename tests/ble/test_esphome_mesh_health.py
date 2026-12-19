@@ -1,4 +1,4 @@
-"""Unit and simulation tests for power-aware BLE Mesh health monitor and probe scheduler."""
+"""Unit and simulation tests for Phase-2 power-aware BLE Mesh health monitor."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -16,9 +16,14 @@ from unihome.transports.cloud.http_transport import CloudHttpTransport
 from unihome.transports.esphome_mesh.health import (
     HealthMonitorConfig,
     HealthState,
+    LifeguardObserver,
     MeshHealthTracker,
     MeshProbeScheduler,
     PowerSource,
+    PowerSupplyBinding,
+    ProbeOutcome,
+    SupplyBindingMode,
+    TrafficSource,
     classify_power_source,
 )
 from unihome.transports.esphome_mesh.state import MeshDeviceSpec, MeshStateStore
@@ -35,12 +40,14 @@ def test_classify_power_source_variants() -> None:
     assert classify_power_source("cuco.plug.v3", "plug") is PowerSource.MAINS
     assert classify_power_source("miaomiaoce.sensor_ht.t2", "sensor") is PowerSource.BATTERY
     assert classify_power_source("loock.lock.v5", "lock") is PowerSource.BATTERY
-    assert classify_power_source("lumi.remote.b186acn01", "remote") is PowerSource.BATTERY
+    assert classify_power_source("lumi.remote.b186acn01", "remote") is PowerSource.EVENT_ONLY
+    assert classify_power_source("custom.dev.btn", None, is_event_only=True) is PowerSource.EVENT_ONLY
     assert classify_power_source("custom.dev.x1", None, has_battery_service=True) is PowerSource.BATTERY
     assert (
         classify_power_source("custom.dev.x2", None, has_battery_service=True, has_ac_service=True)
         is PowerSource.MAINS
     )
+    assert classify_power_source("vendor.mystery.z9", None) is PowerSource.UNKNOWN
     assert (
         classify_power_source("miaomiaoce.sensor_ht.t2", "sensor", override=PowerSource.MAINS)
         is PowerSource.MAINS
@@ -58,15 +65,17 @@ async def test_1_mains_silence_suspect_two_failed_probes_marks_offline() -> None
         direct_jitter_max_s=0.0,
         fallback_jitter_max_s=0.0,
         probe_max_retries=2,
+        retry_backoff_base_s=0.5,
         probe_min_interval_s=0.5,
         offline_backoff_s=180.0,
     )
     tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
     tracker.register("spot2", PowerSource.MAINS, now=now[0])
-    # Feed periodic traffic every 5s to establish EMA interval = 5s -> silence_timeout = 15s.
+    tracker.register_probe_candidate("spot2", 2, 1, verified=True)
+    # Feed periodic PASSIVE_BEACON traffic every 5s -> EMA interval = 5s -> silence_timeout = 15s.
     for _ in range(3):
         now[0] += 5.0
-        assert tracker.record_seen("spot2", now=now[0]) is False
+        assert tracker.record_seen("spot2", source=TrafficSource.PASSIVE_BEACON, now=now[0]) is False
 
     events: list[tuple[str, str]] = []
     probed: list[str] = []
@@ -87,26 +96,24 @@ async def test_1_mains_silence_suspect_two_failed_probes_marks_offline() -> None
         sleep_fn=_sleep,
     )
 
-    # Just before timeout: no suspect, no probe.
     now[0] += 14.0
     assert await sched.run_once() is False
     assert tracker.state_of("spot2") is HealthState.ONLINE
     assert events == []
 
-    # Past 15s silence: transitions Online -> Suspect, 1st probe fails (NO Offline event yet!).
     now[0] += 2.0
     assert await sched.run_once() is True
     assert tracker.state_of("spot2") is HealthState.SUSPECT
     assert events == []
     assert len(probed) == 1
 
-    # 2nd probe fails: transitions Suspect -> Offline, emits Offline once.
+    # Advance past retry backoff for 2nd probe.
+    now[0] += 1.0
     assert await sched.run_once() is True
     assert tracker.state_of("spot2") is HealthState.OFFLINE
     assert events == [("offline", "spot2")]
     assert len(probed) == 2
 
-    # Backoff prevents immediate probing while Offline.
     now[0] += 10.0
     assert await sched.run_once() is False
     assert len(probed) == 2
@@ -145,7 +152,7 @@ async def test_2_transient_packet_loss_recovers_on_first_probe_without_offline()
 
 
 @pytest.mark.asyncio
-async def test_3_power_on_recovery_wakes_immediately() -> None:
+async def test_3_power_on_recovery_wakes_immediately_on_trusted_frame() -> None:
     now = [10.0]
     cfg = HealthMonitorConfig(
         startup_grace_min_s=0.0,
@@ -158,17 +165,18 @@ async def test_3_power_on_recovery_wakes_immediately() -> None:
     tracker.register("spot2", PowerSource.MAINS, now=now[0], initial_online=False)
     assert tracker.state_of("spot2") is HealthState.OFFLINE
 
-    # A single boot packet / ADV transitions Offline -> Online immediately (returns True).
     now[0] += 0.1
-    assert tracker.record_seen("spot2", now=now[0]) is True
+    assert tracker.record_seen("spot2", source=TrafficSource.PASSIVE_PROP_EVENT, now=now[0]) is True
     assert tracker.state_of("spot2") is HealthState.ONLINE
-    # Subsequent packets stay Online without re-emitting wake-up.
+    dims = tracker.dimensions_of("spot2")
+    assert dims is not None and dims.alive and dims.reachable and dims.controllable and dims.fresh
+
     now[0] += 2.0
-    assert tracker.record_seen("spot2", now=now[0]) is False
+    assert tracker.record_seen("spot2", source=TrafficSource.PASSIVE_PROP_EVENT, now=now[0]) is False
 
 
 @pytest.mark.asyncio
-async def test_4_battery_device_passive_only_never_probed() -> None:
+async def test_4_battery_and_event_only_never_probed() -> None:
     now = [0.0]
     cfg = HealthMonitorConfig(
         startup_grace_min_s=0.0,
@@ -177,6 +185,7 @@ async def test_4_battery_device_passive_only_never_probed() -> None:
     )
     tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
     tracker.register("th_sensor", PowerSource.BATTERY, now=now[0])
+    tracker.register("remote1", PowerSource.EVENT_ONLY, now=now[0])
     events: list[tuple[str, str]] = []
     probed: list[str] = []
 
@@ -191,23 +200,24 @@ async def test_4_battery_device_passive_only_never_probed() -> None:
         clock=lambda: now[0],
     )
 
-    # Silent for 2 hours: stays Online, zero probes sent.
     now[0] = 2.0 * 3600.0
     assert await sched.run_once() is False
     assert tracker.state_of("th_sensor") is HealthState.ONLINE
+    assert tracker.state_of("remote1") is HealthState.ONLINE
     assert probed == []
     assert events == []
 
-    # Past 24 hours: transitions Offline passively, still zero probes sent.
     now[0] = 24.0 * 3600.0 + 1.0
     assert await sched.run_once() is False
     assert tracker.state_of("th_sensor") is HealthState.OFFLINE
+    # EVENT_ONLY must NEVER be marked offline solely from silence.
+    assert tracker.state_of("remote1") is HealthState.ONLINE
     assert probed == []
     assert events == [("offline", "th_sensor")]
 
 
 @pytest.mark.asyncio
-async def test_5_avalanche_20_mains_serialized_and_paused_when_gateway_down() -> None:
+async def test_5_avalanche_100_mains_canary_and_serialization() -> None:
     now = [0.0]
     cfg = HealthMonitorConfig(
         startup_grace_min_s=0.0,
@@ -218,10 +228,12 @@ async def test_5_avalanche_20_mains_serialized_and_paused_when_gateway_down() ->
         probe_min_interval_s=0.5,
         probe_max_retries=2,
         avalanche_suspect_threshold=5,
+        breaker_cooldown_s=30.0,
     )
     tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
-    for i in range(20):
+    for i in range(100):
         tracker.register(f"d{i}", PowerSource.MAINS, now=now[0])
+        tracker.register_probe_candidate(f"d{i}", 2, 1, verified=True)
 
     gw_connected = [False]
     probe_times: list[float] = []
@@ -234,30 +246,42 @@ async def test_5_avalanche_20_mains_serialized_and_paused_when_gateway_down() ->
     async def _sleep(dt: float) -> None:
         now[0] += dt
 
+    observer = LifeguardObserver()
     sched = MeshProbeScheduler(
         tracker,
         _probe,
         on_offline=lambda d: events.append(("offline", d)),
         is_gateway_connected=lambda: gw_connected[0],
+        observer=observer,
         clock=lambda: now[0],
         sleep_fn=_sleep,
     )
 
-    # All 20 go silent simultaneously while gateway is disconnected -> avalanche pauses probing!
     now[0] = 61.0
     assert await sched.run_once() is False
     assert tracker.avalanche_detected() is True
     assert probe_times == []
     assert events == []
 
-    # Once gateway reconnects, probes are serialized single-flight at <= 2 probes/sec (>= 0.5s apart).
+    # Reconnect gateway: probes are strictly serialized at >= 0.5s spacing (<= 2 probes/sec).
     gw_connected[0] = True
     for _ in range(6):
         assert await sched.run_once() is True
+        now[0] += 0.01
     assert sched.max_observed_inflight == 1
     assert len(probe_times) == 6
     for prev_t, cur_t in zip(probe_times, probe_times[1:], strict=False):
         assert (cur_t - prev_t) >= 0.5 - 1e-9
+
+    # Failed canary trips circuit breaker and prevents mass probing/offline.
+    tracker.register("canary_ok", PowerSource.MAINS, now=now[0])
+    tracker.record_seen("canary_ok", source=TrafficSource.PASSIVE_PROP_EVENT, now=now[0])
+    observer.last_canary_ok_ts = 0.0
+    count_before = len(probe_times)
+    assert await sched.run_once() is False
+    assert observer.is_breaker_open(now[0]) is True
+    assert observer.canary_failures == 1
+    assert len(probe_times) == count_before + 1  # only the canary probe ran
 
 
 @pytest.mark.asyncio
@@ -274,9 +298,8 @@ async def test_6_control_preemption_and_immediate_suspect_on_timeout() -> None:
     tracker.register("spot2", PowerSource.MAINS, now=now[0])
     tracker.register("sensor1", PowerSource.BATTERY, now=now[0])
 
-    # Battery ignores immediate suspect trigger; Mains enters Suspect immediately.
-    assert tracker.mark_suspect_immediately("sensor1", now=now[0]) is False
-    assert tracker.mark_suspect_immediately("spot2", now=now[0]) is True
+    assert tracker.submit_suspect_evidence("sensor1", reason="set_timeout", now=now[0]) is False
+    assert tracker.submit_suspect_evidence("spot2", reason="set_timeout", now=now[0]) is True
     assert tracker.state_of("spot2") is HealthState.SUSPECT
 
     control_busy = [True]
@@ -293,11 +316,9 @@ async def test_6_control_preemption_and_immediate_suspect_on_timeout() -> None:
         clock=lambda: now[0],
     )
 
-    # While user control is busy, probe is preempted (paused).
     assert await sched.run_once() is False
     assert probed == []
 
-    # Immediately resumes once user control completes.
     control_busy[0] = False
     assert await sched.run_once() is True
     assert probed == ["spot2"]
@@ -316,6 +337,7 @@ async def test_7_end_to_end_esphome_mesh_hub_cloud_no_suspect_flap() -> None:
         fallback_jitter_max_s=0.0,
         probe_timeout_s=0.05,
         probe_max_retries=2,
+        retry_backoff_base_s=0.5,
         probe_min_interval_s=0.5,
         offline_backoff_s=180.0,
     )
@@ -360,7 +382,7 @@ async def test_7_end_to_end_esphome_mesh_hub_cloud_no_suspect_flap() -> None:
         command_verify=False,
         clock=lambda: now[0],
         health_config=cfg,
-        health_monitor=False,  # Drive scheduler deterministically via run_once()
+        health_monitor=False,
     )
 
     async def _noop_close() -> None:
@@ -392,36 +414,243 @@ async def test_7_end_to_end_esphome_mesh_hub_cloud_no_suspect_flap() -> None:
     hub = Hub(bus, _DummyRouter([tr, cloud]), validate=False)
     hub.start()
     avail_log: list[tuple[str, bool, TransportKind | None]] = []
-    bus.subscribe(topics.AVAILABILITY, lambda ev: avail_log.append((ev.did, ev.online, ev.source)))
+    bus.subscribe(topics.AVAILABILITY, lambda ev: avail_log.append((ev[0], ev[1], ev[2])))
     await cloud.list_devices()
     await tr.start()
     try:
+        # Mark probe command (2,1) verified via real message.
+        tr._learn_from_message(mesh.MeshMessage(0x0022, 0x0001, "onoff", {"on": True}), "px1")
         assert hub.device("m_spot2").online is True
         avail_log.clear()
 
-        # Silence past threshold -> 1st probe fails -> Suspect (NO offline emitted, Hub stays Online).
         now[0] += 20.0
         assert await tr._probe_scheduler.run_once() is True
         assert tr._health_tracker.state_of("m_spot2") is HealthState.SUSPECT
         assert hub.device("m_spot2").online is True
         assert not any(not on for _, on, _ in avail_log)
 
-        # 2nd probe fails -> Offline emitted, stale cloud_http does NOT keep Hub online!
         now[0] += 1.0
         assert await tr._probe_scheduler.run_once() is True
         assert tr._health_tracker.state_of("m_spot2") is HealthState.OFFLINE
         assert hub.device("m_spot2").online is False
 
-        # Raw BLE ADV matching device MAC immediately wakes it up (Offline -> Online).
+        # MAC-only ADV does NOT unconditionally restore controllable=True; moves OFFLINE -> SUSPECT.
         now[0] += 6.0
         tr._on_adv_seen(Advertisement(mac="aa:bb:cc:dd:ee:02", rssi=-55, source_node="px1"))
+        assert tr._health_tracker.state_of("m_spot2") is HealthState.SUSPECT
+        assert hub.device("m_spot2").online is False
+
+        # Decrypted Mesh packet immediately restores ONLINE.
+        tr._learn_from_message(mesh.MeshMessage(0x0022, 0x0001, "onoff", {"on": True}), "px1")
         assert tr._health_tracker.state_of("m_spot2") is HealthState.ONLINE
         assert hub.device("m_spot2").online is True
-
-        # Verify decoded Mesh packet also keeps device confirmed online.
-        tr._learn_from_message(mesh.MeshMessage(0x0022, 0x0001, "onoff", {"on": True}), "px1")
-        assert tr.is_device_confirmed_online("m_spot2") is True
     finally:
         await tr.stop()
         await cloud.stop()
         hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_8_lifeguard_tx_fail_and_scanner_unhealthy_never_mark_offline() -> None:
+    now = [10.0]
+    cfg = HealthMonitorConfig(
+        startup_grace_min_s=0.0,
+        startup_grace_jitter_s=0.0,
+        direct_jitter_max_s=0.0,
+        probe_max_retries=1,
+        tx_fail_breaker_threshold=2,
+        breaker_cooldown_s=30.0,
+        retry_backoff_base_s=0.5,
+    )
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("spot1", PowerSource.MAINS, now=now[0])
+    tracker.register_probe_candidate("spot1", 2, 1, verified=True)
+    tracker.submit_suspect_evidence("spot1", reason="set_timeout", now=now[0])
+
+    outcome_seq = [ProbeOutcome.SCANNER_UNHEALTHY, ProbeOutcome.TX_FAILED, ProbeOutcome.TX_FAILED]
+    observer = LifeguardObserver()
+
+    async def _probe(_did: str, _timeout: float, **_kw: Any) -> tuple[ProbeOutcome, str, str, float | None]:
+        return outcome_seq.pop(0), "", "gatt_proxy", None
+
+    sched = MeshProbeScheduler(tracker, _probe, observer=observer, clock=lambda: now[0])
+    for _ in range(3):
+        await sched.run_once()
+        now[0] += 2.0
+    assert tracker.state_of("spot1") is HealthState.SUSPECT
+    assert tracker.get("spot1").retry_count == 0
+    assert observer.is_breaker_open(now[0]) is True
+
+
+@pytest.mark.asyncio
+async def test_9_generation_race_cancels_stale_probe_and_cache_replay_ignored() -> None:
+    now = [50.0]
+    cfg = HealthMonitorConfig(probe_max_retries=1)
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("spot1", PowerSource.MAINS, now=now[0])
+    tracker.register_probe_candidate("spot1", 2, 1, verified=True)
+    rec = tracker.get("spot1")
+    assert rec is not None
+    tracker.submit_suspect_evidence("spot1", reason="set_timeout", now=now[0])
+    start_gen = rec.generation
+    start_trusted = rec.last_trusted_ts
+
+    # CACHED_OR_REPLAY must be completely ignored.
+    assert tracker.record_seen("spot1", source=TrafficSource.CACHED_OR_REPLAY, now=now[0] + 1.0) is False
+    assert rec.generation == start_gen
+    assert rec.state is HealthState.SUSPECT
+
+    # Delayed fresh message arrives while probe is in flight.
+    tracker.record_seen("spot1", source=TrafficSource.PASSIVE_PROP_EVENT, now=now[0] + 2.0)
+    assert rec.state is HealthState.ONLINE
+    res = tracker.record_probe_result(
+        "spot1",
+        outcome=ProbeOutcome.NO_RESPONSE,
+        start_generation=start_gen,
+        start_trusted_ts=start_trusted,
+        now=now[0] + 3.0,
+    )
+    assert res is None
+    assert rec.state is HealthState.ONLINE
+
+
+def test_10_passive_ema_isolation_adaptive_timeouts_and_unverified_command() -> None:
+    now = [0.0]
+    cfg = HealthMonitorConfig(
+        min_silence_timeout_s=15.0,
+        max_silence_timeout_s=180.0,
+        direct_jitter_max_s=0.0,
+        probe_max_retries=1,
+    )
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("lamp1", PowerSource.MAINS, now=now[0])
+    rec = tracker.get("lamp1")
+    assert rec is not None
+
+    # Passive beacons establish EMA = 10s.
+    for _ in range(4):
+        now[0] += 10.0
+        tracker.record_seen("lamp1", source=TrafficSource.PASSIVE_BEACON, now=now[0])
+    ema_before = rec.ema_interval
+    assert ema_before is not None
+
+    # Probe replies MUST NOT pollute passive EMA.
+    now[0] += 80.0
+    tracker.record_seen("lamp1", source=TrafficSource.PROBE_REPLY, now=now[0], rtt_ms=1200.0)
+    assert rec.ema_interval == ema_before
+    # High RTT widens probe timeout.
+    assert tracker.probe_timeout_for(rec) > cfg.probe_timeout_s
+
+    # Unverified command MUST NOT mark device offline!
+    tracker.register_probe_candidate("lamp1", 3, 2, verified=False)
+    unv = next(c for c in rec.probe_commands if c.siid == 3 and c.piid == 2)
+    tracker.submit_suspect_evidence("lamp1", reason="set_timeout", now=now[0])
+    base_silence = tracker.silence_timeout_for(rec)
+    res = tracker.record_probe_result("lamp1", outcome=ProbeOutcome.NO_RESPONSE, cmd=unv, now=now[0])
+    assert res is None
+    assert rec.state is HealthState.SUSPECT
+
+    # Once verified, failed probe updates packet loss rate and widens silence timeout.
+    unv.verified = True
+    tracker.record_probe_result("lamp1", outcome=ProbeOutcome.NO_RESPONSE, cmd=unv, now=now[0])
+    assert tracker.silence_timeout_for(rec) >= base_silence
+
+
+@pytest.mark.asyncio
+async def test_11_multi_proxy_bearer_switch_independent_path_and_late_proxy() -> None:
+    now = [0.0]
+    cfg = HealthMonitorConfig(
+        startup_grace_min_s=0.0,
+        startup_grace_jitter_s=0.0,
+        direct_jitter_max_s=0.0,
+        fallback_silence_timeout_s=15.0,
+        probe_max_retries=2,
+        retry_backoff_base_s=0.1,
+        probe_min_interval_s=0.0,
+    )
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("spot1", PowerSource.MAINS, now=now[0])
+    tracker.register_probe_candidate("spot1", 2, 1, verified=True)
+
+    tx_ready = [False]
+    fresh_other = [False]
+    calls: list[tuple[int, str]] = []
+
+    async def _probe(
+        _did: str,
+        _timeout: float,
+        *,
+        attempt: int = 0,
+        last_bearer: str = "",
+        **_kw: Any,
+    ) -> tuple[ProbeOutcome, str, str, float | None]:
+        calls.append((attempt, last_bearer))
+        return ProbeOutcome.NO_RESPONSE, f"px{attempt}", "gatt_proxy" if attempt == 0 else "adv_0x2a", None
+
+    sched = MeshProbeScheduler(
+        tracker,
+        _probe,
+        is_tx_ready=lambda: tx_ready[0],
+        is_fresh_on_other_path=lambda _d: fresh_other[0],
+        clock=lambda: now[0],
+    )
+
+    # Late proxy: while tx_ready=False, scheduler waits without error.
+    now[0] = 20.0
+    assert await sched.run_once() is False
+    assert calls == []
+
+    # Independent path fresh online rescues device without probing.
+    tx_ready[0] = True
+    fresh_other[0] = True
+    assert await sched.run_once() is False
+    assert tracker.state_of("spot1") is HealthState.ONLINE
+
+    # When independent path is stale, retries advance attempt & pass last_bearer for switching.
+    fresh_other[0] = False
+    tracker.submit_suspect_evidence("spot1", reason="set_timeout", now=now[0])
+    assert await sched.run_once() is True
+    now[0] += 1.0
+    assert await sched.run_once() is True
+    assert calls == [(0, ""), (1, "gatt_proxy")]
+
+
+def test_12_supply_binding_hardwired_vs_flex_and_shadow_mode() -> None:
+    now = [0.0]
+    cfg = HealthMonitorConfig(
+        startup_grace_min_s=0.0,
+        startup_grace_jitter_s=0.0,
+        direct_jitter_max_s=0.0,
+        probe_max_retries=1,
+        shadow_mode=True,
+    )
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("light_hw", PowerSource.MAINS, now=now[0])
+    tracker.register("light_flex", PowerSource.MAINS, now=now[0])
+    tracker.register_probe_candidate("light_hw", 2, 1, verified=True)
+    tracker.register_supply_binding(
+        PowerSupplyBinding("sw1", 2, ("light_hw",), SupplyBindingMode.EXPLICIT_HARDWIRED)
+    )
+    tracker.register_supply_binding(
+        PowerSupplyBinding("sw2", 2, ("light_flex",), SupplyBindingMode.FLEX_SWITCH)
+    )
+
+    # Flex switch OFF does NOT trigger suspect.
+    assert tracker.on_switch_state_change("sw2", 2, False, now=now[0]) == []
+    assert tracker.state_of("light_flex") is HealthState.ONLINE
+
+    # Hardwired switch OFF with is_flex_mode=True is ignored.
+    assert tracker.on_switch_state_change("sw1", 2, False, is_flex_mode=True, now=now[0]) == []
+    assert tracker.state_of("light_hw") is HealthState.ONLINE
+
+    # Real hardwired switch OFF puts light into SUSPECT (NOT direct offline!).
+    assert tracker.on_switch_state_change("sw1", 2, False, now=now[0]) == ["light_hw"]
+    assert tracker.state_of("light_hw") is HealthState.SUSPECT
+
+    # Shadow mode suppresses real offline transition while recording delta.
+    res = tracker.record_probe_result("light_hw", outcome=ProbeOutcome.NO_RESPONSE, now=now[0])
+    assert res is None
+    assert tracker.state_of("light_hw") is HealthState.SUSPECT
+    diag = tracker.diagnostics()
+    assert diag["shadow_mode"] is True
+    assert diag["shadow_deltas"] == 1

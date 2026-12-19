@@ -1247,6 +1247,7 @@ async def test_esphome_mesh_unacked_verify_marks_unreachable_and_fails_next_writ
         command_retries=1,
         verify_wait_s=0.04,
         verify_get_wait_s=0.04,
+        health_monitor=False,
     )
 
     async def _silent_send(_pdus, **_kw):

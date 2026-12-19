@@ -222,19 +222,47 @@ class DeviceAvailability:
     last_online_at: float = 0.0
     last_offline_at: float = 0.0
     source_last_seen: dict[TransportKind, float] = field(default_factory=dict)
+    alive: bool | None = None
+    reachable: bool | None = None
+    controllable: bool | None = None
+    fresh: bool | None = None
 
     def touch(self, source: TransportKind | None, now: float) -> None:
         self.last_seen = now
         if source is not None:
             self.source_last_seen[source] = now
 
+    def update_dimensions(
+        self,
+        *,
+        alive: bool | None = None,
+        reachable: bool | None = None,
+        controllable: bool | None = None,
+        fresh: bool | None = None,
+    ) -> None:
+        if alive is not None:
+            self.alive = bool(alive)
+        if reachable is not None:
+            self.reachable = bool(reachable)
+        if controllable is not None:
+            self.controllable = bool(controllable)
+        if fresh is not None:
+            self.fresh = bool(fresh)
+
     def set_merged_online(self, merged: bool, now: float) -> None:
         self.online = merged
         self.last_seen = now
         if merged:
             self.last_online_at = now
+            self.alive = True
+            self.reachable = True
+            self.fresh = True
         else:
             self.last_offline_at = now
+            self.alive = False
+            self.reachable = False
+            self.controllable = False
+            self.fresh = False
 
 
 @dataclass(slots=True)

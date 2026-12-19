@@ -28,9 +28,13 @@ from unihome.transports.base import DeviceOffline, NotSupported, Transport, Tran
 
 from .health import (
     HealthMonitorConfig,
+    LifeguardObserver,
     MeshHealthTracker,
     MeshProbeScheduler,
     PowerSource,
+    ProbeCommand,
+    ProbeOutcome,
+    TrafficSource,
     classify_power_source,
 )
 from .pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, proxy_seeds_within_epsilon
@@ -265,6 +269,7 @@ class EspHomeMeshTransport(Transport):
         clock: Callable[[], float] = time.monotonic,
         health_config: HealthMonitorConfig | None = None,
         health_monitor: bool = True,
+        fresh_online_checker: Callable[[str], bool] | None = None,
     ) -> None:
         super().__init__(bus)
         self.state = state
@@ -272,6 +277,8 @@ class EspHomeMeshTransport(Transport):
         self._clock = clock
         self._health_monitor_enabled = bool(health_monitor)
         self._health_tracker = MeshHealthTracker(health_config, clock=self._clock)
+        self._lifeguard = LifeguardObserver()
+        self._fresh_online_checker = fresh_online_checker
         self._mac_to_did: dict[str, str] = {}
         self._last_adv_seen_ts: dict[str, float] = {}
         self._active_writes = 0
@@ -340,6 +347,9 @@ class EspHomeMeshTransport(Transport):
             on_online=self._on_health_online,
             is_control_busy=lambda: self._active_writes > 0,
             is_gateway_connected=lambda: bool(self.pool.has_connected_proxy or self.pool.has_adv_tx),
+            is_tx_ready=lambda: self.channel != "passive",
+            is_fresh_on_other_path=self._fresh_online_checker,
+            observer=self._lifeguard,
             clock=self._clock,
         )
         self._register_health_devices()
@@ -378,12 +388,22 @@ class EspHomeMeshTransport(Transport):
             if d.mac:
                 mac_map[normalize_mac(d.mac)] = d.did
             if self._health_tracker.get(d.did) is None:
+                ps = self._device_power_source(d)
                 self._health_tracker.register(
                     d.did,
-                    self._device_power_source(d),
+                    ps,
                     now=now,
                     initial_online=d.did not in self._unreachable_dids and d.did not in self._reset_dids,
                 )
+            if self._device_power_source(d) not in (PowerSource.BATTERY, PowerSource.SLEEPY, PowerSource.EVENT_ONLY):
+                # Seed probe candidates from learned rules first, then formats.
+                for (si, pi) in sorted(getattr(d, "learned_rules", None) or {}):
+                    self._health_tracker.register_probe_candidate(d.did, si, pi, verified=True)
+                for (si, pi) in sorted(getattr(d, "formats", None) or {}):
+                    if pi == 1 and si >= 2:
+                        self._health_tracker.register_probe_candidate(d.did, si, pi, verified=False)
+                if d.category in ("light", "switch", "plug", "outlet", "relay", "curtain", "cover"):
+                    self._health_tracker.register_probe_candidate(d.did, 2, 1, verified=False)
         for existing_did in [k for k in list(self._health_tracker._records) if k not in active_dids]:
             self._health_tracker.unregister(existing_did)
         self._mac_to_did = mac_map
@@ -405,15 +425,19 @@ class EspHomeMeshTransport(Transport):
         if not did:
             return
         now = self._clock()
+        self._lifeguard.record_rx(now)
         prev = self._last_adv_seen_ts.get(did)
         if prev is not None and (now - prev) < _ADV_SEEN_THROTTLE_S:
             return
         self._last_adv_seen_ts[did] = now
-        self._record_passive_seen(did, now=now)
+        self._record_passive_beacon(did, now=now)
 
-    def _record_passive_seen(self, did: str, *, now: float | None = None) -> None:
-        woke = self._health_tracker.record_seen(did, now=now)
-        if self._mark_device_heard(did) or woke:
+    def _record_passive_beacon(self, did: str, *, now: float | None = None) -> None:
+        woke = self._health_tracker.record_seen(did, source=TrafficSource.PASSIVE_BEACON, now=now)
+        rec = self._health_tracker.get(did)
+        if rec is not None and rec.state.value == "suspect":
+            self._probe_scheduler.wake()
+        if woke and self._mark_device_heard(did):
             self.bus.publish(AVAILABILITY, AvailEvent(did, True, self.kind, origin=self))
 
     def _on_health_offline(self, did: str) -> None:
@@ -424,36 +448,90 @@ class EspHomeMeshTransport(Transport):
         if not self._stopped and self._mark_device_heard(did):
             self.bus.publish(AVAILABILITY, AvailEvent(did, True, self.kind, origin=self))
 
-    async def _probe_device(self, did: str, timeout_s: float) -> bool:
+    def health_diagnostics(self) -> dict[str, Any]:
+        """Return bounded diagnostics for the BLE Mesh health monitor and Lifeguard observer."""
+        self._lifeguard.set_proxy_state(
+            bool(self.pool.has_connected_proxy or self.pool.has_adv_tx),
+            conflict=self._all_proxies_conflicted(),
+        )
+        return self._health_tracker.diagnostics(observer=self._lifeguard)
+
+    async def _probe_device(
+        self,
+        did: str,
+        timeout_s: float,
+        *,
+        attempt: int = 0,
+        last_proxy: str = "",
+        last_bearer: str = "",
+        cmd: ProbeCommand | None = None,
+    ) -> tuple[ProbeOutcome, str, str, float | None]:
         if self._stopped or not self.state.keys_ready or self.decoder is None or not self.state.seq_available:
-            return False
+            return ProbeOutcome.PROXY_DISCONNECTED, "", "", None
         dev = self.state.devices.get(did)
         if dev is None or dev.pri_address <= 0 or meshmod.is_group_address(dev.pri_address):
-            return False
-        if self._device_power_source(dev) is PowerSource.BATTERY:
-            return False
-        if self._all_proxies_conflicted() and not getattr(self.pool, "has_gatt_proxy", False):
-            return False
+            return ProbeOutcome.UNVERIFIED_COMMAND, "", "", None
+        if self._device_power_source(dev) in (PowerSource.BATTERY, PowerSource.SLEEPY, PowerSource.EVENT_ONLY):
+            return ProbeOutcome.UNVERIFIED_COMMAND, "", "", None
+        has_gatt = bool(getattr(self.pool, "has_active_gatt", False))
+        has_adv_tx = bool(getattr(self.pool, "has_adv_tx", False))
+        if not (self.pool.has_connected_proxy or has_adv_tx):
+            self._lifeguard.set_proxy_state(False, conflict=False)
+            return ProbeOutcome.PROXY_DISCONNECTED, "", "", None
+        if self._all_proxies_conflicted() and not has_gatt:
+            self._lifeguard.set_proxy_state(True, conflict=True)
+            return ProbeOutcome.SCANNER_UNHEALTHY, "", "", None
+        self._lifeguard.set_proxy_state(True, conflict=False)
+        eff_cmd = cmd or self._health_tracker.select_probe_command(did)
+        if eff_cmd is None:
+            return ProbeOutcome.UNVERIFIED_COMMAND, "", "", None
+        prefer_bearer = ""
+        if attempt >= 1:
+            if last_bearer == "gatt_proxy" and has_adv_tx:
+                prefer_bearer = "adv_0x2a"
+            elif last_bearer == "adv_0x2a" and has_gatt:
+                prefer_bearer = "gatt"
         t0 = self._clock()
-        dst, access = _encode_get_access(dev, 2, 1)
+        dst, access = _encode_get_access(dev, eff_cmd.siid, eff_cmd.piid)
         try:
             pdus = await self._prepare_and_build_pdus(dst, access, count=1)
         except Exception as exc:
             _LOG.debug("esphome_mesh health probe build failed for %s: %s", did, exc)
-            return False
+            return ProbeOutcome.TX_FAILED, "", "", None
         if not pdus:
-            return False
-        fut = self.correlator.register(dst, 2, 1)
+            return ProbeOutcome.TX_FAILED, "", "", None
+        fut = self.correlator.register(dst, eff_cmd.siid, eff_cmd.piid)
         try:
-            ok, _bearer, _detail = await self._dispatch_pool_pdus(pdus, target_did=dev.did, target_mac=dev.mac)
+            ok, bearer, detail = await self._dispatch_pool_pdus(
+                pdus,
+                target_did=dev.did,
+                target_mac=dev.mac,
+                prefer_bearer=prefer_bearer,
+                retry_attempt=attempt,
+            )
             if not ok:
-                return False
+                low = (detail or "").lower()
+                if "busy" in low or "congest" in low or "queue" in low:
+                    return ProbeOutcome.CONGESTED, "", bearer, None
+                return ProbeOutcome.TX_FAILED, "", bearer, None
             try:
                 await asyncio.wait_for(fut, timeout=max(0.05, float(timeout_s)))
-                return True
+                rtt_ms = max(0.0, (self._clock() - t0) * 1000.0)
+                return ProbeOutcome.RESPONDED, last_proxy, bearer, rtt_ms
             except TimeoutError:
                 rec = self._health_tracker.get(did)
-                return bool(rec is not None and rec.last_seen > t0)
+                if rec is not None and rec.last_trusted_ts > t0:
+                    rtt_ms = max(0.0, (self._clock() - t0) * 1000.0)
+                    return ProbeOutcome.RESPONDED, rec.best_proxy, bearer, rtt_ms
+                if not self._lifeguard.is_rx_healthy(
+                    self._clock(),
+                    stale_timeout_s=self._health_tracker.config.scanner_stale_timeout_s,
+                    has_active_devices=self._health_tracker.has_active_devices(),
+                ):
+                    return ProbeOutcome.SCANNER_UNHEALTHY, "", bearer, None
+                if not eff_cmd.verified:
+                    return ProbeOutcome.UNVERIFIED_COMMAND, "", bearer, None
+                return ProbeOutcome.NO_RESPONSE, "", bearer, None
         finally:
             if not fut.done():
                 fut.cancel()
@@ -716,7 +794,27 @@ class EspHomeMeshTransport(Transport):
         self._record_verify_message(dev, elem_idx, msg, unsolicited=not bool(resolved))
         if msg.kind in ("miot_status", "miot_event", "onoff", "lightness", "ctl", "ctl_temp", "light_hsl"):
             self._heard_prop_dids.add(dev.did)
-        woke = self._health_tracker.record_seen(dev.did)
+        now = self._clock()
+        self._lifeguard.record_rx(now)
+        learned_si: int | None = None
+        learned_pi: int | None = None
+        if msg.kind == "miot_status":
+            learned_si = int(msg.data["siid"])
+            learned_pi = int(msg.data["piid"])
+        elif msg.kind == "onoff":
+            learned_si, learned_pi = 2 + elem_idx, 1
+        elif msg.kind == "lightness":
+            learned_si, learned_pi = 2, 2
+        elif msg.kind == "ctl_temp":
+            learned_si, learned_pi = 2, 3
+        woke = self._health_tracker.record_seen(
+            dev.did,
+            source=TrafficSource.PROBE_REPLY if resolved else TrafficSource.PASSIVE_PROP_EVENT,
+            now=now,
+            proxy=_source_node,
+            siid=learned_si,
+            piid=learned_pi,
+        )
         if self._mark_device_heard(dev.did) or woke:
             self.bus.publish(AVAILABILITY, AvailEvent(dev.did, True, self.kind, origin=self))
 
@@ -805,6 +903,8 @@ class EspHomeMeshTransport(Transport):
 
     async def _async_verify_command(self, pending: _PendingMeshVerify) -> None:
         key = (pending.did, pending.siid, pending.piid)
+        rec_start = self._health_tracker.get(pending.did)
+        start_gen = rec_start.generation if rec_start is not None else None
 
         def _still_active() -> bool:
             return not self._stopped and self._pending_cmd_verify.get(key) is pending
@@ -876,6 +976,9 @@ class EspHomeMeshTransport(Transport):
             async with lock:
                 if _confirm_if_matched() or not _still_active():
                     return
+                rec_cur = self._health_tracker.get(pending.did)
+                if self._health_monitor_enabled and rec_cur is not None and rec_cur.probe_inflight:
+                    return
                 dev = self.state.devices.get(pending.did)
                 if dev is None or dev.pri_address <= 0 or meshmod.is_group_address(dev.pri_address):
                     return
@@ -906,7 +1009,13 @@ class EspHomeMeshTransport(Transport):
                 )
             elif not _confirm_if_matched() and not pending.received_any and _still_active():
                 self._cmd_verify_stats["unacked"] += 1
-                self.mark_device_unreachable(pending.did, emit=True)
+                if self._health_monitor_enabled:
+                    if self._health_tracker.submit_suspect_evidence(
+                        pending.did, reason="verify_unacked", generation=start_gen
+                    ):
+                        self._probe_scheduler.wake()
+                else:
+                    self.mark_device_unreachable(pending.did, emit=True)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -938,16 +1047,20 @@ class EspHomeMeshTransport(Transport):
             "seq_unavailable_reason": self.state.seq_unavailable_reason,
             "mesh_device_count": sum(1 for d in self.state.devices.values() if d.pri_address > 0),
             "channel": self.channel,
+            "health": self.health_diagnostics(),
         }
 
     def _on_gatt_connected(self, _sess: ActiveGattSession) -> None:
         mark_connected(self)
+        self._lifeguard.set_proxy_state(True, conflict=self._all_proxies_conflicted())
+        self._probe_scheduler.wake()
         for d in self.state.devices.values():
             if d.pri_address > 0 and d.did not in self._reset_dids and d.did not in self._unreachable_dids:
                 self.bus.publish(AVAILABILITY, AvailEvent(d.did, True, self.kind, origin=self))
 
     def _on_gatt_disconnected(self) -> None:
         if not self.pool.has_connected_proxy and not self.pool.has_adv_tx:
+            self._lifeguard.set_proxy_state(False, conflict=False)
             for d in self.state.devices.values():
                 self.bus.publish(AVAILABILITY, AvailEvent(d.did, False, self.kind, origin=self))
 
@@ -1052,7 +1165,7 @@ class EspHomeMeshTransport(Transport):
         self.bus.publish(DEVICES, DevicesEvent(self.kind, infos, origin=self))
         for info in infos:
             self.bus.publish(AVAILABILITY, AvailEvent(info.did, bool(info.online), self.kind, origin=self))
-        if self._health_monitor_enabled and self.channel != "passive":
+        if self._health_monitor_enabled:
             self._probe_scheduler.start()
 
     async def stop(self) -> None:
@@ -1256,7 +1369,11 @@ class EspHomeMeshTransport(Transport):
                     reply = await asyncio.wait_for(fut, timeout=self.ack_timeout_s)
                 except TimeoutError as exc:
                     if mark_unreachable:
-                        self.mark_device_unreachable(k.did, emit=True)
+                        if self._health_monitor_enabled:
+                            if self._health_tracker.submit_suspect_evidence(k.did, reason="get_timeout"):
+                                self._probe_scheduler.wake()
+                        else:
+                            self.mark_device_unreachable(k.did, emit=True)
                     raise DeviceOffline(f"mesh get timeout for {k.did} {k.siid}:{k.piid}", code=-704083036) from exc
             finally:
                 if not fut.done():
@@ -1546,11 +1663,16 @@ class EspHomeMeshTransport(Transport):
                         unacked_dids_this_call.add(dev.did)
                         self._unacked_streak[dev.did] = self._unacked_streak.get(dev.did, 0) + 1
                     streak = self._unacked_streak.get(dev.did, 0)
-                    if self._device_power_source(dev) is not PowerSource.BATTERY:
-                        if self._health_tracker.mark_suspect_immediately(dev.did):
+                    if self._device_power_source(dev) not in (
+                        PowerSource.BATTERY,
+                        PowerSource.SLEEPY,
+                        PowerSource.EVENT_ONLY,
+                    ):
+                        if self._health_tracker.submit_suspect_evidence(dev.did, reason="set_timeout"):
                             self._probe_scheduler.wake()
-                    if dev.did in self._unreachable_dids or streak >= 2:
-                        self.mark_device_unreachable(dev.did, emit=True)
+                    if dev.did in self._unreachable_dids or (not self._health_monitor_enabled and streak >= 2):
+                        if not self._health_monitor_enabled:
+                            self.mark_device_unreachable(dev.did, emit=True)
                         raise DeviceOffline(
                             f"mesh set timeout for {dev.did} {pv.key.siid}:{pv.key.piid}",
                             code=-704083036,

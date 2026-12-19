@@ -60,7 +60,6 @@ from unihome.core.values import (
     coerce_value,
     decode_value,
 )
-from unihome.router.config import is_cloud
 from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, TransportError
 
 if TYPE_CHECKING:
@@ -1195,22 +1194,7 @@ class Hub:
             else:
                 self._write_fail_count[did] = cnt
             raise
-        rec = self._devices.get(did)
-        has_local_source = rec is not None and any(not is_cloud(s) for s in rec.sources)
-        if any(r.code == 0 for r in res):
-            self._write_fail_count.pop(did, None)
-        elif res and all(r.code == 1 for r in res) and all(
-            r.source is TransportKind.ESPHOME_MESH
-            or (r.source is TransportKind.CLOUD_HTTP and has_local_source)
-            for r in res
-        ):
-            cnt = self._write_fail_count.get(did, 0) + 1
-            if cnt >= 2:
-                self._write_fail_count.pop(did, None)
-                self._mark_write_offline(did)
-            else:
-                self._write_fail_count[did] = cnt
-        elif any(r.code == 1 for r in res):
+        if any(r.code in (0, 1) for r in res):
             self._write_fail_count.pop(did, None)
         elif res and all(r.code in DEVICE_OFFLINE_CODES for r in res):
             self._write_fail_count.pop(did, None)
@@ -1256,6 +1240,35 @@ class Hub:
         return res
 
     # ------------------------------------------------- push catch-up state
+
+    def has_fresh_confirmed_online(
+        self,
+        did: str,
+        *,
+        exclude_source: TransportKind | None = None,
+        max_age_s: float = 60.0,
+        now: float | None = None,
+    ) -> bool:
+        """Return True when an independent transport reports *did* freshly confirmed online."""
+        rec = self._devices.get(did)
+        if rec is None:
+            return False
+        cur_now = time.monotonic() if now is None else float(now)
+        for key, online in rec.availability.items():
+            if online is not True:
+                continue
+            k_src = key[0] if isinstance(key, tuple) else key
+            if exclude_source is not None and k_src is exclude_source:
+                continue
+            if not isinstance(k_src, TransportKind):
+                continue
+            orig = self._avail_origins.get(key[1]) if isinstance(key, tuple) else None
+            if orig is not None and not orig.is_device_confirmed_online(did):
+                continue
+            seen_ts = rec.availability_state.source_last_seen.get(k_src)
+            if seen_ts is not None and (cur_now - seen_ts) <= max_age_s:
+                return True
+        return False
 
     def _mark_write_offline(self, did: str) -> None:
         rec = self._devices.get(did)

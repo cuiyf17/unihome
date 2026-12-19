@@ -1107,27 +1107,18 @@ async def test_hub_set_props_unacked_local_or_fallback_code1_marks_offline() -> 
         assert hub.device(multi).online is True
         assert hub.device(cloud_only).online is True
 
-        # Click 1: esphome_mesh code=1 -> streak=1, still online.
+        # Click 1: esphome_mesh code=1 (async accepted) does NOT count as write failure.
         router.source = TransportKind.ESPHOME_MESH
         router.code = 1
         await hub.set_props(multi, {(2, 1): False})
         assert hub.device(multi).online is True
-        assert hub._write_fail_count.get(multi) == 1
-
-        # Real PROP push (code=0) resets _write_fail_count.
-        bus.publish(
-            topics.PROP,
-            PropValue(PropKey(multi, 2, 1), True, code=0, source=TransportKind.ESPHOME_MESH),
-        )
         assert multi not in hub._write_fail_count
 
-        # Two consecutive un-ACKed writes (mesh code=1 then cloud fallback code=1) -> offline!
-        router.source = TransportKind.ESPHOME_MESH
-        await hub.set_props(multi, {(2, 1): False})
-        assert hub.device(multi).online is True
+        # Consecutive un-ACKed code=1 writes (mesh then cloud fallback) also stay online.
         router.source = TransportKind.CLOUD_HTTP
         await hub.set_props(multi, {(2, 1): False})
-        assert hub.device(multi).online is False
+        assert hub.device(multi).online is True
+        assert multi not in hub._write_fail_count
 
         # Cloud-only device returning code=1 stays online even after repeated clicks.
         router.source = TransportKind.CLOUD_HTTP
