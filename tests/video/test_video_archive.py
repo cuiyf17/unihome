@@ -32,6 +32,7 @@ from custom_components.unihome.video.archive import (
     is_xiaomi_archive_candidate,
     prune_archive_sync,
 )
+from unihome.core.spec import DeviceSpec, SpecService, Urn
 from unihome.core.types import DeviceInfo, TransportKind
 from unihome.transports.cloud import MemoryTokenStore
 
@@ -149,9 +150,29 @@ def test_parse_hls_playlist_and_aes_cbc_roundtrip() -> None:
 def test_is_xiaomi_archive_candidate_filters_plain_locks() -> None:
     cateye = DeviceInfo(did="397000173", model="loock.cateye.v02", name="智能猫眼", online=True)
     lock_only = DeviceInfo(did="1084760744", model="lumi.lock.bmcn04", name="入户门锁", online=True)
+    lock_v5 = DeviceInfo(did="blt.3.fcl201abc", model="loock.lock.fcl201", name="鹿客智能锁V5 Max", online=True)
+    fcl201_spec = DeviceSpec(
+        urn=Urn.parse("urn:miot-spec-v2:device:lock:0000A038:loock-fcl201:1"),
+        services={
+            2: SpecService(siid=2, urn=Urn.parse("urn:miot-spec-v2:service:lock:00007855:loock-fcl201:1")),
+            7: SpecService(siid=7, urn=Urn.parse("urn:miot-spec-v2:service:video-doorbell:00007863:loock-fcl201:1")),
+            9: SpecService(siid=9, urn=Urn.parse("urn:miot-spec-v2:service:p2p-stream:00007881:loock-fcl201:1")),
+        },
+    )
+    assert not hasattr(fcl201_spec.services[7], "type")
+
     assert is_xiaomi_archive_candidate("397000173", cateye, [TransportKind.CLOUD_HTTP], None) is True
     assert is_xiaomi_archive_candidate("1084760744", lock_only, [TransportKind.CLOUD_HTTP], None) is False
-    assert is_xiaomi_archive_candidate("blt.3.abc", cateye, [TransportKind.CLOUD_HTTP], None) is False
+    assert is_xiaomi_archive_candidate("blt.3.plainlock", lock_only, [TransportKind.CLOUD_HTTP], None) is False
+    # BLE+Wi-Fi video smart lock with real DeviceSpec (SpecService has .name/.urn, no .type)
+    assert is_xiaomi_archive_candidate("1099001122", lock_v5, [TransportKind.CLOUD_HTTP], fcl201_spec) is True
+    assert is_xiaomi_archive_candidate("blt.3.fcl201abc", lock_v5, [TransportKind.CLOUD_HTTP], fcl201_spec) is True
+    # Pure BLE-only device (no cloud transport) must remain excluded
+    assert is_xiaomi_archive_candidate("blt.3.fcl201abc", lock_v5, [TransportKind.BLE], fcl201_spec) is False
+    assert is_xiaomi_archive_candidate("blt.3.abc", cateye, [TransportKind.BLE], None) is False
+    # Non-Xiaomi ecosystem prefixes must remain excluded
+    assert is_xiaomi_archive_candidate("esphome:cam1", cateye, [TransportKind.CLOUD_HTTP], fcl201_spec) is False
+    assert is_xiaomi_archive_candidate("haier:cam1", cateye, [TransportKind.CLOUD_HTTP], fcl201_spec) is False
 
 
 def test_prune_and_delete_archive_preserve_user_files(tmp_path: Path) -> None:

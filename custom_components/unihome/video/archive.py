@@ -83,8 +83,24 @@ _FORBIDDEN_EXACT_DIRS: frozenset[Path] = frozenset({
 })
 
 _CAMERA_MODEL_TOKENS = (".camera.", ".cateye.", "doorbell", "wbmcn", "bw300", "bw400", "bw500")
-_CAMERA_SPEC_SERVICES = (":camera-control:", ":video-doorbell:")
-_NON_CLOUD_PREFIXES = ("blt.", "haier:", "zhonghong:", "esphome:", "homeconnect:")
+_CAMERA_SPEC_SERVICES = (":camera-control:", ":video-doorbell:", ":p2p-stream:")
+_CAMERA_SPEC_SERVICE_NAMES = frozenset({"camera-control", "video-doorbell", "p2p-stream"})
+_NON_CLOUD_PREFIXES = (
+    "haier:",
+    "zhonghong:",
+    "esphome:",
+    "homeconnect:",
+    "tuya:",
+    "midea:",
+    "gree:",
+    "aqara:",
+    "hue:",
+    "wiz:",
+    "shelly:",
+    "tplink:",
+    "broadlink:",
+    "unihome:",
+)
 
 _EXT_KEY_METHOD_RE = re.compile(r'METHOD=([A-Za-z0-9_-]+)')
 _EXT_KEY_URI_RE = re.compile(r'URI="([^"]+)"')
@@ -225,11 +241,22 @@ def is_xiaomi_archive_candidate(
     if any(tok in model for tok in _CAMERA_MODEL_TOKENS):
         return True
     services = getattr(spec, "services", None)
+    svc_iter: Iterable[Any]
     if isinstance(services, Mapping):
-        for svc in services.values():
-            stype = str(getattr(svc, "type", "") or "").lower()
-            if any(tok in stype for tok in _CAMERA_SPEC_SERVICES):
-                return True
+        svc_iter = services.values()
+    elif isinstance(services, Iterable) and not isinstance(services, (str, bytes)):
+        svc_iter = services
+    else:
+        return False
+    for svc in svc_iter:
+        sname = str(getattr(svc, "name", "") or "").strip().lower()
+        if sname in _CAMERA_SPEC_SERVICE_NAMES:
+            return True
+        urn_obj = getattr(svc, "urn", None)
+        surn = str(getattr(urn_obj, "raw", urn_obj) or "").lower()
+        stype = str(getattr(svc, "type", "") or "").lower()
+        if any(tok in stype or tok in surn for tok in _CAMERA_SPEC_SERVICES):
+            return True
     return False
 
 
@@ -1689,16 +1716,36 @@ class VideoClipArchive:
                 self._sync_dir_key(str(cfg.get("storage_dir") or ""))
                 dir_gen = self._dir_gen
                 if not self.manager.xiaomi.is_ready():
+                    _LOG.debug("video archive sync skipped: xiaomi_auth_unready (did=%s)", did or "*")
                     return {"ok": True, "saved": 0, "skipped": 0, "errors": 0, "reason": "xiaomi_auth_unready"}
                 root = await run_blocking(self.hass, resolve_archive_dir, self.hass, cfg["storage_dir"], validate_writable=True)
                 ensure_clip_view_registered(self.hass)
                 if self._dir_gen != dir_gen:
+                    _LOG.debug("video archive sync aborted: storage_dir changed during probe")
                     return {"ok": True, "saved": 0, "skipped": 0, "errors": 0}
                 await self._ensure_seen_loaded(root)
 
                 targets = self._target_entries(only_did=did)
                 if not targets:
+                    eligible_count = len(self._eligible_entries())
+                    selected_list = cfg.get("devices") or []
+                    sel_mode = str(cfg.get("selection_mode") or ("selected" if selected_list else "all")).strip().lower()
+                    _LOG.debug(
+                        "video archive sync skipped: no target devices (only_did=%s, eligible_count=%d, selection_mode=%s, selected_count=%d)",
+                        did or "*",
+                        eligible_count,
+                        sel_mode,
+                        len(selected_list),
+                    )
                     return {"ok": True, "saved": 0, "skipped": 0, "errors": 0}
+
+                _LOG.debug(
+                    "video archive sync starting: target_count=%d dids=%s lookback_h=%d limit=%d",
+                    len(targets),
+                    [t[0] for t in targets],
+                    lookback_h,
+                    limit,
+                )
 
                 await self.manager.supervisor.async_has_ffmpeg()
                 ffmpeg_bin = self.manager.supervisor.ffmpeg_path
@@ -1728,6 +1775,13 @@ class VideoClipArchive:
                         last_err = scrub_media_url(str(err) or type(err).__name__)[:200]
                         _LOG.warning("video archive eventlist failed for %s (%s)", t_did, type(err).__name__)
                         continue
+
+                    _LOG.debug(
+                        "video archive eventlist for %s (%s): %d event(s)",
+                        t_did,
+                        t_model,
+                        len(events),
+                    )
 
                     for ev in sorted(events, key=lambda e: int(e.get("create_time_ms") or 0)):
                         fid = str(ev["file_id"])
