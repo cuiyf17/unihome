@@ -306,17 +306,21 @@ async def test_r5_37_archive_cleanup_on_cancel_and_io_lock_serializes_delete(tmp
     arc_mod.tempfile.mkdtemp = _track_mkdtemp
     arc_mod._is_allowed_xiaomi_url = lambda _u, _e: True
 
-    async def _cancel_on_rmtree(h: object, fn: object, *args: object, **kw: object) -> object:
+    rmtree_started = asyncio.Event()
+    allow_rmtree = asyncio.Event()
+
+    async def _delayed_rmtree(h: object, fn: object, *args: object, **kw: object) -> object:
         if fn is arc_mod.shutil.rmtree:
-            raise asyncio.CancelledError()
+            rmtree_started.set()
+            await allow_rmtree.wait()
         return await orig_rb(h, fn, *args, **kw)
 
-    arc_mod.run_blocking = _cancel_on_rmtree
+    arc_mod.run_blocking = _delayed_rmtree
     try:
         m3u8 = "#EXTM3U\n#EXTINF:1.0,\nhttps://api.io.mi.com/seg0.ts\n"
         arc.manager.xiaomi.async_fetch_cloud_event_m3u8 = AsyncMock(return_value=m3u8)
-        with pytest.raises(asyncio.CancelledError):
-            await arc._download_and_save_clip(
+        dl_task = asyncio.create_task(
+            arc._download_and_save_clip(
                 root=tmp_path,
                 ev={
                     "did": "cam.1",
@@ -333,6 +337,16 @@ async def test_r5_37_archive_cleanup_on_cancel_and_io_lock_serializes_delete(tmp
                 save_thumb=False,
                 sess=SimpleNamespace(get=lambda *_a, **_kw: _FakeAsyncCtx(_make_fake_resp(b"boom", status=500))),
             )
+        )
+        await rmtree_started.wait()
+        dl_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await dl_task
+        allow_rmtree.set()
+        for _ in range(4):
+            await asyncio.sleep(0)
+            if work_dirs and not work_dirs[0].exists():
+                break
         assert work_dirs and not work_dirs[0].exists()
     finally:
         arc_mod.tempfile.mkdtemp = orig_mk

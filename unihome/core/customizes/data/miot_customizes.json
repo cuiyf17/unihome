@@ -1,11 +1,11 @@
 {
   "meta": {
-    "entity_options": 180,
+    "entity_options": 182,
     "global_converters": 31,
     "license": "Apache-2.0",
     "merged_duplicates": 0,
-    "model_options": 499,
-    "models": 517,
+    "model_options": 501,
+    "models": 519,
     "sha": "8ac4df7005aefb6a92ae5f66f53fa56e2e548c16",
     "skipped": [],
     "source": "al-one/hass-xiaomi-miot",
