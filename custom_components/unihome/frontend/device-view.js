@@ -2493,7 +2493,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
 
 function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, isZh) {
   const { tempEnt, humEnt, batEnt } = _extractHtEntities(sensEnts);
-  const usedEnts = new Set([tempEnt, humEnt, batEnt].filter(Boolean));
+  const usedEnts = new Set([tempEnt, humEnt].filter(Boolean));
   const readNum = (e) => {
     if (!e) return { valid: false, num: null, unit: "", ts: null };
     const ss = entState(panel, e), sa = ss.attributes || {};
@@ -2514,7 +2514,10 @@ function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, is
   const comfort = _evalComfortComposite(tInfo.num, hInfo.num, isZh, tInfo.unit);
   const latestTs = Math.max(tInfo.ts || 0, hInfo.ts || 0);
   const relTs = latestTs > 0 ? _fmtHtRelTime(latestTs, isZh) : "";
-  const batHtml = bInfo.valid ? `<span class="pill ${bInfo.num <= 15 ? "err" : (bInfo.num <= 30 ? "warn" : "")} num">${icon("battery-60", 13)}${Math.round(bInfo.num)}%</span>` : "";
+  const batCls = !bInfo.valid ? "muted" : (bInfo.num <= 15 ? "err" : (bInfo.num <= 30 ? "warn" : ""));
+  const batHtml = batEnt
+    ? `<button type="button" class="pill ${batCls} num" data-a="lazy" data-mod="device" data-fn="more_info" data-eid="${esc(batEnt.entity_id)}" title="${esc(s.ha_more)}">${icon("battery-60", 13)}${bInfo.valid ? `${Math.round(bInfo.num)}%` : "–"}</button>`
+    : "";
 
   const colHtml = (e, info, kind, delta) => {
     if (!e) return "";

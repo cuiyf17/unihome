@@ -468,3 +468,91 @@ async def test_cloud_http_stop_cancels_both_tasks_when_cancelled() -> None:
     assert refresh_task.done() and refresh_task.cancelled()
     assert tr._retry_task is None
     assert tr._refresh_task is None
+
+
+def test_ble_catalog_attr_keys_cover_missing_sensor_aliases() -> None:
+    from unihome.ble.catalog import ATTR_KEYS, lookup
+
+    assert ATTR_KEYS["battery_level"] == "battery"
+    assert ATTR_KEYS["co_two"] == "co2"
+    assert ATTR_KEYS["no_motion_duration"] == "no_motion_seconds"
+    assert ATTR_KEYS["no-one-duration"] == "no_one_minutes"
+    assert ATTR_KEYS["has-someone-duration"] == "has_someone_minutes"
+
+    p_39609 = lookup(39609, "ble")
+    assert p_39609 is not None
+    assert any(c.attr == "co_two" for c in p_39609.spec)
+
+    p_14746 = lookup(14746, "ble")
+    assert p_14746 is not None
+    assert any(c.attr == "battery_level" for c in p_14746.spec)
+
+
+@pytest.mark.asyncio
+async def test_hub_bridges_expanded_ble_virtual_sensor_props() -> None:
+    from unihome.ble.adapter import BLE_VIRTUAL_ORIGIN
+    from unihome.core.spec import parse_spec
+
+    spec = parse_spec(
+        {
+            "type": "urn:miot-spec-v2:device:air-monitor:0000A008:test-env:1",
+            "description": "Env Sensor",
+            "services": [
+                {
+                    "iid": 2,
+                    "type": "urn:miot-spec-v2:service:environment:0000780A:test-env:1",
+                    "description": "Environment",
+                    "properties": [
+                        {"iid": 1, "type": "urn:miot-spec-v2:property:co2-density:0000004B:test-env:1", "format": "float", "access": ["read", "notify"]},
+                        {"iid": 2, "type": "urn:miot-spec-v2:property:pm2.5-density:00000034:test-env:1", "format": "float", "access": ["read", "notify"]},
+                        {"iid": 3, "type": "urn:miot-spec-v2:property:moisture:0000000C:test-env:1", "format": "float", "access": ["read", "notify"]},
+                    ],
+                },
+                {
+                    "iid": 3,
+                    "type": "urn:miot-spec-v2:service:battery:00007805:test-env:1",
+                    "description": "Battery",
+                    "properties": [
+                        {"iid": 1, "type": "urn:miot-spec-v2:property:voltage:00000031:test-env:1", "format": "float", "access": ["read", "notify"]},
+                        {"iid": 2, "type": "urn:miot-spec-v2:property:low-battery:0000000F:test-env:1", "format": "bool", "access": ["read", "notify"]},
+                    ],
+                },
+                {
+                    "iid": 4,
+                    "type": "urn:miot-spec-v2:service:occupancy-sensor:000078C0:test-env:1",
+                    "description": "Occupancy",
+                    "properties": [
+                        {"iid": 1, "type": "urn:miot-spec-v2:property:detection-distance:0000003E:test-env:1", "format": "float", "access": ["read", "notify"]},
+                    ],
+                },
+            ],
+        }
+    )
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    try:
+        did = "blt.3.envtest"
+        hub._dev_specs[did] = spec
+
+        samples = [
+            ((2, 8), 650, (2, 1), 650),     # co2 -> co2-density
+            ((2, 10), 18, (2, 2), 18),      # pm25 -> pm2.5-density
+            ((2, 4), 42, (2, 3), 42),       # soil_moisture -> moisture
+            ((3, 2), 2.95, (3, 1), 2.95),   # voltage -> voltage
+            ((3, 3), True, (3, 2), True),   # battery_low -> low-battery
+            ((5, 6), 1.8, (4, 1), 1.8),     # occupancy_distance_m -> detection-distance
+        ]
+        for (vs, vp), val, (_ts, _tp), _exp in samples:
+            bus.publish(
+                topics.PROP,
+                PropValue(PropKey(did, vs, vp), val, source=TransportKind.BLE, origin=BLE_VIRTUAL_ORIGIN),
+            )
+
+        for (_vs, _vp), _val, (ts, tp), exp in samples:
+            got = hub.cached(PropKey(did, ts, tp))
+            assert got is not None and got.value == exp, f"expected {(ts, tp)}={exp}, got {got}"
+    finally:
+        hub.stop()

@@ -224,3 +224,13 @@ def test_per_camera_archive_ui_contracts():
     assert "archiveDid ?" in dev_src
     assert "xiaomi_p2p_webrtc" in dev_src
     assert "panel._s?.ecosystems" not in dev_src and "panel?._s?.ecosystems" not in dev_src
+
+
+def test_thermometer_battery_tile_preserved_and_clickable():
+    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    sec = dev_src.split("function renderTempHumiditySection(", 1)[1].split("const _STATELESS_CTL_PLATFORMS", 1)[0]
+    assert "const usedEnts = new Set([tempEnt, humEnt].filter(Boolean));" in sec
+    assert "new Set([tempEnt, humEnt, batEnt]" not in sec
+    assert 'data-fn="more_info"' in sec
+    assert 'data-eid="${esc(batEnt.entity_id)}"' in sec
+    assert ': "–"' in sec

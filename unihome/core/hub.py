@@ -73,7 +73,7 @@ _VIRTUAL_SENSOR_SIID = 90
 _VIRTUAL_PROP_NAMES: dict[int, tuple[str, ...]] = {
     1: ("temperature",),
     2: ("relative-humidity", "humidity"),
-    3: ("battery-level",),
+    3: ("battery-level", "battery"),
     4: ("illumination", "illuminance"),
     5: ("contact-state", "door-state", "window-state"),
     6: ("occupancy-status", "motion-state", "presence-status"),
@@ -85,6 +85,18 @@ _VIRTUAL_PROP_NAMES: dict[int, tuple[str, ...]] = {
     22: ("has-someone-duration",),
     23: ("occupancy-status",),
     24: ("customized-property-1",),
+    25: ("moisture", "soil-moisture"),
+    26: ("conductivity", "soil-conductivity"),
+    27: ("hcho-density", "formaldehyde"),
+    28: ("co2-density",),
+    29: ("atmospheric-pressure",),
+    30: ("pm2.5-density",),
+    31: ("pm10-density",),
+    32: ("voltage",),
+    33: ("low-battery", "battery-low"),
+    34: ("gas-concentration", "gas-sensor-state"),
+    35: ("filter-left-level", "brush-left-level"),
+    36: ("detection-distance", "target-distance"),
 }
 
 # BleAdapter direct virtual readings (siid 2..5) -> semantic index in _VIRTUAL_PROP_NAMES.
@@ -105,6 +117,18 @@ _BLE_TO_VIRTUAL_PIID: dict[tuple[int, int], int] = {
     (5, 10): 21, # no_one_minutes
     (5, 11): 22, # has_someone_minutes
     (5, 12): 24, # occupancy_close_range_mask
+    (2, 4): 25,  # soil_moisture
+    (2, 5): 26,  # conductivity
+    (2, 6): 27,  # formaldehyde
+    (2, 8): 28,  # co2
+    (2, 9): 29,  # pressure
+    (2, 10): 30, # pm25
+    (2, 11): 31, # pm10
+    (3, 2): 32,  # voltage
+    (3, 3): 33,  # battery_low
+    (4, 5): 34,  # gas
+    (5, 2): 35,  # consumable
+    (5, 6): 36,  # occupancy_distance_m
 }
 
 
@@ -743,7 +767,7 @@ class Hub:
                 val_raw = pv.value
                 ble_adapter_val = (
                     isinstance(val_raw, bool)
-                    if vpiid in (5, 6, 8, 9, 20)
+                    if vpiid in (5, 6, 8, 9, 20, 33, 34)
                     else (isinstance(val_raw, (int, float)) and not isinstance(val_raw, bool))
                 )
                 if ble_adapter_val:

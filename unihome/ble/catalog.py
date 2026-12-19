@@ -72,6 +72,11 @@ ATTR_KEYS: dict[str, str] = {
     "lock_error": "lock_error",
     "no_one_duration": "no_one_minutes",
     "has_someone_duration": "has_someone_minutes",
+    "battery_level": "battery",
+    "co_two": "co2",
+    "no_motion_duration": "no_motion_seconds",
+    "no-one-duration": "no_one_minutes",
+    "has-someone-duration": "has_someone_minutes",
 }
 # upstream convention is "on = unlocked"; the virtual spec says "locked"
 INVERTED = {"lock"}
