@@ -7,6 +7,14 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.15] - 2026-12-20
+
+### Fixed
+
+- **Sleepy Wi-Fi & Multi-Source False-Offline Prevention (`7b0d232`)**: Added `is_sleepy_device_info()` / `is_sleepy_wifi_device_info()` classification in `unihome/core/device_classify.py`; excluded sleepy devices from `miio_lan` candidates and suppressed `AvailEvent(False)` broadcasts on never-seen LAN devices (`last_seen == 0.0`); added `datasource=2` cloud cache fallback for sleepy devices on `DEVICE_OFFLINE_CODES` / `DeviceOffline` and stopped `CloudHttpTransport.get_props()` from marking sleepy devices offline; added offline authoritativeness checks in `CentralMipsTransport` and `CloudMqttTransport` (tracking explicit vs disconnect offline and live traffic); and ignored non-authoritative/disconnected offline votes in `Hub._set_avail()` when another source reports online.
+- **Dual-Mode Wi-Fi/BLE Lamps & `EspHomeMeshTransport` Unreachable Pollution**: Added `is_device_offline_authoritative()` to `EspHomeMeshTransport` (authoritative only with an active proxy/TX path, `can_reach(did)`, and confirmed unreachable/reset state); filtered `d.pri_address > 0` in `_device_infos()`, `_on_gatt_disconnected()`, and `stop()`; stopped `_ingest_key_provider()` from registering `pri_address == 0` / no-`dev_key` devices solely by MAC; checked `pid in ("0", "8")` with `ip` before `:0000C8xx` URN matching in `infer_device_protocol()` and expanded `WIFI_OVERRIDE_MODELS` with `jdjz.light.grf2` and `xiaomi.light.lamp34`; and added `is_device_offline_authoritative()` to `XiaomiHubTransport`, `LinkedXiaomiHubTransport`, and `MiioLanTransport`.
+- **Video Clip Archive `authSig` IP-Ban Prevention**: Aligned `UniHomeVideoClipView` (`custom_components/unihome/video/archive.py`) with Home Assistant Core's `CameraView`/`ImageView` pattern (`requires_auth = False` with explicit `KEY_AUTHENTICATED` check returning `403 Forbidden` for expired/missing `?authSig=` without an `Authorization` header while preserving `401 Unauthorized` for invalid Bearer headers so expired browser thumbnails/reloads never trigger HA `ip_ban`); and added JWT `exp` freshness helpers (`clipAuthSigExpMs`, `isClipUrlFresh`, `areClipUrlsFresh`) across `frontend/view-utils.js`, `device-view.js`, and `ecosystems-view.js` to silently refresh stale/expired clip links instead of rendering expired URLs into `<img>`/`<video>` elements.
+
 ## [0.6.14] - 2026-12-19
 
 ### Added & Fixed
