@@ -361,9 +361,22 @@ class HomeConnectLanClient:
                             low = str(exc).lower()
                             with contextlib.suppress(Exception):
                                 await adapter.close()
+                            is_psk_auth_err = "tls_psk:" in low and any(
+                                m in low
+                                for m in (
+                                    "authentication failed",
+                                    "bad_record_mac",
+                                    "bad record mac",
+                                    "decrypt_error",
+                                    "decrypt failed",
+                                    "verify_data",
+                                    "unknown_psk_identity",
+                                    "unknown psk",
+                                )
+                            )
                             if (
                                 not isinstance(exc, NotImplementedError)
-                                and not ("tls_psk:" in low and "unsupported" in low)
+                                and ("tls_psk:" not in low or is_psk_auth_err)
                                 and "ws_handshake:" not in low
                             ):
                                 await finish_cleanup(self.close())
