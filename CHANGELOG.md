@@ -7,6 +7,14 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.13] - 2026-12-19
+
+### Added & Fixed
+
+- **Panel & Video UI (`c5bd1d2`)**: Honored HA entity registry disabled state across 5 device-view/backend sites, added a direct G2H IR LED toggle (`g2h_ir_toggle`) without requiring disabled-entity folds, and fixed dual-axis temperature/humidity chart units, summary metrics, and single-point rendering.
+- **SmartCoreIoHub, MQTT & Video Audit Fixes (`1b64a8e`, `smarthome-core@8acc0ca`)**: Isolated the reliable `io_hub` event queue from ESPHome control eviction, merged coalesced `OmniSwitchboard` parameters safely, hardened MQTT `ping_limit` wakeups and `DISCONNECT` flushing, fixed `OmniBridge` stop/rebind lifecycle and `pinned_mtls` TLS 1.3 cert-refusal attribution, fixed `CloudMqttTransport.watch` race, and isolated `g2h.py` suppress blocks.
+- **Round 5 P3 & Round 6 Cleanup (`bf84864`, `smarthome-core@db21d4e`)**: Fixed `PropDiffCache` stats, cloud MQTT root error handling, BLE discovery UUIDs, `tls-psk` zeroize/Lucky13/strict-ECDHE, HAP config bump timing, `OmniBridge` empty-`did` fast-path resolution, `LightGroupManager` `st is None` backoff, `runtime.py` VRF precheck `_heavy_read_at` side effect, `video/archive.py` bounded/empty segment guards + `_io_lock` + cancel-safe cleanup, `esphome_mesh` bare `TimeoutError` message, `sig_lightness_to_miot` `pct_scale` floor (`max(1, ...)`), `ws/*` `scrub` redaction, stripped local paths from native `.so` (`--remap-path-prefix`), normalized `.json.gz` gzip OS header byte (`0xFF`), removed remaining pre-2026.9 CC shims, and fixed `_native_close_exc("io_hub closed")` & `test_smarthome_core_v2_accel.py` rev check.
+
 ## [0.6.12] - 2026-12-19
 
 ### Fixed
