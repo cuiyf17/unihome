@@ -1512,6 +1512,7 @@ class EspHomeMeshTransport(Transport):
                     await asyncio.wait(pending_futs, timeout=batch_timeout)
 
             out: list[PropValue] = []
+            unacked_dids_this_call: set[str] = set()
             for item in prepared:
                 pv = item["pv"]
                 dev = item["dev"]
@@ -1541,8 +1542,10 @@ class EspHomeMeshTransport(Transport):
                         ):
                             pending.matched = True
                 else:
-                    streak = self._unacked_streak.get(dev.did, 0) + 1
-                    self._unacked_streak[dev.did] = streak
+                    if dev.did not in unacked_dids_this_call:
+                        unacked_dids_this_call.add(dev.did)
+                        self._unacked_streak[dev.did] = self._unacked_streak.get(dev.did, 0) + 1
+                    streak = self._unacked_streak.get(dev.did, 0)
                     if self._device_power_source(dev) is not PowerSource.BATTERY:
                         if self._health_tracker.mark_suspect_immediately(dev.did):
                             self._probe_scheduler.wake()
