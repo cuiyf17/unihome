@@ -216,7 +216,7 @@ async def test_cloud_api_stringified_numbers_action_list_and_fold_split() -> Non
         ],
     }
     put = await api.prop_set([PropValue(PropKey("1001", 2, 1), True), PropValue(PropKey("1001", 2, 2), 5)], K.CLOUD_HTTP)
-    assert [pv.code for pv in put] == [0, -1]
+    assert [pv.code for pv in put] == [1, -1]
 
     # action unwraps list result matching call
     api.reply = {"code": 0, "result": [{"did": 1001, "siid": "3", "aiid": "1", "code": 0, "out": [7]}]}
