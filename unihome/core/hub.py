@@ -60,6 +60,7 @@ from unihome.core.values import (
     coerce_value,
     decode_value,
 )
+from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, TransportError
 
 if TYPE_CHECKING:
     from unihome.core.entities import EntityDesc, Overrides
@@ -351,6 +352,7 @@ class Hub:
         self._last_write_seq: dict[PropKey, int] = {}
         self._last_device_ts: dict[PropKey, float] = {}
         self._unconfirmed_writes: dict[PropKey, tuple[float, Any]] = {}
+        self._write_fail_count: dict[str, int] = {}
         self._recovery_dirty: dict[str, float] = {}
         self._spec_tasks: dict[str, asyncio.Future] = {}
         self._dev_specs: dict[str, DeviceSpec] = {}
@@ -397,6 +399,7 @@ class Hub:
         if not did:
             return
         self._did_values.pop(did, None)
+        self._write_fail_count.pop(did, None)
         self._recovery_dirty.pop(did, None)
         self.spec_errors.pop(did, None)
         self._dev_specs.pop(did, None)
@@ -686,6 +689,8 @@ class Hub:
                 merged = any(avail.values())
         now = time.monotonic()
         rec.availability_state.touch(source, now)
+        if merged is True:
+            self._write_fail_count.pop(rec.info.did, None)
         if rec.info.online != merged:
             prev_online = rec.info.online
             rec.info.online = merged
@@ -754,6 +759,7 @@ class Hub:
             return
         siid = key.siid
         did = key.did
+        self._write_fail_count.pop(did, None)
         if siid == _VIRTUAL_SENSOR_SIID:
             if self._store(pv):
                 self._bridge_virtual_prop(pv, key.piid)
@@ -1174,7 +1180,25 @@ class Hub:
         self._write_seq += 1
         write_seq = self._write_seq
         t0 = time.monotonic()
-        res = await self.router.set_props(out)
+        try:
+            res = await self.router.set_props(out)
+        except DeviceOffline:
+            self._write_fail_count.pop(did, None)
+            self._mark_write_offline(did)
+            raise
+        except TransportError:
+            cnt = self._write_fail_count.get(did, 0) + 1
+            if cnt >= 2:
+                self._write_fail_count.pop(did, None)
+                self._mark_write_offline(did)
+            else:
+                self._write_fail_count[did] = cnt
+            raise
+        if any(r.code in (0, 1) for r in res):
+            self._write_fail_count.pop(did, None)
+        elif res and all(r.code in DEVICE_OFFLINE_CODES for r in res):
+            self._write_fail_count.pop(did, None)
+            self._mark_write_offline(did)
         if _LOG.isEnabledFor(logging.DEBUG):
             _LOG.debug(
                 "hub set_props %s n=%d %.0fms res=%s",
@@ -1216,6 +1240,20 @@ class Hub:
         return res
 
     # ------------------------------------------------- push catch-up state
+
+    def _mark_write_offline(self, did: str) -> None:
+        rec = self._devices.get(did)
+        if rec is None or rec.info.online is False:
+            return
+        for k in list(rec.availability):
+            rec.availability[k] = False
+        now = time.monotonic()
+        rec.info.online = False
+        rec.availability_state.set_merged_online(False, now)
+        rec.control.recompute_roles(rec.availability)
+        if self._device_listeners:
+            self._emit_device(rec.info, False)
+        self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, False, None))
 
     def mark_recovery_needed(self, did: str) -> None:
         """Mark *did* for a targeted catch-up read after disconnect/offline recovery."""

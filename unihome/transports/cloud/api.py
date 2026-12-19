@@ -593,9 +593,6 @@ class CloudApi(abc.ABC):
                     continue
             for v in chunk:
                 code = codes.get((v.key.did, v.key.siid, v.key.piid), CODE_NO_RESULT)
-                # MIoT code 1 means "accepted, executing asynchronously" (standard for BLE Mesh).
-                if code == 1:
-                    code = 0
                 out.append(
                     PropValue(
                         v.key,

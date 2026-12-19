@@ -815,3 +815,68 @@ async def test_write_timeout_revokes_confirmed_online_so_cloud_offline_takes_eff
         assert hub.device(did).online is False
     finally:
         hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_hub_set_props_marks_offline_on_device_offline_or_two_write_failures() -> None:
+    from unihome.transports.base import DeviceOffline
+
+    class _FailRouter:
+        def __init__(self) -> None:
+            self.exc: Exception | None = None
+
+        async def get_props(self, keys: Any) -> list[PropValue]:
+            return []
+
+        async def set_props(self, values: Any) -> list[PropValue]:
+            assert self.exc is not None
+            raise self.exc
+
+        async def call_action(self, call: Any) -> dict[str, Any]:
+            return {}
+
+    bus = EventBus()
+    router = _FailRouter()
+    hub = Hub(bus, router, validate=False)
+    hub.start()
+    avail: list[Any] = []
+    bus.subscribe(topics.AVAILABILITY, avail.append)
+    try:
+        did = "1089369508"
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.CLOUD_HTTP,
+                [DeviceInfo(did=did, model="lemesh.light.wy0c15", name="Spot 2", online=True)],
+            ),
+        )
+        assert hub.device(did).online is True
+
+        # DeviceOffline immediately marks device offline and emits AvailEvent(False).
+        router.exc = DeviceOffline("offline", code=-704083036)
+        with pytest.raises(DeviceOffline):
+            await hub.set_props(did, {(2, 1): True})
+        assert hub.device(did).online is False
+        assert avail[-1][:2] == (did, False)
+
+        # Restore online, then 1st TransportError keeps online; 2nd marks offline.
+        bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, True, TransportKind.CLOUD_HTTP))
+        assert hub.device(did).online is True
+        router.exc = TransportError("timeout")
+        with pytest.raises(TransportError):
+            await hub.set_props(did, {(2, 1): False})
+        assert hub.device(did).online is True
+        with pytest.raises(TransportError):
+            await hub.set_props(did, {(2, 1): False})
+        assert hub.device(did).online is False
+
+        # Live PROP push clears failure count and online=True restores device.
+        bus.publish(
+            topics.PROP,
+            PropValue(PropKey(did, 2, 1), True, code=0, source=TransportKind.ESPHOME_MESH),
+        )
+        assert did not in hub._write_fail_count
+        bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, True, TransportKind.CLOUD_HTTP))
+        assert hub.device(did).online is True
+    finally:
+        hub.stop()
