@@ -268,7 +268,7 @@ class CloudHttpTransport(Transport):
     def devices(self) -> dict[str, DeviceInfo]:
         return dict(self._devices)
 
-    def _sync_avail_from_results(self, results: list[PropValue]) -> None:
+    def _sync_avail_from_results(self, results: list[PropValue], *, allow_online: bool = False) -> None:
         by_did: dict[str, list[int]] = {}
         for pv in results:
             did = pv.key.did
@@ -286,7 +286,7 @@ class CloudHttpTransport(Transport):
                         topics.AVAILABILITY,
                         topics.AvailEvent(did, False, self.kind, origin=self),
                     )
-            elif any(c == 0 for c in codes) and dev.online is False:
+            elif allow_online and any(c == 0 for c in codes) and dev.online is False:
                 dev.online = True
                 self.bus.publish(
                     topics.AVAILABILITY,
@@ -306,7 +306,7 @@ class CloudHttpTransport(Transport):
         res = await self._timed(
             lambda: self.api.prop_get(keys, self.kind), f"read of {len(keys)} props"
         )
-        self._sync_avail_from_results(res)
+        self._sync_avail_from_results(res, allow_online=False)
         return res
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
@@ -317,7 +317,7 @@ class CloudHttpTransport(Transport):
         res = await self._timed(
             lambda: self.api.prop_set(values, self.kind), f"write of {len(values)} props"
         )
-        self._sync_avail_from_results(res)
+        self._sync_avail_from_results(res, allow_online=True)
         return res
 
     async def call_action(self, call: ActionCall) -> dict[str, Any]:

@@ -160,8 +160,14 @@ async def test_cloud_http_hub_offline_codes_and_recovery() -> None:
         assert tr.devices["1089505014"].online is False
         assert hub.device("1089505014").online is False
 
+        # Cached cloud get_props returning code=0 must NOT flip an offline device back online.
         api.code = 0
         await tr.get_props([PropKey("1089505014", 2, 1)])
+        assert tr.devices["1089505014"].online is False
+        assert hub.device("1089505014").online is False
+
+        # Active write ACK (set_props code=0) DOES restore online.
+        await tr.set_props([PropValue(PropKey("1089505014", 2, 1), True)])
         assert tr.devices["1089505014"].online is True
         assert hub.device("1089505014").online is True
         await tr.stop()
@@ -760,6 +766,52 @@ async def test_gateway_cached_get_props_does_not_confirm_online() -> None:
         res = await tr.get_props([PropKey(did, 2, 1)])
         assert len(res) == 1 and res[0].code == 0 and res[0].value == 27.5
         assert tr.is_device_confirmed_online(did) is False
+        assert hub.device(did).online is False
+    finally:
+        hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_write_timeout_revokes_confirmed_online_so_cloud_offline_takes_effect() -> None:
+    from unihome.transports.central_mips.transport import CentralMipsConfig, CentralMipsTransport
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    try:
+        did = "1089505014"
+        cloud_origin = object()
+        tr = CentralMipsTransport(bus, CentralMipsConfig())
+        tr.state = "connected"
+        from types import SimpleNamespace
+
+        tr._mqtt = SimpleNamespace(connected=True)  # type: ignore[assignment]
+        tr._devices = {did: DeviceInfo(did=did, model="giot.plug.v6shsm", name="Plug", online=True)}
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.CENTRAL_MIPS,
+                [tr._devices[did]],
+                origin=tr,
+            ),
+        )
+        tr._mark_confirmed_online(did)
+        assert tr.is_device_confirmed_online(did) is True
+        assert hub.device(did).online is True
+
+        async def _timeout_req(*_a: Any, **_kw: Any) -> Any:
+            raise TransportError("timed out")
+
+        tr._request = _timeout_req  # type: ignore[method-assign]
+        with pytest.raises(TransportError):
+            await tr.set_props([PropValue(PropKey(did, 2, 1), True)])
+        assert tr.is_device_confirmed_online(did) is False
+
+        bus.publish(
+            topics.AVAILABILITY,
+            topics.AvailEvent(did, False, TransportKind.CLOUD_HTTP, origin=cloud_origin),
+        )
         assert hub.device(did).online is False
     finally:
         hub.stop()

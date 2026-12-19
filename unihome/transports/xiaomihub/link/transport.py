@@ -36,7 +36,13 @@ from unihome.transports._common import (
     normalize_excluded,
     parse_devices_bus_payload,
 )
-from unihome.transports.base import AmbiguousTransportError, NotSupported, Transport, TransportError
+from unihome.transports.base import (
+    DEVICE_OFFLINE_CODES,
+    AmbiguousTransportError,
+    NotSupported,
+    Transport,
+    TransportError,
+)
 
 from .. import protocol as P
 from ..config import XhubConfig
@@ -954,6 +960,11 @@ class LinkedXiaomiHubTransport(Transport):
             if sent_codes and all(c in (-4003, -4004) for c in sent_codes):
                 raise NotSupported("xiaomihub: device not writable")
             if sent_codes and all(c < 0 for c in sent_codes):
+                all_offline_codes = all(c in DEVICE_OFFLINE_CODES for c in sent_codes)
+                for did in {vals[i].key.did for i in idx}:
+                    self._confirmed_online_dids.pop(did, None)
+                    if all_offline_codes and not self._is_excluded(did):
+                        self._publish_avail(did, False)
                 raise TransportError(f"xiaomihub: write failed ({sent_codes[0]})")
         return [o for o in out if o is not None]
 

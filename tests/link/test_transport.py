@@ -576,14 +576,23 @@ async def test_cloud_http_syncs_avail_from_offline_codes_and_recovery():
         async def prop_get(self, keys, source):
             return [PropValue(k, None if self.code else True, self.code, source=source) for k in keys]
 
+        async def prop_set(self, values, source):
+            return [PropValue(v.key, v.value, self.code, source=source) for v in values]
+
     api = _Api()
     tr = CloudHttpTransport(bus, api, list_on_start=False, initial_devices=await api.device_list(), refresh_interval_s=0)
     await tr.get_props([PropKey("1089505014", 2, 1)])
     assert tr.devices["1089505014"].online is False
     assert events[-1] == ("1089505014", False, TransportKind.CLOUD_HTTP)
 
+    # Cached cloud get_props returning code=0 must NOT flip an offline device back online.
     api.code = 0
     await tr.get_props([PropKey("1089505014", 2, 1)])
+    assert tr.devices["1089505014"].online is False
+    assert len(events) == 1
+
+    # Active write ACK (set_props code=0) DOES prove reachability and restores online.
+    await tr.set_props([PropValue(PropKey("1089505014", 2, 1), True)])
     assert tr.devices["1089505014"].online is True
     assert events[-1] == ("1089505014", True, TransportKind.CLOUD_HTTP)
     await tr.stop()

@@ -1447,6 +1447,15 @@ class CentralMipsTransport(Transport):
         if out and all(o.code in (-4003, -4004) for o in out):
             raise NotSupported("central_mips: device not bound to hub")
         if out and all(o.code in (CODE_TIMEOUT, P.CODE_HUB_TIMEOUT, -704042011, -704083036) for o in out):
+            all_offline_codes = all(o.code in (-704042011, -704083036) for o in out)
+            for did in {o.key.did for o in out}:
+                self._confirmed_online_dids.pop(did, None)
+                if all_offline_codes:
+                    dev = self._devices.get(did)
+                    if dev is not None:
+                        dev.online = False
+                    if did not in self._excluded:
+                        self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, False, self.kind, origin=self))
             if errs:
                 ambig = next((e for e in errs if isinstance(e, AmbiguousTransportError)), None)
                 cause = ambig or errs[0]
