@@ -1373,13 +1373,16 @@ def discover_local_video_candidates(
     gw_room_hints: dict[str, tuple[str, str]] = {}
     if hass is not None:
         with contextlib.suppress(Exception):
-            from homeassistant.helpers import area_registry as ar, device_registry as dr
+            from homeassistant.helpers import area_registry as ar
 
             areg = ar.async_get(hass)
             for aid, aobj in (getattr(areg, "areas", None) or {}).items():
                 aname = str(getattr(aobj, "name", "") or "").strip()
                 if aname:
                     area_names[str(aid)] = aname
+        with contextlib.suppress(Exception):
+            from homeassistant.helpers import device_registry as dr
+
             dreg = dr.async_get(hass)
             for dev in iter_device_entries(dreg):
                 eids = getattr(dev, "config_entries", ()) or ()

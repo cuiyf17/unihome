@@ -92,25 +92,25 @@ class _NativeWsAdapter:
             self._q.append(SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=reason))
             self._ev.set()
 
-    async def send_str(self, data: str) -> None:
+    def _send(self, kind: str, payload: bytes) -> None:
         if self._closed or self._hub is None or self._cid is None:
             raise ConnectionError("Home Connect WebSocket closed")
-        self._hub.send_ws(self._cid, "text", data.encode("utf-8"))
+        try:
+            self._hub.send_ws(self._cid, kind, payload)
+        except RuntimeError as exc:
+            raise ConnectionResetError(f"Home Connect WebSocket send failed: {exc}") from exc
+
+    async def send_str(self, data: str) -> None:
+        self._send("text", data.encode("utf-8"))
 
     async def send_bytes(self, data: bytes) -> None:
-        if self._closed or self._hub is None or self._cid is None:
-            raise ConnectionError("Home Connect WebSocket closed")
-        self._hub.send_ws(self._cid, "binary", data)
+        self._send("binary", data)
 
     async def ping(self, message: bytes = b"") -> None:
-        if self._closed or self._hub is None or self._cid is None:
-            raise ConnectionError("Home Connect WebSocket closed")
-        self._hub.send_ws(self._cid, "ping", message)
+        self._send("ping", message)
 
     async def pong(self, message: bytes = b"") -> None:
-        if self._closed or self._hub is None or self._cid is None:
-            raise ConnectionError("Home Connect WebSocket closed")
-        self._hub.send_ws(self._cid, "pong", message)
+        self._send("pong", message)
 
     async def receive(self, timeout: float | None = None) -> SimpleNamespace:
         async def _next() -> SimpleNamespace:

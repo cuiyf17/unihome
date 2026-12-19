@@ -175,15 +175,31 @@ async def test_lazy_runtime_and_escape_hatches(monkeypatch: pytest.MonkeyPatch) 
         assert sb.is_runtime_running() is False
 
         # Opening a loopback TCP listener lazily starts Tokio runtime
-        srv = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        accepted = asyncio.Event()
+        writers: list[asyncio.StreamWriter] = []
+
+        async def _accept_and_close(_r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            writers.append(w)
+            accepted.set()
+            w.close()
+            with contextlib.suppress(Exception):
+                await w.wait_closed()
+
+        srv = await asyncio.start_server(_accept_and_close, "127.0.0.1", 0)
         port = srv.sockets[0].getsockname()[1]
         try:
             cid = await hub.open_tcp("127.0.0.1", port, on_data=lambda b: None, on_closed=lambda r: None)
             assert sb.is_runtime_running() is True
             hub.close_tcp(cid)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(accepted.wait(), timeout=1.0)
         finally:
+            for w in writers:
+                w.close()
             srv.close()
-            await srv.wait_closed()
+            if hasattr(srv, "close_clients"):
+                srv.close_clients()
+            await asyncio.wait_for(srv.wait_closed(), timeout=5.0)
     finally:
         await io_hub_mod.async_close_io_hub(switchboard=sb)
         sb.shutdown()
@@ -686,7 +702,6 @@ async def test_native_mqtt_repeated_open_close_leaks_zero_fds() -> None:
     assert not closed_leak, f"FD leak after async_close_io_hub(): {sorted(closed_leak)}"
 
 
-
 @pytest.mark.asyncio
 async def test_io_hub_priority_queue_ctrl_before_ble_storm() -> None:
     hub = io_hub_mod.get_io_hub()
@@ -930,6 +945,10 @@ async def test_homeconnect_plain_ws_native_and_ping() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(ssl.SSLContext, "set_psk_server_callback"),
+    reason="SSLContext.set_psk_server_callback requires Python 3.13+",
+)
 async def test_homeconnect_tls_psk_loopback_ciphers_fallback_and_wrong_psk() -> None:
     from aiohttp import web
 
@@ -1250,4 +1269,190 @@ async def test_native_mqtt_repeated_open_close_leaks_zero_fds() -> None:
             break
         await asyncio.sleep(0.02)
     assert not closed_leak, f"FD leak after async_close_io_hub(): {sorted(closed_leak)}"
+
+
+# ---------------------------------------------------------------------------
+# Round 5 regression tests: R5-01, R5-02, R5-09, R5-10/11
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r5_01_release_switchboard_keeps_active_sessions_and_close_notifies_all() -> None:
+    sb = get_native_core().OmniSwitchboard(1500)
+    io_hub_mod.bind_switchboard(sb)
+    closed_events: list[tuple[str, str]] = []
+
+    async def tcp_srv_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while await reader.read(1024):
+                pass
+        finally:
+            writer.close()
+
+    async def mqtt_srv_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            hdr, _ = await _read_mqtt_pkt(reader)
+            assert hdr & 0xF0 == CONNECT
+            writer.write(packet(CONNACK, b"\x00\x00"))
+            await writer.drain()
+            while True:
+                pkt = await _read_mqtt_pkt(reader)
+                if pkt[0] & 0xF0 == DISCONNECT:
+                    break
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    class _UdpEcho(asyncio.DatagramProtocol):
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.tr = transport
+
+        def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+            self.tr.sendto(data, addr)
+
+    loop = asyncio.get_running_loop()
+    tcp_srv = await asyncio.start_server(tcp_srv_handler, "127.0.0.1", 0)
+    mqtt_srv = await asyncio.start_server(mqtt_srv_handler, "127.0.0.1", 0)
+    udp_tr, _ = await loop.create_datagram_endpoint(_UdpEcho, local_addr=("127.0.0.1", 0))
+    tcp_port = tcp_srv.sockets[0].getsockname()[1]
+    mqtt_port = mqtt_srv.sockets[0].getsockname()[1]
+    udp_port = udp_tr.get_extra_info("sockname")[1]
+
+    zh_udp = ZhongHongUdpClient(
+        ZhongHongConfig(host="127.0.0.1", port=udp_port, poll_interval=5.0),
+        on_frame=lambda _f: None,
+    )
+    zh_udp._native_done_fut = loop.create_future()
+    mqtt_sess = MqttSession("r5-01-mqtt", version=4, keepalive=0)
+    try:
+        hub = io_hub_mod.get_io_hub()
+        assert hub is not None
+        assert hub._switchboard is sb
+
+        await hub.open_tcp(
+            "127.0.0.1",
+            tcp_port,
+            on_data=lambda _b: None,
+            on_closed=lambda r: closed_events.append(("tcp", r)),
+        )
+        udp_sid = hub.open_udp(
+            "127.0.0.1",
+            udp_port,
+            on_datagram=lambda _b: None,
+            on_closed=zh_udp._on_native_closed,
+        )
+        zh_udp._native_hub = hub
+        zh_udp._native_sock_id = udp_sid
+        await mqtt_sess.open("127.0.0.1", mqtt_port, timeout=2.0)
+        assert mqtt_sess._native_cid is not None
+
+        # Releasing the switchboard while sessions are active transfers ownership and keeps hub alive.
+        should_shutdown = await io_hub_mod.async_release_switchboard(sb)
+        assert should_shutdown is False
+        assert io_hub_mod._singleton is hub
+        assert hub._owned_switchboard is sb
+        assert not hub._closed
+        assert closed_events == []
+        assert not zh_udp._native_done_fut.done()
+        assert mqtt_sess.connected
+
+        # Closing the hub explicitly notifies all active sessions and resolves _native_done_fut.
+        await io_hub_mod.async_close_io_hub()
+        assert ("tcp", "io_hub closed") in closed_events
+        assert zh_udp._native_done_fut.done()
+        assert isinstance(zh_udp._native_done_fut.exception(), ConnectionResetError)
+        assert not mqtt_sess.connected
+    finally:
+        await mqtt_sess.close(send_disconnect=False)
+        await io_hub_mod.async_close_io_hub(switchboard=sb)
+        tcp_srv.close()
+        mqtt_srv.close()
+        udp_tr.close()
+        if hasattr(tcp_srv, "close_clients"):
+            tcp_srv.close_clients()
+        if hasattr(mqtt_srv, "close_clients"):
+            mqtt_srv.close_clients()
+        await asyncio.wait_for(tcp_srv.wait_closed(), timeout=5.0)
+        await asyncio.wait_for(mqtt_srv.wait_closed(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_r5_02_pinned_mtls_tls13_cert_refusal_reports_auth_true() -> None:
+    srv_cert, srv_key, srv_pin = _make_self_signed_pem("hub.local")
+    cli_cert, cli_key, _ = _make_self_signed_pem("untrusted-client.local")
+    srv_ctx = _ctx_from_pem(srv_cert, srv_key, is_server=True, verify_client=True)
+    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    cli_ctx = _ctx_from_pem(cli_cert, cli_key, is_server=False)
+
+    async def refuse_after_tls(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(reader.read(64), timeout=0.5)
+        writer.close()
+
+    srv = await asyncio.start_server(refuse_after_tls, "127.0.0.1", 0, ssl=srv_ctx)
+    port = srv.sockets[0].getsockname()[1]
+    try:
+        client = mips_mqtt_mod.MqttClient("r5-02-refused")
+        with pytest.raises(mips_mqtt_mod.MqttError) as exc_info:
+            await client.connect(
+                "127.0.0.1",
+                port,
+                ssl_ctx=cli_ctx,
+                expected_peer_sha256={srv_pin},
+                native_tls="pinned_mtls",
+                native_cert_pem=cli_cert,
+                native_key_pem=cli_key,
+            )
+        assert exc_info.value.auth is True
+        assert client._s.peer_cert_der is not None
+
+        # Also verify _native_close_exc maps eof/reset consistently with _on_native_closed
+        assert isinstance(mqtt_mod._native_close_exc("eof"), asyncio.IncompleteReadError)
+        assert isinstance(mqtt_mod._native_close_exc("Connection reset by peer"), ConnectionResetError)
+    finally:
+        srv.close()
+        if hasattr(srv, "close_clients"):
+            srv.close_clients()
+        await asyncio.wait_for(srv.wait_closed(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_r5_09_and_r5_10_11_ws_pong_none_and_runtime_error_mapping() -> None:
+    from unihome.platforms.homeconnect.client import _NativeWsAdapter
+    from unihome.platforms.zhonghong.client import _NativeTcpReader, _NativeTcpWriter
+
+    hub = io_hub_mod.get_io_hub()
+    assert hub is not None
+    try:
+        pongs: list[float] = []
+        hub._wss[42] = io_hub_mod._WsEntry(
+            conn_fut=None,
+            on_msg=lambda _b, _d: None,
+            on_pong=pongs.append,
+            on_closed=lambda _r: None,
+            connected=True,
+        )
+        hub._dispatch_event(("ws_pong", 42, None))
+        assert pongs == [0.0]
+        hub._wss.pop(42, None)
+
+        reader = _NativeTcpReader()
+        writer = _NativeTcpWriter(reader)
+        writer.attach(hub, 999999)
+        with pytest.raises(ConnectionResetError):
+            writer.write(b"\x01\x02")
+
+        ws = _NativeWsAdapter()
+        ws.attach(hub, 999999)
+        with pytest.raises(ConnectionResetError):
+            await ws.send_str("hi")
+        with pytest.raises(ConnectionResetError):
+            await ws.send_bytes(b"hi")
+        with pytest.raises(ConnectionResetError):
+            await ws.ping(b"p")
+        with pytest.raises(ConnectionResetError):
+            await ws.pong(b"p")
+    finally:
+        await io_hub_mod.async_close_io_hub()
 

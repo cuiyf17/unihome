@@ -131,6 +131,8 @@ class AsyncIoHub:
         if hub_cls is None:
             raise RuntimeError("unihome_core.SmartCoreIoHub is unavailable")
         self._loop = loop
+        self._switchboard: Any = switchboard
+        self._owned_switchboard: Any = None
         self._native = hub_cls(switchboard, 1500, 15)
         self._wakeup_fd: int | None = self._native.wakeup_fd()
         self._closed = False
@@ -149,6 +151,17 @@ class AsyncIoHub:
             self.set_allow_discovery_ads(True)
         if self._wakeup_fd is not None and self._wakeup_fd >= 0:
             loop.add_reader(self._wakeup_fd, self._on_wakeup)
+
+    def has_active_sessions(self) -> bool:
+        """Return True while any native transport or tap session is registered on this hub."""
+        return bool(
+            self._conns
+            or self._taps
+            or self._mqtts
+            or self._tcps
+            or self._udps
+            or self._wss
+        )
 
     def _alloc_id(self) -> int:
         ident = self._next_id
@@ -336,7 +349,7 @@ class AsyncIoHub:
             cid = int(ev[1])
             w_entry = self._wss.get(cid)
             if w_entry is not None and w_entry.on_pong is not None:
-                w_entry.on_pong(float(ev[2]))
+                w_entry.on_pong(float(ev[2]) if ev[2] is not None else 0.0)
             return
 
         if kind == "ws_closed":
@@ -905,11 +918,14 @@ class AsyncIoHub:
             with contextlib.suppress(Exception):
                 self._loop.remove_reader(self._wakeup_fd)
         self._wakeup_fd = None
+        callbacks: list[Callable[[str], Any]] = []
         for entry in list(self._conns.values()):
             fut = entry.conn_fut
             entry.conn_fut = None
             if fut is not None and not fut.done():
                 fut.set_exception(OSError("io_hub closed"))
+            else:
+                callbacks.append(entry.on_disconnected)
         for pending_entry in (
             *self._mqtts.values(),
             *self._tcps.values(),
@@ -919,6 +935,10 @@ class AsyncIoHub:
             pending_entry.conn_fut = None
             if fut is not None and not fut.done():
                 fut.set_exception(OSError("io_hub closed"))
+            else:
+                callbacks.append(pending_entry.on_closed)
+        for passive_entry in (*self._taps.values(), *self._udps.values()):
+            callbacks.append(passive_entry.on_closed)
         self._conns.clear()
         self._taps.clear()
         self._mqtts.clear()
@@ -929,9 +949,18 @@ class AsyncIoHub:
         self._last_tracked_macs = None
         self._last_allow_untracked = None
         self._last_allow_discovery_ads = None
+        for cb in callbacks:
+            try:
+                cb("io_hub closed")
+            except Exception:
+                _LOG.debug("io_hub close callback failed", exc_info=True)
         if shutdown_native:
             with contextlib.suppress(Exception):
                 self._native.shutdown()
+            owned_sb, self._owned_switchboard = self._owned_switchboard, None
+            if owned_sb is not None:
+                with contextlib.suppress(Exception):
+                    owned_sb.shutdown()
 
 
 _bound_switchboard: Any = None
@@ -986,10 +1015,11 @@ def get_io_hub() -> AsyncIoHub | None:
     return _singleton
 
 
-async def async_close_io_hub(*, switchboard: Any = None) -> None:
+async def async_close_io_hub(*, switchboard: Any = None, reset_discovery_ads: bool = True) -> None:
     """Shut down and discard the singleton ``AsyncIoHub`` cleanly."""
     global _singleton, _allow_discovery_ads
-    _allow_discovery_ads = False
+    if reset_discovery_ads:
+        _allow_discovery_ads = False
     if switchboard is not None:
         unbind_switchboard(switchboard)
     hub, _singleton = _singleton, None
@@ -998,3 +1028,25 @@ async def async_close_io_hub(*, switchboard: Any = None) -> None:
     # Remove wakeup reader on the event loop thread before shutting down Rust threads.
     hub.close(shutdown_native=False)
     await asyncio.to_thread(hub._native.shutdown)
+    owned_sb, hub._owned_switchboard = hub._owned_switchboard, None
+    if owned_sb is not None:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(owned_sb.shutdown)
+
+
+async def async_release_switchboard(switchboard: Any) -> bool:
+    """Release *switchboard* from the singleton ``AsyncIoHub``.
+
+    If active native transport sessions still share the switchboard's Tokio runtime,
+    ownership transfers to the hub so transports keep running until ``async_close_io_hub()``.
+    Returns True if the caller may shut down *switchboard* immediately.
+    """
+    unbind_switchboard(switchboard)
+    hub = _singleton
+    if hub is not None and not hub._closed and hub._switchboard is switchboard:
+        if hub.has_active_sessions():
+            hub._owned_switchboard = switchboard
+            return False
+        await async_close_io_hub(switchboard=switchboard, reset_discovery_ads=False)
+        return True
+    return True

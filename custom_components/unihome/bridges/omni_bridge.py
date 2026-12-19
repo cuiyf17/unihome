@@ -1559,12 +1559,14 @@ class SmartCoreOmniManager:
         self._last_pushed.clear()
         self._tracked_eids = None
         if sb is not None:
+            should_shutdown = True
             with suppress(Exception):
-                from unihome.net.io_hub import async_close_io_hub
+                from unihome.net.io_hub import async_release_switchboard
 
-                await async_close_io_hub(switchboard=sb)
-            with suppress(Exception):
-                await run_blocking(self.hass, sb.shutdown)
+                should_shutdown = await async_release_switchboard(sb)
+            if should_shutdown:
+                with suppress(Exception):
+                    await run_blocking(self.hass, sb.shutdown)
 
     @staticmethod
     def _module_status(mod: Any, *, include_qr: bool) -> dict[str, Any]:

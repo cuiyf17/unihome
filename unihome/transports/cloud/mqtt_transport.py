@@ -420,6 +420,18 @@ class CloudMqttTransport(Transport):
                 restore_res.keys(),
                 list(restore_res.values()),
             )
+            subs = getattr(self.client, "_subs", None)
+            if isinstance(subs, dict):
+                ref_dids = ref_map if isinstance(ref_map, dict) else {}
+                delta_dids = [
+                    did
+                    for did in sorted(self._known_dids - self._excluded)
+                    if did not in self._watched
+                    and did not in ref_dids
+                    and any(t in subs and t not in restore_res for t in device_topics(did))
+                ]
+                if delta_dids:
+                    self._schedule_watch(delta_dids)
         else:
             subs = getattr(self.client, "_subs", None)
             if isinstance(subs, dict):
@@ -497,6 +509,11 @@ class CloudMqttTransport(Transport):
         if getattr(self.client, "connected", False):
             self._sync_native_prop_diff()
         if not dids:
+            return
+        self._schedule_watch(dids)
+
+    def _schedule_watch(self, dids: list[str]) -> None:
+        if not dids or self._stopped:
             return
         try:
             loop = asyncio.get_running_loop()

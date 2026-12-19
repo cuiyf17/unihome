@@ -526,6 +526,21 @@ def _cleanup_transport_fds(writer: asyncio.StreamWriter | None) -> None:
         pass
 
 
+def _native_close_exc(reason: str, *, default_cls: type[OSError] = OSError) -> BaseException:
+    low = str(reason or "").lower()
+    if "ping timeout" in low or "keepalive timeout" in low:
+        return MqttError(reason)
+    if "tls_pin_mismatch:" in low or "tls:" in low or "tcp:" in low:
+        return OSError(reason)
+    if "eof" in low or "closed" in low:
+        return asyncio.IncompleteReadError(b"", 1)
+    if "reset" in low:
+        return ConnectionResetError(reason)
+    if "broken pipe" in low:
+        return BrokenPipeError(reason)
+    return default_cls(reason)
+
+
 class MqttSession:
     """One MQTT link.
 
@@ -733,10 +748,13 @@ class MqttSession:
                 )
                 return
             except BaseException as exc:
+                saved_peer_der = self.peer_cert_der
                 await self._teardown()
                 self.peer_cert = None
                 self.peer_cert_der = None
                 if isinstance(exc, (asyncio.CancelledError, ConnectRefused, MqttError)):
+                    if saved_peer_der is not None and isinstance(exc, (ConnectRefused, MqttError)):
+                        self.peer_cert_der = saved_peer_der
                     raise
                 low = str(exc).lower()
                 if native_mode == "pinned_mtls" and "tls_pin_mismatch:" in low:
@@ -750,6 +768,11 @@ class MqttSession:
                 elif native_mode in ("system", "pinned_mtls"):
                     can_fallback = isinstance(exc, OSError) and "tls:" in low and not is_tcp_fail
                 if not can_fallback:
+                    if saved_peer_der is not None and isinstance(
+                        exc,
+                        (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError),
+                    ):
+                        self.peer_cert_der = saved_peer_der
                     raise
                 _LOG.debug(
                     "native mqtt %s:%d (%s) fallback to OpenSSL: %s",
@@ -907,7 +930,7 @@ class MqttSession:
                 self._native_early_closed_reason = reason
                 fut = self._native_conn_fut
                 if fut is not None and not fut.done():
-                    fut.set_exception(OSError(reason))
+                    fut.set_exception(_native_close_exc(reason))
                 return
             self._on_native_closed(reason)
 
@@ -936,9 +959,9 @@ class MqttSession:
         self._native_hub = hub
         self._native_cid = cid
         self._native_keepalive_active = use_keepalive
-        if self._native_early_closed_reason is not None:
-            raise OSError(self._native_early_closed_reason)
         self.peer_cert_der = bytes(peer_der) if peer_der else None
+        if self._native_early_closed_reason is not None:
+            raise _native_close_exc(self._native_early_closed_reason)
 
         conn_pkt = build_connect(
             self.client_id,
@@ -1363,16 +1386,7 @@ class MqttSession:
     def _on_native_closed(self, reason: str) -> None:
         if self._closed:
             return
-        low = str(reason or "").lower()
-        if "ping timeout" in low or "keepalive timeout" in low:
-            exc: BaseException = MqttError(reason)
-        elif "eof" in low or "closed" in low:
-            exc = asyncio.IncompleteReadError(b"", 1)
-        elif "reset" in low:
-            exc = ConnectionResetError(reason)
-        else:
-            exc = ConnectionError(reason)
-        self._lost(exc)
+        self._lost(_native_close_exc(reason, default_cls=ConnectionError))
 
     def _start_native_awaitable(self, aw: Awaitable[Any], *, ack_msg: Publish | None) -> None:
         async def _runner() -> None:
@@ -1923,19 +1937,23 @@ class MqttClient:
         """Restore subscriptions, then resend unacknowledged QoS 1 publishes with DUP."""
         self.last_restore_results = None
         if self._subs:
-            sent = dict(self._subs)
-            codes = await self.subscribe_many(sent)
-            if isinstance(codes, (list, tuple)):
-                self.last_restore_results = {
-                    t: (
-                        codes[idx]
-                        if idx < len(codes) and isinstance(codes[idx], int)
-                        else 0x80
-                    )
-                    for idx, t in enumerate(sent)
-                }
-            else:
-                self.last_restore_results = dict.fromkeys(sent, 0x80)
+            restored: dict[str, int] = {}
+            for _ in range(16):
+                sent = {t: q for t, q in self._subs.items() if t not in restored}
+                if not sent:
+                    break
+                codes = await self.subscribe_many(sent)
+                if isinstance(codes, (list, tuple)):
+                    for idx, t in enumerate(sent):
+                        restored[t] = (
+                            codes[idx]
+                            if idx < len(codes) and isinstance(codes[idx], int)
+                            else 0x80
+                        )
+                else:
+                    for t in sent:
+                        restored[t] = 0x80
+            self.last_restore_results = restored
         for pid, (topic, data, retain) in sorted(self._inflight.items()):
             await self.send(build_publish(topic, data, 1, pid, retain, dup=True, version=self.version))
 

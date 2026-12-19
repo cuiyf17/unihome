@@ -77,3 +77,46 @@ async def test_backoff_stays_bounded(cloud):
     from unihome.transports.cloud.mqtt_client import MqttClient
 
     assert MqttClient("h", 1, client_id="x").backoff_max <= 60.0
+
+
+async def test_r5_12_concurrent_watch_during_after_connect_is_not_dropped(cloud):
+    from unihome.transports.cloud.mqtt_transport import device_topics
+
+    oauth = await logged_in(cloud)
+    t = CloudMqttTransport(
+        EventBus(),
+        oauth,
+        endpoints=cloud.endpoints(),
+        initial_dids=["1001"],
+        client_uuid="abc",
+        backoff_min=0.02,
+        backoff_max=0.05,
+    )
+    t.client._connected.clear()
+    await t.watch(["1001"])
+    assert set(t.client._subs) == set(device_topics("1001"))
+
+    sub_started = asyncio.Event()
+    sub_release = asyncio.Event()
+    broker_subs: list[str] = []
+
+    async def fake_sub_many(topics_map):
+        names = list(topics_map.keys())
+        broker_subs.extend(names)
+        if not sub_started.is_set():
+            sub_started.set()
+            await sub_release.wait()
+        return [1] * len(names)
+
+    t.client.subscribe_many = fake_sub_many  # type: ignore[method-assign]
+    restore_task = asyncio.create_task(t.client._after_connect())
+    await sub_started.wait()
+    await t.watch(["1002"])
+    sub_release.set()
+    await restore_task
+    t._on_connect()
+
+    expected_topics = set(device_topics("1001")) | set(device_topics("1002"))
+    assert t._watched == {"1001", "1002"}
+    assert set(broker_subs) >= expected_topics
+    assert set(t.client._subs) == expected_topics

@@ -966,6 +966,7 @@ def test_disable_source_preserves_ha_registries(monkeypatch):
     )
     dev_entry = SimpleNamespace(
         id="dev_1",
+        config_entries={"e1"},
         identifiers={("unihome", "video_rtsp_cam1")},
         name="Cam 1",
         area_id="living",
@@ -987,6 +988,18 @@ def test_disable_source_preserves_ha_registries(monkeypatch):
     monkeypatch.setattr(ha_er, "async_get", lambda _h: fake_ereg)
     monkeypatch.setattr(ha_dr, "async_get", lambda _h: fake_dreg)
     monkeypatch.setattr(ha_ar, "async_get", lambda _h: fake_areg)
+    monkeypatch.setattr(
+        ha_er,
+        "async_entries_for_config_entry",
+        lambda reg, eid: [e for e in reg.entities.values() if getattr(e, "config_entry_id", None) == eid],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ha_dr,
+        "async_entries_for_config_entry",
+        lambda reg, eid: [d for d in reg.devices.values() if eid in (getattr(d, "config_entries", ()) or ())],
+        raising=False,
+    )
 
     opts: dict[str, Any] = {
         "video": {

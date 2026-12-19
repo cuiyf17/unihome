@@ -92,7 +92,10 @@ class _NativeTcpWriter:
     def write(self, data: bytes) -> None:
         if self._closing or self._hub is None or self._cid is None:
             raise ConnectionError("zhonghong gateway not connected")
-        self._hub.send_tcp(self._cid, data)
+        try:
+            self._hub.send_tcp(self._cid, data)
+        except RuntimeError as exc:
+            raise ConnectionResetError(f"zhonghong TCP send failed: {exc}") from exc
 
     async def drain(self) -> None:
         if self._closing or self._hub is None or self._cid is None:
@@ -992,7 +995,29 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         self._awaiting_uid = False
         if opened_native and self._native_done_fut is not None:
             self._sync_native_udp_poll()
-            await self._native_done_fut
+            fut = self._native_done_fut
+            poll_guard = max(0.5, min(5.0, float(cfg.poll_interval)))
+            try:
+                while not fut.done():
+                    if self._udp_error is not None:
+                        raise self._udp_error
+                    if (
+                        self._stopped
+                        or self._native_hub is None
+                        or getattr(self._native_hub, "_closed", False)
+                        or self._native_sock_id is None
+                    ):
+                        if self._stopped:
+                            return
+                        raise ConnectionResetError("io_hub closed")
+                    try:
+                        await asyncio.wait_for(asyncio.shield(fut), timeout=poll_guard)
+                    except TimeoutError:
+                        continue
+                await fut
+            finally:
+                if self._native_done_fut is fut:
+                    _cleanup_future(fut)
             return
         await self._poll_loop()
 

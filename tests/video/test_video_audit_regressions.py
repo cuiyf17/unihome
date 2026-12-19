@@ -738,6 +738,12 @@ def test_discover_local_video_candidates_handles_three_tuple_identifiers_and_con
         ),
     ]
     monkeypatch.setattr(dr, "async_get", lambda _hass: SimpleNamespace(devices={"hk_bridge_1": devices[0], "onvif_cam_1": devices[1]}))
+    from homeassistant.helpers import area_registry as ar
+
+    def _boom_ar(_hass: Any) -> Any:
+        raise TypeError("area_registry unavailable")
+
+    monkeypatch.setattr(ar, "async_get", _boom_ar)
     hass = SimpleNamespace(
         data={},
         config_entries=SimpleNamespace(async_entries=lambda: entries),
