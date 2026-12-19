@@ -709,3 +709,57 @@ def test_central_mips_stale_devlist_does_not_override_cloud_offline() -> None:
         assert hub.device(did).online is False
     finally:
         hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_gateway_cached_get_props_does_not_confirm_online() -> None:
+    from unihome.transports.xiaomihub.link.transport import LinkedXiaomiHubTransport
+
+    class _FakeLinkClient:
+        is_open = True
+
+        async def request(self, _ftype: int, _payload: Any, _timeout: float) -> Any:
+            return [[27.5, 0]]
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    try:
+        did = "blt.3.1fl56tf4sk800"
+        cloud_origin = object()
+        tr = LinkedXiaomiHubTransport(bus)
+        tr._active = "link"
+        tr._client = _FakeLinkClient()  # type: ignore[assignment]
+        tr._devs = {
+            did: DeviceInfo(did=did, model="miaomiaoce.sensor_ht.t2", name="TH", online=True)
+        }
+        tr._ref_by_did = {did: 1}
+        tr._did_by_ref = {1: did}
+
+        # Cloud reports device offline; stale xiaomihub snapshot says online=True.
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.CLOUD_HTTP,
+                [DeviceInfo(did=did, model="miaomiaoce.sensor_ht.t2", name="TH", online=False)],
+                origin=cloud_origin,
+            ),
+        )
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.XIAOMIHUB,
+                [DeviceInfo(did=did, model="miaomiaoce.sensor_ht.t2", name="TH", online=True)],
+                origin=tr,
+            ),
+        )
+        assert hub.device(did).online is False
+
+        # Cached get_props returning code=0 must NOT mark the device confirmed-online.
+        res = await tr.get_props([PropKey(did, 2, 1)])
+        assert len(res) == 1 and res[0].code == 0 and res[0].value == 27.5
+        assert tr.is_device_confirmed_online(did) is False
+        assert hub.device(did).online is False
+    finally:
+        hub.stop()

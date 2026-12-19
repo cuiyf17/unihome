@@ -886,8 +886,6 @@ class LinkedXiaomiHubTransport(Transport):
         for i, k in enumerate(keys):
             rec = res[i] if isinstance(res, list) and i < len(res) else None
             if isinstance(rec, list) and len(rec) >= 2 and isinstance(rec[1], int):
-                if rec[1] == 0:
-                    self._mark_confirmed_online(k.did)
                 out.append(PropValue(k, rec[0], rec[1], now, self.kind))
             else:
                 out.append(PropValue(k, None, P.ERR_NO_VALUE, source=self.kind))

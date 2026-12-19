@@ -1401,7 +1401,6 @@ class CentralMipsTransport(Transport):
             if pv.code == 0:
                 self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
                 self._invalidate_native_prop(pv.key.did, pv.key.siid, pv.key.piid)
-                self._mark_confirmed_online(pv.key.did)
         return out
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
