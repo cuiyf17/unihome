@@ -741,8 +741,8 @@ class CentralMipsTransport(Transport):
                     timeout=self.connect_timeout,
                     expected_peer_sha256=expected_pin,
                     native_tls="pinned_mtls" if use_native_pinned_mtls else None,
-                    native_cert_pem=bundle.cert_pem if use_native_pinned_mtls else None,
-                    native_key_pem=bundle.key_pem if use_native_pinned_mtls else None,
+                    native_cert_pem=bundle.cert_pem if (use_native_pinned_mtls and bundle is not None) else None,
+                    native_key_pem=bundle.key_pem if (use_native_pinned_mtls and bundle is not None) else None,
                 )
                 client = cand_client
                 connected_port = cand_port
@@ -905,8 +905,9 @@ class CentralMipsTransport(Transport):
         self._pushed_keys.clear()
         self._prop_diff.clear()
         sess = getattr(client, "_s", None)
-        if callable(getattr(sess, "clear_prop_diff", None)):
-            sess.clear_prop_diff()
+        clear_fn: Any = getattr(sess, "clear_prop_diff", None)
+        if callable(clear_fn):
+            clear_fn()
         self._deferred_devices = None
         self._last_op_rtt_ms.clear()
         self._rtt_spike_pending = False

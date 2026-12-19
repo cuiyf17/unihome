@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant, callback
 from .._util import accepts_kw as _accepts_kw, run_blocking as _run_blocking
 from .._util import update_entry_options
 from ..const import LOG_BUFFER, fast_copy
+from ..core.redact import scrub
 from ..core.settings import (
     SettingsError,
     apply_flat,
@@ -198,7 +199,7 @@ def ws_settings_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) ->
     try:
         new = apply_flat(msg.get("options"), cur_opts)
     except SettingsError as e:
-        connection.send_error(msg["id"], "invalid_settings", str(e))
+        connection.send_error(msg["id"], "invalid_settings", scrub(str(e))[:200])
         return
     new_flat = flat_options(new)
     cur_aq = cur_opts.get("aqara")
@@ -307,7 +308,7 @@ def ws_filters_preview(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
     try:
         f = flt.normalize(msg.get("filters"))
     except flt.FilterError as e:
-        connection.send_error(msg["id"], "invalid_filters", str(e))
+        connection.send_error(msg["id"], "invalid_filters", scrub(str(e))[:200])
         return
     connection.send_result(msg["id"], flt.preview(rt.hub.devices.values(), f))
 
@@ -320,7 +321,7 @@ def ws_filters_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> 
     try:
         f = flt.normalize(msg.get("filters"))
     except flt.FilterError as e:
-        connection.send_error(msg["id"], "invalid_filters", str(e))
+        connection.send_error(msg["id"], "invalid_filters", scrub(str(e))[:200])
         return
     update_entry_options(hass, rt.entry, filters=f)
     connection.send_result(
@@ -368,7 +369,7 @@ def ws_display_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> 
     try:
         body = disp.normalize_one(kind_str(desc.platform), msg.get("options"))
     except disp.DisplayError as e:
-        connection.send_error(msg["id"], "invalid_display", str(e))
+        connection.send_error(msg["id"], "invalid_display", scrub(str(e))[:200])
         return
     uid = f"{did}_{key}"
     current = disp.stored(rt.entry.options)

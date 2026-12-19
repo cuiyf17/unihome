@@ -261,8 +261,9 @@ class CloudMqttTransport(Transport):
             self._pushed_keys.clear()
             self._prop_diff.clear()
             sess = getattr(self.client, "session", None)
-            if callable(getattr(sess, "clear_prop_diff", None)):
-                sess.clear_prop_diff()
+            clear_fn: Any = getattr(sess, "clear_prop_diff", None)
+            if callable(clear_fn):
+                clear_fn()
             await self.client.stop()
             await self.client.start()
 
@@ -389,8 +390,9 @@ class CloudMqttTransport(Transport):
             if callable(inv):
                 for siid, piid in keys:
                     inv(did, siid, piid)
-        if clear_native and callable(getattr(sess, "clear_prop_diff", None)):
-            sess.clear_prop_diff()
+        clear_fn: Any = getattr(sess, "clear_prop_diff", None)
+        if clear_native and callable(clear_fn):
+            clear_fn()
 
     def _topics_to_release(self, did: str) -> list[str]:
         d_topics = device_topics(did)
@@ -454,8 +456,9 @@ class CloudMqttTransport(Transport):
         self._pushed_keys.clear()
         self._prop_diff.clear()
         sess = getattr(self.client, "session", None)
-        if callable(getattr(sess, "clear_prop_diff", None)):
-            sess.clear_prop_diff()
+        clear_fn: Any = getattr(sess, "clear_prop_diff", None)
+        if callable(clear_fn):
+            clear_fn()
         # The client reconnects on its own with a bounded backoff. Until stop() the path is
         # trying, not idle (unless paused on dead refresh token awaiting reauth).
         self.health.state = "idle" if self._stopped else ("error" if self._auth_paused else "connecting")
@@ -610,8 +613,9 @@ class CloudMqttTransport(Transport):
             counts.clear()
         self._prop_diff.clear()
         sess = getattr(self.client, "session", None)
-        if callable(getattr(sess, "clear_prop_diff", None)):
-            sess.clear_prop_diff()
+        clear_fn: Any = getattr(sess, "clear_prop_diff", None)
+        if callable(clear_fn):
+            clear_fn()
         await self.client.stop()
         self.health.connected = False
         self.health.state = "idle"
@@ -632,8 +636,9 @@ class CloudMqttTransport(Transport):
             self._refused_retry_at.pop(d, None)
         if newly_excluded:
             sess = getattr(self.client, "session", None)
-            if callable(getattr(sess, "clear_prop_diff", None)):
-                sess.clear_prop_diff()
+            clear_fn: Any = getattr(sess, "clear_prop_diff", None)
+            if callable(clear_fn):
+                clear_fn()
         async with self._watch_lock:
             topics_to_unsub: list[str] = []
             for d in self._excluded:

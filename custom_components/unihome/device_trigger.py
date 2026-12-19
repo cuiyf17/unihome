@@ -20,11 +20,12 @@ from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 
-try:  # pragma: no cover - real HA
-    from homeassistant.core import callback
-except ImportError:  # offline stubs
-    def callback(func: Any) -> Any:
-        return func
+from homeassistant.components.device_automation import DEVICE_TRIGGER_BASE_SCHEMA
+from homeassistant.components.device_automation.exceptions import (
+    InvalidDeviceAutomationConfig,
+)
+from homeassistant.core import HassJob, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import DOMAIN
 from .core.stack_adapter import kind_str
@@ -33,21 +34,6 @@ from .event import event_attributes, event_refs, event_types, resolve_event_type
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from homeassistant.core import CALLBACK_TYPE, HomeAssistant
-
-try:  # pragma: no cover - real HA
-    from homeassistant.components.device_automation import DEVICE_TRIGGER_BASE_SCHEMA
-    from homeassistant.components.device_automation.exceptions import (
-        InvalidDeviceAutomationConfig,
-    )
-except ImportError:  # offline stubs
-    DEVICE_TRIGGER_BASE_SCHEMA = vol.Schema({
-        vol.Required("platform"): "device",
-        vol.Required("domain"): DOMAIN,
-        vol.Required("device_id"): str,
-    })
-
-    class InvalidDeviceAutomationConfig(Exception):  # type: ignore[no-redef]
-        """Raised when a trigger names a device or event this integration does not have."""
 
 
 _LOG = logging.getLogger(__name__)
@@ -278,14 +264,9 @@ def _runner(hass: Any, action: Any) -> Callable[[dict[str, Any]], None]:
                 return
         fn()
 
-    try:  # pragma: no cover - real HA
-        from homeassistant.core import HassJob
-
-        job = HassJob(action)
-        if hasattr(hass, "async_run_hass_job"):
-            return lambda data: _dispatch_on_loop(lambda: hass.async_run_hass_job(job, data))
-    except ImportError:
-        pass
+    job = HassJob(action)
+    if hasattr(hass, "async_run_hass_job"):
+        return lambda data: _dispatch_on_loop(lambda: hass.async_run_hass_job(job, data))
 
     def run(data: dict[str, Any]) -> None:
         res = action(data)
@@ -378,22 +359,16 @@ async def async_attach_trigger(
                     _emit({"value": cur_raw}, f"{want_key} {want_type}")
                     return
 
-    try:
-        from homeassistant.helpers.dispatcher import async_dispatcher_connect
-    except ImportError:
-        async_dispatcher_connect = None
-    if callable(async_dispatcher_connect):
-        unsub_disp = async_dispatcher_connect(hass, f"{DOMAIN}_push_{did}", on_push)
-        reg = getattr(rt, "register_trigger_did", None)
-        if not callable(reg):
-            return unsub_disp
-        unreg_did = reg(did)
+    unsub_disp = async_dispatcher_connect(hass, f"{DOMAIN}_push_{did}", on_push)
+    reg = getattr(rt, "register_trigger_did", None)
+    if not callable(reg):
+        return unsub_disp
+    unreg_did = reg(did)
 
-        def _unsub() -> None:
-            try:
-                unsub_disp()
-            finally:
-                unreg_did()
+    def _unsub() -> None:
+        try:
+            unsub_disp()
+        finally:
+            unreg_did()
 
-        return _unsub
-    return rt.subscribe(did, on_push)
+    return _unsub

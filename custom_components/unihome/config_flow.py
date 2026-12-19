@@ -8,12 +8,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, OptionsFlow
-
-try:  # pragma: no cover - real HA
-    from homeassistant.core import callback
-except ImportError:  # offline stubs
-    def callback(func: Any) -> Any:
-        return func
+from homeassistant.core import callback
 
 from ._bootstrap import ensure_core_importable
 from .const import CONF_MODE, DOMAIN, MODE_CLOUD, MODE_LOCAL, PANEL_URL_PATH

@@ -917,7 +917,10 @@ def sig_lightness_to_miot(
         return v
     if pct_scale and hi <= 100.0 and v <= 100:
         return v
-    return round(v * hi / 65535.0)
+    scaled = round(v * hi / 65535.0)
+    if pct_scale and hi <= 100.0 and v > 0:
+        return max(1, scaled)
+    return scaled
 
 
 def miot_to_sig_lightness(

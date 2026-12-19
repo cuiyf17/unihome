@@ -15,6 +15,7 @@ class EntityDescription:
     entity_registry_enabled_default: bool = True
     entity_registry_visible_default: bool = True
     force_update: bool = False
+    unit_of_measurement: str | None = None
     icon: str | None = None
     has_entity_name: bool = False
     name: str | None = None

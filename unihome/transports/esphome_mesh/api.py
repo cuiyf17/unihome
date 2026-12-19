@@ -847,9 +847,10 @@ class EspHomeProxyClient:
                 self.last_error = ""
                 return self.device_info_obj
             except Exception as exc:
-                self.last_error = str(exc)
+                detail = str(exc) or type(exc).__name__
+                self.last_error = detail
                 await self._close_impl()
-                raise EspHomeApiError(f"{self.name}: {exc}") from exc
+                raise EspHomeApiError(f"{self.name}: {detail}") from exc
             except BaseException:
                 await self._close_impl()
                 raise

@@ -600,7 +600,7 @@ async def test_omni_bridge_fast_path_readback_and_entity_index_validation() -> N
         [PropValue(PropKey(did, 2, 2), True, code=0)],
     ):
         hub.set_props.return_value = bad_res
-        status, _ = await mgr._try_hub_fast_path(did, eid, "turn_on", {})
+        status, _, _ = await mgr._try_hub_fast_path(did, eid, "turn_on", {})
         assert status == "failed"
 
     # Real Hub retains _unconfirmed_writes on code=1 (protocol accepted, pending confirm).
@@ -620,7 +620,8 @@ async def test_omni_bridge_fast_path_readback_and_entity_index_validation() -> N
     real_hub = Hub(bus, TransportRouter([_AcceptedTransport()], bus), validate=False)
     real_hub._on_devices((TransportKind.MIIO_LAN, [DeviceInfo(did=did, model="090615.aircondition.ktp")]))
     mgr_real = SmartCoreOmniManager(NS(), NS(hub=real_hub, manager=NS(objects={"id": new_ent})))
-    status_ok, pk = await mgr_real._try_hub_fast_path(did, eid, "turn_on", {})
+    status_ok, pk, resolved_did = await mgr_real._try_hub_fast_path(did, eid, "turn_on", {})
+    assert resolved_did == did
     assert status_ok == "ok" and pk == (2, 1)
     assert PropKey(did, 2, 1) in real_hub._unconfirmed_writes
 

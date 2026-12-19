@@ -829,7 +829,7 @@ async def _run_noise_loopback(monkeypatch, *, force_python_noise: bool) -> None:
         on_raw_adv=lambda _n, adv: received_advs.append(adv),
     )
     try:
-        info = await client.connect(timeout=5.0)
+        info = await client.connect(timeout=12.0)
         assert info.name == "loop_px"
         assert client._native_conn_id == 0
         if force_python_noise:

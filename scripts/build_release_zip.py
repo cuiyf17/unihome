@@ -1155,7 +1155,9 @@ def _transform_entry(
     data = p.read_bytes()
     if name in _GZ_CONVERT_JSON:
         compact = json.dumps(json.loads(data), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return f"{name}.gz", gzip.compress(compact, compresslevel=9, mtime=0), zipfile.ZIP_STORED
+        gz = bytearray(gzip.compress(compact, compresslevel=9, mtime=0))
+        gz[9] = 0xFF
+        return f"{name}.gz", bytes(gz), zipfile.ZIP_STORED
     if name.endswith((".gz", ".png")):
         return name, data, zipfile.ZIP_STORED
     if name.endswith(".svg"):

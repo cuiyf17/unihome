@@ -1264,42 +1264,42 @@ class SmartCoreOmniManager:
         *,
         generation: int = 0,
         command_id: int = 0,
-    ) -> tuple[str, tuple[int, int] | None]:
+    ) -> tuple[str, tuple[int, int] | None, str]:
         """Dispatch directly through UniHome's in-memory Hub when verified in ``mgr.descs``."""
-        if not did:
-            return ("not_handled", None)
+        if not did and not eid:
+            return ("not_handled", None, did)
         hub = getattr(self.rt, "hub", None)
         if hub is None or not callable(getattr(hub, "set_props", None)):
-            return ("not_handled", None)
+            return ("not_handled", None, did)
         did, desc, ent_obj = self._resolve_ent_desc(did, eid)
-        if desc is None:
-            return ("not_handled", None)
+        if desc is None or not did:
+            return ("not_handled", None, did)
         props = getattr(desc, "props", None) or {}
         svc = service.lower()
         ref: Any = None
         val: Any = None
         if svc in ("turn_on", "turn_off"):
             if params:
-                return ("not_handled", None)
+                return ("not_handled", None, did)
             ref = props.get("on")
             if ref is None:
-                return ("not_handled", None)
+                return ("not_handled", None, did)
             inverted = bool(getattr(ent_obj, "_invert", False)) or bool(
                 (getattr(desc, "options", None) or {}).get("invert", False)
             )
             val = (svc == "turn_off") if inverted else (svc == "turn_on")
         elif svc == "set_temperature":
             if "temperature" not in params or len(params) != 1:
-                return ("not_handled", None)
+                return ("not_handled", None, did)
             raw_t = params["temperature"]
             if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)) or not math.isfinite(raw_t):
-                return ("not_handled", None)
+                return ("not_handled", None, did)
             ref = props.get("target_temperature") or props.get("temperature")
             if ref is None:
-                return ("not_handled", None)
+                return ("not_handled", None, did)
             val = raw_t
         else:
-            return ("not_handled", None)
+            return ("not_handled", None, did)
 
         siid = getattr(ref, "siid", None)
         piid = getattr(ref, "piid", None)
@@ -1311,7 +1311,7 @@ class SmartCoreOmniManager:
             or siid <= 0
             or piid <= 0
         ):
-            return ("not_handled", None)
+            return ("not_handled", None, did)
         spec_fn = getattr(hub, "spec_for", None)
         spec = spec_fn(did) if callable(spec_fn) else None
         if spec is not None and callable(getattr(spec, "prop", None)):
@@ -1319,15 +1319,15 @@ class SmartCoreOmniManager:
             if prop is not None:
                 fmt = str(getattr(prop, "format", None) or getattr(prop, "fmt", "") or "").lower()
                 if svc in ("turn_on", "turn_off") and fmt and fmt != "bool":
-                    return ("not_handled", None)
+                    return ("not_handled", None, did)
                 if svc == "set_temperature" and fmt in ("bool", "string"):
-                    return ("not_handled", None)
+                    return ("not_handled", None, did)
 
         sb = self._switchboard
         if sb is not None and (generation > 0 or command_id > 0):
             valid_fn = getattr(sb, "is_command_valid", None)
             if callable(valid_fn) and not valid_fn(eid, did, generation):
-                return ("stale", None)
+                return ("stale", None, did)
         from unihome.core.types import PropKey, is_write_ok
 
         target_key = PropKey(did, siid, piid)
@@ -1340,7 +1340,7 @@ class SmartCoreOmniManager:
                     eid,
                     did,
                 )
-                return ("failed", (siid, piid))
+                return ("failed", (siid, piid), did)
             matched = [r for r in res if getattr(r, "key", None) == target_key]
             if not matched:
                 _LOG.debug(
@@ -1350,7 +1350,7 @@ class SmartCoreOmniManager:
                     siid,
                     piid,
                 )
-                return ("failed", (siid, piid))
+                return ("failed", (siid, piid), did)
             rejected = [r for r in matched if not is_write_ok(getattr(r, "code", None))]
             if rejected:
                 _LOG.debug(
@@ -1361,16 +1361,16 @@ class SmartCoreOmniManager:
                     piid,
                     getattr(rejected[0], "code", None),
                 )
-                return ("failed", (siid, piid))
-            return ("ok", (siid, piid))
+                return ("failed", (siid, piid), did)
+            return ("ok", (siid, piid), did)
         except NotImplementedError:
-            return ("not_handled", None)
+            return ("not_handled", None, did)
         except TimeoutError:
             _LOG.debug("Fast-path set_props timeout for %s (%s)", eid, did)
-            return ("timeout", (siid, piid))
+            return ("timeout", (siid, piid), did)
         except Exception as err:
             _LOG.debug("Fast-path set_props error for %s (%s): %s", eid, did, type(err).__name__)
-            return ("failed", (siid, piid))
+            return ("failed", (siid, piid), did)
 
     async def _execute_outbound_command(self, cmd: Mapping[str, Any]) -> None:
         if self._stopped:
@@ -1400,9 +1400,11 @@ class SmartCoreOmniManager:
                 _LOG.debug("Blocked Gemini outbound command for unexposed entity %s", eid)
                 return
 
-        status, readback_key = await self._try_hub_fast_path(
+        status, readback_key, resolved_did = await self._try_hub_fast_path(
             did, eid, service, params, generation=gen, command_id=cmd_id
         )
+        if resolved_did and not did:
+            did = resolved_did
         if status == "ok":
             if readback_key is not None and did:
                 sched = getattr(self.rt, "schedule_vrf_write_confirm", None)

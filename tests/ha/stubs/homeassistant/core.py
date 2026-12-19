@@ -5,7 +5,7 @@ import asyncio
 import datetime as dt
 import enum
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -93,12 +93,11 @@ class ServiceRegistry:
         self,
         domain: str,
         service: str,
-        data: dict | None = None,
-        *,
+        service_data: dict | None = None,
         blocking: bool = True,
+        context: Context | None = None,
         target: dict | None = None,
         return_response: bool = False,
-        context: Context | None = None,
     ) -> Any:
         key = (domain, service)
         if key not in self.services:
@@ -120,7 +119,7 @@ class ServiceRegistry:
                 "Service requires return_response=True"
             )
 
-        raw_data = dict(data or {})
+        raw_data = dict(service_data or {})
         if target:
             raw_data.update(target)
 
@@ -136,6 +135,12 @@ class ServiceRegistry:
         if not return_response:
             return None
         return res
+
+
+@dataclass
+class HassJob:
+    target: Callable[..., Any]
+    name: str | None = None
 
 
 @dataclass

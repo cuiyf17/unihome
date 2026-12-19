@@ -13,6 +13,17 @@ class HVACMode(StrEnum):
     FAN_ONLY = "fan_only"
 
 
+class HVACAction(StrEnum):
+    COOLING = "cooling"
+    DEFROSTING = "defrosting"
+    DRYING = "drying"
+    FAN = "fan"
+    HEATING = "heating"
+    IDLE = "idle"
+    OFF = "off"
+    PREHEATING = "preheating"
+
+
 class ClimateEntityFeature(IntFlag):
     TARGET_TEMPERATURE = 1
     TARGET_TEMPERATURE_RANGE = 2

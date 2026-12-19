@@ -2017,7 +2017,7 @@ class EspHomeProxyPool:
         now_ms: int | None = None,
     ) -> list[dict[str, Any]]:
         """Coalesce and stagger a burst of `(target_id, attr, val, lane, gw_key)` commands via Rust."""
-        stagger = getattr(self, "_stagger_q", None)
+        stagger: Any = getattr(self, "_stagger_q", None)
         if stagger is None:
             try:
                 from unihome.core.native import get_native_core

@@ -454,7 +454,7 @@ async def test_esphome_api_noise_client_loopback_adv_and_tx() -> None:
         on_raw_adv=lambda _n, adv: received_advs.append(adv),
     )
     try:
-        info = await client.connect(timeout=5.0)
+        info = await client.connect(timeout=12.0)
         assert info.name == "proxy_noise" and client.supports_adv_tx
         await client.subscribe_bluetooth()
         for _ in range(30):

@@ -23,12 +23,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
     from . import UniHomeConfigEntry
 
-try:  # pragma: no cover - real HA
-    from homeassistant.components.diagnostics import (
-        async_redact_data as _ha_async_redact_data,
-    )
-except ImportError:  # offline stubs
-    _ha_async_redact_data = None
+from homeassistant.components.diagnostics import (
+    async_redact_data as _ha_async_redact_data,
+)
 
 SECRET_KEYS = frozenset({
     "token", "password", "bindkey", "bindkeys", "ble_bindkeys", "beaconkey", "key", "secret",
@@ -64,14 +61,8 @@ def async_redact_data(
     data: Mapping[Any, Any],
     to_redact: Iterable[Any] = TO_REDACT,
 ) -> dict[Any, Any]:
-    """Redact ``to_redact`` keys via HA's diagnostics helper (or offline fallback)."""
-    if _ha_async_redact_data is not None:
-        return dict(_ha_async_redact_data(data, to_redact))
-    redact_set = {str(k).lower() for k in to_redact}
-    return {
-        k: (REDACTED if str(k).lower() in redact_set else v)
-        for k, v in data.items()
-    }
+    """Redact ``to_redact`` keys via HA's diagnostics helper."""
+    return dict(_ha_async_redact_data(data, to_redact))
 
 
 def _has_nonempty(v: Any) -> bool:
@@ -407,9 +398,10 @@ def _performance_telemetry(rt: Any) -> dict[str, Any]:
             else:
                 tr = item
                 kind_key = getattr(tr, "kind", None)
-            if sa.kind_str(kind_key) == "cloud_mqtt" and callable(getattr(tr, "diagnostic_stats", None)):
+            diag_fn: Any = getattr(tr, "diagnostic_stats", None)
+            if sa.kind_str(kind_key) == "cloud_mqtt" and callable(diag_fn):
                 with suppress(Exception):
-                    cloud_mqtt_stats = dict(tr.diagnostic_stats())
+                    cloud_mqtt_stats = dict(diag_fn())
             stats_fn = getattr(tr, "rust_engine_stats", None)
             if (kind_key == "ble" or callable(stats_fn)) and not ble_stats:
                 if callable(stats_fn):

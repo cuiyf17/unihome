@@ -953,7 +953,10 @@ def _active_archive_from_hass(hass: Any) -> VideoClipArchive | None:
     loaded_fn = getattr(cfg_entries, "async_loaded_entries", None)
     if not callable(loaded_fn):
         return None
-    for entry in loaded_fn(DOMAIN):
+    loaded_entries = loaded_fn(DOMAIN)
+    if not isinstance(loaded_entries, Iterable):
+        return None
+    for entry in loaded_entries:
         rt = getattr(entry, "runtime_data", None)
         vid = getattr(rt, "attached_video", None) if rt is not None else None
         arc = getattr(vid, "archive", None) if vid is not None else None
@@ -1039,6 +1042,7 @@ class VideoClipArchive:
         self.manager = manager
         self.runtime = runtime
         self._lock = asyncio.Lock()
+        self._io_lock = asyncio.Lock()
         self._poll_handle: asyncio.TimerHandle | None = None
         self._init_handle: asyncio.TimerHandle | None = None
         self._event_handles: dict[str, asyncio.TimerHandle] = {}
@@ -1198,7 +1202,8 @@ class VideoClipArchive:
             if info is not None:
                 src_fn = getattr(hub, "sources", None)
                 spec_fn = getattr(hub, "spec_for", None)
-                srcs = src_fn(only_did) if callable(src_fn) else None
+                srcs_raw = src_fn(only_did) if callable(src_fn) else None
+                srcs = srcs_raw if isinstance(srcs_raw, Iterable) else None
                 spec = spec_fn(only_did) if callable(spec_fn) else None
                 if is_xiaomi_archive_candidate(only_did, info, srcs, spec):
                     return [(only_did, str(getattr(info, "name", "") or only_did), str(getattr(info, "model", "") or ""))]
@@ -1373,6 +1378,8 @@ class VideoClipArchive:
                 if resp.status != 200:
                     raise ValueError(f"HLS key HTTP {resp.status}")
                 kb = await read_bounded_response(resp, _MAX_KEY_BYTES)
+        if kb is None:
+            raise ValueError("empty or unreadable HLS key response")
         if len(kb) != 16:
             raise ValueError(f"unexpected HLS AES key length {len(kb)}")
         cache[key_uri] = kb
@@ -1500,6 +1507,10 @@ class VideoClipArchive:
                     if resp.status != 200:
                         raise RuntimeError(f"segment {idx} HTTP {resp.status}")
                     raw_seg = await read_bounded_response(resp, _MAX_SEGMENT_BYTES)
+                if raw_seg is None:
+                    raise RuntimeError(f"segment {idx} unreadable")
+                if len(raw_seg) > _MAX_SEGMENT_BYTES:
+                    raise ValueError(f"segment {idx} exceeded max segment size")
                 total_dl += len(raw_seg)
                 if total_dl > max_clip_bytes:
                     raise ValueError("clip exceeded archive capacity bound")
@@ -1511,6 +1522,8 @@ class VideoClipArchive:
                 else:
                     raise ValueError(f"unsupported HLS key method {seg.key_method}")
 
+                if not plain_seg:
+                    raise ValueError(f"segment {idx} is empty")
                 if idx == 0 and plain_seg[:1] == b"\x47":
                     is_ts = True
                 ext = ".ts" if is_ts else ".mp4"
@@ -1550,16 +1563,20 @@ class VideoClipArchive:
                 "duration_s": round(dur_s, 1),
                 "is_over": bool(ev.get("is_over", True)),
             }
-            total_bytes = await run_blocking(
-                self.hass,
-                _replace_clip_outputs_sync,
-                out_mp4,
-                dst_mp4,
-                thumb_bytes,
-                dst_thumb,
-                sidecar,
-                dst_json,
-            )
+            skey = (safe_did, file_id)
+            async with self._io_lock:
+                if skey in self._deleted_fids:
+                    raise RuntimeError("clip deleted during download")
+                total_bytes = await run_blocking(
+                    self.hass,
+                    _replace_clip_outputs_sync,
+                    out_mp4,
+                    dst_mp4,
+                    thumb_bytes,
+                    dst_thumb,
+                    sidecar,
+                    dst_json,
+                )
             return {
                 "did": safe_did,
                 "raw_did": did,
@@ -1579,7 +1596,12 @@ class VideoClipArchive:
                 "thumbnail_url": f"{CLIP_VIEW_URL_PREFIX}/{safe_did}/{dst_thumb.name}" if thumb_bytes else "",
             }
         finally:
-            await run_blocking(self.hass, shutil.rmtree, work_dir, True)
+            try:
+                await asyncio.shield(run_blocking(self.hass, shutil.rmtree, work_dir, True))
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    shutil.rmtree(work_dir, True)
+                raise
 
     def _find_camera_entity(self, did: str) -> tuple[Any | None, str]:
         mgr = getattr(self.runtime, "manager", None)
@@ -1809,17 +1831,18 @@ class VideoClipArchive:
         """Delete one archived ``.mp4`` clip and its paired thumbnail/metadata."""
         cfg = self.config()
         root = await run_blocking(self.hass, resolve_archive_dir, self.hass, cfg["storage_dir"], validate_writable=False)
-        deleted, fid, newest = await run_blocking(
-            self.hass, _delete_clip_with_meta_sync, root, did, filename
-        )
-        if deleted:
-            if fid:
-                dkey = (sanitize_did(did), fid)
-                self._seen.pop(dkey, None)
-                self._deleted_fids[dkey] = None
-                while len(self._deleted_fids) > _MAX_DELETED_CLIPS:
-                    self._deleted_fids.pop(next(iter(self._deleted_fids)), None)
-            self._set_last_clip_for_did(did, newest)
+        async with self._io_lock:
+            deleted, fid, newest = await run_blocking(
+                self.hass, _delete_clip_with_meta_sync, root, did, filename
+            )
+            if deleted:
+                if fid:
+                    dkey = (sanitize_did(did), fid)
+                    self._seen.pop(dkey, None)
+                    self._deleted_fids[dkey] = None
+                    while len(self._deleted_fids) > _MAX_DELETED_CLIPS:
+                        self._deleted_fids.pop(next(iter(self._deleted_fids)), None)
+                self._set_last_clip_for_did(did, newest)
         return deleted
 
     async def async_list_clips(

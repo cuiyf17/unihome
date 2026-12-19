@@ -359,7 +359,7 @@ def collect_ha_entity_registry_records(
         from homeassistant.helpers import entity_registry as er
 
         reg = er.async_get(hass)
-        entries = getattr(getattr(reg, "entities", None), "values", None)
+        entries: Any = getattr(getattr(reg, "entities", None), "values", None)
         if callable(entries):
             records: list[tuple[str, str, str, str, bool]] = []
             for ent in entries():

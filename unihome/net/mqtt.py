@@ -24,7 +24,7 @@ import ssl as _ssl
 import struct
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Collection, Iterable
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from .backoff import Backoff
 from .io_hub import get_io_hub, io_hub_enabled
@@ -532,6 +532,8 @@ def _native_close_exc(reason: str, *, default_cls: type[OSError] = OSError) -> B
         return MqttError(reason)
     if "tls_pin_mismatch:" in low or "tls:" in low or "tcp:" in low:
         return OSError(reason)
+    if "io_hub closed" in low:
+        return ConnectionError(reason)
     if "eof" in low or "closed" in low:
         return asyncio.IncompleteReadError(b"", 1)
     if "reset" in low:
@@ -593,7 +595,9 @@ class MqttSession:
         self._native_cid: int | None = None
         self._native_conn_fut: asyncio.Future[tuple[int, int, bytes]] | None = None
         self._native_pre_open_queue: deque[tuple[int, int, str | None, int | None, bytes, bytes]] = deque()
-        self._native_rx_q: deque[tuple[int, int, str | None, int | None, bytes, bytes]] = deque()
+        self._native_rx_q: deque[
+            tuple[int, int, str | None, int | None, bytes, bytes] | tuple[Literal["await"], Awaitable[Any]]
+        ] = deque()
         self._native_rx_task: asyncio.Task[None] | None = None
         self._native_open_done: bool = False
         self._native_early_closed_reason: str | None = None

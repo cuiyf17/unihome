@@ -49,6 +49,7 @@ class ConversationResult:
 class ChatLog:
     """Minimal HA ChatLog stand-in."""
 
+    hass: Any = None
     conversation_id: str | None = None
 
 

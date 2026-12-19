@@ -587,8 +587,8 @@ class SmartCoreHapManager:
 
         await run_blocking(self.hass, _restore_files)
 
-        if source != "homebridge" and getattr(self.hass, "config_entries", None) is not None:
-            ce = self.hass.config_entries
+        ce = getattr(self.hass, "config_entries", None)
+        if source != "homebridge" and ce is not None:
             with suppress(Exception):
                 await ce.async_set_disabled_by(tid, None)
 
@@ -1222,7 +1222,7 @@ class SmartCoreHapManager:
             self._schedule_state_poll()
             return
         coro = self._async_state_poll_tick()
-        create_t = getattr(self.hass, "async_create_task", None) if self.hass is not None else None
+        create_t: Any = getattr(self.hass, "async_create_task", None) if self.hass is not None else None
         if callable(create_t):
             self._poll_task = create_t(coro)
         else:
@@ -1610,8 +1610,10 @@ class SmartCoreHapManager:
             sub_srv = self._sub_servers.get(bid)
             smeta = self._sub_meta.get(bid) or {}
             s_metrics = dict(sub_srv.metrics()) if sub_srv is not None else {}
-            flt = bcfg.get("filter") if isinstance(bcfg.get("filter"), Mapping) else {}
-            inc = flt.get("include_entities") if isinstance(flt.get("include_entities"), (list, tuple, set, frozenset)) else ()
+            raw_flt = bcfg.get("filter")
+            flt = raw_flt if isinstance(raw_flt, Mapping) else {}
+            raw_inc = flt.get("include_entities")
+            inc = raw_inc if isinstance(raw_inc, (list, tuple, set, frozenset)) else ()
             item: dict[str, Any] = {
                 "bridge_id": bid,
                 "bridge_name": smeta.get("bridge_name") or bcfg.get("bridge_name") or bid,
@@ -1621,7 +1623,7 @@ class SmartCoreHapManager:
                 "managed_by_room_split": bool(bcfg.get("managed_by_room_split", False)),
                 "enabled": bool(bcfg.get("enabled", True)),
                 "running": sub_srv is not None,
-                "entity_count": int(smeta.get("entity_count") or len(list(inc))),
+                "entity_count": int(smeta.get("entity_count") or len(inc)),
                 "metrics": s_metrics,
             }
             if include_qr and sub_srv is not None:

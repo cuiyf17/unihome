@@ -61,6 +61,30 @@ fi
 export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"
 export PYO3_PYTHON="$PY"
 
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+REMAP_FLAGS="--remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/cargo-registry --remap-path-prefix=${CARGO_HOME_DIR}/git/checkouts=/cargo-git --remap-path-prefix=${ROOT}=/src --remap-path-prefix=${HOME}=/home"
+case "$RUST_TARGET" in
+  aarch64-apple-darwin)
+    TARGET_FLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup -C target-feature=+aes,+sha2 --cfg aes_armv8 --cfg polyval_armv8"
+    ;;
+  x86_64-apple-darwin)
+    TARGET_FLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup"
+    ;;
+  aarch64-unknown-linux-musl)
+    TARGET_FLAGS="-C target-feature=-crt-static --cfg aes_armv8 --cfg polyval_armv8"
+    ;;
+  x86_64-unknown-linux-musl|armv7-unknown-linux-musleabihf)
+    TARGET_FLAGS="-C target-feature=-crt-static"
+    ;;
+  aarch64-unknown-linux-gnu)
+    TARGET_FLAGS="--cfg aes_armv8 --cfg polyval_armv8"
+    ;;
+  *)
+    TARGET_FLAGS=""
+    ;;
+esac
+export RUSTFLAGS="${TARGET_FLAGS}${TARGET_FLAGS:+ }${REMAP_FLAGS}${RUSTFLAGS:+ $RUSTFLAGS}"
+
 echo "[build_local_native] Building unihome_core ($RUST_TARGET -> $TAG.abi3.so)"
 (cd "$CRATE" && cargo build --locked --release --target "$RUST_TARGET")
 
@@ -70,6 +94,8 @@ mkdir -p "$NATIVE_DIR"
 cp -f "$SRC" "$DST"
 if [ "$OS" = "Darwin" ]; then
   strip -x "$DST"
+  install_name_tool -id "@loader_path/$TAG.abi3.so" "$DST"
+  codesign --force --sign - "$DST" 2>/dev/null || true
 else
   strip --strip-unneeded "$DST" 2>/dev/null || true
 fi

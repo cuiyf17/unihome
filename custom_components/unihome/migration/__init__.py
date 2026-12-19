@@ -232,18 +232,14 @@ def _registry_name_map(hass: Any, mod: Any, attr_plural: str, id_attr: str) -> d
 
 
 def _label_registry_map(hass: Any) -> dict[str, str]:
-    try:
-        from homeassistant.helpers import label_registry as lr
-    except ImportError:
-        return {}
+    from homeassistant.helpers import label_registry as lr
+
     return _registry_name_map(hass, lr, "labels", "label_id")
 
 
 def _floor_registry_map(hass: Any) -> dict[str, str]:
-    try:
-        from homeassistant.helpers import floor_registry as fr
-    except ImportError:
-        return {}
+    from homeassistant.helpers import floor_registry as fr
+
     return _registry_name_map(hass, fr, "floors", "floor_id")
 
 

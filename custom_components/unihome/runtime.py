@@ -2291,6 +2291,7 @@ class UniHomeRuntime:
         *,
         only_dids: set[str] | None = None,
         poll_only_if_no_local: bool | None = None,
+        stamp_heavy: bool = True,
     ) -> list[
         tuple[
             str,
@@ -2324,6 +2325,16 @@ class UniHomeRuntime:
             poll_only_if_no_local = bool(self._poll_transport_context()[-1])
         excluded = getattr(self, "excluded", ()) or ()
         active_keys_fn = getattr(self, "_active_refresh_keys", None)
+        if (
+            not stamp_heavy
+            and getattr(active_keys_fn, "__func__", None) is UniHomeRuntime._active_refresh_keys
+        ):
+            raw_active_keys_fn = active_keys_fn
+
+            def _peek_active_keys(d: str, ks: list[Any]) -> list[Any]:
+                return raw_active_keys_fn(d, ks, stamp_heavy=False)
+
+            active_keys_fn = _peek_active_keys
         tracker = self._vrf_tracker()
         targets: list[
             tuple[
@@ -2392,7 +2403,7 @@ class UniHomeRuntime:
             return False
         return bool(
             self._vrf_collect_targets(
-                local_transports, router, poll_only_if_no_local=False
+                local_transports, router, poll_only_if_no_local=False, stamp_heavy=False
             )
         )
 
@@ -2404,7 +2415,7 @@ class UniHomeRuntime:
         if poll_only_if_no_local:
             return _vrf_poll.FAST_VRF_CORE_INTERVAL_S
         targets = self._vrf_collect_targets(
-            local_transports, router, poll_only_if_no_local=False
+            local_transports, router, poll_only_if_no_local=False, stamp_heavy=False
         )
         if not targets:
             return _vrf_poll.FAST_VRF_CORE_INTERVAL_S
@@ -2513,10 +2524,11 @@ class UniHomeRuntime:
                         if k is not None and getattr(pv, "code", -1) == 0 and stored:
                             cur = cached_fn(k) if callable(cached_fn) else pv
                             cur_val = getattr(cur, "value", getattr(pv, "value", None))
+                            _missing_pv = object()
                             if (
                                 prev is None
                                 or getattr(prev, "code", -1) != 0
-                                or prev.value != cur_val
+                                or getattr(prev, "value", _missing_pv) != cur_val
                             ):
                                 changed_pairs.append((k.siid, k.piid))
                     elif k is not None and getattr(pv, "code", -1) == 0:
@@ -5547,7 +5559,7 @@ class UniHomeRuntime:
         cat = getattr(desc, "entity_category", None)
         return cat is not None and str(getattr(cat, "value", cat)).lower() == "diagnostic"
 
-    def _active_refresh_keys(self, did: str, keys: list[Any]) -> list[Any]:
+    def _active_refresh_keys(self, did: str, keys: list[Any], *, stamp_heavy: bool = True) -> list[Any]:
         """Filter initial/periodic refresh keys to active (non-disabled) entity props,
         throttling heavy router/diagnostic text properties once cached."""
         if not keys:
@@ -5617,7 +5629,8 @@ class UniHomeRuntime:
                     and (now - last_at) < HEAVY_PROP_TTL_S
                 ):
                     continue
-                heavy_read_at[hkey] = now
+                if stamp_heavy:
+                    heavy_read_at[hkey] = now
             out.append(k)
         return out
 

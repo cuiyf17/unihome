@@ -6,8 +6,8 @@ import re
 from collections.abc import Callable
 from typing import Any, ClassVar
 
-from homeassistant.components import climate as ha_climate
-from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode
+from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACAction, HVACMode
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import callback
 
@@ -170,13 +170,12 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
 
     @property
     def hvac_action(self) -> Any:
-        act_cls = getattr(ha_climate, "HVACAction", None)
         mode = self.hvac_mode
         if mode is None:
             return None
 
         def _wrap(name: str) -> Any:
-            return act_cls(name) if act_cls is not None else name
+            return HVACAction(name)
 
         if mode == HVACMode.OFF:
             return _wrap("off")
@@ -251,10 +250,6 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
         hass = getattr(self, "hass", None)
         if not bound or hass is None:
             self._temp_sensor_id = bound
-            return
-        try:
-            from homeassistant.helpers.event import async_track_state_change_event
-        except (ImportError, AttributeError):
             return
         try:
             self._unsub_temp_sensor = async_track_state_change_event(hass, [bound], self._on_bound_temp_change)

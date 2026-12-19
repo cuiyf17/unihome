@@ -12,16 +12,16 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
-from homeassistant.components import button as ha_button
-from homeassistant.components import climate as ha_climate
-from homeassistant.components import cover as ha_cover
-from homeassistant.components import lock as ha_lock
-from homeassistant.components import number as ha_number
-from homeassistant.components import switch as ha_switch
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
-from homeassistant.components.button import ButtonEntity
-from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode
-from homeassistant.components.cover import ATTR_POSITION, CoverDeviceClass, CoverEntity, CoverEntityFeature
+from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
+from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACAction, HVACMode
+from homeassistant.components.cover import (
+    ATTR_POSITION,
+    ATTR_TILT_POSITION,
+    CoverDeviceClass,
+    CoverEntity,
+    CoverEntityFeature,
+)
 from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -32,11 +32,11 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
-from homeassistant.components.lock import LockEntity
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.lock import LockEntity, LockEntityFeature
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
-from homeassistant.components.switch import SwitchEntity
+from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.components.text import TextEntity, TextMode
 from homeassistant.components.update import UpdateDeviceClass, UpdateEntity, UpdateEntityFeature
 from homeassistant.components.water_heater import WaterHeaterEntity, WaterHeaterEntityFeature
@@ -634,20 +634,19 @@ class UniHomeEspSwitch(_UniHomeEspEntity, SwitchEntity):
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
-        dc_cls = getattr(ha_switch, "SwitchDeviceClass", None)
-        self._attr_device_class = _coerce_enum(dc_cls, getattr(info, "device_class", None))
+        self._attr_device_class = _coerce_enum(SwitchDeviceClass, getattr(info, "device_class", None))
         obj_id = str(getattr(info, "object_id", "") or "").strip()
         is_aux = bool(_AUX_SWITCH_RE.search(f"{obj_id} {self._attr_name}"))
         if self._attr_entity_category is None and is_aux:
             self._attr_entity_category = EntityCategory.CONFIG
-        elif self._attr_device_class is None and self._attr_entity_category is None and dc_cls is not None:
+        elif self._attr_device_class is None and self._attr_entity_category is None:
             dinfo = _mgr_device_info(bridge.manager, node_id)
             dev_txt = " ".join(
                 str(dinfo.get(k) or "")
                 for k in ("name", "friendly_name", "model", "project_name")
             )
             if _PLUG_HINT_RE.search(f"{dev_txt} {node_id} {obj_id} {self._attr_name}"):
-                self._attr_device_class = getattr(dc_cls, "OUTLET", None)
+                self._attr_device_class = SwitchDeviceClass.OUTLET
         self._attr_assumed_state = bool(getattr(info, "assumed_state", False))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -671,8 +670,7 @@ class UniHomeEspNumber(_UniHomeEspEntity, NumberEntity):
         self._attr_native_step = step if step > 0 else 1.0
         unit = str(getattr(info, "unit_of_measurement", "") or "").strip()
         self._attr_native_unit_of_measurement = unit or None
-        dc_cls = getattr(ha_number, "NumberDeviceClass", None)
-        self._attr_device_class = _coerce_enum(dc_cls, getattr(info, "device_class", None))
+        self._attr_device_class = _coerce_enum(NumberDeviceClass, getattr(info, "device_class", None))
         raw_mode = getattr(info, "mode", 0)
         if isinstance(raw_mode, int):
             self._attr_mode = _NUMBER_MODE_INT_MAP.get(raw_mode, NumberMode.AUTO)
@@ -698,8 +696,7 @@ class UniHomeEspButton(_UniHomeEspEntity, ButtonEntity):
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
-        dc_cls = getattr(ha_button, "ButtonDeviceClass", None)
-        self._attr_device_class = _coerce_enum(dc_cls, getattr(info, "device_class", None))
+        self._attr_device_class = _coerce_enum(ButtonDeviceClass, getattr(info, "device_class", None))
 
     @property
     def available(self) -> bool:
@@ -937,8 +934,7 @@ class UniHomeEspClimate(_UniHomeEspEntity, ClimateEntity):
         )
         if mapped is None:
             return None
-        act_cls = getattr(ha_climate, "HVACAction", None)
-        return _coerce_enum(act_cls, mapped) or mapped if act_cls is not None else mapped
+        return _coerce_enum(HVACAction, mapped) or mapped
 
     native_current_temperature = _esp_float_prop("current_temperature")
     native_target_temperature = _esp_float_prop("target_temperature")
@@ -1086,7 +1082,7 @@ class UniHomeEspCover(_UniHomeEspEntity, CoverEntity):
             )
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
-        tilt = _finite_float(kwargs.get(getattr(ha_cover, "ATTR_TILT_POSITION", "tilt_position")))
+        tilt = _finite_float(kwargs.get(ATTR_TILT_POSITION))
         if tilt is not None:
             await self._bridge.manager.send_cover(
                 self._node_id, self._key, tilt=max(0.0, min(1.0, tilt / 100.0))
@@ -1190,9 +1186,8 @@ class UniHomeEspLock(_UniHomeEspEntity, LockEntity):
         cf = str(getattr(info, "code_format", "") or "").strip()
         if cf:
             self._attr_code_format = cf
-        lf_cls = getattr(ha_lock, "LockEntityFeature", None)
-        if lf_cls is not None and getattr(info, "supports_open", False):
-            self._attr_supported_features = getattr(lf_cls, "OPEN", 0)
+        if getattr(info, "supports_open", False):
+            self._attr_supported_features = LockEntityFeature.OPEN
 
     is_jammed = _esp_int_eq_prop(3)
     is_locking = _esp_int_eq_prop(4)

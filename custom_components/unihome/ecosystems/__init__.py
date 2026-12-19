@@ -214,13 +214,9 @@ async def _tcp_probe(host: str, port: int, timeout: float | None = None) -> tupl
 
 
 async def _default_ssl_context() -> ssl.SSLContext:
-    # Keep ImportError fallback because tests/ha/stubs lacks homeassistant.util.ssl.
-    try:
-        from homeassistant.util import ssl as ssl_util
+    from homeassistant.util import ssl as ssl_util
 
-        return ssl_util.get_default_context()
-    except ImportError:
-        return await asyncio.to_thread(ssl.create_default_context)
+    return ssl_util.get_default_context()
 
 
 def _chunked_body_complete(data: bytes) -> bool:

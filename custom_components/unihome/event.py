@@ -17,13 +17,11 @@ from collections.abc import Mapping, Sequence, Set as AbstractSet
 from datetime import UTC, datetime
 from typing import Any
 
-from homeassistant.components import event as ha_event
-from homeassistant.components.event import EventEntity
+from homeassistant.components.event import EventDeviceClass, EventEntity
 
 from ._platform_helpers import make_platform_setup
 from .entity import UniHomeEntity, coerce_device_class
 
-_EVENT_DEVICE_CLASSES = frozenset({"doorbell", "button", "motion"})
 
 
 def event_refs(desc: Any) -> set[tuple[int, int]]:
@@ -235,11 +233,7 @@ class UniHomeEvent(UniHomeEntity, EventEntity):
         self._attr_event_types = event_types(desc)
         self._event_refs = frozenset(event_refs(desc))
         raw_dc = getattr(desc, "device_class", None) or self.desc_opts.get("device_class")
-        dc_cls = getattr(ha_event, "EventDeviceClass", None)
-        if dc_cls is not None:
-            self._attr_device_class = coerce_device_class(dc_cls, raw_dc)
-        elif isinstance(raw_dc, str) and raw_dc in _EVENT_DEVICE_CLASSES:
-            self._attr_device_class = raw_dc
+        self._attr_device_class = coerce_device_class(EventDeviceClass, raw_dc)
 
     def _handle_event(self, ev: Any) -> bool:
         etype = resolve_event_type(

@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant
 
 from .._util import update_entry_options
 from ..const import CLOUD_REGIONS, CONF_CENTRAL_CLIENT_ID
+from ..core.redact import scrub
 from .common import (
     _LOG,
     _activate_cloud_after_login,
@@ -37,7 +38,7 @@ async def ws_cloud_login_start(hass: HomeAssistant, connection: Any, msg: dict) 
     except Exception as e:
         if type(e).__name__ == "LoginError":
             _LOG.warning("cloud login start failed: %s", type(e).__name__)
-            connection.send_error(msg["id"], "failed", str(e))
+            connection.send_error(msg["id"], "failed", scrub(str(e))[:200])
             return
         _fail(connection, msg, e, prefix="cloud login failed", log_label="cloud login start")
         return

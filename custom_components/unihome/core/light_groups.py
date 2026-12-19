@@ -17,6 +17,7 @@ from homeassistant.components.light import (
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_EFFECT,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     ColorMode,
     LightEntity,
     LightEntityFeature,
@@ -1455,7 +1456,7 @@ class UniHomeLightGroupEntity(LightEntity):
         self._split_since = 0.0
         self._first_edge_eid = None
         ctx = getattr(self, "_context", None)
-        attr_t = getattr(ha_light, "ATTR_TRANSITION", "transition")
+        attr_t = ATTR_TRANSITION
         tasks: list[Any] = []
         sw_eids = [e for e in self._entity_ids if e.startswith("switch.")]
         if sw_eids:
@@ -1561,7 +1562,7 @@ class UniHomeLightGroupEntity(LightEntity):
         self._split_since = 0.0
         self._first_edge_eid = None
         ctx = getattr(self, "_context", None)
-        attr_t = getattr(ha_light, "ATTR_TRANSITION", "transition")
+        attr_t = ATTR_TRANSITION
         tasks: list[Any] = []
         light_eids = [e for e in self._entity_ids if e.startswith("light.")]
         sw_eids = [e for e in self._entity_ids if e.startswith("switch.")]
@@ -1910,6 +1911,7 @@ class LightGroupManager:
                 async with lock:
                     st = self._get_hidden_store(entry_id)
                     if st is None:
+                        save_failed = True
                         return
                     if not self._hidden_store_loaded:
                         raw = None

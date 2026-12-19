@@ -111,11 +111,8 @@ def _ensure_static_views_registered(hass: HomeAssistant) -> None:
     data = hass.data.setdefault(DOMAIN, {})
     if data.get("static_views_registered"):
         return
-    try:
-        from aiohttp import web
-        from homeassistant.components.http import HomeAssistantView
-    except ImportError:
-        return
+    from aiohttp import web
+    from homeassistant.components.http import HomeAssistantView
 
     class UniHomeStaticVersionView(HomeAssistantView):
         """Return current active UniHome panel asset version with no-store headers."""

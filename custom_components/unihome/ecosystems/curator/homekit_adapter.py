@@ -459,7 +459,7 @@ async def _sync_smartcore_hap_after_entry_update(
         rt = getattr(ue, "runtime_data", None)
         sc = getattr(rt, "smartcore", None)
         hap = getattr(sc, "hap", None) if sc is not None else None
-        fn = getattr(hap, "async_apply_config_update", None)
+        fn: Any = getattr(hap, "async_apply_config_update", None)
         if not callable(fn):
             continue
         try:

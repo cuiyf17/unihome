@@ -544,13 +544,13 @@ class AsyncIoHub:
     def esphome_rtt_ms(self, conn_id: int) -> float | None:
         if self._closed:
             return None
-        fn = getattr(self._native, "esphome_rtt_ms", None)
+        fn: Any = getattr(self._native, "esphome_rtt_ms", None)
         return fn(int(conn_id)) if callable(fn) else None
 
     def rssi_snapshot(self, max_age_ms: int = 180_000) -> list[tuple[Any, ...]]:
         if self._closed:
             return []
-        fn = getattr(self._native, "rssi_snapshot", None)
+        fn: Any = getattr(self._native, "rssi_snapshot", None)
         return list(fn(int(max_age_ms))) if callable(fn) else []
 
     def ingest_external_ble(self, source_id: int, mac_u64: int, rssi: int, raw_ad: bytes) -> bool:

@@ -103,9 +103,9 @@ async def test_r3_13_device_trigger_on_push_callback_and_thread_safe_runner(
 ) -> None:
     attached: list[Any] = []
     monkeypatch.setattr(
-        "homeassistant.helpers.dispatcher.async_dispatcher_connect",
+        device_trigger,
+        "async_dispatcher_connect",
         lambda _hass, _sig, cb: (attached.append(cb), lambda: None)[1],
-        raising=False,
     )
 
     spec = SimpleNamespace(

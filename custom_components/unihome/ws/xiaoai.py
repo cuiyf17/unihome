@@ -16,6 +16,7 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
 
+from ..core.redact import scrub
 from .common import _answer, _fail as _common_fail, _need_ident, _need_rt, make_ws_cmd
 
 _LOG = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ def _fail(connection: Any, msg: dict, e: Exception) -> None:
     from unihome.voice.xiaoai_bridge import BridgeSettingsError
 
     if isinstance(e, BridgeSettingsError):
-        connection.send_error(msg["id"], "invalid_format", str(e)[:200])
+        connection.send_error(msg["id"], "invalid_format", scrub(str(e))[:200])
     elif isinstance(e, MinaAuthError):
         connection.send_error(
             msg["id"],
@@ -43,7 +44,7 @@ def _fail(connection: Any, msg: dict, e: Exception) -> None:
             "the cloud login has no session XiaoAI can use",
         )
     elif isinstance(e, MinaError):
-        connection.send_error(msg["id"], "xiaoai_cloud", str(e)[:200])
+        connection.send_error(msg["id"], "xiaoai_cloud", scrub(str(e))[:200])
     else:
         _common_fail(connection, msg, e, logger=_LOG, level=logging.DEBUG)
 

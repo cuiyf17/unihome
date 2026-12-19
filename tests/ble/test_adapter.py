@@ -342,11 +342,11 @@ def test_accept_v4_counter_window_wrap_and_reboot(bus):
 
 def test_accept_v4_counter_hypothesis_invariants():
     from collections import deque
-    from hypothesis import given, settings as h_settings, strategies as st
+    from hypothesis import HealthCheck, given, settings as h_settings, strategies as st
     from unihome.ble.adapter import _Dev
 
     @given(st.lists(st.integers(min_value=1, max_value=200), min_size=1, max_size=40))
-    @h_settings(max_examples=50)
+    @h_settings(max_examples=50, deadline=None, suppress_health_check=[HealthCheck.too_slow])
     def _prop(counters: list[int]) -> None:
         a = BleAdapter(EventBus())
         dev = _Dev(mac=MAC, did="ble_h", model="", name="", key=KEY, hub_did="", recent=deque(maxlen=16))

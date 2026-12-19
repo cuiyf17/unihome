@@ -2104,7 +2104,7 @@ class RouterBleProxyClient:
             except Exception:
                 with contextlib.suppress(Exception):
                     writer.close()
-                    wc = getattr(writer, "wait_closed", None)
+                    wc: Any = getattr(writer, "wait_closed", None)
                     if callable(wc):
                         await asyncio.wait_for(wc(), timeout=1.0)
                 raise
@@ -2265,7 +2265,7 @@ class RouterBleProxyClient:
             if w is not None:
                 with contextlib.suppress(Exception):
                     w.close()
-                    wc = getattr(w, "wait_closed", None)
+                    wc: Any = getattr(w, "wait_closed", None)
                     if callable(wc):
                         await finish_cleanup(wc(), grace=1.5)
 
