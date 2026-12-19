@@ -556,3 +556,103 @@ async def test_hub_bridges_expanded_ble_virtual_sensor_props() -> None:
             assert got is not None and got.value == exp, f"expected {(ts, tp)}={exp}, got {got}"
     finally:
         hub.stop()
+
+
+def test_ble_adapter_confirmed_online_ttl_allows_cloud_offline() -> None:
+    import time
+
+    from unihome.ble.adapter import _BLE_ONLINE_TTL_S
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    try:
+        did = "blt.3.ttl1"
+        keys = CachedKeyProvider()
+        adapter = BleAdapter(bus, keys)
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.CLOUD_HTTP,
+                [DeviceInfo(did=did, model="cleargrass.sensor_ht.dk1", name="TH", online=True)],
+            ),
+        )
+        adapter._emit_avail_online(did, TransportKind.BLE)
+        assert adapter.is_device_confirmed_online(did) is True
+        assert hub.device(did).online is True
+
+        # Age past TTL: cloud offline must now override stale BLE online state.
+        adapter._last_heard_did[did] = time.monotonic() - _BLE_ONLINE_TTL_S - 1.0
+        assert adapter.is_device_confirmed_online(did) is False
+        bus.publish(
+            topics.AVAILABILITY,
+            topics.AvailEvent(did, False, TransportKind.CLOUD_HTTP),
+        )
+        assert hub.device(did).online is False
+
+        # A fresh decoded BLE packet (even after clearing throttle) restores online=True.
+        adapter._avail_published.clear()
+        adapter._emit_avail_online(did, TransportKind.BLE)
+        assert adapter.is_device_confirmed_online(did) is True
+        assert hub.device(did).online is True
+    finally:
+        hub.stop()
+
+
+def test_linked_xiaomihub_confirmed_online_ttl_expires() -> None:
+    import time
+
+    from unihome.transports.xiaomihub.link.transport import (
+        _CONFIRMED_ONLINE_TTL_S,
+        LinkedXiaomiHubTransport,
+    )
+
+    bus = EventBus()
+    tr = LinkedXiaomiHubTransport(bus)
+    did = "1089505014"
+    assert tr.is_device_confirmed_online(did) is False
+    assert tr._mark_confirmed_online(did, emit=False) is True
+    assert tr.is_device_confirmed_online(did) is True
+
+    # Simulate stale confirmation older than TTL.
+    tr._confirmed_online_dids[did] = time.monotonic() - _CONFIRMED_ONLINE_TTL_S - 1.0
+    assert tr.is_device_confirmed_online(did) is False
+    assert tr._mark_confirmed_online(did, emit=False) is True
+    assert tr.is_device_confirmed_online(did) is True
+
+
+def test_miio_lan_and_xiaomihub_devices_events_pass_origin() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "unihome/transports/miio_lan/transport.py",
+        "unihome/transports/xiaomihub/transport.py",
+    ):
+        src = (root / rel).read_text(encoding="utf-8")
+        assert "publish(DEVICES, (" not in src and "publish(busmod.DEVICES, (" not in src, rel
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    try:
+        origin = object()
+        did = "123456"
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.MIIO_LAN,
+                [DeviceInfo(did=did, model="xiaomi.plug.test", name="Plug", online=True)],
+                origin=origin,
+            ),
+        )
+        assert hub.device(did).online is True
+        bus.publish(
+            topics.AVAILABILITY,
+            topics.AvailEvent(did, False, TransportKind.MIIO_LAN, origin=origin),
+        )
+        assert hub.device(did).online is False
+    finally:
+        hub.stop()

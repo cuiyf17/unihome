@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
-from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, EventBus
+from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.codes import ACTION_AMBIGUOUS_CODES, ACTION_UNSUPPORTED_CODES
 from unihome.core.types import (
     CLIENT_FILLED_ORIGIN,
@@ -1041,7 +1041,7 @@ class MiioLanTransport(Transport):
                         dev.last_hello = now
                         dev.online = True
                         dev.seen_ev.set()
-                        self.bus.publish(DEVICES, (self.kind, [discovered]))
+                        self.bus.publish(DEVICES, DevicesEvent(self.kind, [discovered], origin=self))
                         if discovered.did not in self._excluded:
                             self.bus.publish(AVAILABILITY, AvailEvent(discovered.did, True, self.kind, origin=self))
             else:

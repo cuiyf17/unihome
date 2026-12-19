@@ -76,6 +76,7 @@ BLE_VIRTUAL_ORIGIN = "ble_virtual"
 _MAX_PROXIES_PER_DEV = 32
 _MAX_UNKNOWN_SEEN = 64
 _AVAIL_REFRESH_S = 60.0
+_BLE_ONLINE_TTL_S = 1800.0
 _REBOOT_SILENCE_S = 600.0
 _RSSI_EWMA_ALPHA = 0.3
 _U64_MASK = 0xFFFFFFFFFFFFFFFF
@@ -269,6 +270,7 @@ class BleAdapter:
         "__weakref__",
         "_adv_listeners",
         "_avail_published",
+        "_last_heard_did",
         "_by_did",
         "_by_hub_node",
         "_clear_keys_fn",
@@ -354,6 +356,7 @@ class BleAdapter:
         self._mesh_nodes_listeners: list[Callable[[frozenset[str]], None]] = []
         self._adv_listeners: list[tuple[Callable[[Advertisement], None], bool]] = []
         self._avail_published: OrderedDict[tuple[str, TransportKind], float] = OrderedDict()
+        self._last_heard_did: OrderedDict[str, float] = OrderedDict()
         self._last_mesh_err_ts = -60.0
         self.on_unknown_device: Callable[[dict[str, Any]], None] | None = None
         self.stats: dict[str, int] = {
@@ -497,6 +500,7 @@ class BleAdapter:
         self._by_did.clear()
         self._by_hub_node.clear()
         self._avail_published.clear()
+        self._last_heard_did.clear()
         self._registered_keys.clear()
         if self._clear_keys_fn is not None:
             self._clear_keys_fn()
@@ -1084,11 +1088,20 @@ class BleAdapter:
                 return decode_convs(convs, data)
         return decode_object(eid, data, model=dev.model or "")
 
+    def is_device_confirmed_online(self, did: str) -> bool:
+        """Return True only if *did* produced a decoded BLE packet within ``_BLE_ONLINE_TTL_S``."""
+        ts = self._last_heard_did.get(did)
+        return ts is not None and (time.monotonic() - ts) < _BLE_ONLINE_TTL_S
+
     def _emit_avail_online(self, did: str, source: TransportKind) -> None:
         if not did or source is TransportKind.ESPHOME_MESH:
             return
-        key = (did, source)
         now = time.monotonic()
+        self._last_heard_did.pop(did, None)
+        if len(self._last_heard_did) >= _MAX_DEVS:
+            self._last_heard_did.popitem(last=False)
+        self._last_heard_did[did] = now
+        key = (did, source)
         last = self._avail_published.get(key)
         if last is not None and (now - last) < _AVAIL_REFRESH_S:
             return

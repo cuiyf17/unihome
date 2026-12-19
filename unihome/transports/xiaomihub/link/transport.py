@@ -47,6 +47,7 @@ from .config import LinkConfig
 
 _LOG = logging.getLogger(__name__)
 _MAX_DEVICES = 4096
+_CONFIRMED_ONLINE_TTL_S = 1800.0
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = 1 << 63
 _NONETYPE = type(None)
@@ -94,18 +95,21 @@ class LinkedXiaomiHubTransport(Transport):
         self._last_op_rtt_ms: dict[str, float] = {}
         self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
         self._pushed_event_dids: set[str] = set()
-        self._confirmed_online_dids: set[str] = set()
+        self._confirmed_online_dids: dict[str, float] = {}
 
     def is_device_confirmed_online(self, did: str) -> bool:
-        """Return True once *did* has live push/read/write/avail confirmation since snapshot."""
-        return did in self._confirmed_online_dids
+        """Return True once *did* has live push/read/write/avail confirmation within TTL."""
+        ts = self._confirmed_online_dids.get(did)
+        return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
 
     def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
-        if did in self._confirmed_online_dids:
-            return False
-        if len(self._confirmed_online_dids) >= 8192:
+        now = time.monotonic()
+        was_confirmed = self.is_device_confirmed_online(did)
+        if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
             self._confirmed_online_dids.clear()
-        self._confirmed_online_dids.add(did)
+        self._confirmed_online_dids[did] = now
+        if was_confirmed:
+            return False
         if emit and not self._is_excluded(did):
             dev = self._devs.get(did)
             if dev is not None and self._link_online(dev):
@@ -594,7 +598,7 @@ class LinkedXiaomiHubTransport(Transport):
         if self._pushed_event_dids:
             self._pushed_event_dids &= devs.keys()
         if self._confirmed_online_dids:
-            self._confirmed_online_dids &= devs.keys()
+            self._confirmed_online_dids = {k: v for k, v in self._confirmed_online_dids.items() if k in devs}
 
     def _cache_set(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
         self._cache[(did, siid, piid)] = (val, now)
@@ -686,7 +690,7 @@ class LinkedXiaomiHubTransport(Transport):
                             if not self._is_excluded(did):  # type: ignore[arg-type]
                                 self._publish_avail(did, self._link_online(dev), force=newly)  # type: ignore[arg-type]
                         else:
-                            self._confirmed_online_dids.discard(did)  # type: ignore[arg-type]
+                            self._confirmed_online_dids.pop(did, None)  # type: ignore[arg-type]
                             if not self._is_excluded(did):  # type: ignore[arg-type]
                                 self._publish_avail(did, False)  # type: ignore[arg-type]
         elif ftype == C.BRIDGE and isinstance(body, list) and body and isinstance(body[0], bool):

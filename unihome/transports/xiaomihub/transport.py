@@ -757,7 +757,7 @@ class XiaomiHubTransport(Transport):
 
     def _emit_devices(self) -> None:
         self._devices_handle = None
-        self.bus.publish(busmod.DEVICES, (self.kind, self._device_infos()))
+        self.bus.publish(busmod.DEVICES, busmod.DevicesEvent(self.kind, self._device_infos(), origin=self))
 
     def _device_infos(self) -> list[DeviceInfo]:
         out = []
