@@ -1050,6 +1050,10 @@ def _sign_clip_url(hass: Any, raw_path: str) -> str:
     return raw_path
 
 
+class _ClipDeletedError(Exception):
+    """Sentinel raised when a clip is deleted while being downloaded or saved."""
+
+
 class VideoClipArchive:
     """Manages Xiaomi cloud event clip downloading, AES decryption, concat, and retention."""
 
@@ -1589,7 +1593,7 @@ class VideoClipArchive:
             skey = (safe_did, file_id)
             async with self._io_lock:
                 if skey in self._deleted_fids:
-                    raise RuntimeError("clip deleted during download")
+                    raise _ClipDeletedError()
                 total_bytes = await run_blocking(
                     self.hass,
                     _replace_clip_outputs_sync,
@@ -1619,11 +1623,13 @@ class VideoClipArchive:
                 "thumbnail_url": f"{CLIP_VIEW_URL_PREFIX}/{safe_did}/{dst_thumb.name}" if thumb_bytes else "",
             }
         finally:
+            cleanup_task = asyncio.ensure_future(run_blocking(self.hass, shutil.rmtree, work_dir, True))
             try:
-                await asyncio.shield(run_blocking(self.hass, shutil.rmtree, work_dir, True))
+                await asyncio.shield(cleanup_task)
             except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    shutil.rmtree(work_dir, True)
+                if cleanup_task.done() and work_dir.exists():
+                    with contextlib.suppress(Exception):
+                        shutil.rmtree(work_dir, True)
                 raise
 
     def _find_camera_entity(self, did: str) -> tuple[Any | None, str]:
@@ -1765,6 +1771,9 @@ class VideoClipArchive:
                             )
                         except asyncio.CancelledError:
                             raise
+                        except _ClipDeletedError:
+                            skipped += 1
+                            continue
                         except Exception as err:
                             errors += 1
                             last_err = scrub_media_url(str(err) or type(err).__name__)[:200]
@@ -1775,6 +1784,9 @@ class VideoClipArchive:
                             )
                             continue
 
+                        if skey in self._deleted_fids:
+                            skipped += 1
+                            continue
                         if self._dir_gen != dir_gen:
                             return {"ok": True, "saved": saved, "skipped": skipped, "errors": errors}
                         saved += 1

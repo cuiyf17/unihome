@@ -1634,10 +1634,10 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
                 return
             node = await rt.esphome.set_switch(node_id, str(msg.get("entity") or "A1.开关"), bool(msg["state"]))
     except KeyError as err:
-        connection.send_error(msg["id"], "not_found", str(err))
+        connection.send_error(msg["id"], "not_found", scrub(str(err))[:200])
         return
     except PermissionError as err:
-        connection.send_error(msg["id"], "forbidden", str(err))
+        connection.send_error(msg["id"], "forbidden", scrub(str(err))[:200])
         return
     except Exception as err:
         _fail(connection, msg, err)

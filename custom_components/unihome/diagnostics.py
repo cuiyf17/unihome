@@ -401,7 +401,9 @@ def _performance_telemetry(rt: Any) -> dict[str, Any]:
             diag_fn: Any = getattr(tr, "diagnostic_stats", None)
             if sa.kind_str(kind_key) == "cloud_mqtt" and callable(diag_fn):
                 with suppress(Exception):
-                    cloud_mqtt_stats = dict(diag_fn())
+                    raw_stats = diag_fn()
+                    if isinstance(raw_stats, Mapping):
+                        cloud_mqtt_stats = dict(raw_stats)
             stats_fn = getattr(tr, "rust_engine_stats", None)
             if (kind_key == "ble" or callable(stats_fn)) and not ble_stats:
                 if callable(stats_fn):

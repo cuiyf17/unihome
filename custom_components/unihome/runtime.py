@@ -2327,6 +2327,7 @@ class UniHomeRuntime:
         active_keys_fn = getattr(self, "_active_refresh_keys", None)
         if (
             not stamp_heavy
+            and active_keys_fn is not None
             and getattr(active_keys_fn, "__func__", None) is UniHomeRuntime._active_refresh_keys
         ):
             raw_active_keys_fn = active_keys_fn
@@ -2590,6 +2591,9 @@ class UniHomeRuntime:
             )
             if not pairs or kind is None:
                 continue
+            from unihome.core.types import PropKey as _VrfPropKey
+
+            self._active_refresh_keys(did, [_VrfPropKey(did, s, p) for s, p in pairs], stamp_heavy=True)
             base_intervals = {
                 **{p: slow_interval for p in slow_pairs},
                 **{p: core_interval for p in core_pairs},
@@ -2701,7 +2705,7 @@ class UniHomeRuntime:
         if poll_only_if_no_local:
             return 0
         targets = self._vrf_collect_targets(
-            local_transports, router, poll_only_if_no_local=False
+            local_transports, router, poll_only_if_no_local=False, stamp_heavy=False
         )
         if not targets:
             return 0
@@ -3332,6 +3336,7 @@ class UniHomeRuntime:
                 router,
                 only_dids=vrf_pilot_dids,
                 poll_only_if_no_local=poll_only_if_no_local,
+                stamp_heavy=False,
             )
             if vrf_pilot_dids
             else []

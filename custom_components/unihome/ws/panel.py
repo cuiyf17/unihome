@@ -450,7 +450,7 @@ def ws_light_group_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
         return
     entities, ent_err = validate_light_group_entities(msg.get("entities"))
     if ent_err:
-        connection.send_error(msg["id"], "invalid_format", ent_err)
+        connection.send_error(msg["id"], "invalid_format", scrub(str(ent_err))[:200])
         return
 
     cur = normalize_light_groups(rt.option("light_groups"))

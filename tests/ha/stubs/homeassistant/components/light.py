@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 
+from collections.abc import Iterable
+
 from homeassistant.components._base import Entity, IntFlag, StrEnum
+from homeassistant.exceptions import HomeAssistantError
 
 ATTR_BRIGHTNESS = "brightness"
 ATTR_COLOR_TEMP_KELVIN = "color_temp_kelvin"
@@ -11,11 +14,23 @@ ATTR_TRANSITION = "transition"
 
 
 class ColorMode(StrEnum):
+    UNKNOWN = "unknown"
     ONOFF = "onoff"
     BRIGHTNESS = "brightness"
     COLOR_TEMP = "color_temp"
     RGB = "rgb"
     WHITE = "white"
+
+
+def filter_supported_color_modes(color_modes: Iterable[ColorMode]) -> set[ColorMode]:
+    modes = set(color_modes)
+    if not modes or ColorMode.UNKNOWN in modes:
+        raise HomeAssistantError
+    if ColorMode.ONOFF in modes and len(modes) > 1:
+        modes.remove(ColorMode.ONOFF)
+    if ColorMode.BRIGHTNESS in modes and len(modes) > 1:
+        modes.remove(ColorMode.BRIGHTNESS)
+    return modes
 
 
 class LightEntityFeature(IntFlag):

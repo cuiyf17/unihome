@@ -11,7 +11,6 @@ import re
 import time
 from typing import Any
 
-from homeassistant.components import light as ha_light
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
@@ -21,6 +20,7 @@ from homeassistant.components.light import (
     ColorMode,
     LightEntity,
     LightEntityFeature,
+    filter_supported_color_modes,
 )
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Context, callback
@@ -280,12 +280,10 @@ def _mode_strs_to_color_modes(ms: set[str]) -> set[ColorMode]:
 def _filter_color_modes(modes: set[ColorMode]) -> set[ColorMode]:
     if not modes:
         return {ColorMode.ONOFF}
-    ha_filter = getattr(ha_light, "filter_supported_color_modes", None)
-    if callable(ha_filter):
-        with contextlib.suppress(Exception):
-            filtered = ha_filter(modes)
-            if filtered:
-                return set(filtered)
+    with contextlib.suppress(Exception):
+        filtered = filter_supported_color_modes(modes)
+        if filtered:
+            return set(filtered)
     non_basic = {m for m in modes if m not in (ColorMode.ONOFF, ColorMode.BRIGHTNESS)}
     if non_basic:
         return non_basic

@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 
 from .._util import update_entry_options
 from ..const import DOMAIN, ROOT_CONFIRM_WORD, fast_copy
+from ..core.redact import scrub
 from .common import (
     _answer,
     _fail,
@@ -129,7 +130,7 @@ async def ws_gateway_control(hass: HomeAssistant, connection: Any, msg: dict, rt
             shell=shell,
         )
     except ControlError as e:
-        connection.send_error(msg["id"], "invalid_command", str(e))
+        connection.send_error(msg["id"], "invalid_command", scrub(str(e))[:200])
         return
     except Exception as e:
         _fail(connection, msg, e)
@@ -182,7 +183,7 @@ async def ws_central_ssh_probe(hass: HomeAssistant, connection: Any, msg: dict, 
             known_hosts=central_ssh_known_hosts(cfg_dir),
         ).validated()
     except ValueError as e:
-        connection.send_error(msg["id"], "invalid_settings", str(e))
+        connection.send_error(msg["id"], "invalid_settings", scrub(str(e))[:200])
         return
     async def _probe() -> dict[str, Any]:
         return (await probe_central_ssh(cfg)).to_dict()
@@ -230,7 +231,7 @@ def ws_central_ssh_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any
             plaintext=bool(msg.get("plaintext", True)),
         ).validated()
     except ValueError as e:
-        connection.send_error(msg["id"], "invalid_settings", str(e))
+        connection.send_error(msg["id"], "invalid_settings", scrub(str(e))[:200])
         return
     saved = {
         "enabled": cfg.enabled,

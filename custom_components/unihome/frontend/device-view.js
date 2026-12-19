@@ -2300,7 +2300,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
   if (!tempEnt && !humEnt) return "";
   const range = ["24h", "7d", "30d"].includes(draft.ht_range) ? draft.ht_range : "24h";
   const hasBoth = !!(tempEnt && humEnt);
-  let metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt ? "temp" : "hum");
+  let metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt && humEnt ? "both" : (tempEnt ? "temp" : "hum"));
   if (!hasBoth) metric = tempEnt ? "temp" : "hum";
 
   const tempUnit = tempEnt ? fmtUnit((entState(panel, tempEnt).attributes || {}).unit_of_measurement || tempEnt.unit || "°C", isZh) : "°C";
@@ -2506,7 +2506,7 @@ function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, is
   };
   const tInfo = readNum(tempEnt), hInfo = readNum(humEnt), bInfo = readNum(batEnt);
   const range = ["24h", "7d", "30d"].includes(draft.ht_range) ? draft.ht_range : "24h";
-  const metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt ? "temp" : "hum");
+  const metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt && humEnt ? "both" : (tempEnt ? "temp" : "hum"));
   const hist = _ensureHtHistory(panel, dev.did, tempEnt?.entity_id || "", humEnt?.entity_id || "", range);
   const tDelta = tempEnt?.entity_id ? _computeTrendDelta(hist.series[tempEnt.entity_id], range, 0.2) : null;
   const hDelta = humEnt?.entity_id ? _computeTrendDelta(hist.series[humEnt.entity_id], range, 1.0) : null;
@@ -4374,7 +4374,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       }
       return;
     case "ht_metric":
-      draft.ht_metric = ["temp", "hum", "both"].includes(ds.val) ? ds.val : "temp";
+      draft.ht_metric = ["temp", "hum", "both"].includes(ds.val) ? ds.val : "both";
       return renderDlg();
     case "ht_range":
       draft.ht_range = ["24h", "7d", "30d"].includes(ds.val) ? ds.val : "24h";

@@ -62,7 +62,7 @@ export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"
 export PYO3_PYTHON="$PY"
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-REMAP_FLAGS="--remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/cargo-registry --remap-path-prefix=${CARGO_HOME_DIR}/git/checkouts=/cargo-git --remap-path-prefix=${ROOT}=/src --remap-path-prefix=${HOME}=/home"
+REMAP_FLAGS="--remap-path-prefix=${HOME}=/home --remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/cargo-registry --remap-path-prefix=${CARGO_HOME_DIR}/git/checkouts=/cargo-git --remap-path-prefix=${ROOT}=/src"
 case "$RUST_TARGET" in
   aarch64-apple-darwin)
     TARGET_FLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup -C target-feature=+aes,+sha2 --cfg aes_armv8 --cfg polyval_armv8"

@@ -265,7 +265,7 @@ def _fail(
     from ..core.wizard import WizardError
 
     if isinstance(e, WizardError):
-        connection.send_error(msg["id"], e.code, str(e))
+        connection.send_error(msg["id"], e.code, scrub(str(e))[:200])
         return
     (logger or _LOG).log(level, "%s failed: %s", log_label or msg.get("type"), type(e).__name__)
     connection.send_error(msg["id"], "failed", f"{prefix}: {type(e).__name__}")

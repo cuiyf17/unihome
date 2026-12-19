@@ -1476,14 +1476,19 @@ try {
     hass.connection.sendMessagePromise = async (m) => m.type === "history/history_during_period"
       ? { "sensor.ht_s_temp": [{ s: "21.8", lu: nowSec }], "sensor.ht_s_hum": [{ s: "75", lu: nowSec }] }
       : origSend(m);
-    Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: { ht_metric: "temp" }, busy: new Set() });
     await new Promise((r) => setTimeout(r, 20));
-    const htSingleHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    const htSingleHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: { ht_metric: "temp" }, busy: new Set() });
     assert.match(htSingleHtml, /ht-note/);
     assert.match(htSingleHtml, /stroke-dasharray="4 4"/);
     const svgMatch = htSingleHtml.match(/<svg[^>]+ht-svg[^>]*>[\s\S]*?<\/svg>/);
     assert.ok(svgMatch);
     assert.equal((svgMatch[0].match(/y="163"/g) || []).length, 1);
+
+    // Default (empty draft) picks dual-axis ("both") when both temp and humidity exist
+    const htDefaultHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    assert.match(htDefaultHtml, /aria-pressed="true"[^>]*data-fn="ht_metric"[^>]*data-val="both"/);
+    assert.match(htDefaultHtml, /ht-stat-pair/);
 
     const lockNoCamDev = {
       did: "lock_no_cam_1", name: "入户门锁", model: "lumi.lock.bmcn04", room: "客厅",

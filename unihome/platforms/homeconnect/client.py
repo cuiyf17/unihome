@@ -363,7 +363,7 @@ class HomeConnectLanClient:
                                 await adapter.close()
                             if (
                                 not isinstance(exc, NotImplementedError)
-                                and "tls_psk:" not in low
+                                and not ("tls_psk:" in low and "unsupported" in low)
                                 and "ws_handshake:" not in low
                             ):
                                 await finish_cleanup(self.close())
