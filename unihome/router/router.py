@@ -261,13 +261,23 @@ class TransportRouter:
         self._seq = 0
         self._stopped = False
         self.resent_writes = 0                         # writes re-sent by the ordering guard
-        unsubs = [bus.subscribe(AVAILABILITY, self._on_availability),
-                  bus.subscribe(PROP, self._on_prop),
-                  bus.subscribe(EVENT, self._on_event)]
+        self._unsub: Callable[[], None] = _noop
+        self._subscribe_bus()
+
+    def _subscribe_bus(self) -> None:
+        if self._unsub is not _noop:
+            return
+        bus = self.bus
+        unsubs = (
+            bus.subscribe(AVAILABILITY, self._on_availability),
+            bus.subscribe(PROP, self._on_prop),
+            bus.subscribe(EVENT, self._on_event),
+        )
 
         def _unsub_all() -> None:
             for u in unsubs:
                 u()
+
         self._unsub = _unsub_all
 
     # ------------------------------------------------------------ setup
@@ -376,6 +386,8 @@ class TransportRouter:
         return self._pins.get(did)
 
     async def start(self) -> None:
+        self._stopped = False
+        self._subscribe_bus()
         res = await asyncio.gather(*(t.start() for t in self._transports), return_exceptions=True)
         for t, r in zip(self._transports, res, strict=False):
             if isinstance(r, BaseException):

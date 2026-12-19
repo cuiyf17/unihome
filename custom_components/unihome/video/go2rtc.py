@@ -656,13 +656,8 @@ class Go2RtcSupervisor:
 
     async def ensure_started(self) -> tuple[aiohttp.ClientSession, str]:
         """Boot go2rtc on a private Unix socket on demand (<100 ms) and return HTTP client session."""
-        self._cancel_idle_timer()
-        if self.running and self._session is not None and not self._session.closed:
-            if self._active_streams == 0:
-                self._schedule_idle_timer()
-            return self._session, "http://localhost"
-
         async with self._start_lock:
+            self._cancel_idle_timer()
             if self.running and self._session is not None and not self._session.closed:
                 if self._active_streams == 0:
                     self._schedule_idle_timer()
@@ -809,21 +804,23 @@ class Go2RtcSupervisor:
         return None
 
     async def async_get_snapshot(self, stream_id: str, sources: list[str]) -> bytes | None:
-        session, base_url = await self.ensure_started()
         self.acquire_stream_ref()
-        self._snapshot_seq += 1
-        snap_stream_id = f"{stream_id}__snap_{self._snapshot_seq}"
+        snap_stream_id: str | None = None
         try:
+            session, base_url = await self.ensure_started()
+            self._snapshot_seq += 1
+            snap_stream_id = f"{stream_id}__snap_{self._snapshot_seq}"
             await self.async_set_stream(snap_stream_id, sources)
             return await self._read_frame_jpeg(session, base_url, snap_stream_id)
         finally:
             try:
-                delete_task = asyncio.create_task(self.async_delete_stream(snap_stream_id))
-                try:
-                    await asyncio.shield(delete_task)
-                except asyncio.CancelledError:
-                    delete_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-                    raise
+                if snap_stream_id is not None:
+                    delete_task = asyncio.create_task(self.async_delete_stream(snap_stream_id))
+                    try:
+                        await asyncio.shield(delete_task)
+                    except asyncio.CancelledError:
+                        delete_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                        raise
             finally:
                 self.release_stream_ref()
 

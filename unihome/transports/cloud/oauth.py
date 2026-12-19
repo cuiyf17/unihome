@@ -29,6 +29,45 @@ DEFAULT_EXPIRES_S = 3600.0
 MIN_EXPIRES_S = 1.0
 MAX_EXPIRES_S = 315_360_000.0  # 10 years; prevents epoch+ttl overflow or subnormal rounding
 KEEPALIVE_S = 120.0  # idle HTTPS connection kept for the next poll
+_OAUTH_AUTH_ERROR_CODES = frozenset({
+    401,
+    403,
+    70016,
+    96001,
+    96006,
+    96008,
+    96009,
+    96010,
+    96011,
+    96012,
+    96013,
+    96014,
+    96015,
+    96016,
+    96017,
+})
+_OAUTH_AUTH_ERROR_HINTS = (
+    "invalid_grant",
+    "invalid_client",
+    "invalid_token",
+    "invalid code",
+    "invalid refresh",
+    "bad code",
+    "bad refresh",
+    "token invalid",
+    "expired",
+    "unauthorized",
+    "revoked",
+    "access denied",
+)
+
+
+def _is_oauth_auth_rejection(exc: CloudError) -> bool:
+    code = exc.code
+    if isinstance(code, int) and not isinstance(code, bool) and code in _OAUTH_AUTH_ERROR_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(hint in msg for hint in _OAUTH_AUTH_ERROR_HINTS)
 
 
 def _expires_in(v: Any) -> float:
@@ -198,7 +237,9 @@ class OAuthClient(_SessionOwner):
         try:
             res = _result(body, "get_token")
         except CloudError as e:
-            raise AuthError(str(e), code=e.code) from None
+            if _is_oauth_auth_rejection(e):
+                raise AuthError(str(e), code=e.code) from None
+            raise
         if not isinstance(res, dict) or not res.get("access_token") or not res.get("refresh_token"):
             raise AuthError("token endpoint returned no token")
         prev = self._token if isinstance(self._token, dict) else {}

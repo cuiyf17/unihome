@@ -135,8 +135,8 @@ def _str_list(v: Any) -> list[str]:
 
 def device_rows(res: Any, what: str) -> list[dict[str, Any]]:
     """Device entries of a device-list result (``{"list": [...]}``)."""
-    if not res:   # null / empty result: no devices
-        return []
+    if res is None:
+        raise CloudError(f"{what}: empty result (null)")
     if not isinstance(res, dict):
         raise CloudError(f"{what}: unexpected result type {type(res).__name__}")
     return _rows(res.get("list"))

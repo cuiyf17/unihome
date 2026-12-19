@@ -131,6 +131,7 @@ class CloudMqttTransport(Transport):
         self._pending_watch: set[str] = set()
         self._intent_ver: dict[str, int] = {}
         self._known_dids: set[str] = set(self._initial_dids)
+        self._online_dids: set[str] = set()
         self._unwatched_dids: set[str] = set()
         self._device_models: dict[str, str] = {}
         self._excluded: set[str] = set()
@@ -452,6 +453,14 @@ class CloudMqttTransport(Transport):
         self._sync_native_prop_diff()
         record_connected(self.health, state="connected")
 
+    def _mark_all_offline(self) -> None:
+        if not self._online_dids:
+            return
+        dids = list(self._online_dids)
+        self._online_dids.clear()
+        for did in dids:
+            self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, False, self.kind, origin=self))
+
     def _on_disconnect(self, err: BaseException | None) -> None:
         was_connected = bool(self.health.connected)
         self.health.connected = False
@@ -459,6 +468,7 @@ class CloudMqttTransport(Transport):
         self._pushed_dids.clear()
         self._pushed_keys.clear()
         self._prop_diff.clear()
+        self._mark_all_offline()
         sess = getattr(self.client, "session", None)
         clear_fn: Any = getattr(sess, "clear_prop_diff", None)
         if callable(clear_fn):
@@ -601,6 +611,7 @@ class CloudMqttTransport(Transport):
 
     async def stop(self) -> None:
         self._stopped = True
+        self._mark_all_offline()
         if self._unsub_devices is not None:
             self._unsub_devices()
             self._unsub_devices = None
@@ -995,7 +1006,12 @@ class CloudMqttTransport(Transport):
     def _state(self, did: str, msg: dict[str, Any]) -> None:
         ev = str(msg.get("event", "")).lower()
         if ev in ("online", "offline"):
-            self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, ev == "online", self.kind, origin=self))
+            online = ev == "online"
+            if online:
+                self._online_dids.add(did)
+            else:
+                self._online_dids.discard(did)
+            self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, online, self.kind, origin=self))
 
     # ---- Transport contract: push only ----
     async def list_devices(self) -> list[DeviceInfo]:

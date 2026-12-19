@@ -1285,7 +1285,7 @@ class VideoClipArchive:
 
     async def _async_initial_sync(self) -> None:
         with contextlib.suppress(OSError, ValueError):
-            root = resolve_archive_dir(self.hass, self.config()["storage_dir"])
+            root = await run_blocking(self.hass, resolve_archive_dir, self.hass, self.config()["storage_dir"])
             await run_blocking(self.hass, _cleanup_stale_tmp_sync, root)
             await self._ensure_seen_loaded(root)
             for did in list(self._last_clip_by_did):
@@ -1359,8 +1359,12 @@ class VideoClipArchive:
                 self._pending_sync_dids.add(did)
             self._schedule_followup_sync(delay_s=0.05)
             return
-        with contextlib.suppress(asyncio.CancelledError, Exception):
+        try:
             await self.async_sync(did=did, skip_if_busy=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def _ensure_seen_loaded(self, root: Path) -> None:
         if self._seen_loaded:
@@ -1640,9 +1644,7 @@ class VideoClipArchive:
             try:
                 await asyncio.shield(cleanup_task)
             except asyncio.CancelledError:
-                if cleanup_task.done() and work_dir.exists():
-                    with contextlib.suppress(Exception):
-                        shutil.rmtree(work_dir, True)
+                cleanup_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
                 raise
 
     def _find_camera_entity(self, did: str) -> tuple[Any | None, str]:

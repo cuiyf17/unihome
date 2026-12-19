@@ -379,7 +379,12 @@ class Hub:
         t = self._spec_tasks.pop(did, None)
         if t is not None and not t.done():
             t.cancel()
-        for store_map in (self._write_ts, self._unconfirmed_writes):
+        for store_map in (
+            self._write_ts,
+            self._last_write_seq,
+            self._last_device_ts,
+            self._unconfirmed_writes,
+        ):
             for k in [k for k in store_map if k.did == did]:
                 store_map.pop(k, None)
         self._bridging = {k for k in self._bridging if k.did != did}

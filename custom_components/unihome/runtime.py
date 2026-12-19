@@ -1159,6 +1159,11 @@ class UniHomeRuntime:
             self.bus.subscribe(avail, self._on_avail),
             self.hub.on_device(self._on_device),
         ]
+        on_spec = getattr(self.hub, "on_spec", None)
+        if callable(on_spec):
+            unsub_spec = on_spec(self._on_spec)
+            if callable(unsub_spec):
+                self._unsubs.append(unsub_spec)
         ha_bus = getattr(self.hass, "bus", None)
         listen = getattr(ha_bus, "async_listen", None)
         if callable(listen):
@@ -1239,7 +1244,7 @@ class UniHomeRuntime:
             if not task.done():
                 try:
                     return await asyncio.shield(task)
-                except BaseException:
+                except Exception:
                     return 0
             return 0
         return await self._run_seed_load()
@@ -5703,13 +5708,15 @@ class UniHomeRuntime:
                 if did.startswith("blt.")
                 else srcs
             )
-            if not (
-                _sleepy_wifi_cloud_pollable(info, eff_sleepy_srcs, sleepy_spec)
-                and self._sleepy_cloud_http_available(did)
-                and not self._has_active_verified_push(did, srcs)
-            ):
+            pollable = _sleepy_wifi_cloud_pollable(info, eff_sleepy_srcs, sleepy_spec)
+            has_push = self._has_active_verified_push(did, srcs)
+            if not pollable or has_push:
                 self._refreshing.discard(did)
                 self._refreshed.add(did)
+                self._notify(did, "prop", None)
+                return
+            if not self._sleepy_cloud_http_available(did):
+                self._refreshing.discard(did)
                 self._notify(did, "prop", None)
                 return
         ok = False
@@ -5905,6 +5912,13 @@ class UniHomeRuntime:
             ):
                 self._refreshing.add(did)
                 self._spawn(self._initial_refresh(did))
+
+    @callback
+    def _on_spec(self, did: str, _spec: Any = None) -> None:
+        if getattr(self, "_stopped", False) or not did:
+            return
+        if getattr(self, "_initial_sync_done", True):
+            self._spawn(self.async_add_device(did))
 
     @callback
     def _on_device(self, info: Any, is_new: bool) -> None:

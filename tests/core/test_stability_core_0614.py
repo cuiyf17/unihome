@@ -1,0 +1,470 @@
+"""Regression tests for 0.6.14 core cloud/BLE/router/hub stability fixes."""
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from unihome.ble.adapter import BleAdapter, BleKeyInfo, CachedKeyProvider
+from unihome.core import bus as topics
+from unihome.core.bus import EventBus
+from unihome.core.hub import Hub
+from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
+from unihome.router.router import TransportRouter
+from unihome.transports.base import DEVICE_OFFLINE_CODES, Transport, TransportError
+from unihome.transports.cloud.api import AuthError, CloudError, device_rows
+from unihome.transports.cloud.http_transport import CloudHttpTransport
+from unihome.transports.cloud.mqtt_transport import CloudMqttTransport
+from unihome.transports.cloud.oauth import OAuthApi, OAuthClient
+from unihome.transports.cloud.regions import CloudEndpoints
+from unihome.transports.cloud.tokens import MemoryTokenStore
+
+
+class _FakeCloudHttpApi:
+    max_batch = 10
+
+    def __init__(self, devices: list[DeviceInfo] | None = None) -> None:
+        self._devices: list[DeviceInfo] | None = list(devices or [])
+        self.code = 0
+
+    async def open(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def device_list(self) -> list[DeviceInfo]:
+        return self._devices  # type: ignore[return-value]
+
+    async def prop_get(self, keys: list[PropKey], source: TransportKind) -> list[PropValue]:
+        return [PropValue(k, None if self.code else True, self.code, source=source) for k in keys]
+
+    async def prop_set(self, values: list[PropValue], source: TransportKind) -> list[PropValue]:
+        return [PropValue(v.key, v.value, self.code, source=source) for v in values]
+
+    async def action(self, call: ActionCall) -> dict[str, Any]:
+        return {"code": 0}
+
+
+class _DummyMqttClient:
+    def __init__(self, host: str, port: int, **kw: Any) -> None:
+        self.host = host
+        self.port = port
+        self.client_id = kw.get("client_id", "")
+        self.on_message = kw["on_message"]
+        self.on_connect = kw["on_connect"]
+        self.on_disconnect = kw["on_disconnect"]
+        self.reconnect = True
+        self.connected = False
+        self.ssl = kw.get("ssl")
+        self._subs: dict[str, int] = {}
+
+    async def start(self) -> None:
+        self.connected = True
+        self.on_connect()
+
+    async def stop(self) -> None:
+        self.connected = False
+        self.on_disconnect(None)
+
+    async def subscribe(self, topic: str, qos: int = 1) -> int:
+        self._subs[topic] = qos
+        return qos
+
+    async def unsubscribe(self, topic: str) -> None:
+        self._subs.pop(topic, None)
+
+
+class _DummyWriteTransport(Transport):
+    kind = TransportKind.XIAOMIHUB
+    supports_push = True
+
+    def __init__(self, bus: EventBus, dids: set[str]) -> None:
+        super().__init__(bus)
+        self._dids = set(dids)
+        self.writes: list[list[PropValue]] = []
+
+    def can_reach(self, did: str) -> bool:
+        return did in self._dids
+
+    async def start(self) -> None:
+        self.health.connected = True
+        self.health.state = "connected"
+
+    async def stop(self) -> None:
+        self.health.connected = False
+        self.health.state = "idle"
+
+    async def list_devices(self) -> list[DeviceInfo]:
+        return [DeviceInfo(did=d, model="test.switch.v1") for d in sorted(self._dids)]
+
+    async def get_props(self, keys: Any) -> list[PropValue]:
+        return [PropValue(k, True, 0, source=self.kind) for k in keys]
+
+    async def set_props(self, values: Any) -> list[PropValue]:
+        vals = list(values)
+        self.writes.append(vals)
+        return [PropValue(v.key, v.value, 0, source=self.kind) for v in vals]
+
+    async def call_action(self, call: ActionCall) -> dict[str, Any]:
+        return {"code": 0}
+
+
+class _FakeResp:
+    def __init__(self, status: int, body: Any) -> None:
+        self.status = status
+        self._body = body
+
+    async def json(self, content_type: str | None = None) -> Any:
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+    async def __aenter__(self) -> _FakeResp:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+
+class _FakeSession:
+    def __init__(self, resp: _FakeResp) -> None:
+        self._resp = resp
+        self.closed = False
+
+    def get(self, *args: Any, **kw: Any) -> _FakeResp:
+        return self._resp
+
+
+async def test_cloud_http_hub_offline_codes_and_recovery() -> None:
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    try:
+        off_code = next(iter(DEVICE_OFFLINE_CODES))
+        api = _FakeCloudHttpApi([DeviceInfo(did="1089505014", model="giot.plug.v6shsm", online=True)])
+        tr = CloudHttpTransport(bus, api, list_on_start=False, refresh_interval_s=0)
+        devs_events: list[Any] = []
+        bus.subscribe(topics.DEVICES, devs_events.append)
+
+        await tr.list_devices()
+        assert isinstance(devs_events[-1], topics.DevicesEvent)
+        assert devs_events[-1].origin is tr
+        assert hub.device("1089505014") is not None
+        assert hub.device("1089505014").online is True
+
+        api.code = off_code
+        await tr.get_props([PropKey("1089505014", 2, 1)])
+        assert tr.devices["1089505014"].online is False
+        assert hub.device("1089505014").online is False
+
+        api.code = 0
+        await tr.get_props([PropKey("1089505014", 2, 1)])
+        assert tr.devices["1089505014"].online is True
+        assert hub.device("1089505014").online is True
+        await tr.stop()
+    finally:
+        hub.stop()
+
+
+async def test_cloud_http_missing_did_emits_offline_and_null_result_keeps_devices() -> None:
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    avail: list[Any] = []
+    bus.subscribe(topics.AVAILABILITY, avail.append)
+    try:
+        api = _FakeCloudHttpApi([
+            DeviceInfo(did="d1", model="xiaomi.plug.v1", online=True),
+            DeviceInfo(did="d2", model="xiaomi.plug.v1", online=True),
+        ])
+        tr = CloudHttpTransport(bus, api, list_on_start=False, refresh_interval_s=0)
+        await tr.list_devices()
+        assert hub.device("d1").online is True
+        assert hub.device("d2").online is True
+
+        # device_rows(None) must raise CloudError instead of returning [].
+        with pytest.raises(CloudError):
+            device_rows(None, "device_list")
+
+        # OAuthApi with {"code": 0, "result": None} must also raise CloudError.
+        oauth = OAuthClient(
+            CloudEndpoints.for_region("cn"),
+            MemoryTokenStore(),
+            client_id="12345",
+            redirect_uri="http://127.0.0.1/cb",
+            session=_FakeSession(_FakeResp(200, {"code": 0, "result": None})),  # type: ignore[arg-type]
+        )
+        oapi = OAuthApi(oauth)
+
+        async def _null_call(path: str, payload: dict[str, Any]) -> Any:
+            return {"code": 0, "result": None}
+
+        oapi._call = _null_call  # type: ignore[method-assign]
+        with pytest.raises(CloudError):
+            await oapi.device_list()
+
+        # Direct API returning None must not wipe _devices or mark devices offline.
+        api._devices = None
+        avail.clear()
+        with pytest.raises(TransportError):
+            await tr.list_devices()
+        assert set(tr.devices) == {"d1", "d2"}
+        assert avail == []
+        assert hub.device("d1").online is True
+        assert hub.device("d2").online is True
+
+        # Valid refresh omitting d2 emits AvailEvent("d2", False, CLOUD_HTTP, origin=tr).
+        api._devices = [DeviceInfo(did="d1", model="xiaomi.plug.v1", online=True)]
+        await tr.list_devices()
+        assert set(tr.devices) == {"d1"}
+        assert any(
+            isinstance(ev, topics.AvailEvent)
+            and ev == ("d2", False, TransportKind.CLOUD_HTTP)
+            and ev.origin is tr
+            for ev in avail
+        )
+        assert hub.device("d1").online is True
+        assert hub.device("d2").online is False
+        await tr.stop()
+    finally:
+        hub.stop()
+
+
+async def test_ble_advertisement_restores_availability_once_per_recovery() -> None:
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    avail: list[Any] = []
+    bus.subscribe(topics.AVAILABILITY, avail.append)
+    try:
+        did = "blt.3.sensor1"
+        mac = "AA:BB:CC:DD:EE:01"
+        cloud_origin = object()
+        bus.publish(
+            topics.DEVICES,
+            topics.DevicesEvent(
+                TransportKind.CLOUD_HTTP,
+                [DeviceInfo(did=did, model="miaomiaoce.sensor_ht.t2", mac=mac, online=True)],
+                origin=cloud_origin,
+            ),
+        )
+        bus.publish(
+            topics.AVAILABILITY,
+            topics.AvailEvent(did, False, TransportKind.CLOUD_HTTP, origin=cloud_origin),
+        )
+        assert hub.device(did).online is False
+
+        adapter = BleAdapter(bus, CachedKeyProvider([BleKeyInfo(mac=mac, did=did, model="miaomiaoce.sensor_ht.t2")]))
+        # Plain MiBeacon v2 with MAC + object 0x1004 (temperature 23.4 C = 0x00EA)
+        mac_le = bytes(int(p, 16) for p in reversed(mac.split(":")))
+        frame1 = bytes([0x50, 0x20, 0xAA, 0x05, 0x01]) + mac_le + bytes([0x04, 0x10, 0x02, 0xEA, 0x00])
+        frame2 = bytes([0x50, 0x20, 0xAA, 0x05, 0x02]) + mac_le + bytes([0x04, 0x10, 0x02, 0xEB, 0x00])
+
+        avail.clear()
+        assert adapter.ingest_mibeacon(frame1) >= 1
+        assert hub.device(did).online is True
+        ble_avails = [
+            ev for ev in avail
+            if isinstance(ev, topics.AvailEvent) and ev == (did, True, TransportKind.BLE)
+        ]
+        assert len(ble_avails) == 1
+        assert ble_avails[0].origin is adapter
+
+        # Immediate second advertisement must not spam AVAILABILITY.
+        assert adapter.ingest_mibeacon(frame2) >= 1
+        ble_avails = [
+            ev for ev in avail
+            if isinstance(ev, topics.AvailEvent) and ev == (did, True, TransportKind.BLE)
+        ]
+        assert len(ble_avails) == 1
+    finally:
+        hub.stop()
+
+
+async def test_mqtt_disconnect_and_stop_publish_offline_for_online_dids() -> None:
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    avail: list[Any] = []
+    bus.subscribe(topics.AVAILABILITY, avail.append)
+    try:
+        oauth = OAuthClient(
+            CloudEndpoints.for_region("cn"),
+            MemoryTokenStore(),
+            client_id="12345",
+            redirect_uri="http://127.0.0.1/cb",
+        )
+        tr = CloudMqttTransport(bus, oauth, client_factory=_DummyMqttClient)  # type: ignore[arg-type]
+        await tr.start()
+        hub.merge_devices(
+            TransportKind.CLOUD_MQTT,
+            [
+                DeviceInfo(did="m1", model="xiaomi.light.v1"),
+                DeviceInfo(did="m2", model="xiaomi.light.v1"),
+            ],
+            origin=tr,
+        )
+
+        # m1 marked online, m2 never marked online
+        tr._state("m1", {"event": "online"})
+        assert hub.device("m1").online is True
+
+        # Disconnect publishes offline for m1 only
+        avail.clear()
+        tr._on_disconnect(EOFError("lost"))
+        assert avail == [("m1", False, TransportKind.CLOUD_MQTT)]
+        assert avail[0].origin is tr
+        assert hub.device("m1").online is False
+
+        # Reconnect + live online message restores m1; stop() publishes offline
+        tr.client.on_connect()
+        tr._state("m1", {"event": "online"})
+        assert hub.device("m1").online is True
+        avail.clear()
+        await tr.stop()
+        assert avail == [("m1", False, TransportKind.CLOUD_MQTT)]
+        assert avail[0].origin is tr
+        assert hub.device("m1").online is False
+    finally:
+        hub.stop()
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "exc_cls"),
+    [
+        (401, {"code": 0}, AuthError),
+        (403, {"code": 0}, AuthError),
+        (200, {"code": 0, "result": {}}, AuthError),
+        (200, {"code": 0, "result": {"access_token": "a"}}, AuthError),
+        (200, {"code": 96013, "message": "bad code"}, AuthError),
+        (200, {"code": 96014, "message": "expired"}, AuthError),
+        (200, {"code": -1, "message": "invalid_grant"}, AuthError),
+        (200, {"code": 429, "message": "rate limit exceeded"}, CloudError),
+        (200, {"code": -10000, "message": "system busy"}, CloudError),
+        (200, ["malformed"], CloudError),
+        (200, ValueError("not json"), CloudError),
+    ],
+)
+async def test_oauth_token_request_error_classification(
+    status: int,
+    body: Any,
+    exc_cls: type[CloudError],
+) -> None:
+    session = _FakeSession(_FakeResp(status, body))
+    client = OAuthClient(
+        CloudEndpoints.for_region("cn"),
+        MemoryTokenStore(),
+        client_id="12345",
+        redirect_uri="http://127.0.0.1/cb",
+        session=session,  # type: ignore[arg-type]
+    )
+    if exc_cls is AuthError:
+        with pytest.raises(AuthError):
+            await client._token_request({"refresh_token": "rt"})
+    else:
+        with pytest.raises(CloudError) as exc_info:
+            await client._token_request({"refresh_token": "rt"})
+        assert not isinstance(exc_info.value, AuthError)
+
+
+async def test_router_restart_restores_writes_and_bus_hooks() -> None:
+    bus = EventBus()
+    tr = _DummyWriteTransport(bus, {"d1"})
+    router = TransportRouter([tr], bus)
+    await router.start()
+    try:
+        # Bus hooks active after first start
+        bus.publish(topics.AVAILABILITY, ("d1", False, TransportKind.XIAOMIHUB))
+        assert router._breakers[(tr.kind.value, "d1")].state.name == "OPEN"
+        bus.publish(topics.AVAILABILITY, ("d1", True, TransportKind.XIAOMIHUB))
+        assert router._breakers[(tr.kind.value, "d1")].state.name == "CLOSED"
+        bus.publish(topics.PROP, PropValue(PropKey("d1", 2, 1), True, source=TransportKind.XIAOMIHUB))
+        assert "d1" in router._last_push_did
+
+        await router.stop()
+        with pytest.raises(TransportError, match="router stopped"):
+            await router.set_props([PropValue(PropKey("d1", 2, 1), False)])
+
+        # Clear push marker and confirm stopped router does not receive bus events
+        router._last_push_did.clear()
+        bus.publish(topics.PROP, PropValue(PropKey("d1", 2, 1), False, source=TransportKind.XIAOMIHUB))
+        assert "d1" not in router._last_push_did
+
+        # Restart restores _stopped = False, writes, and bus hooks without double-subscribing
+        await router.start()
+        assert router._stopped is False
+        res = await router.set_props([PropValue(PropKey("d1", 2, 1), False)])
+        assert res[0].code == 0
+        assert len(tr.writes) == 1
+
+        router._last_push_did.clear()
+        bus.publish(topics.PROP, PropValue(PropKey("d1", 2, 1), True, source=TransportKind.XIAOMIHUB))
+        assert "d1" in router._last_push_did
+        bus.publish(topics.AVAILABILITY, ("d1", False, TransportKind.XIAOMIHUB))
+        assert router._breakers[(tr.kind.value, "d1")].state.name == "OPEN"
+        bus.publish(topics.AVAILABILITY, ("d1", True, TransportKind.XIAOMIHUB))
+        assert router._breakers[(tr.kind.value, "d1")].state.name == "CLOSED"
+        assert len(bus._subs[topics.AVAILABILITY]) == 1
+        assert len(bus._subs[topics.PROP]) == 1
+        assert len(bus._subs[topics.EVENT]) == 1
+
+        await router.start()
+        assert len(bus._subs[topics.PROP]) == 1
+    finally:
+        await router.stop()
+
+
+def test_hub_forget_device_prunes_write_seq_and_device_ts() -> None:
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    k1 = PropKey("d1", 2, 1)
+    k2 = PropKey("d2", 2, 1)
+    hub._write_ts[k1] = 1.0
+    hub._write_ts[k2] = 2.0
+    hub._last_write_seq[k1] = 10
+    hub._last_write_seq[k2] = 20
+    hub._last_device_ts[k1] = 100.0
+    hub._last_device_ts[k2] = 200.0
+    hub._unconfirmed_writes[k1] = (1.0, True)
+    hub._unconfirmed_writes[k2] = (2.0, False)
+
+    hub.forget_device("d1")
+
+    assert k1 not in hub._write_ts and k2 in hub._write_ts
+    assert k1 not in hub._last_write_seq and k2 in hub._last_write_seq
+    assert k1 not in hub._last_device_ts and k2 in hub._last_device_ts
+    assert k1 not in hub._unconfirmed_writes and k2 in hub._unconfirmed_writes
+
+
+async def test_cloud_http_stop_cancels_both_tasks_when_cancelled() -> None:
+    bus = EventBus()
+    api = _FakeCloudHttpApi([])
+    tr = CloudHttpTransport(bus, api, list_on_start=False, refresh_interval_s=300.0)
+
+    async def _slow_loop() -> None:
+        await asyncio.sleep(300.0)
+
+    retry_task = asyncio.create_task(_slow_loop())
+    refresh_task = asyncio.create_task(_slow_loop())
+    tr._retry_task = retry_task
+    tr._refresh_task = refresh_task
+    await asyncio.sleep(0)
+
+    stop_task = asyncio.create_task(tr.stop())
+    await asyncio.sleep(0)
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+
+    assert tr._stopping is True
+    assert retry_task.done() and retry_task.cancelled()
+    assert refresh_task.done() and refresh_task.cancelled()
+    assert tr._retry_task is None
+    assert tr._refresh_task is None

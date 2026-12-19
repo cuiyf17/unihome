@@ -11,7 +11,7 @@ from unihome.core import bus as topics
 from unihome.core.bus import EventBus
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.net.backoff import Backoff
-from unihome.net.engine import cancel_task, clamp_rtt_spike
+from unihome.net.engine import cancel_tasks, clamp_rtt_spike, finish_cleanup
 from unihome.net.pathlog import short_reason, warn_path
 from unihome.transports._common import normalize_excluded
 from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, Transport, TransportError
@@ -127,14 +127,20 @@ class CloudHttpTransport(Transport):
 
     async def stop(self) -> None:
         self._stopping = True
+        await finish_cleanup(self._stop_impl())
+
+    async def _stop_impl(self) -> None:
+        retry_task = self._retry_task
+        refresh_task = self._refresh_task
         try:
-            await cancel_task(self._retry_task)
-            await cancel_task(self._refresh_task)
+            await cancel_tasks((retry_task, refresh_task), exclude_current=True)
         finally:
-            self._retry_task = None
-            self._refresh_task = None
+            if self._retry_task is retry_task:
+                self._retry_task = None
+            if self._refresh_task is refresh_task:
+                self._refresh_task = None
             self._rtt_spike_pending = False
-            await asyncio.shield(self.api.close())
+            await self.api.close()
             self.health.connected = False
             self.health.state = "idle"
 
@@ -226,18 +232,32 @@ class CloudHttpTransport(Transport):
         self._excluded = normalize_excluded(excluded)
 
     async def list_devices(self) -> list[DeviceInfo]:
-        devs = await self._timed(lambda: self.api.device_list(), "device list")
-        self._devices = {d.did: d for d in devs}
+        async def _fetch_devices() -> list[DeviceInfo]:
+            res = await self.api.device_list()
+            if res is None:
+                raise TransportError("device list: empty result (null)")
+            return res
+
+        devs = await self._timed(_fetch_devices, "device list")
+        prev_devices = self._devices
+        new_devices = {d.did: d for d in devs}
+        self._devices = new_devices
         reg = getattr(self.api, "register_device_models", None)
         if callable(reg):
             reg(devs)
             self._models_registered = True
-        self.bus.publish(topics.DEVICES, (self.kind, devs))
+        self.bus.publish(topics.DEVICES, topics.DevicesEvent(self.kind, devs, origin=self))
         for d in devs:
             if d.online is not None:
                 self.bus.publish(
                     topics.AVAILABILITY,
                     topics.AvailEvent(d.did, d.online, self.kind, origin=self),
+                )
+        for did in prev_devices:
+            if did not in new_devices:
+                self.bus.publish(
+                    topics.AVAILABILITY,
+                    topics.AvailEvent(did, False, self.kind, origin=self),
                 )
         return devs
 

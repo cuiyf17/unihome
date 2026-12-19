@@ -75,6 +75,7 @@ _MAX_DEVS = 4096
 BLE_VIRTUAL_ORIGIN = "ble_virtual"
 _MAX_PROXIES_PER_DEV = 32
 _MAX_UNKNOWN_SEEN = 64
+_AVAIL_REFRESH_S = 60.0
 _REBOOT_SILENCE_S = 600.0
 _RSSI_EWMA_ALPHA = 0.3
 _U64_MASK = 0xFFFFFFFFFFFFFFFF
@@ -265,7 +266,9 @@ def _advance_u32_window(
 
 class BleAdapter:
     __slots__ = (
+        "__weakref__",
         "_adv_listeners",
+        "_avail_published",
         "_by_did",
         "_by_hub_node",
         "_clear_keys_fn",
@@ -350,6 +353,7 @@ class BleAdapter:
         self._mesh_listeners: list[Callable[[meshmod.MeshMessage, str], None]] = []
         self._mesh_nodes_listeners: list[Callable[[frozenset[str]], None]] = []
         self._adv_listeners: list[tuple[Callable[[Advertisement], None], bool]] = []
+        self._avail_published: OrderedDict[tuple[str, TransportKind], float] = OrderedDict()
         self._last_mesh_err_ts = -60.0
         self.on_unknown_device: Callable[[dict[str, Any]], None] | None = None
         self.stats: dict[str, int] = {
@@ -492,6 +496,7 @@ class BleAdapter:
         self._devs_u64.clear()
         self._by_did.clear()
         self._by_hub_node.clear()
+        self._avail_published.clear()
         self._registered_keys.clear()
         if self._clear_keys_fn is not None:
             self._clear_keys_fn()
@@ -1079,6 +1084,23 @@ class BleAdapter:
                 return decode_convs(convs, data)
         return decode_object(eid, data, model=dev.model or "")
 
+    def _emit_avail_online(self, did: str, source: TransportKind) -> None:
+        if not did or source is TransportKind.ESPHOME_MESH:
+            return
+        key = (did, source)
+        now = time.monotonic()
+        last = self._avail_published.get(key)
+        if last is not None and (now - last) < _AVAIL_REFRESH_S:
+            return
+        self._avail_published.pop(key, None)
+        if len(self._avail_published) >= _MAX_DEVS:
+            self._avail_published.popitem(last=False)
+        self._avail_published[key] = now
+        self.bus.publish(
+            busmod.AVAILABILITY,
+            busmod.AvailEvent(did, True, source, origin=self),
+        )
+
     def _publish_object_pairs(
         self,
         dev: _Dev,
@@ -1121,6 +1143,8 @@ class BleAdapter:
             self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=source,
                                                     origin=BLE_VIRTUAL_ORIGIN))
             n += 1
+        if n > 0:
+            self._emit_avail_online(dev.did, source)
         self.stats["published"] += n
         return n
 
@@ -1225,6 +1249,8 @@ class BleAdapter:
             self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=src,
                                                     origin=BLE_VIRTUAL_ORIGIN))
             n += 1
+        if n > 0:
+            self._emit_avail_online(dev.did, src)
         self.stats["published"] += n
         return n
 
@@ -1275,6 +1301,8 @@ class BleAdapter:
             self.bus.publish(busmod.PROP, PropValue(PropKey(dev.did, siid, piid), rssi, source=src,
                                                     origin=BLE_VIRTUAL_ORIGIN))
             n += 1
+        if n > 0:
+            self._emit_avail_online(dev.did, src)
         self.stats["published"] += n
         return n
 
@@ -1526,7 +1554,10 @@ class BleAdapter:
                 continue
             elem_idx = self._mesh_elem_idx.get(m.src, 0)
             self._record_mesh_proxy_obs(node, source_node, rssi, m.ttl, adv_mac, won_dedup=True)
-            n += self._publish_mesh(node, m, source, elem_idx=elem_idx)
+            pub = self._publish_mesh(node, m, source, elem_idx=elem_idx)
+            if pub > 0:
+                self._emit_avail_online(node.did, source if source is not None else TransportKind.BLE)
+            n += pub
         return n
 
     def _publish_prop(self, did: str, siid: int, piid: int, value: Any, source: TransportKind) -> int:

@@ -6,7 +6,7 @@ import contextlib
 import logging
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from homeassistant.config_entries import ConfigEntry
@@ -158,6 +158,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
 
     account = (data.get(INJECT_ACCOUNT) or _account)(hass, entry)
     rt: UniHomeRuntime | None = None
+    stack: Any = None
     platforms_attempted = False
     try:
         if not getattr(account, "client_id", True):
@@ -235,7 +236,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                 if data.get("_preload_task") is task:
                     data.pop("_preload_task", None)
 
-        await asyncio.gather(_preload_haier(), _preload_event_loop_caches())
+        await asyncio.gather(
+            _preload_haier(),
+            _preload_event_loop_caches(),
+            _preload_assist_pipeline(hass),
+        )
         spec_loader = await _load_spec_loader()
         try:
             config_dir = getattr(getattr(hass, "config", None), "config_dir", None)
@@ -395,6 +400,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             if getattr(entry, "runtime_data", None) is rt:
                 entry.runtime_data = None
         else:
+            if stack is not None:
+                was_started = getattr(stack, "started", None)
+                stop_stack = getattr(stack, "stop", None)
+                if callable(stop_stack):
+                    try:
+                        await sa.maybe_await(stop_stack())
+                    except Exception:
+                        _LOG.debug("stack cleanup after setup failure failed", exc_info=True)
+                if was_started is False:
+                    for name in ("ble_source", "router", "hub"):
+                        obj = getattr(stack, name, None)
+                        stop_fn = getattr(obj, "stop", None)
+                        if callable(stop_fn):
+                            try:
+                                await sa.maybe_await(stop_fn())
+                            except Exception:
+                                _LOG.debug("%s cleanup after setup failure failed", name, exc_info=True)
+                close_stack = getattr(stack, "async_close", None) or getattr(stack, "close", None)
+                if callable(close_stack):
+                    try:
+                        await sa.maybe_await(close_stack())
+                    except Exception:
+                        _LOG.debug("stack close after setup failure failed", exc_info=True)
             close = getattr(account, "async_close", None)
             if callable(close):
                 try:
@@ -458,6 +486,19 @@ def _has_ha_component(hass: Any, *names: str) -> bool:
     if not comps:
         return True
     return any(n in comps for n in names)
+
+
+async def _preload_assist_pipeline(hass: HomeAssistant) -> None:
+    """Import ``assist_pipeline`` off the event loop when Assist is available."""
+    if not _has_ha_component(hass, "assist_pipeline"):
+        return
+    try:
+        from homeassistant.helpers.importlib import async_import_module
+
+        await async_import_module(hass, "homeassistant.components.assist_pipeline")
+        await async_import_module(hass, "homeassistant.components.assist_pipeline.pipeline")
+    except Exception:
+        _LOG.debug("assist_pipeline preload skipped", exc_info=True)
 
 
 async def _ensure_smartcore_gemini_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: Any) -> None:
@@ -536,9 +577,38 @@ def _reload_lock_for(hass: HomeAssistant, _entry_id: str = "") -> asyncio.Lock:
     return lock
 
 
+@contextlib.asynccontextmanager
+async def _acquire_reload_lock(hass: HomeAssistant, entry_id: str = "") -> AsyncIterator[None]:
+    """Serialize reload/unload/live-options; reentrant within the same task."""
+    dom = hass.data.setdefault(DOMAIN, {})
+    lock = _reload_lock_for(hass, entry_id)
+    holders = dom.setdefault("_reload_lock_holders", {})
+    key = id(lock)
+    me = asyncio.current_task()
+    if me is not None and holders.get(key) is me:
+        yield
+        return
+    async with lock:
+        if me is not None:
+            holders[key] = me
+        try:
+            yield
+        finally:
+            if me is not None and holders.get(key) is me:
+                holders.pop(key, None)
+
+
+def _live_runtime_active(entry: UniHomeConfigEntry, rt: Any) -> bool:
+    return (
+        rt is not None
+        and getattr(entry, "runtime_data", None) is rt
+        and not bool(getattr(rt, "_stopped", False))
+    )
+
+
 async def async_locked_reload(hass: HomeAssistant, entry_id: str) -> None:
     """Serialize config-entry reloads across options listeners and WS handlers."""
-    async with _reload_lock_for(hass, entry_id):
+    async with _acquire_reload_lock(hass, entry_id):
         get_entry = getattr(hass.config_entries, "async_get_entry", None)
         if callable(get_entry) and get_entry(entry_id) is None:
             return
@@ -564,7 +634,10 @@ def _can_apply_options_live(entry: UniHomeConfigEntry) -> bool:
 
 
 async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
-    rt: UniHomeRuntime = entry.runtime_data  # type: ignore[assignment]
+    rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
+    if not _live_runtime_active(entry, rt):
+        return
+    assert rt is not None
     cur_opts = dict(entry.options)
     prev_opts, rt.applied_options = rt.applied_options, cur_opts
     if cur_opts.get("log_level") != prev_opts.get("log_level"):
@@ -573,8 +646,12 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
         rt.apply_pins()          # live changes (pins, import filters, display): no stack rebuild
     if cur_opts.get("filters") != prev_opts.get("filters"):
         await rt.async_apply_filters()
+        if not _live_runtime_active(entry, rt):
+            return
     if cur_opts.get("display") != prev_opts.get("display"):
         await rt.async_apply_display(prev_opts)
+        if not _live_runtime_active(entry, rt):
+            return
     if cur_opts.get("auto_enable_switch_flex_mode") and not prev_opts.get("auto_enable_switch_flex_mode"):
         rt.schedule_switch_flex_mode(force=True)
     if (
@@ -619,9 +696,13 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
         if ai is not None:
             ai.apply_options()
             await _ensure_ai_agent(hass, entry, rt)
+            if not _live_runtime_active(entry, rt):
+                return
         elif isinstance(cur_opts.get("ai"), Mapping) and cur_opts["ai"].get("enabled"):
             if getattr(rt, "ai", None) is not None:
                 await _ensure_ai_agent(hass, entry, rt)
+                if not _live_runtime_active(entry, rt):
+                    return
     if cur_opts.get("smartcore") != prev_opts.get("smartcore"):
         sc_opt = cur_opts.get("smartcore")
         any_sc_on = isinstance(sc_opt, Mapping) and any(
@@ -633,25 +714,32 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
             sc_mgr = getattr(rt, "smartcore", None)
         if sc_mgr is not None:
             await sc_mgr.async_apply_options()
+            if not _live_runtime_active(entry, rt):
+                return
         if _smartcore_gemini_enabled(cur_opts):
             await _ensure_smartcore_gemini_agent(hass, entry, rt)
+            if not _live_runtime_active(entry, rt):
+                return
     if cur_opts.get("router_wan") != prev_opts.get("router_wan"):
         rw_opt = cur_opts.get("router_wan")
         rw_en = isinstance(rw_opt, Mapping) and bool(rw_opt.get("enabled"))
         rw = getattr(rt, "attached_router_wan", None)
         if rw is None and rw_en:
             await rt.async_ensure_router_wan()
+            if not _live_runtime_active(entry, rt):
+                return
         elif rw is not None:
             res = rw.apply_options()
             if res.get("enabled"):
                 req = getattr(rw, "async_request_refresh", None)
                 if callable(req):
                     await req()
+                    if not _live_runtime_active(entry, rt):
+                        return
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
-    lock = _reload_lock_for(hass, entry.entry_id)
-    async with lock:
+    async with _acquire_reload_lock(hass, entry.entry_id):
         get_entry = getattr(hass.config_entries, "async_get_entry", None)
         if callable(get_entry) and get_entry(entry.entry_id) is None:
             return
@@ -675,6 +763,11 @@ async def _async_stop_runtime(hass: HomeAssistant, rt: Any) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> bool:
+    async with _acquire_reload_lock(hass, str(getattr(entry, "entry_id", "") or "")):
+        return await _async_unload_entry_locked(hass, entry)
+
+
+async def _async_unload_entry_locked(hass: HomeAssistant, entry: UniHomeConfigEntry) -> bool:
     from .const import AI_PLATFORM, AI_STT_PLATFORM, AI_TASK_PLATFORM, AI_TTS_PLATFORM
 
     rt0 = getattr(entry, "runtime_data", None)

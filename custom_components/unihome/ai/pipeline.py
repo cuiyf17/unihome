@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import sys
 from typing import Any
 
 from unihome.ai.pipeline import describe, plan_pipeline
@@ -17,6 +18,8 @@ from ..const import DOMAIN
 
 _LOG = logging.getLogger(__name__)
 INJECT_PIPELINES = "pipeline_api"
+_ASSIST_PIPELINE_MOD = "homeassistant.components.assist_pipeline"
+_ASSIST_PIPELINE_SUB = "homeassistant.components.assist_pipeline.pipeline"
 
 
 class PipelineError(Exception):
@@ -34,21 +37,24 @@ class HaPipelines:
         self.hass = hass
 
     def _mod(self) -> Any:
-        try:
-            from homeassistant.components import assist_pipeline
-
-            return assist_pipeline
-        except Exception:
+        mod = sys.modules.get(_ASSIST_PIPELINE_MOD)
+        if mod is None:
             raise PipelineError(
                 "ai_assist_unavailable",
                 "Assist is not available in this Home Assistant",
-            ) from None
+            )
+        return mod
 
     def _store(self) -> Any:
-        self._mod()
-        from homeassistant.components.assist_pipeline.pipeline import KEY_ASSIST_PIPELINE
-
-        data = self.hass.data.get(KEY_ASSIST_PIPELINE)
+        mod = self._mod()
+        sub = sys.modules.get(_ASSIST_PIPELINE_SUB) or getattr(mod, "pipeline", None)
+        key = getattr(sub, "KEY_ASSIST_PIPELINE", None)
+        if key is None:
+            raise PipelineError(
+                "ai_assist_unavailable",
+                "Assist is not available in this Home Assistant",
+            )
+        data = self.hass.data.get(key)
         store = getattr(data, "pipeline_store", None)
         if store is None:
             raise PipelineError("ai_assist_unavailable", "Assist pipelines are not loaded")
