@@ -31,6 +31,11 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from unihome.core.customizes.hints import device_hints
+from unihome.core.device_classify import (
+    SLEEPY_MODEL_TOKENS,
+    SLEEPY_URN_TOKENS,
+    ZIGBEE_SLEEPY_MODELS,
+)
 
 from .stack_adapter import kind_str
 
@@ -43,22 +48,14 @@ _MAINS_ACTUATOR_SERVICES = frozenset({
     "airer", "vacuum", "water-heater", "kettle", "cooker", "washer",
     "dishwasher", "oven", "microwave", "motor-controller", "valve",
 })
-_SLEEPY_MODEL_TOKENS = (
-    ".lock.", "doorbell", "cateye", "sensor_magnet", ".magnet",
-    "sensor_motion", ".motion.", "sensor_wleak", "water_leak", "wleak",
-    "sensor_smoke", ".smoke", "sensor_ht", "thermometer", "hygrometer",
-)
-_SLEEPY_URN_TOKENS = (
-    ":lock:", ":video-doorbell:", ":doorbell:", ":cateye:",
-    ":magnet-sensor:", ":motion-sensor:", ":water-leak:", ":water-leak-sensor:",
-    ":submersion-sensor:", ":smoke-sensor:", ":temperature-humidity-sensor:",
-)
+_SLEEPY_MODEL_TOKENS = SLEEPY_MODEL_TOKENS
+_SLEEPY_URN_TOKENS = SLEEPY_URN_TOKENS
 _SLEEPY_SPEC_SERVICES = frozenset({
     "lock", "video-doorbell", "doorbell", "magnet-sensor", "motion-sensor",
     "water-leak", "water-leak-sensor", "submersion-sensor", "smoke-sensor",
     "temperature-humidity-sensor",
 })
-_ZIGBEE_SLEEPY_MODELS = (".lock.", "doorbell", "cateye")
+_ZIGBEE_SLEEPY_MODELS = ZIGBEE_SLEEPY_MODELS
 _ZIGBEE_SLEEPY_URNS = (":lock:", ":video-doorbell:", ":doorbell:", ":cateye:")
 _ZIGBEE_SLEEPY_SVCS = frozenset({"lock", "video-doorbell", "doorbell"})
 

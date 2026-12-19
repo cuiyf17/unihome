@@ -200,9 +200,9 @@ async def test_supervisor_request_many_proxy_exemption_and_note_push(hass, harne
     entry = await harness.setup()
     rt = entry.runtime_data
 
-    # proxy.* exempted alongside blt.*
+    # proxy.* stays exempted; blt.* now respects real online=False
     assert rt.available("proxy.gw1") is True
-    assert rt.available("blt.123") is True
+    assert rt.available("blt.123") is False
 
     # Coalesced single wakeup timer at earliest deadline delay=0.2; staggered deadlines tracked in _deadlines
     scheduled: list[float] = []

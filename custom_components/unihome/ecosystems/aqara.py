@@ -19,6 +19,8 @@ from collections.abc import Iterable, Mapping
 import functools
 from typing import Any
 
+from unihome.core.device_classify import G2H_DEFAULT_MODEL, G2H_PRO_DEFAULT_MODEL
+
 from ..const import fast_copy
 
 #: service types HA browses for us (also in manifest.json). ``_hap`` is left to HomeKit.
@@ -47,9 +49,9 @@ def hub_from_zeroconf(service_type: str, name: str, host: str, port: int | None,
     if not model:
         low_name = str(name or "").strip().lower()
         if low_name.startswith("camera-hub-g2hpro-") or low_name == "camera-hub-g2hpro":
-            model = "lumi.camera.agl001"
+            model = G2H_PRO_DEFAULT_MODEL
         elif low_name.startswith("camera-hub-g2h-") or low_name == "camera-hub-g2h":
-            model = "lumi.camera.gwagl02"
+            model = G2H_DEFAULT_MODEL
     entry = _catalog().get(model) if model else None
     return {"host": str(host), "port": int(port) if port else None,
             "model": entry.model if entry else model, "did": props.get("did") or None,

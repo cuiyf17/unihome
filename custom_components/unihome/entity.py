@@ -21,6 +21,7 @@ from . import _util
 from .const import DOMAIN, PLATFORMS
 from .core.stack_adapter import kind_str
 from unihome.core.customizes.names import clean_spec_label
+from unihome.core.device_classify import is_lumi_motion_model, is_zigbee_or_lumi_device
 from unihome.core.values import coerce_value, decode_value
 
 if TYPE_CHECKING:
@@ -1256,7 +1257,7 @@ class EntityManager:
         if not derived and info is not None and model:
             with contextlib.suppress(Exception):
                 proto = str(getattr(info, "protocol", "") or "").lower()
-                if proto == "zigbee" or model.startswith(("lumi.", "aqara.")) or did.startswith("lumi."):
+                if is_zigbee_or_lumi_device(model, proto, did):
                     from unihome.transports.gateway_root.converters.zigbee import entities_for as zigbee_entities_for
 
                     derived = _sanitize_desc_names(list(zigbee_entities_for(model)), is_zh=is_zh)
@@ -1614,7 +1615,7 @@ class EntityManager:
             is_zg = bool(
                 model
                 and not is_gw_prefix
-                and (proto == "zigbee" or model.startswith(("lumi.", "aqara.")) or did.startswith("lumi."))
+                and is_zigbee_or_lumi_device(model, proto, did)
             )
             is_ble = bool(not is_gw_prefix and (proto == "ble" or did.startswith("blt.")))
             if is_zg or is_ble:
@@ -1776,7 +1777,7 @@ class EntityManager:
                                         "value_ratio": float(ratio),
                                     },
                                 ))
-                    if model_low.startswith(("lumi.sensor_motion", "lumi.motion.")):
+                    if is_lumi_motion_model(model_low):
                         raw_mt = mopts.get("occupancy_timeout", mopts.get("motion_timeout"))
                         if isinstance(raw_mt, (int, float)) and not isinstance(raw_mt, bool) and raw_mt > 0:
                             mt_val = float(max(raw_mt, 90.0) if raw_mt == 60 else raw_mt)

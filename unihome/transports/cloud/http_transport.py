@@ -37,12 +37,15 @@ class CloudHttpTransport(Transport):
 
     def __init__(self, bus: EventBus, api: CloudApi, *, list_on_start: bool = True,
                  initial_devices: Iterable[DeviceInfo] = (), retry_delay_s: float = 5.0,
+                 refresh_interval_s: float = 900.0,
                  clock: Callable[[], float] = time.monotonic) -> None:
         super().__init__(bus)
         self.api = api
         self._list_on_start = list_on_start
         self._retry_delay_s = float(retry_delay_s)
+        self._refresh_interval_s = float(refresh_interval_s)
         self._retry_task: asyncio.Task[None] | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
         self._stopping = False
         self._clock = clock
         self._outage_reason: str | None = None
@@ -89,10 +92,24 @@ class CloudHttpTransport(Transport):
                     # Seeded devices remain reachable while background retry refreshes the live list.
                     if self._retry_task is None or self._retry_task.done():
                         self._retry_task = asyncio.create_task(self._retry_list_devices())
+                if self._refresh_interval_s > 0 and (self._refresh_task is None or self._refresh_task.done()):
+                    self._refresh_task = asyncio.create_task(self._periodic_refresh_devices())
         except asyncio.CancelledError:
             # A cancelled start closes the HTTP session (and its pooled connection) even if stop() is never called.
             await asyncio.shield(self.stop())
             raise
+
+    async def _periodic_refresh_devices(self) -> None:
+        while not self._stopping:
+            await asyncio.sleep(self._refresh_interval_s)
+            if self._stopping:
+                return
+            try:
+                await self.list_devices()
+            except asyncio.CancelledError:
+                raise
+            except TransportError:
+                pass
 
     async def _retry_list_devices(self) -> None:
         backoff = Backoff(max(0.05, self._retry_delay_s), 60.0)
@@ -112,8 +129,10 @@ class CloudHttpTransport(Transport):
         self._stopping = True
         try:
             await cancel_task(self._retry_task)
+            await cancel_task(self._refresh_task)
         finally:
             self._retry_task = None
+            self._refresh_task = None
             self._rtt_spike_pending = False
             await asyncio.shield(self.api.close())
             self.health.connected = False
@@ -229,6 +248,31 @@ class CloudHttpTransport(Transport):
     def devices(self) -> dict[str, DeviceInfo]:
         return dict(self._devices)
 
+    def _sync_avail_from_results(self, results: list[PropValue]) -> None:
+        by_did: dict[str, list[int]] = {}
+        for pv in results:
+            did = pv.key.did
+            if not did or did in self._excluded:
+                continue
+            by_did.setdefault(did, []).append(int(getattr(pv, "code", 0) or 0))
+        for did, codes in by_did.items():
+            dev = self._devices.get(did)
+            if dev is None:
+                continue
+            if codes and all(c in DEVICE_OFFLINE_CODES for c in codes):
+                if dev.online is not False:
+                    dev.online = False
+                    self.bus.publish(
+                        topics.AVAILABILITY,
+                        topics.AvailEvent(did, False, self.kind, origin=self),
+                    )
+            elif any(c == 0 for c in codes) and dev.online is False:
+                dev.online = True
+                self.bus.publish(
+                    topics.AVAILABILITY,
+                    topics.AvailEvent(did, True, self.kind, origin=self),
+                )
+
     async def get_props(self, keys: Iterable[PropKey]) -> list[PropValue]:
         if not isinstance(keys, (list, tuple)):
             keys = list(keys)
@@ -239,18 +283,22 @@ class CloudHttpTransport(Transport):
             if callable(reg):
                 reg(self._devices.values())
             self._models_registered = True
-        return await self._timed(
+        res = await self._timed(
             lambda: self.api.prop_get(keys, self.kind), f"read of {len(keys)} props"
         )
+        self._sync_avail_from_results(res)
+        return res
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
         if not isinstance(values, (list, tuple)):
             values = list(values)
         if not values:
             return []
-        return await self._timed(
+        res = await self._timed(
             lambda: self.api.prop_set(values, self.kind), f"write of {len(values)} props"
         )
+        self._sync_avail_from_results(res)
+        return res
 
     async def call_action(self, call: ActionCall) -> dict[str, Any]:
         return await self._timed(lambda: self.api.action(call), "action")

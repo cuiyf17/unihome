@@ -29,6 +29,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
+from unihome.core.device_classify import AQARA_CAMERA_HUB_MODELS
 from unihome.core.types import DeviceInfo
 from unihome.net.engine import kill_process
 from unihome.net.jsonwire import loads
@@ -274,10 +275,7 @@ _MODEL_CLASSES: dict[str, str] = {
     "agl011": "aqara_hub",
     "aqara.hub": "aqara_hub",
     "lumi.gateway": "aqara_hub",          # generic lumi gateway fallback
-    "lumi.camera.gwag03": "aqara_hub",
-    "lumi.camera.agl001": "aqara_hub",
-    "lumi.camera.gwagl02": "aqara_hub",
-    "lumi.camera.gwpagl01": "aqara_hub",
+    **{m: "aqara_hub" for m in sorted(AQARA_CAMERA_HUB_MODELS)},
     "lumi.camera.": "aqara_hub",
     "lumi.aircondition.acn05": "aqara_hub",
     "rd08": "router_rd08",                # Xiaomi router (central hub role)

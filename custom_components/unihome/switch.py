@@ -8,6 +8,7 @@ from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.const import STATE_ON, EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from unihome.core.device_classify import G2H_DEFAULT_MODEL
 from unihome.core.values import safe_bool
 
 from ._platform_helpers import make_platform_setup, video_device_info
@@ -82,7 +83,7 @@ class UniHomeG2hIrSwitch(SwitchEntity):
             self.source_id,
             self._cfg,
             default_manufacturer="Aqara",
-            default_model="lumi.camera.gwagl02",
+            default_model=G2H_DEFAULT_MODEL,
             use_kind_for_model=False,
         )
 

@@ -16,6 +16,7 @@ from typing import Any
 
 from unihome.core import bus as B
 from unihome.core.bus import EventBus
+from unihome.core.device_classify import NON_MIOT_DID_PREFIXES
 from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
@@ -78,9 +79,7 @@ CODE_NO_RESULT = -704002  # hub reply did not mention this property
 _SUB_CHUNK = 32
 _REFRESH_RETRY_MIN = 0.5   # s, first retry of a failed devListChange re-read
 _REFRESH_RETRY_MAX = 30.0
-_NON_MIOT_PREFIXES = (
-    "haier:", "gree:", "midea:", "daikin:", "tuya:", "aqara:", "aux:", "zhonghong:", "esphome:", "sgcc:"
-)
+_NON_MIOT_PREFIXES = NON_MIOT_DID_PREFIXES
 _NON_MIOT_PROTOCOLS = frozenset(p.rstrip(":") for p in _NON_MIOT_PREFIXES)
 _ORIG_BUILD_SSL = build_ssl_context_with_pin
 
@@ -1050,7 +1049,7 @@ class CentralMipsTransport(Transport):
             extra.setdefault("pushAvailable", True)
             out[did] = replace(
                 d,
-                online=True if d.online is None else d.online,
+                online=d.online,
                 extra=extra,
             )
         return out

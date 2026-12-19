@@ -94,6 +94,23 @@ class LinkedXiaomiHubTransport(Transport):
         self._last_op_rtt_ms: dict[str, float] = {}
         self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
         self._pushed_event_dids: set[str] = set()
+        self._confirmed_online_dids: set[str] = set()
+
+    def is_device_confirmed_online(self, did: str) -> bool:
+        """Return True once *did* has live push/read/write/avail confirmation since snapshot."""
+        return did in self._confirmed_online_dids
+
+    def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
+        if did in self._confirmed_online_dids:
+            return False
+        if len(self._confirmed_online_dids) >= 8192:
+            self._confirmed_online_dids.clear()
+        self._confirmed_online_dids.add(did)
+        if emit and not self._is_excluded(did):
+            dev = self._devs.get(did)
+            if dev is not None and self._link_online(dev):
+                self._publish_avail(did, True, force=True)
+        return True
 
     def pop_op_rtt_ms(self, did: str) -> float | None:
         """Return and clear the latest wire RTT (ms) measured for *did*."""
@@ -533,8 +550,8 @@ class LinkedXiaomiHubTransport(Transport):
                     self._known_dids.add(str(did))
             self._ibus.publish(busmod.DEVICES, payload)
 
-    def _publish_avail(self, did: str, online: bool) -> None:
-        if self._online.get(did) is online:
+    def _publish_avail(self, did: str, online: bool, *, force: bool = False) -> None:
+        if not force and self._online.get(did) is online:
             return
         self._online[did] = online
         self.bus.publish(busmod.AVAILABILITY, busmod.AvailEvent(did, online, self.kind, origin=self))
@@ -576,6 +593,8 @@ class LinkedXiaomiHubTransport(Transport):
                 del self._pushed_keys[dk]
         if self._pushed_event_dids:
             self._pushed_event_dids &= devs.keys()
+        if self._confirmed_online_dids:
+            self._confirmed_online_dids &= devs.keys()
 
     def _cache_set(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
         self._cache[(did, siid, piid)] = (val, now)
@@ -598,6 +617,7 @@ class LinkedXiaomiHubTransport(Transport):
         self._bridge_online = b if isinstance(b, bool) else None
         self._pushed_keys.clear()
         self._pushed_event_dids.clear()
+        self._confirmed_online_dids.clear()
         self._set_devices(snap.get("devices") or [])
         now = time.monotonic()
         for rec in props or ():
@@ -638,6 +658,7 @@ class LinkedXiaomiHubTransport(Transport):
                     continue
                 if rec[1] != 0:
                     self._cache_set(did, rec[1], rec[2], rec[3], now)
+                self._mark_confirmed_online(did)
                 self._publish_link_prop(did, rec[1], rec[2], rec[3], now)
             self.health.last_ok = now
         elif ftype == C.EVENT and isinstance(body, list) and len(body) >= 3:
@@ -651,6 +672,7 @@ class LinkedXiaomiHubTransport(Transport):
                 args = P.clean_event_args(body[3] if len(body) > 3 else None)
                 if len(self._pushed_event_dids) < 8192:
                     self._pushed_event_dids.add(did)
+                self._mark_confirmed_online(did)
                 self.bus.publish(busmod.EVENT, Event(did, body[1], body[2], args, now, self.kind))
         elif ftype == C.AVAIL and isinstance(body, list):
             for rec in body:
@@ -659,8 +681,14 @@ class LinkedXiaomiHubTransport(Transport):
                     dev = self._devs.get(did) if did is not None else None
                     if dev is not None:
                         dev.online = rec[1]
-                        if not self._is_excluded(did):  # type: ignore[arg-type]
-                            self._publish_avail(did, self._link_online(dev))  # type: ignore[arg-type]
+                        if rec[1]:
+                            newly = self._mark_confirmed_online(did, emit=False)  # type: ignore[arg-type]
+                            if not self._is_excluded(did):  # type: ignore[arg-type]
+                                self._publish_avail(did, self._link_online(dev), force=newly)  # type: ignore[arg-type]
+                        else:
+                            self._confirmed_online_dids.discard(did)  # type: ignore[arg-type]
+                            if not self._is_excluded(did):  # type: ignore[arg-type]
+                                self._publish_avail(did, False)  # type: ignore[arg-type]
         elif ftype == C.BRIDGE and isinstance(body, list) and body and isinstance(body[0], bool):
             self._bridge_online = body[0]
             self._state = "connected" if body[0] else "hub_offline"
@@ -854,6 +882,8 @@ class LinkedXiaomiHubTransport(Transport):
         for i, k in enumerate(keys):
             rec = res[i] if isinstance(res, list) and i < len(res) else None
             if isinstance(rec, list) and len(rec) >= 2 and isinstance(rec[1], int):
+                if rec[1] == 0:
+                    self._mark_confirmed_online(k.did)
                 out.append(PropValue(k, rec[0], rec[1], now, self.kind))
             else:
                 out.append(PropValue(k, None, P.ERR_NO_VALUE, source=self.kind))
@@ -915,6 +945,8 @@ class LinkedXiaomiHubTransport(Transport):
                     if isinstance(codes, list) and j < len(codes) and is_strict_int(codes[j])
                     else P.ERR_TIMEOUT
                 )
+                if code == 0:
+                    self._mark_confirmed_online(vals[i].key.did)
                 out[i] = PropValue(vals[i].key, vals[i].value, code, source=self.kind)
             sent_codes = [out[i].code for i in idx if out[i] is not None]
             if sent_codes and all(c in (-4003, -4004) for c in sent_codes):

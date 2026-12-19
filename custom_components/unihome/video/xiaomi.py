@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 from .._util import close_obj as _close_obj
 from ..core.cloud import StoreTokenStore, make_qr_fetcher
 from ._still_cache import StillImageCache
+from unihome.core.device_classify import BATTERY_P2P_MODEL_TOKENS, is_battery_p2p_model
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.api import AuthError, CloudError, TwoFactorRequired
 from unihome.transports.cloud.legacy import (
@@ -106,24 +107,7 @@ def derive_x25519_shared_secret_hex(private_hex: str, peer_public_hex: str) -> s
         return priv.exchange(pub).hex()
 
 
-_BATTERY_P2P_MODEL_TOKENS = (
-    ".cateye.",
-    "doorbell",
-    ".lock.",
-    "bw300",
-    "bw400",
-    "bw500",
-    "cs-cb",
-    "cs-bc",
-    "cs-db",
-    "cs-dp",
-)
-
-
-def is_battery_p2p_model(model: str) -> bool:
-    """True when *model* is a sleeping/battery doorbell, cateye, or smart lock camera."""
-    ml = (model or "").lower()
-    return any(tok in ml for tok in _BATTERY_P2P_MODEL_TOKENS)
+_BATTERY_P2P_MODEL_TOKENS = BATTERY_P2P_MODEL_TOKENS
 
 
 def _is_transient_p2p_wake_error(err: CloudError) -> bool:

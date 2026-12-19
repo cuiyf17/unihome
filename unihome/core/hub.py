@@ -609,10 +609,21 @@ class Hub:
             for sk in stale:
                 avail.pop(sk, None)
                 cleared = True
+        avail_orig = self._avail_origins.get(key[1]) if isinstance(key, tuple) else None
         if (
             not cleared
             and avail.get(key) is online
-            and not (source is TransportKind.ESPHOME_MESH and online and rec.info.online is False)
+            and not (
+                online
+                and rec.info.online is False
+                and (
+                    source is TransportKind.ESPHOME_MESH
+                    or (
+                        avail_orig is not None
+                        and avail_orig.is_device_confirmed_online(rec.info.did)
+                    )
+                )
+            )
         ):
             return False
         avail[key] = online
@@ -627,9 +638,10 @@ class Hub:
                 is_mesh = k is TransportKind.ESPHOME_MESH or (
                     isinstance(k, tuple) and k[0] is TransportKind.ESPHOME_MESH
                 )
-                orig = self._avail_origins.get(k[1]) if (is_mesh and isinstance(k, tuple)) else None
+                orig = self._avail_origins.get(k[1]) if isinstance(k, tuple) else None
                 if orig is not None and not orig.is_device_confirmed_online(rec.info.did):
-                    unconfirmed_mesh.append(orig)
+                    if is_mesh:
+                        unconfirmed_mesh.append(orig)
                 else:
                     has_confirmed = True
             if has_confirmed:

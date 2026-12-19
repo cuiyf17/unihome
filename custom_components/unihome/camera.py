@@ -13,6 +13,7 @@ from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 
+from unihome.core.device_classify import is_camera_model
 from unihome.core.values import safe_bool
 from unihome.net.engine import read_bounded_response
 
@@ -83,9 +84,7 @@ def _is_xiaomi_p2p_capable(ent: UniHomeCamera) -> bool:
     model = str(getattr(info, "model", "") or "").lower()
     urn = str(getattr(info, "urn", "") or "").lower()
     return bool(
-        ".camera." in model
-        or ".cateye." in model
-        or "doorbell" in model
+        is_camera_model(model)
         or "doorbell" in urn
         or ent.has("cloud_video_id")
         or ent.has_action("start_p2p_stream")

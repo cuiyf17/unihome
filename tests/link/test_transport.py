@@ -501,3 +501,90 @@ async def test_link_push_capabilities_for_ble_vs_mesh_and_reconnect_reset(world)
     assert t.has_verified_push("blt.3.btn_ev") is False
     del rig
 
+
+async def test_xiaomihub_unconfirmed_snapshot_does_not_override_cloud_offline():
+    import time
+    from unihome.core.hub import Hub
+    from unihome.router.router import TransportRouter
+    from unihome.transports.xiaomihub.link import codec as C
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    t = LinkedXiaomiHubTransport(bus)
+    t._active = "link"
+    t._apply_snapshot({
+        "bridge_online": True,
+        "devices": [
+            [1, "1089505014", "giot.plug.v6shsm", "Plug", "mesh", True],
+        ],
+        "props": [],
+    })
+    assert t.is_device_confirmed_online("1089505014") is False
+    t._emit_devices()
+    bus.publish(busmod.AVAILABILITY, busmod.AvailEvent("1089505014", True, TransportKind.XIAOMIHUB, origin=t))
+
+    # Cloud reports offline -> unconfirmed xiaomihub snapshot True must NOT override it
+    cloud_origin = object()
+    bus.publish(busmod.AVAILABILITY, busmod.AvailEvent("1089505014", False, TransportKind.CLOUD_HTTP, origin=cloud_origin))
+    assert hub.device("1089505014").online is False
+
+    # Live prop push from xiaomihub confirms online and flips Hub back to True
+    t._dispatch_push(C.PROPS, [[1, 2, 1, False]], time.monotonic())
+    assert t.is_device_confirmed_online("1089505014") is True
+    assert hub.device("1089505014").online is True
+
+    # Live C.AVAIL False drops confirmation and Hub marks offline again
+    t._dispatch_push(C.AVAIL, [[1, False]], time.monotonic())
+    assert t.is_device_confirmed_online("1089505014") is False
+    assert hub.device("1089505014").online is False
+
+    # Live C.AVAIL True re-confirms online
+    t._dispatch_push(C.AVAIL, [[1, True]], time.monotonic())
+    assert t.is_device_confirmed_online("1089505014") is True
+    assert hub.device("1089505014").online is True
+    hub.stop()
+
+
+async def test_cloud_http_syncs_avail_from_offline_codes_and_recovery():
+    from unihome.core.types import DeviceInfo, PropKey, PropValue
+    from unihome.transports.base import DEVICE_OFFLINE_CODES
+    from unihome.transports.cloud.http_transport import CloudHttpTransport
+
+    bus = EventBus()
+    events: list[Any] = []
+    bus.subscribe(busmod.AVAILABILITY, events.append)
+    off_code = next(iter(DEVICE_OFFLINE_CODES))
+
+    class _Api:
+        max_batch = 10
+
+        def __init__(self) -> None:
+            self.code = off_code
+
+        async def open(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def device_list(self):
+            return [DeviceInfo(did="1089505014", model="giot.plug.v6shsm", online=True)]
+
+        async def prop_get(self, keys, source):
+            return [PropValue(k, None if self.code else True, self.code, source=source) for k in keys]
+
+    api = _Api()
+    tr = CloudHttpTransport(bus, api, list_on_start=False, initial_devices=await api.device_list(), refresh_interval_s=0)
+    await tr.get_props([PropKey("1089505014", 2, 1)])
+    assert tr.devices["1089505014"].online is False
+    assert events[-1] == ("1089505014", False, TransportKind.CLOUD_HTTP)
+
+    api.code = 0
+    await tr.get_props([PropKey("1089505014", 2, 1)])
+    assert tr.devices["1089505014"].online is True
+    assert events[-1] == ("1089505014", True, TransportKind.CLOUD_HTTP)
+    await tr.stop()
+
+

@@ -10,6 +10,8 @@ from homeassistant.const import STATE_ON, EntityCategory
 from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from unihome.core.device_classify import is_lumi_motion_model
+
 from ._platform_helpers import make_platform_setup
 from .entity import UniHomeEntity, binary_invert_flag, coerce_device_class, role_ref
 
@@ -37,7 +39,7 @@ def _motion_timeout_for(
     if dc not in ("motion", "occupancy"):
         return None
     model = str(getattr(info, "model", "") or "").lower()
-    if not model.startswith(("lumi.sensor_motion", "lumi.motion.")):
+    if not is_lumi_motion_model(model):
         return None
     try:
         from unihome.core.customizes.store import _shipped, _use_rodata, load_customizes
@@ -76,7 +78,7 @@ class UniHomeBinarySensor(UniHomeEntity, RestoreEntity, BinarySensorEntity):
         if (
             "motion_timeout" not in self.desc_opts
             and dc in ("motion", "occupancy")
-            and str(getattr(info, "model", "") or "").lower().startswith(("lumi.sensor_motion", "lumi.motion."))
+            and is_lumi_motion_model(getattr(info, "model", ""))
         ):
             from unihome.core.customizes.store import _shipped, _use_rodata
 

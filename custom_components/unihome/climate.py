@@ -11,6 +11,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import callback
 
+from unihome.core.device_classify import VRF_SLOW_SYNC_MODEL_PREFIXES
 from unihome.core.values import safe_bool, safe_float
 
 from ._platform_helpers import alias_legacy_temperature_props, make_platform_setup
@@ -370,7 +371,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
         if bool(self.desc_opts.get("mode_commit_temp")):
             return True
         model = str(getattr(self.info, "model", "") or "").strip().lower()
-        return model.startswith("090615.aircondition.")
+        return model.startswith(VRF_SLOW_SYNC_MODEL_PREFIXES)
 
     async def _async_set_hvac_mode(self, hvac_mode: HVACMode, *, commit_temp: bool = True) -> None:
         if hvac_mode == HVACMode.OFF:

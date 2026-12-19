@@ -15,6 +15,13 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
+from unihome.core.device_classify import (
+    LUMI_MOTION_MODEL_PREFIXES,
+    LUMI_PRESENCE_MODELS,
+    MESH_MODEL_PREFIXES,
+    WIFI_OVERRIDE_MODELS,
+    is_lumi_motion_model,
+)
 from unihome.core.types import ActionCall, CLIENT_FILLED_ORIGIN, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.transports._common import coerce_int, is_strict_int
 from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, TransportError
@@ -27,7 +34,7 @@ _PERMANENT_PROP_ERRORS = frozenset({-4004, -4005})
 _PROP_GET_CHUNK_CONCURRENCY = 4
 # MIoT spec profile suffix for BLE Mesh devices (e.g. :0000C801, :0000C802).
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
-_WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
+_WIFI_OVERRIDE_MODELS = WIFI_OVERRIDE_MODELS
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s([0-9]{1,6})$")
 _PID_PROTOCOLS = {"6": "ble", "16": "mesh", "21": "mesh", "3": "zigbee", "0": "wifi"}
 _KEEP_CLOUD_EXTRA_KEYS = frozenset({
@@ -184,7 +191,7 @@ def infer_device_protocol(
         kind = _catalog_model_kind(model_s)
         if kind in ("mesh", "ble", "zigbee"):
             return kind
-        if model_low.startswith(("linp.sensor_occupy.", "lemesh.", "yeelink.light.mbulb")):
+        if model_low.startswith(MESH_MODEL_PREFIXES):
             return "mesh"
     if ip:
         return "wifi"
@@ -292,16 +299,8 @@ def fold_split_devices(devs: list[DeviceInfo]) -> list[DeviceInfo]:
     return out
 
 
-_LUMI_MOTION_MODEL_PREFIXES: tuple[str, ...] = ("lumi.sensor_motion", "lumi.motion.")
-_LUMI_PRESENCE_MODELS: frozenset[str] = frozenset({"lumi.motion.ac01"})
-
-
-def is_lumi_motion_model(model: str | None) -> bool:
-    """True for Xiaomi/Aqara Zigbee PIR motion sensors affected by stuck-True MIoT 2.1 (ha_xiaomi_home #1167)."""
-    m = (model or "").strip().lower()
-    if not m or m in _LUMI_PRESENCE_MODELS:
-        return False
-    return m.startswith(_LUMI_MOTION_MODEL_PREFIXES)
+_LUMI_MOTION_MODEL_PREFIXES: tuple[str, ...] = LUMI_MOTION_MODEL_PREFIXES
+_LUMI_PRESENCE_MODELS: frozenset[str] = LUMI_PRESENCE_MODELS
 
 
 class CloudApi(abc.ABC):
@@ -403,6 +402,10 @@ class CloudApi(abc.ABC):
 
     @abc.abstractmethod
     async def device_list(self) -> list[DeviceInfo]: ...
+
+    async def get_interim_file_url(self, obj_name: str) -> Any:
+        """Sign a temporary Xiaomi FDS download URL for a vacuum map object."""
+        return await self._call("/v2/home/get_interim_file_url_pro", {"obj_name": obj_name})
 
     @staticmethod
     def _row_key_code(r: dict[str, Any]) -> tuple[tuple[str, int, int], int]:

@@ -7,6 +7,15 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.14] - 2026-12-19
+
+### Added & Fixed
+
+- **Offline Detection & Cloud-Only BLE Initial Read**: Removed the forced `blt.*` online exemption in `custom_components/unihome/runtime.py` so dead-battery BLE sensors properly show `unavailable`; generalized `Hub._set_avail()` `is_device_confirmed_online(did)` checks across all registered origins and added live-traffic confirmation (`PROPS`/`EVENT`/`AVAIL`/read/write `code == 0`) to `LinkedXiaomiHubTransport` so stale `devInfo.db` snapshots cannot override `cloud_http`/`central_mips` offline states; stopped `central_mips` seed from fabricating `online=True`; added `DEVICE_OFFLINE_CODES` availability sync and a 15-minute periodic `list_devices()` refresh to `CloudHttpTransport`; and allowed cloud-only `blt.*` thermometers to fall through `cloud_mqtt` wide-push into `sleepy_pollable` 600 s cloud cache reads on fresh installs (without waking battery devices).
+- **Vacuum Cloud Map Snapshots (`#3101`)**: Added `CloudApi.get_interim_file_url` (`/v2/home/get_interim_file_url_pro`), `custom_components/unihome/core/vacuum_map.py` (strict FDS HTTPS URL/expiry validation, cookie-free bounded download, zlib/base64 JSON decode, 401/403 re-sign once, backoff & `Retry-After` handling), and `UniHomeVacuum` `interim_file` snapshot polling (active only during `cleaning`/`returning`; `map_data` added to `_unrecorded_attributes`).
+- **Customizes Schema Expansion & Upstream Sync (`#119`)**: Added native support in `unihome/core/customizes/apply.py` and HA platforms for `swing_property` (`Platform.CLIMATE`), `without_mode_off` (`Platform.HUMIDIFIER`), `vacuum_map_*` (`Platform.VACUUM`), and `action_params` (`Platform.BUTTON`, supporting scalars, lists, explicit `""`, and Jinja templates). Added `zhimi.humidifier.ca6` (with `without_mode_off: true`), `xiaomi.vacuum.ov42gl` (`button_actions` & `last_clean_time` timestamp), and `zhimi.heater.nb1` (`swing_property: "heater.mode"`) to `miot_customizes.json`, and bumped `third_party/UPSTREAMS.json` `miot.synced_sha` to `b7cdd69`.
+- **Hardcoding Cleanup & Hygiene Guards**: Consolidated cross-module model/prefix classification into pure-stdlib `unihome/core/device_classify.py`, derived `_BRAND_TRANSPORT_PREFIXES` directly from `DRIVER_REGISTRY`, deduplicated 16 core and HA integration modules (retaining private compatibility aliases), and added `tests/core/test_hardcoding_hygiene.py`.
+
 ## [0.6.13] - 2026-12-19
 
 ### Added & Fixed

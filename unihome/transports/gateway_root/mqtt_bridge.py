@@ -26,6 +26,7 @@ from itertools import islice
 from typing import Any
 
 from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
+from unihome.core.device_classify import LUMI_MOTION_MODEL_PREFIXES, MAINS_OCCUPANCY_MODELS
 from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
@@ -77,17 +78,7 @@ CODE_MESH_OFFLINE = -30013
 _POLL_CACHE_TTL_S = 1.0
 _MIIO_RPC_DEAD_COOLDOWN_S = 120.0
 _MESH_READ_BACKOFF_S = 60.0
-_MAINS_MESH_SENSOR_MODELS = frozenset({
-    "linp.sensor_occupy.hb01",
-    "linp.sensor_occupy.es4b",
-    "yeelink.sensor_occupy.a",
-    "ainice.sensor_occupy.rd",
-    "izq.sensor_occupy.24",
-    "izq.sensor_occupy.24n",
-    "090615.sensor_occupy.mw",
-    "090615.sensor_occupy.xw",
-    "rhj.sensor_occupy.l730a",
-})
+_MAINS_MESH_SENSOR_MODELS = MAINS_OCCUPANCY_MODELS
 _GROUP_FALLBACK_CODES = frozenset({
     CODE_MESH_OFFLINE,
     -704030013,
@@ -154,7 +145,7 @@ def _zigbee_model_traits(
     model_low: str, has_urn: bool
 ) -> tuple[bool, bool, bool, bool, dict[tuple[int, int], int]]:
     is_miot_motion = model_low == "lumi.sensor_motion.v2" or (
-        has_urn and model_low.startswith(("lumi.sensor_motion", "lumi.motion."))
+        has_urn and model_low.startswith(LUMI_MOTION_MODEL_PREFIXES)
     )
     is_miot_magnet = has_urn and model_low.startswith(("lumi.sensor_magnet", "lumi.magnet."))
     is_miot_wleak = has_urn and model_low.startswith("lumi.sensor_wleak")

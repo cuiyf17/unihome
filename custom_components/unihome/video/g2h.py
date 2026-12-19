@@ -25,12 +25,18 @@ from .._util import (
 )
 from ..native import try_native_core as _native_core
 from .xiaomi import is_battery_p2p_model
+from unihome.core.device_classify import (
+    G2H_DEFAULT_MODEL,
+    G2H_MODELS,
+    G2H_PRO_DEFAULT_MODEL,
+    G2H_PRO_MODELS,
+)
 from unihome.net.engine import safe_close_writer, tcp_probe
 
 _LOG = logging.getLogger(__name__)
 
-_G2H_MODELS = frozenset({"lumi.camera.gwagl02", "lumi.camera.gwag03", "znsxj12lm"})
-_G2H_PRO_MODELS = frozenset({"lumi.camera.agl001", "lumi.camera.gwpagl01", "znsxj15lm", "lumi.camera.g3", "znsxj13lm"})
+_G2H_MODELS = G2H_MODELS
+_G2H_PRO_MODELS = G2H_PRO_MODELS
 
 _STRIP_MAC_SUFFIX_RE = re.compile(
     r"\s*[-–—(（]\s*(?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}\s*[)）]?\s*$"
@@ -1194,7 +1200,7 @@ async def async_scan_lan_video_candidates(
             cur["sub_path"] = "/720p"
             cur["brand"] = "Aqara"
             cur["model"] = (
-                "lumi.camera.agl001"
+                G2H_PRO_DEFAULT_MODEL
                 if md_low in ("", "znsxj15lm")
                 else md_raw
             )
@@ -1206,7 +1212,7 @@ async def async_scan_lan_video_candidates(
                 cur["path"] = "/14"
                 cur["sub_path"] = "/15"
                 cur["brand"] = "Aqara"
-                cur["model"] = "lumi.camera.gwagl02" if md_low in ("", "znsxj12lm") else md_raw
+                cur["model"] = G2H_DEFAULT_MODEL if md_low in ("", "znsxj12lm") else md_raw
                 cur["raw_name"] = inst
                 cur["telnet_user"] = "root"
                 cur["auto_ram_rtsp"] = False
@@ -1554,7 +1560,7 @@ def discover_local_video_candidates(
                             "kind": "g2h_ram",
                             "name": user_name or clean_camera_name(title, kind="g2h_ram", mac=mac, model=model),
                             "brand": "Aqara",
-                            "model": model or "lumi.camera.gwagl02",
+                            "model": model or G2H_DEFAULT_MODEL,
                             "host": host,
                             "port": 554,
                             "path": "/14",
@@ -1571,7 +1577,7 @@ def discover_local_video_candidates(
                             "kind": "aqara_rtsp",
                             "name": user_name or clean_camera_name(title, kind="aqara_rtsp", mac=mac, model=model),
                             "brand": "Aqara",
-                            "model": model or "lumi.camera.agl001",
+                            "model": model or G2H_PRO_DEFAULT_MODEL,
                             "host": host,
                             "port": 8554,
                             "path": "/1080p",
@@ -1655,7 +1661,7 @@ def discover_local_video_candidates(
             "kind": "g2h_ram",
             "name": clean_camera_name(str(row.get("name") or ""), kind="g2h_ram", mac=mac, model=model),
             "brand": "Aqara",
-            "model": model or "lumi.camera.gwagl02",
+            "model": model or G2H_DEFAULT_MODEL,
             "host": host,
             "port": 554,
             "path": "/14",
@@ -1683,7 +1689,7 @@ def discover_local_video_candidates(
                 "kind": "g2h_ram",
                 "name": clean_camera_name(name, kind="g2h_ram", mac=mac, model=model),
                 "brand": "Aqara",
-                "model": model or "lumi.camera.gwagl02",
+                "model": model or G2H_DEFAULT_MODEL,
                 "host": host,
                 "port": 554,
                 "path": "/14",
@@ -1697,7 +1703,7 @@ def discover_local_video_candidates(
                 "kind": "aqara_rtsp",
                 "name": clean_camera_name(name, kind="aqara_rtsp", mac=mac, model=model),
                 "brand": "Aqara",
-                "model": model or "lumi.camera.agl001",
+                "model": model or G2H_PRO_DEFAULT_MODEL,
                 "host": host,
                 "port": 8554,
                 "path": "/1080p",

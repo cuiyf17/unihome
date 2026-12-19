@@ -23,6 +23,7 @@ from aiohttp import ClientTimeout, web
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
+from unihome.core.device_classify import CAMERA_MODEL_TOKENS, NON_MIOT_DID_PREFIXES
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.legacy import _is_allowed_xiaomi_url
 from unihome.transports.cloud.regions import CloudEndpoints
@@ -82,25 +83,10 @@ _FORBIDDEN_EXACT_DIRS: frozenset[Path] = frozenset({
     Path("/private/var"),
 })
 
-_CAMERA_MODEL_TOKENS = (".camera.", ".cateye.", "doorbell", "wbmcn", "bw300", "bw400", "bw500")
+_CAMERA_MODEL_TOKENS = CAMERA_MODEL_TOKENS
 _CAMERA_SPEC_SERVICES = (":camera-control:", ":video-doorbell:", ":p2p-stream:")
 _CAMERA_SPEC_SERVICE_NAMES = frozenset({"camera-control", "video-doorbell", "p2p-stream"})
-_NON_CLOUD_PREFIXES = (
-    "haier:",
-    "zhonghong:",
-    "esphome:",
-    "homeconnect:",
-    "tuya:",
-    "midea:",
-    "gree:",
-    "aqara:",
-    "hue:",
-    "wiz:",
-    "shelly:",
-    "tplink:",
-    "broadlink:",
-    "unihome:",
-)
+_NON_CLOUD_PREFIXES = NON_MIOT_DID_PREFIXES
 
 _EXT_KEY_METHOD_RE = re.compile(r'METHOD=([A-Za-z0-9_-]+)')
 _EXT_KEY_URI_RE = re.compile(r'URI="([^"]+)"')

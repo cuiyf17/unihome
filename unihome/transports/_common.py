@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from unihome.core.device_classify import MAINS_OCCUPANCY_MODELS
 from unihome.net.engine import record_connected, record_error
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
@@ -59,17 +60,7 @@ _SLEEPY_MESH_CATEGORIES = frozenset({
     "lock",
     "door_lock",
 })
-_MAINS_MESH_SENSOR_MODELS = frozenset({
-    "linp.sensor_occupy.hb01",
-    "linp.sensor_occupy.es4b",
-    "yeelink.sensor_occupy.a",
-    "ainice.sensor_occupy.rd",
-    "izq.sensor_occupy.24",
-    "izq.sensor_occupy.24n",
-    "090615.sensor_occupy.mw",
-    "090615.sensor_occupy.xw",
-    "rhj.sensor_occupy.l730a",
-})
+_MAINS_MESH_SENSOR_MODELS = MAINS_OCCUPANCY_MODELS
 _MAINS_MESH_MODEL_TOKENS = (
     "light",
     "bulb",

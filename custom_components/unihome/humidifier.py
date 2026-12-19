@@ -64,6 +64,8 @@ class UniHomeHumidifier(UniHomeEntity, HumidifierEntity):
                 self._attr_min_humidity = float(round(float(hr[0]) * self._ratio))
                 self._attr_max_humidity = float(round(float(hr[1]) * self._ratio))
         modes = self.vlist_descriptions("mode")
+        if modes and self.desc_opts.get("without_mode_off"):
+            modes = [m for m in modes if str(m).strip().lower() != "off"]
         if modes:
             self._attr_available_modes = modes
             self._attr_supported_features = HumidifierEntityFeature.MODES

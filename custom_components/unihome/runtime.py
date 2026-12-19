@@ -24,12 +24,15 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 if TYPE_CHECKING:
     from unihome.ble.router_ssh_proxy import RouterBleProxyManager
 
+from unihome.core.device_classify import APPLIANCE_DID_PREFIXES, MAINS_OCCUPANCY_MODELS
+
 from . import _util
 from .core import badge as bdg
 from .core import display as disp
 from .core import filters as flt
 from .core import stack_adapter as sa
 from .const import DOMAIN, LOG_BUFFER, MESH_GATEWAY_MODEL_TOKENS, PANEL_URL_PATH, PUSH_COALESCE_S, fast_copy, hidden_tabs_from_options, merged_options
+from .driver_registry import DRIVER_REGISTRY
 from .entity import EntityManager, UniHomeEntity, effective_platform
 from .core.latency_store import async_load_seeds, async_save_seeds
 from .core.redact import scrub
@@ -41,20 +44,7 @@ SAMPLE_S = 10.0              # how often a latency sample is taken while the pan
 HEAVY_PROP_TTL_S = 300.0     # min refresh interval (s) for cached heavy router/diagnostic props
 FAST_OCCUPANCY_POLL_S = 5.0  # fast sync cadence (s) for unpushed mains-powered occupancy sensors
 _SLEEPY_CLOUD_POLL_INTERVAL_S = 600.0  # periodic cloud_http cooldown (s) for sleepy Wi-Fi / cloud-only blt.* devices without push
-_MAINS_OCCUPANCY_MODELS = frozenset({
-    "linp.sensor_occupy.hb01",
-    "linp.sensor_occupy.es4b",
-    "yeelink.sensor_occupy.a",
-    "ainice.sensor_occupy.rd",
-    "izq.sensor_occupy.24",
-    "izq.sensor_occupy.24n",
-    "090615.sensor_occupy.mw",
-    "090615.sensor_occupy.xw",
-    "rhj.sensor_occupy.l730a",
-    "lumi.motion.ac01",
-    "lumi.sensor_occupy.agl1",
-    "lumi.sensor_occupy.acn01",
-})
+_MAINS_OCCUPANCY_MODELS = MAINS_OCCUPANCY_MODELS
 _OCCUPANCY_PROP_NAMES = frozenset({
     "occupancy-status",
     "presence-status",
@@ -91,7 +81,7 @@ _ZH_EXTRA = {
     "Chip temperature": "芯片温度",
     "Action": "按键事件",
 }
-_APPLIANCE_PREFIXES = ("homeconnect:", "haier:")
+_APPLIANCE_PREFIXES = APPLIANCE_DID_PREFIXES
 _BRIDGED_PROTOCOLS = frozenset({
     "homeconnect",
     "haier",
@@ -104,22 +94,9 @@ _BRIDGED_PROTOCOLS = frozenset({
     "sonos",
 })
 _MESH_GATEWAY_MODEL_TOKENS = MESH_GATEWAY_MODEL_TOKENS
-_BRAND_TRANSPORT_PREFIXES = frozenset({
-    "haier",
-    "zhonghong",
-    "aqara",
-    "gree",
-    "midea",
-    "daikin",
-    "broadlink",
-    "tuya",
-    "homeconnect",
-    "tplink",
-    "shelly",
-    "yeelight",
-    "wiz",
-    "hue",
-})
+_BRAND_TRANSPORT_PREFIXES = frozenset(
+    key for key, spec in DRIVER_REGISTRY.items() if spec.module_path.startswith("unihome.platforms.")
+)
 
 
 def find_switch_flex_prop(spec: Any, model: str = "") -> tuple[int, int, Any] | None:
@@ -3092,7 +3069,8 @@ class UniHomeRuntime:
                     backoff = poll_backoff.get(did)
                     if backoff is None or now >= backoff[1]:
                         local_mips_push_dids.append(did)
-                continue      # transport-wide push covers every prop of the device
+                if not (did.startswith("blt.") and srcs <= {"cloud_http", "cloud_mqtt"}):
+                    continue      # transport-wide push covers every prop of the device
             if (
                 poll_interval > 0
                 and not poll_only_if_no_local
@@ -6418,7 +6396,7 @@ class UniHomeRuntime:
             if did in excluded:
                 continue
             total += 1
-            if info.online is not False or did.startswith(("blt.", "proxy.")):
+            if info.online is not False or did.startswith("proxy."):
                 online += 1
         return {"devices": total, "online": online, "offline": total - online,
                 "entities": len(self.manager.known)}
@@ -7887,10 +7865,9 @@ class UniHomeRuntime:
         info = self.hub.device(did)
         if info is None:
             return False
-        # Passive BLE beacons (blt.*) and proxy devices (proxy.*) do not keep persistent cloud/hub
-        # sessions; keep them available alongside RestoreEntity so automations do not break on
-        # transient unavailable states.
-        return info.online is not False or did.startswith(("blt.", "proxy."))
+        # Proxy devices (proxy.*) do not keep persistent cloud/hub sessions;
+        # real online status is respected for all other devices including blt.*.
+        return info.online is not False or did.startswith("proxy.")
 
     def value_list(self, did: str, siid: int, piid: int) -> list[tuple[Any, str]]:
         spec = self.hub.spec_for(did)
