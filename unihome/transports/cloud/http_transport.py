@@ -23,6 +23,7 @@ T = TypeVar("T")
 _EWMA = 0.2
 _OUTAGE_CONSEC_FAILS = 3
 _OUTAGE_WINDOW_S = 30.0
+_CONFIRMED_ONLINE_TTL_S = 1800.0
 SLOW_S = 3.0   # one cloud call slower than this is logged (once per window) with what it was
 
 
@@ -37,7 +38,7 @@ class CloudHttpTransport(Transport):
 
     def __init__(self, bus: EventBus, api: CloudApi, *, list_on_start: bool = True,
                  initial_devices: Iterable[DeviceInfo] = (), retry_delay_s: float = 5.0,
-                 refresh_interval_s: float = 900.0,
+                 refresh_interval_s: float = 300.0,
                  clock: Callable[[], float] = time.monotonic) -> None:
         super().__init__(bus)
         self.api = api
@@ -54,6 +55,7 @@ class CloudHttpTransport(Transport):
         self._devices: dict[str, DeviceInfo] = {
             d.did: d for d in initial_devices if getattr(d, "did", None)
         }
+        self._confirmed_online_dids: dict[str, float] = {}
         reg = getattr(api, "register_device_models", None)
         self._models_registered = False
         if callable(reg) and self._devices:
@@ -248,6 +250,8 @@ class CloudHttpTransport(Transport):
             self._models_registered = True
         self.bus.publish(topics.DEVICES, topics.DevicesEvent(self.kind, devs, origin=self))
         for d in devs:
+            if d.online is False:
+                self._confirmed_online_dids.pop(d.did, None)
             if d.online is not None:
                 self.bus.publish(
                     topics.AVAILABILITY,
@@ -255,11 +259,16 @@ class CloudHttpTransport(Transport):
                 )
         for did in prev_devices:
             if did not in new_devices:
+                self._confirmed_online_dids.pop(did, None)
                 self.bus.publish(
                     topics.AVAILABILITY,
                     topics.AvailEvent(did, False, self.kind, origin=self),
                 )
         return devs
+
+    def is_device_confirmed_online(self, did: str) -> bool:
+        ts = self._confirmed_online_dids.get(did)
+        return ts is not None and (self._clock() - ts) < _CONFIRMED_ONLINE_TTL_S
 
     def can_reach(self, did: str) -> bool:
         return did not in self._excluded and did in self._devices
@@ -280,18 +289,22 @@ class CloudHttpTransport(Transport):
             if dev is None:
                 continue
             if codes and all(c in DEVICE_OFFLINE_CODES for c in codes):
+                self._confirmed_online_dids.pop(did, None)
                 if dev.online is not False:
                     dev.online = False
                     self.bus.publish(
                         topics.AVAILABILITY,
                         topics.AvailEvent(did, False, self.kind, origin=self),
                     )
-            elif allow_online and any(c == 0 for c in codes) and dev.online is False:
-                dev.online = True
-                self.bus.publish(
-                    topics.AVAILABILITY,
-                    topics.AvailEvent(did, True, self.kind, origin=self),
-                )
+            elif allow_online and any(c == 0 for c in codes):
+                was_confirmed = self.is_device_confirmed_online(did)
+                self._confirmed_online_dids[did] = self._clock()
+                if dev.online is False or not was_confirmed:
+                    dev.online = True
+                    self.bus.publish(
+                        topics.AVAILABILITY,
+                        topics.AvailEvent(did, True, self.kind, origin=self),
+                    )
 
     async def get_props(self, keys: Iterable[PropKey]) -> list[PropValue]:
         if not isinstance(keys, (list, tuple)):
@@ -321,4 +334,6 @@ class CloudHttpTransport(Transport):
         return res
 
     async def call_action(self, call: ActionCall) -> dict[str, Any]:
-        return await self._timed(lambda: self.api.action(call), "action")
+        res = await self._timed(lambda: self.api.action(call), "action")
+        self._confirmed_online_dids[call.did] = self._clock()
+        return res

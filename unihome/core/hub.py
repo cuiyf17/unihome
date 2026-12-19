@@ -60,6 +60,7 @@ from unihome.core.values import (
     coerce_value,
     decode_value,
 )
+from unihome.router.config import is_cloud
 from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, TransportError
 
 if TYPE_CHECKING:
@@ -1194,7 +1195,22 @@ class Hub:
             else:
                 self._write_fail_count[did] = cnt
             raise
-        if any(r.code in (0, 1) for r in res):
+        rec = self._devices.get(did)
+        has_local_source = rec is not None and any(not is_cloud(s) for s in rec.sources)
+        if any(r.code == 0 for r in res):
+            self._write_fail_count.pop(did, None)
+        elif res and all(r.code == 1 for r in res) and all(
+            r.source is TransportKind.ESPHOME_MESH
+            or (r.source is TransportKind.CLOUD_HTTP and has_local_source)
+            for r in res
+        ):
+            cnt = self._write_fail_count.get(did, 0) + 1
+            if cnt >= 2:
+                self._write_fail_count.pop(did, None)
+                self._mark_write_offline(did)
+            else:
+                self._write_fail_count[did] = cnt
+        elif any(r.code == 1 for r in res):
             self._write_fail_count.pop(did, None)
         elif res and all(r.code in DEVICE_OFFLINE_CODES for r in res):
             self._write_fail_count.pop(did, None)
