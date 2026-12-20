@@ -631,6 +631,8 @@ class LinkedXiaomiHubTransport(Transport):
             raise LinkError("bad snapshot")
         b = snap.get("bridge_online")
         self._bridge_online = b if isinstance(b, bool) else None
+        self._cache.clear()
+        self._virtual_cache_keys.clear()
         self._pushed_keys.clear()
         self._pushed_event_dids.clear()
         self._confirmed_online_dids.clear()
@@ -765,6 +767,7 @@ class LinkedXiaomiHubTransport(Transport):
                     for r in readings:
                         if r.kind == "prop":
                             ps, pp = r.spec_id
+                            self._virtual_cache_keys.add((did, ps, pp))
                             self._cache_set(did, ps, pp, r.value, now)
                             self.bus.publish(
                                 busmod.PROP,
@@ -881,27 +884,39 @@ class LinkedXiaomiHubTransport(Transport):
         reals = [self._resolve(k.did) for k in keys]
         if any(r is None for r in reals):
             raise NotSupported("xiaomihub cannot reach device")
+        out: list[PropValue | None] = [None] * len(keys)
+        remote_idx: list[int] = []
+        remote_req: list[list[Any]] = []
+        for i, (k, r) in enumerate(zip(keys, reals, strict=True)):
+            ck = (k.did, k.siid, k.piid)
+            if ck in self._virtual_cache_keys and ck in self._cache:
+                val, ts = self._cache[ck]
+                out[i] = PropValue(k, val, 0, ts, self.kind)
+            else:
+                remote_idx.append(i)
+                remote_req.append([self._wire_did(r), k.siid, k.piid])
+        if not remote_req:
+            return [pv for pv in out if pv is not None]
         t0 = time.perf_counter()
         try:
-            res = await client.request(C.GET, [[self._wire_did(r), k.siid, k.piid] for k, r in zip(keys, reals, strict=True)],
-                                       self.link_cfg.request_timeout_s)
+            res = await client.request(C.GET, remote_req, self.link_cfg.request_timeout_s)
         except LinkRemoteError as exc:
             raise TransportError(str(exc)) from exc
         except LinkError as exc:
             return await self._fallback_or_raise(exc).get_props(keys)
         self._note_rtt(t0)
         elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
-        for k in keys:
-            self._last_op_rtt_ms[k.did] = elapsed_ms
-        out = []
+        for i in remote_idx:
+            self._last_op_rtt_ms[keys[i].did] = elapsed_ms
         now = time.monotonic()
-        for i, k in enumerate(keys):
-            rec = res[i] if isinstance(res, list) and i < len(res) else None
+        for j, i in enumerate(remote_idx):
+            k = keys[i]
+            rec = res[j] if isinstance(res, list) and j < len(res) else None
             if isinstance(rec, list) and len(rec) >= 2 and isinstance(rec[1], int):
-                out.append(PropValue(k, rec[0], rec[1], now, self.kind))
+                out[i] = PropValue(k, rec[0], rec[1], now, self.kind)
             else:
-                out.append(PropValue(k, None, P.ERR_NO_VALUE, source=self.kind))
-        return out
+                out[i] = PropValue(k, None, P.ERR_NO_VALUE, source=self.kind)
+        return [pv for pv in out if pv is not None]
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
         vals = list(values)
@@ -948,6 +963,8 @@ class LinkedXiaomiHubTransport(Transport):
             except LinkRemoteError as exc:
                 raise TransportError(str(exc)) from exc
             except LinkError as exc:
+                if isinstance(exc.__cause__, TimeoutError) or "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
+                    raise TransportError(f"xiaomihub link set timeout: {exc}") from exc
                 return await self._fallback_or_raise(exc).set_props(vals)
             self._note_rtt(t0)
             elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)

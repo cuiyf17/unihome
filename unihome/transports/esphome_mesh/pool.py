@@ -2194,7 +2194,7 @@ class EspHomeProxyPool:
         disc_ev = asyncio.Event()
         self._proxy_disc_events[cfg.key] = disc_ev
         try:
-            while self._running and self._configs.get(cfg.key) is cfg and self._proxy_gens.get(cfg.key) == gen:
+            while self._running and cfg.key in self._configs and self._proxy_gens.get(cfg.key) == gen:
                 if not br.acquire():
                     if br.state is BreakerState.OPEN:
                         rem = max(0.25, (br._opened_at + br._cur_cooldown) - time.monotonic())
@@ -2243,7 +2243,7 @@ class EspHomeProxyPool:
                     while (
                         self._running
                         and client.connected
-                        and self._configs.get(cfg.key) is cfg
+                        and cfg.key in self._configs
                         and self._proxy_gens.get(cfg.key) == gen
                     ):
                         disc_ev.clear()
@@ -2277,7 +2277,7 @@ class EspHomeProxyPool:
                         )
                     with contextlib.suppress(Exception):
                         await client.close()
-                if not self._running or self._configs.get(cfg.key) is not cfg or self._proxy_gens.get(cfg.key) != gen:
+                if not self._running or cfg.key not in self._configs or self._proxy_gens.get(cfg.key) != gen:
                     return
                 await asyncio.sleep(wait_s)
         finally:

@@ -340,3 +340,38 @@ def test_issue_111_last_day_cost_sensor_and_hub(tmp_path: Path) -> None:
     rec = hub._build_account_record("1234567890", "")
     assert rec["last_day_cost"] == 6.63
     assert rec["last_day_cost_estimated"] is False
+
+
+async def test_takeover_plan_navigation_targets_match_guides_and_subtabs(
+    hass,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_components.unihome.ecosystems.system_optimizer import async_scan_ha_system
+
+    cfg_dir = tmp_path / "ha_cfg_nav"
+    cfg_dir.mkdir(parents=True)
+    hass.config.config_dir = str(cfg_dir)
+    hass.config_entries.entries["e_xm"] = _mk_entry("xiaomi_home", "Xiaomi Home", "e_xm")
+    hass.config_entries.entries["e_voice"] = _mk_entry("assist_pipeline", "Assist", "e_voice")
+    hass.config_entries.entries["e_mcp"] = _mk_entry("mcp_server", "MCP", "e_mcp")
+    monkeypatch.setitem(sys.modules, "mcp", SimpleNamespace())
+
+    fake_rt = SimpleNamespace(
+        entry=_mk_entry(DOMAIN, "UniHome", "e_uh"),
+        option=lambda _k: None,
+    )
+    scan = await async_scan_ha_system(hass, fake_rt)
+    plan_by_id = {it["id"]: it for it in scan["takeover_plan"]}
+    guide_ids = {g["id"] for g in scan["guides"]}
+
+    assert plan_by_id["migrate_xiaomi_ecosystems"]["target_view"] == "migrate"
+    assert plan_by_id["migrate_xiaomi_ecosystems"]["target_subtab"] == "migrate"
+
+    assert plan_by_id["voice_pipeline_slim"]["target_subtab"] == "optimizer"
+    assert plan_by_id["voice_pipeline_slim"]["target_guide"] == "voice_pipeline_slim"
+    assert "voice_pipeline_slim" in guide_ids
+
+    assert plan_by_id["mcp_sidecar_offload"]["target_subtab"] == "optimizer"
+    assert plan_by_id["mcp_sidecar_offload"]["target_guide"] == "mcp_sidecar"
+    assert "mcp_sidecar" in guide_ids

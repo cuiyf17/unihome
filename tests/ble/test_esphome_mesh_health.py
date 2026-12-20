@@ -1,6 +1,7 @@
 """Unit and simulation tests for Phase-2 power-aware BLE Mesh health monitor."""
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -654,3 +655,56 @@ def test_12_supply_binding_hardwired_vs_flex_and_shadow_mode() -> None:
     diag = tracker.diagnostics()
     assert diag["shadow_mode"] is True
     assert diag["shadow_deltas"] == 1
+
+
+def test_13_offline_non_failure_probe_advances_backoff() -> None:
+    now = [100.0]
+    cfg = HealthMonitorConfig(
+        startup_grace_min_s=0.0,
+        startup_grace_jitter_s=0.0,
+        offline_backoff_s=180.0,
+    )
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("spot_off", PowerSource.MAINS, now=now[0], initial_online=False)
+    rec = tracker.get("spot_off")
+    assert rec is not None
+    rec.next_probe_at = now[0]
+
+    assert tracker.record_probe_result("spot_off", outcome=ProbeOutcome.TX_FAILED, now=now[0]) is None
+    assert rec.next_probe_at == pytest.approx(280.0)
+
+    rec.next_probe_at = now[0]
+    from unihome.transports.esphome_mesh.health import ProbeCommand
+
+    assert (
+        tracker.record_probe_result(
+            "spot_off",
+            outcome=ProbeOutcome.NO_RESPONSE,
+            cmd=ProbeCommand(2, 1, verified=False),
+            now=now[0],
+        )
+        is None
+    )
+    assert rec.next_probe_at == pytest.approx(280.0)
+
+
+@pytest.mark.asyncio
+async def test_14_ingest_metadata_update_marks_meta_dirty(tmp_path: Path) -> None:
+    from unihome.core.bus import EventBus
+    from unihome.transports.esphome_mesh.state import MeshDeviceSpec, MeshStateStore
+    from unihome.transports.esphome_mesh.transport import EspHomeMeshTransport
+
+    bus = EventBus()
+    state = MeshStateStore(tmp_path / "mesh_state.json", net_key=bytes([1]) * 16, app_key=bytes([2]) * 16)
+    tr = EspHomeMeshTransport(bus, state)
+    tr.state.register_device(
+        MeshDeviceSpec(did="d1", mac="AA:BB:CC:DD:EE:01", pri_address=0x0010, model="lemesh.light.wy0c15")
+    )
+    tr.state._meta_dirty = False
+    tr.state._dirty = False
+    tr._key_provider = lambda: {
+        "d1": {"mac": "AA:BB:CC:DD:EE:02", "pri_address": 0x0010, "model": "lemesh.light.wy0c15"}
+    }
+    assert tr._ingest_key_provider(persist=False) is True
+    assert tr.state._meta_dirty is True
+    assert tr.state.devices["d1"].mac == "AA:BB:CC:DD:EE:02"

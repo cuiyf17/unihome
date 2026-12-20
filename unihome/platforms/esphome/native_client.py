@@ -651,7 +651,7 @@ class EspHomeNativeClient(EspHomeProxyClient):
                 self._api_minor = api_min
 
                 authed = False
-                if login and (bool(self.password) or (api_maj, api_min) < (1, 10)):
+                if login and (api_maj, api_min) < (1, 10):
                     await self._authenticate(timeout=min(timeout, 5.0))
                     authed = True
 

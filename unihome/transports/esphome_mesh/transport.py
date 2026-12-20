@@ -1886,6 +1886,9 @@ class EspHomeMeshTransport(Transport):
                     changed = True
                 if normalize_single_light_sig_rules(existing):
                     changed = True
+                if changed:
+                    self.state._meta_dirty = True
+                    self.state._dirty = True
             elif pri_addr > 0 or dkey is not None:
                 cat = raw_cat or _infer_mesh_category(model)
                 self.state.register_device(
@@ -1964,6 +1967,8 @@ class EspHomeMeshTransport(Transport):
             or self.state.unicast_address != prev_addr
         )
         if changed or urgent_changed or self.state._dirty:
+            if changed and not self.state.seq_corrupted:
+                self.state._meta_dirty = True
             if persist and not self.state.seq_corrupted:
                 if urgent_changed:
                     self.state._schedule_urgent_save()

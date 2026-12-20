@@ -1149,6 +1149,7 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
             "safe": False,
             "action_kind": "navigate",
             "target_view": "migrate",
+            "target_subtab": "migrate",
             "estimated_mb": 12.0,
         })
 
@@ -1307,6 +1308,8 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
             "safe": False,
             "action_kind": "navigate",
             "target_view": "migrate",
+            "target_subtab": "optimizer",
+            "target_guide": "voice_pipeline_slim",
             "estimated_mb": 27.0,
         })
 
@@ -1322,6 +1325,8 @@ async def async_scan_ha_system(hass: Any, rt: Any) -> dict[str, Any]:
             "safe": False,
             "action_kind": "navigate",
             "target_view": "migrate",
+            "target_subtab": "optimizer",
+            "target_guide": "mcp_sidecar",
             "estimated_mb": 26.0,
         })
 

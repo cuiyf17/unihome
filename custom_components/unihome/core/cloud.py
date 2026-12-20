@@ -2028,9 +2028,14 @@ class CloudAccountManager:
         start_api = self.api
         base_data = self.data
         if self._closed or start_api is None or not self._allow_session:
-            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
         old_tokens = {
             str(r["did"]): str(r.get("token") or "")
+            for r in (base_data.get("devices") or ())
+            if isinstance(r, Mapping) and r.get("did")
+        }
+        old_rooms = {
+            str(r["did"]): str(r.get("room") or "").strip()
             for r in (base_data.get("devices") or ())
             if isinstance(r, Mapping) and r.get("did")
         }
@@ -2060,18 +2065,31 @@ class CloudAccountManager:
             ):
                 self.report_auth_error(exc)
             _LOG.debug("incremental cloud device refresh failed: %s", type(exc).__name__)
-            return {"ok": False, "reason": type(exc).__name__, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            return {"ok": False, "reason": type(exc).__name__, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
 
         if self._closed or self._coord.session_epoch != start_epoch or self.api is None or self.api is not start_api or not self._allow_session:
-            return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
         if self._coord.snapshot_version != start_ver:
-            return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
 
         merged = snapshot_to_dict(snap)
         old_uid = str(base_data.get("user_id") or "")
         new_uid = str(merged.get("user_id") or "")
         if not old_uid or not new_uid or old_uid == new_uid:
             self._merge_same_user(merged, base_data)
+        updated_rooms: dict[str, dict[str, str]] = {}
+        for r in merged.get("devices") or ():
+            if not isinstance(r, Mapping) or not r.get("did"):
+                continue
+            rdid = str(r["did"])
+            new_room = str(r.get("room") or "").strip()
+            old_room = old_rooms.get(rdid, "")
+            if new_room and new_room != old_room:
+                updated_rooms[rdid] = {
+                    "old_room": old_room,
+                    "room": new_room,
+                    "home": str(r.get("home") or "").strip(),
+                }
         added_dids = [
             str(r["did"])
             for r in (merged.get("devices") or ())
@@ -2128,9 +2146,9 @@ class CloudAccountManager:
                 or self.api is not start_api
                 or not self._allow_session
             ):
-                return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+                return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
             if self._coord.snapshot_version != start_ver:
-                return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+                return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
             self._cancel_pending_save()
             self._coord.snapshot_version += 1
             self.data = merged
@@ -2144,6 +2162,7 @@ class CloudAccountManager:
             "added_dids": added_dids,
             "updated_keys": new_bk_count + mesh_keys_added,
             "updated_key_dids": sorted(updated_key_dids),
+            "updated_rooms": updated_rooms,
             "total_devices": len(self.data.get("devices") or ()),
         }
 

@@ -494,7 +494,29 @@ function fmtRuntimeKind(kind, s) {
   return s.opt_runtime_native;
 }
 
-function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
+function resolveOptTarget(it) {
+  const id = it?.id || "";
+  const guide = it?.target_guide || (id === "mcp_sidecar_offload" ? "mcp_sidecar" : id === "voice_pipeline_slim" ? "voice_pipeline_slim" : "");
+  const subtab = it?.target_subtab || (id === "migrate_xiaomi_ecosystems" ? "migrate" : guide ? "optimizer" : "");
+  const view = it?.target_view || (subtab || guide ? "migrate" : "ecosystems");
+  return { view, subtab, guide };
+}
+
+function focusGuideElement(panel, guideId) {
+  if (!guideId || !panel?.shadowRoot) return false;
+  const nodes = panel.shadowRoot.querySelectorAll("details[data-guide-id]");
+  const el = Array.from(nodes).find((n) => n.getAttribute("data-guide-id") === guideId);
+  if (!el) return false;
+  el.open = true;
+  if (typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "center" });
+  const prevOutline = el.style.outline;
+  el.style.outline = "2px solid var(--uh-pri, #2563eb)";
+  el.style.outlineOffset = "2px";
+  setTimeout(() => { el.style.outline = prevOutline; el.style.outlineOffset = ""; }, 1800);
+  return true;
+}
+
+function renderOptimizerTab(st, d, busy, s, icon, esc, isZh, panel) {
   const opt = st.optimizer || null;
   const isBusy = busy && (busy.has("opt_scan") || busy.has("opt_apply") || busy.has("opt_cfg"));
   const mem = (opt && opt.memory) || {};
@@ -563,7 +585,13 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
   </article>
   ${opt ? `<article class="card">
     <h2>${icon("flash", 20)}<span>${esc(s.opt_takeover_title)}</span><span class="sp"></span><span class="pill num">${takeover.length}</span></h2>
-    ${takeover.length ? takeover.map((it) => `<div class="row"><div class="name"><b>${esc(isZh ? (it.title_zh || it.title) : it.title)}</b><small>${esc(isZh ? (it.description_zh || it.description) : it.description)}</small></div><div class="acts">${it.estimated_mb ? `<span class="pill">${esc(`~${it.estimated_mb} MB`)}</span>` : ""}<span class="pill ${it.safe ? "ok" : "warn"}">${esc(it.safe ? s.opt_safe_badge : s.opt_unsafe_badge)}</span>${it.action_kind === "apply" ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify(it.apply_payload || {}))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_apply_btn)}</button>` : `<button type="button" class="btn sm" data-a="nav" data-p="${esc(it.target_view || "ecosystems")}">${esc(s.opt_go_btn)}</button>`}</div></div>`).join("") : `<div class="empty" style="padding:14px"><p>${esc(s.opt_takeover_none)}</p></div>`}
+    ${takeover.length ? takeover.map((it) => {
+      const tgt = resolveOptTarget(it);
+      const navBtn = (tgt.guide || tgt.subtab || tgt.view === "migrate")
+        ? `<button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_goto" data-view="${esc(tgt.view)}" data-tab="${esc(tgt.subtab)}" data-guide="${esc(tgt.guide)}">${esc(s.opt_go_btn)}</button>`
+        : `<button type="button" class="btn sm" data-a="nav" data-p="${esc(tgt.view)}">${esc(s.opt_go_btn)}</button>`;
+      return `<div class="row"><div class="name"><b>${esc(isZh ? (it.title_zh || it.title) : it.title)}</b><small>${esc(isZh ? (it.description_zh || it.description) : it.description)}</small></div><div class="acts">${it.estimated_mb ? `<span class="pill">${esc(`~${it.estimated_mb} MB`)}</span>` : ""}<span class="pill ${it.safe ? "ok" : "warn"}">${esc(it.safe ? s.opt_safe_badge : s.opt_unsafe_badge)}</span>${it.action_kind === "apply" ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify(it.apply_payload || {}))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_apply_btn)}</button>` : navBtn}</div></div>`;
+    }).join("") : `<div class="empty" style="padding:14px"><p>${esc(s.opt_takeover_none)}</p></div>`}
     ${stubs.length ? `<details class="sub-card" style="margin-top:12px" open><summary><span>${esc(s.opt_stubs_title)}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">${stubs.map((sb) => `<div class="row"><div class="name"><b><code>${esc(sb.domain)}</code></b></div><div class="acts"><span class="pill ${sb.installed ? "ok" : (sb.conflict_custom ? "warn" : "")}">${esc(sb.installed ? (isZh ? "已安装" : "Installed") : (sb.conflict_custom ? (isZh ? "已有自定义" : "Custom Dir") : (isZh ? "未安装" : "Not Installed")))}</span>${!sb.conflict_custom ? (sb.installed ? `<button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify({ remove_stub_domains: [sb.domain] }))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_stub_remove)}</button>` : `<button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify({ install_stub_domains: [sb.domain] }))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_stub_install)}</button>`) : ""}</div></div>`).join("")}</div></details>` : ""}
     ${unusedCc.length ? `<details class="sub-card" style="margin-top:12px" open><summary><span>${esc(s.opt_unused_cc_title)} (${unusedCc.length})</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">${unusedCc.map((c) => `<div class="row"><div class="name"><b>${esc(c.name || c.domain)} <code>${esc(c.domain)}</code></b><small>${esc(c.version ? `v${c.version} · ` : "")}${esc(`${c.size_kb ?? 0} KB`)}</small></div><div class="acts"><button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_action" data-payload="${esc(JSON.stringify({ archive_custom_components: [c.domain] }))}" ${isBusy ? "disabled" : ""}>${esc(s.opt_archive_btn)}</button></div></div>`).join("")}</div></details>` : ""}
   </article>
@@ -605,7 +633,7 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh) {
   </article>
   ${guides.length ? `<article class="card">
     <h2>${icon("console", 20)}<span>${esc(s.opt_guides_title)}</span></h2>
-    ${guides.map((g, idx) => `<details class="sub-card"${g.applicable ? " open" : ""}><summary><span>${esc((isZh && g.title_zh) || g.title || "")}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">
+    ${guides.map((g, idx) => `<details class="sub-card" data-guide-id="${esc(g.id || "")}"${g.applicable ? " open" : ""}><summary><span>${esc((isZh && g.title_zh) || g.title || "")}</span><span class="sp"></span>${icon("chevron-down", 16, "chev")}</summary><div class="sub-card-body">
       <p class="muted" style="margin:0 0 8px">${esc((isZh && g.description_zh) || g.description || "")}</p>
       <pre class="opt-code"><code>${esc(g.snippet || "")}</code></pre>
       <div class="acts" style="margin-top:8px"><button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="opt_copy" data-idx="${idx}">${esc(s.opt_copy)}</button></div>
@@ -624,7 +652,12 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const tabBar = `<div class="opt-tabs" role="tablist">${tabChip("migrate", s.tab_migrate)}${tabChip("optimizer", s.tab_optimizer)}</div>`;
 
   if (tab === "optimizer") {
-    return `${cssHtml}<div class="mig-page">${tabBar}${renderOptimizerTab(st, d, busy, s, icon, esc, isZh)}</div>`;
+    if (d.focus_guide && st.optimizer) {
+      const targetGuide = d.focus_guide;
+      delete d.focus_guide;
+      setTimeout(() => { focusGuideElement(panel, targetGuide); }, 0);
+    }
+    return `${cssHtml}<div class="mig-page">${tabBar}${renderOptimizerTab(st, d, busy, s, icon, esc, isZh, panel)}</div>`;
   }
 
   const plan = st.plan || null;
@@ -713,6 +746,39 @@ export async function handleAction({ fn, ds, panel, WS }) {
       });
     }
     return panel._render();
+  }
+
+  if (fn === "opt_goto") {
+    const guide = ds.guide || "";
+    const nextTab = ds.tab || (guide ? "optimizer" : "");
+    if (guide) {
+      if (d.mig_tab !== "optimizer") {
+        d.mig_tab = "optimizer";
+        d.focus_guide = guide;
+        if (!cur.optimizer) {
+          return busyCall(panel, "opt_scan", async () => {
+            cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+          });
+        }
+        return panel._render();
+      }
+      if (!focusGuideElement(panel, guide)) {
+        const isZh = isZhLang(panel._effLang ? panel._effLang() : panel.lang);
+        panel._toast?.(isZh ? `请在下方配置指南中查看「${guide}」` : `See configuration guide: ${guide}`);
+      }
+      return;
+    }
+    if (nextTab === "migrate" || nextTab === "optimizer") {
+      d.mig_tab = nextTab;
+      if (nextTab === "optimizer" && !cur.optimizer) {
+        return busyCall(panel, "opt_scan", async () => {
+          cur.optimizer = await panel._ws(wsCmd(WS, "SYSTEM_OPTIMIZER_SCAN", "unihome/system_optimizer_scan"), {});
+        });
+      }
+      return panel._render();
+    }
+    if (ds.view) panel._go?.(ds.view);
+    return;
   }
 
   if (fn === "opt_scan") {

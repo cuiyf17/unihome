@@ -753,6 +753,7 @@ class UniHomeRuntime:
         self._deferred_add_task: asyncio.Task[Any] | None = None
         self._post_trim_handle: asyncio.TimerHandle | None = None
         self._auto_trim_handle: asyncio.TimerHandle | None = None
+        self._cloud_room_sync_handle: asyncio.TimerHandle | None = None
         from .core.light_groups import LightGroupManager
 
         self.light_groups = LightGroupManager(hass, entry, self)
@@ -1018,6 +1019,109 @@ class UniHomeRuntime:
             return
         self._auto_trim_handle = loop.call_later(interval_s, self._on_auto_trim_timer)
 
+    def _cancel_cloud_room_sync_handle(self) -> None:
+        old_handle, self._cloud_room_sync_handle = getattr(self, "_cloud_room_sync_handle", None), None
+        if old_handle is not None:
+            old_handle.cancel()
+
+    async def _run_cloud_room_sync(self) -> None:
+        acct = getattr(self, "account", None)
+        inc_fn = getattr(acct, "async_refresh_devices_incremental", None) if acct is not None else None
+        if acct is None or getattr(acct, "api", None) is None or not callable(inc_fn):
+            return
+        try:
+            sync_res = await inc_fn()
+        except Exception as exc:
+            _LOG.debug("periodic cloud room refresh failed: %s", type(exc).__name__)
+            return
+        updated_rooms = sync_res.get("updated_rooms") if isinstance(sync_res, Mapping) else None
+        if updated_rooms:
+            await self.async_sync_cloud_rooms(updated_rooms)
+
+    def _on_cloud_room_sync_timer(self) -> None:
+        self._cloud_room_sync_handle = None
+        if getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return
+        if getattr(getattr(self, "account", None), "api", None) is None:
+            return
+        self.reconfigure_cloud_room_sync()
+        self._spawn(
+            self._run_cloud_room_sync(),
+            background=True,
+            name="unihome_cloud_room_sync",
+        )
+
+    def reconfigure_cloud_room_sync(self, *, initial_delay_s: float | None = None) -> None:
+        """Start, stop, or reschedule periodic Mi Home cloud room change sync (900s interval)."""
+        self._cancel_cloud_room_sync_handle()
+        if getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return
+        if getattr(getattr(self, "account", None), "api", None) is None:
+            return
+        delay_s = 900.0 if initial_delay_s is None else max(1.0, float(initial_delay_s))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if getattr(loop, "is_closed", lambda: False)():
+            return
+        self._cloud_room_sync_handle = loop.call_later(delay_s, self._on_cloud_room_sync_timer)
+
+    async def async_sync_cloud_rooms(
+        self,
+        updated_rooms: Mapping[str, Mapping[str, str]] | None = None,
+        *,
+        force: bool = False,
+    ) -> int:
+        """Apply Xiaomi Cloud room renames/moves to HA device_registry and live hub metadata."""
+        if not updated_rooms or getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return 0
+        from homeassistant.helpers import area_registry as ar, device_registry as dr
+
+        dev_reg = dr.async_get(self.hass)
+        area_reg = ar.async_get(self.hass)
+        sig_cache = getattr(self, "_dev_reg_sig", None)
+        moved = 0
+        for did, change in updated_rooms.items():
+            if getattr(self, "_stopped", False) or did in self.excluded or not isinstance(change, Mapping):
+                continue
+            new_room = str(change.get("room") or "").strip()
+            old_room = str(change.get("old_room") or "").strip()
+            new_home = str(change.get("home") or "").strip()
+            if not new_room:
+                continue
+            hub_info = self.hub.device(did)
+            if hub_info is not None and isinstance(getattr(hub_info, "extra", None), dict):
+                hub_info.extra["room"] = new_room
+                if new_home:
+                    hub_info.extra["home"] = new_home
+            dev = self._lookup_ha_device(dev_reg, did)
+            if dev is None:
+                continue
+            cur_area_id = getattr(dev, "area_id", None)
+            cur_area_name = ""
+            if cur_area_id:
+                cur_area = area_reg.async_get_area(cur_area_id)
+                cur_area_name = str(getattr(cur_area, "name", "") or "").strip()
+            if cur_area_name == new_room:
+                continue
+            if force or not cur_area_id or (old_room and cur_area_name == old_room):
+                area = area_reg.async_get_or_create(new_room)
+                dev_reg.async_update_device(dev.id, area_id=area.id)
+                if isinstance(sig_cache, dict):
+                    sig_cache.pop(did, None)
+                moved += 1
+                _LOG.info(
+                    "Synced Mi Home room change for %s: %s -> %s",
+                    did,
+                    cur_area_name or "<none>",
+                    new_room,
+                )
+        if moved > 0 and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
+            with contextlib.suppress(Exception):
+                self.panel_push("devices", self.devices_payload())
+        return moved
+
     @property
     def esphome(self) -> Any:
         if self._esphome is None:
@@ -1203,6 +1307,7 @@ class UniHomeRuntime:
         if getattr(self, "_router_ble", None) is not None or self.option("ble_ssh_proxies"):
             self._spawn(self.router_ble.start())
         self.reconfigure_auto_trim()
+        self.reconfigure_cloud_room_sync(initial_delay_s=60.0)
         if _INTEGRATION_VERSION is None and callable(getattr(self.hass, "async_add_executor_job", None)):
             self._spawn(_util.run_blocking(self.hass, integration_version), name="unihome_warm_version")
 
@@ -1666,6 +1771,7 @@ class UniHomeRuntime:
             self.supervisor.on_path_back(t)
             n += 1
         await self.async_sync_scenes()
+        self.reconfigure_cloud_room_sync()
         return n
 
     def register_scenes(self, add: Callable[[list[Any]], None]) -> None:
@@ -3648,6 +3754,7 @@ class UniHomeRuntime:
             except Exception:
                 _LOG.debug("poll task raised during stop", exc_info=True)
         self._cancel_auto_trim_handle()
+        self._cancel_cloud_room_sync_handle()
         self._cancel_vrf_confirm_timers()
         self._cancel_vrf_read_tasks()
         vrf_inflight = getattr(self, "_vrf_inflight", None)
@@ -4675,6 +4782,10 @@ class UniHomeRuntime:
             inc_fn = getattr(acct, "async_refresh_devices_incremental", None) if acct is not None else None
             if acct is not None and getattr(acct, "api", None) is not None and callable(inc_fn):
                 sync_res = await inc_fn()
+                synced_rooms = 0
+                if sync_res.get("updated_rooms"):
+                    with contextlib.suppress(Exception):
+                        synced_rooms = await self.async_sync_cloud_rooms(sync_res["updated_rooms"])
                 applied = False
                 with contextlib.suppress(Exception):
                     apply_fn = getattr(self, "_async_apply_account", None)
@@ -4684,6 +4795,7 @@ class UniHomeRuntime:
                 if not applied and getattr(getattr(self, "stack", None), "apply_account", None) is None:
                     self.invalidate_ble_cache()
             else:
+                synced_rooms = 0
                 self.invalidate_ble_cache()
             cand_dids = (set(self.hub.devices) - before_dids) | {
                 str(d) for d in (sync_res.get("added_dids") or ()) if d
@@ -4713,7 +4825,7 @@ class UniHomeRuntime:
             assigned = 0
             if (joined_dids or force) and getattr(self, "entry", None) is not None and self.option("auto_assign_ble_mesh_room", True):
                 assigned = await self.async_assign_ble_mesh_room(joined_dids if joined_dids else None)
-            if joined_dids and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
+            if (joined_dids or synced_rooms) and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
                 with contextlib.suppress(Exception):
                     self.panel_push("devices", self.devices_payload())
             return {
@@ -4723,6 +4835,7 @@ class UniHomeRuntime:
                 "joined_count": len(joined_dids),
                 "updated_keys": int(sync_res.get("updated_keys") or 0),
                 "assigned_rooms": assigned,
+                "synced_rooms": synced_rooms,
                 "candidates": self.ble_discovered_candidates() if include_candidates else [],
             }
 
