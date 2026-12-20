@@ -1760,8 +1760,24 @@ def merge_esphome_specs(
     """
     esp_opt = (options or {}).get("esphome")
     nodes_cfg = esp_opt.get("nodes") if isinstance(esp_opt, dict) else None
+    ignored_raw = esp_opt.get("ignored_nodes") if isinstance(esp_opt, dict) else None
+    ignored_ids = {
+        str(x).strip().lower()
+        for x in (ignored_raw or ())
+        if str(x).strip()
+    }
+
+    def _is_ignored(ys: EspHomeNodeSpec) -> bool:
+        return bool(
+            ignored_ids
+            and (
+                (ys.node_id or "").strip().lower() in ignored_ids
+                or (ys.name or "").strip().lower() in ignored_ids
+            )
+        )
+
     if not nodes_cfg:
-        return list(yaml_specs)
+        return [ys for ys in yaml_specs if not _is_ignored(ys)]
 
     by_path: dict[str, EspHomeNodeSpec] = {}
     by_id: dict[str, EspHomeNodeSpec] = {}
@@ -1825,6 +1841,6 @@ def merge_esphome_specs(
             )
         )
 
-    merged.extend(ys for ys in yaml_specs if id(ys) not in claimed)
+    merged.extend(ys for ys in yaml_specs if id(ys) not in claimed and not _is_ignored(ys))
 
     return merged

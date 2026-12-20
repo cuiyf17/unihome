@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -773,3 +774,134 @@ async def test_esphome_scan_add_remove_node_and_non_ble_proxy_exclusion(
     _, _, rm_n = await ws("unihome/esphome_action", action="remove_node", node_id="lab-node")
     assert rm_n["ok"] is True
     assert all(n["node_id"] != "lab-node" for n in rm_n["payload"]["esphome"]["nodes"])
+
+
+async def test_esphome_yaml_only_node_removable_and_unignored(
+    hass: Any,
+    harness: Any,
+    ws: Any,
+    tmp_path: Path,
+) -> None:
+    cfg_dir = tmp_path / "ha_cfg"
+    esp_dir = cfg_dir / "esphome"
+    esp_dir.mkdir(parents=True)
+    yaml_file = esp_dir / "ghost-plug.yaml"
+    yaml_file.write_text(
+        "esphome:\n  name: ghost-plug\n  friendly_name: Ghost Plug\n\n"
+        "wifi:\n  manual_ip:\n    static_ip: 10.0.0.91\n",
+        encoding="utf-8",
+    )
+    hass.config.config_dir = str(cfg_dir)
+
+    entry = await harness.setup(options={"esphome": {"enabled": True, "yaml_dir": str(esp_dir)}})
+    _, _, eco = await ws("unihome/ecosystems")
+    ghost = next((n for n in eco["esphome"]["nodes"] if n["node_id"] == "ghost-plug"), None)
+    assert ghost is not None and ghost.get("removable") is True
+
+    _, _, rm = await ws("unihome/esphome_action", action="remove_node", node_id="ghost-plug")
+    assert rm["ok"] is True
+    assert all(n["node_id"] != "ghost-plug" for n in rm["payload"]["esphome"]["nodes"])
+    assert yaml_file.exists()
+    assert "ghost-plug" in (entry.options.get("esphome", {}).get("ignored_nodes") or [])
+
+    # Stays hidden after refresh
+    _, _, ref = await ws("unihome/esphome_action", action="refresh")
+    assert all(n["node_id"] != "ghost-plug" for n in ref["payload"]["esphome"]["nodes"])
+
+    # Re-adding via add_node un-ignores it
+    _, _, add = await ws(
+        "unihome/esphome_action",
+        action="add_node",
+        node_id="ghost-plug",
+        host="10.0.0.91",
+        port=6053,
+        friendly_name="Ghost Plug",
+    )
+    assert add["ok"] is True
+    assert any(n["node_id"] == "ghost-plug" for n in add["payload"]["esphome"]["nodes"])
+    assert "ghost-plug" not in (entry.options.get("esphome", {}).get("ignored_nodes") or [])
+
+
+async def test_esphome_remove_and_yaml_delete_push_panel_and_cleanup_bridge(
+    hass: Any,
+    harness: Any,
+    ws: Any,
+    tmp_path: Path,
+) -> None:
+    cfg_dir = tmp_path / "ha_cfg"
+    esp_dir = cfg_dir / "esphome"
+    esp_dir.mkdir(parents=True)
+    (esp_dir / "ghost-plug.yaml").write_text(
+        "esphome:\n  name: ghost-plug\n  friendly_name: Ghost Plug\n\n"
+        "wifi:\n  manual_ip:\n    static_ip: 10.0.0.91\n",
+        encoding="utf-8",
+    )
+    (esp_dir / "del-plug.yaml").write_text(
+        "esphome:\n  name: del-plug\n  friendly_name: Del Plug\n\n"
+        "wifi:\n  manual_ip:\n    static_ip: 10.0.0.92\n",
+        encoding="utf-8",
+    )
+    hass.config.config_dir = str(cfg_dir)
+
+    entry = await harness.setup(options={"esphome": {"enabled": True, "yaml_dir": str(esp_dir)}})
+    rt = entry.runtime_data
+    events: list[dict[str, Any]] = []
+    unsub = rt.panel_subscribe(events.append)
+    try:
+        # Simulate bridged in-memory entities for both nodes
+        bridge = rt.esphome_bridge
+        bridge._entities_by_node["ghost-plug"] = [
+            SimpleNamespace(unique_id="esphome:ghost-plug:sensor:p", entity_id="sensor.ghost_p", hass=None)
+        ]
+        bridge._entities_by_key[("ghost-plug", 1)] = bridge._entities_by_node["ghost-plug"][0]
+        bridge._added_uids.add("esphome:ghost-plug:sensor:p")
+        bridge._entities_by_node["del-plug"] = [
+            SimpleNamespace(unique_id="esphome:del-plug:sensor:p", entity_id="sensor.del_p", hass=None)
+        ]
+        bridge._entities_by_key[("del-plug", 1)] = bridge._entities_by_node["del-plug"][0]
+        bridge._added_uids.add("esphome:del-plug:sensor:p")
+
+        # Register HA registry entries owned by UniHome for del-plug
+        from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+        dev_reg = dr.async_get(hass)
+        ent_reg = er.async_get(hass)
+        dev = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, "esphome:del-plug")},
+            name="Del Plug",
+        )
+        dev.sw_version = ""
+        ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            "esphome:del-plug:sensor:p",
+            config_entry=entry,
+            device_id=dev.id,
+        )
+
+        # 1. remove_node cleans up bridge entities and pushes devices + status
+        events.clear()
+        _, _, rm = await ws("unihome/esphome_action", action="remove_node", node_id="ghost-plug")
+        assert rm["ok"] is True
+        assert "ghost-plug" not in bridge._entities_by_node
+        assert ("ghost-plug", 1) not in bridge._entities_by_key
+        assert "esphome:ghost-plug:sensor:p" not in bridge._added_uids
+        ev_names = [e["event"] for e in events]
+        assert "devices" in ev_names and "status" in ev_names
+        dev_ev = next(e for e in events if e["event"] == "devices")
+        assert all(d.get("did") != "esphome:ghost-plug" for d in dev_ev["data"]["devices"])
+
+        # 2. yaml_delete cleans up bridge + HA registry entries and pushes devices + status
+        events.clear()
+        _, _, ydel = await ws("unihome/esphome_action", action="yaml_delete", filename="del-plug.yaml")
+        assert ydel["ok"] is True
+        assert "del-plug" not in bridge._entities_by_node
+        assert ent_reg.async_get_entity_id("sensor", DOMAIN, "esphome:del-plug:sensor:p") is None
+        assert dev_reg.async_get_device(identifiers={(DOMAIN, "esphome:del-plug")}) is None
+        ev_names2 = [e["event"] for e in events]
+        assert "devices" in ev_names2 and "status" in ev_names2
+        dev_ev2 = next(e for e in events if e["event"] == "devices")
+        assert all(d.get("did") != "esphome:del-plug" for d in dev_ev2["data"]["devices"])
+    finally:
+        unsub()

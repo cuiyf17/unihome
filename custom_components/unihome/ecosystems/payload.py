@@ -552,7 +552,9 @@ def build_ecosystems_payload(
                         role = role_by_name[ak]
                         break
             node["mesh_role"] = role
-            node["removable"] = bool((nid and nid in manual_nids) or (nhost and nhost in manual_hosts))
+            is_manual = bool((nid and nid in manual_nids) or (nhost and nhost in manual_hosts))
+            is_yaml_only = bool(node.get("yaml_path")) and not bool(node.get("ha_entry_id"))
+            node["removable"] = is_manual or is_yaml_only
             hit = (
                 ha_esp_by_mac.get((node.get("mac") or "").upper())
                 or ha_esp_by_name.get((node["friendly_name"] or "").lower())

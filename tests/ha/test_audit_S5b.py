@@ -405,6 +405,72 @@ async def test_182_ws_esphome_yaml_dir_restricted_to_config_dir(
     assert ok_list["ok"] is True
 
 
+async def test_182b_ws_esphome_saved_external_and_allowlisted_yaml_dir(
+    hass,
+    harness,
+    ws,
+    tmp_path: Path,
+) -> None:
+    cfg_dir = tmp_path / "ha_cfg"
+    ext_dir = tmp_path / "ext_esphome"
+    other_dir = tmp_path / "other"
+    allow_dir = tmp_path / "allow_esphome"
+    cfg_dir.mkdir(parents=True)
+    ext_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    allow_dir.mkdir(parents=True)
+    (ext_dir / "node-a.yaml").write_text("esphome:\n  name: node-a\n", encoding="utf-8")
+    (ext_dir / "node-b.yaml").write_text("esphome:\n  name: node-b\n", encoding="utf-8")
+    (other_dir / "secret.yaml").write_text("secret: 1\n", encoding="utf-8")
+    hass.config.config_dir = str(cfg_dir)
+
+    harness.add(TransportKind.XIAOMIHUB, [])
+    entry = await harness.setup(options={"esphome": {"enabled": True, "yaml_dir": str(ext_dir)}})
+
+    # Pre-saved external dir works when yaml_dir is omitted or matches saved dir
+    _, _, ok_list_omit = await ws("unihome/esphome_action", action="yaml_list")
+    assert ok_list_omit["ok"] is True
+    assert {f["filename"] for f in ok_list_omit["files"]} == {"node-a.yaml", "node-b.yaml"}
+
+    _, _, ok_list_same = await ws("unihome/esphome_action", action="yaml_list", yaml_dir=str(ext_dir))
+    assert ok_list_same["ok"] is True
+
+    _, _, ok_read = await ws("unihome/esphome_action", action="yaml_read", filename="node-a.yaml")
+    assert ok_read["ok"] is True and "node-a" in ok_read["content"]
+
+    _, _, ok_del = await ws("unihome/esphome_action", action="yaml_delete", filename="node-b.yaml")
+    assert ok_del["ok"] is True and not (ext_dir / "node-b.yaml").exists()
+
+    # save_config keeping the exact same pre-saved dir succeeds
+    _, _, ok_save_same = await ws("unihome/esphome_action", action="save_config", yaml_dir=str(ext_dir))
+    assert ok_save_same["esphome"]["yaml_dir"] == str(ext_dir.resolve())
+
+    # Sibling external dir and relative traversal are rejected
+    _, _, err_sib = await ws("unihome/esphome_action", action="yaml_list", yaml_dir=str(other_dir))
+    assert err_sib == ("invalid_args", "yaml_dir_outside_configured_dir")
+    _, _, err_rel = await ws("unihome/esphome_action", action="yaml_list", yaml_dir="../other")
+    assert err_rel == ("invalid_args", "yaml_dir_outside_configured_dir")
+
+    # save_config with a different outside dir is still rejected
+    _, _, err_save_other = await ws("unihome/esphome_action", action="save_config", yaml_dir=str(other_dir))
+    assert err_save_other == ("invalid_args", "yaml_dir_outside_config_dir")
+
+    # Forbidden system root is rejected even when pre-saved
+    entry.options = {**entry.options, "esphome": {"enabled": True, "yaml_dir": "/etc"}}
+    _, _, err_sys = await ws("unihome/esphome_action", action="yaml_list")
+    assert err_sys == ("invalid_args", "yaml_dir_outside_config_dir")
+
+    # Allowlisted external dir can be saved & listed while non-allowlisted remains rejected
+    hass.config.allowlist_external_dirs = {str(allow_dir)}
+    _, _, err_non_allow = await ws("unihome/esphome_action", action="save_config", yaml_dir=str(other_dir))
+    assert err_non_allow == ("invalid_args", "yaml_dir_outside_config_dir")
+
+    _, _, ok_save_allow = await ws("unihome/esphome_action", action="save_config", yaml_dir=str(allow_dir))
+    assert ok_save_allow["esphome"]["yaml_dir"] == str(allow_dir.resolve())
+    _, _, ok_list_allow = await ws("unihome/esphome_action", action="yaml_list")
+    assert ok_list_allow["ok"] is True
+
+
 async def test_183_ws_handlers_sanitize_unexpected_exceptions_via_fail(
     hass,
     harness,

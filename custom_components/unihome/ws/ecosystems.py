@@ -70,11 +70,71 @@ def _first_callable(obj: Any, *names: str) -> Any:
     return None
 
 
-async def _sync_esphome_and_attach(hass: HomeAssistant, rt: Any, yaml_dir: str, options: dict[str, Any]) -> None:
+def _push_panel_after_esphome_sync(rt: Any) -> None:
+    if getattr(rt, "_stopped", False):
+        return
+    push = getattr(rt, "panel_push", None)
+    if not callable(push):
+        return
+    has_subs_fn = getattr(rt, "_has_panel_subs", None)
+    has_subs = has_subs_fn() if callable(has_subs_fn) else bool(getattr(rt, "_panel_subs", None))
+    if not has_subs:
+        return
+    devs_fn = getattr(rt, "devices_payload", None)
+    if callable(devs_fn):
+        with contextlib.suppress(Exception):
+            push("devices", devs_fn())
+    rows_fn = getattr(rt, "transport_rows", None)
+    counts_fn = getattr(rt, "counts", None)
+    hubs_fn = getattr(rt, "hubs_payload", None)
+    if callable(rows_fn) and callable(counts_fn) and callable(hubs_fn):
+        with contextlib.suppress(Exception):
+            rows = rows_fn()
+            push("status", {
+                "counts": counts_fn(),
+                "transports": rows,
+                "hubs": hubs_fn(rows),
+                "excluded": len(getattr(rt, "excluded", ()) or ()),
+            })
+
+
+def _snapshot_esphome_specs(rt: Any) -> dict[str, Any]:
+    mgr = getattr(rt, "esphome", None)
+    node_ids_fn = getattr(mgr, "node_ids", None)
+    get_spec_fn = getattr(mgr, "get_spec", None)
+    if not (callable(node_ids_fn) and callable(get_spec_fn)):
+        return {}
+    try:
+        return {nid: get_spec_fn(nid) for nid in node_ids_fn()}
+    except Exception:
+        return {}
+
+
+async def _sync_esphome_and_attach(
+    hass: HomeAssistant,
+    rt: Any,
+    yaml_dir: str,
+    options: dict[str, Any],
+    *,
+    push_panel: bool = True,
+) -> None:
     from ..ecosystems import async_sync_esphome_specs
 
+    prev_specs = _snapshot_esphome_specs(rt)
     await async_sync_esphome_specs(hass, rt.esphome, yaml_dir=yaml_dir, options=options)
     _ensure_mesh_pool_attached(rt)
+    mgr = getattr(rt, "esphome", None)
+    node_ids_fn = getattr(mgr, "node_ids", None)
+    next_nids = set(node_ids_fn()) if callable(node_ids_fn) else set()
+    bridge = getattr(rt, "_esphome_bridge", None)
+    cleanup_fn = getattr(bridge, "cleanup_removed_node", None) if bridge is not None else None
+    if prev_specs and callable(cleanup_fn):
+        for nid, sp in prev_specs.items():
+            if nid not in next_nids:
+                with contextlib.suppress(Exception):
+                    cleanup_fn(nid, sp)
+    if push_panel:
+        _push_panel_after_esphome_sync(rt)
 
 
 async def _ecosystems_payload(
@@ -517,7 +577,11 @@ async def _scan_esphome_nodes(hass: Any, rt: Any) -> list[dict[str, Any]]:
             "ble_proxy_capable": int(node.get("bluetooth_proxy_feature_flags") or 0) > 0,
             "supports_mesh_service": bool(node.get("supports_mesh_service")),
             "already_added": True,
-            "removable": nid.lower() in configured_keys or host.lower() in configured_hosts,
+            "removable": (
+                nid.lower() in configured_keys
+                or host.lower() in configured_hosts
+                or (bool(node.get("yaml_path")) and not bool(node.get("ha_entry_id")))
+            ),
             "source": "unihome",
         })
 
@@ -1255,6 +1319,65 @@ _HA_RESERVED_SUBDIRS = frozenset({
 })
 
 
+_FORBIDDEN_EXTERNAL_YAML_ROOTS = (
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/System",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/root",
+)
+_FORBIDDEN_HOME_SUBDIRS = (".ssh", ".gnupg", ".aws", ".kube")
+
+
+def _check_external_yaml_dir_safe(resolved: Path) -> None:
+    if resolved == resolved.parent:
+        raise ValueError("yaml_dir_outside_config_dir")
+    try:
+        home_resolved = Path.home().resolve()
+    except (OSError, RuntimeError):
+        home_resolved = None
+    if home_resolved is not None:
+        if resolved == home_resolved:
+            raise ValueError("yaml_dir_outside_config_dir")
+        for sub in _FORBIDDEN_HOME_SUBDIRS:
+            forbidden_sub = (home_resolved / sub).resolve()
+            if resolved == forbidden_sub or resolved.is_relative_to(forbidden_sub):
+                raise ValueError("yaml_dir_outside_config_dir")
+    for raw_root in _FORBIDDEN_EXTERNAL_YAML_ROOTS:
+        lit = Path(raw_root)
+        if resolved == lit or resolved.is_relative_to(lit):
+            raise ValueError("yaml_dir_outside_config_dir")
+        if lit.exists():
+            res_root = lit.resolve()
+            if resolved == res_root or resolved.is_relative_to(res_root):
+                raise ValueError("yaml_dir_outside_config_dir")
+
+
+def _ha_allowlisted_external_dirs(hass: HomeAssistant) -> tuple[Path, ...]:
+    raw = getattr(getattr(hass, "config", None), "allowlist_external_dirs", None)
+    if not isinstance(raw, (set, frozenset, list, tuple)):
+        return ()
+    allowed: list[Path] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        try:
+            allowed.append(Path(text).resolve())
+        except (OSError, RuntimeError):
+            continue
+    return tuple(allowed)
+
+
 def _validate_esphome_yaml_dir(hass: HomeAssistant, raw_dir: str) -> str:
     raw = str(raw_dir or "").strip()
     if not raw:
@@ -1265,25 +1388,72 @@ def _validate_esphome_yaml_dir(hass: HomeAssistant, raw_dir: str) -> str:
     root_resolved = cfg_dir.resolve()
     cand = Path(raw)
     resolved = cand.resolve() if cand.is_absolute() else (root_resolved / cand).resolve()
-    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
+    if resolved == root_resolved:
         raise ValueError("yaml_dir_outside_config_dir")
+    if not resolved.is_relative_to(root_resolved):
+        allowed = _ha_allowlisted_external_dirs(hass)
+        if not (
+            cand.is_absolute()
+            and any(resolved == p or resolved.is_relative_to(p) for p in allowed)
+        ):
+            raise ValueError("yaml_dir_outside_config_dir")
+        _check_external_yaml_dir_safe(resolved)
+        return str(resolved)
     rel = resolved.relative_to(root_resolved)
     if rel.parts and rel.parts[0] in _HA_RESERVED_SUBDIRS:
         raise ValueError("yaml_dir_reserved_ha_dir")
     return str(resolved)
 
 
+def _validate_saved_esphome_yaml_dir(hass: HomeAssistant, raw_saved: str) -> str:
+    """Validate an already-persisted ``esphome.yaml_dir``, permitting safe external dirs."""
+    try:
+        return _validate_esphome_yaml_dir(hass, raw_saved)
+    except ValueError as err:
+        if str(err) != "yaml_dir_outside_config_dir":
+            raise
+    raw = str(raw_saved or "").strip()
+    cand = Path(raw)
+    if not cand.is_absolute():
+        raise ValueError("yaml_dir_outside_config_dir")
+    cfg_dir = ha_config_dir(hass)
+    if cfg_dir is None:
+        raise ValueError("ha_config_dir_unavailable")
+    root_resolved = cfg_dir.resolve()
+    resolved = cand.resolve()
+    if resolved == root_resolved or resolved.is_relative_to(root_resolved) or not resolved.is_dir():
+        raise ValueError("yaml_dir_outside_config_dir")
+    _check_external_yaml_dir_safe(resolved)
+    return str(resolved)
+
+
 def _resolve_esphome_yaml_action_dir(hass: HomeAssistant, esp_opt: Mapping[str, Any], raw_msg_dir: str) -> str:
     raw_saved = str(esp_opt.get("yaml_dir") or "").strip()
-    saved_dir = _validate_esphome_yaml_dir(hass, raw_saved) if raw_saved else ""
+    saved_dir = ""
+    saved_in_cfg = True
+    if raw_saved:
+        try:
+            saved_dir = _validate_esphome_yaml_dir(hass, raw_saved)
+        except ValueError as err:
+            if str(err) != "yaml_dir_outside_config_dir":
+                raise
+            saved_dir = _validate_saved_esphome_yaml_dir(hass, raw_saved)
+            saved_in_cfg = False
     req_raw = str(raw_msg_dir or "").strip()
     if saved_dir:
         if not req_raw:
             return saved_dir
-        req_dir = _validate_esphome_yaml_dir(hass, req_raw)
-        if not Path(req_dir).resolve().is_relative_to(Path(saved_dir).resolve()):
+        if saved_in_cfg:
+            req_dir = _validate_esphome_yaml_dir(hass, req_raw)
+            if not Path(req_dir).resolve().is_relative_to(Path(saved_dir).resolve()):
+                raise ValueError("yaml_dir_outside_configured_dir")
+            return req_dir
+        cand = Path(req_raw)
+        saved_resolved = Path(saved_dir).resolve()
+        req_resolved = cand.resolve() if cand.is_absolute() else (saved_resolved / cand).resolve()
+        if not req_resolved.is_relative_to(saved_resolved):
             raise ValueError("yaml_dir_outside_configured_dir")
-        return req_dir
+        return str(req_resolved)
     yaml_dir = _validate_esphome_yaml_dir(hass, req_raw)
     if not yaml_dir:
         raise ValueError("yaml_dir_missing")
@@ -1391,7 +1561,18 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
         if "enabled" in msg:
             esp_opt["enabled"] = bool(msg["enabled"])
         try:
-            esp_opt["yaml_dir"] = _validate_esphome_yaml_dir(hass, str(msg.get("yaml_dir") or "").strip())
+            raw_req_dir = str(msg.get("yaml_dir") or "").strip()
+            raw_prev_dir = str(esp_opt.get("yaml_dir") or "").strip()
+            if (
+                raw_req_dir
+                and raw_prev_dir
+                and Path(raw_req_dir).is_absolute()
+                and Path(raw_prev_dir).is_absolute()
+                and Path(raw_req_dir).resolve() == Path(raw_prev_dir).resolve()
+            ):
+                esp_opt["yaml_dir"] = _validate_saved_esphome_yaml_dir(hass, raw_prev_dir)
+            else:
+                esp_opt["yaml_dir"] = _validate_esphome_yaml_dir(hass, raw_req_dir)
         except ValueError as err:
             connection.send_error(msg["id"], "invalid_args", _scrub_err_msg(err))
             return
@@ -1409,8 +1590,16 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
             update_entry_options(hass, rt.entry, esphome=esp_opt)
             next_opts = {**rt.options, "esphome": esp_opt}
             if not bool(esp_opt.get("enabled", True)):
+                prev_specs = _snapshot_esphome_specs(rt)
                 await rt.esphome.async_close()
                 rt.esphome.set_specs([])
+                bridge = getattr(rt, "_esphome_bridge", None)
+                cleanup_fn = getattr(bridge, "cleanup_removed_node", None) if bridge is not None else None
+                if prev_specs and callable(cleanup_fn):
+                    for nid, sp in prev_specs.items():
+                        with contextlib.suppress(Exception):
+                            cleanup_fn(nid, sp)
+                _push_panel_after_esphome_sync(rt)
             else:
                 await _sync_esphome_and_attach(hass, rt, esp_opt["yaml_dir"], next_opts)
                 if rt.esphome.persistent:
@@ -1511,10 +1700,24 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
             raw_saved_dir = str(esp_opt.get("yaml_dir") or "").strip()
             if raw_saved_dir:
                 with contextlib.suppress(ValueError):
-                    sync_dir = _validate_esphome_yaml_dir(hass, raw_saved_dir) or yaml_dir
-            await _sync_esphome_and_attach(hass, rt, sync_dir, rt.options)
+                    sync_dir = _validate_saved_esphome_yaml_dir(hass, raw_saved_dir) or yaml_dir
+            next_opts = rt.options
+            if action == "yaml_save" and isinstance(esp_opt, Mapping) and esp_opt.get("ignored_nodes"):
+                stem_key = Path(filename).stem.strip().lower()
+                prune_keys = {k for k in (stem_key, _node_id_slug(stem_key).lower()) if k}
+                prev_ign = [str(x).strip() for x in (esp_opt.get("ignored_nodes") or ()) if str(x).strip()]
+                next_ign = [x for x in prev_ign if x.lower() not in prune_keys]
+                if len(next_ign) != len(prev_ign):
+                    upd_esp = dict(esp_opt)
+                    if next_ign:
+                        upd_esp["ignored_nodes"] = next_ign
+                    else:
+                        upd_esp.pop("ignored_nodes", None)
+                    update_entry_options(hass, rt.entry, esphome=upd_esp)
+                    next_opts = {**rt.options, "esphome": upd_esp}
+            await _sync_esphome_and_attach(hass, rt, sync_dir, next_opts)
             files = await list_yaml_configs(yaml_dir)
-            payload = await _ecosystems_payload(hass, rt)
+            payload = await _ecosystems_payload(hass, rt, next_opts)
             connection.send_result(
                 msg["id"], {**res, "files": files, "payload": payload}
             )
@@ -1563,6 +1766,17 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
         else:
             existing.update(row)
         esp_opt["nodes"] = nodes_cfg
+        if esp_opt.get("ignored_nodes"):
+            unignore = {row["node_id"].lower(), row["name"].lower()}
+            next_ign = [
+                str(x).strip()
+                for x in (esp_opt.get("ignored_nodes") or ())
+                if str(x).strip() and str(x).strip().lower() not in unignore
+            ]
+            if next_ign:
+                esp_opt["ignored_nodes"] = next_ign
+            else:
+                esp_opt.pop("ignored_nodes", None)
         esp_opt.setdefault("enabled", True)
         try:
             update_entry_options(hass, rt.entry, esphome=esp_opt)
@@ -1584,6 +1798,7 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
             connection.send_error(msg["id"], "invalid_args", "node_id or host is required")
             return
         esp_opt = dict(rt.option("esphome") or {})
+        existing_spec = rt.esphome.get_spec(node_id) if node_id else None
         nodes_cfg = [dict(n) for n in (esp_opt.get("nodes") or ()) if isinstance(n, dict)]
         next_nodes = [
             n
@@ -1591,8 +1806,25 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
             if (not node_id or str(n.get("node_id") or "") != node_id)
             and (not host_raw or str(n.get("host") or "") != host_raw)
         ]
-        if len(next_nodes) != len(nodes_cfg):
+        dirty = False
+        removed_manual = len(next_nodes) != len(nodes_cfg)
+        if removed_manual:
             esp_opt["nodes"] = next_nodes
+            dirty = True
+        had_yaml = bool(existing_spec and getattr(existing_spec, "yaml_path", ""))
+        if node_id and (had_yaml or not removed_manual):
+            ignored = {
+                str(x).strip().lower()
+                for x in (esp_opt.get("ignored_nodes") or ())
+                if str(x).strip()
+            }
+            ignored.add(node_id.lower())
+            spec_name = str(getattr(existing_spec, "name", "") or "").strip().lower() if existing_spec else ""
+            if spec_name:
+                ignored.add(spec_name)
+            esp_opt["ignored_nodes"] = sorted(ignored)
+            dirty = True
+        if dirty:
             update_entry_options(hass, rt.entry, esphome=esp_opt)
         next_opts = {**rt.options, "esphome": esp_opt}
         try:
@@ -1614,7 +1846,9 @@ async def ws_esphome_action(hass: HomeAssistant, connection: Any, msg: dict, rt:
     try:
         esp_opt = rt.option("esphome") or {}
         if action == "ota_update" or rt.esphome.get_spec(node_id) is None:
-            await _sync_esphome_and_attach(hass, rt, str(esp_opt.get("yaml_dir") or ""), rt.options)
+            await _sync_esphome_and_attach(
+                hass, rt, str(esp_opt.get("yaml_dir") or ""), rt.options, push_panel=False
+            )
         if action == "connect":
             node = await rt.esphome.connect(node_id)
         elif action == "disconnect":
