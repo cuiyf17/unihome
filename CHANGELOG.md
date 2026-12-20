@@ -12,8 +12,14 @@ that matches the tag as the GitHub release notes.
 ### Added
 
 - **EN/ZH SVG Architecture Diagrams (`8021a6c7`)**: Added `docs/architecture.svg` and `docs/architecture_zh.svg` and embedded them in `README.md` and `docs/ARCHITECTURE.md`.
+- **Native Smart Kettle `water_heater` Driver (`#125`, `ed2878d6`)**: Added `UniHomeKettleWaterHeater` for MIoT `kettle` services (e.g. `yunmi.kettle.v19`) without claiming generic sensor/number/switch/select/button properties, sending atomic keep-warm/boil `set_properties` batches (capped at 8h / 480 min) and backing `turn_off` with `stop-work` (`tests/ha/test_kettle_water_heater.py`).
 
 ### Fixed
+
+- **1440-Minute Duration Properties (`#123`, `ed2878d6`)**: Treated `minutes` properties with `max == 1440` (such as `keep-warm-time`) as durations (`number` entities) instead of `time` entities, and returned `None` from `parse_time()` for `< 0` or `>= 1440` instead of wrapping to `00:00`.
+- **Skip HA-Owned LAN Midea Devices (`#124`, `ed2878d6`)**: Skipped discovered Midea LAN devices already owned by active (non-disabled) `midea_ac_lan` / `midea_ac` Home Assistant entries and pruned matching entries from stored `midea.devices` options (including single-device lists).
+- **AI Provider Presets & OpenAI Newer-Model Parameters (`#122`, `ed2878d6`)**: Updated Anthropic preset `default_model` to `claude-sonnet-5-5` and OpenAI preset to `gpt-6-luna` / `gpt-4o-mini-tts`; switched `o1`/`o3`/`o4`/`gpt-5`/`gpt-6` chat requests to `max_completion_tokens` and omitted `temperature` unless explicitly `1.0`.
+- **Synology VMM x86_64 `SIGILL` Crash on Python 3.14 (`#121`, `ed2878d6`)**: Replaced all 10 `hashlib.blake2b` calls across `custom_components/unihome/` and `unihome/` (including `core/cloud.py:_snapshot_sig`) with OpenSSL-backed `hashlib.sha256` to avoid HACL* `_blake2` SIMD `Illegal instruction` crashes on virtualized x86_64 CPUs.
 
 - **Audit Fixes `UH-01..07`, Optimizer Guide Navigation & Mi Home Room Sync (`51099610`)**:
   - `UH-01..03` (`unihome/transports/xiaomihub/link/transport.py`, `tests/link/test_audit_uh01_03.py`): Cleared stale cache on snapshot updates, served virtual properties from cache, and prevented confirmed write timeouts from falling back to MQTT.
