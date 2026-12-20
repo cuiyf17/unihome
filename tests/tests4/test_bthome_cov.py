@@ -90,16 +90,18 @@ def test_v2_float_with_integral_value_is_rounded() -> None:
     assert frame.measurements[0].value == 50.0
 
 
-def test_v2_mac_header_and_error_branches() -> None:
+def test_v2_reserved_bit_and_error_branches() -> None:
     mac_le = bytes.fromhex("a5808fe64854")
-    frame = parse_bthome(BTHOME_V2_UUID16, bytes([0x42]) + mac_le + bytes([0x01, 50]))
-    assert frame.mac == "54:48:E6:8F:80:A5"
+    with pytest.raises(BTHomeError, match="reserved"):
+        parse_bthome(BTHOME_V2_UUID16, bytes([0x42]) + mac_le + bytes([0x01, 50]), mac=MAC)
+    frame = parse_bthome(BTHOME_V2_UUID16, bytes([0x40, 0x01, 50]), mac=MAC)
+    assert frame.mac == MAC
     assert frame.measurements[0].value == 50
     with pytest.raises(BTHomeError, match="empty"):
         parse_bthome(BTHOME_V2_UUID16, b"\x40")
     with pytest.raises(BTHomeError, match="unsupported BTHome version"):
         parse_bthome(BTHOME_V2_UUID16, bytes([0x20, 0x01, 1]))
-    with pytest.raises(BTHomeError, match="truncated BTHome MAC"):
+    with pytest.raises(BTHomeError, match="reserved"):
         parse_bthome(BTHOME_V2_UUID16, bytes([0x42, 1, 2, 3, 4, 5]))
     with pytest.raises(BTHomeError, match="requires bindkey"):
         parse_bthome(BTHOME_V2_UUID16, bytes([0x41]) + bytes(12), mac=MAC)

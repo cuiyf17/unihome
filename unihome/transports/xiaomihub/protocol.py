@@ -45,6 +45,10 @@ BOOL_KEYS = frozenset({"opening", "occupancy", "moisture", "smoke", "switch"})
 ERR_NO_VALUE = -4001        # known device, no value seen yet
 ERR_TIMEOUT = -4002         # command published, no state push within confirm timeout
 ERR_INVALID = -4005         # prop/value cannot be encoded as a hub command
+ERR_BUSY = -4006            # too many concurrent confirmed writes on the same prop
+
+MAX_STATE_PROPS = 128
+MAX_STATE_KEYS = 256
 
 
 @lru_cache(maxsize=2048)
@@ -204,7 +208,7 @@ def _parse_prop_key(key: str) -> tuple[int, int] | None:
 
 def parse_state(payload: bytes) -> StateUpdate | None:
     doc = loads_object(payload, lossy=False)
-    if doc is None:
+    if doc is None or len(doc) > MAX_STATE_KEYS:
         return None
     upd = StateUpdate()
     raw_events = doc.get("events")
@@ -224,6 +228,8 @@ def parse_state(payload: bytes) -> StateUpdate | None:
             parsed_key = _parse_prop_key(key)
             if parsed_key is not None:
                 upd.props.append((parsed_key[0], parsed_key[1], val))
+                if len(upd.props) > MAX_STATE_PROPS:
+                    return None
                 upd.mesh = True
                 continue
         if key == "event" and isinstance(val, str):
@@ -242,8 +248,12 @@ def parse_state(payload: bytes) -> StateUpdate | None:
         piid = SENSOR_PIIDS.get(key)
         if piid is not None:
             upd.props.append((SENSOR_SIID, piid, _onoff(val) if key in BOOL_KEYS else val))
+            if len(upd.props) > MAX_STATE_PROPS:
+                return None
     if "switch" in doc and "s2_p1" not in doc:
         upd.props.append((2, 1, _onoff(doc["switch"])))
+        if len(upd.props) > MAX_STATE_PROPS:
+            return None
         upd.mesh = True
     return upd
 

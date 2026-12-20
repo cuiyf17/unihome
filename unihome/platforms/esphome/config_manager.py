@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import re
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
@@ -218,12 +219,33 @@ def _save_yaml_config_sync(
     raw_bytes = str(content or "").encode("utf-8")
     if len(raw_bytes) > _MAX_YAML_BYTES:
         return {"ok": False, "error": "file_too_large", "filename": path.name, "size": len(raw_bytes)}
-    tmp_path = path.with_name(f".unihome-tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}-{path.name}")
+    target_mode = 0o600
     try:
-        tmp_path.write_bytes(raw_bytes)
+        existing_st = os.lstat(path)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and stat.S_ISREG(existing_st.st_mode):
+        target_mode = stat.S_IMODE(existing_st.st_mode) & 0o600
+    tmp_path = path.with_name(f".unihome-tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}-{path.name}")
+    created_tmp = False
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(tmp_path, open_flags, 0o600)
+        created_tmp = True
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+            f.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), target_mode)
+            os.fsync(f.fileno())
+        if not hasattr(os, "fchmod"):
+            os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
+        created_tmp = False
     finally:
-        if tmp_path.exists():
+        if created_tmp:
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
     st = path.stat()

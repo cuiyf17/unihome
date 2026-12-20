@@ -30,6 +30,7 @@ from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue
 from unihome.net.backoff import Backoff, after_session, stable_after
 from unihome.net.engine import cancel_tasks, finish_cleanup
 from unihome.transports._common import (
+    is_loopback_host,
     is_strict_int,
     mark_connected,
     mark_error,
@@ -350,6 +351,8 @@ class LinkedXiaomiHubTransport(Transport):
         for h in hosts:
             if h not in seen:
                 seen.add(h)
+                if not lc.key_bytes and not is_loopback_host(h):
+                    continue
                 out.append(Endpoint("tcp", h, lc.tcp_port))
         return out
 

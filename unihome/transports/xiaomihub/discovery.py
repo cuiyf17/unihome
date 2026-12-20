@@ -29,7 +29,8 @@ class Candidate:
     tls: bool = False
     topic_prefix: str = "xiaomihub"
     discovery_prefix: str = "homeassistant"
-    trusted: bool = False       # the hub itself said it publishes here
+    trusted: bool = False       # legacy flag; HTTP-reported candidates are never trusted
+    from_http: bool = False     # learned solely from unauthenticated HTTP /api/ha-bridge
 
     @property
     def loopback(self) -> bool:
@@ -46,14 +47,18 @@ def http_bases(cfg: XhubConfig) -> list[str]:
 
 
 def reported_candidate(cfg: XhubConfig, bridge: dict) -> Candidate | None:
-    """Candidate from the hub's own ``/api/ha-bridge`` answer (None if bridge off)."""
+    """Candidate from the hub's own ``/api/ha-bridge`` answer (None if bridge off or downgraded)."""
     host, port = bridge.get("host"), bridge.get("port")
     if not (bridge.get("enabled") and isinstance(host, str) and host and is_valid_port(port)):
         return None
+    tls = bool(bridge.get("tls"))
+    if cfg.tls and not tls:
+        return None
     tp, dp = bridge.get("topic_prefix"), bridge.get("discovery_prefix")
-    return Candidate(host, port, bool(bridge.get("tls")),
+    return Candidate(host, port, tls,
                      tp if isinstance(tp, str) and tp else cfg.topic_prefix,
-                     dp if isinstance(dp, str) and dp else cfg.discovery_prefix, trusted=True)
+                     dp if isinstance(dp, str) and dp else cfg.discovery_prefix,
+                     trusted=False, from_http=True)
 
 
 def build_candidates(cfg: XhubConfig, bridge: dict | None, last_good: Candidate | None) -> list[Candidate]:

@@ -166,20 +166,20 @@ def test_parse_bthome_accepts_bytearray_and_writable_memoryview(monkeypatch) -> 
     key = bytes.fromhex("231d39c1d7cc1ab1aee224cd096db932")
     cnt = struct.pack("<I", 42)
     plain_v2 = bytes([0x02]) + struct.pack("<h", 2400)
-    nonce_v2 = mac_be + struct.pack("<HB", BTHOME_V2_UUID16, 0x43) + cnt
+    nonce_v2 = mac_be + struct.pack("<HB", BTHOME_V2_UUID16, 0x41) + cnt
     ct_v2 = AESCCM(key, tag_length=4).encrypt(nonce_v2, plain_v2, None)
-    # dev_info=0x43 -> v2, encrypted, has_mac=True
-    payload_v2 = bytes([0x43]) + mac_be[::-1] + ct_v2[:-4] + cnt + ct_v2[-4:]
+    # Official BTHome v2: dev_info=0x41 -> v2, encrypted (bit 1 is reserved and must be 0)
+    payload_v2 = bytes([0x41]) + ct_v2[:-4] + cnt + ct_v2[-4:]
 
     for wrap in (bytearray, lambda b: memoryview(bytearray(b))):
-        f = parse_bthome(BTHOME_V2_UUID16, wrap(payload_v2), bindkey=wrap(key))
+        f = parse_bthome(BTHOME_V2_UUID16, wrap(payload_v2), mac=mac, bindkey=wrap(key))
         assert f.mac == mac and f.counter == 42
         assert {m.name: m.value for m in f.measurements} == {"temperature": 24.0}
 
     # Verify cryptography fallback also handles bytearray and writable memoryview
     monkeypatch.setattr(bt_mod, "_NATIVE_AES_CCM_DECRYPT", None)
     for wrap in (bytearray, lambda b: memoryview(bytearray(b))):
-        f_fb = parse_bthome(BTHOME_V2_UUID16, wrap(payload_v2), bindkey=wrap(key))
+        f_fb = parse_bthome(BTHOME_V2_UUID16, wrap(payload_v2), mac=mac, bindkey=wrap(key))
         assert f_fb.mac == mac and f_fb.counter == 42
 
 

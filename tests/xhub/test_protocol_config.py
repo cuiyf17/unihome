@@ -127,7 +127,7 @@ def test_candidate_order_reported_and_last_good_first():
     bridge = {"enabled": True, "host": "core-mosquitto", "port": 1883, "tls": False,
               "topic_prefix": "xh2", "discovery_prefix": "homeassistant"}
     cands = build_candidates(c, bridge, None)
-    assert cands[0] == Candidate("core-mosquitto", 1883, False, "xh2", "homeassistant", trusted=True)
+    assert cands[0] == Candidate("core-mosquitto", 1883, False, "xh2", "homeassistant", trusted=False, from_http=True)
     last = Candidate("127.0.0.1", 18883)
     assert build_candidates(c, bridge, last)[0] == last
     assert reported_candidate(c, {**bridge, "enabled": False}) is None

@@ -129,6 +129,8 @@ class LinkClient:
 
     async def _open_and_handshake(self) -> None:
         ep = self.endpoint
+        if not ep.local and not self._key:
+            raise LinkAuthError("shared key required for non-loopback link")
         if ep.kind == "unix":
             if len(ep.address.encode("utf-8")) > 103:
                 raise LinkError("unix socket path too long")
@@ -151,7 +153,9 @@ class LinkClient:
             raise LinkError("bad server nonce")
         self.server_name = str(sname)[:64]
         proof = None
-        if self._key:
+        if self._key or not ep.local:
+            if not self._key:
+                raise LinkAuthError("shared key required for non-loopback link")
             if not isinstance(sproof, bytes) or not hmac.compare_digest(
                     sproof, server_proof(self._key, cnonce, snonce)):
                 raise LinkAuthError("server did not prove the shared key")

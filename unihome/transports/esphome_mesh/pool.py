@@ -2556,34 +2556,53 @@ class EspHomeProxyPool:
             return
         self._spawn_bg(self._send_segment_acks(acks), name="mesh-seg-ack")
 
-    async def _send_segment_acks(self, ack_pdus: list[bytes]) -> None:
-        if self.has_active_gatt:
-            ordered = self._select_ordered_gatt_sessions()
-            if not ordered:
-                return
-            sess, client = ordered[0]
-            async with self._proxy_tx_lock(sess.proxy_key):
-                if (self._sessions.get(sess.proxy_key) is not sess and self._session is not sess) or not getattr(
-                    client, "connected", False
-                ):
-                    return
-                try:
-                    chunks = (
-                        meshmod.sar_encode(meshmod.PROXY_MSG_NETWORK, ack_pdus[0], mtu=sess.mtu)
-                        if len(ack_pdus) == 1
-                        else [
-                            chunk
-                            for net_pdu in ack_pdus
-                            for chunk in meshmod.sar_encode(meshmod.PROXY_MSG_NETWORK, net_pdu, mtu=sess.mtu)
-                        ]
-                    )
-                    await _write_gatt_chunks_paced(client, sess.ble_addr_int, sess.handle_data_in, chunks)
-                    self.mesh_tx_total += len(ack_pdus)
-                except Exception as exc:
-                    _LOG.debug("Segment Ack TX failed on %s: %s", sess.ble_mac, exc)
+    def _requeue_segment_acks(self, ack_pdus: list[bytes]) -> None:
+        dec = self.decoder
+        if dec is None or not ack_pdus:
             return
-        if self.has_adv_tx:
-            await self.send_mesh_pdus(ack_pdus, repeats=1)
+        if hasattr(dec, "requeue_pending_segment_acks"):
+            dec.requeue_pending_segment_acks(ack_pdus)
+            return
+        q = getattr(dec, "_pending_seg_acks", None)
+        if q is not None:
+            for pdu in reversed(ack_pdus):
+                if pdu and pdu not in q:
+                    q.appendleft(pdu)
+
+    async def _send_segment_acks(self, ack_pdus: list[bytes]) -> None:
+        sent = False
+        try:
+            if self.has_active_gatt:
+                ordered = self._select_ordered_gatt_sessions()
+                if not ordered:
+                    return
+                sess, client = ordered[0]
+                async with self._proxy_tx_lock(sess.proxy_key):
+                    if (self._sessions.get(sess.proxy_key) is not sess and self._session is not sess) or not getattr(
+                        client, "connected", False
+                    ):
+                        return
+                    try:
+                        chunks = (
+                            meshmod.sar_encode(meshmod.PROXY_MSG_NETWORK, ack_pdus[0], mtu=sess.mtu)
+                            if len(ack_pdus) == 1
+                            else [
+                                chunk
+                                for net_pdu in ack_pdus
+                                for chunk in meshmod.sar_encode(meshmod.PROXY_MSG_NETWORK, net_pdu, mtu=sess.mtu)
+                            ]
+                        )
+                        await _write_gatt_chunks_paced(client, sess.ble_addr_int, sess.handle_data_in, chunks)
+                        self.mesh_tx_total += len(ack_pdus)
+                        sent = True
+                    except Exception as exc:
+                        _LOG.debug("Segment Ack TX failed on %s: %s", sess.ble_mac, exc)
+                return
+            if self.has_adv_tx:
+                sent = bool(await self.send_mesh_pdus(ack_pdus, repeats=1))
+        finally:
+            if not sent:
+                self._requeue_segment_acks(ack_pdus)
 
     def _record_cand_failure(self, proxy_key: str, ble_mac: str, now: float | None = None) -> float:
         ts = time.monotonic() if now is None else now

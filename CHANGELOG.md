@@ -7,6 +7,33 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.16] - 2026-12-20
+
+### Added
+
+- **EN/ZH SVG Architecture Diagrams (`8021a6c7`)**: Added `docs/architecture.svg` and `docs/architecture_zh.svg` and embedded them in `README.md` and `docs/ARCHITECTURE.md`.
+
+### Fixed
+
+- **Audit Fixes `UH-01..07`, Optimizer Guide Navigation & Mi Home Room Sync (`51099610`)**:
+  - `UH-01..03` (`unihome/transports/xiaomihub/link/transport.py`, `tests/link/test_audit_uh01_03.py`): Cleared stale cache on snapshot updates, served virtual properties from cache, and prevented confirmed write timeouts from falling back to MQTT.
+  - `UH-04..07` (`unihome/platforms/esphome/native_client.py`, `unihome/transports/esphome_mesh/{health,pool,transport}.py`, `tests/ble/test_esphome_mesh_health.py`): Advanced backoff on offline non-failure probes and marked metadata dirty when ingesting metadata updates.
+  - **System Optimizer Guide Navigation** (`custom_components/unihome/ecosystems/system_optimizer.py`, `frontend/migration-view.js`, `frontend/root-view.js`, `tests/ha/test_system_optimizer.py`): Aligned takeover-plan navigation targets with their guides and subtabs.
+  - **Mi Home Room Sync** (`custom_components/unihome/core/cloud.py`, `runtime.py`, `tests/ha/test_cloud_room_sync.py`): Reported updated rooms during incremental refresh and synced cloud rooms to matching or empty HA areas while preserving manual HA area overrides unless forced.
+- **Round 2 Security & Protocol Audit Fixes — XiaomiHub `UHX-01..06` (`tests/link/test_audit_uhx01_06.py`)**:
+  - `UHX-01` (`unihome/transports/xiaomihub/link/{client,transport}.py`): Skipped non-loopback link endpoints without a shared key, rejected non-loopback `LinkClient.connect()` without a key, and required server proof verification on non-loopback links even if `auth_required=False`.
+  - `UHX-02` (`unihome/transports/xiaomihub/discovery.py`, `transport.py`): Marked `/api/ha-bridge` HTTP-learned candidates untrusted (`trusted=False`, `from_http=True`), rejected TLS downgrades, and avoided sending credentials to HTTP-learned brokers or bypassing probe evidence.
+  - `UHX-03` (`unihome/transports/xiaomihub/transport.py`): Reconnected on any `/api/ha-bridge` route change and ignored TLS downgrades during HTTP refresh.
+  - `UHX-04` (`unihome/transports/xiaomihub/config.py`): Validated finite/positive timing fields (including `discovery_settle_s`), enforced `http_refresh_s >= 1.0`, and rejected non-finite/negative/bool `confirm_timeout_s`.
+  - `UHX-05` (`unihome/transports/xiaomihub/protocol.py`, `transport.py`): Added `ERR_BUSY = -4006` and capped concurrent confirmed writes per property key at `_MAX_INFLIGHT_PER_KEY = 8`, returning busy instead of timing out.
+  - `UHX-06` (`unihome/transports/xiaomihub/protocol.py`, `transport.py`): Rejected oversized state documents (`MAX_STATE_KEYS = 256`, `MAX_STATE_PROPS = 128`) and enforced per-node (`_MAX_PROPS_PER_NODE = 256`) and global (`_MAX_PROPS_GLOBAL = 16384`) LRU caps on cached state properties.
+- **Round 2 Security & Protocol Audit Fixes — BLE / ESPHome `UHB-01..05` (`tests/ble/test_audit_uhb01_04.py`, `tests/platforms/test_esphome_config_manager.py`)**:
+  - `UHB-01` (`unihome/ble/bthome.py`): Rejected BTHome v2 frames with reserved device-info bit 1 set and used the advertising MAC instead of an embedded MAC.
+  - `UHB-02` (`unihome/ble/adapter.py`): Deduplicated plaintext trigger-based BTHome frames without packet IDs with a bounded fingerprint ring (`_MAX_BTHOME_PLAIN_FPS = 32`).
+  - `UHB-03` (`unihome/ble/mesh.py`, `unihome/transports/esphome_mesh/pool.py`): Cached and re-emitted completed RX block ACKs and requeued pending segment ACKs on TX failure.
+  - `UHB-04` (`unihome/transports/esphome_mesh/api.py`): Raised `ValueError` on invalid field numbers, unsupported wire types, or truncated fields in `pb_iter_views()`, and avoided resolving/overwriting GATT connection-free state from truncated responses.
+  - `UHB-05` (`unihome/platforms/esphome/config_manager.py`): Enforced restrictive file permissions (`0o600`, preserving stricter modes such as `0o400`) via exclusive `O_NOFOLLOW` temp file creation, `fchmod`, and `fsync` before atomic `os.replace()`.
+
 ## [0.6.15] - 2026-12-20
 
 ### Fixed

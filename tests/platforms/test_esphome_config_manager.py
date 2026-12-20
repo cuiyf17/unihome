@@ -157,3 +157,37 @@ async def test_ws_esphome_refresh_forces_version_and_spec_reload() -> None:
     assert conn.errors == []
     assert conn.results and conn.results[0][1]["ok"] is True
     assert seen == ["bridge:True", "sync", "pool", "start_persistent", "payload"]
+
+
+async def test_uhb05_save_yaml_enforces_restrictive_permissions(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    # New file gets 0o600
+    res_new = await cm.save_yaml_config(str(tmp_path), "new-node.yaml", "esphome:\n  name: new\n")
+    assert res_new["ok"] is True
+    assert stat.S_IMODE((tmp_path / "new-node.yaml").stat().st_mode) == 0o600
+
+    # Existing 0o600 stays 0o600
+    secret_node = tmp_path / "secret-node.yaml"
+    secret_node.write_text("esphome:\n  name: s1\n", encoding="utf-8")
+    os.chmod(secret_node, 0o600)
+    res_600 = await cm.save_yaml_config(str(tmp_path), "secret-node.yaml", "esphome:\n  name: s2\n")
+    assert res_600["ok"] is True
+    assert stat.S_IMODE(secret_node.stat().st_mode) == 0o600
+
+    # Existing stricter 0o400 is preserved
+    ro_node = tmp_path / "ro-node.yaml"
+    ro_node.write_text("esphome:\n  name: r1\n", encoding="utf-8")
+    os.chmod(ro_node, 0o400)
+    res_400 = await cm.save_yaml_config(str(tmp_path), "ro-node.yaml", "esphome:\n  name: r2\n")
+    assert res_400["ok"] is True
+    assert stat.S_IMODE(ro_node.stat().st_mode) == 0o400
+
+    # Existing overly permissive 0o644 is tightened to 0o600
+    loose_node = tmp_path / "loose-node.yaml"
+    loose_node.write_text("esphome:\n  name: l1\n", encoding="utf-8")
+    os.chmod(loose_node, 0o644)
+    res_644 = await cm.save_yaml_config(str(tmp_path), "loose-node.yaml", "esphome:\n  name: l2\n")
+    assert res_644["ok"] is True
+    assert stat.S_IMODE(loose_node.stat().st_mode) == 0o600

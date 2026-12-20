@@ -387,10 +387,9 @@ def test_adapter_and_passive_accept_bytearray_and_writable_memoryview(bus):
         esph = ad.build_esphome_raw_advs([(MAC, -60, ad.build_service_data_ad(0xFE95, enc(base + 3)))])
         assert a.ingest_esphome_message(ad.ESPHOME_MSG_LE_RAW_ADVS, wrap(esph)) == 2
 
-        # ingest_bthome with has_mac=True on an unkeyed BTHome MAC
-        bt_mac_be = bytes.fromhex("AABBCCDDEE77")
-        bth_v2_mac = bytes([0x42]) + bt_mac_be[::-1] + bytes([0x00, 10 + idx, 0x02]) + struct.pack("<h", 2250)
-        assert a.ingest_bthome(bt.BTHOME_V2_UUID16, wrap(bth_v2_mac)) >= 1
+        # ingest_bthome with official v2 dev_info=0x40 and MAC from advertisement metadata
+        bth_v2_mac = bytes([0x40, 0x00, 10 + idx, 0x02]) + struct.pack("<h", 2250)
+        assert a.ingest_bthome(bt.BTHOME_V2_UUID16, wrap(bth_v2_mac), mac="AA:BB:CC:DD:EE:77") >= 1
         mac_be = bytes.fromhex(MAC.replace(":", ""))
 
         # passive decoders

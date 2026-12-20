@@ -8,6 +8,7 @@ ignored so a config-entry ``options`` dict can be passed through as is.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,6 +17,7 @@ from unihome.transports._common import is_valid_port, validate_host_hint
 
 DEFAULT_TOPIC_PREFIX = "xiaomihub"
 DEFAULT_DISCOVERY_PREFIX = "homeassistant"
+MIN_HTTP_REFRESH_S = 1.0
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _STOK_RE = re.compile(r"^[A-Za-z0-9]{1,128}$")
@@ -68,9 +70,25 @@ class XhubConfig:
         if len(self.username) > 128 or len(self.password) > 256:
             raise ValueError("username/password too long")
         for name in ("http_timeout_s", "probe_connect_timeout_s", "connect_timeout_s",
-                     "probe_window_s", "rediscover_min_s", "rediscover_max_s"):
-            if not getattr(self, name) > 0:
-                raise ValueError(f"{name} must be > 0")
+                     "probe_window_s", "rediscover_min_s", "rediscover_max_s",
+                     "discovery_settle_s"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{name} must be a finite number > 0")
+        if (
+            isinstance(self.http_refresh_s, bool)
+            or not isinstance(self.http_refresh_s, (int, float))
+            or not math.isfinite(self.http_refresh_s)
+            or self.http_refresh_s < MIN_HTTP_REFRESH_S
+        ):
+            raise ValueError(f"http_refresh_s must be a finite number >= {MIN_HTTP_REFRESH_S}")
+        if (
+            isinstance(self.confirm_timeout_s, bool)
+            or not isinstance(self.confirm_timeout_s, (int, float))
+            or not math.isfinite(self.confirm_timeout_s)
+            or self.confirm_timeout_s < 0
+        ):
+            raise ValueError("confirm_timeout_s must be a finite number >= 0")
         if not 5 <= self.keepalive_s <= 600:
             raise ValueError("keepalive_s out of range")
 

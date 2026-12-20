@@ -15,7 +15,7 @@ except ImportError:
 from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.core.types import Event, PropKey, PropValue, TransportKind
 
-from .mibeacon import mac_str_from_be, resolve_mac_be
+from .mibeacon import resolve_mac_be
 
 try:
     _NATIVE_AES_CCM_DECRYPT = get_native_core().aes_ccm_decrypt
@@ -405,16 +405,11 @@ def parse_bthome(
         version = (dev_info >> 5) & 0x07
         if version != 2:
             raise BTHomeError(f"unsupported BTHome version {version}")
+        if dev_info & 0x02:
+            raise BTHomeError("reserved BTHome v2 device info bit 1 is set")
         encrypted = bool(dev_info & 0x01)
-        has_mac = bool(dev_info & 0x02)
         trigger_based = bool(dev_info & 0x04)
         idx = 1
-        if has_mac:
-            if len(payload) < 7:
-                raise BTHomeError("truncated BTHome MAC")
-            mac_be = payload[1:7][::-1]
-            clean_mac = mac_str_from_be(mac_be)
-            idx = 7
         counter: int | None = None
         if encrypted:
             if bindkey is None:

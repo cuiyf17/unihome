@@ -149,21 +149,21 @@ def test_bthome_cleanup_and_decrypt_before_dedup() -> None:
     plain = bytes([0x02]) + struct.pack("<h", 2310)
     cnt_b = struct.pack("<I", 42)
     mac_be = bytes.fromhex(MAC1.replace(":", ""))
-    nonce = mac_be + struct.pack("<HB", bthome.BTHOME_V2_UUID16, 0x43) + cnt_b
+    nonce = mac_be + struct.pack("<HB", bthome.BTHOME_V2_UUID16, 0x41) + cnt_b
     ct = AESCCM(KEY16, tag_length=4).encrypt(nonce, plain, None)
-    # Include reversed MAC in payload (dev_info=0x43: v2 + enc + has_mac)
-    payload = bytes([0x43]) + mac_be[::-1] + ct[:-4] + cnt_b + ct[-4:]
+    # Official BTHome v2: dev_info=0x41 (v2 + enc); MAC comes from advertisement metadata
+    payload = bytes([0x41]) + ct[:-4] + cnt_b + ct[-4:]
 
-    assert adapter.ingest_bthome(bthome.BTHOME_V2_UUID16, payload, -55, source_node="p1") == 1
+    assert adapter.ingest_bthome(bthome.BTHOME_V2_UUID16, payload, -55, mac=MAC1, source_node="p1") == 1
     # Forged payload with same counter must fail AEAD BEFORE duplicate check
     forged = bytearray(payload)
-    forged[8] ^= 0xFF
-    assert adapter.ingest_bthome(bthome.BTHOME_V2_UUID16, bytes(forged), -55, source_node="p2") == 0
+    forged[2] ^= 0xFF
+    assert adapter.ingest_bthome(bthome.BTHOME_V2_UUID16, bytes(forged), -55, mac=MAC1, source_node="p2") == 0
     assert adapter.stats["decrypt_failed"] == 1
     assert adapter.stats["duplicate"] == 0
 
     # Valid duplicate from second proxy increments duplicate and updates ProxyObs
-    assert adapter.ingest_bthome(bthome.BTHOME_V2_UUID16, payload, -48, source_node="p2") == 0
+    assert adapter.ingest_bthome(bthome.BTHOME_V2_UUID16, payload, -48, mac=MAC1, source_node="p2") == 0
     assert adapter.stats["duplicate"] == 1
     obs = adapter.proxy_observations(MAC1)
     assert obs["p1"].dedup_wins == 1 and obs["p2"].dedup_wins == 0 and obs["p2"].last_rssi == -48

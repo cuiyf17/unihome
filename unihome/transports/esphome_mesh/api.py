@@ -191,27 +191,29 @@ def pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | me
     while pos < n:
         tag, pos = pb_decode_varint(mv, pos)
         fnum, wtype = tag >> 3, tag & 0x07
+        if fnum == 0:
+            raise ValueError("invalid protobuf field number 0")
         if wtype == 0:
             val, pos = pb_decode_varint(mv, pos)
             yield fnum, wtype, val
         elif wtype == 1:
             if pos + 8 > n:
-                break
+                raise ValueError("truncated protobuf 64-bit field")
             yield fnum, wtype, mv[pos:pos + 8]
             pos += 8
         elif wtype == 2:
             length, pos = pb_decode_varint(mv, pos)
             if pos + length > n:
-                break
+                raise ValueError("truncated protobuf length-delimited field")
             yield fnum, wtype, mv[pos:pos + length]
             pos += length
         elif wtype == 5:
             if pos + 4 > n:
-                break
+                raise ValueError("truncated protobuf 32-bit field")
             yield fnum, wtype, mv[pos:pos + 4]
             pos += 4
         else:
-            break
+            raise ValueError(f"unsupported protobuf wire type {wtype}")
 
 
 # ---- Noise_NNpsk0_25519_ChaChaPoly_SHA256 -----------------------------------
@@ -1606,11 +1608,15 @@ class EspHomeProxyClient:
                     self._on_scanner_state(self.name, state, mode, cfg_mode)
             return
         if msg_type == MSG_BLE_CONN_FREE_RESP:
+            free_val = self.connections_free
+            limit_val = self.connections_limit
             for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
-                    self.connections_free = int(val)  # type: ignore[arg-type]
+                    free_val = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
-                    self.connections_limit = int(val)  # type: ignore[arg-type]
+                    limit_val = int(val)  # type: ignore[arg-type]
+            self.connections_free = free_val
+            self.connections_limit = limit_val
             self.connections_reported = True
             if self._conn_free_listeners:
                 for cb in tuple(self._conn_free_listeners):

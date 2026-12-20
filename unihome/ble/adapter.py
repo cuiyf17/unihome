@@ -60,7 +60,6 @@ from .mibeacon import (
     MiBeaconObject,
     decrypt_payload,
     frame_counter,
-    mac_str_from_le,
     normalize_mac,
     parse_frame,
     parse_objects,
@@ -78,6 +77,8 @@ _MAX_UNKNOWN_SEEN = 64
 _AVAIL_REFRESH_S = 60.0
 _BLE_ONLINE_TTL_S = 1800.0
 _REBOOT_SILENCE_S = 600.0
+_BTHOME_PLAIN_FP_DEDUP_S = 1.5
+_MAX_BTHOME_PLAIN_FPS = 32
 _RSSI_EWMA_ALPHA = 0.3
 _U64_MASK = 0xFFFFFFFFFFFFFFFF
 _U32_HALF = 0x7FFFFFFF
@@ -220,6 +221,7 @@ class _Dev:
     bt_reboot_hits: int = 0
     proxy_obs: dict[str, ProxyObs] = field(default_factory=dict)
     _eid_convs: dict[tuple[int, int | None], tuple[Any, ...]] | None = None
+    bt_plain_fps: dict[tuple[str, int, bytes], float] = field(default_factory=dict)
 
 
 def _advance_u32_window(
@@ -1192,12 +1194,7 @@ class BleAdapter:
             return 0
         self.stats["frames"] += 1
         raw_b = raw if type(raw) is bytes else bytes(raw)
-        if uuid16 == BTHOME_V2_UUID16 and len(raw_b) >= 7 and (raw_b[0] & 0x02):
-            norm_mac = mac_str_from_le(raw_b[1:7])
-        elif mac:
-            norm_mac = try_normalize_mac(mac)
-        else:
-            norm_mac = ""
+        norm_mac = try_normalize_mac(mac) if mac else ""
         info = self.keys.lookup(norm_mac) if norm_mac else None
         try:
             frame = parse_bthome(uuid16, raw_b, mac=norm_mac, bindkey=info.bindkey if info else None)
@@ -1245,6 +1242,20 @@ class BleAdapter:
                 if dedup_key in dev.recent:
                     return self._record_duplicate(dev, source_node, rssi, now)
                 dev.recent.append(dedup_key)
+            elif frame.trigger_based:
+                dev_info = raw_b[0] if frame.version == 2 and raw_b else 0
+                fp_key = (dev.mac, dev_info, raw_b)
+                fps = dev.bt_plain_fps
+                cutoff = now - _BTHOME_PLAIN_FP_DEDUP_S
+                if fps:
+                    prev_ts = fps.get(fp_key)
+                    if prev_ts is not None and prev_ts > cutoff:
+                        return self._record_duplicate(dev, source_node, rssi, now)
+                    for k in [k for k, ts in fps.items() if ts <= cutoff]:
+                        del fps[k]
+                    while len(fps) >= _MAX_BTHOME_PLAIN_FPS:
+                        fps.pop(next(iter(fps)))
+                fps[fp_key] = now
         if source_node:
             self._record_proxy_obs(dev.mac, source_node, rssi, now=now, won_dedup=True, table=dev.proxy_obs)
 

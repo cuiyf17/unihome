@@ -19,6 +19,7 @@ import math
 import secrets
 import ssl
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -32,6 +33,7 @@ from unihome.net.backoff import Backoff, after_session, stable_after
 from unihome.net.engine import cancel_tasks, finish_cleanup
 from unihome.transports._common import (
     is_strict_int,
+    is_valid_port,
     mark_connected,
     mark_error,
     normalize_excluded,
@@ -40,8 +42,8 @@ from unihome.transports._common import (
 from unihome.transports.base import NotSupported, Transport, TransportError
 
 from . import protocol as P
-from .config import XhubConfig
-from .discovery import Candidate, build_candidates, http_bases
+from .config import MIN_HTTP_REFRESH_S, XhubConfig
+from .discovery import Candidate, build_candidates, http_bases, reported_candidate
 from .hubhttp import HubHttp
 from .mqtt import AuthError, MqttClient, MqttError
 
@@ -50,6 +52,9 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 WRITE_ACCEPTED = 1
+_MAX_INFLIGHT_PER_KEY = 8
+_MAX_PROPS_PER_NODE = 256
+_MAX_PROPS_GLOBAL = 16384
 
 
 @dataclass(slots=True)
@@ -137,6 +142,8 @@ class XiaomiHubTransport(Transport):
         self._last_op_rtt_ms: dict[str, float] = {}
         self._pushed_event_dids: set[str] = set()
         self._ssl_ctx_cache: dict[tuple[str, bool], ssl.SSLContext] = {}
+        self._prop_lru: OrderedDict[tuple[str, int, int], None] = OrderedDict()
+        self._route_changed = False
         self._unsub: Any = None
 
     def _set_op_rtt(self, did: str, rtt_ms: float) -> None:
@@ -299,6 +306,10 @@ class XiaomiHubTransport(Transport):
             await client.close()
             if reason is not None and not self._stopping:
                 mark_error(self, type(reason).__name__)
+            if self._route_changed and not self._stopping:
+                self._route_changed = False
+                backoff.reset()
+                continue
             await asyncio.sleep(after_session(backoff, time.monotonic() - connected_at, stable_s=stable_s,
                                               settle_s=min(1.0, self.cfg.rediscover_min_s)))
 
@@ -452,6 +463,8 @@ class XiaomiHubTransport(Transport):
     async def _probe_candidate(
         self, cand: Candidate, *, defer_auth_state: bool = False,
     ) -> tuple[MqttClient, P.Topics, list[tuple[str, bytes, bool]], Callable[[], None]] | None:
+        if cand.from_http and self.cfg.tls and not cand.tls:
+            return None
         topics = P.Topics(cand.topic_prefix, cand.discovery_prefix)
         ctx = None
         if cand.tls:
@@ -488,20 +501,38 @@ class XiaomiHubTransport(Transport):
             else:
                 self._on_message(topic, payload, retain)
 
-        client = MqttClient(cand.host, cand.port, client_id=cid, username=self.cfg.username,
-                            password=self.cfg.password, ssl_ctx=ctx, keepalive=self.cfg.keepalive_s,
-                            connect_timeout=timeout, on_message=on_msg, on_ping=self._record_rtt)
+        explicit_host = (
+            (cand.loopback and cand.port in self.cfg.mqtt_ports and (not self.cfg.tls or cand.tls))
+            or (
+                bool(self.cfg.host)
+                and cand.host.strip("[]").lower() == self.cfg.host.strip("[]").lower()
+                and cand.port in self.cfg.mqtt_ports
+                and (not self.cfg.tls or cand.tls)
+            )
+        )
+        allow_creds = not cand.from_http or explicit_host
+        client = MqttClient(
+            cand.host,
+            cand.port,
+            client_id=cid,
+            username=self.cfg.username if allow_creds else "",
+            password=self.cfg.password if allow_creds else "",
+            ssl_ctx=ctx,
+            keepalive=self.cfg.keepalive_s,
+            connect_timeout=timeout,
+            on_message=on_msg,
+            on_ping=self._record_rtt,
+        )
         ok = False
         try:
             await client.connect()
             await client.subscribe([topics.availability, topics.state_filter, *topics.discovery_filters],
                                    timeout=timeout)
-            if not cand.trusted:
-                try:
-                    async with asyncio.timeout(self.cfg.probe_window_s):
-                        await evidence.wait()
-                except TimeoutError:
-                    return None
+            try:
+                async with asyncio.timeout(self.cfg.probe_window_s):
+                    await evidence.wait()
+            except TimeoutError:
+                return None
             ok = True
         except AuthError:
             if defer_auth_state:
@@ -532,6 +563,24 @@ class XiaomiHubTransport(Transport):
             self._state = "searching"
         self.health.state = self._state
 
+    def _bridge_route(self, bridge: Mapping[str, Any] | None) -> tuple[bool, str, int | None, bool, str, str] | None:
+        if not isinstance(bridge, Mapping):
+            return None
+        enabled = bool(bridge.get("enabled"))
+        host = bridge.get("host").strip("[]") if isinstance(bridge.get("host"), str) else ""
+        port = bridge.get("port") if is_valid_port(bridge.get("port")) else None
+        tls = bool(bridge.get("tls"))
+        tp = bridge.get("topic_prefix")
+        dp = bridge.get("discovery_prefix")
+        tp_s = tp if isinstance(tp, str) and tp else self.cfg.topic_prefix
+        dp_s = dp if isinstance(dp, str) and dp else self.cfg.discovery_prefix
+        return (enabled, host, port, tls, tp_s, dp_s)
+
+    def _cand_route(self, cand: Candidate | None) -> tuple[bool, str, int | None, bool, str, str] | None:
+        if cand is None:
+            return None
+        return (True, cand.host.strip("[]"), cand.port, cand.tls, cand.topic_prefix, cand.discovery_prefix)
+
     # ---- HTTP extras --------------------------------------------------
     async def _http_loop(self) -> None:
         while not self._stopping:
@@ -544,7 +593,10 @@ class XiaomiHubTransport(Transport):
                 raise
             except Exception:
                 _LOG.debug("xhub http refresh failed", exc_info=True)
-            await asyncio.sleep(self.cfg.http_refresh_s)
+            delay = self.cfg.http_refresh_s
+            if isinstance(delay, bool) or not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay < MIN_HTTP_REFRESH_S:
+                delay = MIN_HTTP_REFRESH_S
+            await asyncio.sleep(delay)
 
     async def refresh_http(self) -> None:
         """Learn DIDs (and names/models) from the hub's read-only HTTP surface."""
@@ -576,7 +628,31 @@ class XiaomiHubTransport(Transport):
                 self._schedule_devices()
         bridge = await h.ha_bridge()
         if bridge:
-            self._hub_bridge = bridge
+            old_route = self._bridge_route(self._hub_bridge)
+            new_route = self._bridge_route(bridge)
+            active_route = self._cand_route(self._cand)
+            prior_tls = bool(
+                self.cfg.tls
+                or (old_route is not None and old_route[0] and old_route[3])
+                or (active_route is not None and active_route[3])
+            )
+            if new_route is not None and new_route[0] and prior_tls and not new_route[3]:
+                _LOG.warning("xhub ignoring HTTP bridge TLS downgrade to %s:%s", new_route[1], new_route[2])
+            else:
+                self._hub_bridge = bridge
+                route_changed = (
+                    (old_route is not None and new_route != old_route)
+                    or (active_route is not None and new_route is not None and new_route[0] and new_route != active_route)
+                )
+                if route_changed:
+                    self._last_good = None
+                    new_cand = reported_candidate(self.cfg, bridge)
+                    if new_cand is not None:
+                        self._topics = P.Topics(new_cand.topic_prefix, new_cand.discovery_prefix)
+                    self._route_changed = True
+                    old_client = self._client
+                    if old_client is not None:
+                        await old_client.close()
         elif not learned:
             self._hub_http_base = ""
 
@@ -669,6 +745,8 @@ class XiaomiHubTransport(Transport):
             if node and parsed:
                 node.keys.discard(parsed[2])
                 if not node.keys:
+                    for siid, piid in node.last:
+                        self._prop_lru.pop((node.nid, siid, piid), None)
                     del self._nodes[node.nid]
                 self._schedule_devices()
             return
@@ -690,11 +768,32 @@ class XiaomiHubTransport(Transport):
             self._set_online(node, self._bridge_online is not False)
         self._schedule_devices()
 
+    def _cache_state_prop(self, node: _Node, siid: int, piid: int, val: Any, now: float) -> None:
+        pkey = (siid, piid)
+        gkey = (node.nid, siid, piid)
+        if pkey in node.last:
+            del node.last[pkey]
+            node.last[pkey] = (val, now)
+            self._prop_lru[gkey] = None
+            self._prop_lru.move_to_end(gkey)
+            return
+        while len(node.last) >= _MAX_PROPS_PER_NODE:
+            old_pk = next(iter(node.last))
+            node.last.pop(old_pk, None)
+            self._prop_lru.pop((node.nid, old_pk[0], old_pk[1]), None)
+        while len(self._prop_lru) >= _MAX_PROPS_GLOBAL:
+            (g_nid, g_siid, g_piid), _ = self._prop_lru.popitem(last=False)
+            g_node = self._nodes.get(g_nid)
+            if g_node is not None:
+                g_node.last.pop((g_siid, g_piid), None)
+        node.last[pkey] = (val, now)
+        self._prop_lru[gkey] = None
+
     def _on_state(self, nid: str, payload: bytes) -> None:
         if nid in self._excluded_nids:
             return
         upd = P.parse_state(payload)
-        if upd is None:
+        if upd is None or len(upd.props) > P.MAX_STATE_PROPS:
             return
         try:
             node = self._node(nid)
@@ -707,7 +806,7 @@ class XiaomiHubTransport(Transport):
             node.mesh = True
         self._set_online(node, self._bridge_online is not False)
         for siid, piid, val in upd.props:
-            node.last[(siid, piid)] = (val, now)
+            self._cache_state_prop(node, siid, piid, val, now)
             self.bus.publish(busmod.PROP, PropValue(PropKey(node.did, siid, piid), val, 0, now, self.kind))
             self._resolve_inflight(nid, siid, piid, val, now)
         for siid, eiid in upd.events:
@@ -883,8 +982,13 @@ class XiaomiHubTransport(Transport):
                     raise TransportError(str(exc)) from exc
                 out.append(PropValue(k, v.value, WRITE_ACCEPTED, source=self.kind))
                 continue
-            fut: asyncio.Future = loop.create_future()
             ikey = (node.nid, k.siid, k.piid)
+            prev = [w for w in self._inflight.get(ikey, ()) if not w.fut.done()]
+            if len(prev) >= _MAX_INFLIGHT_PER_KEY:
+                self._inflight[ikey] = prev
+                out.append(PropValue(k, v.value, P.ERR_BUSY, source=self.kind))
+                continue
+            fut: asyncio.Future = loop.create_future()
             step, tol = self._step_and_tol(real_did or k.did, k.siid, k.piid)
             pw = _PendingWrite(
                 fut=fut,
@@ -893,7 +997,6 @@ class XiaomiHubTransport(Transport):
                 step=step,
                 tol=tol,
             )
-            prev = [w for w in self._inflight.get(ikey, ()) if not w.fut.done()][-7:]
             prev.append(pw)
             self._inflight[ikey] = prev
             try:

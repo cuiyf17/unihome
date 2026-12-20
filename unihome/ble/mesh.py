@@ -104,6 +104,8 @@ SEG_TIMEOUT_S = 15.0
 _SEG_PARTIAL_ACK_AFTER_S = 1.2
 _TX_SEG_CACHE_MAX = 16
 _TX_SEG_TTL_S = 5.0
+_COMPLETED_RX_ACK_CACHE_MAX = 128
+_COMPLETED_RX_ACK_TTL_S = 30.0
 PROXY_SAR_TIMEOUT_S = 20.0
 _MAX_CIPHER_CACHE = 256
 _IND_ACK_DEDUP_S = 0.8
@@ -1067,6 +1069,7 @@ class _Seg:
     ttl: int
     created_at: float = field(default_factory=time.monotonic)
     parts: dict[int, bytes] = field(default_factory=dict)
+    raw_pdus: list[bytes] = field(default_factory=list)
     partial_ack_sent: bool = False
 
 
@@ -1088,6 +1091,7 @@ class MeshDecoder:
         "_ack_indications",
         "_app_ccm",
         "_beacon_key",
+        "_completed_rx_acks",
         "_last_dedup_hit",
         "_net_ccm",
         "_net_dedup",
@@ -1096,6 +1100,7 @@ class MeshDecoder:
         "_pdu_codec",
         "_pending_seg_acks",
         "_priv_enc",
+        "_raw_pdu_ack_key",
         "_raw_pdu_dedup",
         "_recent_ind_acks",
         "_replay",
@@ -1175,6 +1180,8 @@ class MeshDecoder:
         self._replay: dict[int, tuple[int, int, int]] = {}
         self._net_dedup: dict[tuple[int, int, int, bytes], None] = {}
         self._raw_pdu_dedup: dict[bytes, tuple[int, int]] = {}
+        self._raw_pdu_ack_key: dict[bytes, tuple[int, int, int, int]] = {}
+        self._completed_rx_acks: dict[tuple[int, int, int, int], tuple[bytes, float]] = {}
         self._last_dedup_hit: tuple[int, int] | None = None
         self._segs: dict[tuple[int, int], _Seg] = {}
         self._tx_segs: dict[tuple[int, int], _TxSegSession] = {}
@@ -1210,6 +1217,42 @@ class MeshDecoder:
         out = list(self._pending_seg_acks)
         self._pending_seg_acks.clear()
         return out
+
+    def requeue_pending_segment_acks(self, ack_pdus: Iterable[bytes]) -> None:
+        """Re-enqueue Segment Acks after a failed or dropped transmission."""
+        items = [pdu for pdu in ack_pdus if pdu and pdu not in self._pending_seg_acks]
+        if items:
+            self._pending_seg_acks.extendleft(reversed(items))
+
+    def _enqueue_seg_ack(self, ack_pdu: bytes) -> None:
+        if ack_pdu and ack_pdu not in self._pending_seg_acks:
+            self._pending_seg_acks.append(ack_pdu)
+
+    def _get_completed_rx_ack(self, ack_key: tuple[int, int, int, int], now: float) -> bytes | None:
+        entry = self._completed_rx_acks.get(ack_key)
+        if entry is None:
+            return None
+        ack_pdu, ts = entry
+        if (now - ts) >= _COMPLETED_RX_ACK_TTL_S:
+            del self._completed_rx_acks[ack_key]
+            return None
+        return ack_pdu
+
+    def _store_completed_rx_ack(
+        self, ack_key: tuple[int, int, int, int], ack_pdu: bytes, raw_pdus: Iterable[bytes], now: float
+    ) -> None:
+        cutoff = now - _COMPLETED_RX_ACK_TTL_S
+        for k in [k for k, (_, ts) in self._completed_rx_acks.items() if ts <= cutoff]:
+            del self._completed_rx_acks[k]
+        while len(self._completed_rx_acks) >= _COMPLETED_RX_ACK_CACHE_MAX:
+            del self._completed_rx_acks[next(iter(self._completed_rx_acks))]
+        self._completed_rx_acks[ack_key] = (ack_pdu, now)
+        for rp in raw_pdus:
+            if rp in self._raw_pdu_ack_key:
+                del self._raw_pdu_ack_key[rp]
+            while len(self._raw_pdu_ack_key) >= 512:
+                del self._raw_pdu_ack_key[next(iter(self._raw_pdu_ack_key))]
+            self._raw_pdu_ack_key[rp] = ack_key
 
     def match_proxy_adv(self, service_data: bytes) -> tuple[bool, int | None]:
         """Match 0x1828 service data against this network's ID or known node identities."""
@@ -1423,6 +1466,13 @@ class MeshDecoder:
             self._raw_pdu_dedup[raw_key] = hit
             self._last_dedup_hit = hit
             self.stats["replayed"] += 1
+            ack_key = self._raw_pdu_ack_key.get(raw_key)
+            if ack_key is not None:
+                cached_ack = self._get_completed_rx_ack(ack_key, time.monotonic())
+                if cached_ack is not None:
+                    self._enqueue_seg_ack(cached_ack)
+                else:
+                    self._raw_pdu_ack_key.pop(raw_key, None)
             return []
         n = decrypt_network_pdu(
             raw_key,
@@ -1437,7 +1487,9 @@ class MeshDecoder:
             self.stats["undecryptable"] += 1
             return []
         if len(self._raw_pdu_dedup) >= 512:
-            self._raw_pdu_dedup.pop(next(iter(self._raw_pdu_dedup)))
+            evicted = next(iter(self._raw_pdu_dedup))
+            self._raw_pdu_dedup.pop(evicted)
+            self._raw_pdu_ack_key.pop(evicted, None)
         self._raw_pdu_dedup[raw_key] = (n.src, n.ttl)
         if not n.transport_pdu or n.src == self.own_address:
             return []
@@ -1484,6 +1536,15 @@ class MeshDecoder:
         key = (n.src, seq_zero)
         s = self._segs.get(key)
         if s is None:
+            ack_key = (n.iv_index, n.src, n.dst, seq_zero)
+            cached_ack = self._get_completed_rx_ack(ack_key, now)
+            if cached_ack is not None:
+                self._enqueue_seg_ack(cached_ack)
+                while len(self._raw_pdu_ack_key) >= 512:
+                    del self._raw_pdu_ack_key[next(iter(self._raw_pdu_ack_key))]
+                self._raw_pdu_ack_key[raw_key] = ack_key
+                self.stats["replayed"] += 1
+                return []
             seq_auth = (n.seq & ~0x1FFF) | seq_zero
             if seq_auth > n.seq:
                 seq_auth -= 0x2000
@@ -1508,6 +1569,7 @@ class MeshDecoder:
         ):
             return []
         s.parts[seg_o] = lt[4:]
+        s.raw_pdus.append(raw_key)
         if len(s.parts) < s.seg_n + 1:
             return []
         del self._segs[key]
@@ -1539,7 +1601,9 @@ class MeshDecoder:
                         _pdu_codec=self._pdu_codec,
                     )
                     if ack_pdu:
-                        self._pending_seg_acks.append(ack_pdu)
+                        ack_key = (s.iv_index, s.src, s.dst, s.seq_auth & 0x1FFF)
+                        self._store_completed_rx_ack(ack_key, ack_pdu, s.raw_pdus, now)
+                        self._enqueue_seg_ack(ack_pdu)
         return msgs
 
     def _should_ack_indications(self) -> bool:
