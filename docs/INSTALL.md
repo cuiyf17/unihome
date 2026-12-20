@@ -97,7 +97,7 @@ UniHome 默认通过 UI 面板完成全部配置；如需为 **AI 目录预算**
 unihome:
   ai:
     catalog_max_devices: 60          # 默认 60（范围 1..500）
-    catalog_max_chars: 24000         # 默认 24000（范围 256..500000）
+    catalog_max_chars: 24000         # 默认 24000（范围 256..1000000；本 fork 放宽上限）
     catalog_max_chars_per_device: 0  # 默认 0 = 关闭（范围 0..64000）
     catalog_max_props_per_device: 16 # 默认 16（范围 1..128）
     catalog_sensors_first: false     # 默认 false；true = 传感器优先于控制属性
@@ -156,7 +156,7 @@ UniHome is configured through the UI panel by default. Optionally, you may defin
 unihome:
   ai:
     catalog_max_devices: 60           # default 60 (range 1..500)
-    catalog_max_chars: 24000          # default 24000 (range 256..500000)
+    catalog_max_chars: 24000          # default 24000 (range 256..1000000; raised in this fork)
     catalog_max_chars_per_device: 0   # default 0 = disabled (range 0..64000)
     catalog_max_props_per_device: 16  # default 16 (range 1..128)
     catalog_sensors_first: false      # default false; true = sensors before controls

@@ -375,3 +375,18 @@ async def test_ai_direct_requires_flag_and_label_and_never_unlocks(hass, harness
     assert "catalog_max_devices" not in entry.options["ai"]
     assert "catalog_sensors_first" not in entry.options["ai"]
     assert "features" not in entry.options
+
+
+def test_yaml_ai_catalog_char_limit_is_one_million():
+    # The optional upper bound is raised to 1M while the default stays 24k.
+    assert normalize_yaml_options({"ai": {"catalog_max_chars": 1_000_000}}) == {
+        "ai": {"catalog_max_chars": 1_000_000}
+    }
+    assert normalize_yaml_options({"ai": {"catalog_max_chars": 5_000_000}}) == {
+        "ai": {"catalog_max_chars": 1_000_000}
+    }
+    assert CONFIG_SCHEMA({DOMAIN: {"ai": {"catalog_max_chars": 1_000_000}}})[DOMAIN]["ai"][
+        "catalog_max_chars"
+    ] == 1_000_000
+    with pytest.raises(vol.Invalid):
+        CONFIG_SCHEMA({DOMAIN: {"ai": {"catalog_max_chars": 1_000_001}}})
