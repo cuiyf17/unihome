@@ -403,6 +403,13 @@ class MqttBridge:
         except Exception as exc:
             if self.on_error is not None:
                 self.on_error(exc)
+            _LOG.warning(
+                "gateway_root %s:%d failed to connect at startup (%s); retrying in background "
+                "(check gateway root / local MQTT port)",
+                self.config.host,
+                self.config.port,
+                type(exc).__name__,
+            )
             # the gateway is down at boot: keep trying in the background (the caller still
             # sees this first failure), else it stays down until the entry is reloaded
             if not self._stopping and (self._reconnect_task is None or self._reconnect_task.done()):
@@ -1413,6 +1420,10 @@ class GatewayRootTransport(Transport):
         fn = getattr(self.bridge, "set_excluded", None)
         if callable(fn):
             fn(self._excluded)
+
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return True only while the rooted gateway MQTT bridge is connected."""
+        return bool(self.health.connected and self.bridge.connected)
 
     # -- discovery ---------------------------------------------------------
     def add_devices(self, devices: Iterable[DeviceInfo], *, gateway_did: str | None = None) -> int:

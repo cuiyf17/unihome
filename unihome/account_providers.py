@@ -382,17 +382,86 @@ class PinningCertProvider:
 
     async def get_certs(self) -> Any:
         from unihome.transports.central_mips import CertBundle, CertsUnavailable
+        from unihome.transports.central_mips.certs import is_ca_cert
 
         bundle = await self._bundle()
-        ca = self._ca or _b(getattr(bundle, "ca_pem", b""))
+        bundle_ca = _b(getattr(bundle, "ca_pem", b""))
+        ca = self._ca or (bundle_ca if bundle_ca and is_ca_cert(bundle_ca) else b"")
         if not ca:
             ca = self._known_ca or b""
         if not ca:
             ca = await self._known_root()
         if not ca:
             ca = await self._pinned_ca(bundle)
+        if not ca and bundle_ca:
+            ca = bundle_ca
         if not ca:
             raise CertsUnavailable("central hub CA unknown and no hub to pin")
+        return CertBundle(ca_pem=ca, cert_pem=bundle.cert_pem, key_pem=bundle.key_pem,
+                          client_id=getattr(bundle, "client_id", ""))
+
+    def _select_hub_entry(self, host: str, port: int | None = None) -> dict[str, Any]:
+        target_host = str(host or "").strip()
+        target_port = int(port) if port else None
+        host_match: dict[str, Any] | None = None
+        for hub in self._hubs:
+            h_host = str(hub.get("host") or "").strip()
+            if h_host != target_host:
+                continue
+            raw_port = hub.get("port")
+            h_port = int(raw_port) if raw_port else None
+            if target_port is not None and h_port == target_port:
+                return dict(hub)
+            if host_match is None:
+                host_match = dict(hub)
+        if host_match is not None:
+            if target_port is not None and not host_match.get("port"):
+                host_match["port"] = target_port
+            return host_match
+        entry: dict[str, Any] = {"host": target_host}
+        if target_port is not None:
+            entry["port"] = target_port
+        return entry
+
+    async def get_certs_for_hub(self, host: str, port: int | None = None) -> Any:
+        """Return ``CertBundle`` whose ``ca_pem`` matches the specific ``(host, port)`` hub."""
+        from unihome.transports.central_mips import CertBundle, CertsUnavailable
+        from unihome.transports.central_mips.certs import is_ca_cert
+
+        bundle = await self._bundle()
+        bundle_ca = _b(getattr(bundle, "ca_pem", b""))
+        ca = self._ca or (bundle_ca if bundle_ca and is_ca_cert(bundle_ca) else b"")
+        if not ca:
+            ca = self._known_ca or b""
+        if not ca:
+            ca = await self._known_root()
+        if not ca:
+            target_hub = self._select_hub_entry(host, port)
+            async with self._lock:
+                _k, pin = self._lookup_pin(target_hub)
+                if pin and pin.get("ca_pem"):
+                    ca = _b(pin["ca_pem"])
+                else:
+                    pem, actual_port = await self._fetch_hub_pem(target_hub, bundle)
+                    if pem:
+                        root = mijia_ca_bundle_from(pem)
+                        if root:
+                            self._known_ca = root
+                            ca = root
+                        else:
+                            hub_with_port = {**target_hub, "port": actual_port} if actual_port else dict(target_hub)
+                            rec = self._record_pin(hub_with_port, pem)
+                            _LOG.warning(
+                                "central hub %s: pinned certificate sha256=%s (trust on first use)",
+                                rec["hub_key"],
+                                rec["sha256"],
+                            )
+                            await self._persist_pins()
+                            ca = pem
+        if not ca and bundle_ca:
+            ca = bundle_ca
+        if not ca:
+            raise CertsUnavailable(f"central hub {host}:{port or 18883} CA unknown and fetch failed")
         return CertBundle(ca_pem=ca, cert_pem=bundle.cert_pem, key_pem=bundle.key_pem,
                           client_id=getattr(bundle, "client_id", ""))
 

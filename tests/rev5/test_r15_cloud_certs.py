@@ -807,3 +807,39 @@ async def test_live_api_and_cloud_mqtt_reauth_hot_swap():
         await tr._credentials()
     assert mqtt_errors == []
 
+
+@pytest.mark.asyncio
+async def test_live_cloud_api_open_close_when_logged_out():
+    from custom_components.unihome.core.cloud import LiveCloudApi
+    from unihome.core.bus import EventBus
+    from unihome.transports.cloud.http_transport import CloudHttpTransport
+
+    events: list[str] = []
+
+    class _InnerApi:
+        async def open(self):
+            events.append("open")
+
+        async def close(self):
+            events.append("close")
+
+    acc = SimpleNamespace(api=None, report_auth_error=lambda _e: None)
+    live = LiveCloudApi(acc)
+    # Logged out (api is None): open/close must be clean no-ops, never AttributeError
+    await live.open()
+    await live.close()
+    assert events == []
+
+    tr = CloudHttpTransport(EventBus(), live, list_on_start=False, refresh_interval_s=0)
+    tr.health.connected = True
+    tr.health.state = "connected"
+    await tr.stop()
+    assert tr.health.connected is False
+    assert tr.health.state == "idle"
+
+    # When logged in, open/close delegate to the underlying session
+    acc.api = _InnerApi()
+    await live.open()
+    await live.close()
+    assert events == ["open", "close"]
+

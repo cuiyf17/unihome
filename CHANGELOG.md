@@ -7,6 +7,14 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.19] - 2026-12-21
+
+### Fixed
+
+- **Cloud HTTP Transport Safe Teardown on Re-login** (`custom_components/unihome/core/cloud.py`, `unihome/transports/cloud/http_transport.py`, `tests/rev5/test_r15_cloud_certs.py`): Added explicit `open()` and `close()` methods on `LiveCloudApi` (safe no-op when `api is None`) and guarded `CloudHttpTransport.stop()` with `callable` + `try...finally` so re-login / session teardown no longer raises `AttributeError` and always resets health state to `"idle"`.
+- **Central MIPS Multi-Hub Per-Endpoint Cert Pinning & SSL Diagnostics** (`unihome/account_providers.py`, `unihome/transports/central_mips/mqtt.py`, `unihome/transports/central_mips/transport.py`, `tests/central/test_leaf_pinning.py`): Added `PinningCertProvider.get_certs_for_hub(host, port)` with per-hub pin lookup (preventing a single-hub leaf cert from hijacking other hubs while preserving fail-closed `CertPinMismatchError`) and surfaced `host:port` + concise `ssl.SSLError` / `SSLCertVerificationError` reasons in connection failure logs.
+- **Gateway Root Startup Diagnostics & Authoritative Offline Flag** (`unihome/transports/gateway_root/mqtt_bridge.py`, `tests/gwroot/test_rtt_and_partial.py`): Logged target `host:port` and exception type on `GatewayRootTransport.start()` failures and added `is_device_offline_authoritative()` aligned with broker connection state.
+
 ## [0.6.18] - 2026-12-20
 
 ### Added

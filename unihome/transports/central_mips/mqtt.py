@@ -135,7 +135,14 @@ class MqttClient:
             # the hub may close with a TCP reset instead of a clean EOF after its alert
             closed = isinstance(exc, (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError))
             auth = is_auth_tls_error(exc) or (tls_up and closed)
-            raise MqttError(f"connect failed: {type(exc).__name__}{' (certificate refused)' if auth else ''}",
+            detail = ""
+            if isinstance(exc, ssl.SSLError):
+                raw_detail = str(getattr(exc, "verify_message", "") or getattr(exc, "reason", "") or exc).strip()
+                if raw_detail:
+                    detail = f" ({raw_detail[:120]})"
+            elif auth:
+                detail = " (certificate refused)"
+            raise MqttError(f"connect failed: {type(exc).__name__}{detail}",
                             auth=auth) from exc
 
     async def publish(self, topic: str, payload: bytes, qos: int = 0) -> None:

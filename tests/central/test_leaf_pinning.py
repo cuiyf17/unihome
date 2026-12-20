@@ -270,3 +270,51 @@ async def test_fetch_peer_ca_out_of_order_and_sync_subs_partial_rejection(monkey
     t._mqtt = fc
     await t._sync_subscriptions()
     assert t._subscribed == {"d1"}
+
+
+@pytest.mark.asyncio
+async def test_get_certs_for_hub_multi_hub_leaf_and_ssl_error_detail(monkeypatch) -> None:
+    from unihome.transports.central_mips.mqtt import MqttClient, MqttError
+
+    pki = Pki()
+    leaf_a = pki.hub_cert.public_bytes(serialization.Encoding.PEM)
+    _kb, cert_b = pki.issue("mips.1000001.hubb.1")
+    leaf_b = cert_b.public_bytes(serialization.Encoding.PEM)
+    client_pem = pki.client_cert.public_bytes(serialization.Encoding.PEM)
+    client_key = pki.client_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+
+    class _BaseWithLeafA:
+        def central_cert(self):
+            # Single-hub leaf cert stored in bundle.ca_pem must NOT hijack hub B pin lookup.
+            return CertBundle(ca_pem=leaf_a, cert_pem=client_pem, key_pem=client_key, client_id="900000123")
+
+    fetched: list[tuple[str, int]] = []
+
+    async def _fake_fetch(host: str, port: int, _bundle, _timeout: float) -> bytes:
+        fetched.append((host, port))
+        return leaf_a if host == "10.0.0.10" else leaf_b
+
+    prov = PinningCertProvider(
+        _BaseWithLeafA(),
+        hubs=[{"host": "10.0.0.10", "port": 18883}, {"host": "10.0.0.20", "port": 18883}],
+        fetch=_fake_fetch,
+    )
+    b_a = await prov.get_certs_for_hub("10.0.0.10", 18883)
+    b_b = await prov.get_certs_for_hub("10.0.0.20", 18883)
+    assert b_a.ca_pem == leaf_a
+    assert b_b.ca_pem == leaf_b
+    assert fetched == [("10.0.0.10", 18883), ("10.0.0.20", 18883)]
+    assert prov.pins["10.0.0.10:18883"]["sha256"] == cert_der_sha256(leaf_a)
+    assert prov.pins["10.0.0.20:18883"]["sha256"] == cert_der_sha256(leaf_b)
+
+    # MqttClient surfaces concise SSLCertVerificationError detail
+    mc = MqttClient("900000123")
+
+    async def _fail_ssl(*_a, **_kw):
+        raise ssl.SSLCertVerificationError(1, "pinned peer certificate fingerprint mismatch")
+
+    monkeypatch.setattr(mc._s, "open", _fail_ssl)
+    with pytest.raises(MqttError, match=r"SSLCertVerificationError \(pinned peer certificate fingerprint mismatch\)"):
+        await mc.connect("10.0.0.20", 18883, ssl_ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))

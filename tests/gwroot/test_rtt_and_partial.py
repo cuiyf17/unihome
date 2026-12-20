@@ -277,3 +277,14 @@ async def test_failed_initial_ping_retries_quickly(bus, fake_mqtt):
         assert t.health.rtt_ms_ewma is not None and t.health.rtt_ms_ewma < 5.0
     finally:
         await t.stop()
+
+
+async def test_gateway_root_offline_authoritative_matches_connection_state(bus, fake_mqtt):
+    t = GatewayRootTransport(bus, GatewayRootConfig(get_timeout=3.0), mqtt_client=fake_mqtt)
+    assert t.is_device_offline_authoritative("lumi.switch1") is False
+    await t.start()
+    try:
+        assert t.is_device_offline_authoritative("lumi.switch1") is True
+    finally:
+        await t.stop()
+    assert t.is_device_offline_authoritative("lumi.switch1") is False

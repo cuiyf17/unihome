@@ -143,9 +143,13 @@ class CloudHttpTransport(Transport):
             if self._refresh_task is refresh_task:
                 self._refresh_task = None
             self._rtt_spike_pending = False
-            await self.api.close()
-            self.health.connected = False
-            self.health.state = "idle"
+            try:
+                close_fn = getattr(self.api, "close", None)
+                if callable(close_fn):
+                    await close_fn()
+            finally:
+                self.health.connected = False
+                self.health.state = "idle"
 
     def _log_outage(self, what: str, exc: BaseException) -> None:
         reason = short_reason(f"{type(exc).__name__}: {exc}")

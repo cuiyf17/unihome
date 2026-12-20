@@ -675,6 +675,28 @@ class CentralMipsTransport(Transport):
                 else:
                     raise
 
+        if use_tls and host is not None:
+            per_hub_fn = getattr(self.cert_provider, "get_certs_for_hub", None)
+            if callable(per_hub_fn):
+                try:
+                    bundle = await per_hub_fn(host, port)
+                except CertsUnavailable as exc:
+                    if bridge is not None:
+                        await bridge.stop()
+                    self.state = "idle" if ssh_err else "waiting_certs"
+                    self.health.last_error = (
+                        f"SSH failed ({ssh_err}); waiting for central hub cert"
+                        if ssh_err
+                        else "waiting for cloud login (central hub cert)"
+                    )
+                    raise TransportError(f"{host}:{port}: {exc}") from exc
+                except Exception as exc:
+                    if bridge is not None:
+                        await bridge.stop()
+                    self.state = "waiting_certs"
+                    self._record_error(f"certs: {type(exc).__name__}")
+                    raise TransportError(f"{host}:{port}: cert provider failed: {type(exc).__name__}") from exc
+
         self.state = "connecting"
         ctx = None
         expected_pin: Any = None
@@ -773,7 +795,7 @@ class CentralMipsTransport(Transport):
             else:
                 self.state = "idle"
                 self._record_error(str(exc))
-            raise TransportError(str(exc)) from exc
+            raise TransportError(f"{host}:{port}: {exc}") from exc
         self._last_failed_endpoint = None
         resolved_ep = (host, port)
         if bridge is None and self._host is not None and not self._hubs_seeded:

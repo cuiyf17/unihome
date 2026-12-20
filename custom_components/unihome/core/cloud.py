@@ -182,6 +182,22 @@ class LiveCloudApi:
         cache[name] = (api, call)
         return call
 
+    async def open(self) -> None:
+        api = self._account.api
+        if api is None:
+            return
+        fn = getattr(api, "open", None)
+        if callable(fn):
+            await fn()
+
+    async def close(self) -> None:
+        api = self._account.api
+        if api is None:
+            return
+        fn = getattr(api, "close", None)
+        if callable(fn):
+            await fn()
+
     def __repr__(self) -> str:
         return "LiveCloudApi(<session>)"
 
