@@ -7,6 +7,19 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.18] - 2026-12-20
+
+### Added
+
+- **XiaomiHub Link Frame-Auth Negotiation (`LINK-01`)** (`unihome/transports/xiaomihub/link/client.py`, `tests/link/test_client.py`):
+  - Added `FEATURE_FRAME_AUTH`, `MAC_DIR_C2S`, `MAC_DIR_S2C`, `derive_session_mac_keys`, `wrap_auth_frame`, and `unwrap_auth_frame` matching XiaomiHub `lib/unihome_link.py` wire format (`len_uvarint + dir(1B) + seq(8B BE) + inner + hmac_sha256(32B)`).
+  - Extended `server_proof` / `client_proof` with optional `features: int = 0` (exact legacy HMAC when `0`; big-endian uint32 feature suffix when non-zero) and updated `LinkClient` to advertise `FEATURE_FRAME_AUTH` when keyed, enforce feature-bound proofs and `READY` flag matching (rejecting downgrades and tampered MACs), and wrap/unwrap post-READY frames with monotonically increasing per-direction sequences starting at 1 while remaining seamlessly compatible with legacy 5-element / zero-feature servers.
+
+### Fixed
+
+- **ESPHome External YAML Directory, Removable YAML Nodes & Bridge Cleanup** (`custom_components/unihome/bridges/esphome.py`, `custom_components/unihome/ecosystems/payload.py`, `custom_components/unihome/ws/ecosystems.py`, `unihome/platforms/esphome/manager.py`, `tests/ha/test_audit_S5b.py`, `tests/ha/test_bridges_homekit_google_v2.py`): Allowed saved external `yaml_dir`, marked YAML-only nodes removable with `ignored_nodes` persistence, and added `EspHomeHaBridge.cleanup_removed_node()` and panel push updates.
+- **SIG Mesh Light HSL Lightness Extremes (`UH-01`)** (`unihome/ble/mesh.py`, `tests/ble/test_mesh.py`): Passed raw `li` directly to `hsl16_to_rgb24(hue, sat, li)` so lightness `0` decodes to black (`0x000000`) and `65535` decodes to white (`0xFFFFFF`).
+
 ## [0.6.17] - 2026-12-20
 
 ### Added
