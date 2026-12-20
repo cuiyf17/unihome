@@ -332,29 +332,35 @@ class LinkClient:
         self._seq = self._seq % 0x0FFF_FFFF + 1
         return self._seq
 
+    def _next_tx_mac_seq(self) -> int:
+        self._tx_mac_seq += 1
+        return self._tx_mac_seq
+
     def _pack_wire_frame(self, ftype: int, seq: int, body: Any = _EMPTY) -> bytes:
         raw = C.encode_frame(ftype, seq) if body is _EMPTY else C.encode_frame(ftype, seq, body)
         if not self.frame_auth:
             return raw
-        self._tx_mac_seq += 1
         return wrap_auth_frame(
-            self._mac_c2s_key, MAC_DIR_C2S, self._tx_mac_seq, _strip_frame_length(raw)
+            self._mac_c2s_key, MAC_DIR_C2S, self._next_tx_mac_seq(), _strip_frame_length(raw)
         )
 
-    async def _send_frame(self, ftype: int, seq: int, body: Any = _EMPTY) -> None:
-        raw = C.encode_frame(ftype, seq) if body is _EMPTY else C.encode_frame(ftype, seq, body)
-        inner = _strip_frame_length(raw) if self.frame_auth else b""
+    async def _send(self, frame: bytes) -> None:
         timed_out = False
         async with self._write_lock:
             w = self._writer
             if w is None or self._closing or self.closed.is_set():
                 raise LinkError("link not open")
-            if self.frame_auth:
-                self._tx_mac_seq += 1
-                frame = wrap_auth_frame(self._mac_c2s_key, MAC_DIR_C2S, self._tx_mac_seq, inner)
-            else:
-                frame = raw
-            w.write(frame)
+            wire = (
+                wrap_auth_frame(
+                    self._mac_c2s_key,
+                    MAC_DIR_C2S,
+                    self._next_tx_mac_seq(),
+                    _strip_frame_length(frame),
+                )
+                if self.frame_auth
+                else frame
+            )
+            w.write(wire)
             if writer_needs_drain(w):
                 try:
                     async with asyncio.timeout(self._write_timeout):
@@ -364,6 +370,10 @@ class LinkClient:
         if timed_out:
             await self._abort(LinkError("write timeout"))
             raise LinkError("write timeout")
+
+    async def _send_frame(self, ftype: int, seq: int, body: Any = _EMPTY) -> None:
+        raw = C.encode_frame(ftype, seq) if body is _EMPTY else C.encode_frame(ftype, seq, body)
+        await self._send(raw)
 
     async def request(self, ftype: int, body: Any, timeout: float) -> Any:
         if not self.is_open:
