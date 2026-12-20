@@ -100,6 +100,41 @@
 
 ---
 
+### 6. 高级 YAML 参数（可选）
+
+除了面板中的设置，还可以在 `configuration.yaml` 顶层放置一个 `unihome:` 块，用来固定少数高级参数。该块在集成启动时读取，修改后需重启 Home Assistant；没有写出的键保持现有面板设置和内置默认值。它与配置条目里的设置是叠加关系，不会删除已保存的账号、房间或设备配置。
+
+```yaml
+unihome:
+  ai:
+    catalog_max_devices: 100
+    catalog_max_chars: 50000
+    catalog_max_chars_per_device: 12000
+    catalog_max_props_per_device: 32
+    catalog_sensors_first: true
+  features:
+    primary_labels: true
+    fridge_card: true
+    ai_direct_label: false
+    feature_settings_as_config: true
+```
+
+| 键 | 默认值 | 作用 |
+| --- | --- | --- |
+| `ai.catalog_max_devices` | `60` | AI 提示词中最多列出的设备数 |
+| `ai.catalog_max_chars` | `24000` | AI 提示词的总字符预算 |
+| `ai.catalog_max_chars_per_device` | `0` | 单台设备字符上限；`0` 表示不限制 |
+| `ai.catalog_max_props_per_device` | `16` | 每台设备最多包含的属性数 |
+| `ai.catalog_sensors_first` | `false` | 优先保留带单位的只读传感器属性，再放可写属性 |
+| `features.primary_labels` | `false` | 给主实体加上 `unihome_primary` 标签 |
+| `features.fridge_card` | `false` | 把冰箱渲染成带冷藏/冷冻温度和门状态的卡片 |
+| `features.ai_direct_label` | `false` | 允许带 `ai_direct` 标签的设备跳过 AI 风险确认（谨慎使用） |
+| `features.feature_settings_as_config` | `false` | 把“功能设置”组里的实体归为 HA 的 `config` 类别 |
+
+> 这些值是高级调优项，全部可省略；示例中的数值只是演示，不等于推荐值。`ai_direct_label` 会跳过 AI 的风险确认，请只在明确信任的设备上开启。
+
+---
+
 ## English Installation Guide
 
 ### 1. Prerequisites
@@ -131,3 +166,36 @@
 
 * **Upgrade**: Update through HACS / Marketplace (or overwrite `custom_components/unihome/` with the new `unihome.zip`) and restart Home Assistant.
 * **Uninstall**: Remove the UniHome entry under **Settings -> Devices & services**, uninstall from HACS (or remove `custom_components/unihome/`), and restart Home Assistant.
+
+### 5. Advanced YAML options (optional)
+
+A small set of tuning options can be pinned in the top-level `unihome:` block of `configuration.yaml`. The block is read when the integration starts; restart Home Assistant after changing it. Keys you omit keep their stored panel values and built-in defaults. The YAML block overlays the stored options; it never deletes saved accounts, rooms or devices.
+
+```yaml
+unihome:
+  ai:
+    catalog_max_devices: 100
+    catalog_max_chars: 50000
+    catalog_max_chars_per_device: 12000
+    catalog_max_props_per_device: 32
+    catalog_sensors_first: true
+  features:
+    primary_labels: true
+    fridge_card: true
+    ai_direct_label: false
+    feature_settings_as_config: true
+```
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `ai.catalog_max_devices` | `60` | Maximum devices listed in the AI prompt |
+| `ai.catalog_max_chars` | `24000` | Total character budget for the AI prompt |
+| `ai.catalog_max_chars_per_device` | `0` | Per-device character cap; `0` disables it |
+| `ai.catalog_max_props_per_device` | `16` | Maximum properties included per device |
+| `ai.catalog_sensors_first` | `false` | Keep unit-bearing read-only sensors before writable properties |
+| `features.primary_labels` | `false` | Add the `unihome_primary` label to primary entities |
+| `features.fridge_card` | `false` | Render fridges as a card with fridge/freezer temperatures and door state |
+| `features.ai_direct_label` | `false` | Let devices labelled `ai_direct` skip the AI risk confirmation (use with care) |
+| `features.feature_settings_as_config` | `false` | Expose feature-settings entities in HA's `config` category |
+
+> These are advanced tuning knobs; every key is optional. The values above are only an example, not recommended defaults. `ai_direct_label` bypasses the AI risk confirmation, so enable it only for devices you explicitly trust.

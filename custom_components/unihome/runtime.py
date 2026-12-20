@@ -31,7 +31,7 @@ from .core import badge as bdg
 from .core import display as disp
 from .core import filters as flt
 from .core import stack_adapter as sa
-from .const import DOMAIN, LOG_BUFFER, MESH_GATEWAY_MODEL_TOKENS, PANEL_URL_PATH, PUSH_COALESCE_S, fast_copy, hidden_tabs_from_options, merged_options
+from .const import DOMAIN, LOG_BUFFER, MESH_GATEWAY_MODEL_TOKENS, PANEL_URL_PATH, PUSH_COALESCE_S, fast_copy, hidden_tabs_from_options, merged_options, yaml_options
 from .driver_registry import DRIVER_REGISTRY
 from .entity import EntityManager, UniHomeEntity, effective_platform
 from .core.latency_store import async_load_seeds, async_save_seeds
@@ -687,6 +687,7 @@ class UniHomeRuntime:
         self._tasks: set[asyncio.Task] = set()
         self._init_sem = asyncio.Semaphore(4)
         self.applied_options: dict[str, Any] = dict(entry.options)
+        self._yaml_options: dict[str, Any] = yaml_options(hass)
         self.pins: dict[str, str] = {}
         self.pending_pins: dict[str, str] = {}   # stored pins whose path cannot reach yet
         self.latency_history: dict[str, collections.deque[float]] = {}
@@ -1168,7 +1169,11 @@ class UniHomeRuntime:
         if self._opt_merged is None or self._opt_raw is None or raw != self._opt_raw:
             self._opt_src = raw
             self._opt_raw = fast_copy(dict(raw))
-            self._opt_merged = merged_options(self._opt_raw)
+            self._opt_merged = (
+                merged_options(self._opt_raw, self._yaml_options)
+                if self._yaml_options
+                else merged_options(self._opt_raw)
+            )
         return fast_copy(self._opt_merged)
 
     # ``merged_options`` copies defaults; ``option()`` caches one merged view and
@@ -1177,6 +1182,7 @@ class UniHomeRuntime:
     _opt_src: Any = None
     _opt_raw: dict[str, Any] | None = None
     _opt_merged: dict[str, Any] | None = None
+    _yaml_options: dict[str, Any] | None = None
     _stopped: bool = False
     _dirty_state_only: set[str] | None = None
     _started_at: float = 0.0
@@ -1242,7 +1248,11 @@ class UniHomeRuntime:
         if rebuild:
             self._opt_src = raw
             self._opt_raw = fast_copy(dict(raw))
-            self._opt_merged = merged_options(self._opt_raw)
+            self._opt_merged = (
+                merged_options(self._opt_raw, self._yaml_options)
+                if self._yaml_options
+                else merged_options(self._opt_raw)
+            )
         v = self._opt_merged.get(key, default)
         return fast_copy(v)
 
@@ -6906,6 +6916,7 @@ class UniHomeRuntime:
             "uptime_s": round(time.time() - self.started),
             "excluded": len(self.excluded),
             "hidden_tabs": hidden_tabs_from_options(dict(self.entry.options)),
+            "features": self.option("features"),
             "migrate_in_advanced": self._migrate_in_advanced(),
             "ble_self_heal_history": (
                 self._mesh_self_healer.history_list()

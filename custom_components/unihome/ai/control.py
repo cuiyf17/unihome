@@ -18,6 +18,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
@@ -26,7 +27,7 @@ from unihome.core import bus as topics
 from unihome.core.types import PropKey, PropValue
 
 from .._util import now_local, update_entry_options
-from ..const import DEFAULT_OPTIONS, DOMAIN, fast_copy
+from ..const import DEFAULT_OPTIONS, DOMAIN, fast_copy, feature_enabled
 
 if TYPE_CHECKING:
     from unihome.ai.catalog import Catalog
@@ -86,6 +87,24 @@ def ai_options(options: Mapping[str, Any] | None) -> dict[str, Any]:
     return fast_copy(DEFAULT_OPTIONS["ai"])
 
 
+def _options_source(rt: Any) -> Mapping[str, Any]:
+    """Options mapping for *rt* (including YAML overrides when a real runtime is present)."""
+    opts = getattr(rt, "options", None)
+    if isinstance(opts, Mapping):
+        return opts
+    entry = getattr(rt, "entry", None)
+    raw = getattr(entry, "options", None)
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def _int_setting(cfg: Mapping[str, Any], key: str, default: int, minimum: int) -> int:
+    try:
+        value = int(cfg.get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
 class AiManager:
     __slots__ = (
         "__dict__",
@@ -128,7 +147,7 @@ class AiManager:
         self.hass = hass
         self.rt = rt
         self.hub = rt.hub
-        self.cfg: dict[str, Any] = ai_options(rt.entry.options)
+        self.cfg: dict[str, Any] = ai_options(_options_source(rt))
         self._allowed: tuple[str, ...] = ()
         self._allowed_set: frozenset[str] = frozenset()
         self._sync_allowed()
@@ -165,6 +184,10 @@ class AiManager:
         vals = tuple(d for d in a if isinstance(d, str)) if isinstance(a, list) else ()
         self._allowed = vals
         self._allowed_set = frozenset(vals)
+
+    def _ai_direct_risk_bypass(self, did: str) -> bool:
+        """Whether the per-device ai_direct label may skip the risk gate."""
+        return feature_enabled(self.rt, "ai_direct_label") and _ai_direct_on(self.hass, did)
 
     @property
     def executor(self) -> Executor:
@@ -293,7 +316,7 @@ class AiManager:
 
     def apply_options(self) -> None:
         """Re-read the AI settings and stored rules (called on every options change)."""
-        self.cfg = ai_options(self.rt.entry.options)
+        self.cfg = ai_options(_options_source(self.rt))
         self._sync_allowed()
         self._cat = None
         self._cat_dirty = True
@@ -423,13 +446,29 @@ class AiManager:
         return list(self._allowed)
 
     def catalog(self) -> Catalog:
-        from unihome.ai.catalog import Catalog, build_catalog, device_from_spec
+        from unihome.ai.catalog import (
+            MAX_CHARS,
+            MAX_CHARS_PER_DEVICE,
+            MAX_DEVICES,
+            MAX_PROPS_PER_DEVICE,
+            Catalog,
+            build_catalog,
+            device_from_spec,
+        )
 
         if not self.enabled:
             return Catalog()
         now = time.monotonic()
         if self._cat is not None and not self._cat_dirty and now - self._cat_at < CATALOG_TTL_S:
             return self._cat
+        cfg = self.cfg
+        max_devices = _int_setting(cfg, "catalog_max_devices", MAX_DEVICES, 1)
+        max_chars = _int_setting(cfg, "catalog_max_chars", MAX_CHARS, 1)
+        max_chars_per_device = _int_setting(
+            cfg, "catalog_max_chars_per_device", MAX_CHARS_PER_DEVICE, 0
+        )
+        max_props = _int_setting(cfg, "catalog_max_props_per_device", MAX_PROPS_PER_DEVICE, 1)
+        sensors_first = bool(cfg.get("catalog_sensors_first", False))
         devices = []
         if self._allowed:
             dev_reg, area_reg = self.rt._reg_lookups()
@@ -451,10 +490,24 @@ class AiManager:
                 if info is None or spec is None:
                     continue
                 name, room = name_and_room(did, info, _dev_reg=dev_reg, _area_reg=area_reg)
-                devices.append(
-                    device_from_spec(did, name, spec, room=room or "", state=state_fn(did))
+                ai_dev = device_from_spec(
+                    did,
+                    name,
+                    spec,
+                    room=room or "",
+                    state=state_fn(did),
+                    max_props=max_props,
+                    sensors_first=sensors_first,
                 )
-        self._cat = build_catalog(devices)
+                if ai_dev.risk is not None and self._ai_direct_risk_bypass(did):
+                    ai_dev = replace(ai_dev, risk=None)
+                devices.append(ai_dev)
+        self._cat = build_catalog(
+            devices,
+            max_devices=max_devices,
+            max_chars=max_chars,
+            max_chars_per_device=max_chars_per_device,
+        )
         self._cat_at = now
         self._cat_dirty = False
         if self._unsub is None:
@@ -924,6 +977,8 @@ class AiManager:
                         display_name,
                     )
                     cache[did] = (spec, display_name, risk)
+            if risk is not None and self._ai_direct_risk_bypass(did):
+                risk = None
             out.append({
                 "did": did,
                 "name": display_name,
@@ -932,6 +987,33 @@ class AiManager:
                 "has_spec": spec is not None,
             })
         return out
+
+
+AI_DIRECT_LABEL = "ai_direct"
+
+
+def _ai_direct_on(hass: Any, did: str) -> bool:
+    """Whether a device carries the opt-in ``ai_direct`` label."""
+    if hass is None:
+        return False
+    try:
+        from homeassistant.helpers import device_registry as dr
+
+        raw = str(did).strip()
+        registry = dr.async_get(hass)
+        device = None
+        for key in {
+            raw,
+            raw.lower(),
+            "".join(ch if ch.isalnum() else "_" for ch in raw.lower()).strip("_"),
+        }:
+            device = registry.async_get_device(identifiers={(DOMAIN, key)})
+            if device is not None:
+                break
+    except Exception:
+        _LOG.debug("cannot check %s label for %s", AI_DIRECT_LABEL, did, exc_info=True)
+        return False
+    return device is not None and AI_DIRECT_LABEL in (device.labels or ())
 
 
 def attach(hass: HomeAssistant, rt: Any) -> AiManager:

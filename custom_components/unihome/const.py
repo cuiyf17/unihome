@@ -1,6 +1,7 @@
 """Constants for the UniHome Home Assistant integration."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ._bootstrap import ensure_core_importable
@@ -14,6 +15,17 @@ except ImportError:
     CLOUD_REGIONS = ("cn", "de", "sg", "us", "ru", "i2")
 
 DOMAIN = "unihome"
+
+# Opt-in behaviours that can be enabled from ``configuration.yaml`` under the
+# ``unihome.features`` key. All default to off so the stock integration keeps
+# its existing behaviour unless the user asks for a change.
+DEFAULT_FEATURES: dict[str, bool] = {
+    "primary_labels": False,           # tag primary entities with the unihome_primary label
+    "fridge_card": False,              # render fridges as a card with their temperatures
+    "ai_direct_label": False,          # allow AI to skip its risk gate for devices labelled ai_direct
+    "feature_settings_as_config": False,  # expose feature-settings entities as entity_category=config
+}
+YAML_OPTIONS_KEY = "yaml_options"
 
 CONF_MODE = "mode"
 MODE_CLOUD = "cloud"
@@ -230,8 +242,14 @@ DEFAULT_OPTIONS: dict[str, Any] = {
         "actions_enabled": True,                # the one switch that stops every AI action
         "steward": False,                       # "AI 管家" mode
         "steward_interval_s": 900,
+        "catalog_max_devices": 60,              # prompt budget: listed devices
+        "catalog_max_chars": 24000,             # prompt budget: total characters
+        "catalog_max_chars_per_device": 0,      # 0 = no per-device cap
+        "catalog_max_props_per_device": 16,     # properties included per device
+        "catalog_sensors_first": False,         # keep unit-bearing sensors before writable props
     },
     "ai_rules": [],                             # approved/pending local rules, see ai/rules.py
+    "features": dict(DEFAULT_FEATURES),          # opt-in advanced features (also settable in YAML)
     "panel": {"hidden_tabs": []},               # optional top nav tabs hidden in UI
     "system_optimizer": {
         "auto_trim_enabled": True,
@@ -270,13 +288,7 @@ def fast_copy(v: Any) -> Any:
     return v
 
 
-def merged_options(options: dict[str, Any] | None) -> dict[str, Any]:
-    """Defaults deep-merged with stored options (one level for dict settings)."""
-    out = fast_copy(DEFAULT_OPTIONS)
-    options = dict(options or {})
-    legacy = options.pop("bindkeys", None)       # alias of ble_bindkeys
-    if isinstance(legacy, dict) and not options.get("ble_bindkeys"):
-        options["ble_bindkeys"] = legacy
+def _merge_options(out: dict[str, Any], options: Mapping[str, Any]) -> None:
     for k, v in options.items():
         if isinstance(out.get(k), dict) and isinstance(v, dict):
             if k == "transports":
@@ -287,7 +299,112 @@ def merged_options(options: dict[str, Any] | None) -> dict[str, Any]:
                 out[k].update(fast_copy(v))
         else:
             out[k] = fast_copy(v)
+
+
+def merged_options(
+    options: dict[str, Any] | None,
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Defaults deep-merged with stored options and optional YAML *overrides*."""
+    out = fast_copy(DEFAULT_OPTIONS)
+    options = dict(options or {})
+    legacy = options.pop("bindkeys", None)       # alias of ble_bindkeys
+    if isinstance(legacy, dict) and not options.get("ble_bindkeys"):
+        options["ble_bindkeys"] = legacy
+    _merge_options(out, options)
+    if overrides:
+        _merge_options(out, overrides)
     return out
+
+
+# Advanced options accepted from ``configuration.yaml``.  These are deliberately
+# a small allowlist: the YAML block is an overlay for tuning, not a second place
+# to store secrets or to overwrite every config-entry option.
+_YAML_AI_LIMITS = {
+    "catalog_max_devices": (1, 10000),
+    "catalog_max_chars": (100, 10_000_000),
+    "catalog_max_chars_per_device": (0, 10_000_000),
+    "catalog_max_props_per_device": (1, 1024),
+}
+
+
+def normalize_yaml_options(raw: Any) -> dict[str, Any]:
+    """Validate the ``unihome:`` YAML block down to the supported advanced keys."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    ai_raw = raw.get("ai")
+    if isinstance(ai_raw, Mapping):
+        ai: dict[str, Any] = {}
+        for key, (lo, hi) in _YAML_AI_LIMITS.items():
+            if key not in ai_raw or isinstance(ai_raw[key], bool):
+                continue
+            try:
+                value = int(ai_raw[key])
+            except (TypeError, ValueError):
+                continue
+            if lo <= value <= hi:
+                ai[key] = value
+        if isinstance(ai_raw.get("catalog_sensors_first"), bool):
+            ai["catalog_sensors_first"] = ai_raw["catalog_sensors_first"]
+        if ai:
+            out["ai"] = ai
+    features_raw = raw.get("features")
+    if isinstance(features_raw, Mapping):
+        features = {
+            key: value
+            for key, value in features_raw.items()
+            if key in DEFAULT_FEATURES and isinstance(value, bool)
+        }
+        if features:
+            out["features"] = features
+    return out
+
+
+def yaml_options(hass: Any) -> dict[str, Any]:
+    """Advanced options pinned in ``configuration.yaml`` for this HA instance."""
+    data = getattr(hass, "data", None)
+    if not isinstance(data, Mapping):
+        return {}
+    raw = data.get(DOMAIN)
+    if not isinstance(raw, Mapping):
+        return {}
+    value = raw.get(YAML_OPTIONS_KEY)
+    return fast_copy(value) if isinstance(value, Mapping) else {}
+
+
+def feature_flags(source: Any) -> dict[str, bool]:
+    """Merged feature flags from a runtime, an options mapping, or an ``options['features']`` mapping."""
+    raw: Any = None
+    if isinstance(source, Mapping):
+        raw = source.get("features")
+    else:
+        opt = getattr(source, "option", None)
+        if callable(opt):
+            try:
+                raw = opt("features")
+            except Exception:
+                raw = None
+        if not isinstance(raw, Mapping):
+            opts = getattr(source, "options", None)
+            if isinstance(opts, Mapping):
+                raw = opts.get("features")
+            else:
+                entry = getattr(source, "entry", None)
+                entry_opts = getattr(entry, "options", None)
+                if isinstance(entry_opts, Mapping):
+                    raw = entry_opts.get("features")
+    out = dict(DEFAULT_FEATURES)
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            if key in out and isinstance(value, bool):
+                out[key] = value
+    return out
+
+
+def feature_enabled(source: Any, name: str) -> bool:
+    """Whether the opt-in feature *name* is enabled for a runtime/options source."""
+    return bool(feature_flags(source).get(name, False))
 
 
 def hidden_tabs_from_options(stored: dict[str, Any] | None) -> list[str]:
