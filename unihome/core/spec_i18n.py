@@ -36,6 +36,35 @@ _SPECIAL: dict[str, tuple[str, ...]] = {
 _ZH_CN_CACHE: tuple[dict[str, str], dict[str, str]] | None = None
 _ZH_HANT_CACHE: tuple[dict[str, str], dict[str, str]] | None = None
 
+# Common light ``mode`` value descriptions, used only when the spec's /i18n
+# document does not carry a value-list translation for the property.
+_ZH_CN_LIGHT_MODES: dict[str, str] = {
+    "none": "自定义",
+    "reading": "阅读",
+    "lighting": "明亮",
+    "leisure": "休闲",
+    "night light": "夜灯",
+    "wake up": "唤醒",
+    "sleep aid": "助眠",
+    "tv": "电视",
+    "hospitality": "会客",
+    "night": "夜灯",
+    "computer": "电脑",
+}
+_ZH_HANT_LIGHT_MODES: dict[str, str] = {
+    "none": "自訂",
+    "reading": "閱讀",
+    "lighting": "明亮",
+    "leisure": "休閒",
+    "night light": "夜燈",
+    "wake up": "喚醒",
+    "sleep aid": "助眠",
+    "tv": "電視",
+    "hospitality": "會客",
+    "night": "夜燈",
+    "computer": "電腦",
+}
+
 
 def _build_zh_cn_tables() -> tuple[dict[str, str], dict[str, str]]:
     services: dict[str, str] = {
@@ -474,14 +503,60 @@ def localize(spec: DeviceSpec, descs: Iterable[Any], tr: Mapping[str, str],
                     else:
                         name = f"{prefix} {el_tr}"
         labels = _value_labels(spec, d, tr) if tr else {}
-        if name == orig_name and not labels:
+        mode_labels = _mode_labels(spec, d, tr, lang)
+        if name == orig_name and not labels and not mode_labels:
             out.append(d)
             continue
         nd = copy.copy(d)
         nd.name = name
-        if labels:
-            nd.options = {**(getattr(d, "options", None) or {}), "value_labels": labels}
+        if labels or mode_labels:
+            opts = {**(getattr(d, "options", None) or {})}
+            if labels:
+                opts["value_labels"] = labels
+            if mode_labels:
+                role_labels = opts.get("role_value_labels")
+                merged = dict(role_labels) if isinstance(role_labels, Mapping) else {}
+                merged["mode"] = mode_labels
+                opts["role_value_labels"] = merged
+            nd.options = opts
         out.append(nd)
+    return out
+
+
+def _light_mode_fallback(lang: str) -> Mapping[str, str]:
+    keys = site_keys(lang)
+    if not keys:
+        return {}
+    if keys[0] in ("zh_hk", "zh_tw"):
+        return _ZH_HANT_LIGHT_MODES
+    if keys[0] == "zh_cn" or keys[0].startswith("zh"):
+        return _ZH_CN_LIGHT_MODES
+    return {}
+
+
+def _mode_labels(
+    spec: DeviceSpec, d: Any, tr: Mapping[str, str], lang: str
+) -> dict[Any, str]:
+    """Translations for a light's ``mode`` value list (also without cloud i18n)."""
+    ref = (getattr(d, "props", None) or {}).get("mode")
+    if ref is None:
+        return {}
+    p = spec.prop(int(ref.siid), int(ref.piid))
+    if p is None or not p.value_list:
+        return {}
+    svc = spec.service(int(ref.siid))
+    if svc is None or "light" not in str(getattr(svc, "name", "") or "").lower():
+        return {}
+    if str(getattr(p, "name", "") or "").strip().lower() != "mode":
+        return {}
+    fallback = _light_mode_fallback(lang)
+    out: dict[Any, str] = {}
+    for idx, item in enumerate(p.value_list):
+        label = tr.get(f"v:{p.siid}:{p.piid}:{idx}") if tr else None
+        if not label and fallback:
+            label = fallback.get(str(getattr(item, "description", "") or "").strip().lower())
+        if label:
+            out[item.value] = label
     return out
 
 

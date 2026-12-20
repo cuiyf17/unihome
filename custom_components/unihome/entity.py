@@ -944,6 +944,13 @@ class UniHomeEntity(Entity):
         lst = self.vlist(role)
         if not lst:
             return []
+        overrides = self.desc_opts.get("role_value_labels")
+        if isinstance(overrides, Mapping):
+            role_labels = overrides.get(role)
+            if isinstance(role_labels, Mapping):
+                return _disambiguate_labels(
+                    [(v, str(role_labels.get(v, d))) for v, d in lst]
+                )
         return _disambiguate_labels([(v, str(d)) for v, d in lst])
 
     def label_of(self, role: str, value: Any) -> str | None:
