@@ -15,7 +15,10 @@ def parse_time(v: Any, fmt: str | None) -> dt.time | None:
         return None
     try:
         if fmt == "minutes":
-            n = int(v) % 1440
+            n = int(v)
+            if not 0 <= n <= 1439:
+                # 1440 分钟以上的值不是「当天时刻」，宁可不显示也不要悄悄取模成 00:00
+                return None
             return dt.time(n // 60, n % 60)
         parts = str(v).strip().split(":")
         return dt.time(int(parts[0]) % 24, int(parts[1]) if len(parts) > 1 else 0,

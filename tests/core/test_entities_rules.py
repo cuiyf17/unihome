@@ -104,12 +104,16 @@ def test_text_and_time_entities():
         prop(2, "start-time", "string", ("read", "write")),
         prop(3, "end-time", "uint16", ("read", "write"), "minutes", (0, 1439, 1)),
         prop(4, "status-text", "string", ("read",)),
+        prop(5, "keep-warm-time", "uint16", ("read", "write"), "minutes", (60, 1440, 1)),
     ]))
     ents = keyed(build_entities(s))
     assert ents["text_2_1"].platform is Platform.TEXT
     assert ents["time_2_2"].options["time_format"] == "hhmm"
     assert ents["time_2_3"].options["time_format"] == "minutes"
     assert ents["sensor_2_4"].platform is Platform.SENSOR
+    # 1440 minutes is a duration (the kettle's 24 h keep-warm cap), not 00:00
+    assert ents["number_2_5"].platform is Platform.NUMBER
+    assert "time_format" not in ents["number_2_5"].options
 
 
 def test_notify_for_string_input_actions_only():
