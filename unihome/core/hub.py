@@ -68,6 +68,10 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 
 _UNRANKED = 1000
+_LAN_VERIFY_TIMEOUT_S = 5.0
+_LAN_CENTRAL_WAKE_TIMEOUT_S = 3.0
+_LAN_WAKE_COOLDOWN_S = 120.0
+_LAN_VERIFY_REPROBE_DELAY_S = 0.25
 
 # Virtual siid=90 MiBeacon readings (xiaomihub / BLE_LOCAL) -> candidate MIoT spec prop names.
 _VIRTUAL_SENSOR_SIID = 90
@@ -381,6 +385,8 @@ class Hub:
         self._origin_tokens: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
         self._known_origin_tokens: set[int] = set()
         self._next_origin_token: int = 0
+        self._lan_verify_tasks: dict[str, asyncio.Task[None]] = {}
+        self._lan_verify_last_ts: dict[str, float] = {}
 
     @property
     def _state(self) -> MutableMapping[PropKey, PropValue]:
@@ -406,6 +412,11 @@ class Hub:
             if not t.done():
                 t.cancel()
         self._spec_tasks.clear()
+        for t in list(self._lan_verify_tasks.values()):
+            if not t.done():
+                t.cancel()
+        self._lan_verify_tasks.clear()
+        self._lan_verify_last_ts.clear()
 
     def forget_device(self, did: str, *, keep_device: bool = False) -> None:
         """Prune cached state, push timestamps, write timestamps, and specs for *did*."""
@@ -416,6 +427,10 @@ class Hub:
         self._recovery_dirty.pop(did, None)
         self.spec_errors.pop(did, None)
         self._dev_specs.pop(did, None)
+        vt = self._lan_verify_tasks.pop(did, None)
+        if vt is not None and not vt.done():
+            vt.cancel()
+        self._lan_verify_last_ts.pop(did, None)
         t = self._spec_tasks.pop(did, None)
         if t is not None and not t.done():
             t.cancel()
@@ -628,6 +643,176 @@ class Hub:
                 self._avail_origins[oid] = origin
         return (source, oid)
 
+    def _pick_liveness_key(self, did: str) -> PropKey:
+        dmap = self._did_values.get(did)
+        if dmap:
+            pv_21 = dmap.get((2, 1))
+            if pv_21 is not None and pv_21.code == 0:
+                return PropKey(did, 2, 1)
+            ok_keys = [(siid, piid) for (siid, piid), pv in dmap.items() if pv.code == 0]
+            if ok_keys:
+                for siid, piid in ok_keys:
+                    if siid == 2:
+                        return PropKey(did, siid, piid)
+                siid, piid = ok_keys[0]
+                return PropKey(did, siid, piid)
+        spec = self._dev_specs.get(did)
+        if spec is not None:
+            p21 = spec.prop(2, 1)
+            if p21 is not None and getattr(p21, "readable", False):
+                return PropKey(did, 2, 1)
+            fallback_key: PropKey | None = None
+            services = getattr(spec, "services", None) or {}
+            for svc in services.values():
+                svc_siid = int(getattr(svc, "siid", 0) or 0)
+                props = getattr(svc, "properties", None) or {}
+                for p in props.values():
+                    if not getattr(p, "readable", False):
+                        continue
+                    pk = PropKey(did, int(getattr(p, "siid", svc_siid)), int(getattr(p, "piid", 0)))
+                    if pk.siid == 2:
+                        return pk
+                    if fallback_key is None:
+                        fallback_key = pk
+            if fallback_key is not None:
+                return fallback_key
+        return PropKey(did, 2, 1)
+
+    def _lan_verify_candidates(self, did: str) -> tuple[list[Any], list[Any]]:
+        cloud_trs: list[Any] = []
+        central_trs: list[Any] = []
+        for t in getattr(self.router, "transports", ()) or ():
+            if getattr(t, "_stopping", False) or getattr(t, "_stopped", False):
+                continue
+            kind = getattr(t, "kind", None)
+            can_reach = getattr(t, "can_reach", None)
+            if not callable(can_reach):
+                continue
+            if (
+                kind is TransportKind.CLOUD_HTTP
+                and getattr(getattr(t, "health", None), "connected", False)
+                and callable(getattr(t, "probe_device_live", None))
+                and can_reach(did)
+            ):
+                cloud_trs.append(t)
+            elif (
+                kind is TransportKind.CENTRAL_MIPS
+                and getattr(t, "connected", getattr(getattr(t, "health", None), "connected", False))
+                and can_reach(did)
+            ):
+                central_trs.append(t)
+        return cloud_trs, central_trs
+
+    def _sole_miio_lan_offline_origin(
+        self, did: str, false_entries: list[tuple[Any, Any]]
+    ) -> Any | None:
+        if not false_entries:
+            return None
+        for k, _orig in false_entries:
+            is_miio = k is TransportKind.MIIO_LAN or (
+                isinstance(k, tuple) and k[0] is TransportKind.MIIO_LAN
+            )
+            if not is_miio:
+                return None
+        cloud_trs, central_trs = self._lan_verify_candidates(did)
+        if not cloud_trs and not central_trs:
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        return false_entries[0][1]
+
+    def _schedule_lan_offline_verify(
+        self, did: str, miio_origin: Any, *, wake_only: bool = False
+    ) -> bool:
+        cur = self._lan_verify_tasks.get(did)
+        if cur is not None and not cur.done():
+            return True
+        now = time.monotonic()
+        if wake_only and (now - self._lan_verify_last_ts.get(did, 0.0)) < _LAN_WAKE_COOLDOWN_S:
+            return False
+        if len(self._lan_verify_last_ts) >= 4096 and did not in self._lan_verify_last_ts:
+            self._lan_verify_last_ts.clear()
+        self._lan_verify_last_ts[did] = now
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        task = loop.create_task(
+            self._verify_lan_offline(did, miio_origin=miio_origin, wake_only=wake_only)
+        )
+        self._lan_verify_tasks[did] = task
+
+        def _cleanup(done: asyncio.Task[None]) -> None:
+            if self._lan_verify_tasks.get(did) is done:
+                self._lan_verify_tasks.pop(did, None)
+
+        task.add_done_callback(_cleanup)
+        return True
+
+    def _finalize_lan_offline(self, did: str, miio_origin: Any) -> None:
+        rec = self._devices.get(did)
+        if rec is None or rec.info.online is False:
+            return
+        key = self._origin_key(TransportKind.MIIO_LAN, miio_origin)
+        if rec.availability.get(key) is not False:
+            return
+        changed = self._set_avail(
+            rec,
+            TransportKind.MIIO_LAN,
+            False,
+            origin=miio_origin,
+            _bypass_lan_verify=True,
+        )
+        if changed and rec.info.online is False:
+            if self._device_listeners:
+                self._emit_device(rec.info, False)
+            self.bus.publish(
+                topics.AVAILABILITY,
+                topics.AvailEvent(did, False, TransportKind.MIIO_LAN, origin=miio_origin),
+            )
+
+    async def _verify_lan_offline(
+        self, did: str, *, miio_origin: Any, wake_only: bool = False
+    ) -> None:
+        key = self._pick_liveness_key(did)
+        cloud_trs, central_trs = self._lan_verify_candidates(did)
+        for ct in cloud_trs:
+            verdict: bool | None = None
+            with contextlib.suppress(TimeoutError, Exception):
+                verdict = await asyncio.wait_for(
+                    ct.probe_device_live(did, key),
+                    timeout=_LAN_VERIFY_TIMEOUT_S,
+                )
+            if verdict is True:
+                reprobe = getattr(miio_origin, "probe_device_now", None)
+                if callable(reprobe):
+                    await asyncio.sleep(_LAN_VERIFY_REPROBE_DELAY_S)
+                    with contextlib.suppress(Exception):
+                        await reprobe(did, timeout=1.5)
+                return
+            if verdict is False:
+                if not wake_only:
+                    self._finalize_lan_offline(did, miio_origin)
+                return
+        for cm in central_trs:
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(
+                    cm.get_props([key]),
+                    timeout=_LAN_CENTRAL_WAKE_TIMEOUT_S,
+                )
+            reprobe = getattr(miio_origin, "probe_device_now", None)
+            if callable(reprobe):
+                await asyncio.sleep(_LAN_VERIFY_REPROBE_DELAY_S)
+                reprobed = False
+                with contextlib.suppress(Exception):
+                    reprobed = bool(await reprobe(did, timeout=1.5))
+                if reprobed:
+                    return
+        if not wake_only:
+            self._finalize_lan_offline(did, miio_origin)
+
     def _set_avail(
         self,
         rec: DeviceRecord,
@@ -635,10 +820,12 @@ class Hub:
         online: bool,
         *,
         origin: Any = None,
+        _bypass_lan_verify: bool = False,
     ) -> bool:
         key: Any = self._origin_key(source, origin)
         online = bool(online)
         avail = rec.availability
+        prev_val = avail.get(key)
         cleared = avail.pop(None, None) is not None if source is not None else False
         if self._known_origin_tokens:
             stale = [
@@ -663,6 +850,7 @@ class Hub:
             has_confirmed = False
             has_unconfirmed_true = False
             has_active_false = False
+            false_entries: list[tuple[Any, Any]] = []
             unconfirmed_mesh: list[Any] = []
             for k, v in avail.items():
                 if v is True:
@@ -680,14 +868,40 @@ class Hub:
                     orig_all = self._all_origins.get(k[1]) if isinstance(k, tuple) else None
                     if _offline_vote_is_authoritative(orig_all, rec.info.did):
                         has_active_false = True
+                        false_entries.append((k, orig_all))
             if has_confirmed:
                 merged = True
+                if (
+                    source is TransportKind.MIIO_LAN
+                    and online is False
+                    and prev_val is not False
+                ):
+                    cloud_trs, central_trs = self._lan_verify_candidates(rec.info.did)
+                    if cloud_trs or central_trs:
+                        with contextlib.suppress(RuntimeError):
+                            self._schedule_lan_offline_verify(
+                                rec.info.did, origin, wake_only=True
+                            )
             elif has_active_false:
-                merged = False
-                for orig in unconfirmed_mesh:
-                    mark = getattr(orig, "mark_device_unreachable", None)
-                    if callable(mark):
-                        mark(rec.info.did, emit=False)
+                deferred = False
+                if (
+                    not _bypass_lan_verify
+                    and has_unconfirmed_true
+                    and rec.info.online is not False
+                ):
+                    miio_orig = self._sole_miio_lan_offline_origin(rec.info.did, false_entries)
+                    if miio_orig is not None and self._schedule_lan_offline_verify(
+                        rec.info.did, miio_orig, wake_only=False
+                    ):
+                        deferred = True
+                if deferred:
+                    merged = True
+                else:
+                    merged = False
+                    for orig in unconfirmed_mesh:
+                        mark = getattr(orig, "mark_device_unreachable", None)
+                        if callable(mark):
+                            mark(rec.info.did, emit=False)
             elif has_unconfirmed_true:
                 merged = True
             else:

@@ -448,6 +448,8 @@ class CloudApi(abc.ABC):
         keys: Iterable[PropKey],
         source: TransportKind,
         datasource: int = 1,
+        *,
+        allow_cache_fallback: bool = True,
     ) -> list[PropValue]:
         if not isinstance(keys, (list, tuple)):
             keys = list(keys)
@@ -481,7 +483,11 @@ class CloudApi(abc.ABC):
                 raise
             except DeviceOffline as e:
                 # the cloud reached us and says the device is offline: a per-prop answer
-                sleepy_chunk = [k for k in chunk if self._is_sleepy_did(k.did)] if datasource != 2 else []
+                sleepy_chunk = (
+                    [k for k in chunk if self._is_sleepy_did(k.did)]
+                    if (datasource != 2 and allow_cache_fallback)
+                    else []
+                )
                 offline_code = e.code or CODE_NO_RESULT
                 for k in chunk:
                     if not sleepy_chunk or not self._is_sleepy_did(k.did):
@@ -510,7 +516,7 @@ class CloudApi(abc.ABC):
             chunk_by_key = self._parse_prop_rows(res)
             retry_keys = (
                 []
-                if datasource == 2
+                if (datasource == 2 or not allow_cache_fallback)
                 else (
                     list(chunk)
                     if not chunk_by_key

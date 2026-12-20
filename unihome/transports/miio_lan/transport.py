@@ -1466,6 +1466,26 @@ class MiioLanTransport(Transport):
             if not self.subscribe or dev.rtt_ms_ewma is None:
                 self._rtt(elapsed, dev)
 
+    async def probe_device_now(self, did: str, *, timeout: float = 1.5, attempts: int = 2) -> bool:
+        """Send bounded direct UDP wake probes to *did* without mutating failure counters."""
+        if self._udp is None or did in self._excluded:
+            return False
+        dev = self._devs.get(did)
+        if dev is None:
+            return False
+        tries = max(1, int(attempts))
+        per_try = max(0.2, float(timeout) / tries)
+        for i in range(tries):
+            if i > 0:
+                await asyncio.sleep(0.25)
+            rtt_s = await self._wait_probe_wake(dev, per_try)
+            if rtt_s is not None:
+                if rtt_s >= 0.0:
+                    self._rtt(rtt_s, dev)
+                self._mark(dev, True, now=time.monotonic())
+                return True
+        return False
+
     async def ping(self, did: str | None = None) -> float:
         """Cheap 32-byte UDP probe; follows up once past DTIM sleep threshold and returns RTT in ms."""
         if self._udp is None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable
@@ -274,6 +275,77 @@ class CloudHttpTransport(Transport):
     def is_device_confirmed_online(self, did: str) -> bool:
         ts = self._confirmed_online_dids.get(did)
         return ts is not None and (self._clock() - ts) < _CONFIRMED_ONLINE_TTL_S
+
+    async def probe_device_live(self, did: str, key: PropKey) -> bool | None:
+        """Issue a strict live ``datasource=1`` probe for *did* with no cache fallback."""
+        if self._stopping or not self.health.connected or did in self._excluded:
+            return None
+        dev = self._devices.get(did)
+        if dev is None:
+            return None
+        if not self._models_registered and self._devices:
+            reg = getattr(self.api, "register_device_models", None)
+            if callable(reg):
+                reg(self._devices.values())
+            self._models_registered = True
+        try:
+            prop_get = getattr(self.api, "prop_get", None)
+        except AttributeError:
+            return None
+        if not callable(prop_get):
+            return None
+        use_strict_kw = False
+        try:
+            params = inspect.signature(prop_get).parameters
+            use_strict_kw = "allow_cache_fallback" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            use_strict_kw = False
+
+        def _invoke() -> Awaitable[list[PropValue]]:
+            if use_strict_kw:
+                return prop_get([key], self.kind, datasource=1, allow_cache_fallback=False)
+            return prop_get([key], self.kind)
+
+        try:
+            res = await self._timed(_invoke, f"live probe {did}")
+        except DeviceOffline:
+            self._confirmed_online_dids.pop(did, None)
+            if dev.online is not False:
+                dev.online = False
+                self.bus.publish(
+                    topics.AVAILABILITY,
+                    topics.AvailEvent(did, False, self.kind, origin=self),
+                )
+            return False
+        except (TransportError, AttributeError, TimeoutError, OSError):
+            return None
+        codes = [
+            int(getattr(pv, "code", 0) or 0)
+            for pv in (res or ())
+            if pv.key.did == did
+        ]
+        if any(c == 0 for c in codes):
+            was_confirmed = self.is_device_confirmed_online(did)
+            self._confirmed_online_dids[did] = self._clock()
+            if dev.online is False or not was_confirmed:
+                dev.online = True
+                self.bus.publish(
+                    topics.AVAILABILITY,
+                    topics.AvailEvent(did, True, self.kind, origin=self),
+                )
+            return True
+        if codes and all(c in DEVICE_OFFLINE_CODES for c in codes):
+            self._confirmed_online_dids.pop(did, None)
+            if dev.online is not False:
+                dev.online = False
+                self.bus.publish(
+                    topics.AVAILABILITY,
+                    topics.AvailEvent(did, False, self.kind, origin=self),
+                )
+            return False
+        return None
 
     def can_reach(self, did: str) -> bool:
         return did not in self._excluded and did in self._devices
