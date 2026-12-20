@@ -323,3 +323,230 @@ async def test_seen_uplink_dedup_throttled_pruning_and_bounded_cap(
     finally:
         await t.stop()
         fake.close()
+
+
+@pytest.mark.asyncio
+async def test_keepalive_subnet_wake_rescues_arp_expired_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unicast misses on attempts 0-1 trigger a directed /24 broadcast probe on attempt 2 and avoid offline."""
+    monkeypatch.setattr(PU, "FAST_PING", 0.05)
+    monkeypatch.setattr(PU, "FAST_PINGS", 3)
+
+    bus = EventBus()
+    avail: list[tuple[str, bool, TransportKind]] = []
+    bus.subscribe(AVAILABILITY, avail.append)
+    dev_info = DeviceInfo(did="830287674", model="xiaomi.light.lamp34", ip="192.168.1.34", token=FAKE_TOKEN)
+    t = MiioLanTransport(bus, [dev_info], bind_host="127.0.0.1", subscribe=True)
+    await t.start()
+    try:
+        dev = t._devs["830287674"]
+        if dev.ka_task is not None:
+            dev.ka_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dev.ka_task
+            dev.ka_task = None
+        dev.last_seen = time.monotonic() - 10.0
+        dev.online = True
+
+        sent: list[tuple[bytes, tuple[str, int]]] = []
+
+        def fake_send(pkt: bytes, addr: tuple[str, int]) -> None:
+            sent.append((pkt, addr))
+            if addr == ("192.168.1.255", PORT):
+                assert pkt == t._probe
+                reply = PU.build_probe_reply(
+                    830287674, 100, PU.SubStatus(update_ts=12345, state=0, wildcard=True)
+                )
+                asyncio.get_running_loop().call_soon(t._on_datagram, reply, dev.addr)
+
+        async def stop_sleep(delay: float) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(t, "_send", fake_send)
+        monkeypatch.setattr(tr_mod.asyncio, "sleep", stop_sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await t._keepalive(dev)
+
+        assert dev.online is True
+        assert all(ev[1] is True for ev in avail)
+        assert [addr for _, addr in sent] == [
+            ("192.168.1.34", PORT),
+            ("192.168.1.34", PORT),
+            ("192.168.1.255", PORT),
+            ("192.168.1.34", PORT),
+        ]
+    finally:
+        await t.stop()
+
+
+@pytest.mark.asyncio
+async def test_keepalive_genuine_offline_still_emits_after_subnet_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When both unicast and broadcast probes are ignored, the device transitions offline."""
+    monkeypatch.setattr(PU, "FAST_PING", 0.02)
+    monkeypatch.setattr(PU, "FAST_PINGS", 3)
+
+    bus = EventBus()
+    avail: list[tuple[str, bool, TransportKind]] = []
+    bus.subscribe(AVAILABILITY, avail.append)
+    dev_info = DeviceInfo(did="845917354", model="jdjz.light.grf2", ip="192.168.1.176", token=FAKE_TOKEN)
+    t = MiioLanTransport(bus, [dev_info], bind_host="127.0.0.1", subscribe=True)
+    await t.start()
+    try:
+        dev = t._devs["845917354"]
+        if dev.ka_task is not None:
+            dev.ka_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dev.ka_task
+            dev.ka_task = None
+        dev.last_seen = time.monotonic() - 10.0
+        dev.online = True
+
+        sent: list[tuple[bytes, tuple[str, int]]] = []
+        monkeypatch.setattr(t, "_send", lambda pkt, addr: sent.append((pkt, addr)))
+
+        async def stop_sleep(delay: float) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(tr_mod.asyncio, "sleep", stop_sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await t._keepalive(dev)
+
+        assert dev.online is False
+        assert ("845917354", False, TransportKind.MIIO_LAN) in avail
+        assert any(addr == ("192.168.1.255", PORT) for _, addr in sent)
+    finally:
+        await t.stop()
+
+
+@pytest.mark.asyncio
+async def test_subnet_wake_cooldown_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two devices on the same /24 share cooldown; loopback and never-seen devices never broadcast."""
+    now_box = [1000.0]
+    monkeypatch.setattr(tr_mod.time, "monotonic", lambda: now_box[0])
+
+    bus = EventBus()
+    devs = [
+        DeviceInfo(did="101", model="m1", ip="192.168.1.34", token=FAKE_TOKEN),
+        DeviceInfo(did="102", model="m2", ip="192.168.1.176", token=FAKE_TOKEN),
+        DeviceInfo(did="103", model="m3", ip="127.0.0.1", token=FAKE_TOKEN),
+    ]
+    t = MiioLanTransport(bus, devs, bind_host="127.0.0.1", subscribe=False)
+    await t.start()
+    try:
+        sent: list[tuple[bytes, tuple[str, int]]] = []
+        monkeypatch.setattr(t, "_send", lambda pkt, addr: sent.append((pkt, addr)))
+
+        d1, d2, d_loop = t._devs["101"], t._devs["102"], t._devs["103"]
+        # Never-seen private IP -> blocked
+        assert t._maybe_send_subnet_wake(d1) is False
+        # Loopback -> blocked even when previously seen
+        d_loop.last_seen = 999.0
+        assert t._maybe_send_subnet_wake(d_loop) is False
+        assert sent == []
+
+        # First private-IP device fires; second on same /24 is throttled for 4s
+        d1.last_seen = 999.0
+        d2.last_seen = 999.0
+        assert t._maybe_send_subnet_wake(d1) is True
+        assert t._maybe_send_subnet_wake(d2) is False
+        assert len(sent) == 1
+        assert sent[0] == (t._probe, ("192.168.1.255", PORT))
+
+        now_box[0] += 4.1
+        assert t._maybe_send_subnet_wake(d2) is True
+        assert len(sent) == 2
+
+        # Offline recovery cooldown (60s) is independent of _rediscover_step
+        t._rediscover_step = 5
+        assert t._maybe_send_subnet_wake(d1, offline_recovery=True) is False
+        now_box[0] += 59.0
+        assert t._maybe_send_subnet_wake(d1, offline_recovery=True) is False
+        now_box[0] += 2.0
+        assert t._maybe_send_subnet_wake(d1, offline_recovery=True) is True
+        assert len(sent) == 3
+    finally:
+        await t.stop()
+
+
+@pytest.mark.asyncio
+async def test_on_datagram_immediately_recovers_offline_device() -> None:
+    bus = EventBus()
+    avail: list[tuple[str, bool, TransportKind]] = []
+    bus.subscribe(AVAILABILITY, avail.append)
+    dev_info = DeviceInfo(did="830287674", model="xiaomi.light.lamp34", ip="192.168.1.34", token=FAKE_TOKEN)
+    t = MiioLanTransport(bus, [dev_info], bind_host="127.0.0.1", subscribe=False)
+    await t.start()
+    try:
+        dev = t._devs["830287674"]
+        dev.last_seen = 100.0
+        dev.online = False
+        dev.fails = t.offline_after
+
+        t._on_datagram(build_hello_reply(830287674, 42), ("192.168.1.34", PORT))
+        assert dev.online is True
+        assert dev.fails == 0
+        assert ("830287674", True, TransportKind.MIIO_LAN) in avail
+    finally:
+        await t.stop()
+
+
+@pytest.mark.asyncio
+async def test_rediscover_plain_hello_grace_does_not_bump_plain_hellos(monkeypatch: pytest.MonkeyPatch) -> None:
+    now_box = [1000.0]
+    monkeypatch.setattr(tr_mod.time, "monotonic", lambda: now_box[0])
+
+    bus = EventBus()
+    dev_info = DeviceInfo(did="830287674", model="xiaomi.light.lamp34", ip="192.168.1.34", token=FAKE_TOKEN)
+    t = MiioLanTransport(bus, [dev_info], bind_host="127.0.0.1", subscribe=True)
+    await t.start()
+    try:
+        dev = t._devs["830287674"]
+        reply_pkt = build_hello_reply(830287674, 10)
+        parsed = tr_mod.parse_hello_reply(reply_pkt)
+        assert parsed is not None
+
+        # Within 5s of rediscover_stale(), plain HELLO reply does not increment plain_hellos.
+        t._last_rediscover = now_box[0]
+        t._on_probe_reply(dev, reply_pkt, parsed, now=now_box[0] + 1.0)
+        assert dev.plain_hellos == 0
+
+        # Outside the 5s grace window, a genuine plain reply to self._probe still increments.
+        t._on_probe_reply(dev, reply_pkt, parsed, now=now_box[0] + 6.0)
+        assert dev.plain_hellos == 1
+    finally:
+        await t.stop()
+
+
+@pytest.mark.asyncio
+async def test_request_first_timeout_triggers_subnet_wake_before_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    bus = EventBus()
+    dev_info = DeviceInfo(did="830287674", model="xiaomi.light.lamp34", ip="192.168.1.34", token=FAKE_TOKEN)
+    t = MiioLanTransport(bus, [dev_info], bind_host="127.0.0.1", timeout=0.05, retries=1, retry_delay=0.01)
+    await t.start()
+    try:
+        now = time.monotonic()
+        dev = t._devs["830287674"]
+        dev.last_seen = now - 1.0
+        dev.last_hello = now - 1.0
+        dev.hdr_did = 830287674
+        dev.dev_stamp = 10
+        dev.stamp_base = now - 1.0
+        dev.rpc_ok = 1
+        dev.online = True
+
+        sent: list[tuple[bytes, tuple[str, int]]] = []
+
+        def fake_send(pkt: bytes, addr: tuple[str, int]) -> None:
+            sent.append((pkt, addr))
+            if addr == ("192.168.1.255", PORT):
+                return
+            if sum(1 for _, a in sent if a == dev.addr) == 2:
+                mid = dev.next_id - 1
+                resp = dev.codec.pack(830287674, 12, f'{{"id":{mid},"result":[{{"code":0}}]}}'.encode())
+                asyncio.get_running_loop().call_soon(t._on_datagram, resp, dev.addr)
+
+        monkeypatch.setattr(t, "_send", fake_send)
+        res = await t.request("830287674", "get_properties", [{"did": "830287674", "siid": 2, "piid": 1}])
+        assert res == [{"code": 0}]
+        assert ("192.168.1.255", PORT) in [addr for _, addr in sent]
+    finally:
+        await t.stop()

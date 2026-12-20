@@ -19,6 +19,7 @@ that matches the tag as the GitHub release notes.
 
 - **ESPHome External YAML Directory, Removable YAML Nodes & Bridge Cleanup** (`custom_components/unihome/bridges/esphome.py`, `custom_components/unihome/ecosystems/payload.py`, `custom_components/unihome/ws/ecosystems.py`, `unihome/platforms/esphome/manager.py`, `tests/ha/test_audit_S5b.py`, `tests/ha/test_bridges_homekit_google_v2.py`): Allowed saved external `yaml_dir`, marked YAML-only nodes removable with `ignored_nodes` persistence, and added `EspHomeHaBridge.cleanup_removed_node()` and panel push updates.
 - **SIG Mesh Light HSL Lightness Extremes (`UH-01`)** (`unihome/ble/mesh.py`, `tests/ble/test_mesh.py`): Passed raw `li` directly to `hsl16_to_rgb24(hue, sat, li)` so lightness `0` decodes to black (`0x000000`) and `65535` decodes to white (`0xFFFFFF`).
+- **miIO LAN ARP-Expiry False-Offline Prevention** (`unihome/transports/miio_lan/transport.py`, `tests/miio/test_lan_discovery_and_perf.py`): Added rate-limited directed `/24` broadcast `MDID` wake probes for previously seen private-IPv4 devices on late `_keepalive()` attempts and first `_request()` timeouts, restored offline devices immediately on any valid 32-byte reply in `_on_datagram()`, and added a 5 s grace window after `rediscover_stale()` so plain `HELLO` replies do not increment `plain_hellos` on wildcard-push devices.
 
 ## [0.6.17] - 2026-12-20
 

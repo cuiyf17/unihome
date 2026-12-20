@@ -78,6 +78,21 @@ EWMA_ALPHA = 0.2
 UPLINK_PRUNE_THRESHOLD = 64
 UPLINK_DEDUP_MAX = 512
 _REDISCOVER_BACKOFF = (60.0, 120.0, 300.0, 900.0, 3600.0)
+_SUBNET_WAKE_COOLDOWN_S = 4.0
+_SUBNET_WAKE_OFFLINE_COOLDOWN_S = 60.0
+_REDISCOVER_PLAIN_GRACE_S = 5.0
+
+
+def _dev_broadcast_addr(dev: _Dev) -> tuple[str, int] | None:
+    """Return ``(subnet_bcast_ip, port)`` for a private non-loopback IPv4 device."""
+    try:
+        addr = ipaddress.ip_address(str(dev.addr[0]).strip())
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv4Address) and addr.is_private and not addr.is_loopback:
+        bcast = str(ipaddress.IPv4Network(f"{addr}/24", strict=False).broadcast_address)
+        return (bcast, dev.addr[1])
+    return None
 
 
 class _PrioritySlot:
@@ -336,6 +351,8 @@ class MiioLanTransport(Transport):
         self._last_uplink_prune: float = 0.0
         self._last_rediscover: float = 0.0
         self._rediscover_step: int = 0
+        self._last_subnet_wake: dict[str, float] = {}
+        self._last_subnet_wake_offline: dict[str, float] = {}
         self._tasks: set[asyncio.Task] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._unsub_devices: Callable[[], None] | None = None
@@ -490,6 +507,8 @@ class MiioLanTransport(Transport):
         self._last_uplink_prune = 0.0
         self._last_rediscover = 0.0
         self._rediscover_step = 0
+        self._last_subnet_wake.clear()
+        self._last_subnet_wake_offline.clear()
         self._last_op_rtt_ms.clear()
         self._loop = None
         self.health.connected = False
@@ -934,6 +953,44 @@ class MiioLanTransport(Transport):
             return max(min_interval, _REDISCOVER_BACKOFF[idx])
         return min_interval
 
+    def _enable_broadcast(self) -> None:
+        if self._udp is None:
+            return
+        sock = self._udp.get_extra_info("socket")
+        if sock is not None:
+            with contextlib.suppress(OSError, AttributeError):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+
+    def _maybe_send_subnet_wake(self, dev: _Dev, *, offline_recovery: bool = False) -> bool:
+        """Send a rate-limited directed ``/24`` broadcast probe to bypass expired/incomplete ARP."""
+        if self._udp is None or dev.last_seen <= 0.0:
+            return False
+        target = _dev_broadcast_addr(dev)
+        if target is None:
+            return False
+        bcast_ip = target[0]
+        now = time.monotonic()
+        if offline_recovery:
+            last = max(
+                self._last_subnet_wake.get(bcast_ip, 0.0),
+                self._last_subnet_wake_offline.get(bcast_ip, 0.0),
+            )
+            if last > 0.0 and (now - last) < _SUBNET_WAKE_OFFLINE_COOLDOWN_S:
+                return False
+            table = self._last_subnet_wake_offline
+        else:
+            last = self._last_subnet_wake.get(bcast_ip, 0.0)
+            if last > 0.0 and (now - last) < _SUBNET_WAKE_COOLDOWN_S:
+                return False
+            table = self._last_subnet_wake
+        if len(table) >= 64 and bcast_ip not in table:
+            table.clear()
+        table[bcast_ip] = now
+        self._enable_broadcast()
+        with contextlib.suppress(TransportError, OSError):
+            self._send(self._probe, target)
+        return True
+
     async def rediscover_stale(
         self,
         broadcast_addr: str = "255.255.255.255",
@@ -957,10 +1014,7 @@ class MiioLanTransport(Transport):
         self._last_rediscover = now
         if min_interval > 0.0:
             self._rediscover_step = min(self._rediscover_step + 1, len(_REDISCOVER_BACKOFF))
-        sock = self._udp.get_extra_info("socket")
-        if sock is not None:
-            with contextlib.suppress(OSError, AttributeError):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        self._enable_broadcast()
         targets = self._broadcast_targets(broadcast_addr, include_global=False) or ("255.255.255.255",)
         for target in targets:
             with contextlib.suppress(OSError):
@@ -1066,6 +1120,8 @@ class MiioLanTransport(Transport):
                 if dev is not None:
                     dev.last_seen = now
                     dev.seen_ev.set()
+                    if dev.online is False and dev.info.did not in self._excluded:
+                        self._mark(dev, True, now=now)
             fut = (
                 self._hello_wait.get((addr, dev.info.did))
                 if dev is not None
@@ -1181,7 +1237,8 @@ class MiioLanTransport(Transport):
         dev.last_hello = now
         st = PU.parse_sub_status(data)
         if st is None:
-            dev.plain_hellos += 1
+            if self._last_rediscover == 0.0 or (now - self._last_rediscover) > _REDISCOVER_PLAIN_GRACE_S:
+                dev.plain_hellos += 1
             return
         dev.plain_hellos = 0
         dev.wildcard = st.wildcard
@@ -1311,6 +1368,11 @@ class MiioLanTransport(Transport):
             attempts = 1 if dev.online is False else (1 + PU.FAST_PINGS)
             for probe_try in range(attempts):
                 dtim_idle = probe_try == 0 and dev.last_seen > 0.0 and (time.monotonic() - dev.last_seen) >= 2.0
+                if dev.last_seen > 0.0 and (
+                    (attempts > 1 and probe_try >= attempts - 2)
+                    or dev.online is False
+                ):
+                    self._maybe_send_subnet_wake(dev, offline_recovery=dev.online is False)
                 rtt_s = await self._wait_probe_wake(dev, PU.FAST_PING)
                 if rtt_s is not None:
                     if rtt_s >= 0.0:
@@ -1683,6 +1745,8 @@ class MiioLanTransport(Transport):
                         if sent and not retry:
                             ambiguous = True
                             break  # the device may have run it already: never resend
+                        if attempt == 0 and retry and self.retries > 0 and dev.last_seen > 0.0 and isinstance(exc, TimeoutError):
+                            self._maybe_send_subnet_wake(dev, offline_recovery=False)
                         continue
                     dev.rpc_ok += 1
                     dev.rpc_fails = 0
