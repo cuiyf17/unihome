@@ -7,6 +7,20 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.17] - 2026-12-20
+
+### Added
+
+- **Mi Home Deleted-Device Sync & Authoritative Cloud Reconciliation** (`custom_components/unihome/core/cloud.py`, `runtime.py`, `tests/ha/test_cloud_room_sync.py`):
+  - Detected `removed_dids` during incremental cloud refreshes (with empty-response protection so a transient empty list when `old_dids >= 2` never wipes devices) and pruned stale `room_overrides` entries.
+  - Recorded pending `removed_dids` via `consume_removed_dids()` on same-user `_finalize_login()` and `async_renew()`.
+  - Added `_is_xiaomi_cloud_did()`, `_authoritative_cloud_dids()`, `async_sync_cloud_removed_devices()`, and `async_reconcile_cloud_deleted_devices()` to prune Xiaomi Cloud DIDs (numeric, `blt.`, `ir.`) missing from the cloud snapshot from HA entities, `device_registry`, router, and `hub._devices` while keeping virtual (`group.*`, `router_wan_*`), non-Xiaomi (`esphome:*`, `aqara:*`, etc.), and newly paired devices untouched.
+  - Maintained `_cloud_deleted_dids` in `async_add_device()` so local hub caches cannot re-add deleted Mi Home devices until they reappear in the Xiaomi Cloud snapshot; wired into `async_add_all()`, `_run_cloud_room_sync()`, `async_discover_and_join_ble_mesh()`, and `async_cloud_resumed()`.
+
+### Changed
+
+- **Optional AI Catalog Character Budget Upper Bound (`#129`)** (`custom_components/unihome/const.py`, `docs/INSTALL.md`, `tests/ha/test_yaml_advanced_options.py`): Raised the optional `unihome.ai.catalog_max_chars` YAML upper bound from `500,000` to `1,000,000` (default remains `24,000`).
+
 ## [0.6.16] - 2026-12-20
 
 ### Added

@@ -140,3 +140,353 @@ async def test_async_sync_cloud_rooms_updates_matching_or_empty_and_preserves_ma
     )
     assert moved_force == 1
     assert area_reg.async_get_area(dev3.area_id).name == "书房"
+
+
+async def test_incremental_refresh_reports_removed_dids_and_guards_empty_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mgr = CloudAccountManager(None, store_factory=lambda k: _MemStore(k), client_id="c1")
+    mgr._allow_session = True
+    mgr.api = SimpleNamespace()
+    mgr.data = {
+        "user_id": "u1",
+        "region": "cn",
+        "devices": [
+            {"did": "1001", "model": "lemesh.light.wy0c15", "name": "Lamp 1", "room": "客厅", "home": "家"},
+            {"did": "1002", "model": "lemesh.light.wy0c15", "name": "Lamp 2", "room": "书房", "home": "家"},
+        ],
+        "room_overrides": {
+            "1002": {"room": "书房", "home": "家"},
+        },
+        "ble_mesh_keys": {"1001": {"dev_key": "aa" * 16}},
+        "bindkeys": {},
+    }
+
+    async def _fake_sync_one_removed(_api, _region, *, want_central_cert: bool = False):
+        _ = want_central_cert
+        return SimpleNamespace(
+            user_id="u1",
+            region="cn",
+            devices=[SimpleNamespace(did="1001", model="lemesh.light.wy0c15", name="Lamp 1")],
+            homes=[
+                SimpleNamespace(
+                    id="h1",
+                    name="家",
+                    dids=[],
+                    rooms=[SimpleNamespace(id="r1", name="客厅", dids=["1001"])],
+                )
+            ],
+            rooms={},
+            bindkeys={},
+            central_cert=None,
+        )
+
+    monkeypatch.setattr(mgr, "_run_sync", _fake_sync_one_removed)
+    res = await mgr.async_refresh_devices_incremental()
+    assert res["ok"] is True
+    assert res["removed_dids"] == ["1002"]
+    assert "room_overrides" not in mgr.data or "1002" not in (mgr.data.get("room_overrides") or {})
+
+    # Empty response with >=2 existing devices must NOT wipe devices.
+    mgr.data["devices"] = [
+        {"did": "1001", "model": "lemesh.light.wy0c15", "name": "Lamp 1", "room": "客厅", "home": "家"},
+        {"did": "1002", "model": "lemesh.light.wy0c15", "name": "Lamp 2", "room": "书房", "home": "家"},
+    ]
+
+    async def _fake_sync_empty(_api, _region, *, want_central_cert: bool = False):
+        _ = want_central_cert
+        return SimpleNamespace(
+            user_id="u1",
+            region="cn",
+            devices=[],
+            homes=[],
+            rooms={},
+            bindkeys={},
+            central_cert=None,
+        )
+
+    monkeypatch.setattr(mgr, "_run_sync", _fake_sync_empty)
+    res_empty = await mgr.async_refresh_devices_incremental()
+    assert res_empty["ok"] is True
+    assert res_empty["removed_dids"] == []
+
+
+async def test_async_renew_records_pending_removed_dids(monkeypatch: pytest.MonkeyPatch) -> None:
+    mgr = CloudAccountManager(None, store_factory=lambda k: _MemStore(k), client_id="c1")
+    mgr._allow_session = True
+    mgr.api = SimpleNamespace()
+    mgr.data = {
+        "user_id": "u1",
+        "region": "cn",
+        "devices": [
+            {"did": "1001", "model": "lemesh.light.wy0c15", "name": "Lamp 1"},
+            {"did": "1002", "model": "lemesh.light.wy0c15", "name": "Lamp 2"},
+        ],
+    }
+
+    async def _fake_sync(_api, _region, *, want_central_cert: bool = False):
+        _ = want_central_cert
+        return SimpleNamespace(
+            user_id="u1",
+            region="cn",
+            devices=[SimpleNamespace(did="1001", model="lemesh.light.wy0c15", name="Lamp 1")],
+            homes=[],
+            rooms={},
+            bindkeys={},
+            central_cert=None,
+        )
+
+    monkeypatch.setattr(mgr, "_run_sync", _fake_sync)
+    await mgr.async_renew()
+    assert mgr.consume_removed_dids() == ["1002"]
+    assert mgr.consume_removed_dids() == []
+
+
+async def test_async_sync_cloud_removed_devices_drops_only_deleted_xiaomi_devices(
+    hass,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev_reg = dr.async_get(hass)
+    removed_reg_ids: list[str] = []
+    monkeypatch.setattr(dev_reg, "async_remove_device", lambda did: removed_reg_ids.append(did))
+
+    hub_devs = {
+        "1002": SimpleNamespace(did="1002", mac="AA:BB:CC:DD:EE:02"),
+        "1003": SimpleNamespace(did="1003", mac="AA:BB:CC:DD:EE:03"),
+        "aqara:999": SimpleNamespace(did="aqara:999", mac=""),
+        "midea:888": SimpleNamespace(did="midea:888", mac=""),
+    }
+    forgotten_hub: list[tuple[str, bool]] = []
+    forgotten_router: list[str] = []
+    removed_ents: list[str] = []
+
+    class _FakeEnt:
+        def __init__(self, eid: str) -> None:
+            self.eid = eid
+
+        async def async_remove(self, *, force_remove: bool = False) -> None:
+            assert force_remove is True
+            removed_ents.append(self.eid)
+
+    class _FakeMgr:
+        def forget(self, did: str):
+            return [_FakeEnt(f"ent_{did}")] if did == "1002" else []
+
+    def _forget_hub(did: str, *, keep_device: bool = False) -> None:
+        forgotten_hub.append((did, keep_device))
+        if not keep_device:
+            hub_devs.pop(did, None)
+
+    rt = object.__new__(UniHomeRuntime)
+    rt.hass = hass
+    rt._stopped = False
+    rt.excluded = set()
+    rt._refreshed = {"1002"}
+    rt._refreshing = set()
+    rt._refresh_failed_at = {}
+    rt._panel_subs = {"sub1"}
+    rt._drop_vrf_device = lambda _did: None
+    rt._invalidate_reg_cache = lambda: None
+    rt.account = SimpleNamespace(data={"devices": [{"did": "1001"}, {"did": "1003"}]})
+    rt.manager = _FakeMgr()
+    rt.stack = SimpleNamespace(router=SimpleNamespace(forget_device=forgotten_router.append))
+    rt.hub = SimpleNamespace(
+        devices=hub_devs,
+        device=lambda did: hub_devs.get(did),
+        forget_device=_forget_hub,
+    )
+    rt._lookup_ha_device = lambda _reg, did: SimpleNamespace(id=f"ha_{did}") if did == "1002" else None
+    rt.panel_push = MagicMock()
+    rt.devices_payload = lambda: {"devices": []}
+    rt.transport_rows = lambda: []
+    rt.counts = lambda: {}
+    rt.hubs_payload = lambda _rows: {}
+
+    removed = await rt.async_sync_cloud_removed_devices(
+        ["1002", "1002", "1003", "aqara:999", "midea:888"]
+    )
+    assert removed == 1
+    assert removed_ents == ["ent_1002"]
+    assert removed_reg_ids == ["ha_1002"]
+    assert forgotten_router == ["1002"]
+    assert forgotten_hub == [("1002", False)]
+    assert "1002" not in hub_devs
+    assert "1003" in hub_devs
+    assert "aqara:999" in hub_devs
+    assert "midea:888" in hub_devs
+    pushed_topics = [call.args[0] for call in rt.panel_push.call_args_list]
+    assert "devices" in pushed_topics
+    assert "status" in pushed_topics
+
+
+async def test_run_cloud_room_sync_and_discover_prune_removed_devices() -> None:
+    calls: list[tuple[str, object]] = []
+
+    async def _fake_refresh():
+        return {
+            "ok": True,
+            "added_dids": [],
+            "removed_dids": ["1002"],
+            "updated_keys": 0,
+            "updated_key_dids": [],
+            "updated_rooms": {"1001": {"old_room": "客厅", "room": "主卧", "home": "家"}},
+        }
+
+    async def _fake_sync_rooms(rooms):
+        calls.append(("rooms", rooms))
+        return 1
+
+    async def _fake_sync_removed(dids):
+        calls.append(("removed", list(dids)))
+        return 1
+
+    async def _fake_apply(acct):
+        calls.append(("apply", acct is not None))
+        return True
+
+    rt = object.__new__(UniHomeRuntime)
+    rt.account = SimpleNamespace(
+        api=object(),
+        async_refresh_devices_incremental=_fake_refresh,
+        devices=lambda: [],
+    )
+    rt.async_sync_cloud_rooms = _fake_sync_rooms
+    rt.async_sync_cloud_removed_devices = _fake_sync_removed
+    rt._async_apply_account = _fake_apply
+
+    await rt._run_cloud_room_sync()
+    assert calls == [
+        ("rooms", {"1001": {"old_room": "客厅", "room": "主卧", "home": "家"}}),
+        ("removed", ["1002"]),
+        ("apply", True),
+    ]
+
+    # Verify async_discover_new_devices also calls async_sync_cloud_removed_devices.
+    calls.clear()
+    rt._stopped = False
+    rt._last_auto_ble_join_ts = 0.0
+    rt._panel_subs = None
+    rt.excluded = set()
+    rt.entry = None
+    rt.hub = SimpleNamespace(devices={}, device=lambda _d: None)
+    rt.apply_ble_discovery_options = lambda: None
+    rt.invalidate_ble_cache = lambda: None
+    rt.option = lambda _k, default=None: False if _k == "ble_mesh_reset_self_heal" else default
+    rt.ble_discovered_candidates = lambda: []
+    import asyncio
+    rt._auto_ble_join_lock = asyncio.Lock()
+
+    res = await rt.async_discover_and_join_ble_mesh(force=True)
+    assert res["ok"] is True
+    assert res["removed_devices"] == 1
+    assert ("removed", ["1002"]) in calls
+    assert ("rooms", {"1001": {"old_room": "客厅", "room": "主卧", "home": "家"}}) in calls
+
+
+async def test_reconcile_cloud_deleted_devices_and_blocklist_reannouncement(
+    hass,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev_reg = dr.async_get(hass)
+    removed_reg_ids: list[str] = []
+    monkeypatch.setattr(dev_reg, "async_remove_device", lambda did: removed_reg_ids.append(did))
+
+    fake_reg_entries = [
+        SimpleNamespace(id="reg_plug", identifiers={("unihome", "1089505014")}),
+        SimpleNamespace(id="reg_blt", identifiers={("unihome", "blt.3.uthsb0no4800")}),
+        SimpleNamespace(id="reg_alive", identifiers={("unihome", "1001")}),
+        SimpleNamespace(id="reg_lg", identifiers={("unihome", "group.uh_lg_331ed477")}),
+        SimpleNamespace(id="reg_rwan", identifiers={("unihome", "router_wan_192.168.1.202")}),
+        SimpleNamespace(id="reg_esp", identifiers={("unihome", "esphome:DC:4F:22:27:01:3C")}),
+        SimpleNamespace(id="reg_aqara", identifiers={("unihome", "aqara:999")}),
+    ]
+    monkeypatch.setattr(dr, "async_entries_for_config_entry", lambda _reg, _eid: list(fake_reg_entries), raising=False)
+    reg_by_did = {
+        next(iter(e.identifiers))[1]: e for e in fake_reg_entries
+    }
+
+    hub_devs = {
+        "1089505014": SimpleNamespace(did="1089505014", mac=""),
+        "1001": SimpleNamespace(did="1001", mac=""),
+        "group.uh_lg_331ed477": SimpleNamespace(did="group.uh_lg_331ed477", mac=""),
+        "router_wan_192.168.1.202": SimpleNamespace(did="router_wan_192.168.1.202", mac=""),
+        "esphome:DC:4F:22:27:01:3C": SimpleNamespace(did="esphome:DC:4F:22:27:01:3C", mac=""),
+        "aqara:999": SimpleNamespace(did="aqara:999", mac=""),
+    }
+
+    class _FakeMgr:
+        def __init__(self) -> None:
+            self.descs: dict = {}
+            self.added: list[str] = []
+
+        def forget(self, _did: str):
+            return []
+
+        async def async_add_device(self, did: str) -> int:
+            self.added.append(did)
+            return 1
+
+    def _forget_hub(did: str, *, keep_device: bool = False) -> None:
+        if not keep_device:
+            hub_devs.pop(did, None)
+
+    rt = object.__new__(UniHomeRuntime)
+    rt.hass = hass
+    rt.entry = SimpleNamespace(entry_id="entry_1", options={})
+    rt._stopped = False
+    rt.excluded = set()
+    rt._refreshed = set()
+    rt._refreshing = set()
+    rt._refresh_failed_at = {}
+    rt._panel_subs = None
+    rt._drop_vrf_device = lambda _did: None
+    rt._invalidate_reg_cache = lambda: None
+    rt._judge = lambda _did: False
+    rt.async_register_device = lambda _info: None
+    rt.account = SimpleNamespace(
+        logged_in=True,
+        api=None,
+        data={"devices": [{"did": "1001"}]},
+    )
+    rt.manager = _FakeMgr()
+    rt.stack = SimpleNamespace(router=SimpleNamespace(forget_device=lambda _d: None))
+    rt.hub = SimpleNamespace(
+        devices=hub_devs,
+        device=lambda did: hub_devs.get(did),
+        forget_device=_forget_hub,
+        spec_for=lambda _did: None,
+    )
+    rt._lookup_ha_device = lambda _reg, did: reg_by_did.get(did)
+    rt.panel_push = MagicMock()
+
+    removed = await rt.async_reconcile_cloud_deleted_devices()
+    assert removed == 2
+    assert set(removed_reg_ids) == {"reg_plug", "reg_blt"}
+    assert "1089505014" not in hub_devs
+    assert "blt.3.uthsb0no4800" not in hub_devs
+    # Live Xiaomi device, UniHome virtual devices, and non-Xiaomi ecosystems stay untouched.
+    assert "1001" in hub_devs
+    assert "group.uh_lg_331ed477" in hub_devs
+    assert "router_wan_192.168.1.202" in hub_devs
+    assert "esphome:DC:4F:22:27:01:3C" in hub_devs
+    assert "aqara:999" in hub_devs
+
+    # Simulate local.xiaomihub re-announcing the deleted plug -> dropped immediately.
+    hub_devs["1089505014"] = SimpleNamespace(did="1089505014", mac="")
+    added_deleted = await rt.async_add_device("1089505014")
+    assert added_deleted == 0
+    assert "1089505014" not in hub_devs
+    assert "1089505014" not in rt.manager.added
+
+    # Brand-new numeric DID not in blocklist is NOT blocked.
+    hub_devs["9999999999"] = SimpleNamespace(did="9999999999", mac="")
+    added_new = await rt.async_add_device("9999999999")
+    assert added_new == 1
+    assert "9999999999" in rt.manager.added
+
+    # Once 1089505014 reappears in Xiaomi Cloud snapshot, it is unblocked.
+    rt.account.data["devices"].append({"did": "1089505014"})
+    hub_devs["1089505014"] = SimpleNamespace(did="1089505014", mac="")
+    added_repaired = await rt.async_add_device("1089505014")
+    assert added_repaired == 1
+    assert "1089505014" in rt.manager.added

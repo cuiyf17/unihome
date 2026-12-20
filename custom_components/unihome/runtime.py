@@ -73,6 +73,11 @@ _CONFIGURATION_URL = f"homeassistant://{PANEL_URL_PATH}"
 
 _LOG = logging.getLogger(__name__)
 _MISSING = object()
+
+
+def _is_xiaomi_cloud_did(did: str) -> bool:
+    """Return True strictly for Xiaomi Cloud MIoT device IDs (numeric, ``blt.``, ``ir.``)."""
+    return bool(did) and ":" not in did and (did.isdigit() or did.startswith(("blt.", "ir.")))
 _AI_UNSET = object()
 _SGCC_UNSET = object()
 _VIDEO_UNSET = object()
@@ -1049,6 +1054,24 @@ class UniHomeRuntime:
         updated_rooms = sync_res.get("updated_rooms") if isinstance(sync_res, Mapping) else None
         if updated_rooms:
             await self.async_sync_cloud_rooms(updated_rooms)
+        removed_dids = sync_res.get("removed_dids") if isinstance(sync_res, Mapping) else None
+        if removed_dids:
+            await self.async_sync_cloud_removed_devices(removed_dids)
+            with contextlib.suppress(Exception):
+                apply_fn = getattr(self, "_async_apply_account", None)
+                if callable(apply_fn):
+                    await apply_fn(acct)
+                else:
+                    await UniHomeRuntime._async_apply_account(self, acct)
+        if isinstance(sync_res, Mapping) and sync_res.get("ok"):
+            reconciled = await self.async_reconcile_cloud_deleted_devices()
+            if reconciled and not removed_dids:
+                with contextlib.suppress(Exception):
+                    apply_fn = getattr(self, "_async_apply_account", None)
+                    if callable(apply_fn):
+                        await apply_fn(acct)
+                    else:
+                        await UniHomeRuntime._async_apply_account(self, acct)
 
     def _on_cloud_room_sync_timer(self) -> None:
         self._cloud_room_sync_handle = None
@@ -1133,6 +1156,113 @@ class UniHomeRuntime:
             with contextlib.suppress(Exception):
                 self.panel_push("devices", self.devices_payload())
         return moved
+
+    def _authoritative_cloud_dids(self) -> set[str] | None:
+        """Return the current Xiaomi Cloud DID set when logged in with a non-empty snapshot."""
+        acct = getattr(self, "account", None)
+        if acct is None:
+            return None
+        if not (getattr(acct, "logged_in", False) or getattr(acct, "api", None) is not None):
+            return None
+        acct_data = getattr(acct, "data", None)
+        if not isinstance(acct_data, Mapping):
+            return None
+        cloud_dids = {
+            str(r["did"]).strip()
+            for r in (acct_data.get("devices") or ())
+            if isinstance(r, Mapping) and r.get("did") and str(r["did"]).strip()
+        }
+        return cloud_dids or None
+
+    async def async_reconcile_cloud_deleted_devices(self) -> int:
+        """Prune Xiaomi Cloud DIDs present in hub/HA registry but missing from the cloud snapshot."""
+        if getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return 0
+        cloud_dids = self._authoritative_cloud_dids()
+        if cloud_dids is None:
+            return 0
+        deleted_set = getattr(self, "_cloud_deleted_dids", None)
+        if deleted_set is None:
+            deleted_set = set()
+            self._cloud_deleted_dids = deleted_set
+        deleted_set.difference_update(cloud_dids)
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for raw_did in list(getattr(self.hub, "devices", None) or ()):
+            did = str(raw_did or "").strip()
+            if did and did not in seen and _is_xiaomi_cloud_did(did) and did not in cloud_dids:
+                seen.add(did)
+                candidates.append(did)
+        entry = getattr(self, "entry", None)
+        entry_id = getattr(entry, "entry_id", None) if entry is not None else None
+        if entry_id:
+            from homeassistant.helpers import device_registry as dr
+
+            dev_reg = dr.async_get(self.hass)
+            entries_fn = getattr(dr, "async_entries_for_config_entry", None)
+            if callable(entries_fn):
+                for dev in entries_fn(dev_reg, entry_id):
+                    for ident in getattr(dev, "identifiers", None) or ():
+                        if len(ident) == 2 and ident[0] == DOMAIN:
+                            did = str(ident[1] or "").strip()
+                            if did and did not in seen and _is_xiaomi_cloud_did(did) and did not in cloud_dids:
+                                seen.add(did)
+                                candidates.append(did)
+        if not candidates:
+            return 0
+        deleted_set.update(candidates)
+        return await self.async_sync_cloud_removed_devices(candidates)
+
+    async def async_sync_cloud_removed_devices(
+        self,
+        removed_dids: Iterable[str] | None = None,
+    ) -> int:
+        """Remove Mi Home cloud-deleted devices from HA registry, entities, router, and hub."""
+        if not removed_dids or getattr(self, "_stopped", False) or getattr(self, "hass", None) is None:
+            return 0
+        acct = getattr(self, "account", None)
+        acct_data = getattr(acct, "data", None) if acct is not None else None
+        still_present = {
+            str(r["did"]).strip()
+            for r in (acct_data.get("devices") or ())
+            if isinstance(r, Mapping) and r.get("did") and str(r["did"]).strip()
+        } if isinstance(acct_data, Mapping) else set()
+        deleted_set = getattr(self, "_cloud_deleted_dids", None)
+        if deleted_set is None:
+            deleted_set = set()
+            self._cloud_deleted_dids = deleted_set
+        removed = 0
+        seen: set[str] = set()
+        for raw_did in removed_dids:
+            if getattr(self, "_stopped", False):
+                break
+            did = str(raw_did or "").strip()
+            if not did or did in seen:
+                continue
+            seen.add(did)
+            if not _is_xiaomi_cloud_did(did):
+                continue
+            if did in still_present:
+                deleted_set.discard(did)
+                continue
+            deleted_set.add(did)
+            had_hub_dev = self.hub.device(did) is not None
+            dropped = await self.async_drop_device(did, keep_hub_device=False)
+            if dropped > 0 or had_hub_dev:
+                removed += 1
+                _LOG.info("Removed Mi Home deleted device %s from UniHome", did)
+        if removed > 0 and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
+            with contextlib.suppress(Exception):
+                self.panel_push("devices", self.devices_payload())
+            with contextlib.suppress(Exception):
+                rows = self.transport_rows()
+                self.panel_push("status", {
+                    "counts": self.counts(),
+                    "transports": rows,
+                    "hubs": self.hubs_payload(rows),
+                    "excluded": len(self.excluded),
+                })
+        return removed
 
     @property
     def esphome(self) -> Any:
@@ -1251,6 +1381,7 @@ class UniHomeRuntime:
     _compiled_filters: Any = None
     _compiled_filters_src: Any = None
     _flex_applied: set[str] | None = None
+    _cloud_deleted_dids: set[str] | None = None
 
     def option(self, key: str, default: Any = None) -> Any:
         """``self.options.get(key, default)`` from the cached merged view. Containers come back
@@ -1817,6 +1948,14 @@ class UniHomeRuntime:
             self.supervisor.on_path_back(t)
             n += 1
         await self.async_sync_scenes()
+        consume_removed = getattr(self.account, "consume_removed_dids", None)
+        if callable(consume_removed):
+            pending_removed = consume_removed()
+            if pending_removed:
+                with contextlib.suppress(Exception):
+                    await self.async_sync_cloud_removed_devices(pending_removed)
+        with contextlib.suppress(Exception):
+            await self.async_reconcile_cloud_deleted_devices()
         self.reconfigure_cloud_room_sync()
         return n
 
@@ -4127,6 +4266,8 @@ class UniHomeRuntime:
     async def async_add_all(self, *, background_threshold: int = 0) -> int:
         await self._async_ensure_seeds()
         await self._async_sync_transport_exclusions()
+        with contextlib.suppress(Exception):
+            await self.async_reconcile_cloud_deleted_devices()
 
         included_dids = [did for did in list(self.hub.devices) if not self._judge(did)]
 
@@ -4832,6 +4973,13 @@ class UniHomeRuntime:
                 if sync_res.get("updated_rooms"):
                     with contextlib.suppress(Exception):
                         synced_rooms = await self.async_sync_cloud_rooms(sync_res["updated_rooms"])
+                removed_count = 0
+                if sync_res.get("removed_dids"):
+                    with contextlib.suppress(Exception):
+                        removed_count = await self.async_sync_cloud_removed_devices(sync_res["removed_dids"])
+                if isinstance(sync_res, Mapping) and sync_res.get("ok"):
+                    with contextlib.suppress(Exception):
+                        removed_count += await self.async_reconcile_cloud_deleted_devices()
                 applied = False
                 with contextlib.suppress(Exception):
                     apply_fn = getattr(self, "_async_apply_account", None)
@@ -4842,6 +4990,7 @@ class UniHomeRuntime:
                     self.invalidate_ble_cache()
             else:
                 synced_rooms = 0
+                removed_count = 0
                 self.invalidate_ble_cache()
             cand_dids = (set(self.hub.devices) - before_dids) | {
                 str(d) for d in (sync_res.get("added_dids") or ()) if d
@@ -4871,7 +5020,7 @@ class UniHomeRuntime:
             assigned = 0
             if (joined_dids or force) and getattr(self, "entry", None) is not None and self.option("auto_assign_ble_mesh_room", True):
                 assigned = await self.async_assign_ble_mesh_room(joined_dids if joined_dids else None)
-            if (joined_dids or synced_rooms) and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
+            if (joined_dids or synced_rooms or removed_count) and not getattr(self, "_stopped", False) and getattr(self, "_panel_subs", None):
                 with contextlib.suppress(Exception):
                     self.panel_push("devices", self.devices_payload())
             return {
@@ -4879,6 +5028,7 @@ class UniHomeRuntime:
                 "cloud_synced": bool(sync_res.get("ok")),
                 "joined_dids": joined_dids,
                 "joined_count": len(joined_dids),
+                "removed_devices": removed_count,
                 "updated_keys": int(sync_res.get("updated_keys") or 0),
                 "assigned_rooms": assigned,
                 "synced_rooms": synced_rooms,
@@ -5551,8 +5701,8 @@ class UniHomeRuntime:
             })
         return {"dropped": dropped, "added": added, "excluded": len(self.excluded)}
 
-    async def async_drop_device(self, did: str) -> int:
-        """Remove the HA device and entities of an excluded device. The hub keeps it."""
+    async def async_drop_device(self, did: str, *, keep_hub_device: bool = True) -> int:
+        """Remove the HA device and entities of an excluded (or cloud-deleted) device."""
         from homeassistant.helpers import device_registry as dr
 
         self._drop_vrf_device(did)
@@ -5644,7 +5794,7 @@ class UniHomeRuntime:
             forget(did)
         forget_hub = getattr(getattr(self, "hub", None), "forget_device", None)
         if callable(forget_hub):
-            forget_hub(did, keep_device=True)
+            forget_hub(did, keep_device=keep_hub_device)
         dev_reg_sig = getattr(self, "_dev_reg_sig", None)
         if dev_reg_sig is not None:
             dev_reg_sig.pop(did, None)
@@ -5663,6 +5813,14 @@ class UniHomeRuntime:
         info = self.hub.device(did)
         if info is None:
             return 0
+        deleted_set = getattr(self, "_cloud_deleted_dids", None)
+        if deleted_set and did in deleted_set:
+            cloud_dids = self._authoritative_cloud_dids()
+            if cloud_dids is not None and did in cloud_dids:
+                deleted_set.discard(did)
+            else:
+                await self.async_drop_device(did, keep_hub_device=False)
+                return 0
         if self._judge(did):
             if did in self.manager.descs:     # drop entities when filters exclude an active device
                 await self.async_drop_device(did)

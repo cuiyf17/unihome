@@ -604,6 +604,7 @@ class CloudAccountManager:
         self._oauth_webhooks: dict[str, str] = {}        # flow id -> webhook id
         self._syncing: dict[str, tuple[str, asyncio.Future[dict[str, Any]]]] = {}
         self._done: dict[str, dict[str, Any]] = {}
+        self._pending_removed_dids: list[str] = []
         self.on_oauth_webhook_done: Callable[[], Any] | None = None
         # set by the runtime: called once per failure streak when the session is rejected
         self.on_auth_error: Callable[[BaseException], None] | None = None
@@ -1966,6 +1967,21 @@ class CloudAccountManager:
         out_dids = sorted(d for d in (set(parsed) | set(extra_bindkeys)) if not d.startswith("__"))
         return {"ok": True, "count": len(out_dids), "dids": out_dids}
 
+    @staticmethod
+    def _compute_removed_dids(old_dids: set[str], new_dids: set[str]) -> list[str]:
+        """Return DIDs removed from the Xiaomi Cloud snapshot with an empty-response guard."""
+        if not old_dids:
+            return []
+        if len(old_dids) >= 2 and not new_dids:
+            return []
+        return sorted(old_dids - new_dids)
+
+    def consume_removed_dids(self) -> list[str]:
+        """Return and clear pending removed DIDs detected during the latest full cloud sync."""
+        out = list(getattr(self, "_pending_removed_dids", ()) or ())
+        self._pending_removed_dids = []
+        return out
+
     async def async_refresh_devices_incremental(
         self,
         *,
@@ -1974,7 +1990,7 @@ class CloudAccountManager:
     ) -> dict[str, Any]:
         """Pull new cloud devices, rooms, BLE bindkeys, and BLE Mesh keys without renewing certs."""
         if self._closed or self.api is None or not self._allow_session:
-            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": []}
         mesh_scope = tuple(sorted({str(d).strip() for d in refresh_mesh_dids if str(d).strip()}))
         ble_scope = (
             None
@@ -1989,11 +2005,12 @@ class CloudAccountManager:
                 res = await asyncio.shield(existing)
             except asyncio.CancelledError:
                 if existing.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
-                    return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+                    return {"ok": False, "reason": "session_invalidated", "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": []}
                 raise
             return {
                 **res,
                 "added_dids": list(res.get("added_dids") or ()),
+                "removed_dids": list(res.get("removed_dids") or ()),
                 "updated_key_dids": list(res.get("updated_key_dids") or ()),
             }
         task = asyncio.create_task(self._run_incremental_refresh_once(mesh_scope, ble_scope))
@@ -2010,11 +2027,12 @@ class CloudAccountManager:
             res = await asyncio.shield(task)
         except asyncio.CancelledError:
             if task.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
-                return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+                return {"ok": False, "reason": "session_invalidated", "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": []}
             raise
         return {
             **res,
             "added_dids": list(res.get("added_dids") or ()),
+            "removed_dids": list(res.get("removed_dids") or ()),
             "updated_key_dids": list(res.get("updated_key_dids") or ()),
         }
 
@@ -2028,7 +2046,7 @@ class CloudAccountManager:
         start_api = self.api
         base_data = self.data
         if self._closed or start_api is None or not self._allow_session:
-            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
+            return {"ok": False, "reason": "not_logged_in", "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
         old_tokens = {
             str(r["did"]): str(r.get("token") or "")
             for r in (base_data.get("devices") or ())
@@ -2065,18 +2083,24 @@ class CloudAccountManager:
             ):
                 self.report_auth_error(exc)
             _LOG.debug("incremental cloud device refresh failed: %s", type(exc).__name__)
-            return {"ok": False, "reason": type(exc).__name__, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
+            return {"ok": False, "reason": type(exc).__name__, "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
 
         if self._closed or self._coord.session_epoch != start_epoch or self.api is None or self.api is not start_api or not self._allow_session:
-            return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
+            return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
         if self._coord.snapshot_version != start_ver:
-            return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
+            return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
 
         merged = snapshot_to_dict(snap)
         old_uid = str(base_data.get("user_id") or "")
         new_uid = str(merged.get("user_id") or "")
         if not old_uid or not new_uid or old_uid == new_uid:
             self._merge_same_user(merged, base_data)
+        new_dids = {
+            str(r["did"])
+            for r in (merged.get("devices") or ())
+            if isinstance(r, Mapping) and r.get("did")
+        }
+        removed_dids = self._compute_removed_dids(old_dids, new_dids)
         updated_rooms: dict[str, dict[str, str]] = {}
         for r in merged.get("devices") or ():
             if not isinstance(r, Mapping) or not r.get("did"):
@@ -2146,9 +2170,9 @@ class CloudAccountManager:
                 or self.api is not start_api
                 or not self._allow_session
             ):
-                return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
+                return {"ok": False, "reason": "session_invalidated", "stale": True, "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
             if self._coord.snapshot_version != start_ver:
-                return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
+                return {"ok": False, "reason": "stale_version", "stale": True, "added_dids": [], "removed_dids": [], "updated_keys": 0, "updated_key_dids": [], "updated_rooms": {}}
             self._cancel_pending_save()
             self._coord.snapshot_version += 1
             self.data = merged
@@ -2160,6 +2184,7 @@ class CloudAccountManager:
         return {
             "ok": True,
             "added_dids": added_dids,
+            "removed_dids": removed_dids,
             "updated_keys": new_bk_count + mesh_keys_added,
             "updated_key_dids": sorted(updated_key_dids),
             "updated_rooms": updated_rooms,
@@ -2574,6 +2599,14 @@ class CloudAccountManager:
                     row["room"] = overrides[rdid]["room"]
                     if not row.get("home") and overrides[rdid]["home"]:
                         row["home"] = overrides[rdid]["home"]
+        if overrides and merged.get("devices"):
+            present_dids = {
+                str(r.get("did") or "")
+                for r in merged["devices"]
+                if isinstance(r, Mapping) and r.get("did")
+            }
+            if present_dids:
+                overrides = {k: v for k, v in overrides.items() if k in present_dids}
         if overrides:
             merged["room_overrides"] = overrides
 
@@ -2663,6 +2696,11 @@ class CloudAccountManager:
             raw_central = self.data.get("central")
             old_central = dict(raw_central) if isinstance(raw_central, Mapping) else {}
             old_uid = str(self.data.get("user_id") or "")
+            old_dids = {
+                str(r["did"])
+                for r in (self.data.get("devices") or ())
+                if isinstance(r, Mapping) and r.get("did")
+            }
             try:
                 snap = await self._run_sync(api, region)
             except Exception as exc:
@@ -2678,8 +2716,15 @@ class CloudAccountManager:
             merged = snapshot_to_dict(snap)
             new_uid = str(merged.get("user_id") or "")
             same_user = not old_uid or not new_uid or old_uid == new_uid
+            removed_dids: list[str] = []
             if same_user:
                 self._merge_same_user(merged, self.data)
+                new_dids = {
+                    str(r["did"])
+                    for r in (merged.get("devices") or ())
+                    if isinstance(r, Mapping) and r.get("did")
+                }
+                removed_dids = self._compute_removed_dids(old_dids, new_dids)
                 if (
                     old_central.get("client_id")
                     and not self.client_id
@@ -2698,6 +2743,8 @@ class CloudAccountManager:
                 except Exception as err:
                     _LOG.debug("post-login ble_mesh_keys sync skipped: %s", err)
             await self._commit_snapshot(merged, new_api=api, allow_session=True)
+            if removed_dids:
+                self._pending_removed_dids = removed_dids
             res = {"flow_id": flow_id, "method": method, "state": "done", "error": ""}
             while len(self._done) >= MAX_DONE_LOGINS:
                 self._done.pop(next(iter(self._done)))
@@ -2827,6 +2874,11 @@ class CloudAccountManager:
         start_api = self.api
         region = self.data.get("region", "cn")
         old_uid = str(self.data.get("user_id") or "")
+        old_dids = {
+            str(r["did"])
+            for r in (self.data.get("devices") or ())
+            if isinstance(r, Mapping) and r.get("did")
+        }
         try:
             snap = await self._run_sync(start_api, region)
         except Exception as exc:
@@ -2851,14 +2903,23 @@ class CloudAccountManager:
         merged = snapshot_to_dict(snap)
         new_uid = str(merged.get("user_id") or "")
         same_user = not old_uid or not new_uid or old_uid == new_uid
+        removed_dids: list[str] = []
         if same_user:
             self._merge_same_user(merged, self.data)
+            new_dids = {
+                str(r["did"])
+                for r in (merged.get("devices") or ())
+                if isinstance(r, Mapping) and r.get("did")
+            }
+            removed_dids = self._compute_removed_dids(old_dids, new_dids)
         await self._commit_snapshot(
             merged,
             expected_epoch=start_epoch,
             expected_api=start_api,
             expected_version=start_ver,
         )
+        if removed_dids:
+            self._pending_removed_dids = removed_dids
         return self.summary()
 
     async def _run_sync(
