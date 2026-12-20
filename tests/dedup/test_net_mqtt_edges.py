@@ -209,7 +209,8 @@ async def test_receive_loop_odd_packets(caplog):
         await s.close()
 
 
-async def test_receive_without_handler_and_ping_loop_exit():
+async def test_receive_without_handler_and_ping_loop_exit(monkeypatch):
+    monkeypatch.setenv("UNIHOME_DISABLE_IO_HUB", "1")
     async def script(r, w):
         await connack(r, w)
         w.write(m.build_publish("a", b"1"))

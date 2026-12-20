@@ -12,7 +12,17 @@
       },
       "reauth_confirm": {
         "title": "重新登录小米账号",
-        "description": "小米云不再接受已保存的登录。请用米家 App 扫描下面的二维码并在 App 里确认，然后点提交。这期间本地设备照常工作。\n\n![二维码]({qr})\n\n手边没有摄像头？在装了米家的手机上打开 {url}。"
+        "description": "小米云不再接受已保存的登录。请用米家 App 扫描下面的二维码并在 App 里确认，然后点提交。这期间本地设备照常工作。\n\n![二维码]({qr})\n\n手边没有摄像头？在装了米家的手机上打开 {url}。",
+        "data": {
+          "code_or_url": "验证码或重定向链接"
+        }
+      },
+      "reauth_oauth": {
+        "title": "重新登录小米账号",
+        "description": "小米云不再接受已保存的登录。请打开 {url} 登录小米账号，然后将验证码或重定向链接粘贴到下方并点提交。这期间本地设备照常工作。",
+        "data": {
+          "code_or_url": "验证码或重定向链接"
+        }
       },
       "cloud_qr": {
         "title": "用米家扫码登录",
@@ -59,8 +69,45 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "所有设置（中枢、连接方式、云端登录、蓝牙密钥、日志）都在侧边栏的 UniHome 面板里：{panel}。点“提交”关闭此窗口，不会改动任何设置。"
+        "description": "在此选择要配置的 SmartCore 模块，或直接关闭不作更改。其余所有设置（中枢、连接方式、云端登录、蓝牙密钥、日志）都在侧边栏的 UniHome 面板中：{panel}。",
+        "data": {
+          "section": "操作"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore 原生 HomeKit 网桥",
+        "description": "配置纯 Rust 原生 HAP R2 网桥（请在 UniHome 面板使用一键无损夺舍与回滚）。",
+        "data": {
+          "enabled": "启用 SmartCore HomeKit 网桥",
+          "bridge_name": "网桥名称",
+          "port": "HAP TCP 端口"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore 原生 Matter 网桥",
+        "description": "配置纯 Rust Matter 1.3 网桥，同时接入 Google Home (Gemini Home) 与 Apple Home。",
+        "data": {
+          "enabled": "启用 SmartCore Matter 网桥",
+          "node_label": "网桥名称",
+          "listen_port": "Matter UDP 端口",
+          "strip_global_ipv6": "剥离公网 IPv6 地址（macOS 优先链路本地地址）"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home 引擎",
+        "description": "配置纯 Rust 语义家庭状态图与毫秒级本地快筛。",
+        "data": {
+          "enabled": "启用 SmartCore Gemini Home 对话代理",
+          "protocol": "协议 (auto / gemini / openai)",
+          "base_url": "API 基础地址",
+          "model": "模型名称",
+          "local_fast_intent": "启用本地 <0.5ms 快筛直通"
+        }
       }
+    },
+    "error": {
+      "invalid_port": "请输入 1 到 65535 之间的有效端口号。",
+      "invalid_protocol": "请选择 auto、gemini 或 openai。"
     }
   },
   "selector": {
@@ -68,6 +115,14 @@
       "options": {
         "cloud": "米家账号登录（下一步扫码）:自动导入设备、房间和密钥",
         "local": "仅本地：多品牌局域网直连（不使用云端账号）"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "直接关闭（在 UniHome 面板管理全部设置）",
+        "smartcore_hap": "SmartCore 原生 HomeKit 网桥",
+        "smartcore_matter": "SmartCore 原生 Matter 网桥 (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home 对话引擎"
       }
     },
     "region": {
@@ -240,6 +295,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "音箱：MiNA TTS 播报",
+      "description": "直接通过小米 MiNA 云端 text_to_speech 让小爱音箱播报文字（适用于 oh2p 等 MIoT play-text 返回 code=0 但不发声的机型，且无需解除静音）。",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "音箱 MIoT 设备 ID"
+        },
+        "text": {
+          "name": "文字",
+          "description": "要播报的文字（1..500 字）"
+        }
+      }
+    },
     "gateway_control": {
       "name": "网关：配对、移除、重启",
       "description": "控制已 root 的小米/Aqara 网关。默认只演练，返回将要发送的内容；要真正执行，关闭演练并在确认里输入动作名（重启还需要 root 确认词）。",
@@ -351,6 +420,16 @@
           "description": "通过指定或就近音箱播报执行结果"
         }
       }
+    },
+    "optimize_memory": {
+      "name": "系统内存与注册表瘦身",
+      "description": "仅管理员：清理 UniHome 瞬时缓存、通知系统内存分配器（jemalloc/glibc/darwin）释放空闲页，并按需清理孤立的已删除实体与设备残留。",
+      "fields": {
+        "purge_deleted_registry": {
+          "name": "清理孤立的已删除实体/设备",
+          "description": "安全移除无活跃归属的 deleted_entities 与 deleted_devices 残留记录，保留正常实体历史。"
+        }
+      }
     }
   },
   "exceptions": {
@@ -394,12 +473,37 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "路由器 WAN 状态"
+      }
+    },
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini 智家"
+      }
+    },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "路由器公网 IP"
+      },
+      "router_wan_uptime": {
+        "name": "路由器 WAN 在线时长"
+      },
+      "router_wan_bytes_received": {
+        "name": "路由器 WAN 下行流量"
+      },
+      "router_wan_bytes_sent": {
+        "name": "路由器 WAN 上行流量"
+      },
       "sgcc_balance": {
         "name": "电费余额"
       },
       "sgcc_last_day_usage": {
         "name": "昨日用电量"
+      },
+      "sgcc_last_day_cost": {
+        "name": "昨日电费"
       },
       "sgcc_month_usage": {
         "name": "本月用电量"

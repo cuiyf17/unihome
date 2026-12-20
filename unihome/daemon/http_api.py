@@ -209,6 +209,9 @@ class HttpApi:
         t0 = time.monotonic()
         try:
             res = await self.hub.set_props(values)
+        except ValueError as e:
+            self.metrics.inc("unihome_commands_total", {"result": "error"})
+            raise ApiError(400, str(e)) from None
         except Exception:
             self.metrics.inc("unihome_commands_total", {"result": "error"})
             raise
@@ -228,6 +231,9 @@ class HttpApi:
         t0 = time.monotonic()
         try:
             result = await self.hub.call_action(call)
+        except ValueError as e:
+            self.metrics.inc("unihome_commands_total", {"result": "error"})
+            raise ApiError(400, str(e)) from None
         except Exception:
             self.metrics.inc("unihome_commands_total", {"result": "error"})
             raise

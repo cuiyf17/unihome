@@ -11,22 +11,24 @@ import re
 import time
 from typing import Any
 
-from homeassistant.components import light as ha_light
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_EFFECT,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     ColorMode,
     LightEntity,
     LightEntityFeature,
+    filter_supported_color_modes,
 )
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Context, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .._util import get_device_by_did, iter_device_entries, iter_entity_entries
+from .._util import get_device_by_did, iter_device_entries, iter_entity_entries, iter_pairs
 from ..const import DOMAIN
+from .light_group_state import GroupMemberStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -208,6 +210,19 @@ def _norm_did_list(raw: Any) -> list[str]:
     return out
 
 
+def _norm_member_did_map(raw: Any, entities: Sequence[str]) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    allowed = {str(e or "").strip().lower() for e in entities if str(e or "").strip()}
+    out: dict[str, str] = {}
+    for raw_eid, raw_did in raw.items():
+        eid = str(raw_eid or "").strip().lower()
+        did = str(raw_did or "").strip()[:128]
+        if eid and eid in allowed and did:
+            out[eid] = did
+    return out
+
+
 def normalize_light_groups(raw: Any) -> dict[str, dict[str, Any]]:
     """Return normalized ``options['light_groups']`` mapping."""
     if not isinstance(raw, Mapping):
@@ -232,6 +247,7 @@ def normalize_light_groups(raw: Any) -> dict[str, dict[str, Any]]:
             "home": str(row.get("home") or "").strip()[:128],
             "entities": entities,
             "member_dids": _norm_did_list(row.get("member_dids")),
+            "member_did_map": _norm_member_did_map(row.get("member_did_map"), entities),
             "all_mode": bool(row.get("all_mode", False)),
             "sync_on_off": bool(row.get("sync_on_off", False)),
             "hide_members": bool(row.get("hide_members", False)),
@@ -248,15 +264,26 @@ def _member_mode_strs(attrs: Mapping[str, Any]) -> set[str]:
     return {str(m).strip().lower() for m in raw if m}
 
 
+def _mode_strs_to_color_modes(ms: set[str]) -> set[ColorMode]:
+    modes: set[ColorMode] = set()
+    if ms & _COLOR_CAPABLE_MODES:
+        modes.add(ColorMode.RGB)
+    if "color_temp" in ms:
+        modes.add(ColorMode.COLOR_TEMP)
+    if "brightness" in ms:
+        modes.add(ColorMode.BRIGHTNESS)
+    if "onoff" in ms:
+        modes.add(ColorMode.ONOFF)
+    return modes
+
+
 def _filter_color_modes(modes: set[ColorMode]) -> set[ColorMode]:
     if not modes:
         return {ColorMode.ONOFF}
-    ha_filter = getattr(ha_light, "filter_supported_color_modes", None)
-    if callable(ha_filter):
-        with contextlib.suppress(Exception):
-            filtered = ha_filter(modes)
-            if filtered:
-                return set(filtered)
+    with contextlib.suppress(Exception):
+        filtered = filter_supported_color_modes(modes)
+        if filtered:
+            return set(filtered)
     non_basic = {m for m in modes if m not in (ColorMode.ONOFF, ColorMode.BRIGHTNESS)}
     if non_basic:
         return non_basic
@@ -306,12 +333,16 @@ class UniHomeLightGroupEntity(LightEntity):
         "_first_edge_eid",
         "_flex_clean_syncs",
         "_flex_skew_s",
+        "_group_cmd_count",
         "_group_cmd_inflight",
         "_group_cmd_until",
         "_hide_members",
         "_last_member_edge_on",
         "_last_written_edge",
+        "_member_did_map",
         "_member_dids",
+        "_members",
+        "_observed_in_write",
         "_own_sync_ctx_ids",
         "_pending_sync_eids",
         "_split_since",
@@ -353,11 +384,13 @@ class UniHomeLightGroupEntity(LightEntity):
         self._unsub_track: Callable[[], None] | None = None
         self._cached_mstates: list[tuple[str, Any]] | None = None
         self._cached_raw_states: list[Any] | None = None
+        self._observed_in_write: bool = False
         self._coalesce_handle: Any = None
         self._last_written_edge: tuple[bool | None, bool] | None = None
         self._consensus_on: bool | None = None
         self._target_on: bool | None = None
         self._group_cmd_until: float = 0.0
+        self._group_cmd_count: int = 0
         self._group_cmd_inflight: bool = False
         self._last_member_edge_on: bool | None = None
         self._sync_handle: Any = None
@@ -378,6 +411,17 @@ class UniHomeLightGroupEntity(LightEntity):
         self._cap_min_k: int | None = None
         self._cap_max_k: int | None = None
         self._cap_effects: list[str] = []
+        self._member_did_map: dict[str, str] = {}
+        self._members = GroupMemberStore()
+        self._member_did_map = self._resolve_member_did_map(cfg)
+        self._members.sync_members(
+            self._entity_ids,
+            self._member_dids,
+            member_did_map=self._member_did_map,
+            hide_members=self._hide_members,
+            sync_on_off=self._sync_on_off,
+            room=str(cfg.get("room") or ""),
+        )
 
     @property
     def unique_id(self) -> str:
@@ -407,6 +451,7 @@ class UniHomeLightGroupEntity(LightEntity):
         self._split_since = 0.0
         self._first_edge_eid = None
         self._own_sync_ctx_ids.clear()
+        self._group_cmd_count = 0
         self._group_cmd_inflight = False
 
     def update_group_config(self, cfg: Mapping[str, Any]) -> None:
@@ -425,21 +470,32 @@ class UniHomeLightGroupEntity(LightEntity):
         self._group_cmd_until = 0.0
         self._last_member_edge_on = None
         self._consensus_on = None
-        self._cap_modes = set()
-        self._cap_min_k = None
-        self._cap_max_k = None
-        self._cap_effects = []
+        self._member_did_map = self._resolve_member_did_map(cfg)
+        rebound_eids = self._members.sync_members(
+            self._entity_ids,
+            self._member_dids,
+            member_did_map=self._member_did_map,
+            hide_members=self._hide_members,
+            sync_on_off=self._sync_on_off,
+            room=str(cfg.get("room") or ""),
+        )
+        if rebound_eids:
+            self._pending_sync_eids.difference_update(rebound_eids)
+        self._cached_mstates = None
+        self._cached_raw_states = None
+        if rebound_eids and getattr(self, "hass", None) is not None:
+            self._observe_member_states(self._member_states())
+        else:
+            self._sync_legacy_cap_views()
         if old_eids != self._entity_ids:
             self._flex_skew_s = 0.0
             self._flex_clean_syncs = 0
-        self._cached_mstates = None
-        self._cached_raw_states = None
         self._last_written_edge = None
         self._refresh_consensus()
         if old_eids != self._entity_ids and getattr(self, "hass", None) is not None:
             self._resubscribe()
         if getattr(self, "hass", None) is not None:
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
 
     def mark_disabled(self) -> None:
         self._disabled = True
@@ -498,9 +554,28 @@ class UniHomeLightGroupEntity(LightEntity):
 
             self._unsub_track = listen("state_changed", _on_bus_state)
 
-    @callback
-    def async_write_ha_state(self) -> None:
-        """Cache member states for a single write pass so properties avoid re-reading hass.states."""
+    def _safe_write_ha_state(self) -> None:
+        if getattr(self, "hass", None) is None:
+            return
+        if not hasattr(LightEntity, "_async_write_ha_state"):
+            # Custom stub Entity.async_write_ha_state does not invoke _async_write_ha_state:
+            # populate the single-write snapshot cache around async_write_ha_state().
+            self._cancel_coalesce()
+            raw_states, m_states = self._snapshot_member_states()
+            self._cached_raw_states = raw_states
+            self._cached_mstates = m_states
+            self._observed_in_write = False
+            try:
+                self._last_written_edge = (self.is_on, self.available)
+                self.async_write_ha_state()
+            finally:
+                self._cached_raw_states = None
+                self._cached_mstates = None
+                self._observed_in_write = False
+            return
+        self.async_write_ha_state()
+
+    def _snapshot_member_states(self) -> tuple[list[Any], list[tuple[str, Any]]]:
         hass = getattr(self, "hass", None)
         states = getattr(hass, "states", None) if hass is not None else None
         raw_states: list[Any] = []
@@ -511,20 +586,31 @@ class UniHomeLightGroupEntity(LightEntity):
                 raw_states.append(st)
                 if st is not None:
                     m_states.append((eid, st))
-        self._cached_raw_states = raw_states if states is not None else []
+        return raw_states, m_states
+
+    @callback
+    def _async_write_ha_state(self) -> None:
+        """Cache member states for a single write pass so properties avoid re-reading hass.states."""
+        self._cancel_coalesce()
+        raw_states, m_states = self._snapshot_member_states()
+        self._cached_raw_states = raw_states
         self._cached_mstates = m_states
+        self._observed_in_write = False
         try:
             self._last_written_edge = (self.is_on, self.available)
-            super().async_write_ha_state()
+            sup = getattr(super(), "_async_write_ha_state", None)
+            if callable(sup):
+                sup()
         finally:
             self._cached_raw_states = None
             self._cached_mstates = None
+            self._observed_in_write = False
 
     @callback
     def _flush_coalesced_state(self) -> None:
         self._coalesce_handle = None
         if not self._disabled and getattr(self, "hass", None) is not None:
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
 
     def _fast_edge_pair(self) -> tuple[bool | None, bool]:
         if not self._entity_ids:
@@ -597,6 +683,86 @@ class UniHomeLightGroupEntity(LightEntity):
                         eid_to_did[eeid] = edid
         return eid_to_did
 
+    def _lookup_authoritative_dids(self, eids: Sequence[str]) -> dict[str, str]:
+        """Resolve explicit ``entity_id -> did`` bindings from manager and HA registries only."""
+        want = {e for raw in eids if (e := str(raw or "").strip().lower())}
+        if not want:
+            return {}
+        mgr_map = self._build_eid_did_map()
+        out = {e: mgr_map[e] for e in want if mgr_map.get(e)}
+        hass = getattr(self, "hass", None)
+        if hass is not None and len(out) < len(want):
+            with contextlib.suppress(Exception):
+                from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+                ereg = er.async_get(hass)
+                dreg = dr.async_get(hass)
+                for eid in want:
+                    if eid in out:
+                        continue
+                    reg_e = ereg.async_get(eid) if hasattr(ereg, "async_get") else None
+                    if reg_e is None or not getattr(reg_e, "device_id", None):
+                        continue
+                    dev = dreg.async_get(reg_e.device_id) if hasattr(dreg, "async_get") else None
+                    if dev is None:
+                        continue
+                    for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                        if ns == DOMAIN and ident:
+                            out[eid] = ident
+                            break
+                    else:
+                        if getattr(dev, "id", None):
+                            out[eid] = f"ha_{dev.id}"
+        return out
+
+    def _resolve_member_did_map(self, cfg: Mapping[str, Any]) -> dict[str, str]:
+        """Bind each member entity_id explicitly without positional guessing on compressed lists."""
+        auth_map = self._lookup_authoritative_dids(self._entity_ids)
+        explicit_map = _norm_member_did_map(cfg.get("member_did_map"), self._entity_ids)
+        raw_dids = [str(x or "").strip()[:128] for x in (cfg.get("member_dids") or ())]
+        use_positional = len(raw_dids) == len(self._entity_ids)
+        prev_eids = getattr(self, "_member_did_map", {}) or {}
+        prev_pos = [prev_eids.get(e, "") for e in self._entity_ids]
+        prefer_raw_dids = (
+            use_positional
+            and raw_dids != prev_pos
+            and bool(explicit_map)
+            and explicit_map == prev_eids
+        )
+        out: dict[str, str] = {}
+        for idx, raw_eid in enumerate(self._entity_ids):
+            eid = str(raw_eid or "").strip().lower()
+            if not eid:
+                continue
+            did = auth_map.get(eid, "")
+            if not did:
+                if prefer_raw_dids and use_positional:
+                    did = raw_dids[idx]
+                elif explicit_map:
+                    did = explicit_map.get(eid, "")
+                elif use_positional:
+                    did = raw_dids[idx]
+            if did:
+                out[eid] = did
+        return out
+
+    def _reconcile_member_identities(self) -> set[str]:
+        """Detect runtime manager/registry DID changes and clear stale member state immediately."""
+        auth_map = self._lookup_authoritative_dids(self._entity_ids)
+        if not auth_map:
+            return set()
+        rebound: set[str] = set()
+        for eid, new_did in auth_map.items():
+            rec = self._members.member(eid)
+            if rec is not None and rec.identity.did != new_did:
+                if self._members.reset_member_for_rebind(eid, new_did):
+                    self._member_did_map[eid] = new_did
+                    self._pending_sync_eids.discard(eid)
+                    rebound.add(eid)
+        if rebound:
+            self._sync_legacy_cap_views()
+        return rebound
+
     @staticmethod
     def _norm_transport_kind(raw: Any) -> str:
         val = getattr(raw, "value", raw)
@@ -629,14 +795,13 @@ class UniHomeLightGroupEntity(LightEntity):
                 if dev_id and dreg is not None and hasattr(dreg, "async_get"):
                     with contextlib.suppress(Exception):
                         dev = dreg.async_get(dev_id)
-                        for ns, ident in (getattr(dev, "identifiers", ()) or ()):
-                            if ns == DOMAIN and isinstance(ident, str):
+                        for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                            if ns == DOMAIN and ident:
                                 did = ident
                                 break
-        if not did and len(self._member_dids) == len(self._entity_ids):
-            with contextlib.suppress(ValueError):
-                idx = [e.lower() for e in self._entity_ids].index(eid_low)
-                did = str(self._member_dids[idx] or "").strip()
+        if not did:
+            rec = self._members.member(eid_low)
+            did = (rec.identity.did if rec is not None else "") or self._member_did_map.get(eid_low, "")
         if not did:
             return "unknown"
 
@@ -725,6 +890,12 @@ class UniHomeLightGroupEntity(LightEntity):
     def _schedule_sync_check(self, delay_s: float) -> None:
         if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
             return
+        if self._group_cmd_inflight:
+            self._pending_sync_eids.clear()
+            self._sync_target_on = None
+            self._sync_target_until = 0.0
+            self._sync_reschedule = False
+            return
         self._cancel_sync_timer()
         loop = getattr(self.hass, "loop", None)
         if loop is None:
@@ -737,6 +908,12 @@ class UniHomeLightGroupEntity(LightEntity):
     def _on_sync_timer(self) -> None:
         self._sync_handle = None
         if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
+            return
+        if self._group_cmd_inflight:
+            self._pending_sync_eids.clear()
+            self._sync_target_on = None
+            self._sync_target_until = 0.0
+            self._sync_reschedule = False
             return
         prev = self._sync_task
         if prev is not None and not prev.done():
@@ -751,9 +928,39 @@ class UniHomeLightGroupEntity(LightEntity):
             if self._sync_task is done_task:
                 self._sync_task = None
             if not done_task.cancelled():
-                done_task.exception()
+                exc = done_task.exception()
+                if exc is not None:
+                    _LOG.warning(
+                        "light group %s sync_on_off task failed: %s",
+                        self.group_id,
+                        exc,
+                        exc_info=exc,
+                    )
 
         task.add_done_callback(_done)
+
+    async def _async_run_branch_calls(
+        self, calls: Sequence[Any], *, label: str
+    ) -> list[BaseException]:
+        if not calls:
+            return []
+        tasks = [asyncio.ensure_future(c) for c in calls]
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        errors: list[BaseException] = []
+        for res in results:
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            if isinstance(res, BaseException):
+                errors.append(res)
+                _LOG.warning("light group %s %s branch failed: %s", self.group_id, label, res)
+        return errors
 
     async def _async_call_eids_on_off(self, eids: Sequence[str], turn_on: bool) -> None:
         hass = getattr(self, "hass", None)
@@ -771,11 +978,18 @@ class UniHomeLightGroupEntity(LightEntity):
             tasks.append(svcs.async_call("light", svc, {"entity_id": light_eids}, blocking=True, context=ctx))
         if sw_eids:
             tasks.append(svcs.async_call("switch", svc, {"entity_id": sw_eids}, blocking=True, context=ctx))
-        if tasks:
-            await asyncio.gather(*tasks)
+        errors = await self._async_run_branch_calls(tasks, label=f"sync_{svc}")
+        if errors:
+            raise errors[0]
 
     async def _async_enforce_sync_on_off(self) -> None:
         if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
+            return
+        if self._group_cmd_inflight:
+            self._pending_sync_eids.clear()
+            self._sync_target_on = None
+            self._sync_target_until = 0.0
+            self._sync_reschedule = False
             return
         if self._group_cmd_inflight:
             return
@@ -828,6 +1042,12 @@ class UniHomeLightGroupEntity(LightEntity):
             self._sync_sending = False
         if self._disabled or not self._sync_on_off or getattr(self, "hass", None) is None:
             return
+        if self._group_cmd_inflight:
+            self._pending_sync_eids.clear()
+            self._sync_target_on = None
+            self._sync_target_until = 0.0
+            self._sync_reschedule = False
+            return
         on2, off2 = self._avail_on_off_members()
         if self._sync_reschedule:
             self._sync_reschedule = False
@@ -862,10 +1082,12 @@ class UniHomeLightGroupEntity(LightEntity):
         now = time.monotonic()
         eid = ""
         is_edge = False
+        is_recovery_edge = False
         is_own_sync = False
         is_ha_origin = False
         is_straggler_rollback = False
         edge_on = False
+        new_s = ""
 
         if event is not None:
             ev_data = getattr(event, "data", None) or {}
@@ -877,7 +1099,8 @@ class UniHomeLightGroupEntity(LightEntity):
             ).strip().lower()
             old_s = str(getattr(ev_data.get("old_state"), "state", "") or "").lower()
             new_s = str(getattr(ev_data.get("new_state"), "state", "") or "").lower()
-            is_edge = new_s in ("on", "off") and old_s != new_s
+            is_edge = old_s in ("on", "off") and new_s in ("on", "off") and old_s != new_s
+            is_recovery_edge = old_s in (STATE_UNAVAILABLE, STATE_UNKNOWN, "") and new_s in ("on", "off")
 
             ev_ctx = getattr(event, "context", None)
             ev_ctx_id = str(getattr(ev_ctx, "id", "") or "") if ev_ctx is not None else ""
@@ -974,6 +1197,17 @@ class UniHomeLightGroupEntity(LightEntity):
 
                     if self._sync_task is None or self._sync_task.done():
                         self._schedule_sync_check(delay_s)
+                elif (
+                    is_recovery_edge
+                    and not is_own_sync
+                    and self._consensus_on is not None
+                    and (new_s == "on") != self._consensus_on
+                ):
+                    if self._sync_target_on is None or now >= self._sync_target_until:
+                        self._sync_target_on = self._consensus_on
+                        self._sync_target_until = now + _SYNC_CMD_WINDOW_S
+                    if self._sync_task is None or self._sync_task.done():
+                        self._schedule_sync_check(0.05)
             elif not self._sync_sending:
                 self._cancel_sync_timer()
                 if len(on_eids) + len(off_eids) >= 2:
@@ -990,12 +1224,13 @@ class UniHomeLightGroupEntity(LightEntity):
             last_on = self._last_written_edge[0] if self._last_written_edge is not None else None
             # Only probe all member states during an armed coalesce window if an on/off
             # edge event could plausibly flip the group's on/off edge.
-            if not (is_edge and (last_on is None or edge_on != last_on or self._all_mode)):
+            next_on = edge_on if is_edge else (new_s == "on")
+            if not ((is_edge or is_recovery_edge) and (last_on is None or next_on != last_on or self._all_mode)):
                 return
         cur_edge = self._fast_edge_pair()
         if self._last_written_edge is None or cur_edge != self._last_written_edge:
             self._cancel_coalesce()
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
             return
         if self._coalesce_handle is not None:
             return
@@ -1006,7 +1241,7 @@ class UniHomeLightGroupEntity(LightEntity):
         if loop is not None and callable(getattr(loop, "call_later", None)):
             self._coalesce_handle = loop.call_later(0.15, self._flush_coalesced_state)
         else:
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -1083,40 +1318,61 @@ class UniHomeLightGroupEntity(LightEntity):
                 vals.append(v)
         return vals
 
+    def _sync_legacy_cap_views(self) -> None:
+        self._cap_modes = self._members.aggregate_color_modes()
+        self._cap_min_k = self._members.aggregate_min_k()
+        self._cap_max_k = self._members.aggregate_max_k()
+        self._cap_effects = self._members.aggregate_effects()
+
+    def _observe_member_states(self, m_states: list[tuple[str, Any]]) -> None:
+        now = time.monotonic()
+        for eid, st in m_states:
+            attrs = getattr(st, "attributes", None) or {}
+            is_light = eid.startswith("light.")
+            ms = _member_mode_strs(attrs) if is_light else set()
+            cmodes = _mode_strs_to_color_modes(ms) if ms else set()
+            lo_k = _safe_int_attr(attrs, "min_color_temp_kelvin") if is_light else None
+            hi_k = _safe_int_attr(attrs, "max_color_temp_kelvin") if is_light else None
+            raw_fx = attrs.get("effect_list") if is_light else None
+            effects = (
+                [str(fx).strip() for fx in raw_fx if str(fx or "").strip()]
+                if isinstance(raw_fx, (list, tuple))
+                else ()
+            )
+            sf = int(attrs.get("supported_features") or 0) if is_light else 0
+            self._members.observe_state(
+                eid,
+                st,
+                mode_strs=ms,
+                color_modes=cmodes,
+                min_k=lo_k,
+                max_k=hi_k,
+                effects=effects,
+                supported_features=sf,
+                now=now,
+            )
+        self._sync_legacy_cap_views()
+
+    def _ensure_observed(self) -> None:
+        if self._observed_in_write:
+            return
+        self._observe_member_states(self._member_states())
+        if self._cached_mstates is not None:
+            self._observed_in_write = True
+
     @property
     def supported_color_modes(self) -> set[ColorMode]:
-        modes: set[ColorMode] = set()
-        for eid, st in self._member_states():
-            if not eid.startswith("light."):
-                continue
-            attrs = getattr(st, "attributes", None) or {}
-            ms = _member_mode_strs(attrs)
-            if ms & _COLOR_CAPABLE_MODES:
-                modes.add(ColorMode.RGB)
-            if "color_temp" in ms:
-                modes.add(ColorMode.COLOR_TEMP)
-            if "brightness" in ms:
-                modes.add(ColorMode.BRIGHTNESS)
-            if "onoff" in ms:
-                modes.add(ColorMode.ONOFF)
-        if modes:
-            self._cap_modes |= modes
+        self._ensure_observed()
         return _filter_color_modes(set(self._cap_modes))
 
     @property
     def min_color_temp_kelvin(self) -> int:
-        lo_vals = self._member_int_attrs("min_color_temp_kelvin")
-        if lo_vals:
-            cur_min = min(lo_vals)
-            self._cap_min_k = cur_min if self._cap_min_k is None else min(self._cap_min_k, cur_min)
+        self._ensure_observed()
         return self._cap_min_k if self._cap_min_k is not None else 2700
 
     @property
     def max_color_temp_kelvin(self) -> int:
-        hi_vals = self._member_int_attrs("max_color_temp_kelvin")
-        if hi_vals:
-            cur_max = max(hi_vals)
-            self._cap_max_k = cur_max if self._cap_max_k is None else max(self._cap_max_k, cur_max)
+        self._ensure_observed()
         return self._cap_max_k if self._cap_max_k is not None else 6500
 
     @property
@@ -1161,17 +1417,7 @@ class UniHomeLightGroupEntity(LightEntity):
 
     @property
     def effect_list(self) -> list[str] | None:
-        seen_set = set(self._cap_effects)
-        for eid, st in self._member_states():
-            if not eid.startswith("light."):
-                continue
-            effects = (getattr(st, "attributes", None) or {}).get("effect_list")
-            if isinstance(effects, (list, tuple)):
-                for fx in effects:
-                    fx_s = str(fx or "").strip()
-                    if fx_s and fx_s not in seen_set:
-                        seen_set.add(fx_s)
-                        self._cap_effects.append(fx_s)
+        self._ensure_observed()
         return list(self._cap_effects) if self._cap_effects else None
 
     @property
@@ -1216,13 +1462,18 @@ class UniHomeLightGroupEntity(LightEntity):
         self._split_since = 0.0
         self._first_edge_eid = None
         ctx = getattr(self, "_context", None)
-        attr_t = getattr(ha_light, "ATTR_TRANSITION", "transition")
+        attr_t = ATTR_TRANSITION
         tasks: list[Any] = []
         sw_eids = [e for e in self._entity_ids if e.startswith("switch.")]
         if sw_eids:
+            for se in sw_eids:
+                self._members.mark_command(se)
             tasks.append(
                 hass.services.async_call("switch", "turn_on", {"entity_id": sw_eids}, blocking=True, context=ctx)
             )
+        rebound = self._reconcile_member_identities()
+        if rebound:
+            self._observe_member_states(self._member_states())
         states = getattr(hass, "states", None)
         buckets: dict[tuple[tuple[str, Any], ...], tuple[dict[str, Any], list[str]]] = {}
         for le in self._entity_ids:
@@ -1230,24 +1481,47 @@ class UniHomeLightGroupEntity(LightEntity):
                 continue
             st = states.get(le) if states is not None else None
             attrs = getattr(st, "attributes", None) or {}
+            st_low = str(getattr(st, "state", "") or "").lower()
+            is_online = st is not None and st_low in ("on", "off")
+            learned = self._members.member_caps(le)
             ms = _member_mode_strs(attrs)
+            has_live_modes = is_online and bool(ms)
+            if not ms and learned is not None and learned.raw_mode_strs:
+                ms = set(learned.raw_mode_strs)
             sf = int(attrs.get("supported_features") or 0)
+            if sf <= 0 and not has_live_modes and learned is not None and learned.supported_features > 0:
+                sf = learned.supported_features
             params: dict[str, Any] = {}
             if attr_t in kwargs and (sf & int(LightEntityFeature.TRANSITION)):
                 params[attr_t] = kwargs[attr_t]
             if ATTR_BRIGHTNESS in kwargs and (not ms or (ms & _BRIGHT_CAPABLE_MODES)):
                 params[ATTR_BRIGHTNESS] = kwargs[ATTR_BRIGHTNESS]
             if ATTR_COLOR_TEMP_KELVIN in kwargs and (not ms or "color_temp" in ms):
-                lo_k = _safe_int_attr(attrs, "min_color_temp_kelvin") or 2000
-                hi_k = _safe_int_attr(attrs, "max_color_temp_kelvin") or 6500
+                lo_k = (
+                    _safe_int_attr(attrs, "min_color_temp_kelvin")
+                    or (None if has_live_modes else (learned.min_color_temp_kelvin if learned is not None else None))
+                    or 2000
+                )
+                hi_k = (
+                    _safe_int_attr(attrs, "max_color_temp_kelvin")
+                    or (None if has_live_modes else (learned.max_color_temp_kelvin if learned is not None else None))
+                    or 6500
+                )
                 req_k = round(float(kwargs[ATTR_COLOR_TEMP_KELVIN]))
                 params[ATTR_COLOR_TEMP_KELVIN] = max(lo_k, min(hi_k, req_k))
             if ATTR_RGB_COLOR in kwargs and (ms & _COLOR_CAPABLE_MODES):
                 params[ATTR_RGB_COLOR] = tuple(kwargs[ATTR_RGB_COLOR])
             if ATTR_EFFECT in kwargs:
-                fx_list = attrs.get("effect_list") or ()
+                live_fx = attrs.get("effect_list")
+                if isinstance(live_fx, (list, tuple)) and live_fx:
+                    fx_list = live_fx
+                elif not has_live_modes and learned is not None and learned.effect_list:
+                    fx_list = learned.effect_list
+                else:
+                    fx_list = ()
                 if kwargs[ATTR_EFFECT] in fx_list:
                     params[ATTR_EFFECT] = kwargs[ATTR_EFFECT]
+            self._members.mark_command(le)
             bkey = tuple(sorted(params.items()))
             bucket = buckets.get(bkey)
             if bucket is None:
@@ -1265,14 +1539,19 @@ class UniHomeLightGroupEntity(LightEntity):
                     context=ctx,
                 )
             )
+        errors: list[BaseException] = []
+        self._group_cmd_count += 1
         self._group_cmd_inflight = True
         try:
             if tasks:
-                await asyncio.gather(*tasks)
+                errors = await self._async_run_branch_calls(tasks, label="turn_on")
         finally:
-            self._group_cmd_inflight = False
+            self._group_cmd_count = max(0, self._group_cmd_count - 1)
+            self._group_cmd_inflight = self._group_cmd_count > 0
         if self._sync_on_off and not self._disabled:
             self._schedule_sync_check(_SYNC_CMD_VERIFY_S)
+        if errors:
+            raise errors[0]
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         hass = getattr(self, "hass", None)
@@ -1289,7 +1568,7 @@ class UniHomeLightGroupEntity(LightEntity):
         self._split_since = 0.0
         self._first_edge_eid = None
         ctx = getattr(self, "_context", None)
-        attr_t = getattr(ha_light, "ATTR_TRANSITION", "transition")
+        attr_t = ATTR_TRANSITION
         tasks: list[Any] = []
         light_eids = [e for e in self._entity_ids if e.startswith("light.")]
         sw_eids = [e for e in self._entity_ids if e.startswith("switch.")]
@@ -1304,14 +1583,19 @@ class UniHomeLightGroupEntity(LightEntity):
             tasks.append(
                 hass.services.async_call("switch", "turn_off", {"entity_id": sw_eids}, blocking=True, context=ctx)
             )
+        errors: list[BaseException] = []
+        self._group_cmd_count += 1
         self._group_cmd_inflight = True
         try:
             if tasks:
-                await asyncio.gather(*tasks)
+                errors = await self._async_run_branch_calls(tasks, label="turn_off")
         finally:
-            self._group_cmd_inflight = False
+            self._group_cmd_count = max(0, self._group_cmd_count - 1)
+            self._group_cmd_inflight = self._group_cmd_count > 0
         if self._sync_on_off and not self._disabled:
             self._schedule_sync_check(_SYNC_CMD_VERIFY_S)
+        if errors:
+            raise errors[0]
 
 
 class LightGroupManager:
@@ -1326,6 +1610,15 @@ class LightGroupManager:
         self._last_reg_sync_sig: tuple[Any, ...] | None = None
         self._last_applied_config: dict[str, dict[str, Any]] | None = None
         self._managed_hidden_eids: set[str] = set()
+        self._hidden_store_loaded: bool = False
+        self._hidden_store_task: asyncio.Task[None] | None = None
+        self._hidden_store_lock: asyncio.Lock = asyncio.Lock()
+        self._hidden_store_dirty: bool = False
+        self._latest_wanted_hidden: set[str] = set()
+        self._hidden_store: Any = None
+        self._hidden_store_retry_handle: Any = None
+        self._hidden_store_retry_attempts: int = 0
+        self._stopped: bool = False
 
     def config(self) -> dict[str, dict[str, Any]]:
         return normalize_light_groups(self.runtime.option("light_groups"))
@@ -1346,7 +1639,16 @@ class LightGroupManager:
             return
         self.apply_options()
 
+    def _cancel_hidden_store_retry(self) -> None:
+        handle, self._hidden_store_retry_handle = self._hidden_store_retry_handle, None
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                handle.cancel()
+
     async def async_stop(self) -> None:
+        self._stopped = True
+        self._cancel_hidden_store_retry()
+        self._hidden_store_retry_attempts = 0
         for ent in self._entities.values():
             ent.mark_disabled()
         self._entities.clear()
@@ -1354,6 +1656,11 @@ class LightGroupManager:
         self._last_reg_sync_sig = None
         self._last_applied_config = None
         self._managed_hidden_eids.clear()
+        htask, self._hidden_store_task = self._hidden_store_task, None
+        if htask is not None and not htask.done():
+            htask.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await htask
 
     def sync_entities(self) -> None:
         if self._light_adder is None:
@@ -1413,13 +1720,30 @@ class LightGroupManager:
             )
             if not is_unihome_dev or not callable(entries_for_dev):
                 continue
+            dev_model = str(getattr(dev, "model", "") or "").lower()
+            if any(k in dev_model for k in (".bhf_light.", "bath-heater", "bath_heater")):
+                continue
             dev_ents = list(entries_for_dev(ereg, dev_id, include_disabled_entities=True))
             ctrl_eids = [
                 str(getattr(e, "entity_id", "") or "")
                 for e in dev_ents
                 if getattr(e, "disabled_by", None) is None
                 and getattr(e, "entity_category", None) is None
-                and str(getattr(e, "entity_id", "") or "").split(".", 1)[0] in ("light", "switch")
+                and str(getattr(e, "entity_id", "") or "").split(".", 1)[0]
+                in (
+                    "light",
+                    "switch",
+                    "climate",
+                    "fan",
+                    "cover",
+                    "humidifier",
+                    "water_heater",
+                    "vacuum",
+                    "lock",
+                    "media_player",
+                    "valve",
+                    "alarm_control_panel",
+                )
             ]
             if ctrl_eids and all(ce in direct_eids for ce in ctrl_eids):
                 for e in dev_ents:
@@ -1460,7 +1784,14 @@ class LightGroupManager:
                     continue
                 direct_wanted.add(eid)
         wanted_hidden = self._expand_group_hidden_entities(direct_wanted, dreg=dreg, ereg=ereg, er_mod=er_mod)
-        prev_eids = set(self._managed_hidden_eids)
+        entry_id = str(getattr(self.entry, "entry_id", None) or "_default")
+        hass_data = getattr(self.hass, "data", None)
+        cache_hidden: set[str] = set()
+        if isinstance(hass_data, dict):
+            hidden_by_entry = hass_data.get(f"{DOMAIN}._lg_hidden")
+            if isinstance(hidden_by_entry, Mapping) and isinstance(hidden_by_entry.get(entry_id), (set, list, tuple)):
+                cache_hidden = {str(e).strip().lower() for e in hidden_by_entry[entry_id] if e}
+        prev_eids = set(self._managed_hidden_eids) | cache_hidden
         if self._last_applied_config:
             prev_direct: set[str] = set()
             for row in self._last_applied_config.values():
@@ -1481,6 +1812,7 @@ class LightGroupManager:
             with contextlib.suppress(Exception):
                 from homeassistant.components.homeassistant import exposed_entities as ee_mod
 
+        before_managed = set(self._managed_hidden_eids)
         for eid in wanted_hidden:
             reg_e = ereg.async_get(eid) if hasattr(ereg, "async_get") else None
             if reg_e is None:
@@ -1504,6 +1836,155 @@ class LightGroupManager:
                 if cur_hidden == int_hider or str(cur_hidden) == str(int_hider):
                     upd_ent(eid, hidden_by=None)
             self._managed_hidden_eids.discard(eid)
+        if isinstance(hass_data, dict):
+            hass_data.setdefault(f"{DOMAIN}._lg_hidden", {})[entry_id] = set(self._managed_hidden_eids)
+        self._schedule_hidden_store_sync(
+            entry_id=entry_id,
+            wanted_hidden=wanted_hidden,
+            changed=(self._managed_hidden_eids != before_managed or bool(cache_hidden - wanted_hidden)),
+        )
+
+    def _get_hidden_store(self, entry_id: str) -> Any:
+        if self._hidden_store is not None:
+            return self._hidden_store
+        if self.hass is None:
+            return None
+        try:
+            from homeassistant.helpers.storage import Store
+
+            try:
+                self._hidden_store = Store(self.hass, 1, f"{DOMAIN}.{entry_id}.lg_hidden", private=True)
+            except TypeError:
+                self._hidden_store = Store(self.hass, 1, f"{DOMAIN}.{entry_id}.lg_hidden")
+        except Exception:
+            return None
+        return self._hidden_store
+
+    def _schedule_hidden_store_retry(self, *, entry_id: str, delay_s: float) -> None:
+        self._cancel_hidden_store_retry()
+        if self.hass is None or getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False):
+            return
+        loop = getattr(self.hass, "loop", None)
+        if loop is None:
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+        if loop is None or not callable(getattr(loop, "call_later", None)):
+            return
+
+        def _retry() -> None:
+            self._hidden_store_retry_handle = None
+            if self.hass is None or getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False):
+                return
+            self._schedule_hidden_store_sync(
+                entry_id=entry_id,
+                wanted_hidden=self._latest_wanted_hidden,
+                changed=False,
+                _from_retry=True,
+            )
+
+        with contextlib.suppress(Exception):
+            self._hidden_store_retry_handle = loop.call_later(delay_s, _retry)
+
+    def _schedule_hidden_store_sync(
+        self, *, entry_id: str, wanted_hidden: set[str], changed: bool, _from_retry: bool = False
+    ) -> None:
+        if self.hass is None or getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False):
+            self._cancel_hidden_store_retry()
+            return
+        self._latest_wanted_hidden = set(wanted_hidden)
+        if changed:
+            self._hidden_store_dirty = True
+            self._hidden_store_retry_attempts = 0
+            self._cancel_hidden_store_retry()
+        if self._hidden_store_loaded and not changed and not self._hidden_store_dirty:
+            return
+        if not changed and not _from_retry and (
+            self._hidden_store_retry_handle is not None or self._hidden_store_retry_attempts >= 5
+        ):
+            return
+        spawn = getattr(self.hass, "async_create_task", None)
+        if not callable(spawn):
+            return
+        if self._hidden_store_task is not None and not self._hidden_store_task.done():
+            return
+
+        async def _sync_store() -> None:
+            lock = getattr(self, "_hidden_store_lock", None)
+            if lock is None:
+                lock = self._hidden_store_lock = asyncio.Lock()
+            save_failed = False
+            try:
+                async with lock:
+                    st = self._get_hidden_store(entry_id)
+                    if st is None:
+                        save_failed = True
+                        return
+                    if not self._hidden_store_loaded:
+                        raw = None
+                        with contextlib.suppress(Exception):
+                            raw = await st.async_load()
+                        self._hidden_store_loaded = True
+                        if isinstance(raw, Mapping) and isinstance(raw.get("hidden"), (list, tuple)):
+                            persisted = {str(e).strip().lower() for e in raw["hidden"] if e}
+                            orphan = persisted - self._latest_wanted_hidden
+                            if orphan and not getattr(self.runtime, "_stopped", False) and not getattr(self, "_stopped", False):
+                                with contextlib.suppress(Exception):
+                                    from homeassistant.helpers import entity_registry as er
+
+                                    ereg = er.async_get(self.hass)
+                                    hider_cls = getattr(er, "RegistryEntryHider", None)
+                                    int_hider = (
+                                        getattr(hider_cls, "INTEGRATION", "integration")
+                                        if hider_cls is not None
+                                        else "integration"
+                                    )
+                                    upd_ent = getattr(ereg, "async_update_entity", None)
+                                    if callable(upd_ent):
+                                        for eid in orphan:
+                                            reg_e = ereg.async_get(eid) if hasattr(ereg, "async_get") else None
+                                            cur_hidden = getattr(reg_e, "hidden_by", None) if reg_e is not None else None
+                                            if cur_hidden == int_hider or str(cur_hidden) == str(int_hider):
+                                                upd_ent(eid, hidden_by=None)
+                        self._hidden_store_dirty = True
+                    while (
+                        self._hidden_store_dirty
+                        and not getattr(self.runtime, "_stopped", False)
+                        and not getattr(self, "_stopped", False)
+                    ):
+                        self._hidden_store_dirty = False
+                        cur_list = sorted(self._managed_hidden_eids)
+                        try:
+                            await st.async_save({"hidden": cur_list})
+                        except Exception:
+                            self._hidden_store_dirty = True
+                            save_failed = True
+                            break
+                        self._hidden_store_retry_attempts = 0
+                        self._cancel_hidden_store_retry()
+            finally:
+                self._hidden_store_task = None
+                stopped = bool(getattr(self.runtime, "_stopped", False) or getattr(self, "_stopped", False))
+                if stopped:
+                    self._cancel_hidden_store_retry()
+                elif self._hidden_store_dirty:
+                    if save_failed:
+                        attempt = self._hidden_store_retry_attempts + 1
+                        if attempt <= 5:
+                            self._hidden_store_retry_attempts = attempt
+                            self._schedule_hidden_store_retry(
+                                entry_id=entry_id,
+                                delay_s=min(60.0, 2.0 ** attempt),
+                            )
+                    elif callable(getattr(self.hass, "async_create_task", None)):
+                        with contextlib.suppress(Exception):
+                            t2 = self.hass.async_create_task(_sync_store())
+                            if isinstance(t2, asyncio.Task):
+                                self._hidden_store_task = t2
+
+        with contextlib.suppress(Exception):
+            t = spawn(_sync_store())
+            if isinstance(t, asyncio.Task):
+                self._hidden_store_task = t
 
     def _sync_registries(self) -> None:
         if self.hass is None or getattr(self.runtime, "_stopped", False):
@@ -1562,8 +2043,8 @@ class LightGroupManager:
             )
             rm_dev = getattr(dreg, "async_remove_device", None)
             for dev in dev_entries:
-                for ns, ident in getattr(dev, "identifiers", ()) or ():
-                    if ns == DOMAIN and isinstance(ident, str) and ident.startswith("group.uh_"):
+                for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                    if ns == DOMAIN and ident.startswith("group.uh_"):
                         if ident not in valid_dev_idents and callable(rm_dev):
                             rm_dev(dev.id)
                         break
@@ -1598,17 +2079,18 @@ class LightGroupManager:
             self._last_reg_sync_sig = None
             _LOG.debug("light group registry sync deferred", exc_info=True)
 
-    def resolve_members_meta(
+    def resolve_members_meta_map(
         self,
         entities: Sequence[str],
         *,
         explicit_dids: Sequence[str] = (),
-    ) -> tuple[list[str], str, str]:
-        """Resolve member DIDs plus unambiguous inferred ``(room, home)`` from member entities."""
+        explicit_did_map: Mapping[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str], str, str]:
+        """Resolve explicit ``entity_id -> did`` bindings plus inferred ``(room, home)``."""
         norm_entities = _norm_entity_list(entities)
         want_eids = set(norm_entities)
-        dids: list[str] = list(_norm_did_list(explicit_dids))
-        seen_dids = set(dids)
+        raw_explicit_dids = [str(x or "").strip()[:128] for x in explicit_dids]
+        explicit_map = _norm_member_did_map(explicit_did_map, norm_entities)
         rooms: set[str] = set()
         homes: set[str] = set()
 
@@ -1647,8 +2129,8 @@ class LightGroupManager:
                         eid_area_room[eid] = area_map[aid]
                     if eid in eid_to_did or dev is None:
                         continue
-                    for ns, ident in getattr(dev, "identifiers", ()) or ():
-                        if ns == DOMAIN and isinstance(ident, str):
+                    for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                        if ns == DOMAIN and ident:
                             eid_to_did[eid] = ident
                             break
                     else:
@@ -1662,12 +2144,22 @@ class LightGroupManager:
         batch_home_fn = getattr(self.runtime, "resolve_devices_home_batch", None)
         home_fn = getattr(self.runtime, "resolve_device_home_for_did", None)
 
+        use_positional = len(raw_explicit_dids) == len(norm_entities)
+        did_map: dict[str, str] = {}
+        dids: list[str] = []
+        seen_dids: set[str] = set()
         member_queries: list[tuple[str, str | None]] = []
-        for eid in norm_entities:
+        for idx, eid in enumerate(norm_entities):
             mdid = eid_to_did.get(eid, "")
-            if mdid and mdid not in seen_dids:
-                seen_dids.add(mdid)
-                dids.append(mdid)
+            if not mdid and eid in explicit_map:
+                mdid = explicit_map[eid]
+            if not mdid and use_positional:
+                mdid = raw_explicit_dids[idx]
+            if mdid:
+                did_map[eid] = mdid
+                if mdid not in seen_dids:
+                    seen_dids.add(mdid)
+                    dids.append(mdid)
             rm_val = eid_area_room.get(eid, "")
             if not rm_val and mdid and mdid in hub_devs:
                 info = hub_devs[mdid]
@@ -1696,6 +2188,19 @@ class LightGroupManager:
 
         inferred_room = next(iter(rooms)) if len(rooms) == 1 else ""
         inferred_home = next(iter(homes)) if len(homes) == 1 else ""
+        return dids, did_map, inferred_room, inferred_home
+
+    def resolve_members_meta(
+        self,
+        entities: Sequence[str],
+        *,
+        explicit_dids: Sequence[str] = (),
+        explicit_did_map: Mapping[str, str] | None = None,
+    ) -> tuple[list[str], str, str]:
+        """Resolve member DIDs plus unambiguous inferred ``(room, home)`` from member entities."""
+        dids, _did_map, inferred_room, inferred_home = self.resolve_members_meta_map(
+            entities, explicit_dids=explicit_dids, explicit_did_map=explicit_did_map
+        )
         return dids, inferred_room, inferred_home
 
     def _build_panel_device_row(
@@ -1757,6 +2262,11 @@ class LightGroupManager:
                 "hide_members": bool(cfg_row.get("hide_members", False)),
                 "group_id": gid,
             }
+        lg_disabled = False
+        if eid and ereg is not None:
+            with contextlib.suppress(Exception):
+                ent_reg_obj = ereg.async_get(eid)
+                lg_disabled = ent_reg_obj is not None and getattr(ent_reg_obj, "disabled_by", None) is not None
         ent_list = [{
             "key": "light",
             "entity_id": eid,
@@ -1764,7 +2274,7 @@ class LightGroupManager:
             "platform": "light",
             "domain": "light",
             "primary": True,
-            "disabled": False,
+            "disabled": lg_disabled,
             "cur_val": st_val,
             "state": st_val,
             "attributes": attrs,
@@ -1801,6 +2311,7 @@ class LightGroupManager:
             "group_members": list(cfg_row.get("member_dids") or ()),
             "light_group_id": gid,
             "light_group_entities": list(cfg_row["entities"]),
+            "light_group_member_dids": dict(cfg_row.get("member_did_map") or {}),
             "light_group_all_mode": bool(cfg_row.get("all_mode", False)),
             "light_group_sync_on_off": bool(cfg_row.get("sync_on_off", False)),
             "light_group_hide_members": bool(cfg_row.get("hide_members", False)),

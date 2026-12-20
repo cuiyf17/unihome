@@ -124,6 +124,7 @@ def test_default_registry_has_aqara_and_skips_duplicate_entry_point():
         "homeconnect",
         "hue",
         "midea",
+        "panasonic",
         "shelly",
         "tplink",
         "tuya",

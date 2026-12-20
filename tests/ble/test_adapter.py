@@ -285,3 +285,152 @@ async def test_bleak_source_stop_resets_state_on_error(bus):
     with pytest.raises(RuntimeError):
         await src.stop()
     assert src.running is False and src._scanner is None
+
+
+def test_accept_v4_counter_window_wrap_and_reboot(bus):
+    from collections import deque
+    from unihome.ble.adapter import _REBOOT_SILENCE_S, _Dev
+
+    a = BleAdapter(bus)
+    dev = _Dev(mac=MAC, did="ble_x", model="", name="", key=KEY, hub_did="", recent=deque(maxlen=8))
+    dev.auth_payloads = deque(maxlen=8)
+
+    # Initial packet
+    assert a._accept_v4_counter(dev, 100, 1000.0) is True
+    assert (dev.max_cnt, dev.cnt_mask) == (100, 1)
+
+    # Strictly increasing (small and >=64 jump)
+    assert a._accept_v4_counter(dev, 105, 1001.0) is True
+    assert (dev.max_cnt, dev.cnt_mask) == (105, (1 << 5) | 1)
+
+    # Out-of-order within 64-bit window (bwd = 2 -> cnt=103) accepted once, then replay rejected
+    assert a._accept_v4_counter(dev, 103, 1002.0) is True
+    assert dev.cnt_mask & (1 << 2)
+    assert a._accept_v4_counter(dev, 103, 1003.0) is False
+    assert a._accept_v4_counter(dev, 105, 1003.0) is False  # fwd == 0
+
+    # Jump >= 64 resets window to just the new bit
+    assert a._accept_v4_counter(dev, 200, 1004.0) is True
+    assert (dev.max_cnt, dev.cnt_mask) == (200, 1)
+    assert a._accept_v4_counter(dev, 130, 1005.0) is False  # bwd = 70 >= 64 (outside window)
+
+    # 32-bit wraparound: 0xFFFFFFFE -> 0 -> 2, then out-of-order 0xFFFFFFFF & 1
+    dev2 = _Dev(mac=MAC, did="ble_y", model="", name="", key=KEY, hub_did="", recent=deque(maxlen=8))
+    assert a._accept_v4_counter(dev2, 0xFFFFFFFE, 1000.0) is True
+    assert a._accept_v4_counter(dev2, 0, 1001.0) is True
+    assert a._accept_v4_counter(dev2, 2, 1002.0) is True
+    assert a._accept_v4_counter(dev2, 1, 1003.0) is True  # bwd=1 in window
+    assert a._accept_v4_counter(dev2, 0xFFFFFFFF, 1004.0) is True  # bwd=3 across wrap
+    assert a._accept_v4_counter(dev2, 0xFFFFFFFF, 1005.0) is False  # replay across wrap rejected
+
+    # Reboot recovery within < _REBOOT_SILENCE_S requires 2 consecutive increasing hits and clears caches
+    dev.recent.append(200)
+    dev.auth_payloads.append(b"old_payload")
+    assert a._accept_v4_counter(dev, 0, 1010.0) is False
+    assert (dev.reboot_cnt, dev.reboot_hits) == (0, 1)
+    assert a._accept_v4_counter(dev, 1, 1011.0) is True
+    assert (dev.max_cnt, dev.cnt_mask, dev.reboot_cnt, dev.reboot_hits) == (1, 1, None, 0)
+    assert len(dev.recent) == 0 and len(dev.auth_payloads) == 0
+
+    # Reboot recovery after >= _REBOOT_SILENCE_S resets on first packet
+    assert a._accept_v4_counter(dev, 50, 1020.0) is True
+    dev.recent.append(50)
+    dev.auth_payloads.append(b"p50")
+    assert a._accept_v4_counter(dev, 0, 1020.0 + _REBOOT_SILENCE_S) is True
+    assert dev.max_cnt == 0 and len(dev.recent) == 0 and len(dev.auth_payloads) == 0
+
+
+def test_accept_v4_counter_hypothesis_invariants():
+    from collections import deque
+    from hypothesis import HealthCheck, given, settings as h_settings, strategies as st
+    from unihome.ble.adapter import _Dev
+
+    @given(st.lists(st.integers(min_value=1, max_value=200), min_size=1, max_size=40))
+    @h_settings(max_examples=50, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+    def _prop(counters: list[int]) -> None:
+        a = BleAdapter(EventBus())
+        dev = _Dev(mac=MAC, did="ble_h", model="", name="", key=KEY, hub_did="", recent=deque(maxlen=16))
+        now = 1000.0
+        accepted_set: set[int] = set()
+        for c in counters:
+            now += 1.0
+            prev_max = dev.max_cnt
+            ok = a._accept_v4_counter(dev, c, now)
+            if ok and prev_max is not None and dev.max_cnt < prev_max:
+                # Reboot reset cleared the replay history
+                accepted_set = {c}
+                assert a._accept_v4_counter(dev, c, now + 0.1) is False
+                continue
+            if c in accepted_set:
+                assert ok is False
+            if ok:
+                assert dev.max_cnt is not None
+                assert c <= dev.max_cnt
+                accepted_set.add(c)
+                # Immediate replay of any accepted counter must be rejected
+                assert a._accept_v4_counter(dev, c, now + 0.1) is False
+
+    _prop()
+
+
+def test_adapter_and_passive_accept_bytearray_and_writable_memoryview(bus):
+    from unihome.ble import bthome as bt, passive
+
+    a, rec = make(bus)
+    for idx, wrap in enumerate((bytearray, lambda b: memoryview(bytearray(b))), start=1):
+        base = idx * 100
+        # ingest_mibeacon
+        assert a.ingest_mibeacon(wrap(enc(base + 1))) == 2
+        # ingest_raw_adv & ingest_esphome_message
+        raw_ad = ad.build_service_data_ad(0xFE95, enc(base + 2))
+        assert a.ingest_raw_adv(MAC, -60, wrap(raw_ad)) == 2
+        esph = ad.build_esphome_raw_advs([(MAC, -60, ad.build_service_data_ad(0xFE95, enc(base + 3)))])
+        assert a.ingest_esphome_message(ad.ESPHOME_MSG_LE_RAW_ADVS, wrap(esph)) == 2
+
+        # ingest_bthome with has_mac=True on an unkeyed BTHome MAC
+        bt_mac_be = bytes.fromhex("AABBCCDDEE77")
+        bth_v2_mac = bytes([0x42]) + bt_mac_be[::-1] + bytes([0x00, 10 + idx, 0x02]) + struct.pack("<h", 2250)
+        assert a.ingest_bthome(bt.BTHOME_V2_UUID16, wrap(bth_v2_mac)) >= 1
+        mac_be = bytes.fromhex(MAC.replace(":", ""))
+
+        # passive decoders
+        qp_raw = bytes([0x00, 0x01]) + mac_be[::-1] + bytes([0x01, 4]) + struct.pack("<hH", 231, 512)
+        qp = passive.decode_qingping(wrap(qp_raw))
+        assert qp is not None and qp.mac == MAC
+
+        atc_raw = mac_be + struct.pack(">h", 235) + bytes([50, 90]) + struct.pack(">H", 3000) + bytes([idx])
+        atc = passive.decode_atc_pvvx(wrap(atc_raw))
+        assert atc is not None and atc.mac == MAC
+
+        pvvx_raw = mac_be[::-1] + struct.pack("<hHH", 2350, 5000, 3000) + bytes([90, idx, 0])
+        pvvx = passive.decode_atc_pvvx(wrap(pvvx_raw))
+        assert pvvx is not None and pvvx.mac == MAC
+
+        sb = passive.decode_switchbot(wrap(bytes([0x54, 0x00, 85, 0x05, 0x98, 0x30])), mac=MAC)
+        assert sb is not None and sb.mac == MAC
+
+
+def test_ingest_passive_ble_refreshes_delayed_cloud_did(bus):
+    from unihome.ble.objects import Reading
+    from unihome.ble.passive import PassiveBleFrame
+
+    prov = CachedKeyProvider()
+    a = BleAdapter(bus, prov, BleSettings(accept_bthome_plain=True))
+    rec = Rec(bus)
+
+    f1 = PassiveBleFrame(
+        mac=MAC, brand="Qingping", model="qingping.cgpd_01", protocol="qingping",
+        frame_cnt=1, readings=(Reading("temperature", 22.5),),
+    )
+    assert a.ingest_passive_ble(f1) == 1
+    assert rec.props[-1].key.did == "ble_a4c138112233"
+
+    # Cloud sync arrives later with real DID and model
+    prov.replace([BleKeyInfo(mac=MAC, did="blt.3.real_qp", model="cgllc.sensor_ht.cgd1", name="Study")])
+    f2 = PassiveBleFrame(
+        mac=MAC, brand="Qingping", model="qingping.cgpd_01", protocol="qingping",
+        frame_cnt=2, readings=(Reading("temperature", 23.0),),
+    )
+    assert a.ingest_passive_ble(f2) == 1
+    assert rec.props[-1].key.did == "blt.3.real_qp"
+    assert a.can_reach("blt.3.real_qp")

@@ -126,7 +126,7 @@ def test_zero_count_and_unknown_control_are_noise() -> None:
 def test_status_values_and_unknown_bytes() -> None:
     st = P.UnitStatus(1, 2, True, 23, 0x00, 0x00, 25, 0)
     v = C.status_values(st)
-    assert v == {C.ON: True, C.MODE: 0, C.TARGET: 23, C.FAULT: 0, C.FAN: 0, C.ROOM: 25.0}
+    assert v == {C.ON: True, C.MODE: 0, C.TARGET: 23, C.FAULT: 0, C.FAN: 0, C.SWING: 0, C.ROOM: 25.0}
     breeze = C.status_values(P.UnitStatus(1, 2, True, 26, 0x04, 0x06, 25, 0))
     assert breeze[C.MODE] == 4 and breeze[C.FAN] == 6
     odd = C.status_values(P.UnitStatus(1, 2, False, 0, 0x10, 0x09, 25, 0))
@@ -186,7 +186,7 @@ def test_converter_decode_and_encode() -> None:
     assert all(p.key.did == info.did for p in pvs)
     assert conv.decode("nonsense") == ([], [])
     frame = P.FrameReader().feed(status_frame(1, P.ST_ALL, [FakeUnit(1, 2), FakeUnit(1, 3)]))[0]
-    assert len(conv.decode(frame, device=info)[0]) == 12
+    assert len(conv.decode(frame, device=info)[0]) == 14
     cmds = conv.encode_set(info.did, [PropValue(PropKey(info.did, 2, 1), True),
                                       PropValue(PropKey(info.did, 3, 1), 2)])
     assert cmds == [(P.FN_POWER, 1, 1, 2), (P.FN_FAN, 2, 1, 2)]

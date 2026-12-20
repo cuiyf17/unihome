@@ -17,13 +17,13 @@ from homeassistant.const import UnitOfTemperature  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.helpers import entity_registry as er  # noqa: E402
 
-from custom_components.unihome.bridges import esphome as eb  # noqa: E402
+from custom_components.unihome.const import DOMAIN  # noqa: E402
 from custom_components.unihome._platform_helpers import (  # noqa: E402
     alias_legacy_temperature_props,
     set_temperature_unit,
 )
-from custom_components.unihome.const import DOMAIN  # noqa: E402
 from custom_components.unihome.entity import UniHomeEntity  # noqa: E402
+import custom_components.unihome.bridges.esphome as eb  # noqa: E402
 from custom_components.unihome.bridges.esphome import (  # noqa: E402
     EspHomeHaBridge,
     UniHomeEspClimate,
@@ -249,7 +249,7 @@ async def test_hassbian_140_1_rebind_helper_and_adopt_cand_none_tombstone_purge(
         suggested_object_id="power_meter_meter_reset_2",
         original_name="Meter Reset",
     )
-    ent_reg.async_update_entity(cur.entity_id, icon="mdi:restart", aliases={"清零"})
+    ent_reg.async_update_entity(cur.entity_id, icon="mdi:restart", aliases=["清零"])
 
     meta_src = SimpleNamespace(name="清零按钮", area_id="garage", icon=None, aliases=set(), labels={"power"})
     ok, bound = _rebind_entity_id_clean(
@@ -270,7 +270,7 @@ async def test_hassbian_140_1_rebind_helper_and_adopt_cand_none_tombstone_purge(
     assert bound.name == "清零按钮"
     assert bound.area_id == "garage"
     assert bound.icon == "mdi:restart"
-    assert bound.aliases == {"清零"}
+    assert bound.aliases == ["清零"]
     assert bound.labels == {"power"}
     assert rename_calls == []
 
@@ -303,10 +303,10 @@ async def test_hassbian_140_1_rebind_helper_and_adopt_cand_none_tombstone_purge(
 
 
 def test_hassbian_140_2_legacy_and_modern_temperature_unit_and_props(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Legacy HA (<2026.12) and modern HA both expose temperature_unit and legacy temp properties."""
+    """HA 2026.9-2026.10 (pre-2026.11) and 2026.11+ both expose temperature_unit and temp props."""
 
     class _LegacyClimateBase:
-        """Simulates HA <2026.12 ClimateEntity without native_* attrs."""
+        """Simulates HA 2026.9-2026.10 ClimateEntity without native_* attrs."""
 
         _attr_temperature_unit: Any = None
 
@@ -315,7 +315,7 @@ def test_hassbian_140_2_legacy_and_modern_temperature_unit_and_props(monkeypatch
             return self._attr_temperature_unit
 
     class _LegacyWaterHeaterBase:
-        """Simulates HA <2026.12 WaterHeaterEntity without native_* attrs."""
+        """Simulates HA 2026.9-2026.10 WaterHeaterEntity without native_* attrs."""
 
         _attr_temperature_unit: Any = None
 
@@ -378,7 +378,7 @@ def test_hassbian_140_2_legacy_and_modern_temperature_unit_and_props(monkeypatch
     assert leg_wh.current_temperature == 41.0
     assert leg_wh.target_temperature == 45.0
 
-    # Modern base class populates _attr_native_temperature_unit and leaves legacy aliases unbound.
+    # Modern HA 2026.11+ base class populates _attr_native_temperature_unit and leaves legacy aliases unbound.
     class _SampleModernClimate(_ModernClimateBase):
         @property
         def native_target_temperature(self) -> float | None:

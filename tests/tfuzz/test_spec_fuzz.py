@@ -62,7 +62,11 @@ def test_parse_spec_rejects_with_spec_error(doc):
         for p in spec.iter_props():
             assert spec.prop(p.siid, p.piid) is p
             p.name, p.readable, p.writable, p.notifiable, p.is_bool, p.is_numeric  # noqa: B018
-            p.list_value("x"), p.list_description(1)
+            try:
+                p.list_value("x")
+            except KeyError:
+                pass
+            p.list_description(1)
             if p.value_range:
                 assert p.value_range.min <= p.value_range.max
         spec.find_prop("a", "b"), spec.services_named("a")

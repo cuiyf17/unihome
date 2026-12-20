@@ -200,9 +200,9 @@ async def test_supervisor_request_many_proxy_exemption_and_note_push(hass, harne
     entry = await harness.setup()
     rt = entry.runtime_data
 
-    # proxy.* exempted alongside blt.*
+    # proxy.* stays exempted; blt.* now respects real online=False
     assert rt.available("proxy.gw1") is True
-    assert rt.available("blt.123") is True
+    assert rt.available("blt.123") is False
 
     # Coalesced single wakeup timer at earliest deadline delay=0.2; staggered deadlines tracked in _deadlines
     scheduled: list[float] = []
@@ -257,9 +257,16 @@ async def test_trim_memory_on_event_loop_preserves_shipped_and_miio2miot(hass, h
     entry = await harness.setup()
     rt = entry.runtime_data
 
-    customizes_store.load_customizes()
+    shipped_before = customizes_store.load_customizes()
     miio2miot._data()
-    assert customizes_store._shipped.cache_info().currsize == 1
+
+    def _shipped_cached_present() -> bool:
+        return (
+            customizes_store._RODATA_SHIPPED is not None
+            or customizes_store._shipped.cache_info().currsize == 1
+        )
+
+    assert _shipped_cached_present()
     assert miio2miot._data.cache_info().currsize == 1
 
     called_on_thread: list[int] = []
@@ -276,7 +283,8 @@ async def test_trim_memory_on_event_loop_preserves_shipped_and_miio2miot(hass, h
 
     rt._trim_memory()
     assert called_on_thread == [main_tid]
-    assert customizes_store._shipped.cache_info().currsize == 1
+    assert _shipped_cached_present()
+    assert customizes_store.load_customizes() is shipped_before
     assert miio2miot._data.cache_info().currsize == 1
 
     # _trim_all_caches uses miio2miot.clear_cache() when invoked directly

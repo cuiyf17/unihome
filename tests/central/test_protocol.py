@@ -31,6 +31,21 @@ def test_frame_rejects_garbage():
     assert P.unpack_frame(raw).mid == 3
 
 
+def test_frame_accepts_bytearray_inputs():
+    assert P.unpack_frame(bytearray.fromhex("00")) is None
+    assert P.decode_reply(bytearray.fromhex("00")) is None
+    raw = P.pack_frame(11, '{"id":11,"result":{}}', ret_topic="c/reply")
+    fr = P.unpack_frame(bytearray(raw))
+    assert fr is not None and fr.mid == 11 and fr.ret_topic == "c/reply"
+    rep = P.decode_reply(bytearray(raw))
+    assert rep == (11, {"id": 11, "result": {}})
+    dl = P.pack_frame(0, '{"devList":["d1"]}', sender=None)
+    assert P.parse_devlist_change(bytearray(dl)) == ["d1"]
+    nf = P.pack_frame(0, '{"did":"d1","siid":2,"piid":1,"value":true}', sender=None)
+    notifies = P.parse_notifies("c", "c/appMsg/notify/iot/d1/property/2.1", bytearray(nf))
+    assert len(notifies) == 1 and notifies[0].body["value"] is True
+
+
 def test_topics_and_payloads():
     assert P.base_filters("42") == ["42/#", "master/appMsg/devListChange"]
     assert P.prop_filter("9") == "master/appMsg/notify/iot/9/property/#"

@@ -158,17 +158,19 @@ def to_stack_options(
     from .settings import router_overrides
 
     transports: dict[str, Any] = {}
-    for kind, body in (options.get("transports") or {}).items():
-        if not isinstance(body, Mapping):
-            transports[kind] = {"enabled": None}
-            continue
-        enabled = body.get("enabled")
-        row: dict[str, Any] = {"enabled": enabled if isinstance(enabled, bool) else None}
-        if isinstance(body.get("priority"), int) and not isinstance(body.get("priority"), bool):
-            row["priority"] = body["priority"]
-        if isinstance(body.get("options"), Mapping):
-            row["options"] = dict(body["options"])
-        transports[kind] = row
+    raw_transports = options.get("transports")
+    if isinstance(raw_transports, Mapping):
+        for kind, body in raw_transports.items():
+            if not isinstance(body, Mapping):
+                transports[kind] = {"enabled": None}
+                continue
+            enabled = body.get("enabled")
+            row: dict[str, Any] = {"enabled": enabled if isinstance(enabled, bool) else None}
+            if isinstance(body.get("priority"), int) and not isinstance(body.get("priority"), bool):
+                row["priority"] = body["priority"]
+            if isinstance(body.get("options"), Mapping):
+                row["options"] = dict(body["options"])
+            transports[kind] = row
     # miio LAN push subscription; subscriber id uses the persistent install id
     lan = transports.setdefault("miio_lan", {"enabled": None})
     lan_opts = dict(lan.get("options") or {})
@@ -206,13 +208,22 @@ def to_stack_options(
                     bt_proxies = ()
             else:
                 bt_proxies = ()
-            raw_proxies: list[Mapping[str, Any]] = list(esp_opt.get("proxies") or ()) + list(bt_proxies)
-            if not raw_proxies and not yaml_dir:
-                raw_proxies = list(esp_opt.get("nodes") or ())
+            configured_proxies: list[tuple[Mapping[str, Any], bool]] = [
+                (p, True) for p in (esp_opt.get("proxies") or ()) if isinstance(p, Mapping)
+            ]
+            auto_proxies: list[tuple[Mapping[str, Any], bool]] = [
+                (p, False) for p in bt_proxies if isinstance(p, Mapping)
+            ]
+            if not configured_proxies and not auto_proxies and not yaml_dir:
+                auto_proxies = [
+                    (p, False) for p in (esp_opt.get("nodes") or ()) if isinstance(p, Mapping)
+                ]
             proxies_out: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
-            for p in raw_proxies:
-                if not isinstance(p, Mapping) or p.get("enabled") is False or bool(p.get("official_active")):
+            for p, is_user_cfg in configured_proxies + auto_proxies:
+                if p.get("enabled") is False:
+                    continue
+                if not is_user_cfg and bool(p.get("official_active")):
                     continue
                 host = str(p.get("host") or "").strip()
                 if not host:
@@ -229,6 +240,8 @@ def to_stack_options(
                     row_p["name"] = str(p.get("name") or pid)
                 if p.get("noise_psk"):
                     row_p["noise_psk"] = str(p["noise_psk"])
+                if p.get("mac"):
+                    row_p["mac"] = str(p["mac"]).strip().upper()
                 proxies_out.append(row_p)
             if proxies_out:
                 mesh_opts["proxies"] = proxies_out
@@ -237,7 +250,8 @@ def to_stack_options(
         mesh_opts.setdefault("allow_shared_manager", True)
         mesh_tr = transports.setdefault("esphome_mesh", {"enabled": None})
         mesh_tr["options"] = mesh_opts
-    xh = options.get("xiaomihub") or {}
+    raw_xh = options.get("xiaomihub")
+    xh = raw_xh if isinstance(raw_xh, Mapping) else {}
     gateways = [dict(g) for g in options.get("gateways") or () if isinstance(g, Mapping) and g.get("host")]
     raw_pins = options.get("central_pins")
     central_pins = (
@@ -370,7 +384,13 @@ class DiscoveredCentralHubs:
                 discovered: list[str] = list(existing)
                 seen_disc = set(existing)
 
-                def _on_state(_zc: Any, _stype: str, name: str, state_change: Any) -> None:
+                def _on_state(
+                    zeroconf: Any,
+                    service_type: str,
+                    name: str,
+                    state_change: Any,
+                    **_kwargs: Any,
+                ) -> None:
                     if state_change in (ServiceStateChange.Added, ServiceStateChange.Updated):
                         if name not in seen_disc:
                             seen_disc.add(name)
@@ -442,7 +462,7 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         miio_on = True
     else:
         esp = options.get("esphome")
-        esp_on = isinstance(esp, Mapping) and bool(esp.get("enabled", True))
+        esp_on = True if esp is None else (isinstance(esp, Mapping) and bool(esp.get("enabled", True)))
         tr = options.get("transports") if isinstance(options.get("transports"), Mapping) else {}
 
         def _tr_enabled(kind: str) -> Any:
@@ -469,6 +489,10 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
         )
         haier = options.get("haier")
         haier_on = isinstance(haier, Mapping) and (bool(haier.get("enabled")) or bool(haier.get("devices")))
+        pana = options.get("panasonic")
+        pana_on = isinstance(pana, Mapping) and (
+            bool(pana.get("enabled")) or bool(pana.get("devices")) or bool(pana.get("cloud_devices"))
+        )
         zh = options.get("zhonghong")
         zh_on = isinstance(zh, Mapping) and bool(zh.get("enabled") or zh.get("host"))
         sgcc = options.get("sgcc")
@@ -495,6 +519,8 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
             core_mods.append("unihome.ble.router_ssh_proxy")
         if haier_on:
             core_mods.append("unihome.platforms.haier")
+        if pana_on:
+            core_mods.append("unihome.platforms.panasonic")
         if mb_on:
             core_mods.append("unihome.platforms.matter_bridge")
         if sgcc_on:
@@ -527,30 +553,55 @@ def _preload_sync_resources(options: Mapping[str, Any] | None = None) -> None:
                         seen_subs.add(sub)
                         with contextlib.suppress(Exception):
                             importlib.import_module(sub, mod)
+                for exp_name in lazy:
+                    with contextlib.suppress(Exception):
+                        getattr(loaded, exp_name)
     if load_esphome_api:
         with contextlib.suppress(ImportError):
-            importlib.import_module("aioesphomeapi")
+            importlib.import_module("unihome.platforms.esphome.native_client")
+        with contextlib.suppress(Exception):
+            importlib.import_module("custom_components.unihome.bridges.esphome")
     try:
-        from unihome.core.customizes.store import load_customizes
-        load_customizes()
+        from unihome.core.spec_store import get_spec_store
+
+        spec_store = get_spec_store()
+        if spec_store.available:
+            spec_store.stats()
+    except Exception:
+        pass
+    try:
+        from unihome.core.customizes.store import _use_rodata as _cust_use_rodata, load_customizes
+
+        if not _cust_use_rodata():
+            load_customizes()
     except Exception:
         pass
     if miio_on:
         try:
-            from unihome.core.customizes.miio2miot import for_model
-            for_model("_preload_")
+            from unihome.core.customizes.miio2miot import _use_rodata as _miio_use_rodata, for_model
+
+            if not _miio_use_rodata():
+                for_model("_preload_")
         except Exception:
             pass
     try:
-        from unihome.core.customizes.product_names import load_product_names
-        load_product_names()
+        from unihome.core.customizes.product_names import (
+            _use_rodata_product_names,
+            load_product_names,
+        )
+
+        if not _use_rodata_product_names():
+            load_product_names()
     except Exception:
         pass
-    try:
-        from unihome.transports.gateway_root.converters.catalog import load as load_xg3_catalog
-        load_xg3_catalog()
-    except Exception:
-        pass
+    if gw_on:
+        try:
+            from unihome.transports.gateway_root.converters import catalog as xg3_catalog
+
+            if not xg3_catalog._use_rodata():
+                xg3_catalog.load()
+        except Exception:
+            pass
     try:
         from ..runtime import integration_version
         integration_version()
@@ -575,28 +626,57 @@ def default_spec_loader(
     return loader
 
 
+def _patches_equal(cur: Any, new: Any) -> bool:
+    if cur is None:
+        return False
+    if cur is new:
+        return True
+    return (
+        getattr(cur, "patches", None) == getattr(new, "patches", None)
+        and getattr(cur, "_rodata_shipped", None) == getattr(new, "_rodata_shipped", None)
+        and getattr(cur, "errors", None) == getattr(new, "errors", None)
+    )
+
+
+def _apply_patches_preserving_unreloadable(loader: Any, patches: Any) -> None:
+    if _patches_equal(getattr(loader, "patches", None), patches):
+        return
+    specs_map = getattr(loader, "_specs", None)
+    preserved: dict[str, Any] = {}
+    if (
+        isinstance(specs_map, dict)
+        and specs_map
+        and getattr(loader, "_fetcher", None) is None
+        and getattr(loader, "_dir", None) is None
+    ):
+        # Offline/memory-only loaders (no fetcher or disk cache) cannot re-load specs added via add()/prime().
+        preserved = dict(specs_map)
+    loader.set_patches(patches)
+    if preserved and isinstance(getattr(loader, "_specs", None), dict):
+        for urn, spec in preserved.items():
+            loader._specs.setdefault(urn, spec)
+
+
 def reload_spec_patches(loader: Any) -> int | None:
     """Read the patch files again (setup and "refresh spec"); number of patched urns."""
     if not hasattr(loader, "set_patches") or not hasattr(loader, "patch_paths"):
         return None
     from unihome.core.customizes.spec_patch import load_patches
 
-    patches = load_patches(*loader.patch_paths)
-    loader.set_patches(patches)
+    patches = load_patches(*loader.patch_paths, lazy_shipped=True)
+    _apply_patches_preserving_unreloadable(loader, patches)
     return len(patches)
 
 
 async def async_reload_spec_patches(loader: Any) -> int | None:
     """:func:`reload_spec_patches` with the file reads off the event loop."""
-    import asyncio
-
-    patch_paths = getattr(loader, "patch_paths", None)
-    if not hasattr(loader, "set_patches") or not patch_paths:
+    if not hasattr(loader, "set_patches") or not hasattr(loader, "patch_paths"):
         return None
+    patch_paths = tuple(loader.patch_paths or ())
     from unihome.core.customizes.spec_patch import load_patches
 
-    patches = await asyncio.to_thread(load_patches, *patch_paths)
-    loader.set_patches(patches)
+    patches = await asyncio.to_thread(load_patches, *patch_paths, lazy_shipped=True)
+    _apply_patches_preserving_unreloadable(loader, patches)
     return len(patches)
 
 
@@ -692,11 +772,14 @@ def make_providers(*, account: Any, options: Mapping[str, Any], spec_loader: Any
             model = str(value.get("model") or "").strip()
             title = str(value.get("title") or model).strip()
             attrs = value.get("attrs") or ()
-            if model and attrs and hasattr(hass, "async_create_task"):
-                hass.async_create_task(haier_manager(hass, entry).async_save_digital_model(model, title, attrs))
-            if value.get("schema_changed") and rt is not None and hasattr(hass, "async_create_task"):
+            spawn_fn = getattr(rt, "_spawn", None)
+            if not callable(spawn_fn):
+                spawn_fn = getattr(hass, "async_create_task", None)
+            if model and attrs and callable(spawn_fn):
+                spawn_fn(haier_manager(hass, entry).async_save_digital_model(model, title, attrs))
+            if value.get("schema_changed") and rt is not None and callable(spawn_fn):
                 did = str(value.get("did") or "").strip()
-                hass.async_create_task(
+                spawn_fn(
                     async_apply_live_haier_profile(
                         rt,
                         model,
@@ -707,12 +790,15 @@ def make_providers(*, account: Any, options: Mapping[str, Any], spec_loader: Any
 
     haier_getter = None
     haier_cloud_ctx = None
+    pana_cloud_ctx = None
     if hass is not None and entry is not None:
         from ..ecosystems.haier_cloud import haier_manager
+        from ..ecosystems.panasonic_cloud import panasonic_manager
 
         mgr = haier_manager(hass, entry)
         haier_getter = mgr.async_refresh_local_key
         haier_cloud_ctx = mgr.async_cloud_context
+        pana_cloud_ctx = panasonic_manager(hass, entry).async_cloud_session
 
     return Providers(
         tokens=account,
@@ -728,6 +814,7 @@ def make_providers(*, account: Any, options: Mapping[str, Any], spec_loader: Any
         aqara_cloud_api=aqara_cloud,
         haier_key=haier_getter,
         haier_cloud=haier_cloud_ctx,
+        panasonic_cloud=pana_cloud_ctx,
     )
 
 
@@ -773,9 +860,15 @@ def health_rows(stack: Any) -> list[dict[str, Any]]:
         if h is None:
             continue
         k = kind_str(getattr(t, "kind", getattr(h, "kind", "?")))
+        rtt_ms = getattr(h, "rtt_ms_ewma", None)
+        if rtt_ms is None:
+            pool = getattr(t, "pool", None)
+            best_fn = getattr(pool, "best_proxy_rtt_ms", None)
+            if callable(best_fn):
+                rtt_ms = best_fn()
         item = {
             "connected": bool(getattr(h, "connected", False)),
-            "rtt_ms": getattr(h, "rtt_ms_ewma", None),
+            "rtt_ms": rtt_ms,
             "errors": int(getattr(h, "errors", 0) or 0),
             "last_error": str(getattr(h, "last_error", "") or "")[:200],
             "last_error_type": str(getattr(h, "last_error_type", "") or "")[:80],

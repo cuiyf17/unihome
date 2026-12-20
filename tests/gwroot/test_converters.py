@@ -114,3 +114,51 @@ def test_ble_motion_event_and_unknown_skip():
 def test_ble_ignores_other_methods():
     assert ble.decode_ble_event({"method": "props"}) == ([], [])
     assert ble.decode_ble_event(b"garbage") == ([], [])
+
+
+def test_zigbee_and_semantics_tolerate_none_nan_bool_and_non_numeric():
+    from unihome.transports.gateway_root.converters import catalog, mgl03, semantics
+
+    for mode in ("u8_1_100", "u8_0_100", "u8_0_100_ro", "hpa_to_pa"):
+        assert zigbee.decode_miot_lumi_val(mode, "bad") is None
+        assert zigbee.decode_miot_lumi_val(mode, None) is None
+        assert zigbee.decode_miot_lumi_val(mode, float("nan")) is None
+        assert zigbee.decode_miot_lumi_val(mode, float("inf")) is None
+        assert zigbee._encode_miot_lumi_val(mode, None) is None
+    assert zigbee.decode_miot_lumi_val("curtain_motor", None) is None
+    assert zigbee.decode_miot_lumi_val("curtain_motor", "bad") == "bad"
+    assert zigbee.decode_miot_lumi_val("curtain_status", "unknown") == 4
+    assert zigbee._encode_miot_lumi_val("u8_power_on", None) == 0
+    assert zigbee._encode_miot_lumi_val("u8_power_on", float("nan")) == 0
+    assert zigbee._encode_miot_lumi_val("u8_1_100", "bad") == "bad"
+
+    mconv = catalog.Conv("MathConv", "inching_time", params={"multiply": 0.5})
+    assert semantics.encode(mconv, None) is None
+    assert semantics.encode(mconv, "bad") == "bad"
+    assert semantics.encode(mconv, True) is True
+
+    # Bool siid/piid/eiid must not be coerced to 1/0
+    assert zigbee.decode_report({
+        "cmd": "report",
+        "did": "lumi.x",
+        "mi_spec": [{"siid": True, "piid": 1, "value": 1}, {"siid": 2, "piid": 1, "value": 5}],
+    })[0].key.siid == 2
+    assert zigbee.decode_event({
+        "cmd": "report",
+        "did": "lumi.x",
+        "mi_spec": [{"siid": True, "eiid": 1}],
+    }) == []
+    assert mgl03.decode_miio_props({
+        "method": "properties_changed",
+        "did": "lumi.gw",
+        "params": [{"siid": True, "piid": 1, "value": 1}],
+    }) == []
+    assert mgl03.decode_miio_write_acks({
+        "did": "lumi.gw",
+        "result": [{"siid": True, "piid": 1, "code": 0}],
+    }) == []
+    assert mgl03.decode_miio_events({
+        "method": "event_occured",
+        "did": "lumi.gw",
+        "params": [{"siid": False, "eiid": 1}],
+    }) == []

@@ -8,6 +8,8 @@ import pytest
 
 from unihome.cli import main as cli
 from unihome.cli._common import atomic_write_json, format_table
+from unihome.cli.migrate_match import extract_device_keys
+from unihome.cli.migrate_model import DeviceSnapshot, SnapshotBuckets
 from unihome.cli.migrate_cmd import (
     EntitySnapshot,
     MigrationIntegrityError,
@@ -87,3 +89,17 @@ def test_unique_id_parsers_and_cli_migrate_backups(tmp_path: Path, capsys: pytes
     rc = cli.main(["migrate", "backups", "--ha-config", str(tmp_path)])
     assert rc == 0
     assert payload["backup_id"] in capsys.readouterr().out
+
+
+def test_cli_migrate_handles_non_2_tuple_identifiers_and_connections() -> None:
+    snap = DeviceSnapshot(
+        id="dev1",
+        identifiers=[("homekit", "entry1", "aid2"), ("bad",), ("unihome", "123456")],
+        connections=[("mac", "aa:bb:cc:dd:ee:ff", "extra"), ("only_one",)],
+    )
+    assert snap.primary_domain() == "homekit"
+    buckets = SnapshotBuckets(active_sources=frozenset({"xiaomi_home"}))
+    buckets.add_device(snap)
+    assert len(buckets.target_devices) == 1
+    keys = extract_device_keys(snap)
+    assert "123456" in keys["dids"] and "aabbccddeeff" in keys["macs"]

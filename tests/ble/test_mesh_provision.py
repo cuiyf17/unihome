@@ -808,3 +808,116 @@ async def test_router_miio_cloud_rpc_cleans_askpass_on_spawn_error(tmp_path, mon
         await rpc.call("_sync.ble_mesh_provision_done", {"result": 0})
     assert list(tmp_path.iterdir()) == []
 
+
+async def test_esphome_gatt_session_overlapping_out_of_order_close_preserves_notify() -> None:
+    import asyncio
+    from unihome.ble.mesh_provision import MI_CONTROL_UUID, MI_SECURE_AUTH_UUID, MI_SERVICE_UUID, EspHomeGattSession
+
+    orig_calls: list[tuple[str, int, int, bytes]] = []
+
+    def _orig_notify(proxy_name: str, addr: int, handle: int, data: bytes) -> None:
+        orig_calls.append((proxy_name, addr, handle, data))
+
+    class _MultiClient:
+        def __init__(self) -> None:
+            self.connected = True
+            self.connections_free = 3
+            self.supports_remote_caching = False
+            self._on_gatt_notify = _orig_notify
+
+        async def ble_connect(self, _addr: int, **_kw: Any) -> int:
+            return 247
+
+        async def ble_get_services(self, _addr: int, **_kw: Any) -> list[Any]:
+            return [
+                SimpleNamespace(
+                    uuid=MI_SERVICE_UUID,
+                    characteristics=[
+                        SimpleNamespace(uuid=MI_CONTROL_UUID, handle=0x0010, properties=0x08, descriptors=[]),
+                        SimpleNamespace(uuid=MI_SECURE_AUTH_UUID, handle=0x0016, properties=0x04, descriptors=[]),
+                    ],
+                )
+            ]
+
+        async def ble_start_notify(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def ble_disconnect(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    client = _MultiClient()
+    pool = SimpleNamespace(_clients={"p1": client}, _connect_lock=asyncio.Lock())
+    mac_a = "AA:BB:CC:DD:EE:01"
+    mac_b = "AA:BB:CC:DD:EE:02"
+    sess_a = EspHomeGattSession(pool, "p1", mac_a)
+    sess_b = EspHomeGattSession(pool, "p1", mac_b)
+
+    await sess_a.connect()
+    await sess_b.connect()
+    a_rx: list[bytes] = []
+    b_rx: list[bytes] = []
+    await sess_a.start_notify(a_rx.append, lambda _d: None)
+    await sess_b.start_notify(b_rx.append, lambda _d: None)
+
+    # Close A BEFORE B — must not break B or proxy notify chain
+    await sess_a.close()
+    client._on_gatt_notify("p1", sess_b._addr_int, 0x0010, b"\x01\x02")
+    client._on_gatt_notify("p1", 0x112233445566, 0x0020, b"\x99")
+    assert b_rx == [b"\x01\x02"]
+    assert orig_calls == [("p1", 0x112233445566, 0x0020, b"\x99")]
+
+    # Close B — original _on_gatt_notify must be restored
+    await sess_b.close()
+    assert client._on_gatt_notify is _orig_notify
+    client._on_gatt_notify("p1", 0x112233445566, 0x0020, b"\xaa")
+    assert orig_calls[-1] == ("p1", 0x112233445566, 0x0020, b"\xaa")
+
+
+async def test_router_miio_cloud_rpc_connect_lock_and_close_cleanup_on_cancel(tmp_path, monkeypatch) -> None:
+    import asyncio
+    import os
+    import tempfile
+    from unihome.ble.mesh_provision import RouterMiioCloudRpc
+    from unihome.transports.central_mips.ssh_bridge import CentralSshConfig
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    spawn_calls = 0
+
+    class _SlowProc:
+        def __init__(self) -> None:
+            self.returncode = None
+            self.stdin = SimpleNamespace(is_closing=lambda: False, write_eof=lambda: None)
+            self.stdout = None
+            self.stderr = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            await asyncio.sleep(0.05)
+            return 0
+
+    async def _fake_exec(*_a: Any, **_kw: Any) -> _SlowProc:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        await asyncio.sleep(0.02)
+        return _SlowProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    rpc = RouterMiioCloudRpc(CentralSshConfig(host="198.51.100.2", user="root", password="secret-pw"))
+    await asyncio.gather(rpc.connect(), rpc.connect())
+    assert spawn_calls == 1
+    ap = rpc._askpass_path
+    assert ap is not None and os.path.exists(ap)
+
+    close_task = asyncio.create_task(rpc.close())
+    await asyncio.sleep(0.005)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    assert not os.path.exists(ap) and not os.path.exists(ap + ".pw")
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -90,20 +91,45 @@ def test_unpacked_zip_resolves_vendored_unihome(build, tmp_path):
     with zipfile.ZipFile(out) as z:
         z.extractall(integ)
     code = (
-        "import importlib.util; "
+        "import importlib.util, os, pkgutil, sys; "
         f"spec = importlib.util.spec_from_file_location('_bootstrap', {str(integ / '_bootstrap.py')!r}); "
         "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
         "assert mod.ensure_core_importable(); "
         "import unihome; from unihome.transports.cloud.account import new_client_id; "
-        "from unihome.core.customizes import catalog, miio2miot, spec_patch, store; "
+        "from unihome.core.customizes import apply, catalog, miio2miot, spec_patch, store; "
+        "from unihome.core.spec import DeviceSpec, Urn; "
         f"assert unihome.__file__.startswith({str(integ / '_lib')!r}); "
         "assert new_client_id(); "
+        "assert store._norm_opts({'slectt_properties': 'a, b'}) == {'select_properties': ['a', 'b']}; "
         "assert 'yl_bath_heater' in (store.load_customizes().model_options('yeelink.bhf_light.v13').get('exclude_miot_services') or ()); "
+        "spec_doc = DeviceSpec(urn=Urn.parse('urn:miot-spec-v2:device:light:0000A001:yeelink-color1:1'), description='Light'); "
+        "assert isinstance(apply.build_entities_for_model(spec_doc, 'yeelink.light.color1'), list); "
         "assert miio2miot.for_model('zhimi.fan.v3') is not None; "
         "assert spec_patch.load_patches().patches; "
-        "assert len(catalog.load_market_index()[0]) > 10000"
+        "assert len(catalog.load_market_index()[0]) > 10000; "
+        "import unihome.core.native as _nat; "
+        "has_nat = True\n"
+        "try:\n"
+        "    _nat.get_native_core()\n"
+        "except _nat.NativeKernelUnavailableError:\n"
+        "    has_nat = False\n"
+        "for info in pkgutil.walk_packages(unihome.__path__, 'unihome.'):\n"
+        "    if info.name.startswith('unihome.cli'):\n"
+        "        continue\n"
+        "    try:\n"
+        "        importlib.import_module(info.name)\n"
+        "    except _nat.NativeKernelUnavailableError:\n"
+        "        assert not has_nat\n"
+        "    except ImportError as exc:\n"
+        "        if 'unihome' in str(exc):\n"
+        "            raise\n"
     )
-    proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    import os
+    env = dict(os.environ)
+    local_native = ROOT / "custom_components" / "unihome" / "_native"
+    if local_native.is_dir():
+        env["UNIHOME_NATIVE_DIR"] = str(local_native)
+    proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env)
     assert proc.returncode == 0, proc.stderr
 
     if shutil.which("node") is not None:
@@ -223,3 +249,279 @@ def test_changelog_section():
     assert "## [" not in body
     with pytest.raises(SystemExit):
         sec.section("9.9.9", text)
+
+
+def test_split_per_arch_zips_and_native_filtering(build, tmp_path, monkeypatch):
+    tag = f"v{build.manifest_version()}"
+    fake_integ = tmp_path / "unihome"
+    shutil.copytree(
+        build.INTEGRATION,
+        fake_integ,
+        ignore=shutil.ignore_patterns("_native", "__pycache__", ".pytest_cache"),
+    )
+    native_dir = fake_integ / "_native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+    (native_dir / "linux_x86_64_musl.abi3.so").write_bytes(b"ELF-x86_64-musl")
+    (native_dir / "darwin_arm64.abi3.so").write_bytes(b"MACH-arm64")
+
+    monkeypatch.setattr(build, "INTEGRATION", fake_integ)
+    assert build.available_native_tags() == ("darwin_arm64", "linux_x86_64_musl")
+
+    dist_dir = tmp_path / "dist"
+    outs = build.build_split_releases(tag, dist_dir)
+    assert [p.name for p in outs] == [
+        "unihome.zip",
+        "unihome-darwin-arm64.zip",
+        "unihome-linux-x86_64-musl.zip",
+    ]
+
+    with zipfile.ZipFile(dist_dir / "unihome.zip") as z:
+        univ_natives = sorted(n for n in z.namelist() if n.startswith("_native/"))
+        assert univ_natives == [
+            "_native/darwin_arm64.abi3.so",
+            "_native/linux_x86_64_musl.abi3.so",
+        ]
+
+    for zip_name, native_arc in (
+        ("unihome-darwin-arm64.zip", "_native/darwin_arm64.abi3.so"),
+        ("unihome-linux-x86_64-musl.zip", "_native/linux_x86_64_musl.abi3.so"),
+    ):
+        with zipfile.ZipFile(dist_dir / zip_name) as z:
+            natives = [n for n in z.namelist() if n.startswith("_native/")]
+            assert natives == [native_arc]
+            info = z.getinfo(native_arc)
+            assert (info.external_attr >> 16) == 0o755
+
+    no_native = build.build(tag, tmp_path / "no-native.zip", native_tags=())
+    with zipfile.ZipFile(no_native) as z:
+        assert [n for n in z.namelist() if n.startswith("_native/")] == []
+
+    with pytest.raises(FileNotFoundError):
+        build.build(tag, tmp_path / "missing.zip", native_tags=("missing_arch",))
+
+    # Slim Marketplace zip omits all _native binaries and adds PyPI wheel req, while split zips stay self-contained
+    slim_dir = tmp_path / "slim_dist"
+    wheel_req = f"unihome-core=={build.manifest_version()}"
+    slim_outs = build.build_split_releases(tag, slim_dir, slim_universal=True, wheel_requirement=wheel_req)
+    assert [p.name for p in slim_outs] == [
+        "unihome.zip",
+        "unihome-darwin-arm64.zip",
+        "unihome-linux-x86_64-musl.zip",
+    ]
+    with zipfile.ZipFile(slim_dir / "unihome.zip") as z:
+        assert [n for n in z.namelist() if n.startswith("_native/")] == []
+        slim_manifest = json.loads(z.read("manifest.json"))
+        assert wheel_req in slim_manifest["requirements"]
+    with zipfile.ZipFile(slim_dir / "unihome-darwin-arm64.zip") as z:
+        assert [n for n in z.namelist() if n.startswith("_native/")] == ["_native/darwin_arm64.abi3.so"]
+        split_manifest = json.loads(z.read("manifest.json"))
+        assert wheel_req not in split_manifest["requirements"]
+
+
+def test_build_native_wheel_and_import_isolated(tmp_path):
+    import base64
+    import hashlib
+    import os
+    import subprocess
+
+    wheel_mod = _load("build_native_wheel")
+    so_path = ROOT / "custom_components" / "unihome" / "_native" / "darwin_arm64.abi3.so"
+    if not so_path.is_file():
+        pytest.skip("darwin_arm64.abi3.so not present")
+
+    ver = json.loads(MANIFEST.read_text(encoding="utf-8"))["version"]
+    whl_path = wheel_mod.build_wheel(so_path, "darwin_arm64", ver, tmp_path / "wheels")
+    assert whl_path.name == f"unihome_core-{ver}-cp312-abi3-macosx_11_0_arm64.whl"
+
+    site_dir = tmp_path / "site"
+    with zipfile.ZipFile(whl_path) as zf:
+        names = set(zf.namelist())
+        assert "unihome_core.abi3.so" in names
+        dist_info = f"unihome_core-{ver}.dist-info"
+        assert f"{dist_info}/METADATA" in names
+        assert f"{dist_info}/WHEEL" in names
+        assert f"{dist_info}/RECORD" in names
+
+        record_text = zf.read(f"{dist_info}/RECORD").decode("utf-8")
+        for line in record_text.strip().splitlines():
+            fname, digest, size = line.split(",")
+            if fname == f"{dist_info}/RECORD":
+                assert digest == "" and size == ""
+                continue
+            blob = zf.read(fname)
+            expected = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(blob).digest()).rstrip(b"=").decode("ascii")
+            assert digest == expected
+            assert int(size) == len(blob)
+
+        zf.extractall(site_dir)
+
+    empty_native = tmp_path / "empty_native"
+    empty_native.mkdir()
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(ROOT)!r}); "
+        f"sys.path.insert(0, {str(site_dir)!r}); "
+        "from unihome.core import native; "
+        "native.reset_native_cache(); "
+        "m = native.get_native_core(); "
+        "assert m.BACKEND == 'rust-native-abi3'; "
+        "assert m.CatalogEngine().stats()['total_entries'] > 10000; "
+        "assert m.BleMeshEngine(256).stats()['capacity'] >= 256; "
+        "assert len(m.sm3_hex(b'abc')) == 64; "
+    )
+    env = dict(os.environ)
+    env["UNIHOME_NATIVE_DIR"] = str(empty_native)
+    proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_dockerfiles_and_addon_config_bundle_native_kernel():
+    import re
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    addon_dockerfile = (ROOT / "addon" / "Dockerfile").read_text(encoding="utf-8")
+    dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+    addon_cfg_txt = (ROOT / "addon" / "config.yaml").read_text(encoding="utf-8")
+    addon_build_txt = (ROOT / "addon" / "build.yaml").read_text(encoding="utf-8")
+
+    for label, txt in (("Dockerfile", dockerfile), ("addon/Dockerfile", addon_dockerfile)):
+        assert "unihome_core" in txt, f"{label} missing unihome_core handling"
+        assert "UNIHOME_NATIVE_DIR" in txt, f"{label} missing UNIHOME_NATIVE_DIR"
+        assert "get_native_core()" in txt, f"{label} missing build-time native smoke check"
+    assert "libgcc" in addon_dockerfile
+    assert "rust/unihome_core/target" in dockerignore
+    for arch in ("aarch64", "amd64", "armv7"):
+        assert re.search(rf"(?m)^\s*-\s+{arch}\s*$", addon_cfg_txt), f"missing arch {arch} in addon/config.yaml"
+        assert re.search(rf"(?m)^\s*{arch}:", addon_build_txt), f"missing {arch} in addon/build.yaml"
+    assert re.search(r'(?m)^version:\s*["\']?\d+\.\d+\.\d+["\']?\s*$', addon_cfg_txt)
+    wheel_mod = _load("build_native_wheel")
+    assert "darwin_x86_64" in wheel_mod.ARCH_TO_WHEEL_TAG
+
+
+def test_legal_files_packaged_across_sdist_wheel_and_dockerfiles(build):
+    import tomllib
+
+    expected = [rel for _src, rel in build._LEGAL_FILES]
+    for src, _rel in build._LEGAL_FILES:
+        assert src.is_file(), f"missing legal file {src}"
+
+    manifest_in = (ROOT / "MANIFEST.in").read_text(encoding="utf-8")
+    manifest_lines = {line.strip() for line in manifest_in.splitlines() if line.strip()}
+    for rel in expected:
+        assert f"include {rel}" in manifest_lines, f"MANIFEST.in missing {rel}"
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["license"] == {"file": "LICENSE"}
+    assert pyproject["tool"]["setuptools"]["license-files"] == expected
+
+    for label, path in (("Dockerfile", ROOT / "Dockerfile"), ("addon/Dockerfile", ROOT / "addon" / "Dockerfile")):
+        txt = path.read_text(encoding="utf-8")
+        assert "/usr/local/share/licenses/unihome" in txt, f"{label} missing /usr/local/share/licenses/unihome"
+        for rel in expected:
+            assert rel in txt, f"{label} missing {rel}"
+
+
+def test_dockerfiles_arch_variants_wheel_verification_and_addon_fallback():
+    """Regressions for R3[103], R3[75], and R3[15] (Dockerfile & addon/Dockerfile)."""
+    import subprocess
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    addon_dockerfile = (ROOT / "addon" / "Dockerfile").read_text(encoding="utf-8")
+
+    # R3[103]: arm64v8/aarch64 support in both Dockerfiles + armhf in addon/Dockerfile
+    assert "arm64|arm64v8|aarch64)" in dockerfile
+    assert "arm64|arm64v8|aarch64)" in addon_dockerfile
+    assert "armv7|arm/v7|armv7l|armhf)" in addon_dockerfile
+    assert 'tag="linux_armv7l_musl"' in addon_dockerfile
+
+    # R3[75]: strict PEP 440, https://...whl, SHA-256 verification, and -- option guard
+    pep440_ere = r"^[0-9]+(\.[0-9]+)*((a|b|rc|\.?dev|\.post)[0-9]+)?$"
+    https_whl_ere = r"^https://[^[:space:]]+\.whl$"
+    for label, txt in (("Dockerfile", dockerfile), ("addon/Dockerfile", addon_dockerfile)):
+        assert 'ARG UNIHOME_CORE_WHEEL_SHA256=""' in txt, label
+        assert pep440_ere in txt, f"{label} missing PEP 440 regex"
+        assert https_whl_ere in txt, f"{label} missing https .whl regex"
+        assert "SHA256SUMS.txt" in txt, f"{label} missing SHA256SUMS.txt fallback"
+        assert "sha256sum -c -" in txt, f"{label} missing sha256sum verification"
+        assert '-- "$whl_local"' in txt, f"{label} missing pip '--' option-injection guard"
+        assert '--no-deps "$url"' not in txt, f"{label} must not pip install unverified $url"
+
+    # R3[15]: addon/Dockerfile falls back to version: in addon/config.yaml
+    assert "/ctx/addon/config.yaml" in addon_dockerfile
+
+    # Exercise the exact shell validation regexes against valid and malicious inputs
+    chk = subprocess.run(
+        [
+            "sh",
+            "-c",
+            (
+                f"printf '%s' '0.6.4' | grep -Eq '{pep440_ere}' && "
+                f"printf '%s' '0.6.4rc1' | grep -Eq '{pep440_ere}' && "
+                f"! printf '%s' '0.6.4/../../evil' | grep -Eq '{pep440_ere}' && "
+                f"printf '%s' 'https://example.com/unihome_core-0.6.4.whl' "
+                f"| grep -Eq '{https_whl_ere}' && "
+                f"! printf '%s' 'http://example.com/a.whl' | grep -Eq '{https_whl_ere}' && "
+                f"! printf '%s' '--index-url=https://evil/a.whl' | grep -Eq '{https_whl_ere}'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert chk.returncode == 0, chk.stderr
+
+
+def test_ci_workflows_permissions_git_env_fork_pr_and_addon_publish():
+    """Regressions for R3[15], R3[74], and R3[79] across GitHub Actions workflows."""
+    wf_dir = ROOT / ".github" / "workflows"
+    release_yml = (wf_dir / "release.yml").read_text(encoding="utf-8")
+    tests_yml = (wf_dir / "tests.yml").read_text(encoding="utf-8")
+    native_yml = (wf_dir / "build-native-core.yml").read_text(encoding="utf-8")
+
+    # R3[74]: no ~/.gitconfig token persistence across any build workflow
+    for name, txt in (
+        ("release.yml", release_yml),
+        ("tests.yml", tests_yml),
+        ("build-native-core.yml", native_yml),
+    ):
+        assert "git config --global" not in txt, f"{name} must not persist token in ~/.gitconfig"
+        assert "GIT_CONFIG_COUNT" in txt, f"{name} missing step-scoped GIT_CONFIG_COUNT"
+        assert "GIT_CONFIG_KEY_0" in txt, f"{name} missing step-scoped GIT_CONFIG_KEY_0"
+        assert "GIT_CONFIG_VALUE_0" in txt, f"{name} missing step-scoped GIT_CONFIG_VALUE_0"
+
+    # R3[74]: release.yml top-level permissions narrowed to contents: read; write scoped per job
+    top_section = release_yml.split("\njobs:\n", 1)[0]
+    assert re.search(r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$", top_section)
+    assert "contents: write" not in top_section
+    assert "packages: write" not in top_section
+
+    build_native_sec, rest = release_yml.split("\n  build-addon:\n", 1)
+    build_addon_sec, release_sec = rest.split("\n  release:\n", 1)
+    assert "contents: write" not in build_native_sec
+    assert "packages: write" not in build_native_sec
+    assert "packages: write" in build_addon_sec
+    assert "contents: write" not in build_addon_sec
+    assert "contents: write" in release_sec
+    assert "packages: write" not in release_sec
+
+    # R3[15]: release.yml builds and pushes multi-arch add-on images reusing musl artifacts
+    for needle in (
+        "linux/amd64",
+        "linux/arm64",
+        "linux/arm/v7",
+        "linux_x86_64_musl",
+        "linux_aarch64_musl",
+        "linux_armv7l_musl",
+        "addon/Dockerfile",
+        "docker/build-push-action",
+        "unihome-${{ matrix.ha_arch }}",
+    ):
+        assert needle in build_addon_sec, f"build-addon missing {needle}"
+
+    # R3[79]: tests.yml runs pure-Python/lint/i18n verification when token is unavailable
+    assert "pure-python-i18n:" in tests_yml
+    assert "needs.build-native.outputs.available != 'true'" in tests_yml
+    assert "tests/ha/test_strings.py" in tests_yml
+    assert "translations" in tests_yml
+
+
+

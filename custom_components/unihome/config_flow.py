@@ -1,12 +1,14 @@
-"""Config flow: choose cloud or local; cloud shows the QR code next. Everything else lives in the panel."""
+"""Config flow: choose cloud or local; cloud shows the QR code next. Options flow covers SmartCore bridges and Gemini; all other settings live in the panel."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, OptionsFlow
+from homeassistant.core import callback
 
 from ._bootstrap import ensure_core_importable
 from .const import CONF_MODE, DOMAIN, MODE_CLOUD, MODE_LOCAL, PANEL_URL_PATH
@@ -88,18 +90,164 @@ def _aqara_from_discovery(info: Any) -> dict[str, Any] | None:
                              getattr(info, "properties", None))
 
 
-class UniHomeOptionsFlow(OptionsFlow):
-    """Settings live in the panel; "Configure" only points there and keeps the options as they are."""
+_SMARTCORE_GEMINI_PROTOCOLS: tuple[str, ...] = ("auto", "gemini", "openai")
 
-    def __init__(self, entry: Any = None) -> None:
-        self._entry = entry
+
+def _port_validator() -> Any:
+    """Return a 1..65535 port validator compatible with both HA voluptuous and offline stubs."""
+    if hasattr(vol, "All") and hasattr(vol, "Coerce") and hasattr(vol, "Range"):
+        return vol.All(vol.Coerce(int), vol.Range(min=1, max=65535))
+    return int
+
+
+def _parse_port(raw: Any, default: int) -> int | None:
+    """Parse a TCP/UDP port in 1..65535, returning None if invalid."""
+    val = default if raw is None else raw
+    if isinstance(val, bool):
+        return None
+    try:
+        port = int(val)
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+class UniHomeOptionsFlow(OptionsFlow):
+    """Settings live in the panel; supports closing unchanged OR jumping to SmartCore setup steps."""
+
+    def _cur_entry(self) -> Any:
+        try:
+            return self.config_entry
+        except (AttributeError, ValueError):
+            return getattr(self, "_entry", None)
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
-        entry = self._entry or getattr(self, "config_entry", None)
+        entry = self._cur_entry()
         if user_input is not None:
+            section = str(user_input.get("section") or "close")
+            if section == "smartcore_hap":
+                return await self.async_step_smartcore_hap()
+            if section == "smartcore_matter":
+                return await self.async_step_smartcore_matter()
+            if section == "smartcore_gemini":
+                return await self.async_step_smartcore_gemini()
             return self.async_create_entry(title="", data=dict(getattr(entry, "options", None) or {}))
-        return self.async_show_form(step_id="init", data_schema=vol.Schema({}),
-                                    description_placeholders={"panel": f"/{PANEL_URL_PATH}"})
+
+        from homeassistant.helpers.selector import (
+            SelectSelector,
+            SelectSelectorConfig,
+            SelectSelectorMode,
+        )
+
+        schema = vol.Schema({
+            vol.Optional("section", default="close"): SelectSelector(
+                SelectSelectorConfig(
+                    options=["close", "smartcore_hap", "smartcore_matter", "smartcore_gemini"],
+                    mode=SelectSelectorMode.LIST,
+                    translation_key="smartcore_section",
+                )
+            )
+        })
+        return self.async_show_form(
+            step_id="init",
+            data_schema=schema,
+            description_placeholders={"panel": f"/{PANEL_URL_PATH}"},
+        )
+
+    async def async_step_smartcore_hap(self, user_input: dict[str, Any] | None = None) -> Any:
+        entry = self._cur_entry()
+        opts = dict(getattr(entry, "options", None) or {})
+        sc = dict(opts.get("smartcore") or {})
+        hap = dict(sc.get("hap") or {})
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            port = _parse_port(user_input.get("port"), 21064)
+            if port is None:
+                errors["port"] = "invalid_port"
+            else:
+                hap["enabled"] = bool(user_input.get("enabled", False))
+                hap["port"] = port
+                hap["bridge_name"] = str(user_input.get("bridge_name") or "UniHome SmartCore Bridge").strip()
+                sc["hap"] = hap
+                opts["smartcore"] = sc
+                return self.async_create_entry(title="", data=opts)
+        default_port = _parse_port(hap.get("port"), 21064) or 21064
+        schema = vol.Schema({
+            vol.Optional("enabled", default=bool(hap.get("enabled", False))): bool,
+            vol.Optional("bridge_name", default=str(hap.get("bridge_name") or "UniHome SmartCore Bridge")): str,
+            vol.Optional("port", default=default_port): _port_validator(),
+        })
+        return self.async_show_form(step_id="smartcore_hap", data_schema=schema, errors=errors)
+
+    async def async_step_smartcore_matter(self, user_input: dict[str, Any] | None = None) -> Any:
+        entry = self._cur_entry()
+        opts = dict(getattr(entry, "options", None) or {})
+        sc = dict(opts.get("smartcore") or {})
+        mat = dict(sc.get("matter") or {})
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            listen_port = _parse_port(user_input.get("listen_port"), 5540)
+            if listen_port is None:
+                errors["listen_port"] = "invalid_port"
+            else:
+                mat["enabled"] = bool(user_input.get("enabled", False))
+                mat["listen_port"] = listen_port
+                mat["node_label"] = str(user_input.get("node_label") or "UniHome SmartCore Bridge").strip()
+                mat["strip_global_ipv6"] = bool(user_input.get("strip_global_ipv6", True))
+                sc["matter"] = mat
+                opts["smartcore"] = sc
+                return self.async_create_entry(title="", data=opts)
+        default_port = _parse_port(mat.get("listen_port"), 5540) or 5540
+        schema = vol.Schema({
+            vol.Optional("enabled", default=bool(mat.get("enabled", False))): bool,
+            vol.Optional("node_label", default=str(mat.get("node_label") or "UniHome SmartCore Bridge")): str,
+            vol.Optional("listen_port", default=default_port): _port_validator(),
+            vol.Optional("strip_global_ipv6", default=bool(mat.get("strip_global_ipv6", True))): bool,
+        })
+        return self.async_show_form(step_id="smartcore_matter", data_schema=schema, errors=errors)
+
+    async def async_step_smartcore_gemini(self, user_input: dict[str, Any] | None = None) -> Any:
+        from homeassistant.helpers.selector import (
+            SelectSelector,
+            SelectSelectorConfig,
+            SelectSelectorMode,
+        )
+
+        entry = self._cur_entry()
+        opts = dict(getattr(entry, "options", None) or {})
+        sc = dict(opts.get("smartcore") or {})
+        gem = dict(sc.get("gemini") or {})
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            proto_raw = user_input.get("protocol")
+            protocol = "auto" if proto_raw is None else str(proto_raw).strip().lower()
+            if protocol not in _SMARTCORE_GEMINI_PROTOCOLS:
+                errors["protocol"] = "invalid_protocol"
+            else:
+                gem["enabled"] = bool(user_input.get("enabled", False))
+                gem["protocol"] = protocol
+                gem["base_url"] = str(user_input.get("base_url") or "https://generativelanguage.googleapis.com").strip()
+                gem["model"] = str(user_input.get("model") or "gemini-2.5-flash").strip()
+                gem["local_fast_intent"] = bool(user_input.get("local_fast_intent", True))
+                sc["gemini"] = gem
+                opts["smartcore"] = sc
+                return self.async_create_entry(title="", data=opts)
+        cur_proto = str(gem.get("protocol") or "auto").strip().lower()
+        if cur_proto not in _SMARTCORE_GEMINI_PROTOCOLS:
+            cur_proto = "auto"
+        schema = vol.Schema({
+            vol.Optional("enabled", default=bool(gem.get("enabled", False))): bool,
+            vol.Optional("protocol", default=cur_proto): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(_SMARTCORE_GEMINI_PROTOCOLS),
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional("base_url", default=str(gem.get("base_url") or "https://generativelanguage.googleapis.com")): str,
+            vol.Optional("model", default=str(gem.get("model") or "gemini-2.5-flash")): str,
+            vol.Optional("local_fast_intent", default=bool(gem.get("local_fast_intent", True))): bool,
+        })
+        return self.async_show_form(step_id="smartcore_gemini", data_schema=schema, errors=errors)
 
 
 class UniHomeConfigFlow(CloudLoginSteps, ReauthSteps, ConfigFlow, domain=DOMAIN):
@@ -107,24 +255,57 @@ class UniHomeConfigFlow(CloudLoginSteps, ReauthSteps, ConfigFlow, domain=DOMAIN)
 
     @staticmethod
     def async_get_options_flow(config_entry: Any) -> UniHomeOptionsFlow:
-        return UniHomeOptionsFlow(config_entry)
+        flow = UniHomeOptionsFlow()
+        # Real HA provides OptionsFlow.config_entry as a read-only property once
+        # attached to hass; offline stubs expose a plain class attribute.
+        if not isinstance(getattr(type(flow), "config_entry", None), property):
+            flow.config_entry = config_entry
+        return flow
 
     def __init__(self) -> None:
         self._central: list[dict[str, Any]] = []
         self._aqara: list[dict[str, Any]] = []
         self._enable_esphome: bool = True
 
-    async def async_remove(self) -> None:
+    @callback
+    def async_remove(self) -> None:
         """Clean up active login or reauth flows if the config flow is closed early."""
-        await self._login_finish()
+        acc, self._login_account = self._login_account, None
+        self._login_flow = None
+        self._login_qr = None
+        self._xh_accounts = None
+        self._discovered_homes = None
         reauth_fid = getattr(self, "_reauth_login", None)
+        r_acc = None
         if reauth_fid:
             self._reauth_login = None
             _entry, r_acc = self._reauth_account()
-            cancel = getattr(r_acc, "async_login_cancel", None) if r_acc is not None else None
-            if callable(cancel):
+
+        close_needed = acc is not None and callable(getattr(acc, "async_close", None))
+        cancel_needed = bool(
+            reauth_fid and r_acc is not None and callable(getattr(r_acc, "async_login_cancel", None))
+        )
+        if not close_needed and not cancel_needed:
+            return
+
+        async def _cleanup() -> None:
+            if close_needed and acc is not None:
                 with contextlib.suppress(Exception):
-                    await cancel(reauth_fid)
+                    await acc.async_close()
+            if cancel_needed and r_acc is not None:
+                with contextlib.suppress(Exception):
+                    await r_acc.async_login_cancel(reauth_fid)
+
+        hass = getattr(self, "hass", None)
+        spawn = getattr(hass, "async_create_task", None) if hass is not None else None
+        coro = _cleanup()
+        try:
+            if callable(spawn):
+                spawn(coro)
+            else:
+                asyncio.get_running_loop().create_task(coro)
+        except Exception:
+            coro.close()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> Any:
         if self._async_current_entries():

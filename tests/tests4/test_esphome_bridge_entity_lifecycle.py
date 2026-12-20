@@ -274,5 +274,5 @@ def test_ws_esphome_action_accepts_ble_discover_alias() -> None:
         import voluptuous as vol
 
         schema = vol.Schema(schema)
-    assert schema({"action": "ble_discover"})["action"] == "ble_discover"
-    assert schema({"action": "ble_discover_join"})["action"] == "ble_discover_join"
+    assert schema({"type": "unihome/esphome_action", "action": "ble_discover"})["action"] == "ble_discover"
+    assert schema({"type": "unihome/esphome_action", "action": "ble_discover_join"})["action"] == "ble_discover_join"

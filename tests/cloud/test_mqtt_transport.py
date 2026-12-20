@@ -78,7 +78,9 @@ async def test_rejected_token_forces_refresh(cloud):
     await broker.close()
 
 
-async def test_cloud_mqtt_sets_real_ssl_attr_and_reports_connect_error(cloud):
+async def test_cloud_mqtt_sets_real_ssl_attr_and_reports_connect_error(cloud, monkeypatch):
+    from unihome.net.mqtt import can_use_native_mqtt
+
     oauth = await logged_in(cloud)
     # Close an ephemeral port so connect fails immediately with OSError
     import socket
@@ -90,8 +92,8 @@ async def test_cloud_mqtt_sets_real_ssl_attr_and_reports_connect_error(cloud):
     assert t.client.ssl is None and t.client._ssl is None
     await t.start()
     try:
-        # Must populate underlying _ssl (not just create an unused attribute)
-        assert t.client.ssl is not None and t.client._ssl is t.client.ssl
+        # Either native system TLS or eager OpenSSL context is configured
+        assert t.client._native_tls == "system" or (t.client.ssl is not None and t.client._ssl is t.client.ssl)
         for _ in range(30):
             if t.health.errors >= 1:
                 break
@@ -104,6 +106,18 @@ async def test_cloud_mqtt_sets_real_ssl_attr_and_reports_connect_error(cloud):
     finally:
         await t.stop()
         await oauth.close()
+
+    # Also verify Python fallback path eagerly builds SSLContext when io_hub is disabled
+    if can_use_native_mqtt():
+        monkeypatch.setenv("UNIHOME_DISABLE_IO_HUB", "1")
+        oauth_py = await logged_in(cloud)
+        t_py = CloudMqttTransport(EventBus(), oauth_py, endpoints=ep, backoff_min=0.02, backoff_max=0.05)
+        await t_py.start()
+        try:
+            assert t_py.client.ssl is not None and t_py.client._ssl is t_py.client.ssl
+        finally:
+            await t_py.stop()
+            await oauth_py.close()
 
 
 async def test_cloud_mqtt_batches_initial_dids_into_chunks(cloud):

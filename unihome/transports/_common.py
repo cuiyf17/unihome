@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from unihome.core.device_classify import MAINS_OCCUPANCY_MODELS
 from unihome.net.engine import record_connected, record_error
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
@@ -26,6 +27,102 @@ def is_loopback_host(host: str) -> bool:
 def is_strict_int(value: Any) -> bool:
     """Return True for integers excluding booleans."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_presence_model(model: str | None) -> bool:
+    """Return True for occupancy/motion models that should bypass push value dedup."""
+    if not model:
+        return False
+    low = str(model).lower()
+    return ".sensor_occupy." in low or ".sensor_motion." in low or ".motion." in low
+
+
+_SLEEPY_MESH_CATEGORIES = frozenset({
+    "button",
+    "remote",
+    "wireless_switch",
+    "knob",
+    "sensor",
+    "binary_sensor",
+    "motion",
+    "motion_sensor",
+    "contact",
+    "door_sensor",
+    "magnet",
+    "water_leak",
+    "smoke",
+    "gas",
+    "temp_humi",
+    "thermometer",
+    "hygrometer",
+    "illuminance",
+    "occupancy",
+    "lock",
+    "door_lock",
+})
+_MAINS_MESH_SENSOR_MODELS = MAINS_OCCUPANCY_MODELS
+_MAINS_MESH_MODEL_TOKENS = (
+    "light",
+    "bulb",
+    "lamp",
+    "ceiling",
+    "curtain",
+    "cover",
+    "blind",
+    "aircondition",
+    "thermostat",
+    "heater",
+    "climate",
+    "plug",
+    "outlet",
+    "relay",
+)
+_SLEEPY_MESH_MODEL_TOKENS = (
+    ".remote.",
+    ".button.",
+    ".knob.",
+    ".sensor",
+    ".magnet.",
+    ".motion.",
+    ".lock.",
+    "wireless_switch",
+    "door_lock",
+)
+
+
+def is_sleepy_mesh_model(model: str | None, category: str | None = None) -> bool:
+    """Return True for passive/battery BLE Mesh models that lack mains-powered actuators."""
+    m = (model or "").strip().lower()
+    if m in _MAINS_MESH_SENSOR_MODELS:
+        return False
+    cat = (category or "").strip().lower()
+    if cat and cat in _SLEEPY_MESH_CATEGORIES:
+        return True
+    if m and (not cat or cat == "switch"):
+        if (
+            not any(tok in m for tok in _MAINS_MESH_MODEL_TOKENS)
+            and any(tok in m for tok in _SLEEPY_MESH_MODEL_TOKENS)
+        ):
+            return True
+    return False
+
+
+def should_emit_prop(
+    prop_diff: Any,
+    did: str,
+    siid: int,
+    piid: int,
+    value: Any,
+    *,
+    model: str | None = None,
+    allow_none: bool = True,
+) -> bool:
+    """Return True when a scalar property push differs from cached state (or bypasses dedup)."""
+    if prop_diff is None or is_presence_model(model):
+        return True
+    if not (isinstance(value, (bool, int, float, str)) or (allow_none and value is None)):
+        return True
+    return bool(prop_diff.check_and_update_py(did, siid, piid, value))
 
 
 def coerce_int(value: Any, default: int | None = None) -> int | None:
@@ -112,6 +209,8 @@ __all__ = [
     "coerce_int",
     "compute_ewma",
     "is_loopback_host",
+    "is_presence_model",
+    "is_sleepy_mesh_model",
     "is_strict_int",
     "is_valid_port",
     "mark_connected",
@@ -119,5 +218,6 @@ __all__ = [
     "normalize_excluded",
     "normalize_ip",
     "parse_devices_bus_payload",
+    "should_emit_prop",
     "validate_host_hint",
 ]

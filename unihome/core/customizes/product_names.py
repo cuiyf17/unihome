@@ -14,9 +14,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from unihome.core.spec_store import is_rodata_available
+
 _LOG = logging.getLogger(__name__)
 
 PRODUCT_NAMES_FILE = Path(__file__).with_name("data") / "product_names.json.gz"
+_DEFAULT_PRODUCT_NAMES_FILE = PRODUCT_NAMES_FILE
 _LOCK = threading.RLock()
 
 BAIKE_URL_TEMPLATE = "https://home.mi.com/cgi-op/api/v1/baike/v2/product?model={model}"
@@ -35,6 +38,23 @@ BUILTIN_NAMES: dict[str, tuple[str, str]] = {
     "tuya.switch.lan": ("涂鸦智能开关/插座（直连）", "Tuya Local Switch / Plug"),
     "tuya.climate.lan": ("涂鸦空调/温控器（直连）", "Tuya Local Climate"),
     "tuya.cover.lan": ("涂鸦智能窗帘（直连）", "Tuya Local Cover"),
+    "panasonic.ac.lan": ("松下空调（局域网直连）", "Panasonic Air Conditioner (LAN)"),
+    "panasonic.dehumidifier.lan": ("松下除湿机（局域网直连）", "Panasonic Dehumidifier (LAN)"),
+    "panasonic.purifier.lan": ("松下空气净化器（局域网直连）", "Panasonic Air Purifier (LAN)"),
+    "panasonic.erv.lan": ("松下新风机（局域网直连）", "Panasonic ERV (LAN)"),
+    "panasonic.humidifier.lan": ("松下加湿器（局域网直连）", "Panasonic Humidifier (LAN)"),
+    "panasonic.water_heater.lan": ("松下 EcoCute 热泵热水器（直连）", "Panasonic EcoCute Water Heater (LAN)"),
+    "panasonic.fridge.lan": ("松下冰箱（局域网直连）", "Panasonic Refrigerator (LAN)"),
+    "panasonic.washer.lan": ("松下洗烘一体机（局域网直连）", "Panasonic Washer/Dryer (LAN)"),
+    "panasonic.ac.cloud": ("松下空调（中国云端）", "Panasonic AC (China Cloud)"),
+    "panasonic.erv.cloud": ("松下新风机（中国云端）", "Panasonic ERV (China Cloud)"),
+    "panasonic.yuba.cloud": ("松下风暖浴霸（中国云端）", "Panasonic Bath Heater (China Cloud)"),
+    "panasonic.purifier.cloud": ("松下空气净化器（中国云端）", "Panasonic Air Purifier (China Cloud)"),
+    "panasonic.humidifier.cloud": ("松下加湿器（中国云端）", "Panasonic Humidifier (China Cloud)"),
+    "panasonic.fridge.cloud": ("松下冰箱（中国云端）", "Panasonic Refrigerator (China Cloud)"),
+    "panasonic.washer.cloud": ("松下洗衣机（中国云端）", "Panasonic Washer (China Cloud)"),
+    "panasonic.dryer.cloud": ("松下烘护干衣机（中国云端）", "Panasonic Dryer (China Cloud)"),
+    "panasonic.knob.cloud": ("松下智能投放旋钮（中国云端）", "Panasonic Smart Knob (China Cloud)"),
 }
 
 _SKIP_PREFIXES = (
@@ -48,6 +68,7 @@ _SKIP_PREFIXES = (
     "aux.",
     "broadlink.",
     "tuya.",
+    "panasonic.",
     "esphome.",
     "fake.",
     "test.",
@@ -128,6 +149,35 @@ def clear_product_names_cache() -> None:
         _load_product_names_cached.cache_clear()
 
 
+def _use_rodata_product_names() -> bool:
+    return (
+        PRODUCT_NAMES_FILE == _DEFAULT_PRODUCT_NAMES_FILE
+        and _load_product_names_cached.cache_info().currsize == 0
+        and is_rodata_available()
+    )
+
+
+def _lookup_single_product_name(m: str, *, is_zh: bool, allow_io: bool) -> str:
+    if _use_rodata_product_names():
+        if is_zh:
+            hit = _BUILTIN_ZH.get(m) or _BUILTIN_EN.get(m)
+        else:
+            hit = _BUILTIN_EN.get(m) or _BUILTIN_ZH.get(m)
+        if hit:
+            return hit
+        from unihome.core.spec_store import get_spec_store
+
+        pair = get_spec_store().product_name_pair(m)
+        if pair is None:
+            return ""
+        zh_n, en_n = pair
+        return (zh_n or en_n) if is_zh else (en_n or zh_n)
+    zh_map, en_map = load_product_names(allow_io=allow_io)
+    if is_zh:
+        return zh_map.get(m) or en_map.get(m) or ""
+    return en_map.get(m) or zh_map.get(m) or ""
+
+
 def product_name(
     model: str | None,
     *,
@@ -145,10 +195,8 @@ def product_name(
             ev_s = ev.strip()
             if ev_s:
                 return ev_s
-    zh_map, en_map = load_product_names(allow_io=allow_io)
-    if str(lang or "zh").strip().lower().startswith("zh"):
-        return zh_map.get(m) or en_map.get(m) or ""
-    return en_map.get(m) or zh_map.get(m) or ""
+    is_zh = str(lang or "zh").strip().lower().startswith("zh")
+    return _lookup_single_product_name(m, is_zh=is_zh, allow_io=allow_io)
 
 
 def disambiguate_model_names(
@@ -162,11 +210,13 @@ def disambiguate_model_names(
     distinct = sorted({str(m).strip() for m in models if isinstance(m, str) and m.strip()})
     if not distinct:
         return {}
-    zh_map, en_map = load_product_names(allow_io=allow_io)
-    if str(lang or "zh").strip().lower().startswith("zh"):
-        primary_map, fallback_map = zh_map, en_map
-    else:
-        primary_map, fallback_map = en_map, zh_map
+    is_zh = str(lang or "zh").strip().lower().startswith("zh")
+    use_rodata = _use_rodata_product_names()
+    primary_map: Mapping[str, str] = {}
+    fallback_map: Mapping[str, str] = {}
+    if not use_rodata:
+        zh_map, en_map = load_product_names(allow_io=allow_io)
+        primary_map, fallback_map = (zh_map, en_map) if is_zh else (en_map, zh_map)
     resolved: dict[str, str] = {}
     counts: dict[str, int] = {}
     for m in distinct:
@@ -178,7 +228,10 @@ def disambiguate_model_names(
                 if ev_s:
                     nm = ev_s
         if not nm:
-            nm = primary_map.get(m) or fallback_map.get(m) or ""
+            if use_rodata:
+                nm = _lookup_single_product_name(m, is_zh=is_zh, allow_io=allow_io)
+            else:
+                nm = primary_map.get(m) or fallback_map.get(m) or ""
         if not nm:
             continue
         resolved[m] = nm

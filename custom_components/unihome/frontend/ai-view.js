@@ -1,7 +1,7 @@
 // AI control view: command preview, execution, confirmations, audit undo, rules, steward, and device permissions.
 // Talks to ws/ai.py commands via the panel WS map.
-import { AI_STR, ensureAiLang, resolveAiLangCode } from "./ai-i18n.js";
-import { bannerHtml, busyCall, copyText, detailsBox, detailsCss, draftOr, ensureStyle, esc as _esc, fieldHtml, fmtTs, isZhLang, lazyDraft, loadingMarkup, opt, pickLocale, swRow } from "./view-utils.js";
+import { AI_STR, aiLangLoaded, ensureAiLang, resolveAiLangCode } from "./ai-i18n.js";
+import { bannerHtml, busyCall, copyText, detailsBox, detailsCss, draftOr, esc as _esc, fieldHtml, fmtTs, isZhLang, lazyDraft, loadingMarkup, opt, pickLocale, swRow, useCss } from "./view-utils.js";
 
 export const RISKS = ["lock", "opener", "valve", "heater", "cooking", "alarm", "camera"];
 const OPS = { eq: "=", ne: "≠", gt: ">", ge: "≥", lt: "<", le: "≤" };
@@ -149,8 +149,8 @@ function speechCard(v, s, esc, icon, b, d) {
   const taskBlock = v.task_supported === false ? "" : `${aiSw("sp_task_en", !!task.enabled, s.sp_task, esc)}${flds([[s.model, "task_model", task.model, "gpt-4o-mini"], [s.sp_img_model, "task_img", task.image_model, "dall-e-3"]])}`;
   return `<div class="card"><h2>${icon("translate")}<span>${esc(s.sp_title)}</span></h2>
 <p class="muted">${esc(s.sp_hint)}</p>
-${aiSw("sp_stt_en", !!stt.enabled, s.sp_stt, esc)}${flds([[s.sp_base, "stt_url", stt.base_url, "https://api.siliconflow.cn/v1"], [s.sp_key, "stt_key", stt.key_set ? "***" : "", s.key_none, "password"], [s.model, "stt_model", stt.model, "whisper-1"], [s.sp_lang, "stt_lang", stt.language, "zh"]])}
-${aiSw("sp_tts_en", !!tts.enabled, s.sp_tts, esc)}${flds([[s.sp_base, "tts_url", tts.base_url, "https://api.siliconflow.cn/v1"], [s.sp_key, "tts_key", tts.key_set ? "***" : "", s.key_none, "password"], [s.model, "tts_model", tts.model, "tts-1"], [s.sp_voice, "tts_voice", tts.voice, "alloy"]])}
+${aiSw("sp_stt_en", !!stt.enabled, s.sp_stt, esc)}${flds([[s.sp_base, "stt_url", stt.base_url, "https://api.siliconflow.cn/v1"], [s.sp_key, "stt_key", "", stt.key_set ? "***" : s.key_none, "password"], [s.model, "stt_model", stt.model, "whisper-1"], [s.sp_lang, "stt_lang", stt.language, "zh"]])}
+${aiSw("sp_tts_en", !!tts.enabled, s.sp_tts, esc)}${flds([[s.sp_base, "tts_url", tts.base_url, "https://api.siliconflow.cn/v1"], [s.sp_key, "tts_key", "", tts.key_set ? "***" : s.key_none, "password"], [s.model, "tts_model", tts.model, "tts-1"], [s.sp_voice, "tts_voice", tts.voice, "alloy"]])}
 <div class="form-grid my6">${fieldHtml(esc(s.sp_fmt), `<select data-bind="lazy.ai.tts_fmt">${fmtOpts}</select>`)}${fieldHtml(esc(s.sp_speed), `<input type="number" step="0.05" min="0.25" max="4" data-bind="lazy.ai.tts_speed" value="${esc(draftVal(d, "tts_speed", tts.speed ?? 1.0))}">`)}</div>
 ${taskBlock}
 <div class="acts mt">${ab("sp_save", esc(s.sp_save), { cls: "btn pri", ic: b.has("ai:speech") ? icon("refresh", 16, "spin") : icon("check", 16), dis: b.has("ai:speech") })}</div></div>`;
@@ -243,10 +243,22 @@ export function render({ data, busy, esc = _esc, icon, draft, lang, rooms, panel
   const s = aiStrings(lang);
   const isZh = isZhLang(lang);
   if (!data || !data.st) return loadingMarkup(icon, s.loading, esc);
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-ai-css", AI_CSS);
+  const cssHtml = useCss(panel, "data-uh-ai-css", AI_CSS);
   const st = data.st, d = draft || {}, b = busy || new Set();
   const resolvedLang = resolveAiLangCode(lang);
+  const langReady = !resolvedLang || aiLangLoaded(resolvedLang);
+  if (!langReady && panel && panel._aiLangFailed !== resolvedLang && panel._aiLangLoading !== resolvedLang) {
+    panel._aiLangLoading = resolvedLang;
+    ensureAiLang(resolvedLang)
+      .then(() => {
+        panel._aiLangLoading = "";
+        panel._render?.(1);
+      })
+      .catch(() => {
+        panel._aiLangLoading = "";
+        panel._aiLangFailed = resolvedLang;
+      });
+  }
   let rec = _AI_TAB_CACHE.get(data);
   if (!rec) { rec = {}; _AI_TAB_CACHE.set(data, rec); }
   const cachedTab = (slot, key, build) => {
@@ -268,7 +280,7 @@ export function render({ data, busy, esc = _esc, icon, draft, lang, rooms, panel
   for (const x of devs) if (x.allowed) allowedN++;
 
   const ctrlInner = cachedTab("ctrl", [
-    resolvedLang, esc, icon, st, data.models, data.settings, lastErr, data.preview, data.result,
+    resolvedLang, langReady, esc, icon, st, data.models, data.settings, lastErr, data.preview, data.result,
     d.text || "", b.has("ai:detect"), b.has("ai:models"), b.has("ai:preview"), b.has("ai:run"),
   ], () => {
     const models = data.models || [];
@@ -329,7 +341,7 @@ ${pend.length ? pend.map((p) => `<div class="row" style="display:block"><ol clas
   });
 
   const voiceInner = cachedTab("voice", [
-    resolvedLang, esc, icon, data.voice, data.voiceRes, data.pipeRes, data.recipes,
+    resolvedLang, langReady, esc, icon, data.voice, data.voiceRes, data.pipeRes, data.recipes,
     data.voiceAudit, data.voiceFixRes, data.xa, data.xaSpeakers, data.xaErr, on,
     b.has("ai:vtest"), b.has("ai:vquick"), b.has("ai:speech"), b.has("ai:pipe"),
     b.has("ai:recipes"), b.has("ai:vaudit"), b.has("ai:vfix"), b.has("ai:xa"),
@@ -345,7 +357,7 @@ ${pend.length ? pend.map((p) => `<div class="row" style="display:block"><ol clas
   });
 
   const rulesInner = cachedTab("rules", [
-    resolvedLang, esc, icon, rules, devs, on, d.rule || "", steward, d.steward_prompt_open, data.settings?.ai_steward,
+    resolvedLang, langReady, esc, icon, rules, devs, on, d.rule || "", steward, d.steward_prompt_open, data.settings?.ai_steward,
     data.audit, data.audit?.length, data.audit?.[0], b.has("ai:compile"),
   ], () => {
     const names = new Map(devs.map((x) => [x.did, x.name || x.did]));
@@ -386,7 +398,7 @@ ${audit.length ? `<div class="ai-audit-list">${auditRows}</div>` : `<p class="mu
   });
 
   const permsInner = cachedTab("perms", [
-    resolvedLang, esc, icon, devs, rooms, b.has("ai:allow"),
+    resolvedLang, langReady, esc, icon, devs, rooms, b.has("ai:allow"),
   ], () => {
     const groups = Object.groupBy(devs, (x) => (rooms && rooms[x.did]) || s.no_room);
     const roomNames = Object.keys(groups).sort((a, z) => (a === s.no_room) - (z === s.no_room) || a.localeCompare(z));
@@ -418,7 +430,7 @@ ${swRow(`data-ch="lazy" data-mod="ai" data-fn="allow" data-did="${esc(x.did)}"${
     `<div class="ai-tabpanel" role="tabpanel" data-tab="rules"${aiTab !== "rules" ? " hidden" : ""}>${rulesInner}</div>`,
     `<div class="ai-tabpanel" role="tabpanel" data-tab="perms"${aiTab !== "perms" ? " hidden" : ""}>${permsInner}</div>`,
   ].join("");
-  return `${sr ? "" : `<style>${AI_CSS}</style>`}<div class="ai-page">${offBanner}${subTabs}${tabPanels}</div>`;
+  return `${cssHtml}<div class="ai-page">${offBanner}${subTabs}${tabPanels}</div>`;
 }
 
 function errCode(e) {
@@ -481,18 +493,20 @@ function moveTarget(list, id, by) {
 function speechDraftPayload(cur, d) {
   const stt = cur.stt || {}, tts = cur.tts || {}, task = cur.task || {};
   const spd = Number(draftVal(d, "tts_speed", tts.speed ?? 1.0));
+  const sttKey = String(d.stt_key ?? "").trim();
+  const ttsKey = String(d.tts_key ?? "").trim();
   return {
     stt: {
       enabled: !!stt.enabled,
       base_url: draftVal(d, "stt_url", stt.base_url),
-      api_key: draftVal(d, "stt_key", stt.key_set ? "***" : ""),
+      api_key: sttKey || (stt.key_set ? "***" : ""),
       model: draftVal(d, "stt_model", stt.model),
       language: draftVal(d, "stt_lang", stt.language),
     },
     tts: {
       enabled: !!tts.enabled,
       base_url: draftVal(d, "tts_url", tts.base_url),
-      api_key: draftVal(d, "tts_key", tts.key_set ? "***" : ""),
+      api_key: ttsKey || (tts.key_set ? "***" : ""),
       model: draftVal(d, "tts_model", tts.model),
       voice: draftVal(d, "tts_voice", tts.voice),
       response_format: draftVal(d, "tts_fmt", tts.response_format || "mp3"),

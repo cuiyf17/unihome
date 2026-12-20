@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     import aiohttp
 from unihome.net.jsonwire import dumps_compact, loads
 from unihome.transports.cloud import rc4
+from http.cookies import CookieError, SimpleCookie
+
 from unihome.transports.cloud.api import (
     AuthError,
     CloudApi,
@@ -46,6 +48,90 @@ _BASE_COOKIES = {
     "dst_offset": "0",
     "channel": "MI_APP_STORE",
 }
+_ALLOWED_XIAOMI_HOST_SUFFIXES: tuple[str, ...] = (
+    "account.xiaomi.com",
+    "id.mi.com",
+    "api.io.mi.com",
+    "fds.api.xiaomi.com",
+)
+_INVALID_TOKEN_VALUES = frozenset({"", "expired", "deleted", "null", "none"})
+_TERMINAL_QR_EXPIRED_CODES = frozenset({70016, 87001, 10002, 20003, 21327})
+
+
+def _is_valid_token_val(val: str) -> bool:
+    v = str(val or "").strip().strip('"')
+    return len(v) >= 4 and v.lower() not in _INVALID_TOKEN_VALUES
+
+
+def _host_matches_suffix(host: str, suffixes: tuple[str, ...]) -> bool:
+    h = host.strip().lstrip(".").rstrip(".").lower()
+    return bool(h) and any(h == suffix or h.endswith(f".{suffix}") for suffix in suffixes if suffix)
+
+
+def _is_allowed_xiaomi_url(url: str, endpoints: CloudEndpoints) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not host:
+        return False
+    for base in (endpoints.account_base, endpoints.legacy_api_base):
+        if not base:
+            continue
+        bp = urlparse(base)
+        bhost = (bp.hostname or "").strip().lower()
+        if bhost and (parsed.scheme, host, parsed.port) == (bp.scheme, bhost, bp.port):
+            return True
+    return parsed.scheme == "https" and _host_matches_suffix(host, _ALLOWED_XIAOMI_HOST_SUFFIXES)
+
+
+def _extract_sts_cookies(
+    resp: Any,
+    current_host: str,
+    preferred_hosts: tuple[str, ...],
+) -> tuple[list[tuple[int, str]], str, str, str]:
+    """Collect candidate ``serviceToken``/``yetAnotherServiceToken`` plus user/pass cookies."""
+    candidates: list[tuple[int, str]] = []
+    pass_token = ""
+    cookie_uid = ""
+    cookie_c_uid = ""
+
+    def _consider_morsel(name: str, val: str, domain: str) -> None:
+        nonlocal pass_token, cookie_uid, cookie_c_uid
+        clean = str(val or "").strip().strip('"')
+        if not clean or clean.lower() in _INVALID_TOKEN_VALUES:
+            return
+        if name == "passToken":
+            pass_token = clean
+        elif name == "userId":
+            cookie_uid = clean
+        elif name == "cUserId":
+            cookie_c_uid = clean
+        elif name in ("serviceToken", "yetAnotherServiceToken") and _is_valid_token_val(clean):
+            eff_host = (domain or current_host).strip().lstrip(".").lower()
+            pref_dom = _host_matches_suffix(eff_host, preferred_hosts)
+            is_st = name == "serviceToken"
+            tier = 4 if (pref_dom and is_st) else 3 if pref_dom else 2 if is_st else 1
+            candidates.append((tier, clean))
+
+    cookies = getattr(resp, "cookies", None)
+    if isinstance(cookies, Mapping):
+        for cname, morsel in cookies.items():
+            val = getattr(morsel, "value", morsel)
+            dom = morsel.get("domain", "") if hasattr(morsel, "get") else ""
+            _consider_morsel(str(cname), str(val or ""), str(dom or ""))
+
+    headers = getattr(resp, "headers", None)
+    getall = getattr(headers, "getall", None) if headers is not None else None
+    raw_set_cookies = getall("Set-Cookie", ()) if callable(getall) else ()
+    for hdr in raw_set_cookies or ():
+        jar: SimpleCookie[str] = SimpleCookie()
+        try:
+            jar.load(str(hdr))
+        except CookieError:
+            continue
+        for cname, morsel in jar.items():
+            _consider_morsel(str(cname), str(morsel.value or ""), str(morsel.get("domain") or ""))
+
+    return candidates, pass_token, cookie_uid, cookie_c_uid
 
 
 def _strip(text: str) -> dict[str, Any]:
@@ -189,39 +275,62 @@ class LegacyAuth(_SessionOwner):
         if step2.get("code", 0) != 0 or not step2.get("ssecurity") or not step2.get("location"):
             raise AuthError("account login rejected", code=step2.get("code"))
         url = str(step2["location"])
-        service_token = ""
+        api_host = (urlparse(self.endpoints.legacy_api_base).hostname or "").strip().lower()
+        preferred_hosts = (
+            (api_host, "api.io.mi.com") if api_host and api_host != "api.io.mi.com" else ("api.io.mi.com",)
+        )
+        best_token: tuple[int, int, str] | None = None
+        seq = 0
         pass_token = str(step2.get("passToken") or fallback_pass_token or "")
+        cookie_uid = ""
+        cookie_c_uid = ""
         sess = self.session()
         followed_skip = False
         for _ in range(8):
             parsed = urlparse(url)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise AuthError("STS redirect returned invalid location")
+            if not _is_allowed_xiaomi_url(url, self.endpoints):
+                raise AuthError("STS redirect targeted disallowed host")
             async with sess.get(url, headers=hdr, allow_redirects=False) as r:
-                pt_ck = r.cookies.get("passToken")
-                if pt_ck is not None and pt_ck.value:
-                    pass_token = pt_ck.value
-                st = r.cookies.get("serviceToken")
-                if st is not None and st.value:
-                    service_token = st.value
+                cands, pt, uid_ck, cuid_ck = _extract_sts_cookies(
+                    r, parsed.hostname or "", preferred_hosts
+                )
+                if pt:
+                    pass_token = pt
+                if uid_ck:
+                    cookie_uid = uid_ck
+                if cuid_ck:
+                    cookie_c_uid = cuid_ck
+                for tier, val in cands:
+                    seq += 1
+                    cand = (tier, seq, val)
+                    if best_token is None or (cand[0], cand[1]) > (best_token[0], best_token[1]):
+                        best_token = cand
+                if best_token is not None and best_token[0] >= 3:
                     break
                 loc = r.headers.get("Location")
                 if 300 <= r.status < 400 and loc:
-                    url = urljoin(url, loc)
+                    next_url = urljoin(url, loc)
+                    if not _is_allowed_xiaomi_url(next_url, self.endpoints):
+                        raise AuthError("STS redirect targeted disallowed host")
+                    url = next_url
                     continue
                 if not followed_skip:
                     skip_vals = parse_qs(parsed.query).get("skipUrl")
                     if skip_vals and skip_vals[0]:
                         followed_skip = True
-                        url = urljoin(url, skip_vals[0])
+                        next_url = urljoin(url, skip_vals[0])
+                        if not _is_allowed_xiaomi_url(next_url, self.endpoints):
+                            raise AuthError("STS redirect targeted disallowed host")
+                        url = next_url
                         continue
                 break
+        service_token = best_token[2] if best_token is not None else ""
         if not service_token:
             raise AuthError("STS step returned no serviceToken")
         tok: dict[str, Any] = {
             "kind": "legacy",
-            "user_id": str(step2.get("userId", "")),
-            "c_user_id": str(step2.get("cUserId", "")),
+            "user_id": str(step2.get("userId") or cookie_uid or ""),
+            "c_user_id": str(step2.get("cUserId") or cookie_c_uid or ""),
             "ssecurity": step2["ssecurity"],
             "service_token": service_token,
         }
@@ -260,7 +369,10 @@ class LegacyAuth(_SessionOwner):
         """Long-poll until the user confirms in the app or ``deadline`` (monotonic)."""
         import aiohttp
 
+        if not _is_allowed_xiaomi_url(lp, self.endpoints):
+            raise AuthError("QR login poll URL rejected")
         hdr = {"User-Agent": self.user_agent}
+        transient_disconnects = 0
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -270,14 +382,40 @@ class LegacyAuth(_SessionOwner):
                     lp, headers=hdr,
                     timeout=aiohttp.ClientTimeout(total=min(poll_timeout, left)),
                 ) as r:
+                    transient_disconnects = 0
+                    if r.status in (408, 429, 500, 502, 503, 504):
+                        await asyncio.sleep(min(1.0, max(0.0, left)))
+                        continue
+                    if 400 <= r.status < 500:
+                        if r.status in (401, 404, 410):
+                            raise AuthError("QR login expired", status=r.status)
+                        raise AuthError(f"QR login rejected (HTTP {r.status})", status=r.status)
                     if r.status != 200:
                         await asyncio.sleep(min(1.0, max(0.0, left)))
                         continue
                     body = _strip(await r.text())
             except TimeoutError:
                 continue  # normal: nobody scanned yet
+            except aiohttp.ServerDisconnectedError as e:
+                transient_disconnects += 1
+                if transient_disconnects <= 8 and (deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+                    continue
+                raise CloudError(f"QR login poll failed: {type(e).__name__}") from e
             except aiohttp.ClientError as e:
                 raise CloudError(f"QR login poll failed: {type(e).__name__}") from e
+            notif = str(body.get("notificationUrl") or "").strip()
+            if notif:
+                if notif.startswith("/"):
+                    notif = urljoin(self.endpoints.account_base, notif)
+                raise TwoFactorRequired(notif)
+            code = body.get("code")
+            desc = str(body.get("desc") or body.get("description") or "").strip()
+            low_desc = desc.lower()
+            if code in _TERMINAL_QR_EXPIRED_CODES or "expired" in low_desc or "timeout" in low_desc:
+                raise AuthError(f"QR login expired (code={code})", code=code)
+            if code not in (0, 1, None):
+                raise CloudError(f"QR login failed (code={code})", code=code)
             if not body.get("location") or not body.get("ssecurity"):
                 await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
                 continue  # poll answered "not yet"
@@ -306,7 +444,7 @@ class LegacyApi(CloudApi):
         self.auth = auth
         self._clock = clock
         self._headers_cache: dict[str, str] | None = None
-        self._cookies_cache: tuple[str, str, dict[str, str]] | None = None
+        self._cookies_cache: tuple[str, str, str, dict[str, str]] | None = None
 
     def _headers(self, *, plain: bool = False) -> dict[str, str]:
         if plain:
@@ -347,19 +485,23 @@ class LegacyApi(CloudApi):
             {"data": dumps_compact(payload)})
         if extra_params:
             params = {**params, **extra_params}
-        uid = tok.get("user_id", "")
+        uid = str(tok.get("user_id") or "")
+        c_uid = str(tok.get("c_user_id") or "")
         svc_tok = tok["service_token"]
         cached = self._cookies_cache
-        if cached is None or cached[0] != uid or cached[1] != svc_tok:
+        if cached is None or cached[0] != uid or cached[1] != c_uid or cached[2] != svc_tok:
             cookies = {
                 **_BASE_COOKIES,
-                "userId": uid,
                 "yetAnotherServiceToken": svc_tok,
                 "serviceToken": svc_tok,
             }
-            self._cookies_cache = (uid, svc_tok, cookies)
+            if uid or not c_uid:
+                cookies["userId"] = uid
+            if c_uid:
+                cookies["cUserId"] = c_uid
+            self._cookies_cache = (uid, c_uid, svc_tok, cookies)
         else:
-            cookies = cached[2]
+            cookies = cached[3]
         url = (base_url.rstrip("/") if base_url else self.auth.endpoints.legacy_api_base) + path
         hdrs = self._headers(plain=plain_headers)
         sess = self.auth.session()

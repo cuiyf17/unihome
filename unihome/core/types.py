@@ -48,6 +48,10 @@ class PropKey(NamedTuple):
     piid: int
 
 
+CLIENT_FILLED_ORIGIN = "client_filled"
+SUPERSEDED_WRITE_ORIGIN = "superseded_write"
+
+
 @dataclass(slots=True)
 class PropValue:
     key: PropKey

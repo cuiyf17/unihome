@@ -29,8 +29,11 @@ async def test_light_discovery_payload(daemon, broker):
     assert p["command_topic"] == f"{BASE}/demo_lamp/light/set"
     assert p["brightness_command_topic"] == f"{BASE}/demo_lamp/light/brightness/set"
     assert p["brightness_scale"] == 100
+    assert p["default_entity_id"] == "light.demo_lamp_light"
+    assert "object_id" not in p
+    assert "has_entity_name" not in p
+    assert "supported_color_modes" not in p
     assert p["color_temp_kelvin"] is True and p["min_kelvin"] == 2700 and p["max_kelvin"] == 6500
-    assert p["supported_color_modes"] == ["color_temp"]
     assert p["availability_mode"] == "all"
     assert [a["topic"] for a in p["availability"]] == [f"{BASE}/status", f"{BASE}/demo_lamp/availability"]
     assert p["device"]["identifiers"] == ["unihome_demo.lamp"] and p["device"]["manufacturer"] == "Xiaomi"

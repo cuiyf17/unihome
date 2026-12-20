@@ -637,6 +637,8 @@ async def test_esphome_bridge_defers_update_until_mac_and_manager_awaits_event()
     await mgr.connect("n1")
     rt = mgr._nodes["n1"]
     rt.connected = False
+    rt.client.connected = False
+    rt.connected_event.clear()
     snap = await mgr.connect("n1")
     assert snap["connected"] is True and snap["mac"] == "AA:BB:CC:DD:EE:01"
     assert len(added) == 1
@@ -803,7 +805,7 @@ async def test_blocking_io_offloads_ssl_and_diagnostics_and_mqtt(tmp_path: Path)
         res = await eco._http_get_probe("https://example.local:8443/state")
         assert res["reachable"] is True and got_ssl == [fake_ctx]
 
-    # 2. diagnostics offloads _customizes via executor when _shipped cache is cold
+    # 2. diagnostics skips executor I/O under .rodata, and offloads _customizes when fallback cache is cold
     from custom_components.unihome.diagnostics import async_get_device_diagnostics
 
     customizes_store.clear_shipped_cache()
@@ -835,7 +837,12 @@ async def test_blocking_io_offloads_ssl_and_diagnostics_and_mqtt(tmp_path: Path)
     entry = SimpleNamespace(runtime_data=rt)
     dev = SimpleNamespace(identifiers={("unihome", "1001")})
     diag = await async_get_device_diagnostics(hass, entry, dev)
-    assert len(exec_calls) == 1 and "customizes" in diag
+    assert len(exec_calls) == 0 and "customizes" in diag
+
+    with patch.object(customizes_store, "_use_rodata", return_value=False):
+        customizes_store.clear_shipped_cache()
+        diag = await async_get_device_diagnostics(hass, entry, dev)
+        assert len(exec_calls) == 1 and "customizes" in diag
 
     # 3. daemon/mqtt.py offloads _make_ssl via asyncio.to_thread
     from unihome.daemon.mqtt import MqttClient

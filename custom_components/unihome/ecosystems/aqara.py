@@ -44,6 +44,16 @@ def hub_from_zeroconf(service_type: str, name: str, host: str, port: int | None,
         if v is not None
     }
     model = props.get("model") or props.get("md") or ""
+    if not model:
+        low_name = str(name or "").strip().lower()
+        if low_name.startswith("camera-hub-g2hpro-") or low_name == "camera-hub-g2hpro":
+            from unihome.core.device_classify import G2H_PRO_DEFAULT_MODEL
+
+            model = G2H_PRO_DEFAULT_MODEL
+        elif low_name.startswith("camera-hub-g2h-") or low_name == "camera-hub-g2h":
+            from unihome.core.device_classify import G2H_DEFAULT_MODEL
+
+            model = G2H_DEFAULT_MODEL
     entry = _catalog().get(model) if model else None
     return {"host": str(host), "port": int(port) if port else None,
             "model": entry.model if entry else model, "did": props.get("did") or None,
@@ -91,7 +101,16 @@ def known_hubs(options: Mapping[str, Any]) -> list[dict[str, Any]]:
     for h in options.get("aqara_hubs") or ():
         if isinstance(h, Mapping) and h.get("host"):
             rows[str(h["host"])] = {**dict(h), "manual": False}
-    for host in aq.get("hosts") or ():
+    raw_hosts = aq.get("hosts")
+    if isinstance(raw_hosts, str):
+        from .config import split_host_list
+
+        host_iter: Iterable[Any] = split_host_list(raw_hosts)
+    elif isinstance(raw_hosts, Iterable):
+        host_iter = raw_hosts
+    else:
+        host_iter = ()
+    for host in host_iter:
         if isinstance(host, str) and host:
             rows[host] = {**rows.get(host, {"host": host, "model": "", "name": ""}), "manual": True}
     for r in rows.values():
@@ -165,6 +184,7 @@ def platform_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "yeelight",
         "wiz",
         "hue",
+        "panasonic",
     ):
         brand_opt = options.get(brand)
         if brand in out or not isinstance(brand_opt, Mapping) or brand_opt.get("enabled") is False:
@@ -189,6 +209,8 @@ def platform_options(options: Mapping[str, Any]) -> dict[str, Any]:
             from unihome.platforms.yeelight import entry_platform_options as _entry_opts
         elif brand == "wiz":
             from unihome.platforms.wiz import entry_platform_options as _entry_opts
+        elif brand == "panasonic":
+            from unihome.platforms.panasonic import entry_platform_options as _entry_opts
         else:
             from unihome.platforms.hue import entry_platform_options as _entry_opts
         res = _entry_opts(options)

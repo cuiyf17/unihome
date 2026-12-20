@@ -45,15 +45,17 @@ SERVICE_GET_BINDKEY = "get_bindkey"
 SERVICE_RENEW_DEVICES = "renew_devices"
 SERVICE_REFRESH_SPEC = "refresh_spec"
 SERVICE_INTELLIGENT_SPEAKER = "intelligent_speaker"
+SERVICE_XIAOAI_SPEAK = "xiaoai_speak"
 SERVICE_GATEWAY_CONTROL = "gateway_control"
 SERVICE_MIGRATE_TAKEOVER = "migrate_takeover"
 SERVICE_MIGRATE_RESTORE = "migrate_restore"
 SERVICE_AI_COMMAND = "ai_command"
+SERVICE_OPTIMIZE_MEMORY = "optimize_memory"
 SERVICES = (SERVICE_SEND_COMMAND, SERVICE_CALL_ACTION, SERVICE_SET_PROPERTY,
             SERVICE_GET_PROPERTY, SERVICE_REQUEST_API, SERVICE_GET_TOKEN, SERVICE_GET_BINDKEY,
             SERVICE_RENEW_DEVICES, SERVICE_REFRESH_SPEC, SERVICE_INTELLIGENT_SPEAKER,
-            SERVICE_GATEWAY_CONTROL, SERVICE_MIGRATE_TAKEOVER, SERVICE_MIGRATE_RESTORE,
-            SERVICE_AI_COMMAND)
+            SERVICE_XIAOAI_SPEAK, SERVICE_GATEWAY_CONTROL, SERVICE_MIGRATE_TAKEOVER,
+            SERVICE_MIGRATE_RESTORE, SERVICE_AI_COMMAND, SERVICE_OPTIMIZE_MEMORY)
 
 # request_api: only these Xiaomi cloud API paths (exact) or prefixes (ending in "/")
 CLOUD_API_ALLOW: tuple[str, ...] = (
@@ -157,6 +159,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     "pins": {},                                 # did -> router path name (panel "Switch path")
     "device_homes": {},                         # did -> home name override for non-Xiaomi / multi-home devices
     "light_groups": {},                         # gid -> local multi-light/switch group definition
+    "ha_entity_cards": {},                      # entity_id -> user-pinned external HA entity card
     # Import filters + home picker, see core/filters.py (edited in the panel only)
     "filters": {},
     # Per-entity display options {unique_id: {...}}, see core/display.py
@@ -197,8 +200,20 @@ DEFAULT_OPTIONS: dict[str, Any] = {
         "idle_ttl_s": 45,
         "sources": {},
         "lock_cameras": {},
+        "archive": {
+            "enabled": False,
+            "storage_dir": "",
+            "max_mb": 2048,
+            "max_days": 30,
+            "max_files": 0,
+            "devices": [],
+            "poll_interval_s": 300,
+            "save_thumbnail": True,
+        },
     },
     "platforms": {},                            # raw build_stack platform options (plugins)
+    "smartcore": {},                            # SmartCore HAP / Matter / Gemini options
+    "router_wan": {"enabled": False, "host": "", "scan_interval_s": 60},
     # AI control (unihome/ai): off by default; endpoint empty = browse loopback only for one;
     # "allowed" = device ids the user allowed for AI (default none); api_key is a secret.
     "ai": {
@@ -218,15 +233,19 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     },
     "ai_rules": [],                             # approved/pending local rules, see ai/rules.py
     "panel": {"hidden_tabs": []},               # optional top nav tabs hidden in UI
+    "system_optimizer": {
+        "auto_trim_enabled": True,
+        "trim_interval_hours": 6,
+    },
 }
 
 # changing only these keys does not rebuild the stack (applied live)
 CONF_CENTRAL_CLIENT_ID = "central_client_id"   # persistent hub client id
 LIVE_KEYS = frozenset({
-    "pins", "device_homes", "light_groups", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
-    "ai", "ai_rules", "panel", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
-    "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video",
-    "auto_import_xh", "central_hosts",
+    "pins", "device_homes", "light_groups", "ha_entity_cards", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
+    "ai", "ai_rules", "panel", "log_level", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
+    "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video", "smartcore",
+    "router_wan", "auto_import_xh", "system_optimizer",
 })
 SECRET_SETTING_KEYS = ("ble_bindkeys", "aqara_lan_password", "central_ssh_password", "sgcc_password", "haier_key",
                        "ai_api_key")

@@ -36,6 +36,22 @@ def test_jsonwire_roundtrip_and_nan_perf() -> None:
     assert elapsed_ms < 2000.0
 
 
+def test_jsonwire_allow_nan_true_falls_back_when_orjson_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeOrjson:
+        OPT_SORT_KEYS = 1
+
+        @staticmethod
+        def dumps(_obj, **_kw) -> bytes:
+            return b'{"v":null}'
+
+    monkeypatch.setattr(jsonwire, "_orjson", _FakeOrjson)
+    assert jsonwire.dumps_compact({"v": float("nan")}, allow_nan=True) == '{"v":NaN}'
+    assert jsonwire.dumps_compact({"v": float("inf")}, allow_nan=True) == '{"v":Infinity}'
+    assert jsonwire.dumps_bytes({"v": float("nan")}, allow_nan=True) == b'{"v":NaN}'
+    with pytest.raises(ValueError):
+        jsonwire.dumps_compact({"v": float("nan")}, allow_nan=False)
+
+
 def test_mqtt_codec_v4_and_v5_perf() -> None:
     topic = "device/123456/up/properties_changed/2/1"
     payload = b'{"did":"123456","siid":2,"piid":1,"value":true}'

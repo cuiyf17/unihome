@@ -8,6 +8,7 @@ from typing import Any
 
 
 from .._util import device_config_entry_ids, iter_device_entries, iter_entity_entries, iter_pairs
+from ..const import DOMAIN
 from .config import (
     _CAMERA_BRANDS, _DOMAIN_LABELS, ECOSYSTEM_DOMAINS, homekit_direction, is_protocol_enabled,
     PROTOCOL_ENTRY_DOMAINS, PROTOCOL_IDS,
@@ -486,8 +487,17 @@ def _collect_ha_ecosystem_data(
                 hero=hero,
             )
             primary = cam_ents[0]
+            cam_did = ""
+            if cam_dom == DOMAIN:
+                for ns, ident in _iter_pairs(getattr(dev, "identifiers", ())):
+                    if ns == DOMAIN:
+                        s_ident = str(ident or "").strip()
+                        if s_ident and ":" not in s_ident:
+                            cam_did = s_ident
+                            break
             cam_rec.update({
                 "device_id": dev.id,
+                "did": cam_did,
                 "entity_id": primary["entity_id"],
                 "state": primary.get("state", "unavailable"),
                 "supported_features": int(primary.get("supported_features", 0) or 0),

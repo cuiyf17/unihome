@@ -11,13 +11,13 @@
   body.light {
     --primary-color: #03a9f4; --primary-background-color: #fafafa; --card-background-color: #ffffff;
     --primary-text-color: #212121; --secondary-text-color: #727272; --divider-color: rgba(0,0,0,.12);
-    --app-header-background-color: #03a9f4; --app-header-text-color: #fff; --state-active-color: #ffc107;
+    --app-header-background-color: #ffffff; --app-header-text-color: #212121; --state-active-color: #ffc107;
     --success-color: #43a047; --warning-color: #ffa600; --error-color: #db4437; background: #fafafa;
   }
   body.dark {
     --primary-color: #03a9f4; --primary-background-color: #111111; --card-background-color: #1c1c1c;
     --primary-text-color: #e1e1e1; --secondary-text-color: #9b9b9b; --divider-color: rgba(225,225,225,.12);
-    --app-header-background-color: #101e24; --app-header-text-color: #e1e1e1; --state-active-color: #ffc107;
+    --app-header-background-color: #1c1c1c; --app-header-text-color: #e1e1e1; --state-active-color: #ffc107;
     --success-color: #45a148; --warning-color: #ffa600; --error-color: #ef5350; background: #111;
   }
   #demo-bar { position: fixed; right: 8px; bottom: 8px; z-index: 99; display: flex; gap: 6px; font: 12px sans-serif; }
@@ -32,10 +32,19 @@
 import "./unihome-panel.js";
 
 const qs = new URLSearchParams(location.search);
-if (qs.get("frame")) {
+const frameRaw = qs.get("frame");
+if (frameRaw) {
   // phone-size preview: reload this page inside an iframe of that width
-  const w = qs.get("frame"); qs.delete("frame");
-  document.body.innerHTML = `<iframe src="?${qs}" style="width:${w}px;height:100vh;border:0;display:block"></iframe>`;
+  const parsed = Number.parseInt(frameRaw, 10);
+  const w = Math.max(200, Math.min(2000, Number.isFinite(parsed) && parsed > 0 ? parsed : 390));
+  qs.delete("frame");
+  const iframe = document.createElement("iframe");
+  iframe.src = `?${qs}`;
+  iframe.style.width = `${w}px`;
+  iframe.style.height = "100vh";
+  iframe.style.border = "0";
+  iframe.style.display = "block";
+  document.body.replaceChildren(iframe);
   throw new Error("framed");
 }
 const theme = qs.get("theme") || "light";
@@ -44,14 +53,15 @@ const now = () => Date.now() / 1000;
 const rnd = (a, b) => a + Math.random() * (b - a);
 
 const TRANSPORTS = [
-  { name: "xiaomihub", label: "xiaomihub", kind: "xiaomihub", state: "connected", connected: true, rtt_ms: 6.2, errors: 0, base: 6 },
+  { name: "xiaomihub", label: "xiaomihub", kind: "xiaomihub", state: "connected", connected: true, rtt_ms: 1.8, errors: 0, base: 1.8 },
   { name: "zhonghong:10.0.0.9:43708", label: "ZhongHong VRF", kind: "miio_lan", state: "connected", connected: true, rtt_ms: 0.8, errors: 0, base: 0.8 },
-  { name: "gateway_root:10.0.0.20", label: "多模网关 (root)", kind: "gateway_root", state: "connected", connected: true, rtt_ms: 11.5, errors: 0, base: 11 },
-  { name: "central_mips", label: "米家中枢网关", kind: "central_mips", state: "connected", connected: true, rtt_ms: 18.4, errors: 1, base: 18 },
-  { name: "miio_lan", label: "miio LAN", kind: "miio_lan", state: "connected", connected: true, rtt_ms: 24.0, errors: 3, base: 24, last_error: "timeout 10.0.0.57" },
-  { name: "ble", label: "BLE", kind: "ble", state: "searching", connected: false, rtt_ms: null, errors: 0, base: null },
-  { name: "cloud_mqtt", label: "Cloud MQTT", kind: "cloud_mqtt", state: "connected", connected: true, rtt_ms: 96, errors: 0, base: 96 },
-  { name: "cloud_http", label: "Cloud HTTP", kind: "cloud_http", state: "connected", connected: true, rtt_ms: 182, errors: 0, base: 180 },
+  { name: "central_mips", label: "米家中枢网关", kind: "central_mips", state: "connected", connected: true, rtt_ms: 1.6, errors: 0, base: 1.6 },
+  { name: "gateway_root:10.0.0.20", label: "多模网关 (root)", kind: "gateway_root", state: "connected", connected: true, rtt_ms: 8.5, errors: 0, base: 8.5 },
+  { name: "haier", label: "海尔本地直连", kind: "haier", state: "connected", connected: true, rtt_ms: 96.0, errors: 0, base: 96 },
+  { name: "miio_lan", label: "miio LAN", kind: "miio_lan", state: "connected", connected: true, rtt_ms: 21.0, errors: 1, base: 21, last_error: "timeout 10.0.0.57" },
+  { name: "ble", label: "BLE", kind: "ble", state: "connected", connected: true, rtt_ms: null, errors: 0, base: null },
+  { name: "cloud_mqtt", label: "Cloud MQTT", kind: "cloud_mqtt", state: "connected", connected: true, rtt_ms: 62, errors: 0, base: 62 },
+  { name: "cloud_http", label: "Cloud HTTP", kind: "cloud_http", state: "connected", connected: true, rtt_ms: 118, errors: 0, base: 118 },
 ];
 const hist = {};
 for (const tr of TRANSPORTS) if (tr.base) hist[tr.name] = Array.from({ length: 60 }, (_, i) => +(tr.base * (0.8 + 0.4 * Math.random()) + (i % 17 === 0 ? tr.base * 0.8 : 0)).toFixed(1));
@@ -67,6 +77,9 @@ const D = (did, name, model, room, protocol, path, p50, entities, more = {}) => 
   p50_ms: p50, p95_ms: p50 ? +(p50 * 1.9).toFixed(1) : null, circuit: more.circuit || "closed",
   fallbacks: more.fallbacks || [], paths: more.paths || (path ? paths([path, p50]) : []), entities, pinned: more.pinned || null,
   ip: more.ip || null, mac: more.mac || null, bindkey: more.bindkey, bindkey_source: more.bindkey_source,
+  light_group: !!more.light_group, light_group_sync_on_off: !!more.light_group_sync_on_off,
+  light_group_hide_members: !!more.light_group_hide_members,
+  light_group_entities: more.light_group_entities || [], parent_did: more.parent_did || null,
   badge: badge(path, more),
 });
 // what router.explain() would say (fake): locality + reason + order
@@ -78,31 +91,42 @@ function badge(path, more) {
   return { locality: loc, code, why: more.why || null, order };
 }
 const DEVICES = [
-  D("100001", "客厅吸顶灯", "yeelink.light.ceiling22", "客厅", "wifi", "xiaomihub", 5.8, [
-    ent("light", "灯", "on", { brightness: 178, color_temp_kelvin: 4000, min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500, supported_color_modes: ["color_temp", "rgb"], rgb_color: [255, 214, 150], effect_list: ["日光", "夜灯", "阅读"], effect: "日光" }),
-    { ...ent("switch", "上电开关状态", "on", {}), entity_category: "config", siid: 3, piid: 1 },
+  D("group.uh_living", "客厅主灯组", "unihome.light_group", "客厅", "light_group", "xiaomihub", 1.8, [
+    ent("light", "客厅主灯组", "on", { brightness: 210, color_temp_kelvin: 4200, min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500, supported_color_modes: ["color_temp"] }),
+  ], { light_group: true, light_group_sync_on_off: true, light_group_hide_members: true, light_group_entities: ["light.demo_2"] }),
+  D("100001", "客厅吸顶灯", "yeelink.light.ceiling22", "客厅", "wifi", "xiaomihub", 1.8, [
+    ent("light", "灯", "on", { brightness: 178, color_temp_kelvin: 4000, min_color_temp_kelvin: 2700, max_color_temp_kelvin: 6500, supported_color_modes: ["color_temp", "rgb"], rgb_color: [255, 214, 150], effect_list: ["明亮日光", "温馨暖光", "专注阅读", "柔和夜灯"], effect: "明亮日光" }),
+    { ...ent("switch", "上电默认开关", "on", {}), entity_category: "config", siid: 3, piid: 1 },
     { ...ent("select", "凌动开关模式", "自动", { options: ["关闭", "自动", "无线开关"] }), entity_category: "config", siid: 3, piid: 2 },
+    { ...ent("switch", "物理控制锁（童锁）", "off", {}), entity_category: "config", siid: 3, piid: 4 },
+    { ...ent("switch", "提示音", "on", {}), entity_category: "config", siid: 3, piid: 5 },
     { ...ent("number", "延时关灯", "15", { min: 0, max: 60, step: 1, unit_of_measurement: "min" }), entity_category: "config", siid: 3, piid: 3 },
     { ...ent("sensor", "工作时长", "128", { unit_of_measurement: "h" }), entity_category: "diagnostic", siid: 4, piid: 1 },
-  ], { why: "状态走推送，p50 5.8 毫秒，0 次失败", fallbacks: ["miio_lan", "cloud_http"], paths: paths(["xiaomihub", 5.8], ["miio_lan", 21.4], ["cloud_http", 176]), ip: "10.0.0.41" }),
-  D("100002", "客厅空调", "xiaomi.aircondition.mt0", "客厅", "wifi", "central_mips", 17.9, [{ ...ent("climate", "空调", "cool", { current_temperature: 24.8, temperature: 24 }), display: { temp_sensor: "sensor.demo_living_temp" } }, ent("sensor", "室内湿度", "52", { unit_of_measurement: "%" }, { secondary: true })], { fallbacks: ["miio_lan", "cloud_http"], paths: paths(["central_mips", 17.9], ["miio_lan", 26.1], ["cloud_http", 190]) }),
-  D("100003", "客厅窗帘", "lumi.curtain.hagl05", "客厅", "zigbee", "gateway_root:10.0.0.20", 10.7, [ent("cover", "窗帘", "open", { current_position: 80 })], { parent_did: "100015", fallbacks: ["central_mips", "cloud_http"], paths: paths(["gateway_root:10.0.0.20", 10.7], ["central_mips", 19.0], ["cloud_http", 201]) }),
-  D("100004", "温湿度计", "miaomiaoce.sensor_ht.t2", "卧室", "ble", "xiaomihub", 7.0, [ent("sensor", "温度", "23.4", { unit_of_measurement: "°C" }, { device_class: "temperature" }), ent("sensor", "湿度", "48", { unit_of_measurement: "%" }, { secondary: true, device_class: "humidity" })], { mac: "A4:C1:38:00:00:01", bindkey: "set", bindkey_source: "cloud" }),
-  D("100005", "床头灯", "yeelink.light.bslamp2", "卧室", "wifi", "miio_lan", 23.2, [ent("light", "灯", "off")], { fallbacks: ["cloud_http"], ip: "10.0.0.57", paths: paths(["miio_lan", 23.2], ["cloud_http", 170]) }),
-  D("100006", "卧室双键开关", "lumi.switch.b2laus01", "卧室", "zigbee", "central_mips", 16.4, [ent("switch", "左键", "on"), { ...ent("switch", "右键", "off", {}), primary: false }, ent("sensor", "功率", "12.6", { unit_of_measurement: "W" }, { secondary: true })], { parent_did: "100015", pinned: "central_mips", fallbacks: ["miio_lan"], paths: paths(["central_mips", 16.4], ["miio_lan", 22.8]) }),
-  D("100007", "人体传感器", "lumi.motion.agl04", "走廊", "zigbee", "gateway_root:10.0.0.20", 9.8, [ent("binary_sensor", "有人", "off", {}, { device_class: "motion" })], { parent_did: "100015" }),
-  D("100008", "门窗传感器", "lumi.magnet.agl02", "走廊", "zigbee", "gateway_root:10.0.0.20", 12.1, [ent("binary_sensor", "门", "on", {}, { device_class: "door" })], { parent_did: "100015" }),
-  D("100009", "扫地机器人", "roborock.vacuum.a15", "客厅", "wifi", "cloud_mqtt", 92, [ent("vacuum", "扫地机", "docked", { battery_level: 87 })], { why: "miio LAN 最近 3 次超时；云端推送更快", fallbacks: ["miio_lan", "cloud_http"], paths: paths(["cloud_mqtt", 92], ["miio_lan", 31], ["cloud_http", 188]) }),
-  D("100010", "智能门锁", "loock.lock.v6", "玄关", "ble", "xiaomihub", 8.4, [ent("lock", "门锁", "locked")], { mac: "E8:00:00:00:00:02", bindkey: "set", bindkey_source: "cloud" }),
+  ], { why: "状态走推送，p50 1.8 毫秒，0 次失败", fallbacks: ["miio_lan", "cloud_http"], paths: paths(["xiaomihub", 1.8], ["miio_lan", 21.0], ["cloud_http", 118]), ip: "10.0.0.41" }),
+  D("100002", "客厅空调", "xiaomi.aircondition.mt0", "客厅", "wifi", "central_mips", 1.6, [{ ...ent("climate", "空调", "cool", { current_temperature: 24.8, temperature: 24 }), display: { temp_sensor: "sensor.demo_living_temp" } }, ent("sensor", "室内湿度", "52", { unit_of_measurement: "%" }, { secondary: true })], { fallbacks: ["miio_lan", "cloud_http"], paths: paths(["central_mips", 1.6], ["miio_lan", 21.0], ["cloud_http", 118]) }),
+  D("100003", "客厅窗帘", "lumi.curtain.hagl05", "客厅", "zigbee", "gateway_root:10.0.0.20", 8.5, [ent("cover", "窗帘", "open", { current_position: 80 })], { parent_did: "100015", fallbacks: ["central_mips", "cloud_http"], paths: paths(["gateway_root:10.0.0.20", 8.5], ["central_mips", 1.6], ["cloud_http", 118]) }),
+  D("100004", "温湿度计", "miaomiaoce.sensor_ht.t2", "卧室", "ble", "xiaomihub", 2.0, [ent("sensor", "温度", "23.4", { unit_of_measurement: "°C" }, { device_class: "temperature" }), ent("sensor", "湿度", "48", { unit_of_measurement: "%" }, { secondary: true, device_class: "humidity" })], { mac: "00:11:22:33:44:01", bindkey: "set", bindkey_source: "cloud" }),
+  D("100005", "床头灯", "yeelink.light.bslamp2", "卧室", "wifi", "miio_lan", 21.0, [ent("light", "灯", "off")], { fallbacks: ["cloud_http"], ip: "10.0.0.57", paths: paths(["miio_lan", 21.0], ["cloud_http", 118]) }),
+  D("100006", "卧室双键开关", "lumi.switch.b2laus01", "卧室", "zigbee", "central_mips", 1.6, [ent("switch", "左键", "on"), { ...ent("switch", "右键", "off", {}), primary: false }, ent("sensor", "功率", "12.6", { unit_of_measurement: "W" }, { secondary: true })], { parent_did: "100015", pinned: "central_mips", fallbacks: ["miio_lan"], paths: paths(["central_mips", 1.6], ["miio_lan", 21.0]) }),
+  D("100007", "人体传感器", "lumi.motion.agl04", "走廊", "zigbee", "gateway_root:10.0.0.20", 8.5, [ent("binary_sensor", "有人", "off", {}, { device_class: "motion" })], { parent_did: "100015" }),
+  D("100008", "门窗传感器", "lumi.magnet.agl02", "走廊", "zigbee", "gateway_root:10.0.0.20", 8.5, [ent("binary_sensor", "门", "on", {}, { device_class: "door" })], { parent_did: "100015" }),
+  D("demo:kitchen_plug", "厨房智能插座", "lumi.plug.mmeu01", "厨房", "zigbee", "gateway_root:10.0.0.20", 8.5, [ent("switch", "插座", "on"), ent("sensor", "功率", "136.5", { unit_of_measurement: "W", device_class: "power" }, { secondary: true })], { parent_did: "100015" }),
+  D("demo:kitchen_door", "厨房门窗传感器", "lumi.magnet.agl02", "厨房", "zigbee", "gateway_root:10.0.0.20", 8.5, [ent("binary_sensor", "厨房门", "off", {}, { device_class: "door" })], { parent_did: "100015" }),
+  D("demo:kitchen_smoke", "厨房烟感卫士", "lumi.sensor_smoke.v1", "厨房", "zigbee", "gateway_root:10.0.0.20", 8.5, [ent("binary_sensor", "烟雾", "off", {}, { device_class: "smoke" })], { parent_did: "100015" }),
+  D("demo:bosch_dw", "博世洗碗机", "bosch.dishwasher.demo", "厨房", "homeconnect", "miio_lan", 21.0, [ent("sensor", "运行状态", "待机中")]),
+  D("demo:haier_wh", "海尔空气能热水器", "LHPA200-1.0HU1", "阳台", "haier", "haier", 96, [ent("water_heater", "热水器", "heat", { current_temperature: 48, temperature: 50, operation_mode: "heat" })], { ip: "10.0.0.61" }),
+  D("100009", "扫地机器人", "roborock.vacuum.a15", "客厅", "wifi", "cloud_mqtt", 62, [ent("vacuum", "扫地机", "docked", { battery_level: 87 })], { why: "miio LAN 最近超时；云端推送更快", fallbacks: ["miio_lan", "cloud_http"], paths: paths(["cloud_mqtt", 62], ["miio_lan", 21.0], ["cloud_http", 118]) }),
+  D("100010", "智能门锁", "loock.lock.v6", "玄关", "ble", "xiaomihub", 2.4, [ent("lock", "门锁", "locked")], { mac: "00:11:22:33:44:02", bindkey: "set", bindkey_source: "cloud" }),
   D("100011", "加湿器", "deerma.humidifier.jsq5", "卧室", "wifi", null, null, [ent("humidifier", "加湿器", "unavailable")], { online: false, circuit: "open" }),
-  D("100012", "小爱音箱", "xiaomi.wifispeaker.l05c", "书房", "wifi", "cloud_http", 177, [ent("media_player", "音箱", "playing")]),
-  D("100013", "书房台灯", "philips.light.lite", "书房", "mesh", "xiaomihub", 6.5, [ent("light", "台灯", "on", { brightness: 90 })], { mac: "50:EC:00:00:00:03", bindkey: "set", bindkey_source: "cloud" }),
-  D("100014", "花园温度计", "cgllc.sensor_ht.qpg1", null, "ble", null, null, [ent("sensor", "温度", "unknown", { unit_of_measurement: "°C" }, { device_class: "temperature" })], { online: false, mac: "58:2D:00:00:00:04", bindkey: "missing" }),
-  D("100015", "多模网关", "lumi.gateway.mcn001", "书房", "wifi", "gateway_root:10.0.0.20", 9.1, [ent("sensor", "子设备", "6")], { ip: "10.0.0.20" }),
+  D("100012", "小爱音箱", "xiaomi.wifispeaker.l05c", "书房", "wifi", "cloud_http", 118, [ent("media_player", "音箱", "playing")]),
+  D("100013", "米家立式学习灯 Pro", "philips.light.lite", "书房", "mesh", "xiaomihub", 1.9, [ent("light", "台灯", "on", { brightness: 192 })], { mac: "00:11:22:33:44:03", bindkey: "set", bindkey_source: "cloud" }),
+  D("100014", "花园温度计", "cgllc.sensor_ht.qpg1", null, "ble", null, null, [ent("sensor", "温度", "unknown", { unit_of_measurement: "°C" }, { device_class: "temperature" })], { online: false, mac: "00:11:22:33:44:04", bindkey: "missing" }),
+  D("100015", "多模网关", "lumi.gateway.mcn001", "书房", "wifi", "gateway_root:10.0.0.20", 8.5, [ent("sensor", "子设备", "6")], { ip: "10.0.0.20" }),
+  D("demo:daikin_aq", "大金空气检测仪", "daikin.air.monitor", "餐厅", "esphome", "gateway_root:10.0.0.20", 8.5, [ent("sensor", "二氧化碳", "780", { unit_of_measurement: "ppm", device_class: "carbon_dioxide" })]),
   D("zhonghong:10.0.0.9_0:1-1", "餐厅空调", "zhonghong.vrf.indoor", "餐厅", "zhonghong", "zhonghong:10.0.0.9:43708", 0.8, [ent("climate", "餐厅空调", "cool", { current_temperature: 26, temperature: 24, fan_mode: "Auto" })], { ip: "10.0.0.9" }),
   D("zhonghong:10.0.0.9_0:1-2", "主卧空调", "zhonghong.vrf.indoor", "卧室", "zhonghong", "zhonghong:10.0.0.9:43708", 0.8, [ent("climate", "主卧空调", "off", { current_temperature: 25, temperature: 26, fan_mode: "Auto" })], { ip: "10.0.0.9" }),
-  D("100016", "父母客厅灯", "yeelink.light.ceiling22", "客厅", "wifi", "cloud_http", 162, [ent("light", "灯", "on", { brightness: 150 })], { home: "父母家" }),
-  D("100017", "父母卧室空调", "xiaomi.aircondition.mt0", "卧室", "wifi", "cloud_http", 165, [ent("climate", "空调", "heat", { current_temperature: 22, temperature: 25 })], { home: "父母家" }),
+  D("100016", "父母客厅灯", "yeelink.light.ceiling22", "客厅", "wifi", "cloud_http", 118, [ent("light", "灯", "on", { brightness: 150 })], { home: "父母家" }),
+  D("100017", "父母卧室空调", "xiaomi.aircondition.mt0", "卧室", "wifi", "cloud_http", 120, [ent("climate", "空调", "heat", { current_temperature: 22, temperature: 25 })], { home: "父母家" }),
 ];
 
 // demo.html?devices=500 adds copies of the sample devices (new ids, names, rooms and entities) for load tests
@@ -140,7 +164,7 @@ const SCHEMA = [
 ];
 
 const LOGGERS = ["unihome.router", "unihome.xiaomihub", "unihome.central_mips", "unihome.miio_lan", "unihome.cloud", "unihome.ble"];
-const MSGS = [["INFO", "route 100001 -> xiaomihub 5.8 ms"], ["DEBUG", "push prop 100004 2.1 = 23.4"], ["INFO", "central_mips connected (tls)"], ["WARNING", "miio_lan timeout 10.0.0.57, hedging cloud_http"], ["INFO", "cloud sync: 15 devices, 6 rooms"], ["ERROR", "100011 circuit open after 5 failures"], ["DEBUG", "ble adv 58:2D:00:00:00:04 ignored: no bindkey"]];
+const MSGS = [["INFO", "route living_ceiling -> xiaomihub 1.8 ms"], ["DEBUG", "push prop bedroom_ht 2.1 = 23.4"], ["INFO", "central_mips connected (lan_direct 1.6 ms)"], ["WARNING", "miio_lan timeout 10.0.0.57, hedging cloud_http"], ["INFO", "cloud sync: 24 devices, 6 rooms"], ["ERROR", "humidifier circuit open after 5 failures"], ["DEBUG", "ble adv 00:11:22:33:44:04 ignored: no bindkey"]];
 const logs = Array.from({ length: 80 }, (_, i) => { const [level, msg] = MSGS[i % MSGS.length]; return { ts: now() - (80 - i) * 13, level, logger: LOGGERS[i % LOGGERS.length], msg }; });
 
 const status = () => {
@@ -152,7 +176,7 @@ const status = () => {
     if (d.path) byPath.set(d.path, (byPath.get(d.path) || 0) + 1);
   }
   return {
-    version: "0.1.0-demo",
+    version: "0.5.2",
     counts: { devices: DEVICES.length, online, offline: DEVICES.length - online, entities },
     transports: TRANSPORTS.map(({ base, ...t }) => ({ ...t, devices: byPath.get(t.name) || 0 })),
     latency_history: hist,
@@ -221,7 +245,7 @@ const hkBridgesDemo = () => ([{
 }]);
 const aiRisk = (d) => (/lock/.test(d.model) ? "lock" : /heater|kettle|cooker/.test(d.model) ? "heater" : null);
 const aiDevices = () => DEVICES.map((d) => ({ did: d.did, name: d.name, allowed: AI.allowed.includes(d.did), risk: aiRisk(d), has_spec: true }));
-const aiStatus = () => ({ enabled: AI.enabled, actions_enabled: AI.actions_enabled, endpoint: "http://127.0.0.1:8092/v1", model: AI.model || "demo-model", detected: true, key_set: false, allowed: AI.allowed,
+const aiStatus = () => ({ enabled: AI.enabled, actions_enabled: AI.actions_enabled, endpoint: "http://127.0.0.1:11434/v1", model: AI.model || "qwen2.5:14b (local)", detected: true, key_set: false, allowed: AI.allowed,
   steward: { enabled: AI.steward, interval_s: 900, last: null }, rules: AI.rules.length, pending: AI.pending.length, privacy: {}, devices: aiDevices(), rule_list: AI.rules, pending_list: AI.pending });
 const aiSettings = () => ({ options: { ai_enabled: AI.enabled, ai_base_url: "", ai_api_key: "", ai_model: AI.model, ai_actions_enabled: AI.actions_enabled, ai_steward: AI.steward, ai_steward_interval: 900 }, schema: [], privacy: {} });
 const aiPlan = () => { const d = DEVICES.find((x) => AI.allowed.includes(x.did)); const steps = d ? [{ did: d.did, device: "d1", name: d.name, kind: "set", target: "light.on", value: false, needs_confirm: !!aiRisk(d), ...(aiRisk(d) ? { risk: aiRisk(d) } : {}) }] : [];
@@ -236,7 +260,18 @@ AI.allowed = DEVICES.slice(0, 3).map((d) => d.did);
 AI.rules.push({ ...aiRule("每天晚上 10 点关掉客厅灯"), status: "enabled", name: "晚上关灯", summary: "每天 22:00 关闭客厅灯" });
 AI.audit.push({ ts: now() - 600, batch: 1, source: "conversation", did: DEVICES[0].did, name: DEVICES[0].name, kind: "set", target: "light.on", value: false, before: true, after: false, ok: true, error: "", reason: "关灯", undone: false, risk: null });
 
-let centralSsh = { enabled: false, host: "", port: 22, user: "root", key_path: "", has_password: false, mode: "ssh_tunnel", remote_port: 0, lan_port: 18889, plaintext: true };
+let centralSsh = { enabled: true, host: "10.0.0.8", port: 22, user: "root", key_path: "", has_password: true, mode: "lan_direct", remote_port: 0, lan_port: 18889, plaintext: true };
+const smartcoreState = {
+  runtime_running: false,
+  switchboard: { total_devices: 12, fast_path_devices: 10, total_commands: 0, fast_path_commands: 0, echo_suppressed: 0 },
+  hap: { enabled: false, running: false, bridge_name: "SmartCore HAP", port: 21065, setup_uri: "", setup_qr_svg: "", backups: {}, metrics: { active_sessions: 0 } },
+  matter: { enabled: false, running: false, listen_port: 5540, fabrics: [], pairing: {}, port_conflict: { conflict: false, port: 5540 } },
+  gemini: { enabled: false, running: false, protocol: "auto", model: "gemini-2.5-flash", base_url: "https://generativelanguage.googleapis.com", key_set: false, local_fast_intent: true, metrics: { graph_devices: 12, last_compression_pct: 68.5, fast_hits: 0 } },
+  legacy_hap: { homeassistant_homekit: [], homebridge: [], total: 0 },
+  hamh_installs: [],
+  port_conflict: { conflict: false, port: 5540 },
+};
+const scIsZh = (m) => String(m?.lang || hass?.language || "").toLowerCase().startsWith("zh");
 const HANDLERS = {
   "unihome/central_ssh_probe": (m) => ({ reachable: true, host: m.host, model: "RD08-demo", ports: [1883, 18883], local_mips_port: 1883, plaintext_available: true, has_socat: true, has_python3: false, central_running: true, recommended_mode: "lan_direct", error: "" }),
   "unihome/central_ssh_save": (m) => { centralSsh = { ...centralSsh, enabled: m.enabled !== false, host: m.host, port: m.port || 22, lan_port: m.lan_port || 18889, user: m.user || "root", key_path: m.key_path || "", has_password: !!(m.password || (m.keep_password && centralSsh.has_password)), mode: m.mode || "ssh_tunnel", plaintext: m.plaintext !== false }; return { central_ssh: { ...centralSsh } }; },
@@ -349,15 +384,360 @@ const HANDLERS = {
     skipped: [{ entity_id: "lock.demo_10", reason: "security_domain" }],
     counts: { exposed: 3, skipped: 1 },
   }),
-  "unihome/sgcc_status": () => ({ enabled: false, account_masked: "", has_password: false, tariff_override: "", daily_budget: { date: "2026-12-01", used: 0, budget: 2, remaining: 2 }, fresh_hours: 8, cooldown_active: false, last_sync_at: 0, last_error: "", browser_fallback_note: "external", accounts: [] }),
+  "unihome/room_mapping_get": () => ({
+    ok: true,
+    google_room_lang: "detected",
+    homekit_room_lang: "zh",
+    matter_room_lang: "ha",
+    prefs: {
+      google_room_lang: "detected",
+      homekit_room_lang: "zh",
+      matter_room_lang: "ha",
+      homekit: { light_group_policy: "prefer_group", critical_power_guard: true, name_prefix_policy: "strip_for_hk_keep_for_voice", overrides: {} },
+      google_assistant: { light_group_policy: "prefer_group", critical_power_guard: true, overrides: {} },
+    },
+    rooms: [
+      { area_id: "living", ha_name: "客厅", homekit_room: "客厅", google_room: "Living Room", matter_room: "客厅", default_homekit: "客厅", default_google_detected: "Living Room", default_google_en: "Living Room", default_matter: "客厅", recommended_google_en: "Living Room", en_candidates: ["Living Room", "Lounge"], detected_google_hint: "Living Room", entity_count: 6, flags: [] },
+      { area_id: "master_bed", ha_name: "主卧", homekit_room: "主卧", google_room: "Master Bedroom", matter_room: "主卧", default_homekit: "主卧", default_google_detected: "Master Bedroom", default_google_en: "Master Bedroom", default_matter: "主卧", recommended_google_en: "Master Bedroom", en_candidates: ["Master Bedroom", "Bedroom"], detected_google_hint: "Master Bedroom", entity_count: 4, flags: [] },
+      { area_id: "study", ha_name: "书房", homekit_room: "书房", google_room: "Study", matter_room: "书房", default_homekit: "书房", default_google_detected: "Study", default_google_en: "Study", default_matter: "书房", recommended_google_en: "Study", en_candidates: ["Study", "Office"], detected_google_hint: "Study", entity_count: 3, flags: [] },
+      { area_id: "dining", ha_name: "餐厅", homekit_room: "餐厅", google_room: "Dining Room", matter_room: "餐厅", default_homekit: "餐厅", default_google_detected: "Dining Room", default_google_en: "Dining Room", default_matter: "餐厅", recommended_google_en: "Dining Room", en_candidates: ["Dining Room"], detected_google_hint: "Dining Room", entity_count: 2, flags: [] },
+      { area_id: "kitchen", ha_name: "厨房", homekit_room: "厨房", google_room: "Kitchen", matter_room: "厨房", default_homekit: "厨房", default_google_detected: "Kitchen", default_google_en: "Kitchen", default_matter: "厨房", recommended_google_en: "Kitchen", en_candidates: ["Kitchen"], detected_google_hint: "Kitchen", entity_count: 4, flags: [] },
+      { area_id: "hall", ha_name: "走廊", homekit_room: "走廊", google_room: "Hallway", matter_room: "走廊", default_homekit: "走廊", default_google_detected: "Hallway", default_google_en: "Hallway", default_matter: "走廊", recommended_google_en: "Hallway", en_candidates: ["Hallway", "Corridor"], detected_google_hint: "Hallway", entity_count: 2, flags: [] },
+    ],
+    audit: { counts: { areas: 6, unassigned: 0, redundant_areas: 0, area_mismatches: 0, name_mismatches: 0 }, unassigned_entities: [], redundant_or_ambiguous_areas: [], entity_device_area_mismatches: [], name_area_mismatches: [] },
+    snapshots: [],
+  }),
+  "unihome/room_mapping_set": (m) => ({
+    ok: true,
+    google_room_lang: m.google_room_lang || "detected",
+    homekit_room_lang: m.homekit_room_lang || "zh",
+    matter_room_lang: m.matter_room_lang || "ha",
+    rooms: Object.entries(m.mapping || {}).map(([aid, row]) => ({ area_id: aid, ...row })),
+    audit: { counts: { areas: Object.keys(m.mapping || {}).length, unassigned: 0, redundant_areas: 0, area_mismatches: 0, name_mismatches: 0 } },
+  }),
+  "unihome/room_manage": (m) => ({
+    ok: true,
+    action: m.action || "create_area",
+    google_room_lang: "detected",
+    homekit_room_lang: "zh",
+    matter_room_lang: "ha",
+    rooms: m.name ? [{ area_id: "new_room", ha_name: m.name, homekit_room: m.name, google_room: m.google_room || m.name, matter_room: m.name, entity_count: 0, flags: ["empty_area"], en_candidates: [] }] : [],
+    audit: { counts: { areas: 1, unassigned: 0, redundant_areas: 0, area_mismatches: 0, name_mismatches: 0 } },
+  }),
+  "unihome/ecosystem_curate_plan": (m) => ({
+    ok: true,
+    target: m.target || "homekit",
+    before_count: 18,
+    after_count: 12,
+    budget_max: 149,
+    over_budget: false,
+    diff: { kept: ["light.demo_1"], added: [], removed: ["switch.demo_led"] },
+    items: [
+      { entity_id: "light.demo_1", clean_name: "客厅吸顶灯", target_room: "客厅", domain: "light", decision: "include", reason: "primary_control", flags: [] },
+      { entity_id: "switch.demo_led", clean_name: "指示灯", target_room: "客厅", domain: "switch", decision: "exclude", reason: "auxiliary_setting_switch", flags: [] },
+    ],
+    critical_power_items: [],
+    device_class_warnings: [],
+    switch_as_x_warnings: [],
+    three_way_overlaps: [],
+    yaml_preview: "",
+    google_room_lang: "detected",
+    prefs: {},
+    snapshots: [],
+  }),
+  "unihome/ecosystem_curate_apply": (m) => ({ ok: true, dry_run: !!m.dry_run, applied: !m.dry_run, target: m.target || "homekit", snapshot_id: "demo-snap-1" }),
+  "unihome/ecosystem_curate_rollback": (m) => ({ ok: true, target: m.target || "homekit", snapshot_id: m.snapshot_id || "demo-snap-1" }),
+  "unihome/smartcore_status": () => ({
+    ...structuredClone(smartcoreState),
+    runtime_running: !!(smartcoreState.hap.running || smartcoreState.matter.running || smartcoreState.gemini.enabled),
+  }),
+  "unihome/smartcore_hap_action": (m) => {
+    const zh = scIsZh(m);
+    if (m.action === "scan") {
+      smartcoreState.legacy_hap = {
+        homeassistant_homekit: [{ entry_id: "hk_1", source: "homeassistant_homekit", title: "UniHome Bridge", mac: "AA:BB:CC:DD:EE:01", port: 21063, paired_count: 2, aid_count: 18 }],
+        homebridge: [{ entry_id: "hb_main", source: "homebridge", title: "Homebridge Persist", mac: "AA:BB:CC:DD:EE:02", port: 51826, paired_count: 1, aid_count: 9 }],
+        total: 2,
+      };
+      return { ok: true, ...structuredClone(smartcoreState.legacy_hap) };
+    }
+    if (m.action === "create_bridge" || m.action === "start" || m.action === "takeover") {
+      smartcoreState.hap = {
+        ...smartcoreState.hap,
+        enabled: true,
+        running: true,
+        bridge_name: "SmartCore HAP",
+        port: 21065,
+        setup_uri: "X-HM://0023ISYWYSMART",
+        setup_qr_svg: qrPlaceholder(),
+        backups: m.action === "takeover"
+          ? { ...(smartcoreState.hap.backups || {}), [m.entry_id || "hk_1"]: { source: m.source || "homeassistant_homekit" } }
+          : (smartcoreState.hap.backups || {}),
+        metrics: { active_sessions: 1 },
+      };
+      return { ok: true, running: true, hap: structuredClone(smartcoreState.hap) };
+    }
+    if (m.action === "stop") {
+      smartcoreState.hap.running = false;
+      return { ok: true, running: false };
+    }
+    if (m.action === "rollback") {
+      smartcoreState.hap.running = false;
+      smartcoreState.hap.backups = {};
+      return { ok: true, running: false, message: zh ? "已回滚" : "Rolled back" };
+    }
+    return { ok: true, running: !!smartcoreState.hap.running };
+  },
+  "unihome/smartcore_matter_action": (m) => {
+    const zh = scIsZh(m);
+    if (m.action === "scan_hamh") {
+      smartcoreState.hamh_installs = [{
+        storage_path: m.storage_path || "~/.home-assistant-matter-hub",
+        launchd_label: "com.hamh.demo",
+        bridges: [{ id: "hamh_1", name: "HAMH Main", device_count: 14, port: 5540 }],
+      }];
+      return { ok: true, installs: structuredClone(smartcoreState.hamh_installs) };
+    }
+    if (m.action === "import_hamh") {
+      smartcoreState.matter.imported_bridge = m.bridge_id || "hamh_1";
+      return { ok: true, imported: 14, bridge_id: m.bridge_id || "hamh_1" };
+    }
+    if (m.action === "check_port") {
+      const port = Number(m.port || smartcoreState.matter.listen_port || 5540);
+      const res = {
+        ok: true,
+        conflict: false,
+        http_port_alive: false,
+        port,
+        message: zh ? `UDP :${port} 空闲可用` : `UDP :${port} is free`,
+      };
+      smartcoreState.port_conflict = res;
+      smartcoreState.matter.port_conflict = res;
+      return res;
+    }
+    if (m.action === "start") {
+      const port = Number(m.port || smartcoreState.matter.listen_port || 5540);
+      smartcoreState.matter = {
+        ...smartcoreState.matter,
+        enabled: true,
+        running: true,
+        listen_port: port,
+        pairing: { manual_code: "3497-011-2332", qr_code: "MT:Y.K9042C00KA0648G00", qr_svg: qrPlaceholder() },
+        fabrics: smartcoreState.matter.fabrics?.length
+          ? smartcoreState.matter.fabrics
+          : [{ fabric_index: 1, label: "Google Home", vendor_id: "0x6006" }],
+        port_conflict: { conflict: false, port },
+      };
+      smartcoreState.port_conflict = { conflict: false, port };
+      return { ok: true, running: true, matter: structuredClone(smartcoreState.matter) };
+    }
+    if (m.action === "stop") {
+      smartcoreState.matter.running = false;
+      return { ok: true, running: false };
+    }
+    if (m.action === "open_commissioning") {
+      smartcoreState.matter.pairing = { manual_code: "3497-011-2332", qr_code: "MT:Y.K9042C00KA0648G00", qr_svg: qrPlaceholder() };
+      return { ok: true, pairing: structuredClone(smartcoreState.matter.pairing) };
+    }
+    if (m.action === "remove_fabric") {
+      smartcoreState.matter.fabrics = (smartcoreState.matter.fabrics || []).filter((f) => f.fabric_index !== m.fabric_index);
+      return { ok: true, fabrics: structuredClone(smartcoreState.matter.fabrics) };
+    }
+    return { ok: true, installs: [], conflict: false };
+  },
+  "unihome/smartcore_gemini_action": (m) => {
+    const zh = scIsZh(m);
+    if (m.action === "save") {
+      const cfg = m.config || {};
+      smartcoreState.gemini = {
+        ...smartcoreState.gemini,
+        enabled: !!cfg.enabled,
+        running: !!cfg.enabled,
+        local_fast_intent: cfg.local_fast_intent !== false,
+        protocol: cfg.protocol || smartcoreState.gemini.protocol || "auto",
+        model: cfg.model || smartcoreState.gemini.model || "gemini-2.5-flash",
+        base_url: cfg.base_url ?? smartcoreState.gemini.base_url ?? "",
+        key_set: Boolean(smartcoreState.gemini.key_set || cfg.api_key),
+      };
+      return { ok: true, gemini: structuredClone(smartcoreState.gemini) };
+    }
+    if (m.action === "sync_graph") {
+      smartcoreState.gemini.metrics = {
+        ...smartcoreState.gemini.metrics,
+        graph_devices: (smartcoreState.gemini.metrics?.graph_devices || 12) + 1,
+      };
+      return { ok: true, graph_devices: smartcoreState.gemini.metrics.graph_devices };
+    }
+    if (m.action === "test_fast_intent") {
+      smartcoreState.gemini.metrics = {
+        ...smartcoreState.gemini.metrics,
+        fast_hits: (smartcoreState.gemini.metrics?.fast_hits || 0) + 1,
+      };
+      smartcoreState.switchboard.fast_path_commands += 1;
+      return {
+        ok: true,
+        answer: zh ? `已本地快筛执行：${m.text || ""}` : `Executed via local fast-intent: ${m.text || ""}`,
+        used_fast_intent: true,
+        latency_us: 150,
+      };
+    }
+    return { ok: true };
+  },
+  "unihome/migrate_switch_as_x": (m) => ({
+    dry_run: m.dry_run !== false,
+    items: [],
+    migrated: [],
+  }),
+  "unihome/router_wan_status": () => ({
+    enabled: false,
+    host: "",
+    running: false,
+    last_update_success: false,
+    data: null,
+  }),
+  "unihome/router_wan_adopt": () => ({
+    adopted: [],
+    count: 0,
+  }),
+  "unihome/system_optimizer_scan": () => ({
+    ok: true,
+    env: { kind: "native", allocator: "malloc", python_malloc: "malloc" },
+    memory: { rss_mb: 280.0, runtime_kind: "native", python_alloc: "malloc", c_allocator: "system", heavy_modules: [] },
+    storage: { deleted_entities_total: 0, deleted_entities_orphan: 0, deleted_devices_orphan: 0 },
+    redundant_entries: [],
+    idle_entries: [],
+    protected_entries: [],
+    disabled_entries: [],
+    guides: [],
+    override_stubs: [
+      { domain: "esphome", installed: true, managed_by_unihome: true, conflict_custom: false },
+      { domain: "homekit_controller", installed: true, managed_by_unihome: true, conflict_custom: false },
+    ],
+    unused_custom_components: [],
+    rust_io_hub: { active: true, esphome_conns: 8, hci_taps: 2, ble_dropped_filter: 1200, ble_dropped_dedup: 4800, bridge_only_count: 0 },
+    takeover_plan: [],
+    recommended_safe_count: 0,
+    estimated_savings_mb: 0,
+  }),
+  "unihome/system_optimizer_apply": () => ({
+    ok: true,
+    trim_memory: { freed_mb: 12.0, allocator_info: { allocator: "malloc", purged: true } },
+    purge_deleted_registry: { purged_entities: 0, purged_devices: 0 },
+  }),
+  "unihome/system_optimizer_config": (m) => ({
+    ok: true,
+    system_optimizer: {
+      auto_trim_enabled: m.auto_trim_enabled !== false,
+      trim_interval_hours: Number(m.trim_interval_hours || 6),
+    },
+  }),
+  "unihome/sgcc_status": () => ({
+    enabled: true,
+    provider: "sgcc",
+    account_masked: "demo***01",
+    has_password: true,
+    tariff_override: "",
+    daily_budget: { date: "2026-12-15", used: 1, budget: 2, remaining: 1 },
+    fresh_hours: 8,
+    cooldown_active: false,
+    last_sync_at: now() - 1800,
+    last_error: "",
+    browser_fallback_note: "external",
+    accounts: [
+      {
+        id: "demo_main",
+        tag: "主住宅电表",
+        org_name: "演示供电公司",
+        balance: 128.60,
+        last_day_usage: 18.4,
+        last_day_date: "2026-12-14",
+        month: {
+          usage: 246.5,
+          cost: 132.40,
+          projected_usage: 512.0,
+          projected_cost: 278.50,
+          year_usage: 3840,
+          tier_name: "tier_1",
+          tariff: "resident_tou",
+          prices: { "峰": "0.5583", "平": "0.5283", "谷": "0.3183", "尖": "0.5883" },
+        },
+        statistic_usage_id: "unihome:demo_main_kwh",
+        statistic_cost_id: "unihome:demo_main_cost",
+      },
+      {
+        id: "demo_ev",
+        tag: "地下车位充电桩",
+        org_name: "演示供电公司",
+        balance: 64.20,
+        last_day_usage: 22.8,
+        last_day_date: "2026-12-14",
+        month: {
+          usage: 318.0,
+          cost: 108.10,
+          projected_usage: 640.0,
+          projected_cost: 218.00,
+          year_usage: 4120,
+          tier_name: "tier_1",
+          tariff: "ev_tou",
+          prices: { "峰": "0.5583", "平": "0.5283", "谷": "0.2883" },
+        },
+        statistic_usage_id: "unihome:demo_ev_kwh",
+        statistic_cost_id: "unihome:demo_ev_cost",
+      },
+      {
+        id: "demo_parents",
+        tag: "父母住宅电表",
+        org_name: "演示供电公司",
+        balance: 92.40,
+        last_day_usage: 9.6,
+        last_day_date: "2026-12-14",
+        month: {
+          usage: 124.2,
+          cost: 64.80,
+          projected_usage: 256.0,
+          projected_cost: 135.00,
+          year_usage: 1960,
+          tier_name: "tier_1",
+          tariff: "resident_tou",
+        },
+        statistic_usage_id: "unihome:demo_parents_kwh",
+        statistic_cost_id: "unihome:demo_parents_cost",
+      },
+    ],
+  }),
   "unihome/sgcc_save": (m) => ({ ok: true, sgcc: { enabled: !!m.enabled, account_masked: "***0000", has_password: !!m.password, tariff_override: m.tariff_override || "", daily_budget: { date: "2026-12-01", used: 0, budget: 2, remaining: 2 }, fresh_hours: m.fresh_hours || 8, cooldown_active: false, last_sync_at: 0, last_error: "", browser_fallback_note: "external", accounts: [] } }),
   "unihome/sgcc_sync": () => ({ skipped: false, accounts: 0, imported_series: 0, status: { enabled: true, provider: "sgcc", account_masked: "***0000", has_password: true, has_token: false, tariff_override: "", daily_budget: { date: "2026-12-01", used: 1, budget: 2, remaining: 1 }, fresh_hours: 8, cooldown_active: false, last_sync_at: 1700000000, last_error: "", browser_fallback_note: "external", accounts: [] } }),
+  "unihome/sgcc_sms_send": () => ({ ok: true, code_key: "demo-code-key", business_type: "login" }),
+  "unihome/sgcc_sms_login": () => ({ ok: true, sgcc: { enabled: true, provider: "sgcc", account_masked: "***0000", has_sgcc_app_session: true, sgcc_channel: "app_sms", daily_budget: { date: "2026-12-01", used: 0, budget: 2, remaining: 2 }, accounts: [] } }),
   "unihome/csg_qr_start": () => ({ login_id: "demo-csg-login", qr_url: "https://95598.csg.cn/qr/demo" }),
   "unihome/csg_qr_poll": () => ({ done: true, sgcc: { enabled: true, provider: "csg", has_token: true, daily_budget: { date: "2026-12-01", used: 0, budget: 2, remaining: 2 }, accounts: [] } }),
   "unihome/csg_sms_send": () => ({ ok: true }),
   "unihome/csg_sms_login": () => ({ ok: true, sgcc: { enabled: true, provider: "csg", has_token: true, daily_budget: { date: "2026-12-01", used: 1, budget: 2, remaining: 1 }, accounts: [] } }),
   "unihome/haier_probe": (m) => ({ reachable: true, host: m.host, port: m.port || 56800, mac: m.mac || "001122334455", model: m.model || "LHPA200-1.0HU1", attrs: { target_temp: 50, current_temp: 48 }, error: "" }),
   "unihome/haier_save": (m) => ({ ok: true, haier_lan: [{ host: m.host, port: m.port || 56800, mac: m.mac || "", model: m.model || "LHPA200-1.0HU1", name: m.name || "", enabled: true, has_key: !!m.key }] }),
+  "unihome/ha_entity_card_save": (m) => {
+    const eid = String(m.entity_id || "").replace(/^ha_ent:/, "").trim().toLowerCase();
+    const dom = eid.split(".")[0] || "switch";
+    return {
+      ok: true,
+      did: `ha_ent:${eid}`,
+      device: {
+        did: `ha_ent:${eid}`,
+        name: m.name || eid,
+        room: m.room || "",
+        home: m.home || "",
+        protocol: "ha_entity",
+        ha_entity_card: true,
+        ha_entity_id: eid,
+        online: true,
+        entities: [{ entity_id: eid, platform: dom, name: m.name || eid, key: eid, primary: true }],
+      },
+    };
+  },
+  "unihome/ha_entity_card_delete": (m) => ({
+    ok: true,
+    deleted: String(m.entity_id || "").replace(/^ha_ent:/, "").trim().toLowerCase(),
+  }),
   "unihome/customizes_get": () => ({ shipped: { model_count: 1500, pattern_count: 200, entity_pattern_count: 100, meta: {}, models: ["yeelink.light.ceiling1"] }, market: { model_count: 15185, meta: { synced_at: "2026-12-02" } }, user: {}, loaded_models: [{ model: "yeelink.light.ceiling1", name: "Ceiling Light", count: 1, spec_url: "https://home.miot-spec.com/spec/yeelink.light.ceiling1", has_shipped: true, has_user: false, effective: {} }] }),
   "unihome/customizes_search": (m) => {
     const q = String(m.query || "").trim().toLowerCase();
@@ -474,10 +854,12 @@ const HANDLERS = {
   "unihome/filters_preview": (m) => fltPreview(m.filters),
   "unihome/filters_set": (m) => { filters = structuredClone(m.filters); return { filters, preview: fltPreview(filters) }; },
   "unihome/status": () => status(),
-  "unihome/devices": () => ({ devices: structuredClone(DEVICES), rooms: ["客厅", "餐厅", "卧室", "书房", "走廊", "玄关"] }),
+  "unihome/devices": () => ({ devices: structuredClone(DEVICES), rooms: ["客厅", "餐厅", "厨房", "卧室", "书房", "阳台", "走廊", "玄关"] }),
+  "unihome/device_extended_detail": (m) => { const d = DEVICES.find((x) => x.did === m.did); return { ok: true, did: m.did || "", entity_id: m.entity_id || "", route: d ? { kind: d.kind, ok: true } : {}, proxy_rssi: {}, ble_engine: {}, spec_summary: d ? { model: d.model || "", urn: d.urn || "", protocol: d.kind || "" } : {} }; },
   "unihome/settings_get": () => ({ options: { ...options }, schema: SCHEMA }),
   "unihome/settings_set": (m) => { options = { ...options, ...m.options }; return { options: { ...options } }; },
-  "unihome/logs": (m) => ({ lines: logs.slice(-(m.limit || 500)) }),
+  "unihome/logs": (m) => ({ lines: logs.slice(-(m.limit || 500)), backend_level: "INFO", configured_level: "WARNING", ble_stats: { available: true, frames: 120, published: 85, mesh_messages: 42, no_key: 0, decrypt_failed: 0, heard_devices: 3, proxies_connected: 2, conflicts: 0 } }),
+  "unihome/log_level_set": (m) => ({ ok: true, backend_level: m.level === "RESET" ? "WARNING" : (m.level || "DEBUG"), configured_level: "WARNING", lines: logs.slice(-(m.limit || 500)), ble_stats: { available: true, frames: 120, published: 85, mesh_messages: 42, no_key: 0, decrypt_failed: 0, heard_devices: 3, proxies_connected: 2, conflicts: 0 } }),
   "unihome/path_set": (m) => { const d = DEVICES.find((x) => x.did === m.did); d.pinned = m.path; if (m.path) { d.path = m.path; d.kind = TRANSPORTS.find((t) => t.name === m.path).kind; d.p50_ms = d.paths.find((p) => p.name === m.path).p50_ms; } d.badge = badge(d.path, { pinned: m.path, fallbacks: d.fallbacks, paths: d.paths }); return { did: m.did, path: m.path }; },
   "unihome/device_home_set": (m) => { const d = DEVICES.find((x) => x.did === m.did); const h = String(m.home || "").trim(); if (d) { if (h) d.home = h; else delete d.home; } return { ok: true, did: m.did, home: h || null }; },
   "unihome/light_group_save": (m) => ({ ok: true, did: `group.uh_${String(m.group_id || "demo").replace(/^group\.uh_/, "")}`, group: { id: m.group_id || "demo", name: m.name, room: m.room || "", home: m.home || "", entities: m.entities || [], member_dids: m.member_dids || [], all_mode: !!m.all_mode, sync_on_off: !!m.sync_on_off, hide_members: !!m.hide_members } }),
@@ -523,8 +905,9 @@ const connection = {
 };
 
 const lang = qs.get("lang") || "zh-Hans";
-const hass = { language: lang, locale: { language: lang }, states, connection, callService };
+const hass = { language: lang, locale: { language: lang }, themes: { darkMode: theme === "dark" }, states, connection, callService };
 const panel = document.querySelector("unihome-panel");
+panel.dataset.theme = theme === "dark" ? "dark" : "light";
 panel.panel = { url_path: "unihome" };
 panel.narrow = qs.has("narrow") || innerWidth < 870;
 panel.hass = hass;
@@ -582,9 +965,26 @@ if (qs.get("wizard")) setTimeout(async () => {
   if (step >= 4) await panel._act("wiz_exec", document.body);
 }, 300);
 if (qs.get("cloudflow")) setTimeout(() => panel._act("cloud_start", document.body), 300);
+if (qs.get("home")) setTimeout(() => { panel._s.home = qs.get("home"); panel._render(1); }, 350);
+if (qs.get("ecotab")) setTimeout(() => panel._act("lazy", { dataset: { mod: "ecosystems", fn: "eco_tab", tab: qs.get("ecotab") } }), 350);
+if (qs.get("open_acct")) setTimeout(() => {
+  const accts = HANDLERS["unihome/sgcc_status"]().accounts || [];
+  const a0 = accts[0];
+  const rawId = String((a0 && (a0.tag || a0.cons_no || a0.id)) || 0).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const foldKey = `acct_open_${rawId}`;
+  panel._s.lazyDraft = { ...(panel._s.lazyDraft || {}), energy: { ...(panel._s.lazyDraft?.energy || {}), [foldKey]: true, cfg_open: false } };
+  panel._render();
+}, 400);
 if (qs.get("dev")) setTimeout(() => panel._act("dev_open", { dataset: { did: qs.get("dev"), tab: qs.get("tab") || "" } }), 300);
 
-document.getElementById("b-theme").onclick = () => { document.body.classList.toggle("dark"); document.body.classList.toggle("light"); };
+document.getElementById("b-theme").onclick = () => {
+  const isDark = !document.body.classList.contains("dark");
+  document.body.classList.toggle("dark", isDark);
+  document.body.classList.toggle("light", !isDark);
+  hass.themes = { ...(hass.themes || {}), darkMode: isDark };
+  panel.dataset.theme = isDark ? "dark" : "light";
+  setHass();
+};
 document.getElementById("b-lang").onclick = () => { hass.language = hass.language.startsWith("zh") ? "en" : "zh-Hans"; hass.locale = { language: hass.language }; setHass(); panel._render(); };
 </script>
 </body>

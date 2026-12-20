@@ -6,7 +6,8 @@ To ensure offline, China-network, and ARM-box installations work without downloa
 archives from GitHub via pip, the pure-Python ``unihome`` core package is bundled inside
 ``_lib/unihome/`` and added to ``sys.path`` by ``_bootstrap.py``.
 
-Usage: build_release_zip.py --tag v0.1.1 [--out dist/unihome.zip]
+Usage: build_release_zip.py --tag v0.1.1 [--out dist/unihome.zip] [--native all|none|TAG,...]
+                            [--split-dir dist] [--slim-universal] [--wheel-req REQ]
 """
 from __future__ import annotations
 
@@ -45,7 +46,6 @@ _GZ_CONVERT_JSON = frozenset({
     "_lib/unihome/core/customizes/data/miio2miot.json",
     "_lib/unihome/core/customizes/data/spec_patches.json",
 })
-_KEEP_DOC_PY: frozenset[str] = frozenset()
 _FIXED_TIME = (2020, 1, 1, 0, 0, 0)  # same bytes for the same input
 _LEGAL_FILES: tuple[tuple[Path, str], ...] = (
     (ROOT / "LICENSE", "LICENSE"),
@@ -84,7 +84,7 @@ def _fix_calc_spaces(css: str) -> str:
                 depth -= 1
             j += 1
         expr = css[pos + 5 : j - 1] if depth == 0 else css[pos + 5 :]
-        fixed = re.sub(r"(?<=[\w%)])\+(?=[\w(])", " + ", expr)
+        fixed = re.sub(r"(?<=[\w%)])\+(?=[\w(.+-])", " + ", expr)
         out.append(f"calc({fixed}{')' if depth == 0 else ''}")
         i = j
     return "".join(out)
@@ -1021,13 +1021,13 @@ def manifest_version() -> str:
     return json.loads((INTEGRATION / "manifest.json").read_text(encoding="utf-8"))["version"]
 
 
-def stamped_manifest(tag: str) -> str:
+def stamped_manifest(tag: str, *, extra_requirements: tuple[str, ...] = ()) -> str:
     manifest = json.loads((INTEGRATION / "manifest.json").read_text(encoding="utf-8"))
     if tag != f"v{manifest['version']}":
         raise SystemExit(f"tag {tag} does not match manifest version v{manifest['version']}")
     reqs = list(manifest.get("requirements", []))
-    for dep in CORE_REQUIREMENTS:
-        if dep not in reqs:
+    for dep in (*CORE_REQUIREMENTS, *extra_requirements):
+        if dep and dep not in reqs:
             reqs.append(dep)
     manifest["requirements"] = reqs
     return json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
@@ -1060,7 +1060,7 @@ def _collect(
 
 
 def _migrate_offline_deferred() -> bool:
-    """Only skip cli/migrate_offline.py if cli/migrate_cmd.py no longer imports it at module top level."""
+    """Only skip cli/migrate_offline.py when cli/migrate_cmd.py does not import it at module top level."""
     cmd_py = CORE_PKG / "cli" / "migrate_cmd.py"
     if not cmd_py.is_file():
         return False
@@ -1071,7 +1071,38 @@ def _migrate_offline_deferred() -> bool:
     )
 
 
-def _entries() -> list[tuple[Path, str]]:
+def _is_native_binary_arcname(arcname: str) -> bool:
+    return arcname.startswith("_native/") and arcname.endswith((".so", ".pyd"))
+
+
+def _native_tag_from_filename(filename: str) -> str:
+    for suffix in (".abi3.so", ".abi3.pyd", ".so", ".pyd"):
+        if filename.endswith(suffix):
+            return filename[: -len(suffix)]
+    return Path(filename).stem
+
+
+def split_zip_filename(native_tag: str) -> str:
+    """Return the split release zip filename for a native arch tag."""
+    slug = native_tag.replace("x86_64", "x86\x0064").replace("_", "-").replace("\x00", "_")
+    return f"unihome-{slug}.zip"
+
+
+def available_native_tags(integration_dir: Path | None = None) -> tuple[str, ...]:
+    """Return sorted native binary tags currently staged under `_native/`."""
+    native_dir = (integration_dir or INTEGRATION) / "_native"
+    if not native_dir.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            _native_tag_from_filename(p.name)
+            for p in native_dir.iterdir()
+            if p.is_file() and p.name.endswith((".so", ".pyd"))
+        )
+    )
+
+
+def _entries(native_tags: tuple[str, ...] | None = None) -> list[tuple[Path, str]]:
     skip_core_rels = set(_SKIP_CORE_RELS)
     if _migrate_offline_deferred():
         skip_core_rels.add("cli/migrate_offline.py")
@@ -1082,6 +1113,20 @@ def _entries() -> list[tuple[Path, str]]:
         skip_top_dirs=_SKIP_CORE_TOP_DIRS,
         skip_rels=skip_core_rels,
     )
+    if native_tags is not None:
+        wanted = set(native_tags)
+        present = set(available_native_tags(INTEGRATION))
+        missing = sorted(wanted - present)
+        if missing:
+            raise FileNotFoundError(
+                f"missing requested native binary for tag(s): {', '.join(missing)}"
+            )
+        entries = [
+            (p, arcname)
+            for p, arcname in entries
+            if not _is_native_binary_arcname(arcname)
+            or _native_tag_from_filename(arcname.rsplit("/", 1)[-1]) in wanted
+        ]
     for src, arcname in _LEGAL_FILES:
         if not src.is_file():
             raise FileNotFoundError(f"required legal file missing: {src}")
@@ -1089,8 +1134,8 @@ def _entries() -> list[tuple[Path, str]]:
     return entries
 
 
-def files() -> list[Path]:
-    return [p for p, _ in _entries()]
+def files(native_tags: tuple[str, ...] | None = None) -> list[Path]:
+    return [p for p, _ in _entries(native_tags=native_tags)]
 
 
 def _minify_svg(src: str) -> str:
@@ -1110,7 +1155,9 @@ def _transform_entry(
     data = p.read_bytes()
     if name in _GZ_CONVERT_JSON:
         compact = json.dumps(json.loads(data), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return f"{name}.gz", gzip.compress(compact, compresslevel=9, mtime=0), zipfile.ZIP_STORED
+        gz = bytearray(gzip.compress(compact, compresslevel=9, mtime=0))
+        gz[9] = 0xFF
+        return f"{name}.gz", bytes(gz), zipfile.ZIP_STORED
     if name.endswith((".gz", ".png")):
         return name, data, zipfile.ZIP_STORED
     if name.endswith(".svg"):
@@ -1131,24 +1178,20 @@ def _transform_entry(
         if keys and (packed := pack_locale_module(text, keys)) is not None:
             return name, packed.encode("utf-8"), zipfile.ZIP_DEFLATED
         return name, minify_js(text).encode("utf-8"), zipfile.ZIP_DEFLATED
-    if name.endswith(".py") and name not in _KEEP_DOC_PY:
+    if name.endswith(".py"):
         return name, strip_python(data.decode("utf-8"), prune_imports=True).encode("utf-8"), zipfile.ZIP_DEFLATED
     return name, data, zipfile.ZIP_DEFLATED
 
 
-def build(tag: str, out: Path) -> Path:
-    manifest = stamped_manifest(tag)
-    entries = _entries()
-    locale_keys = _locale_key_tables()
+def _write_zip_from_transformed(out: Path, items: list[tuple[str, bytes, int]]) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out.with_suffix(f"{out.suffix}.tmp")
     try:
         with zipfile.ZipFile(tmp_out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-            for p, name in entries:
-                arcname, data, ctype = _transform_entry(p, name, manifest, locale_keys)
+            for arcname, data, ctype in items:
                 info = zipfile.ZipInfo(arcname, _FIXED_TIME)
                 info.compress_type = ctype
-                info.external_attr = 0o644 << 16
+                info.external_attr = (0o755 if arcname.endswith((".so", ".pyd")) else 0o644) << 16
                 if ctype == zipfile.ZIP_DEFLATED:
                     z.writestr(info, data, compresslevel=9)
                 else:
@@ -1161,13 +1204,139 @@ def build(tag: str, out: Path) -> Path:
     return out
 
 
+def _build_with_count(
+    tag: str,
+    out: Path,
+    *,
+    native_tags: tuple[str, ...] | None = None,
+    extra_requirements: tuple[str, ...] = (),
+) -> tuple[Path, int]:
+    manifest = stamped_manifest(tag, extra_requirements=extra_requirements)
+    entries = _entries(native_tags=native_tags)
+    locale_keys = _locale_key_tables()
+    transformed = [_transform_entry(p, name, manifest, locale_keys) for p, name in entries]
+    return _write_zip_from_transformed(out, transformed), len(transformed)
+
+
+def build(
+    tag: str,
+    out: Path,
+    *,
+    native_tags: tuple[str, ...] | None = None,
+    extra_requirements: tuple[str, ...] = (),
+) -> Path:
+    return _build_with_count(
+        tag,
+        out,
+        native_tags=native_tags,
+        extra_requirements=extra_requirements,
+    )[0]
+
+
+def build_split_releases(
+    tag: str,
+    out_dir: Path,
+    *,
+    include_universal: bool = True,
+    slim_universal: bool = False,
+    wheel_requirement: str | None = None,
+) -> list[Path]:
+    """Build Marketplace `unihome.zip` and one offline per-arch zip per staged native binary."""
+    manifest = stamped_manifest(tag)
+    entries = _entries()
+    locale_keys = _locale_key_tables()
+    transformed = [_transform_entry(p, name, manifest, locale_keys) for p, name in entries]
+
+    outputs: list[Path] = []
+    if include_universal:
+        if slim_universal:
+            univ_manifest = stamped_manifest(
+                tag,
+                extra_requirements=(wheel_requirement,) if wheel_requirement else (),
+            ).encode("utf-8")
+            univ_items = [
+                (
+                    arcname,
+                    univ_manifest if arcname == "manifest.json" else data,
+                    ctype,
+                )
+                for arcname, data, ctype in transformed
+                if not _is_native_binary_arcname(arcname)
+            ]
+            outputs.append(_write_zip_from_transformed(out_dir / "unihome.zip", univ_items))
+        else:
+            outputs.append(_write_zip_from_transformed(out_dir / "unihome.zip", transformed))
+
+    tags = sorted(
+        {
+            _native_tag_from_filename(arcname.rsplit("/", 1)[-1])
+            for arcname, _, _ in transformed
+            if _is_native_binary_arcname(arcname)
+        }
+    )
+    for native_tag in tags:
+        arch_items = [
+            item
+            for item in transformed
+            if not _is_native_binary_arcname(item[0])
+            or _native_tag_from_filename(item[0].rsplit("/", 1)[-1]) == native_tag
+        ]
+        outputs.append(_write_zip_from_transformed(out_dir / split_zip_filename(native_tag), arch_items))
+    return outputs
+
+
+def _parse_native_arg(raw: str) -> tuple[str, ...] | None:
+    cleaned = raw.strip()
+    if cleaned.lower() in ("all", "*"):
+        return None
+    if cleaned.lower() in ("none", ""):
+        return ()
+    return tuple(part.strip() for part in cleaned.split(",") if part.strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--tag", required=True, help="release tag, for example v0.1.1")
     ap.add_argument("--out", type=Path, default=ROOT / "dist" / "unihome.zip")
+    ap.add_argument(
+        "--native",
+        default="all",
+        help=(
+            "native binaries to include: 'all', 'none' (unbundled zip requiring "
+            "UNIHOME_NATIVE_DIR or a preinstalled unihome-core wheel, unlike "
+            "--slim-universal with --wheel-req), or comma-separated arch tags"
+        ),
+    )
+    ap.add_argument(
+        "--split-dir",
+        type=Path,
+        default=None,
+        help="directory for universal unihome.zip plus per-arch split zips",
+    )
+    ap.add_argument(
+        "--slim-universal",
+        action="store_true",
+        help="omit bundled _native/*.abi3.so from unihome.zip (pairs with --wheel-req)",
+    )
+    ap.add_argument(
+        "--wheel-req",
+        default="",
+        help="PEP 508 requirement added to unihome.zip manifest.json when --slim-universal is set",
+    )
     args = ap.parse_args(argv)
-    out = build(args.tag, args.out)
-    print(f"{out} ({out.stat().st_size} bytes, {len(files())} files)")
+    if args.split_dir is not None:
+        outs = build_split_releases(
+            args.tag,
+            args.split_dir,
+            slim_universal=args.slim_universal,
+            wheel_requirement=args.wheel_req.strip() or None,
+        )
+        for out in outs:
+            print(f"{out} ({out.stat().st_size} bytes)")
+        return 0
+    native_tags = _parse_native_arg(args.native)
+    out, file_count = _build_with_count(args.tag, args.out, native_tags=native_tags)
+    print(f"{out} ({out.stat().st_size} bytes, {file_count} files)")
     return 0
 
 

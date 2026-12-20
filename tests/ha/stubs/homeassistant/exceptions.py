@@ -1,9 +1,35 @@
+from __future__ import annotations
+
+from typing import Any
+
+
 class HomeAssistantError(Exception):
     pass
 
 
 class ConfigEntryNotReady(HomeAssistantError):
     pass
+
+
+class ServiceValidationError(HomeAssistantError):
+    def __init__(
+        self,
+        *args: Any,
+        translation_domain: str | None = None,
+        translation_key: str | None = None,
+        translation_placeholders: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.translation_domain = translation_domain
+        self.translation_key = translation_key
+        self.translation_placeholders = translation_placeholders
+
+
+class ServiceNotFound(HomeAssistantError):
+    def __init__(self, domain: str, service: str) -> None:
+        super().__init__(f"Service {domain}.{service} not found")
+        self.domain = domain
+        self.service = service
 
 
 class Unauthorized(HomeAssistantError):

@@ -169,9 +169,22 @@ async def test_periodic_loop_syncs_then_stops_when_disabled(tmp_path: Path, monk
     await hub._loop()
 
 
-async def test_periodic_loop_stops_when_account_removed_before_sleep(tmp_path: Path) -> None:
+async def test_periodic_loop_stops_when_account_removed_before_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy = _SleepProxy()
+    monkeypatch.setattr(sgcc_hub, "asyncio", proxy)
     hub = _hub(tmp_path, {"enabled": True, "account": ""})
+    sync_calls: list[bool] = []
+
+    async def fake_sync(*, force: bool = False) -> dict:
+        sync_calls.append(force)
+        return {}
+
+    monkeypatch.setattr(hub, "async_sync", fake_sync)
     await hub._loop()
+    assert proxy.requested == []
+    assert sync_calls == []
 
 
 def test_gate_enforces_daily_budget_and_default_api_is_built(tmp_path: Path) -> None:

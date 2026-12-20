@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue
@@ -10,10 +11,12 @@ from unihome.platforms._lan_common import (
     BaseLanConverter,
     cached_light_spec_doc,
     cached_spec_doc,
+    coerce_bool,
     make_lazy_spec_getattr,
     make_prefixed_did,
     norm_mac_colon,
     norm_mac_compact,
+    opt_int,
     plug_spec_doc,
 )
 
@@ -120,13 +123,19 @@ def device_info(
 def _decode_rgb(container: Mapping[str, Any]) -> int | None:
     rgb = container.get("rgb")
     if isinstance(rgb, Sequence) and not isinstance(rgb, (str, bytes)) and len(rgb) >= 3:
-        r, g, b = (max(0, min(255, int(c))) for c in rgb[:3])
-        return (r << 16) | (g << 8) | b
+        channels = [opt_int(c, allow_bool=False) for c in rgb[:3]]
+        if all(ch is not None for ch in channels):
+            r, g, b = (max(0, min(255, ch)) for ch in channels if ch is not None)
+            return (r << 16) | (g << 8) | b
     if all(k in container and container[k] is not None for k in ("red", "green", "blue")):
-        r = max(0, min(255, int(container["red"])))
-        g = max(0, min(255, int(container["green"])))
-        b = max(0, min(255, int(container["blue"])))
-        return (r << 16) | (g << 8) | b
+        r_raw = opt_int(container["red"], allow_bool=False)
+        g_raw = opt_int(container["green"], allow_bool=False)
+        b_raw = opt_int(container["blue"], allow_bool=False)
+        if r_raw is not None and g_raw is not None and b_raw is not None:
+            r = max(0, min(255, r_raw))
+            g = max(0, min(255, g_raw))
+            b = max(0, min(255, b_raw))
+            return (r << 16) | (g << 8) | b
     return None
 
 
@@ -134,9 +143,10 @@ def _float_if_present(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        fval = float(val)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return fval if math.isfinite(fval) else None
 
 
 class ShellyConverter(BaseLanConverter):
@@ -278,7 +288,7 @@ class ShellyConverter(BaseLanConverter):
         )
         if not is_light:
             return [
-                ("switch", 0, {"on": bool(pv.value)})
+                ("switch", 0, {"on": coerce_bool(pv.value, strict=True)})
                 for pv in items
                 if (pv.key.siid, pv.key.piid) == PLUG_ON
             ]
@@ -287,7 +297,7 @@ class ShellyConverter(BaseLanConverter):
         for pv in items:
             prop = (pv.key.siid, pv.key.piid)
             if prop == LIGHT_ON:
-                light_params["on"] = bool(pv.value)
+                light_params["on"] = coerce_bool(pv.value, strict=True)
             elif prop == LIGHT_BRIGHTNESS:
                 light_params["brightness"] = max(0, min(100, round(float(pv.value))))
             elif prop == LIGHT_CT:

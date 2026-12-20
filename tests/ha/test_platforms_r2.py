@@ -171,7 +171,6 @@ async def test_multiple_gateways_in_one_entry(hass, harness, ws):
 
 
 async def test_useful_vendor_entities_promoted_hidden_and_zh_polished(hass, harness, spec_loader):
-    from homeassistant.const import EntityCategory
     from homeassistant.helpers import entity_registry as er
 
     from custom_components.unihome.const import DOMAIN
@@ -213,27 +212,26 @@ async def test_useful_vendor_entities_promoted_hidden_and_zh_polished(hass, harn
     harness.probe_open.add(("127.0.0.1", 1883))
     entry = await harness.setup(options={"hide_non_standard": True})
     ents = harness.entities(entry)
+    rt = entry.runtime_data
 
-    # Noise debug-level stays disabled
+    # Noise debug-level and vendor aux entities stay disabled under hide_non_standard=True
     assert ents["4002_number_2_9"].entity_registry_enabled_default is False
+    assert "4002_switch_7_1" not in ents
 
-    # Useful vendor entities are enabled-by-default as hidden with config category
-    flush_ent = ents["4002_switch_7_1"]
-    assert flush_ent.entity_registry_enabled_default is True
-    assert flush_ent.entity_registry_visible_default is False
-    assert flush_ent.entity_category == EntityCategory.CONFIG
-    assert flush_ent.desc.options["settings_group"] == "feature"
-    assert flush_ent.name == "自动冲洗"
+    # Vendor entity metadata & ZH naming polish remain intact on demand via EntityManager
+    flush_desc = rt.manager.find_desc("4002", "4002_switch_7_1")
+    lock_desc = rt.manager.find_desc("4002", "4002_switch_7_2")
+    assert flush_desc is not None and flush_desc.disabled is True
+    assert lock_desc is not None
+    assert lock_desc.options["settings_group"] == "device"
+    rows = {r["key"]: r for r in rt.manager.entity_rows("4002")}
+    assert rows["switch_7_1"]["name"] == "自动冲洗"
+    assert rows["switch_7_2"]["name"] == "童锁"
 
-    lock_ent = ents["4002_switch_7_2"]
-    assert lock_ent.desc.options["settings_group"] == "device"
-    assert lock_ent.name == "童锁"
-
-    # Existing integration-disabled entry was enabled & hidden; user-disabled stayed user-disabled
+    # Existing integration-disabled and user-disabled entries remain untouched (no churn)
     reg_flush = ent_reg.async_get("switch.plug_auto_flush")
     assert reg_flush is not None
-    assert reg_flush.disabled_by is None
-    assert reg_flush.hidden_by == er.RegistryEntryHider.INTEGRATION
+    assert reg_flush.disabled_by == er.RegistryEntryDisabler.INTEGRATION
     reg_lock = ent_reg.async_get("switch.plug_child_lock")
     assert reg_lock is not None
     assert reg_lock.disabled_by == er.RegistryEntryDisabler.USER

@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import hmac
-import json
 import os
 import struct
 import time
 from typing import Any
+
+from unihome.net import jsonwire as _jsonwire
 
 from .crypto import (
     GCM_IV_LEN,
@@ -365,7 +367,8 @@ def unpack_frame(
 def _json_bytes(payload: bytes | Mapping[str, Any]) -> bytes:
     if isinstance(payload, (bytes, bytearray)):
         return bytes(payload)
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    obj = payload if isinstance(payload, dict) else dict(payload)
+    return _jsonwire.dumps_bytes(obj, ensure_ascii=False)
 
 
 def encode_command_frame(
@@ -455,7 +458,10 @@ def decode_command_frame(
         iv: bytes | None = frame.iv
     elif ver == "3.4":
         frame, consumed = unpack_frame(buf, hmac_key=key, has_retcode=has_retcode, _hdr=hdr)
-        plain = aes_ecb_decrypt(key, frame.payload, unpad=True) if frame.payload else b""
+        try:
+            plain = aes_ecb_decrypt(key, frame.payload, unpad=True) if frame.payload else b""
+        except (TuyaCryptoError, binascii.Error, ValueError) as exc:
+            raise TuyaProtocolError(str(exc)) from exc
         if plain.startswith((PROTOCOL_34_HEADER, b"3.4\x00")):
             plain = plain[len(PROTOCOL_34_HEADER) :]
         iv = None
@@ -466,10 +472,16 @@ def decode_command_frame(
         if ver == "3.3":
             if payload.startswith((PROTOCOL_33_HEADER, b"3.3\x00")):
                 payload = payload[len(PROTOCOL_33_HEADER) :]
-            plain = aes_ecb_decrypt(local_key, payload, unpad=True) if payload else b""
+            try:
+                plain = aes_ecb_decrypt(local_key, payload, unpad=True) if payload else b""
+            except (TuyaCryptoError, binascii.Error, ValueError) as exc:
+                raise TuyaProtocolError(str(exc)) from exc
         elif payload.startswith(b"3.1") and len(payload) > 19:
-            enc_raw = base64.b64decode(payload[19:])
-            plain = aes_ecb_decrypt(local_key, enc_raw, unpad=True)
+            try:
+                enc_raw = base64.b64decode(payload[19:], validate=True)
+                plain = aes_ecb_decrypt(local_key, enc_raw, unpad=True)
+            except (TuyaCryptoError, binascii.Error, ValueError) as exc:
+                raise TuyaProtocolError(str(exc)) from exc
         elif payload and not payload.lstrip().startswith(b"{") and len(payload) % 16 == 0:
             try:
                 plain = aes_ecb_decrypt(local_key, payload, unpad=True)
@@ -548,8 +560,8 @@ def parse_dps_payload(raw: bytes | str | Mapping[str, Any]) -> dict[str, Any]:
         if not text:
             return {}
         try:
-            obj = json.loads(text)
-        except json.JSONDecodeError as exc:
+            obj = _jsonwire.loads(text)
+        except ValueError as exc:
             raise TuyaProtocolError(f"invalid Tuya JSON payload: {exc}") from exc
     if not isinstance(obj, Mapping):
         return {}
@@ -558,8 +570,8 @@ def parse_dps_payload(raw: bytes | str | Mapping[str, Any]) -> dict[str, Any]:
         data_part = obj.get("data")
         if isinstance(data_part, str):
             try:
-                data_part = json.loads(data_part)
-            except json.JSONDecodeError:
+                data_part = _jsonwire.loads(data_part)
+            except ValueError:
                 data_part = None
         if isinstance(data_part, Mapping):
             dps = data_part.get("dps")
@@ -594,8 +606,8 @@ def decode_udp_beacon(data: bytes) -> dict[str, Any]:
     stripped = data.lstrip()
     if stripped.startswith(b"{"):
         try:
-            obj = json.loads(stripped.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            obj = _jsonwire.loads(stripped)
+        except ValueError as exc:
             raise TuyaProtocolError(f"invalid UDP JSON beacon: {exc}") from exc
         if not isinstance(obj, dict):
             raise TuyaProtocolError("UDP beacon JSON must be an object")
@@ -617,8 +629,8 @@ def decode_udp_beacon(data: bytes) -> dict[str, Any]:
         raise TuyaProtocolError("unrecognized Tuya UDP beacon format")
 
     try:
-        obj = json.loads(raw.decode("utf-8").rstrip("\x00"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        obj = _jsonwire.loads(raw.rstrip(b"\x00"))
+    except ValueError as exc:
         raise TuyaProtocolError(f"invalid decoded UDP beacon JSON: {exc}") from exc
     if not isinstance(obj, dict):
         raise TuyaProtocolError("UDP beacon JSON must be an object")

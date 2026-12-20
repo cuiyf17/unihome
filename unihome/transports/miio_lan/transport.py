@@ -17,9 +17,11 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
-from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, EventBus
+from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.codes import ACTION_AMBIGUOUS_CODES, ACTION_UNSUPPORTED_CODES
+from unihome.core.device_classify import is_sleepy_device_info
 from unihome.core.types import (
+    CLIENT_FILLED_ORIGIN,
     ActionCall,
     DeviceInfo,
     PropKey,
@@ -190,6 +192,7 @@ class _Dev:
     # LAN push subscription state
     subscribed: bool = False
     ever_subscribed: bool = False
+    uplink_seen: bool = False
     sub_ts: int = 0
     wildcard: bool = False
     sub_busy: bool = False
@@ -337,6 +340,7 @@ class MiioLanTransport(Transport):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._unsub_devices: Callable[[], None] | None = None
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._pushed_key_ts: dict[str, dict[tuple[int, int], float]] = {}
         self._shared_mm_rules: dict[
             str,
             tuple[
@@ -370,15 +374,65 @@ class MiioLanTransport(Transport):
             )
         return False
 
+    def has_verified_push(self, did: str) -> bool:
+        """Return True only when LAN subscription is active AND an uplink push was actually observed."""
+        dev = self._devs.get(did)
+        if dev is not None:
+            return bool(dev.subscribed and dev.uplink_seen and dev.online is not False)
+        return self.has_push(did)
+
+    def _record_pushed_key(self, did: str, siid: int, piid: int, now: float) -> None:
+        key_ts = getattr(self, "_pushed_key_ts", None)
+        if key_ts is None:
+            key_ts = self._pushed_key_ts = {}
+        dmap = key_ts.get(did)
+        if dmap is None:
+            if len(key_ts) >= 4096:
+                return
+            dmap = key_ts[did] = {}
+        if (siid, piid) in dmap or len(dmap) < 128:
+            dmap[(siid, piid)] = now
+
+    def _clear_pushed_keys(self, did: str) -> None:
+        key_ts = getattr(self, "_pushed_key_ts", None)
+        if key_ts is None:
+            return
+        key_ts.pop(did, None)
+        children = getattr(self, "_children", None)
+        if children:
+            for cdid, child in children.items():
+                if child.parent_did == did:
+                    key_ts.pop(cdid, None)
+
+    def has_pushed_key(
+        self, did: str, siid: int, piid: int, *, max_age_s: float | None = None
+    ) -> bool:
+        """Return True when LAN push is active and *(siid, piid)* was pushed on uplink."""
+        if not self.has_push(did):
+            return False
+        key_ts = getattr(self, "_pushed_key_ts", None)
+        if not key_ts:
+            return False
+        ts = (key_ts.get(did) or {}).get((siid, piid))
+        if ts is None:
+            return False
+        if max_age_s is not None and (time.monotonic() - ts) > max_age_s:
+            return False
+        return True
+
     # ------------------------------------------------------------ lifecycle
     async def start(self) -> None:
         if self._udp is not None:
             return
         from unihome.core.customizes import miio2miot
 
-        if miio2miot._data.cache_info().currsize == 0 and any(
-            not i.extra.get("miio_legacy_map") and not is_roborock_miio(i.model) and i.model
-            for i in self._configured
+        if (
+            not miio2miot._use_rodata()
+            and miio2miot._data.cache_info().currsize == 0
+            and any(
+                not i.extra.get("miio_legacy_map") and not is_roborock_miio(i.model) and i.model
+                for i in self._configured
+            )
         ):
             await asyncio.to_thread(miio2miot._data)
         loop = asyncio.get_running_loop()
@@ -419,6 +473,8 @@ class MiioLanTransport(Transport):
                 tasks.append(dev.map_task)
                 dev.map_task = None
             dev.subscribed = False
+            dev.uplink_seen = False
+            self._clear_pushed_keys(dev.info.did)
         await cancel_tasks(tasks, exclude_current=False)
         self._tasks.clear()
         if self._udp is not None:
@@ -671,8 +727,8 @@ class MiioLanTransport(Transport):
 
         self._apply_read_hints(dev, None)
         if (
-            miio2miot._data.cache_info().currsize > 0
-            and customizes_store._shipped.cache_info().currsize > 0
+            (miio2miot._use_rodata() or miio2miot._data.cache_info().currsize > 0)
+            and (customizes_store._use_rodata() or customizes_store._shipped.cache_info().currsize > 0)
         ):
             mm, opts = self._resolve_model_bundle(dev.info.model)
             self._apply_mm_rules(dev, mm, self._shared_mm_rules)
@@ -705,8 +761,8 @@ class MiioLanTransport(Transport):
         for dev in list(self._devs.values()):
             if dev.info.model:
                 if (
-                    miio2miot._data.cache_info().currsize > 0
-                    and customizes_store._shipped.cache_info().currsize > 0
+                    (miio2miot._use_rodata() or miio2miot._data.cache_info().currsize > 0)
+                    and (customizes_store._use_rodata() or customizes_store._shipped.cache_info().currsize > 0)
                 ):
                     mm, opts = self._resolve_model_bundle(dev.info.model)
                 else:
@@ -729,6 +785,8 @@ class MiioLanTransport(Transport):
         for did, dev in list(self._devs.items()):
             if did in self._excluded:
                 dev.subscribed = False
+                dev.uplink_seen = False
+                self._clear_pushed_keys(did)
                 if dev.ka_task is not None and not dev.ka_task.done():
                     dev.ka_task.cancel()
                 dev.ka_task = None
@@ -793,6 +851,8 @@ class MiioLanTransport(Transport):
         dev.dev_stamp = 0
         dev.stamp_base = 0.0
         dev.subscribed = False
+        dev.uplink_seen = False
+        self._clear_pushed_keys(dev.info.did)
         dev.sub_ts = 0
         dev.sub_unsupported = False
         dev.plain_hellos = 0
@@ -982,14 +1042,25 @@ class MiioLanTransport(Transport):
                         dev.last_hello = now
                         dev.online = True
                         dev.seen_ev.set()
-                        self.bus.publish(DEVICES, (self.kind, [discovered]))
+                        self.bus.publish(DEVICES, DevicesEvent(self.kind, [discovered], origin=self))
                         if discovered.did not in self._excluded:
                             self.bus.publish(AVAILABILITY, AvailEvent(discovered.did, True, self.kind, origin=self))
             else:
                 dev = self._match_dev(addr, reply.did)
                 if dev is None:
                     cand = self._by_did_int.get(reply.did)
-                    if cand is not None and addr != cand.addr:
+                    if (
+                        cand is not None
+                        and addr != cand.addr
+                        and (addr[1] == cand.addr[1] or addr[1] == PORT)
+                        and (
+                            cand.last_seen == 0.0
+                            or cand.online is False
+                            or cand.fails > 0
+                            or cand.rpc_fails > 0
+                            or cand.dead_until > 0.0
+                        )
+                    ):
                         self._rehome_dev(cand, addr)
                         dev = cand
                 if dev is not None:
@@ -1040,7 +1111,10 @@ class MiioLanTransport(Transport):
             fut: asyncio.Future[Any] | None = None
             m = _CORRUPT_ID_RE.search(plain)
             if m:
-                fut = self._pending.get((addr, int(m.group(1))))
+                raw_id = m.group(1)
+                if len(raw_id) <= 20:
+                    with contextlib.suppress(ValueError):
+                        fut = self._pending.get((addr, int(raw_id)))
             if fut is None:
                 active = list(dict.fromkeys(
                     f for (p_addr, _), f in self._pending.items()
@@ -1056,16 +1130,16 @@ class MiioLanTransport(Transport):
         if type(mid) is not int:
             return  # ids are ints we chose; anything else is noise or spoofed
         now = time.monotonic()
+        need_rehello = False
         if hdr_did:
             if dev.hdr_did and hdr_did != dev.hdr_did:
                 dev.last_hello = None
+                need_rehello = True
             dev.hdr_did = hdr_did
         if dev_stamp > 0:
-            if dev.dev_stamp and dev_stamp < dev.dev_stamp:
-                dev.last_hello = None
             dev.dev_stamp = dev_stamp
             dev.stamp_base = now
-            if dev.hdr_did:
+            if dev.hdr_did and not need_rehello:
                 dev.last_hello = now
         dev.rpc_misses = 0
         if self.subscribe and PU.is_uplink(msg):
@@ -1121,6 +1195,8 @@ class MiioLanTransport(Transport):
             if dev.subscribed:
                 _LOG.debug("miio %s: LAN subscription lapsed, renewing", dev.info.did)
             dev.subscribed = False
+            dev.uplink_seen = False
+            self._clear_pushed_keys(dev.info.did)
             self._spawn(self._subscribe(dev))
 
     async def _subscribe(self, dev: _Dev) -> bool:
@@ -1185,10 +1261,16 @@ class MiioLanTransport(Transport):
             return
         props, events = PU.parse_uplink(dev.info.did, msg, self.kind)
         for pv in props:
+            if pv.key.did == dev.info.did:
+                dev.uplink_seen = True
             if pv.key.did in self._children:
                 self._children[pv.key.did].uplink_seen = True
+            if pv.code == 0:
+                self._record_pushed_key(pv.key.did, pv.key.siid, pv.key.piid, now)
             self.bus.publish(PROP, pv)
         for ev in events:
+            if ev.did == dev.info.did:
+                dev.uplink_seen = True
             if ev.did in self._children:
                 self._children[ev.did].uplink_seen = True
             self.bus.publish(EVENT, ev)
@@ -1264,12 +1346,13 @@ class MiioLanTransport(Transport):
                     _LOG.debug("miio %s: no keepalive answer; LAN push off until it returns", dev.info.did)
                 was_offline = dev.online is False
                 dev.subscribed = False
+                dev.uplink_seen = False
+                self._clear_pushed_keys(dev.info.did)
                 if dev.last_seen == 0.0:
                     dev.dead_until = max(dev.dead_until, now + 300.0)
                     dev.fails = max(dev.fails, self.offline_after)
                     if not was_offline:
                         dev.online = False
-                        self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
                     if (now - self._last_rediscover) >= self._rediscover_cooldown(30.0):
                         self._spawn(self.rediscover_stale(min_interval=30.0))
                 else:
@@ -1397,6 +1480,15 @@ class MiioLanTransport(Transport):
         if parent_wire_ms is not None:
             self._last_op_rtt_ms[child_did] = parent_wire_ms
 
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return True only when connected, *did* was seen on LAN, and *did* is not sleepy."""
+        if not self.health.connected:
+            return False
+        dev = self._devs.get(did)
+        if dev is None:
+            return False
+        return dev.last_seen > 0.0 and not is_sleepy_device_info(dev.info)
+
     def _mark(self, dev: _Dev, ok: bool, err: str = "", *, now: float | None = None) -> None:
         if now is None:
             now = time.monotonic()
@@ -1419,7 +1511,8 @@ class MiioLanTransport(Transport):
                 dev.dead_until = now + 300.0
             if dev.online is not False:
                 dev.online = False
-                self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
+                if dev.last_seen > 0.0:
+                    self.bus.publish(AVAILABILITY, AvailEvent(dev.info.did, False, self.kind, origin=self))
                 self._refresh_transport_rtt()
                 if self._udp is not None and (now - self._last_rediscover) >= self._rediscover_cooldown(60.0):
                     self._spawn(self.rediscover_stale(min_interval=60.0))
@@ -1613,7 +1706,7 @@ class MiioLanTransport(Transport):
                                 isinstance(params, dict)
                                 and params.get("did") not in (None, dev.info.did)
                             )
-                            if err_code == -9999 and attempt < self.retries and (dev.legacy is False or is_child_req):
+                            if retry and err_code == -9999 and attempt < self.retries and (dev.legacy is False or is_child_req):
                                 dev.next_id = (dev.next_id + 100) % 2_000_000_000 or 1
                                 if shared_fut is not None:
                                     self._detach_pending_keys(pending_keys, shared_fut)
@@ -2125,7 +2218,8 @@ class MiioLanTransport(Transport):
                         pv = got[v.key]
                         res.append(PropValue(key=v.key, value=v.value,
                                              code=0 if is_write_ok(pv.code) else pv.code,
-                                             source=self.kind))
+                                             source=self.kind,
+                                             origin=CLIENT_FILLED_ORIGIN))
                 return res
             if dev.map_task is not None:
                 await self._ensure_legacy_map(dev)
@@ -2157,7 +2251,8 @@ class MiioLanTransport(Transport):
                     pv = got[v.key]
                     res.append(PropValue(key=v.key, value=v.value,
                                          code=0 if is_write_ok(pv.code) else pv.code,
-                                         source=self.kind))
+                                         source=self.kind,
+                                         origin=CLIENT_FILLED_ORIGIN))
             return res
 
         parts = await asyncio.gather(*(one(targets[d], vs) for d, vs in by_dev.items()))

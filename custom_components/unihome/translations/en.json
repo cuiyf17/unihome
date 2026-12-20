@@ -12,7 +12,17 @@
       },
       "reauth_confirm": {
         "title": "Sign in to Xiaomi again",
-        "description": "The Xiaomi cloud rejected the saved login. Scan this code with the Mi Home app, confirm in the app, then press Submit. Local devices keep working meanwhile.\n\n![QR code]({qr})\n\nNo camera at hand? Open {url} on the phone that has Mi Home."
+        "description": "The Xiaomi cloud rejected the saved login. Scan this code with the Mi Home app, confirm in the app, then press Submit. Local devices keep working meanwhile.\n\n![QR code]({qr})\n\nNo camera at hand? Open {url} on the phone that has Mi Home.",
+        "data": {
+          "code_or_url": "Verification code or redirect URL"
+        }
+      },
+      "reauth_oauth": {
+        "title": "Sign in to Xiaomi again",
+        "description": "The Xiaomi cloud rejected the saved login. Open {url} to sign in with Xiaomi, then paste the verification code or redirect URL below and press Submit. Local devices keep working meanwhile.",
+        "data": {
+          "code_or_url": "Verification code or redirect URL"
+        }
       },
       "cloud_qr": {
         "title": "Sign in with Mi Home",
@@ -59,8 +69,45 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "All settings (hubs, connection paths, cloud login, BLE keys, logs) are in the UniHome panel in the sidebar: {panel}. Submit closes this window and changes nothing."
+        "description": "Choose a SmartCore section to configure here, or close without changes. All other settings (hubs, connection paths, cloud login, BLE keys, logs) live in the UniHome panel in the sidebar: {panel}.",
+        "data": {
+          "section": "Action"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore Native HomeKit Bridge",
+        "description": "Configure the native Rust HAP R2 bridge (use the UniHome panel for one-click legacy takeover).",
+        "data": {
+          "enabled": "Enable SmartCore HomeKit Bridge",
+          "bridge_name": "Bridge name",
+          "port": "HAP TCP port"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore Native Matter Bridge",
+        "description": "Configure the native Rust Matter 1.3 bridge for Google Home (Gemini Home) and Apple Home.",
+        "data": {
+          "enabled": "Enable SmartCore Matter Bridge",
+          "node_label": "Bridge label",
+          "listen_port": "Matter UDP port",
+          "strip_global_ipv6": "Strip global IPv6 addresses (prefer link-local on macOS)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home Engine",
+        "description": "Configure the native Rust semantic home graph and local fast-intent engine.",
+        "data": {
+          "enabled": "Enable SmartCore Gemini Home Conversation Agent",
+          "protocol": "Protocol (auto / gemini / openai)",
+          "base_url": "API base URL",
+          "model": "Model name",
+          "local_fast_intent": "Enable local <0.5ms fast-intent bypass"
+        }
       }
+    },
+    "error": {
+      "invalid_port": "Enter a valid port number between 1 and 65535.",
+      "invalid_protocol": "Choose auto, gemini, or openai."
     }
   },
   "selector": {
@@ -68,6 +115,14 @@
       "options": {
         "cloud": "Xiaomi account login (scan a QR code on the next step): fills in devices, rooms and keys",
         "local": "Local only: multi-brand LAN direct (no cloud account)"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Close without changes (manage everything in the UniHome panel)",
+        "smartcore_hap": "SmartCore Native HomeKit Bridge",
+        "smartcore_matter": "SmartCore Native Matter Bridge (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home Conversation Engine"
       }
     },
     "region": {
@@ -240,6 +295,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Speaker: MiNA TTS speak",
+      "description": "Speak text directly through Xiaomi MiNA cloud text_to_speech (works on models like oh2p whose MIoT play-text returns code 0 silently, without unmuting).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "Speaker MIoT device id"
+        },
+        "text": {
+          "name": "Text",
+          "description": "Text to speak (1..500 characters)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Gateway: pair, remove, reboot",
       "description": "Rooted Xiaomi/Aqara gateway control. Runs as a dry run by default and returns what would be sent; to really send it, set dry run off and type the action name in confirm (reboot also needs the root confirm word).",
@@ -351,6 +420,16 @@
           "description": "Read the reply aloud on the target or nearest speaker"
         }
       }
+    },
+    "optimize_memory": {
+      "name": "Optimize system memory",
+      "description": "Admins only: trim UniHome transient caches, ask the OS allocator (jemalloc/glibc/darwin) to release free pages, and optionally purge orphaned deleted entity/device registry entries.",
+      "fields": {
+        "purge_deleted_registry": {
+          "name": "Purge orphaned deleted registry entries",
+          "description": "Remove orphaned deleted_entities and deleted_devices tombstones while keeping active integration history."
+        }
+      }
     }
   },
   "exceptions": {
@@ -394,12 +473,37 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "Router WAN Status"
+      }
+    },
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "Router External IP"
+      },
+      "router_wan_uptime": {
+        "name": "Router WAN Uptime"
+      },
+      "router_wan_bytes_received": {
+        "name": "Router WAN Downloaded"
+      },
+      "router_wan_bytes_sent": {
+        "name": "Router WAN Uploaded"
+      },
       "sgcc_balance": {
         "name": "Electricity Balance"
       },
       "sgcc_last_day_usage": {
         "name": "Last Day Usage"
+      },
+      "sgcc_last_day_cost": {
+        "name": "Yesterday's Electricity Cost"
       },
       "sgcc_month_usage": {
         "name": "Monthly Usage"

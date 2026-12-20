@@ -27,8 +27,13 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from unihome.core.native import get_native_core
 from unihome.net.jsonwire import dumps_bytes, loads, loads_object
 from unihome.transports._common import is_strict_int
+
+_NATIVE = get_native_core()
+_MIPS_PACK = _NATIVE.mips_pack
+_MIPS_UNPACK = _NATIVE.mips_unpack
 
 # Hub protocol fact (docs/central-protocol.md): method names, topics and frame layout
 M_GET = "proxy/get"
@@ -92,24 +97,8 @@ def pack_frame(mid: int, payload: str, *, sender: str | None = SENDER,
                ret_topic: str | None = None) -> bytes:
     if not 0 <= mid <= U32_MAX:
         raise ValueError("frame id out of range")
-    out = bytearray(_HDR_ID.pack(4, F_ID, mid))
-    if sender == SENDER:
-        out += _SENDER_LOCAL_TLV
-    elif sender:
-        raw = sender.encode("utf-8")
-        out += _HDR_STR.pack(len(raw) + 1, F_FROM)
-        out += raw
-        out.append(0)
-    if ret_topic:
-        raw = ret_topic.encode("utf-8")
-        out += _HDR_STR.pack(len(raw) + 1, F_RET_TOPIC)
-        out += raw
-        out.append(0)
-    raw = payload.encode("utf-8")
-    out += _HDR_STR.pack(len(raw) + 1, F_PAYLOAD)
-    out += raw
-    out.append(0)
-    return bytes(out)
+    raw_nul = payload.encode("utf-8") + b"\x00"
+    return _MIPS_PACK(mid, raw_nul, ret_topic or None, sender or "")
 
 
 _MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -121,6 +110,24 @@ def unpack_frame(raw: bytes | bytearray | memoryview) -> Frame | None:
     rlen = len(raw)
     if not rlen or rlen > _MAX_FRAME_BYTES:
         return None
+    if isinstance(raw, (bytes, bytearray)):
+        res = _MIPS_UNPACK(raw)
+        if res is not None:
+            mid, version, ret_topic, payload_b = res
+            if "\ufffd" not in version and (ret_topic is None or (ret_topic != "" and "\ufffd" not in ret_topic)):
+                if payload_b:
+                    try:
+                        payload_s: str | None = _utf8_decode(payload_b.rstrip(b"\x00"), "strict", True)[0]
+                    except UnicodeDecodeError:
+                        return None
+                else:
+                    payload_s = None
+                return Frame(
+                    mid=mid,
+                    payload=payload_s,
+                    ret_topic=ret_topic,
+                    sender=version or None,
+                )
     fr = Frame()
     off, seen = 0, False
     mv = memoryview(raw)
@@ -171,6 +178,11 @@ def _unpack_payload_bytes(raw: bytes | bytearray | memoryview) -> tuple[int, byt
     rlen = len(raw)
     if not rlen or rlen > _MAX_FRAME_BYTES:
         return None
+    if isinstance(raw, (bytes, bytearray)):
+        res = _MIPS_UNPACK(raw)
+        if res is not None:
+            mid, _ver, _rt, payload_b = res
+            return (mid, payload_b.rstrip(b"\x00")) if payload_b else (mid, None)
     mid = 0
     payload: bytes | None = None
     off, seen = 0, False
@@ -264,14 +276,7 @@ def encode_request(req_id: int, client_id: str, payload: dict[str, Any] | str) -
     if not 0 <= req_id <= U32_MAX:
         raise ValueError("frame id out of range")
     raw = payload.encode("utf-8") if isinstance(payload, str) else dumps_bytes(payload)
-    return (
-        _HDR_ID.pack(4, F_ID, req_id)
-        + _SENDER_LOCAL_TLV
-        + _reply_topic_tlv(client_id)
-        + _HDR_STR.pack(len(raw) + 1, F_PAYLOAD)
-        + raw
-        + b"\x00"
-    )
+    return _MIPS_PACK(req_id, raw + b"\x00", reply_topic(client_id), SENDER)
 
 
 def decode_reply(raw: bytes) -> tuple[int, Any] | None:

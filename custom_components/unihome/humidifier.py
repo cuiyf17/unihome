@@ -4,8 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from homeassistant.components import humidifier as ha_humidifier
 from homeassistant.components.humidifier import (
+    HumidifierAction,
     HumidifierDeviceClass,
     HumidifierEntity,
     HumidifierEntityFeature,
@@ -64,6 +64,8 @@ class UniHomeHumidifier(UniHomeEntity, HumidifierEntity):
                 self._attr_min_humidity = float(round(float(hr[0]) * self._ratio))
                 self._attr_max_humidity = float(round(float(hr[1]) * self._ratio))
         modes = self.vlist_descriptions("mode")
+        if modes and self.desc_opts.get("without_mode_off"):
+            modes = [m for m in modes if str(m).strip().lower() != "off"]
         if modes:
             self._attr_available_modes = modes
             self._attr_supported_features = HumidifierEntityFeature.MODES
@@ -93,12 +95,9 @@ class UniHomeHumidifier(UniHomeEntity, HumidifierEntity):
 
     @property
     def action(self) -> Any:
-        act_cls = getattr(ha_humidifier, "HumidifierAction", None)
-        if act_cls is None:
-            return None
         on_b = self.is_on
         if on_b is False:
-            return act_cls.OFF
+            return HumidifierAction.OFF
         if on_b is None:
             return None
         cur = self.current_humidity
@@ -106,9 +105,9 @@ class UniHomeHumidifier(UniHomeEntity, HumidifierEntity):
         is_dehum = self._attr_device_class == HumidifierDeviceClass.DEHUMIDIFIER
         if cur is not None and tgt is not None:
             if is_dehum:
-                return act_cls.DRYING if cur > tgt else act_cls.IDLE
-            return act_cls.HUMIDIFYING if cur < tgt else act_cls.IDLE
-        return act_cls.DRYING if is_dehum else act_cls.HUMIDIFYING
+                return HumidifierAction.DRYING if cur > tgt else HumidifierAction.IDLE
+            return HumidifierAction.HUMIDIFYING if cur < tgt else HumidifierAction.IDLE
+        return HumidifierAction.DRYING if is_dehum else HumidifierAction.HUMIDIFYING
 
     async def async_set_humidity(self, humidity: int | float) -> None:
         fv = safe_float(humidity)

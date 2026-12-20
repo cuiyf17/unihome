@@ -190,6 +190,7 @@ async def test_poll_once_bounded_concurrency(hass, harness, monkeypatch):
 
 
 async def test_shipped_customizes_reload_uses_executor_after_trim(hass, harness, monkeypatch):
+    customizes_store.clear_shipped_cache()
     harness.add(TransportKind.XIAOMIHUB, [light_info()])
     harness.probe_open.add(("127.0.0.1", 1883))
     entry = await harness.setup()
@@ -198,8 +199,6 @@ async def test_shipped_customizes_reload_uses_executor_after_trim(hass, harness,
 
     rt._trim_memory()
     await hass.async_block_till_done()
-    assert customizes_store._shipped.cache_info().currsize == 1
-    customizes_store.clear_shipped_cache()
     assert customizes_store._shipped.cache_info().currsize == 0
 
     exec_targets: list[str] = []
@@ -209,6 +208,12 @@ async def test_shipped_customizes_reload_uses_executor_after_trim(hass, harness,
         return await asyncio.to_thread(target, *args)
 
     monkeypatch.setattr(hass, "async_add_executor_job", spy_exec, raising=False)
+    await rt.manager._raw_descriptions("1001")
+    assert customizes_store._shipped.cache_info().currsize == 0
+
+    # When fallback file loading is active (.rodata disabled), reload offloads _shipped via executor.
+    monkeypatch.setattr(customizes_store, "_use_rodata", lambda: False)
+    customizes_store.clear_shipped_cache()
     await rt.manager._raw_descriptions("1001")
     assert "_shipped" in exec_targets
     assert customizes_store._shipped.cache_info().currsize == 1

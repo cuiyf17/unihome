@@ -9,6 +9,7 @@ from unihome.platforms._lan_common import (
     BaseLanConverter,
     cached_light_spec_doc,
     make_lazy_spec_getattr,
+    make_mac_or_raw_did,
     norm_mac_colon,
     norm_mac_compact,
     opt_int,
@@ -40,13 +41,7 @@ def get_spec_doc() -> dict[str, Any]:
 
 def make_did(identifier: str) -> str:
     """Build a deterministic ``yeelight:<id>`` device identifier."""
-    raw = str(identifier or "").strip()
-    if raw.startswith(DID_PREFIX):
-        return raw
-    compact = norm_mac_compact(raw)
-    if len(compact) == 12 and all(ch in "0123456789ABCDEF" for ch in compact):
-        return f"{DID_PREFIX}{compact}"
-    return f"{DID_PREFIX}{raw}"
+    return make_mac_or_raw_did(DID_PREFIX, identifier)
 
 
 def device_info(

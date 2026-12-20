@@ -6,7 +6,9 @@ enabled or explicitly invoked by the Ecosystems -> Bridge UI.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
+import copy
 import logging
 import os
 from typing import Any
@@ -31,11 +33,12 @@ from unihome.platforms.matter_bridge import (
 )
 
 from .._util import (
+    area_name_map,
     enum_str,
     get_entity_entry,
-    iter_area_entries,
 )
 from ..const import DOMAIN
+from ..core.redact import resolve_masked_secret
 from .config import devices_for_config_entries
 
 _LOG = logging.getLogger(__name__)
@@ -74,7 +77,7 @@ def _normalize_config(raw: Any) -> dict[str, Any]:
     d = raw if isinstance(raw, Mapping) else {}
     flt = BridgeFilter.from_mapping(d.get("filter") if isinstance(d.get("filter"), Mapping) else _DEFAULT_CONFIG["filter"])
     backend = str(d.get("backend") or "auto").strip().lower()
-    if backend not in ("auto", "hamh", "matterbridge"):
+    if backend not in ("auto", "smartcore", "hamh", "matterbridge"):
         backend = "auto"
     raw_url = str(d.get("base_url") or DEFAULT_HAMH_URL).strip()
     try:
@@ -107,9 +110,6 @@ def _normalize_config(raw: Any) -> dict[str, Any]:
     }
 
 
-_entity_category_str = enum_str
-
-
 def _area_name_map(hass: Any) -> dict[str, str]:
     try:
         from homeassistant.helpers import area_registry as ar
@@ -117,12 +117,14 @@ def _area_name_map(hass: Any) -> dict[str, str]:
         area_reg = ar.async_get(hass)
     except Exception:
         return {}
-    out: dict[str, str] = {}
-    for area in iter_area_entries(area_reg):
-        key = str(getattr(area, "id", "") or "").strip()
-        name = str(getattr(area, "name", "") or "").strip()
-        if key and name:
-            out[key] = name
+    return area_name_map(area_reg)
+
+
+def _public_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(dict(cfg))
+    tok = str(out.pop("auth_token", "") or "")
+    out["has_auth_token"] = bool(tok)
+    out["masked_token"] = "••••" if tok else ""
     return out
 
 
@@ -188,7 +190,7 @@ def _collect_ha_entities(hass: Any, flt: BridgeFilter | None = None) -> list[Ent
                 if (
                     getattr(entry, "disabled_by", None) is not None
                     or getattr(entry, "hidden_by", None) is not None
-                    or _entity_category_str(getattr(entry, "entity_category", None)) in ("config", "diagnostic")
+                    or enum_str(getattr(entry, "entity_category", None)) in ("config", "diagnostic")
                 ):
                     continue
                 did = str(getattr(entry, "device_id", "") or "").strip()
@@ -276,11 +278,20 @@ def _ha_native_status(hass: Any) -> dict[str, Any]:
 class MatterBridgeManager:
     """Private Store-backed Matter & Google Home bridge manager."""
 
+    __slots__ = ("_config", "_lock", "_store", "entry_id", "hass")
+
     def __init__(self, hass: HomeAssistant, entry_id: str = DOMAIN) -> None:
         self.hass = hass
         self.entry_id = str(entry_id or DOMAIN)
         self._store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, STORE_KEY, private=True)
         self._config: dict[str, Any] | None = None
+        self._lock = asyncio.Lock()
+
+    def _get_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = self._lock = asyncio.Lock()
+        return lock
 
     def _bucket(self) -> dict[str, dict[str, Any]]:
         data = getattr(self.hass, "data", None)
@@ -309,42 +320,45 @@ class MatterBridgeManager:
             session=self._session(),
         )
 
-    async def async_load(self) -> dict[str, Any]:
+    async def _load_unlocked(self) -> dict[str, Any]:
         bucket = self._bucket()
         if self._config is not None and (not bucket or self.entry_id in bucket):
-            return dict(self._config)
+            return copy.deepcopy(self._config)
         if self.entry_id in bucket:
-            self._config = dict(bucket[self.entry_id])
-            return dict(self._config)
+            self._config = copy.deepcopy(bucket[self.entry_id])
+            return copy.deepcopy(self._config)
         raw = await self._store.async_load()
         entry_raw = raw.get(self.entry_id) if isinstance(raw, Mapping) and "base_url" not in raw else raw
         cfg = _normalize_config(entry_raw)
-        bucket[self.entry_id] = cfg
+        bucket[self.entry_id] = copy.deepcopy(cfg)
         self._config = cfg
-        return dict(cfg)
+        return copy.deepcopy(cfg)
 
-    async def _async_save(self, cfg: dict[str, Any]) -> dict[str, Any]:
+    async def async_load(self) -> dict[str, Any]:
+        async with self._get_lock():
+            return await self._load_unlocked()
+
+    async def _save_unlocked(self, cfg: dict[str, Any]) -> dict[str, Any]:
         norm = _normalize_config(cfg)
-        self._bucket()[self.entry_id] = norm
+        self._bucket()[self.entry_id] = copy.deepcopy(norm)
         self._config = norm
         raw = await self._store.async_load()
-        data = dict(raw) if isinstance(raw, Mapping) and "base_url" not in raw else {}
-        if data.get(self.entry_id) == norm:
+        is_legacy = isinstance(raw, Mapping) and "base_url" in raw
+        data = dict(raw) if isinstance(raw, Mapping) and not is_legacy else {}
+        if not is_legacy and data.get(self.entry_id) == norm:
             return norm
         data[self.entry_id] = norm
         await self._store.async_save(data)
         return norm
 
-    def _public_config(self, cfg: Mapping[str, Any]) -> dict[str, Any]:
-        out = dict(cfg)
-        tok = str(out.pop("auth_token", "") or "")
-        out["has_auth_token"] = bool(tok)
-        out["masked_token"] = "••••" if tok else ""
-        return out
+    async def _async_save(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        async with self._get_lock():
+            return await self._save_unlocked(cfg)
 
-    async def async_summary(self, *, include_pairing_svg: bool = True) -> dict[str, Any]:
-        """Build lightweight redacted summary without probing external servers."""
-        cfg = await self.async_load()
+    def _public_config(self, cfg: Mapping[str, Any]) -> dict[str, Any]:
+        return _public_config(cfg)
+
+    def _build_summary_from_cfg(self, cfg: Mapping[str, Any], *, include_pairing_svg: bool = True) -> dict[str, Any]:
         try:
             pairing = generate_pairing_info(
                 passcode=int(cfg["passcode"]),
@@ -361,45 +375,55 @@ class MatterBridgeManager:
             "native_ha": _ha_native_status(self.hass),
         }
 
+    async def async_summary(self, *, include_pairing_svg: bool = True) -> dict[str, Any]:
+        """Build lightweight redacted summary without probing external servers."""
+        cfg = await self.async_load()
+        return self._build_summary_from_cfg(cfg, include_pairing_svg=include_pairing_svg)
+
     async def async_save_config(self, patch: Mapping[str, Any]) -> dict[str, Any]:
         """Validate and persist bridge configuration updates."""
-        current = await self.async_load()
-        nxt = dict(current)
-        for key in (
-            "enabled",
-            "backend",
-            "base_url",
-            "bridge_name",
-            "bridge_port",
-            "country_code",
-            "passcode",
-            "discriminator",
-            "vendor_id",
-            "product_id",
-            "project_id",
-            "selected_bridge_id",
-        ):
-            if key in patch:
-                nxt[key] = patch[key]
-        if bool(patch.get("clear_auth_token")):
-            nxt["auth_token"] = ""
-        elif patch.get("auth_token"):
-            nxt["auth_token"] = str(patch["auth_token"]).strip()
-        if isinstance(patch.get("filter"), Mapping):
-            nxt["filter"] = BridgeFilter.from_mapping(patch["filter"]).to_dict()
+        async with self._get_lock():
+            current = await self._load_unlocked()
+            nxt = dict(current)
+            for key in (
+                "enabled",
+                "backend",
+                "base_url",
+                "bridge_name",
+                "bridge_port",
+                "country_code",
+                "passcode",
+                "discriminator",
+                "vendor_id",
+                "product_id",
+                "project_id",
+                "selected_bridge_id",
+            ):
+                if key in patch:
+                    nxt[key] = patch[key]
+            if bool(patch.get("clear_auth_token")):
+                nxt["auth_token"] = ""
+            elif "auth_token" in patch:
+                raw_tok = str(patch.get("auth_token") or "").strip()
+                if raw_tok and raw_tok != "••••":
+                    nxt["auth_token"] = resolve_masked_secret(raw_tok, current.get("auth_token"), keep=True)
+                else:
+                    nxt["auth_token"] = str(current.get("auth_token") or "")
+            if isinstance(patch.get("filter"), Mapping):
+                nxt["filter"] = BridgeFilter.from_mapping(patch["filter"]).to_dict()
 
-        # Validate bridge_url + pairing values upfront so user gets clear feedback.
-        if "base_url" in patch:
-            nxt["base_url"] = normalize_bridge_url(str(patch["base_url"]))
-        generate_pairing_info(
-            passcode=int(nxt["passcode"]),
-            discriminator=int(nxt["discriminator"]),
-            vendor_id=int(nxt["vendor_id"]),
-            product_id=int(nxt["product_id"]),
-            include_svg=False,
-        )
-        await self._async_save(nxt)
-        return await self.async_summary(include_pairing_svg=True)
+            # Validate bridge_url + pairing values upfront so user gets clear feedback.
+            if "base_url" in patch:
+                nxt["base_url"] = normalize_bridge_url(str(patch["base_url"]))
+            generate_pairing_info(
+                passcode=int(nxt["passcode"]),
+                discriminator=int(nxt["discriminator"]),
+                vendor_id=int(nxt["vendor_id"]),
+                product_id=int(nxt["product_id"]),
+                include_svg=False,
+            )
+            saved = await self._save_unlocked(nxt)
+            return self._build_summary_from_cfg(saved, include_pairing_svg=True)
 
     async def _discover_supervisor_addons(self) -> list[dict[str, Any]]:
         token = os.environ.get("SUPERVISOR_TOKEN", "").strip()
@@ -573,9 +597,10 @@ class MatterBridgeManager:
                 )
                 created = await client.create_bridge(req)
                 if created.get("id"):
-                    cfg_next = dict(cfg)
-                    cfg_next["selected_bridge_id"] = str(created["id"])
-                    await self._async_save(cfg_next)
+                    async with self._get_lock():
+                        cfg_next = await self._load_unlocked()
+                        cfg_next["selected_bridge_id"] = str(created["id"])
+                        await self._save_unlocked(cfg_next)
                 return {"bridge": created, "probe": (await client.probe_health()).to_dict()}
             if not bid:
                 raise MatterBridgeClientError("bridge_id is required")
@@ -699,19 +724,24 @@ class MatterBridgeManager:
             probe = await client.probe_health()
             bridge: dict[str, Any] = {}
             selected_id = str(cfg_saved.get("selected_bridge_id") or "")
+            async def _maybe_enrich_bridge(br: dict[str, Any]) -> dict[str, Any]:
+                bid_cur = str(br.get("id") or "")
+                if bid_cur and not (br.get("commissioning") or {}).get("qr_svg"):
+                    try:
+                        full_br = await client.get_bridge(bid_cur)
+                        if full_br:
+                            return full_br
+                    except Exception:
+                        pass
+                return br
+
             if probe.bridges:
                 bridge = next(
                     (b for b in probe.bridges if str(b.get("id") or "") == selected_id),
                     probe.bridges[0],
                 )
-                bid = str(bridge.get("id") or "")
-                if bid and not (bridge.get("commissioning") or {}).get("qr_svg") and probe.backend == "hamh":
-                    try:
-                        full_bridge = await client.get_bridge(bid)
-                        if full_bridge:
-                            bridge = full_bridge
-                    except Exception:
-                        pass
+                if probe.backend == "hamh":
+                    bridge = await _maybe_enrich_bridge(bridge)
             elif (probe.backend or target_backend) == "hamh":
                 req = export_hamh_bridge_config(
                     cfg_saved["bridge_name"],
@@ -721,14 +751,7 @@ class MatterBridgeManager:
                 )
                 bridge = await client.create_bridge(req)
                 probe = await client.probe_health()
-                bid = str(bridge.get("id") or "")
-                if bid and not (bridge.get("commissioning") or {}).get("qr_svg"):
-                    try:
-                        full_bridge = await client.get_bridge(bid)
-                        if full_bridge:
-                            bridge = full_bridge
-                    except Exception:
-                        pass
+                bridge = await _maybe_enrich_bridge(bridge)
 
         bid = str(bridge.get("id") or "")
         if bid and bid != selected_id:
@@ -763,12 +786,8 @@ def matter_bridge_summary(
     data = getattr(hass, "data", None)
     bucket = (data.get(DOMAIN) or {}).get("_matter_bridge") if isinstance(data, Mapping) else None
     cfg = _normalize_config(bucket.get(eid) if isinstance(bucket, Mapping) else None)
-    pub = dict(cfg)
-    tok = str(pub.pop("auth_token", "") or "")
-    pub["has_auth_token"] = bool(tok)
-    pub["masked_token"] = "••••" if tok else ""
     return {
-        "config": pub,
+        "config": _public_config(cfg),
         "native_ha": _ha_native_status(hass),
     }
 

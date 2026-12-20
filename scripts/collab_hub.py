@@ -244,7 +244,7 @@ def init_hub(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         matrix_path = root / "ownership_matrix.json"
         findings_path = root / "findings.jsonl"
         cursors_path = root / "cursors.json"
-        atomic_write_json(matrix_path, _matrix_payload(), fsync=False)
+        atomic_write_json(matrix_path, _matrix_payload(root), fsync=False)
         if not findings_path.exists():
             findings_path.write_text("", encoding="utf-8")
         if not cursors_path.exists():
@@ -328,13 +328,16 @@ def pull_findings(
 
 
 def _run_git(repo: Path, args: Sequence[str]) -> str:
-    res = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     return res.stdout.rstrip("\r\n") if res.returncode == 0 else ""
 
 

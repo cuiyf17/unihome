@@ -186,8 +186,8 @@ async def test_live_filter_updates_status_counts_and_transport_subscriptions(has
     # Transport-level MQTT exclusion: CloudMqttTransport & CentralMipsTransport
     mqtt_client = MagicMock()
     mqtt_client.connected = True
-    mqtt_client.subscribe = AsyncMock()
-    mqtt_client.subscribe_many = AsyncMock()
+    mqtt_client.subscribe = AsyncMock(return_value=None)
+    mqtt_client.subscribe_many = AsyncMock(return_value=None)
     mqtt_client.unsubscribe = AsyncMock()
     oauth = MagicMock()
     oauth.endpoints.mqtt_host = "mqtt.example.invalid"

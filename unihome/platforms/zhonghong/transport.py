@@ -530,6 +530,7 @@ class ZhongHongTransport(Transport):
             (C.TARGET, tgt if tgt else None),
             (C.FAULT, buf[offset + 7]),
             (C.FAN, fan_b if fan_b in C._FAN_TEXT else None),
+            (C.SWING, buf[offset + 8]),
             (C.ROOM, float(room_s) if -40 <= room_s <= 100 else None),
         )
         now = self._clock()

@@ -623,16 +623,43 @@ class RuleEngine:
             st.last_run = now
             runs.append(now)
             st.skipped = ""
+            pending: dict[tuple[str, int, int], tuple[Any, tuple[float, str, Any]]] = {}
             for s in steps:
                 if s.kind == "set":
-                    self._wrote[(s.did, s.siid, s.iid)] = (self.clock(), rid, s.value)
-            res = await self.executor.run(steps, source=f"rule:{rid}",
-                                          reason=clean_text(f"{r.get('name', '')}: {why}", 120))
-            for s in steps:
-                if s.kind == "set":
-                    self._wrote[(s.did, s.siid, s.iid)] = (self.clock(), rid, s.value)
+                    k = (s.did, s.siid, s.iid)
+                    prev = pending[k][0] if k in pending else self._wrote.get(k)
+                    marker = (self.clock(), rid, s.value)
+                    self._wrote[k] = marker
+                    pending[k] = (prev, marker)
+            res = None
+            try:
+                res = await self.executor.run(
+                    steps, source=f"rule:{rid}",
+                    reason=clean_text(f"{r.get('name', '')}: {why}", 120),
+                )
+            finally:
+                done_keys = {
+                    (d.get("did"), d.get("kind"), d.get("target"))
+                    for d in (getattr(res, "done", None) or ())
+                    if isinstance(d, Mapping)
+                }
+                for s in steps:
+                    if s.kind != "set":
+                        continue
+                    k = (s.did, s.siid, s.iid)
+                    if (s.did, s.kind, s.target) in done_keys:
+                        self._wrote[k] = (self.clock(), rid, s.value)
+                    elif k in pending:
+                        prev, marker = pending.pop(k)
+                        if self._wrote.get(k) == marker:
+                            if prev is None:
+                                self._wrote.pop(k, None)
+                            else:
+                                self._wrote[k] = prev
         finally:
             self._running.discard(rid)
+        if res is None:
+            return {"ran": False, "why": "execution failed"}
         return {"ran": True, **res.to_dict()}
 
     def _fight(self, rid: str, steps: list, now: float) -> str:

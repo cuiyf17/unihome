@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant
 
 from .._util import update_entry_options
 from ..const import CONF_MODE, DOMAIN, MODE_CLOUD
-from ..core.redact import resolve_masked_secret
+from ..core.redact import resolve_masked_secret, scrub
 
 _resolve_masked_secret = resolve_masked_secret
 
@@ -84,7 +84,13 @@ def _need_cloud_flow(hass: HomeAssistant, connection: Any, msg: dict) -> tuple[A
     return rt, flow_id
 
 
-def _activate_cloud_after_login(hass: HomeAssistant, rt: Any) -> None:
+def _activate_cloud_after_login(
+    hass: HomeAssistant,
+    rt: Any,
+    *,
+    region: str | None = None,
+    extra_options: Mapping[str, Any] | None = None,
+) -> None:
     """Push cloud status, promote entry to cloud mode with auto fallback, and reload."""
     rt.panel_push("cloud", rt.cloud_payload())
     rt.reload_scheduled = True
@@ -95,9 +101,11 @@ def _activate_cloud_after_login(hass: HomeAssistant, rt: Any) -> None:
 
     cur_opts = dict(getattr(entry, "options", None) or {})
     new_opts = dict(cur_opts)
-    region = (getattr(rt.account, "data", None) or {}).get("region") or rt.pending_region
-    if region:
-        new_opts["cloud_region"] = region
+    eff_region = region or (getattr(rt.account, "data", None) or {}).get("region") or rt.pending_region
+    if eff_region:
+        new_opts["cloud_region"] = eff_region
+    if extra_options:
+        new_opts.update(extra_options)
     transports = cur_opts.get("transports")
     if isinstance(transports, Mapping):
         new_transports = dict(transports)
@@ -257,7 +265,7 @@ def _fail(
     from ..core.wizard import WizardError
 
     if isinstance(e, WizardError):
-        connection.send_error(msg["id"], e.code, str(e))
+        connection.send_error(msg["id"], e.code, scrub(str(e))[:200])
         return
     (logger or _LOG).log(level, "%s failed: %s", log_label or msg.get("type"), type(e).__name__)
     connection.send_error(msg["id"], "failed", f"{prefix}: {type(e).__name__}")
@@ -283,7 +291,7 @@ async def _answer(
     except Exception as err:
         for etype, code in errors:
             if isinstance(err, etype):
-                connection.send_error(msg["id"], code or err.code, str(err))
+                connection.send_error(msg["id"], code or err.code, scrub(str(err))[:200])
                 return
         if not catch_all:
             raise

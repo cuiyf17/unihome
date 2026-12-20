@@ -37,10 +37,10 @@ class _DummyCloudApi(CloudApi):
 
 @pytest.mark.asyncio
 async def test_miot_code_1_async_write_accepted_across_layers() -> None:
-    # 1. CloudApi.prop_set normalizes MIoT code 1 (async accepted) -> 0
+    # 1. CloudApi.prop_set preserves MIoT code 1 (async accepted)
     api = _DummyCloudApi({"code": 0, "result": [{"did": "1003233046", "siid": 2, "piid": 1, "code": 1}]})
     res = await api.prop_set([PropValue(PropKey("1003233046", 2, 1), False)], TransportKind.CLOUD_HTTP)
-    assert len(res) == 1 and res[0].code == 0
+    assert len(res) == 1 and res[0].code == 1
 
     # 2. central_mips _set_code normalizes code 1 -> 0
     assert _set_code({"result": [{"did": "1003233046", "code": 1}]}, "1003233046") == 0

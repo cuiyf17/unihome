@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -217,7 +218,7 @@ def _save_yaml_config_sync(
     raw_bytes = str(content or "").encode("utf-8")
     if len(raw_bytes) > _MAX_YAML_BYTES:
         return {"ok": False, "error": "file_too_large", "filename": path.name, "size": len(raw_bytes)}
-    tmp_path = path.with_name(f".unihome-tmp-{os.getpid()}-{path.name}")
+    tmp_path = path.with_name(f".unihome-tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}-{path.name}")
     try:
         tmp_path.write_bytes(raw_bytes)
         os.replace(tmp_path, path)

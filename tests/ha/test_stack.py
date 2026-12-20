@@ -81,7 +81,7 @@ async def test_auto_detection_turns_on_only_found_sources():
             DeviceInfo(did="2", model="m")]
     zc = Zc([ServiceRecord("hub", "192.0.2.40", 8883)])
     providers = Providers(tokens=Tokens(devs, {"api": object()}), cert=Cert(None), zeroconf=zc,
-                          probe=closed_probe)
+                          probe=closed_probe, socket_present=lambda _p: False)
     stack = await build_stack({}, EventBus(), providers, parts=fake_parts(made))
     on = {k for k, s in stack.status.items() if s.enabled}
     assert on == {TransportKind.MIIO_LAN, TransportKind.CLOUD_HTTP, TransportKind.CLOUD_MQTT}

@@ -126,6 +126,15 @@ def _build_zh_cn_tables() -> tuple[dict[str, str], dict[str, str]]:
         "silence": "静音",
         "target-temperature": "目标温度",
         "target-humidity": "目标湿度",
+        "intensiv-zone": "强化洗",
+        "extra-dry": "超干烘干",
+        "hygiene-plus": "高温除菌",
+        "start-in-relative": "预约延时",
+        "program-finish-time": "预计完成时间",
+        "remote-control-active": "远程控制已激活",
+        "remote-start-allowed": "允许远程启动",
+        "active-program": "当前运行程序",
+        "connectivity": "在线状态",
     }
     return services, elements
 
@@ -210,6 +219,15 @@ def _build_zh_hant_tables() -> tuple[dict[str, str], dict[str, str]]:
         "silence": "靜音",
         "target-temperature": "目標溫度",
         "target-humidity": "目標濕度",
+        "intensiv-zone": "強化洗",
+        "extra-dry": "超乾烘乾",
+        "hygiene-plus": "高溫除菌",
+        "start-in-relative": "預約延時",
+        "program-finish-time": "預計完成時間",
+        "remote-control-active": "遠端控制已啟用",
+        "remote-start-allowed": "允許遠端啟動",
+        "active-program": "目前執行程序",
+        "connectivity": "連線狀態",
     })
     return services, elements
 

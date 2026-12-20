@@ -7,6 +7,7 @@ miio path can reach the hub or a local call fails.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 from collections.abc import Iterable
@@ -36,7 +37,13 @@ class IrCodeStore:
         self._store = store
         self._data: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
         self._loaded = False
+        self._rev: int = 0
+        self._persisted_rev: int = 0
         self._lock = asyncio.Lock()
+
+    @property
+    def has_unpersisted(self) -> bool:
+        return self._rev != self._persisted_rev
 
     async def async_load(self) -> None:
         async with self._lock:
@@ -71,21 +78,66 @@ class IrCodeStore:
             "freq": raw_freq if raw_freq > 0 else DEFAULT_IR_FREQ,
         }
         async with self._lock:
-            dev_map = self._data.setdefault(did, {}).setdefault(device, {})
-            if dev_map.get(command) == entry:
-                return False
-            dev_map[command] = entry
+            existing_dev = (self._data.get(did) or {}).get(device) or {}
+            if existing_dev.get(command) == entry:
+                if self._rev == self._persisted_rev:
+                    return False
+                if not save:
+                    return True
+                staged = copy.deepcopy(self._data)
+                if delay_save:
+                    delay_fn = getattr(self._store, "async_delay_save", None)
+                    if callable(delay_fn):
+                        snap_rev = self._rev
+
+                        def _dump() -> dict[str, Any]:
+                            self._persisted_rev = max(self._persisted_rev, snap_rev)
+                            return self._data
+
+                        delay_fn(_dump, 1.0)
+                        return True
+                snap_rev = self._rev
+                await self._store.async_save(staged)
+                self._persisted_rev = max(self._persisted_rev, snap_rev)
+                return True
             if save:
-                await self._persist(delay=delay_save)
+                staged = copy.deepcopy(self._data)
+                staged.setdefault(did, {}).setdefault(device, {})[command] = entry
+                if delay_save:
+                    delay_fn = getattr(self._store, "async_delay_save", None)
+                    if callable(delay_fn):
+                        self._data = staged
+                        self._rev += 1
+                        snap_rev = self._rev
+
+                        def _dump_new() -> dict[str, Any]:
+                            self._persisted_rev = max(self._persisted_rev, snap_rev)
+                            return self._data
+
+                        delay_fn(_dump_new, 1.0)
+                        return True
+                await self._store.async_save(staged)
+                self._data = staged
+                self._rev += 1
+                self._persisted_rev = self._rev
+                return True
+            self._data.setdefault(did, {}).setdefault(device, {})[command] = entry
+            self._rev += 1
             return True
 
     async def _persist(self, *, delay: bool = False) -> None:
+        snap_rev = self._rev
         if delay:
             delay_fn = getattr(self._store, "async_delay_save", None)
             if callable(delay_fn):
-                delay_fn(lambda: self._data, 1.0)
+                def _dump() -> dict[str, Any]:
+                    self._persisted_rev = max(self._persisted_rev, snap_rev)
+                    return self._data
+
+                delay_fn(_dump, 1.0)
                 return
         await self._store.async_save(self._data)
+        self._persisted_rev = max(self._persisted_rev, snap_rev)
 
     async def async_flush(self, *, delay: bool = True) -> None:
         async with self._lock:
@@ -93,20 +145,22 @@ class IrCodeStore:
 
     async def async_delete(self, did: str, device: str, commands: Iterable[str]) -> int:
         await self.async_load()
-        removed = 0
         async with self._lock:
             dev_map = (self._data.get(did) or {}).get(device)
             if not dev_map:
                 return 0
-            for cmd in commands:
-                if cmd in dev_map:
-                    del dev_map[cmd]
-                    removed += 1
-            if not dev_map and did in self._data and device in self._data[did]:
-                del self._data[did][device]
-            if removed:
-                await self._store.async_save(self._data)
-        return removed
+            to_remove = [cmd for cmd in dict.fromkeys(commands) if cmd in dev_map]
+            if not to_remove:
+                return 0
+            staged = copy.deepcopy(self._data)
+            staged_dev = staged[did][device]
+            for cmd in to_remove:
+                staged_dev.pop(cmd, None)
+            if not staged_dev:
+                staged[did].pop(device, None)
+            await self._store.async_save(staged)
+            self._data = staged
+        return len(to_remove)
 
 
 def _get_ir_store(hass: Any) -> IrCodeStore:
@@ -151,7 +205,7 @@ class UniHomeRemote(UniHomeEntity, RemoteEntity):
 
     __slots__ = ("_poll_interval", "_store")
     _attr_supported_features = RemoteEntityFeature.LEARN_COMMAND | RemoteEntityFeature.DELETE_COMMAND
-    _unrecorded_attributes = frozenset({"stored_devices", "stored_commands"})
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({"stored_devices", "stored_commands"})
 
     def __init__(self, rt: Any, info: Any, desc: Any, use_device_name: bool = False) -> None:
         super().__init__(rt, info, desc, use_device_name)
@@ -274,11 +328,12 @@ class UniHomeRemote(UniHomeEntity, RemoteEntity):
                 if await self._store.async_put(self.did, device, name, code, freq, save=False):
                     dirty = True
         finally:
-            if dirty:
+            if dirty or self._store.has_unpersisted:
                 await self._store.async_flush(delay=len(cmds) > 1)
                 self.async_write_ha_state()
 
-    async def async_delete_command(self, command: Iterable[str], **kwargs: Any) -> None:
+    async def async_delete_command(self, **kwargs: Any) -> None:
+        command = kwargs.get("command")
         cmds = [command] if isinstance(command, str) else list(command or ())
         device = str(kwargs.get("device") or _DEFAULT_DEVICE).strip() or _DEFAULT_DEVICE
         removed = await self._store.async_delete(self.did, device, [str(c).strip() for c in cmds if str(c).strip()])

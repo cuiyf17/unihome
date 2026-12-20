@@ -16,6 +16,8 @@ from typing import Any
 
 from unihome.core import bus as B
 from unihome.core.bus import EventBus
+from unihome.core.device_classify import NON_MIOT_DID_PREFIXES, is_sleepy_wifi_device_info
+from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
     DeviceInfo,
@@ -26,8 +28,20 @@ from unihome.core.types import (
     is_write_ok,
 )
 from unihome.net.backoff import Backoff, capped_doubling, extended_delay, stable_after
-from unihome.net.engine import cancel_tasks, chunked, finish_cleanup, record_connected, tcp_probe
-from unihome.transports._common import is_strict_int, normalize_excluded
+from unihome.net.engine import (
+    cancel_tasks,
+    chunked,
+    finish_cleanup,
+    record_connected,
+    spawn_bg_task,
+    tcp_probe,
+)
+from unihome.transports._common import (
+    is_presence_model,
+    is_strict_int,
+    normalize_excluded,
+    should_emit_prop,
+)
 from unihome.transports.base import AmbiguousTransportError, NotSupported, Transport, TransportError
 
 from . import mdns, protocol as P
@@ -57,16 +71,16 @@ from .ssh_bridge import (
 )
 
 _LOG = logging.getLogger(__name__)
+_PROP_DIFF_CACHE_CLS = get_native_core().PropDiffCache
 
 CODE_TIMEOUT = -704001   # request timed out (local code, not from the hub)
 CODE_NO_RESULT = -704002  # hub reply did not mention this property
 
 _SUB_CHUNK = 32
+_CONFIRMED_ONLINE_TTL_S = 1800.0
 _REFRESH_RETRY_MIN = 0.5   # s, first retry of a failed devListChange re-read
 _REFRESH_RETRY_MAX = 30.0
-_NON_MIOT_PREFIXES = (
-    "haier:", "gree:", "midea:", "daikin:", "tuya:", "aqara:", "aux:", "zhonghong:", "esphome:", "sgcc:"
-)
+_NON_MIOT_PREFIXES = NON_MIOT_DID_PREFIXES
 _NON_MIOT_PROTOCOLS = frozenset(p.rstrip(":") for p in _NON_MIOT_PREFIXES)
 _ORIG_BUILD_SSL = build_ssl_context_with_pin
 
@@ -88,6 +102,8 @@ def _build_ssl_context_and_pins(bundle: Any) -> tuple[_ssl.SSLContext, frozenset
             pins = frozenset(hashlib.sha256(der).hexdigest() for der in leaf_ders)
         else:
             pins = frozenset(cert_der_sha256_all(bundle.ca_pem)) or None
+            if not pins:
+                raise ValueError("no PEM certificate found")
     load_cert_chain_pem(ctx, bundle.cert_pem, bundle.key_pem, prefix="unihome-mips-")
     return ctx, pins
 
@@ -222,7 +238,11 @@ class CentralMipsTransport(Transport):
         self._rtt_spike_pending: bool = False
         self._deferred_devices: tuple[dict[str, DeviceInfo], dict[str, DeviceInfo]] | None = None
         self._devices: dict[str, DeviceInfo] = {}
+        self._confirmed_online_dids: dict[str, float] = {}
         self._subscribed: set[str] = set()
+        self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
+        self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
+        self._unsub_prop: Callable[[], None] | None = self.bus.subscribe(B.PROP, self._on_bus_prop)
         self._excluded: set[str] = set()
         self._devlist_known = False
         self._refresh_task: asyncio.Task | None = None
@@ -319,6 +339,8 @@ class CentralMipsTransport(Transport):
     async def start(self) -> None:
         """Make one connection attempt, then keep the link up in the background."""
         self._stopping = False
+        if self._unsub_prop is None:
+            self._unsub_prop = self.bus.subscribe(B.PROP, self._on_bus_prop)
         if not self.config.enabled:
             self.state = "disabled"
             return
@@ -331,6 +353,9 @@ class CentralMipsTransport(Transport):
 
     async def _stop(self) -> None:
         self._stopping = True
+        if self._unsub_prop is not None:
+            self._unsub_prop()
+            self._unsub_prop = None
         bg = list(self._bg_tasks)
         self._bg_tasks.clear()
         await cancel_tasks((self._supervisor, self._refresh_task, self._drop_task, *bg), exclude_current=False)
@@ -373,6 +398,14 @@ class CentralMipsTransport(Transport):
             if waiter is not None:
                 if await waiter(wait, since=self._cert_gen):
                     self._no_hub_backoff.reset()
+            elif wait_cert:
+                delay = wait if wait is not None else self._rmax
+                try:
+                    await asyncio.wait_for(self._cert_poke.wait(), timeout=delay)
+                    self._cert_poke.clear()
+                    self._no_hub_backoff.reset()
+                except TimeoutError:
+                    pass
             else:
                 await asyncio.sleep(wait if wait is not None else self._rmax)
             if not await self._do_connect("reconnect failed"):
@@ -477,9 +510,16 @@ class CentralMipsTransport(Transport):
         try:
             res = report()
             if inspect.isawaitable(res):
-                t = asyncio.get_running_loop().create_task(res)
-                self._bg_tasks.add(t)
-                t.add_done_callback(self._bg_tasks.discard)
+                async def _run_auth_hook(aw: Any = res) -> None:
+                    await aw
+
+                spawn_bg_task(
+                    self._bg_tasks,
+                    _run_auth_hook(),
+                    name="central-mips-auth-failure",
+                    log=_LOG,
+                    label="central_mips cert provider auth-failure hook",
+                )
         except Exception:
             _LOG.exception("central_mips: cert provider auth-failure hook failed")
 
@@ -683,6 +723,9 @@ class CentralMipsTransport(Transport):
         first_exc: MqttError | None = None
         last_exc: MqttError | None = None
         connected_port = port
+        use_native_pinned_mtls = bool(
+            use_tls and bundle is not None and ctx is not None and expected_pin
+        )
         for cand_port in ports:
             cand_client = MqttClient(
                 self.client_id, keepalive=self.keepalive,
@@ -693,8 +736,14 @@ class CentralMipsTransport(Transport):
             )
             try:
                 await cand_client.connect(
-                    host, cand_port, ssl_ctx=ctx, timeout=self.connect_timeout,
+                    host,
+                    cand_port,
+                    ssl_ctx=ctx,
+                    timeout=self.connect_timeout,
                     expected_peer_sha256=expected_pin,
+                    native_tls="pinned_mtls" if use_native_pinned_mtls else None,
+                    native_cert_pem=bundle.cert_pem if (use_native_pinned_mtls and bundle is not None) else None,
+                    native_key_pem=bundle.key_pem if (use_native_pinned_mtls and bundle is not None) else None,
                 )
                 client = cand_client
                 connected_port = cand_port
@@ -819,6 +868,7 @@ class CentralMipsTransport(Transport):
             self.state = "idle"
             raise TransportError(f"session setup failed: {exc}") from exc
         self.state = "connected"
+        self._sync_native_prop_diff()
         record_connected(self.health, state="connected")
         self._ever_connected = True
         self._last_good_endpoint = (host, port)
@@ -853,6 +903,13 @@ class CentralMipsTransport(Transport):
                 fut.set_exception(AmbiguousTransportError(f"central_mips: {reason}"))
         self._pending.clear()
         self._subscribed.clear()
+        self._pushed_keys.clear()
+        self._prop_diff.clear()
+        self._confirmed_online_dids.clear()
+        sess = getattr(client, "_s", None)
+        clear_fn: Any = getattr(sess, "clear_prop_diff", None)
+        if callable(clear_fn):
+            clear_fn()
         self._deferred_devices = None
         self._last_op_rtt_ms.clear()
         self._rtt_spike_pending = False
@@ -995,7 +1052,7 @@ class CentralMipsTransport(Transport):
             extra.setdefault("pushAvailable", True)
             out[did] = replace(
                 d,
-                online=True if d.online is None else d.online,
+                online=d.online,
                 extra=extra,
             )
         return out
@@ -1008,9 +1065,13 @@ class CentralMipsTransport(Transport):
             with contextlib.suppress(TransportError, MqttError, TimeoutError, OSError):
                 await self.list_devices()
 
-        task = asyncio.get_running_loop().create_task(_retry(), name="central-mips-devlist-retry")
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        spawn_bg_task(
+            self._bg_tasks,
+            _retry(),
+            name="central-mips-devlist-retry",
+            log=_LOG,
+            label="central_mips devlist retry",
+        )
 
     async def list_devices(self) -> list[DeviceInfo]:
         quiet_idle_probe = self._initial_setup and not self._ever_connected and not self._ssh_enabled()
@@ -1081,31 +1142,101 @@ class CentralMipsTransport(Transport):
         await self._sync_subscriptions()
         self._publish_devices(old, merged)
 
+    def _sync_native_prop_diff(self) -> None:
+        sess = getattr(self._mqtt, "_s", None)
+        setter = getattr(sess, "set_prop_diff", None)
+        if not callable(setter):
+            return
+        eligible = [
+            did
+            for did, d in self._devices.items()
+            if did not in self._excluded
+            and getattr(d, "model", None)
+            and not is_presence_model(getattr(d, "model", None))
+        ]
+        mode = "off" if _LOG.isEnabledFor(logging.DEBUG) else "central_mips"
+        setter(
+            mode,
+            client_id=self.client_id,
+            local_bus=self._local_bus,
+            eligible_dids=eligible,
+            excluded_dids=self._excluded,
+        )
+
+    def _invalidate_native_prop(self, did: str, siid: int, piid: int) -> None:
+        sess = getattr(self._mqtt, "_s", None)
+        inv = getattr(sess, "invalidate_prop", None)
+        if callable(inv):
+            inv(did, siid, piid)
+
     def _apply_devices(self, new: dict[str, DeviceInfo], *, publish: bool = True) -> None:
         old = self._devices
         self._devices = new
         self._devlist_known = True
         for did in old.keys() - self._devices.keys():
             self._last_op_rtt_ms.pop(did, None)
+            self._pushed_keys.pop(did, None)
+            self._confirmed_online_dids.pop(did, None)
             lock = self._did_locks.get(did)
             if lock is not None and not lock.locked():
                 self._did_locks.pop(did, None)
+        self._sync_native_prop_diff()
         if publish:
             self._publish_devices(old, new)
+
+    def is_device_confirmed_online(self, did: str) -> bool:
+        """Return True once *did* has live push/read/write/action confirmation within TTL."""
+        ts = self._confirmed_online_dids.get(did)
+        return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
+
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return False when link is down or *did* is unmanaged/sleepy-Wi-Fi on this hub."""
+        if not self.connected:
+            return False
+        dev = self._devices.get(did)
+        if dev is None:
+            return True
+        if not _flag_enabled(dev.extra.get("specV2Access")) and not _flag_enabled(dev.extra.get("pushAvailable")):
+            return False
+        if is_sleepy_wifi_device_info(dev):
+            return False
+        return True
+
+    def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
+        if not did:
+            return False
+        now = time.monotonic()
+        was_confirmed = self.is_device_confirmed_online(did)
+        if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
+            self._confirmed_online_dids.clear()
+        self._confirmed_online_dids[did] = now
+        if was_confirmed:
+            return False
+        if emit and did not in self._excluded:
+            dev = self._devices.get(did)
+            if dev is not None and dev.online is not False:
+                self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, True, self.kind, origin=self))
+        return True
 
     def _publish_devices(self, old: dict[str, DeviceInfo], new: dict[str, DeviceInfo]) -> None:
         devs = list(new.values())
         for d in devs:
             prev = old.get(d.did)
+            if d.online is False:
+                self._confirmed_online_dids.pop(d.did, None)
+            elif prev is not None and prev.online is False and d.online is True:
+                self._mark_confirmed_online(d.did, emit=False)
             if d.online is not None and (prev is None or prev.online != d.online):
                 self.bus.publish(B.AVAILABILITY, B.AvailEvent(d.did, d.online, self.kind, origin=self))
         for did in old.keys() - new.keys():
+            self._confirmed_online_dids.pop(did, None)
             self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, False, self.kind, origin=self))
         self.bus.publish(B.DEVICES, B.DevicesEvent(self.kind, list(devs), origin=self))
 
     async def set_excluded(self, excluded: Iterable[str]) -> None:
         """Stop MQTT subscriptions for excluded DIDs and re-subscribe newly included ones."""
         self._excluded = normalize_excluded(excluded)
+        self._sync_native_prop_diff()
         if self._mqtt is not None and self.connected:
             try:
                 await self._sync_subscriptions()
@@ -1164,6 +1295,31 @@ class CentralMipsTransport(Transport):
             return False
         dev = self._devices.get(did)
         return dev is not None and dev.online is not False
+
+    def is_local_mips_push(self, did: str) -> bool:
+        """True when *did* is actively covered by local MIPS push on this central hub."""
+        return self.has_push(did)
+
+    def has_pushed_key(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        max_age_s: float | None = None,
+    ) -> bool:
+        """Return True if a live MIPS property push for ``(did, siid, piid)`` was observed."""
+        if not self.has_push(did):
+            return False
+        kmap = self._pushed_keys.get(did)
+        if not kmap:
+            return False
+        ts = kmap.get((siid, piid))
+        if ts is None:
+            return False
+        if max_age_s is not None and (time.monotonic() - ts) > float(max_age_s):
+            return False
+        return True
 
     def can_reach(self, did: str) -> bool:
         if not self.connected or did in self._excluded:
@@ -1239,7 +1395,10 @@ class CentralMipsTransport(Transport):
             if countable_errs:
                 first_msg = str(countable_errs[0])
                 self._record_error(f"{P.M_GET} timeout" if "timed out" in first_msg else first_msg)
-            raise TransportError(f"get_props failed: {results[0]}")
+            first_err = results[0]
+            if isinstance(first_err, BaseException):
+                raise TransportError(f"get_props failed: {first_err}") from first_err
+            raise TransportError(f"get_props failed: {first_err}")
         out = [
             r if isinstance(r, PropValue)
             else PropValue(key=k, value=None, code=CODE_TIMEOUT, source=self.kind)
@@ -1248,7 +1407,13 @@ class CentralMipsTransport(Transport):
         if out and all(o.code in (-4003, -4004) for o in out):
             raise NotSupported("central_mips: property not supported on hub")
         if out and all(o.code in (CODE_TIMEOUT, P.CODE_HUB_TIMEOUT, -704042011, -704083036) for o in out):
+            if countable_errs:
+                raise TransportError("get_props failed: hub could not reach device") from countable_errs[0]
             raise TransportError("get_props failed: hub could not reach device")
+        for pv in out:
+            if pv.code == 0:
+                self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+                self._invalidate_native_prop(pv.key.did, pv.key.siid, pv.key.piid)
         return out
 
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
@@ -1257,6 +1422,8 @@ class CentralMipsTransport(Transport):
             return []
         for v in values:
             self._check(v.key.did)
+            self._prop_diff.invalidate_key(v.key.did, v.key.siid, v.key.piid)
+            self._invalidate_native_prop(v.key.did, v.key.siid, v.key.piid)
 
         rtt_by_did: dict[str, list[float]] = {}
         batch_rids: set[int] = set()
@@ -1293,7 +1460,31 @@ class CentralMipsTransport(Transport):
         if out and all(o.code in (-4003, -4004) for o in out):
             raise NotSupported("central_mips: device not bound to hub")
         if out and all(o.code in (CODE_TIMEOUT, P.CODE_HUB_TIMEOUT, -704042011, -704083036) for o in out):
-            raise TransportError("set_props failed: hub could not reach device")
+            all_offline_codes = all(o.code in (-704042011, -704083036) for o in out)
+            for did in {o.key.did for o in out}:
+                self._confirmed_online_dids.pop(did, None)
+                if all_offline_codes:
+                    dev = self._devices.get(did)
+                    if dev is not None:
+                        dev.online = False
+                    if did not in self._excluded:
+                        self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, False, self.kind, origin=self))
+            if errs:
+                ambig = next((e for e in errs if isinstance(e, AmbiguousTransportError)), None)
+                cause = ambig or errs[0]
+                msg = str(cause)
+                is_to = "timeout" in msg.lower() or "timed out" in msg.lower()
+                if ambig is not None:
+                    raise AmbiguousTransportError(
+                        f"set_props {'timed out' if is_to else 'failed'}: {msg}"
+                    ) from cause
+                if is_to:
+                    raise TransportError(f"set_props timed out: {msg}") from cause
+                raise TransportError(f"set_props failed: {msg}") from cause
+            raise TransportError("set_props timed out: hub could not reach device")
+        for pv in out:
+            if pv.code in (0, 1):
+                self._mark_confirmed_online(pv.key.did)
         return out
 
     async def call_action(self, call: ActionCall) -> dict:
@@ -1304,7 +1495,10 @@ class CentralMipsTransport(Transport):
                              self._next_rpc_id(), local_bus=self._local_bus),
         )
         if isinstance(res, dict) and isinstance(res.get("result"), dict) and "code" in res["result"]:
-            return dict(res["result"])
+            body = dict(res["result"])
+            if body.get("code") == 0:
+                self._mark_confirmed_online(call.did)
+            return body
         if isinstance(res, dict) and isinstance(res.get("error"), dict):
             err = dict(res["error"])
             err.setdefault("code", CODE_NO_RESULT)
@@ -1327,6 +1521,11 @@ class CentralMipsTransport(Transport):
                     body = res[k]
                     return dict(body) if isinstance(body, dict) else {"code": 0, "result": body}
         return {"code": CODE_NO_RESULT, "message": "invalid result"}
+
+    def _on_bus_prop(self, pv: Any) -> None:
+        if isinstance(pv, PropValue) and pv.code == 0 and pv.source is not self.kind:
+            self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+            self._invalidate_native_prop(pv.key.did, pv.key.siid, pv.key.piid)
 
     # ------------------------------------------------------------------ push
     def _on_message(self, topic: str, payload: bytes) -> None:
@@ -1352,13 +1551,31 @@ class CentralMipsTransport(Transport):
                 raw_code = n.body.get("code")
                 if is_strict_int(raw_code) and raw_code != 0:
                     continue
+                kmap = self._pushed_keys.setdefault(n.did, {})
+                if len(kmap) >= 128 and (n.siid, n.iid) not in kmap:
+                    kmap.pop(next(iter(kmap)), None)
+                kmap[(n.siid, n.iid)] = time.monotonic()
+                val = n.body["value"]
+                dev = self._devices.get(n.did)
+                if not should_emit_prop(
+                    self._prop_diff,
+                    n.did,
+                    n.siid,
+                    n.iid,
+                    val,
+                    model=dev.model if dev is not None else None,
+                    allow_none=True,
+                ):
+                    continue
                 self.bus.publish(B.PROP, PropValue(key=PropKey(n.did, n.siid, n.iid),
-                                                   value=n.body["value"], source=self.kind))
+                                                   value=val, source=self.kind))
+                self._mark_confirmed_online(n.did)
             else:
                 args = n.body.get("arguments", [])
                 self.bus.publish(B.EVENT, Event(did=n.did, siid=n.siid, eiid=n.iid,
                                                 args=args if isinstance(args, list) else [],
                                                 source=self.kind))
+                self._mark_confirmed_online(n.did)
 
     def _schedule_refresh(self, dids: list[str]) -> None:
         self._changed.update(dids)
@@ -1388,7 +1605,19 @@ class CentralMipsTransport(Transport):
                         _LOG.debug("central_mips device list refresh failed (%d): %s", fails, exc)
                     await asyncio.sleep(capped_doubling(_REFRESH_RETRY_MIN, _REFRESH_RETRY_MAX, fails - 1))
 
-        self._refresh_task = asyncio.get_running_loop().create_task(run())
+        rtask = asyncio.get_running_loop().create_task(run(), name="central-mips-devlist-refresh")
+        self._refresh_task = rtask
+
+        def _on_refresh_done(t: asyncio.Task[None]) -> None:
+            if self._refresh_task is t:
+                self._refresh_task = None
+            if not t.cancelled():
+                with contextlib.suppress(BaseException):
+                    exc = t.exception()
+                    if exc is not None:
+                        _LOG.debug("central_mips device list refresh task failed: %s", exc)
+
+        rtask.add_done_callback(_on_refresh_done)
 
 
 _FALLBACK_ID: str | None = None

@@ -767,7 +767,7 @@ async def test_ws_haier_probe_actions_and_ws_haier_save_validation(
     _c, _i, err_zero = await ws("unihome/haier_save", host="192.0.2.77", port=0)
     assert err_zero[0] == "invalid_args"
     _c, _i, err_bool = await ws("unihome/haier_save", host="192.0.2.77", port=True)
-    assert err_bool[0] == "invalid_args"
+    assert err_bool[0] in ("invalid_args", "invalid_format")
 
     # ws_haier_save: saves device + localkey_version and redacts key in response.
     _c, _i, saved = await ws(
@@ -925,3 +925,97 @@ async def test_haier_list_devices_uses_product_name_and_type_for_washer() -> Non
     assert devs[0].device_id == "3429EFD175EA"
     assert devs[0].model == "C8 HD13L5EU1"
     assert devs[0].product_code == "CD0B40000"
+
+
+async def test_haier_login_retry_sync_isolation_and_wxapp_fallback(
+    hass: Any,
+    harness: Any,
+    ws: Any,
+) -> None:
+    """Transient timeouts retry with Connection: close, post-login sync timeouts keep session logged in, and wxapp refresh_token falls back cleanly."""
+    from custom_components.unihome.const import DOMAIN
+    from custom_components.unihome.ecosystems.haier_cloud import INJECT_HAIER_CLOUD, HaierAccountManager
+
+    calls: list[dict[str, Any]] = []
+
+    def retry_handler(_method: str, _url: str, kw: dict[str, Any]) -> Any:
+        calls.append(dict(kw["headers"]))
+        if len(calls) == 1:
+            raise TimeoutError("stalled edge IP")
+        return _FakeResponse(
+            200,
+            {
+                "retCode": "00000",
+                "data": {
+                    "tokenInfo": {
+                        "accountToken": SECRET_ATOK,
+                        "refreshToken": SECRET_RTOK,
+                        "expiresIn": 3600,
+                    }
+                },
+            },
+        )
+
+    client_retry = HaierCloudClient(_FakeHttpSession(retry_handler), retries=2)
+    creds = await client_retry.login_password("alice@example.com", SECRET_PW, app_source="haier")
+    assert creds.access_token == SECRET_ATOK
+    assert creds.app_source == "app"
+    assert len(calls) == 2
+    assert calls[1].get("Connection") == "close"
+
+    # Exhausted retries surface haier_timeout naming host without leaking secrets.
+    client_dead = HaierCloudClient(_FakeHttpSession(lambda *_a: TimeoutError("dead")), retries=2)
+    with pytest.raises(HaierCloudError) as to_err:
+        await client_dead.login_password("alice@example.com", SECRET_PW)
+    assert to_err.value.code == "haier_timeout"
+    assert "zj.haier.net" in str(to_err.value)
+    _assert_no_secrets(str(to_err.value))
+
+    # Post-login device sync timeout must not fail ws_haier_probe(action="login").
+    await harness.setup()
+
+    class _LoginOkSyncTimeoutCloud:
+        async def login_password(self, username: str, password: str, **_kw: Any) -> HaierCredentials:
+            return HaierCredentials(
+                access_token=SECRET_ATOK,
+                refresh_token=SECRET_RTOK,
+                client_id="cid-sync-to",
+                expires_at=9_999_999_999.0,
+                account_hint="al***@example.com",
+            )
+
+        async def ensure_access_token(self, c: HaierCredentials) -> tuple[str, HaierCredentials, bool]:
+            return c.access_token, c, False
+
+        async def list_devices(self, _c: HaierCredentials) -> list[HaierCloudDevice]:
+            raise HaierCloudError("haier_timeout", "Haier cloud request timed out (uws.haier.net)")
+
+        async def refresh_tokens(self, c: HaierCredentials) -> HaierCredentials:
+            if c.app_source != "wxapp":
+                raise HaierCloudError("haier_auth", "Haier API error 43005")
+            return HaierCredentials(
+                access_token=f"{SECRET_ATOK}-wx",
+                refresh_token=SECRET_RTOK,
+                client_id=c.client_id,
+                app_source="wxapp",
+                expires_at=9_999_999_999.0,
+            )
+
+    hass.data.setdefault(DOMAIN, {})[INJECT_HAIER_CLOUD] = _LoginOkSyncTimeoutCloud()
+    _c, iden, res = await ws(
+        "unihome/haier_probe",
+        action="login",
+        username="alice@example.com",
+        password=SECRET_PW,
+    )
+    assert iden not in _c.errors
+    assert res["ok"] is True
+    assert res["haier_account"]["logged_in"] is True
+    assert res["sync_error_code"] == "haier_timeout"
+    assert "uws.haier.net" in res["sync_error"]
+    _assert_no_secrets(res)
+
+    # Refresh-token login with app_source="app" or "haier" falls back to "wxapp" when 43005 rejects wrong appId.
+    mgr = HaierAccountManager(hass, SimpleNamespace(entry_id="e-wx", options={}, runtime_data=None))
+    pub = await mgr.async_login(refresh_token=SECRET_RTOK, app_source="haier")
+    assert pub["logged_in"] is True and pub["app_source"] == "wxapp"

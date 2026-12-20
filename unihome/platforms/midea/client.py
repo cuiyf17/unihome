@@ -279,7 +279,7 @@ class MideaLanClient:
                     responses.append(self._decode_wire_packet(extra))
                 self._maybe_shrink_rx()
                 return responses
-            except (TimeoutError, ConnectionError, OSError, S.MideaProtocolError):
+            except BaseException:
                 await self.close()
                 raise
 

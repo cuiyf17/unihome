@@ -46,7 +46,11 @@ DEFAULT_BSH_FEATURES: dict[int, dict[str, Any]] = {
     542: {"name": "BSH.Common.Option.ProgramProgress", "kind": "option", "access": "read"},
     544: {"name": "BSH.Common.Option.RemainingProgramTime", "kind": "option", "access": "read"},
     552: {"name": "BSH.Common.Status.OperationState", "kind": "status", "access": "read", "values": {"0": "Inactive", "1": "Ready", "2": "DelayedStart", "3": "Run", "4": "Pause", "5": "ActionRequired", "6": "Finished", "7": "Error", "8": "Aborting"}},
+    558: {"name": "BSH.Common.Option.StartInRelative", "kind": "option", "access": "readwrite"},
     4096: {"name": "Dishcare.Dishwasher.Status.ProgramPhase", "kind": "status", "access": "read", "values": {"0": "None", "1": "PreRinse", "2": "MainWash", "3": "FinalRinse", "4": "Drying"}},
+    5121: {"name": "Dishcare.Dishwasher.Option.IntensivZone", "kind": "option", "access": "readwrite"},
+    5123: {"name": "Dishcare.Dishwasher.Option.HygienePlus", "kind": "option", "access": "readwrite"},
+    5126: {"name": "Dishcare.Dishwasher.Option.ExtraDry", "kind": "option", "access": "readwrite"},
     5136: {"name": "Dishcare.Dishwasher.Option.SilenceOnDemand", "kind": "option", "access": "readwrite"},
     8193: {"name": "Dishcare.Dishwasher.Program.Auto1", "kind": "program"},
     8194: {"name": "Dishcare.Dishwasher.Program.Intensiv70", "kind": "program"},
@@ -131,7 +135,13 @@ class HCMessage:
 
 def parse_hc_message(raw: str | Mapping[str, Any]) -> HCMessage:
     """Parse a JSON text message into :class:`HCMessage`."""
-    obj = json.loads(raw) if isinstance(raw, str) else raw
+    if isinstance(raw, str):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise HomeConnectProtocolError(f"invalid HC message JSON: {exc}") from exc
+    else:
+        obj = raw
     if not isinstance(obj, Mapping):
         raise HomeConnectProtocolError("message payload must be a JSON object")
     try:
@@ -140,7 +150,8 @@ def parse_hc_message(raw: str | Mapping[str, Any]) -> HCMessage:
         resource = str(obj["resource"])
         version = int(obj.get("version") or 1)
         action = str(obj["action"])
-    except (KeyError, TypeError, ValueError) as exc:
+        code = int(obj["code"]) if obj.get("code") is not None else None
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise HomeConnectProtocolError(f"invalid HC message header: {exc}") from exc
     return HCMessage(
         sid=sid,
@@ -149,7 +160,7 @@ def parse_hc_message(raw: str | Mapping[str, Any]) -> HCMessage:
         version=version,
         action=action,
         data=obj.get("data"),
-        code=int(obj["code"]) if obj.get("code") is not None else None,
+        code=code,
     )
 
 
@@ -234,7 +245,10 @@ class HCAesCipher:
         pad_len = plain[-1]
         if pad_len < 2 or pad_len > len(plain):
             raise HomeConnectProtocolError("invalid AES-CBC frame padding")
-        return plain[:-pad_len].decode("utf-8")
+        try:
+            return plain[:-pad_len].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HomeConnectProtocolError(f"invalid UTF-8 in AES-CBC frame: {exc}") from exc
 
 
 # ------------------------------------------------------------------ XML / profile parsing
@@ -518,10 +532,11 @@ def parse_profile_upload(raw_bytes: bytes, filename: str = "") -> list[dict[str,
         raise HomeConnectProtocolError("file must be a valid .zip or .json profile") from exc
 
     out_recs: list[dict[str, Any]] = []
+    single_dev = len(json_profiles) == 1
     for hid, pobj in json_profiles.items():
         feats: dict[str, Any] = {}
-        fxml = feature_xmls.get(hid) or next(iter(feature_xmls.values()), "")
-        dxml = desc_xmls.get(hid) or next(iter(desc_xmls.values()), "")
+        fxml = feature_xmls.get(hid) or (next(iter(feature_xmls.values())) if single_dev and len(feature_xmls) == 1 else "")
+        dxml = desc_xmls.get(hid) or (next(iter(desc_xmls.values())) if single_dev and len(desc_xmls) == 1 else "")
         if fxml and dxml:
             parsed = parse_feature_and_description_xml(fxml, dxml)
             feats = parsed["features"]

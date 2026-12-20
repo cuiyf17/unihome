@@ -4,7 +4,7 @@ from __future__ import annotations
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from unihome.core.customizes.store import Customizes, _specificity, load_customizes
+from unihome.core.customizes.store import Customizes, _merge_opts, _specificity, load_customizes
 
 
 def _scan(model, table):
@@ -12,6 +12,13 @@ def _scan(model, table):
     hits = [(s, v) for p, v in table.items() if (s := _specificity(p, model)) is not None]
     hits.sort(key=lambda t: t[0])
     return [v for _, v in hits]
+
+
+def _scan_model_options(model, table):
+    out = {}
+    for opts in _scan(model, table):
+        _merge_opts(out, opts)
+    return out
 
 
 _part = st.sampled_from(["a", "b", "ab", "x.y", "*", "?", "[ab]", ".", "1", "lumi", "*.v1"])
@@ -35,7 +42,7 @@ def test_shipped_data_every_model_matches_the_scan():
     for m in names:
         assert cz._ordered(m, cz.models) == _scan(m, cz.models)
         assert cz._ordered(m, cz.entities) == _scan(m, cz.entities)
-        assert cz.model_options(m) == cz.model_options(m)
+        assert cz.model_options(m) == _scan_model_options(m, cz.models)
 
 
 def test_exact_key_with_glob_characters_counts_once():

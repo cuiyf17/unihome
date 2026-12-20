@@ -13,6 +13,7 @@ from unihome.platforms.esphome import (
 )
 
 from .._util import (
+    attached_sub,
     device_config_entry_ids,
     iter_device_entries,
     name_variants as _name_variants,
@@ -308,6 +309,11 @@ def _mesh_pool_status(hass: Any, *, runtime: Any = None) -> dict[str, Any]:
         "proxies": [],
         "active_proxy": "",
         "router_ble_proxies": [],
+        "keys_ready": False,
+        "mesh_device_count": 0,
+        "channel": "passive",
+        "candidate_count": 0,
+        "nearby_1828_count": 0,
     }
     rts: list[Any] = []
     if runtime is not None:
@@ -332,9 +338,9 @@ def _mesh_pool_status(hass: Any, *, runtime: Any = None) -> dict[str, Any]:
                 pass
         opt_fn = getattr(rt, "option", None)
         cand_fn = getattr(rt, "ble_discovered_candidates", None)
-        healer = getattr(rt, "mesh_self_healer", None)
+        healer = attached_sub(rt, "_mesh_self_healer", "mesh_self_healer")
         hist_fn = getattr(healer, "history_list", None) if healer is not None else None
-        rble = getattr(rt, "router_ble", None)
+        rble = attached_sub(rt, "_router_ble", "router_ble")
         rble_rows = list(rble.snapshot() or ()) if rble is not None and callable(getattr(rble, "snapshot", None)) else []
         disc_extra: dict[str, Any] = {
             "auto_discover_join": bool(opt_fn("ble_auto_discover_join", True)) if callable(opt_fn) else True,
@@ -445,6 +451,7 @@ def build_ecosystems_payload(
     versions: dict[str, Any] | None = None,
     built_platforms: Iterable[Mapping[str, Any]] | None = None,
     haier_account: dict[str, Any] | None = None,
+    panasonic_account: dict[str, Any] | None = None,
     matter_bridge: dict[str, Any] | None = None,
     runtime: Any = None,
 ) -> dict[str, Any]:
@@ -627,6 +634,7 @@ def build_ecosystems_payload(
         "haier_lan": haier_lan,
         "lan_brands": lan_brands,
         "haier_account": dict(haier_account or {"logged_in": False}),
+        "panasonic_account": dict(panasonic_account or {"logged_in": False}),
         "matter_bridge": dict(matter_bridge or {"enabled": False}),
         "bridges_summary": _safe_bridges_summary(hass, matter_bridge=matter_bridge),
         "mesh_pool": _mesh_pool_status(hass, runtime=runtime),

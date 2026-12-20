@@ -1,5 +1,5 @@
 // Lazy-loaded State Grid (95598), CSG, and Energy integration view.
-import { busyCall, ensureStyle, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, swRow } from "./view-utils.js";
+import { busyCall, esc as _esc, fmtTs, hasValState, isZhLang, lazyDraft, loadingMarkup, openMoreInfo, opt, pickLocale, safeImgSrc, swRow, useCss } from "./view-utils.js";
 
 const L = {
   zh: {
@@ -9,8 +9,13 @@ const L = {
     prov_sgcc: "国家电网 (95598)",
     prov_csg: "南方电网 (粤桂云贵琼)",
     enabled: "启用定时同步",
-    account: "95598 账号/手机号",
-    password: "密码（留空保留已存）",
+    account: "95598 手机号/账号",
+    password: "密码（网页通道备用，留空保留已存）",
+    sgcc_code: "短信验证码（推荐 App 通道，免 RK1003 滑块）",
+    sgcc_app_saved: "App 短信已登录",
+    sgcc_sess: "浏览器会话导入（遇到 RK1003 验证码时选填，留空保留已存）",
+    sess_saved: "会话已导入",
+    sgcc_sess_ph: '{"token":"...","keyCode":"..."}',
     csg_phone: "南网注册手机号",
     csg_code: "短信验证码",
     csg_send: "发送验证码",
@@ -31,6 +36,8 @@ const L = {
     t_ev: "福建充电桩·峰谷",
     t_gd_s: "广东居民·夏季(5-10月)",
     t_gd_w: "广东居民·非夏季(11-4月)",
+    t_sz_s: "深圳居民·夏季(5-10月)",
+    t_sz_w: "深圳居民·非夏季(11-4月)",
     t_zj: "浙江居民·峰谷阶梯(年)",
     t_js: "江苏居民·峰谷阶梯(年)",
     t_sh: "上海居民·峰谷阶梯(年)",
@@ -53,6 +60,8 @@ const L = {
     projected: "预计整月",
     tier: "当前阶梯",
     last_day: "最近日用电",
+    last_day_cost: "昨日电费",
+    est_badge: "预计",
     budget: "今日登录额度",
     last_sync: "上次同步",
     no_accts: "暂无已同步户号。配置账号密码或完成南网登录后点击「立即同步」，数据将直接写入 HA 能源面板。",
@@ -75,8 +84,13 @@ const L = {
     prov_sgcc: "State Grid (95598)",
     prov_csg: "Southern Grid (CSG)",
     enabled: "Auto sync",
-    account: "95598 Account",
-    password: "Password (blank keeps saved)",
+    account: "95598 Mobile / Account",
+    password: "Password (web fallback; blank keeps saved)",
+    sgcc_code: "SMS OTP Code (App 3.2.5 channel, avoids RK1003 captcha)",
+    sgcc_app_saved: "App SMS logged in",
+    sgcc_sess: "Browser Session Import (optional for RK1003 verification; blank keeps saved)",
+    sess_saved: "Session imported",
+    sgcc_sess_ph: '{"token":"...","keyCode":"..."}',
     csg_phone: "CSG Mobile Phone",
     csg_code: "SMS Code",
     csg_send: "Send SMS",
@@ -97,6 +111,8 @@ const L = {
     t_ev: "Fujian EV Charger TOU",
     t_gd_s: "Guangdong Summer (May-Oct)",
     t_gd_w: "Guangdong Non-Summer (Nov-Apr)",
+    t_sz_s: "Shenzhen Summer (May-Oct)",
+    t_sz_w: "Shenzhen Non-Summer (Nov-Apr)",
     t_zj: "Zhejiang Resident Tier+TOU",
     t_js: "Jiangsu Resident Tier+TOU",
     t_sh: "Shanghai Resident Tier+TOU",
@@ -119,6 +135,8 @@ const L = {
     projected: "Projected",
     tier: "Current tier",
     last_day: "Latest day",
+    last_day_cost: "Yesterday's cost",
+    est_badge: "est.",
     budget: "Daily login budget",
     last_sync: "Last sync",
     no_accts: "No synced utility accounts yet. Configure State Grid or log in to Southern Grid and click Sync now.",
@@ -180,6 +198,8 @@ const TARIFF_ZH = {
   fj_ev_tou: "福建充电桩·峰谷",
   gd_resident_summer: "广东居民·夏季(5-10月)",
   gd_resident_winter: "广东居民·非夏季(11-4月)",
+  sz_resident_summer: "深圳居民·夏季(5-10月)",
+  sz_resident_winter: "深圳居民·非夏季(11-4月)",
   zj_resident_tou: "浙江居民阶梯·峰谷(年)",
   js_resident_tou: "江苏居民阶梯·峰谷(年)",
   sh_resident_tou: "上海居民阶梯·峰谷(年)",
@@ -226,6 +246,7 @@ export function fmtTier(v, isZh) {
 const SGCC_SENSORS = [
   ["balance", /(?:^|_)(?:electricity_)?balance(?:$|_)/, "balance"],
   ["last_day_usage", /(?:^|_)last_day_usage(?:$|_)/, "last_day"],
+  ["last_day_cost", /(?:^|_)last_day_cost(?:$|_)/, "last_day_cost"],
   ["month_usage", /(?:^|_)(?:month|monthly)_usage(?:$|_)/, "month_kwh"],
   ["month_cost", /(?:^|_)(?:month|monthly)_cost(?:$|_)/, "month_cost"],
   ["month_estimate", /(?:^|_)(?:month_estimate|estimated_monthly_bill)(?:$|_)/, "projected"],
@@ -244,31 +265,47 @@ function acctTokens(a) {
 }
 
 const CSG_TARIFFS = [
-  ["", "t_auto"], ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
+  ["", "t_auto"], ["sz_resident_summer", "t_sz_s"], ["sz_resident_winter", "t_sz_w"],
+  ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
   ["fj_resident_tou", "t_res"], ["fj_ev_tou", "t_ev"],
 ];
 const SGCC_TARIFFS = [
   ["", "t_auto"], ["zj_resident_tou", "t_zj"], ["js_resident_tou", "t_js"], ["sh_resident_tou", "t_sh"],
   ["bj_resident_tou", "t_bj"], ["sd_resident_tou", "t_sd"], ["ah_resident_tou", "t_ah"], ["hb_resident_tou", "t_hb"],
   ["hn_resident_tou", "t_hn"], ["sc_resident_tou", "t_sc"], ["he_resident_tou", "t_he"], ["ha_resident_tou", "t_ha"],
-  ["fj_resident_tou", "t_res"], ["fj_ev_tou", "t_ev"], ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
+  ["fj_resident_tou", "t_res"], ["fj_ev_tou", "t_ev"],
+  ["sz_resident_summer", "t_sz_s"], ["sz_resident_winter", "t_sz_w"],
+  ["gd_resident_summer", "t_gd_s"], ["gd_resident_winter", "t_gd_w"],
 ];
 
-const _candCache = new WeakMap();
+let _lastCand = null;
 
-function getSensorCandidates(haStates, isZh) {
+function getSensorCandidates(haStates) {
   if (!haStates || typeof haStates !== "object") return [];
-  const hit = _candCache.get(haStates);
-  if (hit && hit.isZh === isZh) return hit.list;
+  if (_lastCand) {
+    let n = 0;
+    let same = true;
+    for (const k in haStates) {
+      if (!k.startsWith("sensor.")) continue;
+      n += 1;
+      if (_lastCand.map.get(k) !== haStates[k]) {
+        same = false;
+        break;
+      }
+    }
+    if (same && n === _lastCand.map.size) return _lastCand.list;
+  }
+  const map = new Map();
   const list = Object.keys(haStates)
     .filter((k) => k.startsWith("sensor."))
     .sort()
     .map((eid) => {
       const st = haStates[eid];
+      map.set(eid, st);
       const fn = String(st?.attributes?.friendly_name || "");
       return { eid, body: eid.slice(7).toLowerCase(), hay: `${eid} ${fn}`.toLowerCase(), fnLow: fn.toLowerCase(), st };
     });
-  _candCache.set(haStates, { isZh, list });
+  _lastCand = { map, list };
   return list;
 }
 
@@ -302,6 +339,8 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   const enabled = d.enabled !== undefined ? !!d.enabled : !!data.enabled;
   const account = dv("account", "");
   const password = dv("password", "");
+  const sgccCode = dv("sgcc_code", "");
+  const sgccSession = dv("sgcc_session", "");
   const authToken = dv("auth_token", "");
   const csgPhone = dv("csg_phone", "");
   const csgCode = dv("csg_code", "");
@@ -312,6 +351,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   const b = data.daily_budget || {};
   const isBusy = busy && busy.has("sgcc_sync");
   const isAuthBusy = busy && busy.has("csg_auth");
+  const isSgccAuthBusy = busy && busy.has("sgcc_auth");
   const isFresh = !!(data.last_sync_at && (Date.now() / 1000 - Number(data.last_sync_at)) < (parseInt(fresh, 10) || 8) * 3600);
   const acctMasked = data.account_masked || "";
 
@@ -339,6 +379,10 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
         }).join("")}</div>`
         : "";
       const tierTxt = fmtTier(m.tier_name, isZh);
+      const lastDayCostNum = a.last_day_cost != null ? Number(a.last_day_cost) : NaN;
+      const lastDayCostTxt = Number.isFinite(lastDayCostNum)
+        ? ` · ¥${esc(lastDayCostNum.toFixed(2))}${a.last_day_cost_estimated ? ` <span class="pill" style="font-size:10.5px;padding:0 6px">${esc(s.est_badge)}</span>` : ""}`
+        : "";
       const priceEntries = m.prices && typeof m.prices === "object" ? Object.entries(m.prices) : [];
       const priceHtml = priceEntries.length
         ? `<div class="kv-rows"><div class="kv"><span>${esc(s.tou_prices)}</span><span>${esc(tierTxt)}</span></div></div><div class="eng-tou-grid">${priceEntries.map(([k, v]) => `<span class="eng-tou-item"><span>${esc(k)}</span><b class="num">¥${esc(v)}</b></span>`).join("")}</div>`
@@ -350,7 +394,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
           <div class="eng-kpi"><small>${esc(s.month_cost)}</small><b class="num">¥${esc(m.cost ?? "–")}</b></div>
         </div>
         <div class="kv-rows">
-          <div class="kv"><span>${esc(s.last_day)}</span><span class="num">${esc(a.last_day_usage ?? "–")} kWh (${esc(a.last_day_date || "–")})</span></div>
+          <div class="kv"><span>${esc(s.last_day)}</span><span class="num">${esc(a.last_day_usage ?? "–")} kWh${lastDayCostTxt} (${esc(a.last_day_date || "–")})</span></div>
           <div class="kv"><span>${esc(s.projected)}</span><span class="num">${esc(m.projected_usage ?? "–")} kWh · ¥${esc(m.projected_cost ?? "–")}</span></div>
           ${m.year_usage != null ? `<div class="kv"><span>${esc(s.year_kwh)}</span><span class="num">${esc(m.year_usage)} kWh</span></div>` : ""}
         </div>
@@ -372,17 +416,22 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
   const rem = Number(b.remaining ?? 0);
   const bud = Number(b.budget ?? 2);
   const rawErr = String(data.last_error || "").trim();
-  const isAuthErr = /auth|pass|token|login_failed|invalid|bad_password|密码|认证|登录失败/i.test(rawErr);
+  const isAuthErr = /auth|pass|token|login_failed|invalid|bad_password|RK1003|RK007|RK008|human verification|verification required|密码|认证|登录失败/i.test(rawErr);
   const budMatch = rawErr.match(/daily login budget exhausted\s*\((\d+\/\d+)\)/i);
+  const rkMatch = rawErr.match(/\b(RK1003|RK007|RK008)\b/);
   const dispErr = budMatch
     ? (isZh ? `今日登录次数已达上限 (${budMatch[1]})，为防锁号已暂停自动重试（缓存数据可正常查看）` : rawErr)
-    : rawErr;
+    : rkMatch
+      ? (isZh
+        ? `国家电网 95598 网页通道触发了图形/滑块人机验证（${rkMatch[1]}，并非网络超时）。请勿反复尝试密码登录以免触发限流（RK001）；建议在下方输入手机号后使用「发送验证码 → 短信登录」（App 3.2.5 通道，约 15 天免图形验证码），或粘贴浏览器会话。`
+        : `State Grid (95598) web channel requested graphic/slider verification (${rkMatch[1]}, not a network timeout). Avoid repeated password retries (triggers RK001 rate limit); enter your mobile below and use Send SMS → Login with SMS (App 3.2.5 channel, ~15-day token), or import a browser session.`)
+      : rawErr;
   const errCls = budMatch && acctsList.length ? "warn" : "err";
   const hasFormDraft = Object.keys(d).some((k) => k !== "cfg_open" && !k.startsWith("acct_open_"));
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, "data-uh-energy-css", ENG_CSS);
-  const cfgOpen = d.cfg_open !== undefined ? !!d.cfg_open : (!acctsList.length || !!(csgQr && csgQr.qr_url) || hasFormDraft || isAuthErr);
-  return `${sr ? "" : `<style>${ENG_CSS}</style>`}<div class="eng-page">
+  const cssHtml = useCss(panel, "data-uh-energy-css", ENG_CSS);
+  const safeCsgQrUrl = csgQr ? safeImgSrc(csgQr.qr_url) : "";
+  const cfgOpen = d.cfg_open !== undefined ? !!d.cfg_open : (!acctsList.length || !!safeCsgQrUrl || hasFormDraft || isAuthErr);
+  return `${cssHtml}<div class="eng-page">
 <article class="card" style="margin-bottom:16px">
   <h2>${icon("flash", 20)}<span>${esc(s.title)}</span><span class="sp"></span>
     <span class="acts">
@@ -428,14 +477,23 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, states, pane
       <input type="password" data-bind="lazy.energy.auth_token" value="${esc(authToken)}" autocomplete="off">
     </label>
   </div>
-  ${csgQr && csgQr.qr_url ? `<div class="banner" style="margin-bottom:10px;align-items:center">${icon("qrcode", 20)}<div style="flex:1"><div>${esc(s.csg_qr_wait)}</div><div class="mt8"><img src="${esc(csgQr.qr_url)}" alt="CSG QR" width="140" height="140" style="width:140px;height:140px;border-radius:10px;background:#fff;padding:4px" referrerpolicy="no-referrer"></div></div><button type="button" class="btn sm pri" data-a="lazy" data-mod="energy" data-fn="csg_qr_poll" ${isAuthBusy ? "disabled" : ""}>${esc(s.csg_qr_poll)}</button></div>` : ""}
+  ${safeCsgQrUrl ? `<div class="banner" style="margin-bottom:10px;align-items:center">${icon("qrcode", 20)}<div style="flex:1"><div>${esc(s.csg_qr_wait)}</div><div class="mt8"><img src="${esc(safeCsgQrUrl)}" alt="CSG QR" width="140" height="140" style="width:140px;height:140px;border-radius:10px;background:#fff;padding:4px" referrerpolicy="no-referrer"></div></div><button type="button" class="btn sm pri" data-a="lazy" data-mod="energy" data-fn="csg_qr_poll" ${isAuthBusy ? "disabled" : ""}>${esc(s.csg_qr_poll)}</button></div>` : ""}
   <div class="form-grid">${tariffSel(CSG_TARIFFS)}${freshFld}</div>` : `
   <div class="form-grid">
-    <label class="field"><span>${esc(s.account)}${acctMasked ? ` <span class="pill num">${esc(acctMasked)}</span>` : ""}</span>
-      <input data-bind="lazy.energy.account" value="${esc(account)}" placeholder="138..." autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
+    <label class="field"><span>${esc(s.account)}${acctMasked ? ` <span class="pill num">${esc(acctMasked)}</span>` : ""}${data.has_sgcc_app_session ? ` <span class="pill ok">✓ ${esc(s.sgcc_app_saved)}</span>` : ""}</span>
+      <input data-bind="lazy.energy.account" value="${esc(account)}" placeholder="138..." inputmode="tel" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false">
     </label>
     <label class="field"><span>${esc(s.password)}${data.has_password ? ` <span class="pill ok">✓ ${esc(s.pwd_saved)}</span>` : ""}</span>
       <input type="password" data-bind="lazy.energy.password" value="${esc(password)}" autocomplete="new-password">
+    </label>
+    <label class="field span2"><span>${esc(s.sgcc_code)}</span>
+      <div class="acts"><input style="flex:1" data-bind="lazy.energy.sgcc_code" value="${esc(sgccCode)}" placeholder="6-digit SMS code" inputmode="numeric" autocomplete="one-time-code">
+        <button type="button" class="btn sm" data-a="lazy" data-mod="energy" data-fn="sgcc_sms_send" ${isSgccAuthBusy ? "disabled" : ""}>${esc(s.csg_send)}</button>
+        <button type="button" class="btn sm pri" data-a="lazy" data-mod="energy" data-fn="sgcc_sms_login" ${isSgccAuthBusy ? "disabled" : ""}>${esc(s.csg_sms_login)}</button>
+      </div>
+    </label>
+    <label class="field span2"><span>${esc(s.sgcc_sess)}${data.has_sgcc_session ? ` <span class="pill ok">✓ ${esc(s.sess_saved)}</span>` : ""}</span>
+      <input type="password" data-bind="lazy.energy.sgcc_session" value="${esc(sgccSession)}" placeholder="${esc(s.sgcc_sess_ph)}" autocomplete="off" spellcheck="false">
     </label>
     ${tariffSel(SGCC_TARIFFS)}${freshFld}
   </div>`}
@@ -459,6 +517,7 @@ async function _saveConfig(panel, WS, d, cur) {
     account: d.account !== undefined ? d.account : "",
     password: d.password !== undefined ? d.password : "",
     keep_password: !d.password && !!cur.has_password,
+    sgcc_session: d.sgcc_session !== undefined ? d.sgcc_session : "",
     auth_token: d.auth_token !== undefined ? d.auth_token : "",
     keep_token: !d.auth_token && !!cur.has_token,
     tariff_override: d.tariff_override !== undefined ? d.tariff_override : (cur.tariff_override || ""),
@@ -491,6 +550,28 @@ export async function handleAction({ fn, ds, panel, WS }) {
       panel._toast(panel.t.saved);
     });
   }
+  if (fn === "sgcc_sms_send" || fn === "sgcc_sms_login") {
+    return busyCall(panel, "sgcc_auth", async () => {
+      const phone = String(d.account || "").trim();
+      if (fn === "sgcc_sms_send") {
+        const res = await panel._ws(WS.SGCC_SMS_SEND, { phone });
+        if (res && res.code_key) d.sgcc_sms = { code_key: res.code_key, business_type: res.business_type || "login" };
+        panel._toast(locStr.csg_send);
+      } else {
+        const meta = d.sgcc_sms || {};
+        const r = await panel._ws(WS.SGCC_SMS_LOGIN, {
+          phone,
+          code: String(d.sgcc_code || "").trim(),
+          code_key: String(meta.code_key || ""),
+          business_type: String(meta.business_type || ""),
+        });
+        if (r && r.sgcc) s.energy = r.sgcc;
+        delete d.sgcc_code;
+        delete d.sgcc_sms;
+        panel._toast(panel.t.saved);
+      }
+    });
+  }
   if (fn === "csg_qr_start" || fn === "csg_qr_poll" || fn === "csg_sms_send" || fn === "csg_sms_login") {
     return busyCall(panel, "csg_auth", async () => {
       if (fn === "csg_qr_start") {
@@ -515,7 +596,7 @@ export async function handleAction({ fn, ds, panel, WS }) {
   }
   if (fn === "sync") {
     return busyCall(panel, "sgcc_sync", async () => {
-      if (d.account || d.password || d.auth_token) {
+      if (d.account || d.password || d.auth_token || d.sgcc_session) {
         await _saveConfig(panel, WS, d, cur);
       }
       try {

@@ -244,7 +244,7 @@ async def ws_migration_delete(hass: HomeAssistant, connection: Any, msg: dict, _
         deleted = await _run_blocking(hass, delete_backup, hass, str(msg["backup_id"]))
         return {"deleted": deleted, "backup_id": str(msg["backup_id"])}
 
-    await _answer(connection, msg, _work, ((MigrationError, "invalid_args"),), catch_all=False)
+    await _answer(connection, msg, _work, ((MigrationError, "invalid_args"),))
 
 
 @make_ws_cmd("unihome/migration_import", {vol.Required("data"): vol.Any(str, dict)}, pass_rt=True)
@@ -260,3 +260,28 @@ async def ws_migration_import(hass: HomeAssistant, connection: Any, msg: dict, _
         connection, msg, lambda: _run_blocking(hass, import_backup, hass, raw),
         ((MigrationError, "invalid_backup"),),
     )
+
+
+@make_ws_cmd("unihome/migrate_switch_as_x", {
+    vol.Optional("dry_run", default=True): bool,
+    vol.Optional("entry_ids"): [str],
+    vol.Optional("keep_canonical_map"): {str: str},
+}, pass_rt=True)
+async def ws_migrate_switch_as_x(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
+    """Scan or execute safe in-place migration of ``switch_as_x`` lights into UniHome."""
+    from ..migration.switch_as_x import async_migrate_switch_as_x
+
+    dry_run = bool(msg.get("dry_run", True))
+    entry_ids = msg.get("entry_ids")
+    keep_map = msg.get("keep_canonical_map")
+
+    async def _work() -> dict[str, Any]:
+        return await async_migrate_switch_as_x(
+            hass,
+            rt.entry,
+            entry_ids=entry_ids,
+            keep_canonical_map=keep_map,
+            apply_changes=not dry_run,
+        )
+
+    await _answer(connection, msg, _work, ((ValueError, "invalid_args"), (RuntimeError, "migration_failed")))

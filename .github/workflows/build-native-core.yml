@@ -1,0 +1,158 @@
+name: Build UniHome Native Core (abi3)
+
+on:
+  push:
+    branches:
+      - main
+      - "perf/**"
+    paths:
+      - "rust/unihome_core/**"
+      - "unihome/core/customizes/data/**"
+      - "unihome/transports/gateway_root/converters/data/xg3_devices.json.gz"
+      - ".github/workflows/build-native-core.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  build-abi3:
+    name: Build abi3 (${{ matrix.tag }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: linux_x86_64_musl
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-musl
+            zig_target: x86_64-unknown-linux-musl
+            ext: so
+            use_zig: true
+          - tag: linux_aarch64_musl
+            os: ubuntu-24.04
+            rust_target: aarch64-unknown-linux-musl
+            zig_target: aarch64-unknown-linux-musl
+            ext: so
+            use_zig: true
+          - tag: linux_armv7l_musl
+            os: ubuntu-24.04
+            rust_target: armv7-unknown-linux-musleabihf
+            zig_target: armv7-unknown-linux-musleabihf
+            ext: so
+            use_zig: true
+          - tag: linux_x86_64_gnu
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.28
+            ext: so
+            use_zig: true
+          - tag: linux_aarch64_gnu
+            os: ubuntu-24.04
+            rust_target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.28
+            ext: so
+            use_zig: true
+          - tag: darwin_arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            zig_target: aarch64-apple-darwin
+            ext: dylib
+            use_zig: false
+
+    steps:
+      - name: Checkout UniHome
+        uses: actions/checkout@v7
+
+      - name: Verify SMARTHOME_CORE_TOKEN is configured
+        env:
+          SMARTHOME_CORE_TOKEN: ${{ secrets.SMARTHOME_CORE_TOKEN }}
+        run: |
+          if [ -z "${SMARTHOME_CORE_TOKEN}" ]; then
+            echo "::error::SMARTHOME_CORE_TOKEN secret is required to fetch elvin-li/smarthome-core" >&2
+            exit 1
+          fi
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install cross-compilation dependencies (Linux)
+        if: matrix.use_zig
+        run: |
+          python3 -m pip install --upgrade pip cargo-zigbuild ziglang
+
+      - name: Build release abi3 library
+        working-directory: rust/unihome_core
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: "url.https://x-access-token:${{ secrets.SMARTHOME_CORE_TOKEN }}@github.com/elvin-li/smarthome-core.git.insteadOf"
+          GIT_CONFIG_VALUE_0: "https://github.com/elvin-li/smarthome-core.git"
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            export PYO3_NO_PYTHON=1
+            cargo zigbuild --locked --release --target "${{ matrix.zig_target }}"
+          else
+            export PYO3_PYTHON="$(which python3)"
+            cargo build --locked --release --target "${{ matrix.rust_target }}"
+          fi
+          mkdir -p ../../_dist_native
+          cp "target/${{ matrix.rust_target }}/release/libunihome_core.${{ matrix.ext }}" "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            strip -x "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          fi
+          chmod 755 "../../_dist_native/${{ matrix.tag }}.abi3.so"
+          ls -lh "../../_dist_native/${{ matrix.tag }}.abi3.so"
+
+      - name: Smoke test native .abi3.so (${{ matrix.tag }})
+        if: matrix.tag == 'linux_x86_64_gnu' || matrix.tag == 'darwin_arm64'
+        env:
+          SO_PATH: _dist_native/${{ matrix.tag }}.abi3.so
+          TAG_NAME: ${{ matrix.tag }}
+        run: |
+          python3 -c '
+          import importlib.machinery, importlib.util, os
+          so = os.environ["SO_PATH"]
+          loader = importlib.machinery.ExtensionFileLoader("unihome_core", so)
+          spec = importlib.util.spec_from_file_location("unihome_core", so, loader=loader)
+          m = importlib.util.module_from_spec(spec)
+          loader.exec_module(m)
+          assert m.BACKEND == "rust-native-abi3", m.BACKEND
+          assert m.CatalogEngine().stats()["total_entries"] > 10000
+          assert m.BleMeshEngine(256).stats()["capacity"] >= 256
+          assert set(m.CORE_BUILD_INFO["smartcore_modules"]) == {"omni", "hap", "matter", "gemini"}
+          sb = m.OmniSwitchboard(1500)
+          assert sb.is_runtime_running() is False
+          assert m.matter_generate_pairing_py(20202021, 3840)["manual_code"]
+          sb.shutdown()
+          print(os.environ["TAG_NAME"], "smoke ok:", m.SMARTHOME_CORE_VERSION, m.CORE_BUILD_INFO)
+          '
+
+      - name: Smoke test linux_x86_64_musl .abi3.so in Alpine 3.20
+        if: matrix.tag == 'linux_x86_64_musl'
+        run: |
+          docker run --rm -v "$PWD/_dist_native:/native:ro" alpine:3.20 sh -c '
+            apk add --no-cache python3 libgcc >/dev/null
+            ldd /native/linux_x86_64_musl.abi3.so || true
+            python3 -c "import importlib.machinery, importlib.util; so = \"/native/linux_x86_64_musl.abi3.so\"; loader = importlib.machinery.ExtensionFileLoader(\"unihome_core\", so); spec = importlib.util.spec_from_file_location(\"unihome_core\", so, loader=loader); m = importlib.util.module_from_spec(spec); loader.exec_module(m); assert m.BACKEND == \"rust-native-abi3\", m.BACKEND; assert m.CatalogEngine().stats()[\"total_entries\"] > 10000; assert m.BleMeshEngine(256).stats()[\"capacity\"] >= 256; assert set(m.CORE_BUILD_INFO[\"smartcore_modules\"]) == {\"omni\", \"hap\", \"matter\", \"gemini\"}; sb = m.OmniSwitchboard(1500); assert sb.is_runtime_running() is False; assert m.matter_generate_pairing_py(20202021, 3840)[\"manual_code\"]; sb.shutdown(); print(\"MUSL smoke ok:\", m.SMARTHOME_CORE_VERSION, m.CORE_BUILD_INFO)"
+          '
+
+      - name: Upload native binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: unihome-native-${{ matrix.tag }}
+          path: _dist_native/${{ matrix.tag }}.abi3.so
+          if-no-files-found: error

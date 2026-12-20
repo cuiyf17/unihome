@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import hashlib
 import inspect
-import json
 import logging
 import re
 import secrets
@@ -26,6 +25,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import Any
 
 from unihome.net.engine import read_bounded_response
+from unihome.net.jsonwire import dumps_bytes as _json_dumps_bytes, loads as _json_loads
 
 from .._util import accepts_kw as _accepts_kw
 from .._util import close_obj as _close_obj
@@ -103,6 +103,7 @@ SNAPSHOT_KEY = "unihome.cloud_account"
 TOKEN_KEY = "unihome.cloud_token"
 STORE_VERSION = 1
 QR_MAX_BYTES = 256 * 1024
+_STALE_SNAPSHOT = object()
 QR_TIMEOUT_S = 10.0
 MAX_ACTIVE_LOGINS = 16
 MAX_DONE_LOGINS = 32
@@ -261,8 +262,8 @@ def _snapshot_sig(data: Mapping[str, Any]) -> str:
             payload[k] = _canon_homes_for_sig(v)
         else:
             payload[k] = v
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+    raw_bytes = _json_dumps_bytes(payload, sort_keys=True, default=str)
+    return hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
 
 
 def snapshot_to_dict(snap: Any) -> dict[str, Any]:
@@ -667,15 +668,6 @@ class CloudAccountManager:
         """Flush any deferred room-override snapshot save immediately."""
         if self._logged_out_marker or self._closed:
             return
-        was_delay_armed = self._delay_save_armed
-        was_dirty = self._dirty_snapshot
-        if not (
-            self._coalesced_save_task is not None
-            or was_delay_armed
-            or was_dirty
-            or (self._saved_sig is None and bool(self.data))
-        ):
-            return
         if (
             self._confirmed_sig is not None
             and _snapshot_sig(self.data) == self._confirmed_sig
@@ -683,6 +675,14 @@ class CloudAccountManager:
             self._cancel_pending_save()
             self._saved_sig = self._confirmed_sig
             self._dirty_snapshot = False
+            return
+        was_delay_armed = self._delay_save_armed
+        was_dirty = self._dirty_snapshot
+        if not (
+            self._coalesced_save_task is not None
+            or was_delay_armed
+            or was_dirty
+        ):
             return
         await self._async_save_snapshot(force=was_delay_armed and self._confirmed_sig is None)
 
@@ -841,14 +841,31 @@ class CloudAccountManager:
         if imported is None:
             return False
         tok = imported.token_record()
-        await self.token_store.save(tok)
+        acc3 = self._restore_accepts_3 if self._restore is self._init_restore else None
+        wants_3 = _restore_accepts_token_data(self._restore) if acc3 is None else acc3
+        prev_tok = None
+        tok_saved = False
+        if not wants_3:
+            prev_tok = await self.token_store.load()
+            await self.token_store.save(tok)
+            tok_saved = True
         try:
-            acc3 = self._restore_accepts_3 if self._restore is self._init_restore else None
             api = _call_restore(self._restore, imported.region, self.token_store, tok, accepts_3=acc3)
         except Exception as exc:
+            if tok_saved:
+                with contextlib.suppress(Exception):
+                    if prev_tok is not None:
+                        await self.token_store.save(prev_tok)
+                    else:
+                        await self.token_store.clear()
             _LOG.warning("imported xiaomi_home session could not be restored: %s", type(exc).__name__)
             return False
+        if wants_3:
+            prev_tok = await self.token_store.load()
+            await self.token_store.save(tok)
+            tok_saved = True
 
+        old_client_id = self.client_id
         xh_active = bool(_active_xiaomi_home_entries(self.hass))
         imported_ca = str(imported.central_ca_pem or "")
         if xh_active:
@@ -863,8 +880,7 @@ class CloudAccountManager:
                 self.client_id = imported.central_client_id
             central_rec = imported.central_record() if imported.central_client_id else None
 
-        self.api = api
-        self.data = {
+        target_data: dict[str, Any] = {
             "region": imported.region,
             "auth_style": "oauth",
             "user_id": imported.user_id,
@@ -895,8 +911,18 @@ class CloudAccountManager:
                         cur_c["ca_pem"] = central_rec["ca_pem"]
                 elif isinstance(cur_c, dict) and not cur_c.get("ca_pem") and imported_ca:
                     cur_c["ca_pem"] = imported_ca
-                self.data = merged
-        await self._commit_snapshot(self.data)
+                target_data = merged
+        if self._closed:
+            self.client_id = old_client_id
+            await _close_obj(api)
+            if tok_saved:
+                with contextlib.suppress(Exception):
+                    if prev_tok is not None:
+                        await self.token_store.save(prev_tok)
+                    else:
+                        await self.token_store.clear()
+            return False
+        await self._commit_snapshot(target_data, new_api=api, allow_session=True)
         _LOG.info("imported Xiaomi cloud credentials from existing HA xiaomi_home (%d device(s))",
                   len(self.data.get("devices") or ()))
         return True
@@ -907,9 +933,24 @@ class CloudAccountManager:
         *,
         new_api: Any = _MISSING,
         allow_session: bool | None = None,
+        expected_epoch: int | None = None,
+        expected_api: Any = _MISSING,
+        expected_version: int | None = None,
     ) -> Any:
         old = None
         async with self._coord.commit_lock:
+            if expected_epoch is not None and (
+                self._closed
+                or self._logged_out_marker
+                or self._coord.session_epoch != expected_epoch
+                or (expected_api is not _MISSING and self.api is not expected_api)
+                or not self._allow_session
+            ):
+                raise LoginError("cloud session changed during sync")
+            if expected_version is not None and self._coord.snapshot_version != expected_version:
+                return _STALE_SNAPSHOT
+            if self._closed:
+                return None
             self._cancel_pending_save()
             self._logged_out_marker = False
             old_uid = str((self.data or {}).get("user_id") or "")
@@ -969,28 +1010,26 @@ class CloudAccountManager:
         await self._snap_store.async_save({"logged_out": True})
 
     async def async_logout(self) -> None:
-        logout_epoch = self._invalidate_session()
-        self._cancel_pending_save()
-        self._logged_out_marker = True
-        old = self.api
-        self.data, self.api = {}, None
-        self._devices_cache = None
-        self._dev_index_cache = None
-        self._cert_exp_cache = None
-        self.auth_failed = False
-        self._done.clear()
-        self._syncing.clear()
-        if self._renewer is not None:
-            await self._renewer.stop()
-            self._renewer = None
-        await _close_obj(old)
         async with self._coord.commit_lock:
-            if self._coord.session_epoch != logout_epoch:
-                return
+            self._invalidate_session()
+            self._cancel_pending_save()
+            self._logged_out_marker = True
+            old = self.api
+            self.data, self.api = {}, None
+            self._devices_cache = None
+            self._dev_index_cache = None
+            self._cert_exp_cache = None
+            self.auth_failed = False
+            self._done.clear()
+            self._syncing.clear()
+            renewer, self._renewer = self._renewer, None
             await self.async_mark_logged_out()
             await self.token_store.clear()
             self._refresh_keys()
             self._cert_renewed()
+        if renewer is not None:
+            await renewer.stop()
+        await _close_obj(old)
 
     @property
     def logged_in(self) -> bool:
@@ -1152,54 +1191,60 @@ class CloudAccountManager:
 
     async def async_record_device_room(self, did: str, room: str, home: str = "") -> None:
         """Persist an inferred room locally for ``did`` while yielding to explicit cloud rooms."""
-        if self._logged_out_marker or self._closed:
-            return
-        changed, row_changed = self._apply_room_override_item(did, room, home)
-        if row_changed:
-            self._devices_cache = None
-        if changed and getattr(self, "_snap_store", None) is not None:
-            with contextlib.suppress(Exception):
-                await self._async_save_snapshot(delay_s=5.0)
+        async with self._coord.commit_lock:
+            if self._logged_out_marker or self._closed:
+                return
+            changed, row_changed = self._apply_room_override_item(did, room, home)
+            if changed:
+                self._coord.snapshot_version += 1
+            if row_changed:
+                self._devices_cache = None
+            if changed and getattr(self, "_snap_store", None) is not None:
+                with contextlib.suppress(Exception):
+                    await self._async_save_snapshot(delay_s=5.0)
 
     async def async_record_device_rooms(
         self,
         entries: Iterable[tuple[str, str] | tuple[str, str, str]] | Mapping[str, Any],
     ) -> int:
         """Batch-persist inferred rooms locally with a single index scan and coalesced save."""
-        if self._logged_out_marker or self._closed:
-            return 0
-        if isinstance(entries, Mapping):
-            raw_items: Iterable[Any] = (
-                (did, val[0], val[1]) if isinstance(val, (tuple, list)) and len(val) >= 2 else (did, val, "")
-                for did, val in entries.items()
-            )
-        else:
-            raw_items = entries
-        dev_index = self._device_row_by_did()
-        changed_count = 0
-        any_row_changed = False
-        for item in raw_items:
-            if not isinstance(item, (tuple, list)) or len(item) < 2:
-                continue
-            did_v = item[0]
-            room_v = item[1]
-            home_v = item[2] if len(item) >= 3 else ""
-            changed, row_changed = self._apply_room_override_item(
-                str(did_v or ""),
-                str(room_v or ""),
-                str(home_v or ""),
-                dev_index=dev_index,
-            )
-            if changed:
-                changed_count += 1
-            if row_changed:
-                any_row_changed = True
-        if any_row_changed:
-            self._devices_cache = None
-        if changed_count and getattr(self, "_snap_store", None) is not None:
-            with contextlib.suppress(Exception):
-                await self._async_save_snapshot(delay_s=5.0)
-        return changed_count
+        async with self._coord.commit_lock:
+            if self._logged_out_marker or self._closed:
+                return 0
+            if isinstance(entries, Mapping):
+                raw_items: Iterable[Any] = (
+                    (did, val[0], val[1]) if isinstance(val, (tuple, list)) and len(val) >= 2 else (did, val, "")
+                    for did, val in entries.items()
+                )
+            else:
+                raw_items = entries
+            dev_index = self._device_row_by_did()
+            changed_count = 0
+            any_row_changed = False
+            for item in raw_items:
+                if not isinstance(item, (tuple, list)) or len(item) < 2:
+                    continue
+                did_v = item[0]
+                room_v = item[1]
+                home_v = item[2] if len(item) >= 3 else ""
+                changed, row_changed = self._apply_room_override_item(
+                    str(did_v or ""),
+                    str(room_v or ""),
+                    str(home_v or ""),
+                    dev_index=dev_index,
+                )
+                if changed:
+                    changed_count += 1
+                if row_changed:
+                    any_row_changed = True
+            if changed_count:
+                self._coord.snapshot_version += 1
+            if any_row_changed:
+                self._devices_cache = None
+            if changed_count and getattr(self, "_snap_store", None) is not None:
+                with contextlib.suppress(Exception):
+                    await self._async_save_snapshot(delay_s=5.0)
+            return changed_count
 
     async def async_restore_cloud_device_metadata(
         self,
@@ -1261,20 +1306,23 @@ class CloudAccountManager:
                 await _close_obj(api_obj)
 
         if renamed or subclass_restored:
-            changed = False
-            row = self._device_row_by_did().get(did_s)
-            if isinstance(row, dict):
-                if renamed and row.get("name") != want_name:
-                    row["name"] = want_name
-                    changed = True
-                if subclass_restored and want_sub is not None and row.get("subclass_id") != want_sub:
-                    row["subclass_id"] = want_sub
-                    changed = True
-            if changed:
-                self._devices_cache = None
-                if getattr(self, "_snap_store", None) is not None:
-                    with contextlib.suppress(Exception):
-                        await self._async_save_snapshot(delay_s=2.0)
+            async with self._coord.commit_lock:
+                if not self._closed and not self._logged_out_marker:
+                    changed = False
+                    row = self._device_row_by_did().get(did_s)
+                    if isinstance(row, dict):
+                        if renamed and row.get("name") != want_name:
+                            row["name"] = want_name
+                            changed = True
+                        if subclass_restored and want_sub is not None and row.get("subclass_id") != want_sub:
+                            row["subclass_id"] = want_sub
+                            changed = True
+                    if changed:
+                        self._coord.snapshot_version += 1
+                        self._devices_cache = None
+                        if getattr(self, "_snap_store", None) is not None:
+                            with contextlib.suppress(Exception):
+                                await self._async_save_snapshot(delay_s=2.0)
 
         return {"ok": renamed or subclass_restored, "renamed": renamed, "subclass_restored": subclass_restored}
 
@@ -1427,26 +1475,29 @@ class CloudAccountManager:
             if leg_own:
                 await _close_obj(api_obj)
 
-        changed = False
-        row = self._device_row_by_did().get(did_s)
-        if isinstance(row, dict):
-            if target_rname and row.get("room") != target_rname:
-                row["room"] = target_rname
-                changed = True
-            if row.get("room_id") != target_rid:
-                row["room_id"] = target_rid
-                changed = True
-            if cur_hname and row.get("home") != cur_hname:
-                row["home"] = cur_hname
-                changed = True
-            if row.get("home_id") != cur_hid:
-                row["home_id"] = cur_hid
-                changed = True
-        if changed:
-            self._devices_cache = None
-            if getattr(self, "_snap_store", None) is not None:
-                with contextlib.suppress(Exception):
-                    await self._async_save_snapshot(delay_s=2.0)
+        async with self._coord.commit_lock:
+            if not self._closed and not self._logged_out_marker:
+                changed = False
+                row = self._device_row_by_did().get(did_s)
+                if isinstance(row, dict):
+                    if target_rname and row.get("room") != target_rname:
+                        row["room"] = target_rname
+                        changed = True
+                    if row.get("room_id") != target_rid:
+                        row["room_id"] = target_rid
+                        changed = True
+                    if cur_hname and row.get("home") != cur_hname:
+                        row["home"] = cur_hname
+                        changed = True
+                    if row.get("home_id") != cur_hid:
+                        row["home_id"] = cur_hid
+                        changed = True
+                if changed:
+                    self._coord.snapshot_version += 1
+                    self._devices_cache = None
+                    if getattr(self, "_snap_store", None) is not None:
+                        with contextlib.suppress(Exception):
+                            await self._async_save_snapshot(delay_s=2.0)
         if already_in_room:
             return {
                 "ok": True,
@@ -1649,8 +1700,17 @@ class CloudAccountManager:
         return out
 
     def bindkey_source(self, did: str) -> str | None:
-        """``"cloud"`` when the account sync brought a BLE key for ``did``. Never the key."""
-        return "cloud" if (self.data.get("bindkeys") or {}).get(did) else None
+        """``"cloud"`` / ``"mesh_cloud"`` when the account sync brought a BLE/Mesh key for ``did``. Never the key."""
+        if (self.data.get("bindkeys") or {}).get(did):
+            return "cloud"
+        raw_mesh = self.data.get("ble_mesh_keys")
+        if isinstance(raw_mesh, Mapping):
+            entry = raw_mesh.get(did)
+            if isinstance(entry, Mapping) and (
+                entry.get("net_key") or entry.get("app_key") or entry.get("dev_key") or entry.get("pri_address")
+            ):
+                return "mesh_cloud"
+        return None
 
     def tokens(self) -> dict[str, str]:
         """did -> miio token from the account sync (for the masked get_token service)."""
@@ -1677,7 +1737,25 @@ class CloudAccountManager:
         raw = self.data.get("ble_mesh_keys")
         if not isinstance(raw, Mapping):
             return {}
-        return {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            if not isinstance(v, Mapping):
+                continue
+            rec = dict(v)
+            for kf in ("net_key", "app_key", "dev_key"):
+                if isinstance(rec.get(kf), Mapping):
+                    khex = _extract_mesh_key_hex(rec[kf])
+                    if khex:
+                        rec[kf] = khex
+                    else:
+                        rec.pop(kf, None)
+            if rec.get("net_key") and not rec.get("network_id"):
+                nid = _mesh_network_id(rec["net_key"])
+                if nid:
+                    rec["network_id"] = nid
+            if rec:
+                out[str(k)] = rec
+        return out
 
     async def async_sync_ble_mesh_keys(
         self,
@@ -1733,16 +1811,20 @@ class CloudAccountManager:
             and _row_proto(did, r) == "ble"
         ]
 
-        if not target_dids and not (wanted_dids is not None and missing_ble) and (dids is not None or dev_by_did):
+        api_style = str(getattr(api_obj, "style", "") or "").lower()
+        ctl_info_fn = getattr(api_obj, "blemesh_ctl_info", None)
+        query_dev_fn = getattr(api_obj, "blemesh_query_dev", None)
+
+        if not target_dids and not (wanted_dids is not None and missing_ble) and (
+            dids is not None or (dev_by_did and not callable(ctl_info_fn) and api_style != "oauth")
+        ):
             return {"ok": True, "count": 0, "dids": []}
 
         parsed: dict[str, dict[str, Any]] = {}
         extra_bindkeys: dict[str, str] = {}
         primary_err: Exception | None = None
-        ctl_info_fn = getattr(api_obj, "blemesh_ctl_info", None)
-        query_dev_fn = getattr(api_obj, "blemesh_query_dev", None)
         try:
-            if target_dids and callable(ctl_info_fn) and callable(query_dev_fn):
+            if (target_dids or dids is None) and callable(ctl_info_fn) and (callable(query_dev_fn) or not target_dids):
                 parsed = await self._sync_ble_mesh_keys_v2(
                     target_dids,
                     dev_by_did,
@@ -1777,13 +1859,14 @@ class CloudAccountManager:
                 if isinstance(bk_val, str) and bk_val and not _is_ph_bk(bk_val):
                     extra_bindkeys[d] = bk_val
 
-        if (target_dids and not parsed) or (missing_ble and len(extra_bindkeys) < len(missing_ble)):
+        need_mesh_fallback = not parsed and (bool(target_dids) or dids is None)
+        if need_mesh_fallback or (missing_ble and len(extra_bindkeys) < len(missing_ble)):
             leg_api = await self._open_sibling_legacy_api()
             if leg_api is not None:
                 try:
                     l_ctl = getattr(leg_api, "blemesh_ctl_info", None)
                     l_qdev = getattr(leg_api, "blemesh_query_dev", None)
-                    if target_dids and not parsed and callable(l_ctl) and callable(l_qdev):
+                    if need_mesh_fallback and callable(l_ctl) and (callable(l_qdev) or not target_dids):
                         parsed = await self._sync_ble_mesh_keys_v2(
                             target_dids,
                             dev_by_did,
@@ -1806,7 +1889,8 @@ class CloudAccountManager:
                         for d, bk_val in await asyncio.gather(*(_get_bk(d) for d in rem_ble)):
                             if isinstance(bk_val, str) and bk_val and not _is_ph_bk(bk_val):
                                 extra_bindkeys[d] = bk_val
-                    primary_err = None
+                    if parsed or extra_bindkeys:
+                        primary_err = None
                 except Exception as exc:
                     if primary_err is None:
                         primary_err = exc
@@ -1822,48 +1906,64 @@ class CloudAccountManager:
             ):
                 return {"ok": False, "reason": "unsupported_api", "count": 0, "dids": []}
 
-        if primary_err is not None and not parsed and not extra_bindkeys:
-            if is_auth_error(primary_err):
-                self.report_auth_error(primary_err)
-            _LOG.debug("cloud blemesh key sync skipped: %s", type(primary_err).__name__)
-            return {"ok": False, "reason": type(primary_err).__name__, "count": 0, "dids": []}
+        if not parsed and not extra_bindkeys:
+            if api_style == "oauth":
+                _LOG.debug("cloud blemesh key sync unavailable on OAuth session without QR/legacy fallback")
+                return {"ok": False, "reason": "oauth_requires_qr", "count": 0, "dids": []}
+            if primary_err is not None:
+                if is_auth_error(primary_err):
+                    self.report_auth_error(primary_err)
+                _LOG.debug("cloud blemesh key sync skipped: %s", type(primary_err).__name__)
+                return {"ok": False, "reason": type(primary_err).__name__, "count": 0, "dids": []}
 
         if parsed or extra_bindkeys:
             from unihome.ble.mibeacon import is_placeholder_bindkey
 
-            changed = False
-            bindkeys = data_obj.get("bindkeys")
-            if not isinstance(bindkeys, dict):
-                bindkeys = data_obj["bindkeys"] = {}
-            for did, bk in extra_bindkeys.items():
-                if not is_placeholder_bindkey(bk) and bindkeys.get(did) != bk:
-                    bindkeys[did] = bk
-                    changed = True
-            for did, rec in parsed.items():
-                bk = rec.get("beaconkey")
-                if isinstance(bk, str) and bk and not is_placeholder_bindkey(bk):
-                    if bindkeys.get(did) != bk:
+            def _apply_mesh_keys(target: dict[str, Any]) -> bool:
+                changed = False
+                bindkeys = target.get("bindkeys")
+                if not isinstance(bindkeys, dict):
+                    bindkeys = target["bindkeys"] = {}
+                for did, bk in extra_bindkeys.items():
+                    if not is_placeholder_bindkey(bk) and bindkeys.get(did) != bk:
                         bindkeys[did] = bk
                         changed = True
-            raw_existing = data_obj.get("ble_mesh_keys")
-            existing: dict[str, dict[str, Any]] = (
-                {str(k): dict(v) for k, v in raw_existing.items() if isinstance(v, Mapping)}
-                if isinstance(raw_existing, Mapping)
-                else {}
-            )
-            for did, rec in parsed.items():
-                prev = existing.get(did)
-                if _has_mesh_device_binding(prev) and not _has_mesh_device_binding(rec):
-                    continue
-                if prev != rec:
-                    existing[did] = rec
-                    changed = True
-            if changed:
-                data_obj["ble_mesh_keys"] = existing
-                if _persist and data_obj is self.data:
+                for did, rec in parsed.items():
+                    bk = rec.get("beaconkey")
+                    if isinstance(bk, str) and bk and not is_placeholder_bindkey(bk):
+                        if bindkeys.get(did) != bk:
+                            bindkeys[did] = bk
+                            changed = True
+                raw_existing = target.get("ble_mesh_keys")
+                existing: dict[str, dict[str, Any]] = (
+                    {str(k): dict(v) for k, v in raw_existing.items() if isinstance(v, Mapping)}
+                    if isinstance(raw_existing, Mapping)
+                    else {}
+                )
+                for did, rec in parsed.items():
+                    prev = existing.get(did)
+                    if _has_mesh_device_binding(prev) and not _has_mesh_device_binding(rec):
+                        continue
+                    if prev != rec:
+                        existing[did] = rec
+                        changed = True
+                if changed:
+                    target["ble_mesh_keys"] = existing
+                return changed
+
+            if _target_data is None and data_obj is self.data:
+                async with self._coord.commit_lock:
+                    if not self._closed and not self._logged_out_marker and isinstance(self.data, dict):
+                        if _apply_mesh_keys(self.data):
+                            self._coord.snapshot_version += 1
+                            if _persist:
+                                await self._async_save_snapshot()
+                            self._refresh_keys()
+            else:
+                if _apply_mesh_keys(data_obj) and _persist and data_obj is self.data:
                     await self._async_save_snapshot()
                     self._refresh_keys()
-        out_dids = sorted(set(parsed) | set(extra_bindkeys))
+        out_dids = sorted(d for d in (set(parsed) | set(extra_bindkeys)) if not d.startswith("__"))
         return {"ok": True, "count": len(out_dids), "dids": out_dids}
 
     async def async_refresh_devices_incremental(
@@ -1881,10 +1981,16 @@ class CloudAccountManager:
             if refresh_ble_dids is None
             else tuple(sorted({str(d).strip() for d in refresh_ble_dids if str(d).strip()}))
         )
-        scope_key = (self._coord.session_epoch, id(self.api), mesh_scope, ble_scope)
+        start_epoch = self._coord.session_epoch
+        scope_key = (start_epoch, id(self.api), mesh_scope, ble_scope)
         existing = self._coord.inflight_inc.get(scope_key)
         if existing is not None and not existing.done():
-            res = await asyncio.shield(existing)
+            try:
+                res = await asyncio.shield(existing)
+            except asyncio.CancelledError:
+                if existing.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
+                    return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+                raise
             return {
                 **res,
                 "added_dids": list(res.get("added_dids") or ()),
@@ -1892,11 +1998,20 @@ class CloudAccountManager:
             }
         task = asyncio.create_task(self._run_incremental_refresh_once(mesh_scope, ble_scope))
         self._coord.inflight_inc[scope_key] = task
+
+        def _cleanup_inflight(done_task: asyncio.Task[dict[str, Any]]) -> None:
+            if self._coord.inflight_inc.get(scope_key) is done_task:
+                self._coord.inflight_inc.pop(scope_key, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup_inflight)
         try:
             res = await asyncio.shield(task)
-        finally:
-            if self._coord.inflight_inc.get(scope_key) is task:
-                self._coord.inflight_inc.pop(scope_key, None)
+        except asyncio.CancelledError:
+            if task.cancelled() and (self._closed or self._coord.session_epoch != start_epoch):
+                return {"ok": False, "reason": "session_invalidated", "added_dids": [], "updated_keys": 0, "updated_key_dids": []}
+            raise
         return {
             **res,
             "added_dids": list(res.get("added_dids") or ()),
@@ -2054,7 +2169,7 @@ class CloudAccountManager:
             raw_txt = await asyncio.to_thread(_read_tok, tok_path)
             if not raw_txt:
                 return None
-            raw_obj = json.loads(raw_txt)
+            raw_obj = _json_loads(raw_txt)
         except Exception:
             return None
         tok = raw_obj.get("data") if isinstance(raw_obj, Mapping) else None
@@ -2078,7 +2193,7 @@ class CloudAccountManager:
         dev_by_did: Mapping[str, Mapping[str, Any]],
         *,
         ctl_info_fn: Callable[..., Awaitable[Any]],
-        query_dev_fn: Callable[..., Awaitable[Any]],
+        query_dev_fn: Callable[..., Awaitable[Any]] | None,
         api_obj: Any = None,
     ) -> dict[str, dict[str, Any]]:
         """Resolve family keys, per-device mesh keys, and model element counts via ``/v2/blemesh/*``."""
@@ -2093,19 +2208,56 @@ class CloudAccountManager:
             _LOG.debug("blemesh_ctl_info failed: %s", type(exc).__name__)
 
         ctl_map = _unwrap_mesh_mapping(ctl_raw)
-        family_net_key = _first_non_empty(ctl_map, "primary_netkey", "net_key", "netkey")
-        family_app_key = _first_non_empty(ctl_map, "ctl_appkey", "app_key", "appkey")
-        family_iv_index = _mesh_int(ctl_map.get("iv_index"))
-        ctl_net_id = _mesh_int(_first_non_empty(ctl_map, "netkey_id", "net_id", "net_index"))
-        if ctl_net_id is None and family_net_key:
-            ctl_net_id = 0
-        ctl_app_id = _mesh_int(_first_non_empty(ctl_map, "appkey_id", "app_id", "app_index"))
-        if ctl_app_id is None and family_app_key:
-            ctl_app_id = 0
+        pn_obj = ctl_map.get("primary_netkey")
+        ca_obj = ctl_map.get("ctl_appkey")
+        net_entries = _collect_mesh_key_entries(
+            ctl_map,
+            ("net_keys", "netkey_list", "list", "keys", "ctl_netkey"),
+            primary_obj=pn_obj,
+            id_fields=("id", "netkey_id", "net_id", "net_index"),
+        )
+        app_entries = _collect_mesh_key_entries(
+            ctl_map,
+            ("app_keys", "appkey_list", "list", "keys", "ctl_appkey"),
+            primary_obj=ca_obj,
+            id_fields=("id", "appkey_id", "app_id", "app_index"),
+            bind_field="bind_id",
+        )
+        family_net_key = (
+            _extract_mesh_key_hex(pn_obj)
+            or _extract_mesh_key_hex(_first_non_empty(ctl_map, "net_key", "netkey"))
+            or (net_entries[0][1] if net_entries else None)
+        )
+        family_app_key = (
+            _extract_mesh_key_hex(ca_obj)
+            or _extract_mesh_key_hex(_first_non_empty(ctl_map, "app_key", "appkey"))
+            or (app_entries[0][1] if app_entries else None)
+        )
+        family_iv_index = _mesh_iv_index(ctl_map.get("iv_index"))
+        if family_iv_index is None and isinstance(pn_obj, Mapping):
+            family_iv_index = _mesh_iv_index(pn_obj.get("iv_index"))
+        if family_iv_index is None:
+            family_iv_index = next((iv for _, _, _, iv in net_entries if iv is not None), None)
+        ctl_net_id = _norm_mesh_key_id(
+            (_first_non_empty(pn_obj, "id", "netkey_id", "net_id", "net_index") if isinstance(pn_obj, Mapping) else None)
+            or _first_non_empty(ctl_map, "netkey_id", "net_id", "net_index")
+            or (net_entries[0][0] if net_entries else "")
+        )
+        if not ctl_net_id and family_net_key:
+            ctl_net_id = "0"
+        ctl_app_id = _norm_mesh_key_id(
+            (_first_non_empty(ca_obj, "id", "appkey_id", "app_id", "app_index") if isinstance(ca_obj, Mapping) else None)
+            or _first_non_empty(ctl_map, "appkey_id", "app_id", "app_index")
+            or (app_entries[0][0] if app_entries else "")
+        )
+        if not ctl_app_id and family_app_key:
+            ctl_app_id = "0"
 
         sem = asyncio.Semaphore(4)
 
         async def _fetch_dev(did: str) -> tuple[str, Mapping[str, Any] | None]:
+            if not callable(query_dev_fn):
+                return did, None
             async with sem:
                 try:
                     res = await query_dev_fn(did)
@@ -2116,10 +2268,10 @@ class CloudAccountManager:
                     return did, None
                 return did, _extract_dev_row(res, did)
 
-        dev_results = await asyncio.gather(*(_fetch_dev(d) for d in target_dids))
-        dev_rows: dict[str, Mapping[str, Any]] = {
-            did: row for did, row in dev_results if isinstance(row, Mapping)
-        }
+        dev_rows: dict[str, Mapping[str, Any]] = {}
+        if target_dids and callable(query_dev_fn):
+            dev_results = await asyncio.gather(*(_fetch_dev(d) for d in target_dids))
+            dev_rows = {did: row for did, row in dev_results if isinstance(row, Mapping)}
 
         if not dev_rows and not family_net_key and not family_app_key:
             return {}
@@ -2130,53 +2282,78 @@ class CloudAccountManager:
             for did, row in dev_rows.items()
             if not (drow := dev_by_did.get(did) or {}).get("owner") and not drow.get("is_share")
         ] or list(dev_rows.items())
-        votes: Counter[tuple[int | None, int | None]] = Counter()
+        votes: Counter[tuple[str, str]] = Counter()
         for _did, row in owned_rows:
-            for pair in _extract_net_app_ids(row):
+            for pair in _extract_net_app_id_strs(row):
                 votes[pair] += 1
-        voted_net_id: int | None = None
-        voted_app_id: int | None = None
+        voted_net_id = ""
+        voted_app_id = ""
         if votes:
             voted_net_id, voted_app_id = votes.most_common(1)[0][0]
 
         api_ref = api_obj if api_obj is not None else self.api
         netkey_get_fn = getattr(api_ref, "blemesh_ctl_netkey_get", None)
-        if callable(netkey_get_fn) and (
-            not family_net_key or (voted_net_id is not None and voted_net_id != ctl_net_id)
-        ):
-            try:
-                nk_res = await netkey_get_fn()
-            except Exception as exc:
-                if is_auth_error(exc):
-                    raise
-                _LOG.debug("blemesh_ctl_netkey_get failed: %s", type(exc).__name__)
-            else:
-                entries = _extract_key_entries(nk_res, "netkey_list", "list", "keys", "ctl_netkey")
-                chosen = _pick_key_entry(entries, voted_net_id, ("netkey_id", "net_id", "id", "index"))
-                if chosen is not None:
-                    nk = _first_non_empty(chosen, "net_key", "primary_netkey", "netkey", "key")
-                    if nk:
-                        family_net_key = nk
-                    if family_iv_index is None:
-                        family_iv_index = _mesh_int(chosen.get("iv_index"))
+        need_net_pick = (not family_net_key) or (bool(voted_net_id) and not _same_mesh_key_id(voted_net_id, ctl_net_id))
+        if need_net_pick:
+            chosen_n = _pick_mesh_key_entry(net_entries, voted_net_id) if net_entries else None
+            if (chosen_n is None or (voted_net_id and not _same_mesh_key_id(chosen_n[0], voted_net_id))) and callable(netkey_get_fn):
+                try:
+                    nk_res = await netkey_get_fn()
+                except Exception as exc:
+                    if is_auth_error(exc):
+                        raise
+                    _LOG.debug("blemesh_ctl_netkey_get failed: %s", type(exc).__name__)
+                else:
+                    fetched_n = _collect_mesh_key_entries(
+                        nk_res,
+                        ("netkey_list", "net_keys", "list", "keys", "ctl_netkey"),
+                        id_fields=("netkey_id", "net_id", "id", "index"),
+                    )
+                    if fetched_n:
+                        net_entries = [*net_entries, *fetched_n]
+                        chosen_n = _pick_mesh_key_entry(net_entries, voted_net_id)
+            if chosen_n is not None:
+                if chosen_n[1]:
+                    family_net_key = chosen_n[1]
+                if chosen_n[0]:
+                    ctl_net_id = chosen_n[0]
+                if family_iv_index is None and chosen_n[3] is not None:
+                    family_iv_index = chosen_n[3]
 
         appkey_get_fn = getattr(api_ref, "blemesh_ctl_appkey_get", None)
-        if callable(appkey_get_fn) and (
-            not family_app_key or (voted_app_id is not None and voted_app_id != ctl_app_id)
-        ):
-            try:
-                ak_res = await appkey_get_fn()
-            except Exception as exc:
-                if is_auth_error(exc):
-                    raise
-                _LOG.debug("blemesh_ctl_appkey_get failed: %s", type(exc).__name__)
-            else:
-                entries = _extract_key_entries(ak_res, "appkey_list", "list", "keys", "ctl_appkey")
-                chosen = _pick_key_entry(entries, voted_app_id, ("appkey_id", "app_id", "id", "index"))
-                if chosen is not None:
-                    ak = _first_non_empty(chosen, "app_key", "ctl_appkey", "appkey", "key")
-                    if ak:
-                        family_app_key = ak
+        need_app_pick = (not family_app_key) or (bool(voted_app_id) and not _same_mesh_key_id(voted_app_id, ctl_app_id))
+        if need_app_pick:
+            chosen_a = _pick_mesh_key_entry(
+                app_entries,
+                voted_app_id,
+                fallback_bind_id=voted_net_id or ctl_net_id,
+            ) if app_entries else None
+            if (
+                chosen_a is None
+                or (voted_app_id and not _same_mesh_key_id(chosen_a[0], voted_app_id))
+            ) and callable(appkey_get_fn):
+                try:
+                    ak_res = await appkey_get_fn()
+                except Exception as exc:
+                    if is_auth_error(exc):
+                        raise
+                    _LOG.debug("blemesh_ctl_appkey_get failed: %s", type(exc).__name__)
+                else:
+                    fetched_a = _collect_mesh_key_entries(
+                        ak_res,
+                        ("appkey_list", "app_keys", "list", "keys", "ctl_appkey"),
+                        id_fields=("appkey_id", "app_id", "id", "index"),
+                        bind_field="bind_id",
+                    )
+                    if fetched_a:
+                        app_entries = [*app_entries, *fetched_a]
+                        chosen_a = _pick_mesh_key_entry(
+                            app_entries,
+                            voted_app_id,
+                            fallback_bind_id=voted_net_id or ctl_net_id,
+                        )
+            if chosen_a is not None and chosen_a[1]:
+                family_app_key = chosen_a[1]
 
         ele_by_pdid: dict[int, int] = {}
         query_model_fn = getattr(api_ref, "blemesh_query_model", None)
@@ -2221,6 +2398,17 @@ class CloudAccountManager:
             )
             if rec:
                 parsed[did] = rec
+        if not parsed and family_net_key and family_app_key:
+            fam_rec = _build_mesh_record(
+                None,
+                default_net_key=family_net_key,
+                default_app_key=family_app_key,
+                default_iv_index=family_iv_index,
+                is_placeholder_bk=_is_ph_bk,
+                coerce_ints=True,
+            )
+            if fam_rec:
+                parsed["__family__"] = fam_rec
         return parsed
 
     def scenes(self) -> list[dict[str, str]]:
@@ -2479,6 +2667,17 @@ class CloudAccountManager:
                     and merged.get("central") == old_central
                 ):
                     self.client_id = str(old_central["client_id"])
+            if (
+                getattr(api, "style", "") == "legacy"
+                or (not merged.get("ble_mesh_keys") and callable(getattr(api, "blemesh_ctl_info", None)))
+            ):
+                try:
+                    await asyncio.wait_for(
+                        self.async_sync_ble_mesh_keys(_persist=False, _target_data=merged, _api=api),
+                        timeout=30.0,
+                    )
+                except Exception as err:
+                    _LOG.debug("post-login ble_mesh_keys sync skipped: %s", err)
             await self._commit_snapshot(merged, new_api=api, allow_session=True)
             res = {"flow_id": flow_id, "method": method, "state": "done", "error": ""}
             while len(self._done) >= MAX_DONE_LOGINS:
@@ -2605,6 +2804,7 @@ class CloudAccountManager:
         if self._closed or self.api is None or not self._allow_session:
             raise LoginError("not logged in to the Xiaomi cloud")
         start_epoch = self._coord.session_epoch
+        start_ver = self._coord.snapshot_version
         start_api = self.api
         region = self.data.get("region", "cn")
         old_uid = str(self.data.get("user_id") or "")
@@ -2627,12 +2827,19 @@ class CloudAccountManager:
             or not self._allow_session
         ):
             raise LoginError("cloud session changed during sync")
+        if self._coord.snapshot_version != start_ver:
+            return self.summary()
         merged = snapshot_to_dict(snap)
         new_uid = str(merged.get("user_id") or "")
         same_user = not old_uid or not new_uid or old_uid == new_uid
         if same_user:
             self._merge_same_user(merged, self.data)
-        await self._commit_snapshot(merged)
+        await self._commit_snapshot(
+            merged,
+            expected_epoch=start_epoch,
+            expected_api=start_api,
+            expected_version=start_ver,
+        )
         return self.summary()
 
     async def _run_sync(
@@ -2677,6 +2884,7 @@ class CloudAccountManager:
             except Exception as exc:
                 _LOG.warning("cloud snapshot flush on close failed: %s", type(exc).__name__)
         self._closed = True
+        inflight = list(self._coord.inflight_inc.values())
         self._invalidate_session()
         self._cancel_pending_save()
         if self._renewer is not None:
@@ -2687,10 +2895,160 @@ class CloudAccountManager:
         for mgr, _ in list(self._logins.values()):
             await _close_obj(mgr)
         self._logins.clear()
+        for t in inflight:
+            if not t.done():
+                t.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
         self._syncing.clear()
         self.cert_listeners.clear()
         self.on_oauth_webhook_done = None
         await _close_obj(self.api)
+
+
+_HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _extract_mesh_key_hex(val: Any, _depth: int = 0) -> str | None:
+    if isinstance(val, str):
+        s = val.strip().lower()
+        return s if _HEX32_RE.fullmatch(s) else None
+    if isinstance(val, (bytes, bytearray)):
+        b = bytes(val)
+        return b.hex() if len(b) == 16 else None
+    if isinstance(val, Mapping) and _depth < 2:
+        for k in ("key", "net_key", "primary_netkey", "netkey", "app_key", "ctl_appkey", "appkey", "dev_key", "device_key", "value"):
+            if k in val:
+                got = _extract_mesh_key_hex(val.get(k), _depth + 1)
+                if got:
+                    return got
+    return None
+
+
+def _norm_mesh_key_id(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip().lower()
+
+
+def _same_mesh_key_id(a: Any, b: Any) -> bool:
+    na = _norm_mesh_key_id(a)
+    nb = _norm_mesh_key_id(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    try:
+        ia = int(na, 16) if na.startswith("0x") else (int(na, 10) if na.isdigit() else int(na, 16))
+        ib = int(nb, 16) if nb.startswith("0x") else (int(nb, 10) if nb.isdigit() else int(nb, 16))
+        return ia == ib
+    except ValueError:
+        return False
+
+
+def _mesh_iv_index(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return max(0, min(0xFFFFFFFF, raw))
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            val = int(s, 16) if (s.lower().startswith("0x") or _HEX8_RE.fullmatch(s)) else int(s, 10)
+        except ValueError:
+            return None
+        return max(0, min(0xFFFFFFFF, val))
+    return None
+
+
+def _collect_mesh_key_entries(
+    raw: Any,
+    list_keys: tuple[str, ...],
+    *,
+    primary_obj: Any = None,
+    id_fields: tuple[str, ...],
+    bind_field: str = "",
+) -> list[tuple[str, str, str, int | None]]:
+    out: list[tuple[str, str, str, int | None]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(obj: Any, *, fallback_id: str = "") -> None:
+        if not isinstance(obj, Mapping):
+            khex = _extract_mesh_key_hex(obj)
+            if khex and (fallback_id, khex) not in seen:
+                seen.add((fallback_id, khex))
+                out.append((fallback_id, khex, "", None))
+            return
+        khex = _extract_mesh_key_hex(obj)
+        if not khex:
+            return
+        kid = _norm_mesh_key_id(_first_non_empty(obj, *id_fields)) or fallback_id
+        bind_val = _norm_mesh_key_id(obj.get(bind_field)) if bind_field else ""
+        iv_val = _mesh_iv_index(obj.get("iv_index"))
+        sig = (kid, khex)
+        if sig not in seen:
+            seen.add(sig)
+            out.append((kid, khex, bind_val, iv_val))
+
+    if primary_obj is not None:
+        _add(primary_obj, fallback_id="0")
+    if isinstance(raw, list):
+        for idx, item in enumerate(raw):
+            _add(item, fallback_id=f"#{idx}")
+    elif isinstance(raw, Mapping):
+        matched_list = False
+        for lk in list_keys:
+            cand = raw.get(lk)
+            if isinstance(cand, list):
+                matched_list = True
+                for idx, item in enumerate(cand):
+                    _add(item, fallback_id=f"#{idx}")
+        if not matched_list and primary_obj is None:
+            _add(raw)
+    return out
+
+
+def _pick_mesh_key_entry(
+    entries: list[tuple[str, str, str, int | None]],
+    wanted_id: str,
+    *,
+    fallback_bind_id: str = "",
+) -> tuple[str, str, str, int | None] | None:
+    if not entries:
+        return None
+    if wanted_id:
+        for entry in entries:
+            if _same_mesh_key_id(entry[0], wanted_id):
+                return entry
+    if fallback_bind_id:
+        for entry in entries:
+            if entry[2] and _same_mesh_key_id(entry[2], fallback_bind_id):
+                return entry
+    return entries[0]
+
+
+def _extract_net_app_id_strs(row: Mapping[str, Any]) -> list[tuple[str, str]]:
+    net_id = _norm_mesh_key_id(_first_non_empty(row, "netkey_id", "net_id", "net_index"))
+    app_id = _norm_mesh_key_id(_first_non_empty(row, "appkey_id", "app_id", "app_index"))
+    pairs: list[tuple[str, str]] = []
+    app_list = row.get("appkey_id_list")
+    if isinstance(app_list, list):
+        for item in app_list:
+            if isinstance(item, Mapping):
+                a = _norm_mesh_key_id(_first_non_empty(item, "appkey_id", "app_id", "id", "index"))
+                n = _norm_mesh_key_id(_first_non_empty(item, "netkey_id", "net_id", "net_index"))
+                if (n or net_id) or (a or app_id):
+                    pairs.append((n or net_id, a or app_id))
+            else:
+                a = _norm_mesh_key_id(item)
+                if a or net_id:
+                    pairs.append((net_id, a))
+    if not pairs and (net_id or app_id):
+        pairs.append((net_id, app_id))
+    return pairs
 
 
 def _first_non_empty(row: Mapping[str, Any], *keys: str) -> Any:
@@ -2775,53 +3133,6 @@ def _extract_dev_row(res: Any, did: str) -> Mapping[str, Any] | None:
     return None
 
 
-def _extract_net_app_ids(row: Mapping[str, Any]) -> list[tuple[int | None, int | None]]:
-    net_id = _mesh_int(_first_non_empty(row, "netkey_id", "net_id", "net_index"))
-    app_id = _mesh_int(_first_non_empty(row, "appkey_id", "app_id", "app_index"))
-    pairs: list[tuple[int | None, int | None]] = []
-    app_list = row.get("appkey_id_list")
-    if isinstance(app_list, list):
-        for item in app_list:
-            if isinstance(item, Mapping):
-                a = _mesh_int(_first_non_empty(item, "appkey_id", "app_id", "id", "index"))
-                n = _mesh_int(_first_non_empty(item, "netkey_id", "net_id", "net_index"))
-                pairs.append((n if n is not None else net_id, a if a is not None else app_id))
-            else:
-                a = _mesh_int(item)
-                if a is not None:
-                    pairs.append((net_id, a))
-    if not pairs and (net_id is not None or app_id is not None):
-        pairs.append((net_id, app_id))
-    return pairs
-
-
-def _extract_key_entries(res: Any, *list_keys: str) -> list[Mapping[str, Any]]:
-    if isinstance(res, list):
-        return [r for r in res if isinstance(r, Mapping)]
-    if isinstance(res, Mapping):
-        for lk in list_keys:
-            cand = res.get(lk)
-            if isinstance(cand, list):
-                return [r for r in cand if isinstance(r, Mapping)]
-        return [res]
-    return []
-
-
-def _pick_key_entry(
-    entries: list[Mapping[str, Any]],
-    wanted_id: int | None,
-    id_fields: tuple[str, ...],
-) -> Mapping[str, Any] | None:
-    if not entries:
-        return None
-    if wanted_id is not None:
-        for entry in entries:
-            for fld in id_fields:
-                if _mesh_int(entry.get(fld)) == wanted_id:
-                    return entry
-    return entries[0]
-
-
 def _extract_ele_num(res: Any) -> int | None:
     row: Mapping[str, Any] | None = None
     if isinstance(res, Mapping):
@@ -2859,7 +3170,10 @@ def _has_mesh_device_binding(rec: Any) -> bool:
 def _mesh_binding_tuple(rec: Any) -> tuple[Any, ...]:
     if not isinstance(rec, Mapping):
         return ()
-    return tuple(rec.get(k) for k in ("dev_key", "unicast_addr", "pri_address", "net_key", "app_key"))
+    dev_key = _extract_mesh_key_hex(rec.get("dev_key")) or rec.get("dev_key")
+    net_key = _extract_mesh_key_hex(rec.get("net_key")) or rec.get("net_key")
+    app_key = _extract_mesh_key_hex(rec.get("app_key")) or rec.get("app_key")
+    return (dev_key, rec.get("unicast_addr"), rec.get("pri_address"), net_key, app_key)
 
 
 def _parse_ble_mesh_keys(body: Any) -> dict[str, dict[str, Any]]:
@@ -2936,12 +3250,24 @@ def _build_mesh_record(
     coerce_ints: bool = True,
 ) -> dict[str, Any]:
     rec: dict[str, Any] = {}
-    net_key = (_first_non_empty(row, "net_key", "primary_netkey", "netkey") if row else None) or default_net_key
-    app_key = (_first_non_empty(row, "app_key", "ctl_appkey", "appkey") if row else None) or default_app_key
+    raw_net = _first_non_empty(row, "net_key", "primary_netkey", "netkey") if row else None
+    raw_app = _first_non_empty(row, "app_key", "ctl_appkey", "appkey") if row else None
+    net_key = (
+        _extract_mesh_key_hex(raw_net)
+        or (raw_net if isinstance(raw_net, str) and not isinstance(raw_net, Mapping) else None)
+        or _extract_mesh_key_hex(default_net_key)
+        or (default_net_key if not isinstance(default_net_key, Mapping) else None)
+    )
+    app_key = (
+        _extract_mesh_key_hex(raw_app)
+        or (raw_app if isinstance(raw_app, str) and not isinstance(raw_app, Mapping) else None)
+        or _extract_mesh_key_hex(default_app_key)
+        or (default_app_key if not isinstance(default_app_key, Mapping) else None)
+    )
     if coerce_ints:
-        iv_index = _mesh_int(row.get("iv_index")) if row else None
+        iv_index = _mesh_iv_index(row.get("iv_index")) if row else None
         if iv_index is None:
-            iv_index = default_iv_index
+            iv_index = _mesh_iv_index(default_iv_index)
     else:
         iv_index = row.get("iv_index") if row is not None else None
         if iv_index in (None, ""):
@@ -2957,7 +3283,8 @@ def _build_mesh_record(
         rec["iv_index"] = iv_index
     if row is None:
         return rec
-    dev_key = _first_non_empty(row, "dev_key", "device_key")
+    raw_dev = _first_non_empty(row, "dev_key", "device_key")
+    dev_key = _extract_mesh_key_hex(raw_dev) or (raw_dev if not isinstance(raw_dev, Mapping) else None)
     if dev_key not in (None, ""):
         rec["dev_key"] = dev_key
     bk = _first_non_empty(row, "beaconkey") if coerce_ints else row.get("beaconkey")
@@ -3004,26 +3331,61 @@ def mask_user(user_id: Any) -> str:
     return mask_middle(u, 2, 2) if len(u) > 4 else u[0] + MASK
 
 
+_QR_ALLOWED_HOSTS: tuple[str, ...] = (
+    "account.xiaomi.com",
+    "id.mi.com",
+    "api.io.mi.com",
+    "fds.api.xiaomi.com",
+    "mi-img.com",
+    "mifile.cn",
+)
+
+
+def _is_allowed_qr_host(host: str) -> bool:
+    h = host.strip().rstrip(".").lower()
+    return bool(h) and any(h == suffix or h.endswith(f".{suffix}") for suffix in _QR_ALLOWED_HOSTS)
+
+
 def make_qr_fetcher(session: Any, *, timeout: float = QR_TIMEOUT_S) -> Callable[[str], Awaitable[str | None]]:
     """Fetch the account server's QR PNG and inline it as a data URL for the panel."""
 
     async def fetch(url: str) -> str | None:
         import base64
-        from urllib.parse import urlsplit
+        from urllib.parse import urljoin, urlsplit
 
-        parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.netloc:
+        cur_url = str(url or "").strip()
+        parts = urlsplit(cur_url)
+        if parts.scheme != "https" or not parts.netloc or not _is_allowed_qr_host(parts.hostname or ""):
             return None
+        hdrs = {"User-Agent": "Mozilla/5.0 (compatible; UniHome)"}
         async with asyncio.timeout(timeout):
-            async with session.get(url, allow_redirects=False) as r:
-                if r.status != 200:
-                    return None
-                body = await read_bounded_response(r, QR_MAX_BYTES)
-                if not body or len(body) > QR_MAX_BYTES:
-                    return None
-                ctype = (r.headers.get("Content-Type") or "image/png").split(";")[0].strip()
-                if not ctype.startswith("image/"):
-                    return None
-                return f"data:{ctype};base64,{base64.b64encode(body).decode()}"
+            for _ in range(3):
+                async with session.get(cur_url, headers=hdrs, allow_redirects=False) as r:
+                    if r.status in (301, 302, 303, 307, 308):
+                        r_hdrs = getattr(r, "headers", None) or {}
+                        loc = str(r_hdrs.get("Location") or r_hdrs.get("location") or "").strip()
+                        if not loc:
+                            return None
+                        next_url = urljoin(cur_url, loc)
+                        next_parts = urlsplit(next_url)
+                        if (
+                            next_parts.scheme != "https"
+                            or not next_parts.netloc
+                            or not _is_allowed_qr_host(next_parts.hostname or "")
+                        ):
+                            return None
+                        cur_url = next_url
+                        continue
+                    if r.status != 200:
+                        return None
+                    body = await read_bounded_response(r, QR_MAX_BYTES)
+                    if not body or len(body) > QR_MAX_BYTES:
+                        return None
+                    r_hdrs = getattr(r, "headers", None) or {}
+                    ctype = (r_hdrs.get("Content-Type") or "image/png").split(";")[0].strip()
+                    if not ctype.startswith("image/"):
+                        return None
+                    return f"data:{ctype};base64,{base64.b64encode(body).decode()}"
+            return None
 
     return fetch

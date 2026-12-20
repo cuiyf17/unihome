@@ -8,20 +8,20 @@ import logging
 import math
 import re
 from collections.abc import Callable, Mapping
-from functools import lru_cache, partial
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
-from homeassistant.components import button as ha_button
-from homeassistant.components import climate as ha_climate
-from homeassistant.components import cover as ha_cover
-from homeassistant.components import lock as ha_lock
-from homeassistant.components import number as ha_number
-from homeassistant.components import switch as ha_switch
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
-from homeassistant.components.button import ButtonEntity
-from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode
-from homeassistant.components.cover import ATTR_POSITION, CoverDeviceClass, CoverEntity, CoverEntityFeature
+from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
+from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACAction, HVACMode
+from homeassistant.components.cover import (
+    ATTR_POSITION,
+    ATTR_TILT_POSITION,
+    CoverDeviceClass,
+    CoverEntity,
+    CoverEntityFeature,
+)
 from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -32,11 +32,11 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
-from homeassistant.components.lock import LockEntity
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.lock import LockEntity, LockEntityFeature
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
 from homeassistant.components.select import SelectEntity
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
-from homeassistant.components.switch import SwitchEntity
+from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.components.text import TextEntity, TextMode
 from homeassistant.components.update import UpdateDeviceClass, UpdateEntity, UpdateEntityFeature
 from homeassistant.components.water_heater import WaterHeaterEntity, WaterHeaterEntityFeature
@@ -48,9 +48,11 @@ from homeassistant.helpers.entity import Entity
 
 from unihome.platforms.esphome import (
     EspHomeManager,
-    get_esphome_versions,
     is_fake_ip,
     merge_esphome_specs,
+)
+from unihome.platforms.esphome.updater import (
+    get_esphome_versions,
     ota_update_node,
 )
 
@@ -72,7 +74,7 @@ _AUX_LIGHT_RE = re.compile(
     r"\b(?:indicator|status[_ -]?led|backlight|power[_ -]?led|wifi[_ -]?led|sys(?:tem)?[_ -]?led|btn[_ -]?led|led[_ -]?(?:status|indicator|power|wifi|ring))\b",
     re.I,
 )
-_PLUG_HINT_RE = re.compile(r"plug|strip|outlet|socket|power[_ -]?strip|powerbar|排插|插座|插排|插线板|接线板|拖线板", re.I)
+_PLUG_HINT_RE = re.compile(r"plug|strip|outlet|socket|power[_ -]?strip|powerbar|cmpower|排插|插座|插排|插线板|接线板|拖线板", re.I)
 _MAJOR_CTL_PLATFORMS = ("climate", "water_heater", "humidifier", "fan", "cover", "lock", "vacuum", "camera", "media_player")
 _UNLOADING_ENTRY_STATES = frozenset({"loaded", "unload_in_progress", "setup_in_progress"})
 
@@ -206,7 +208,7 @@ _NUMBER_MODE_INT_MAP: dict[int, NumberMode] = {
 
 
 def esphome_kind_for_info(info: Any) -> tuple[str, str] | None:
-    """Return ``(ha_domain, esp_kind)`` for an aioesphomeapi EntityInfo object."""
+    """Return ``(ha_domain, esp_kind)`` for an ESPHome EntityInfo object."""
     return _INFO_KIND_MAP.get(type(info).__name__)
 
 
@@ -289,17 +291,8 @@ def _esp_int(raw: Any) -> int | None:
     return int(val) if isinstance(val, int) else None
 
 
-@lru_cache(maxsize=64)
-def _esp_model_enum(cls_name: str, code: int) -> Any:
-    try:
-        from aioesphomeapi import model as api_model
-
-        cls = getattr(api_model, cls_name, None)
-        if cls is not None:
-            return cls(code)
-    except Exception:
-        pass
-    return code
+def _esp_model_enum(_cls_name: str, code: int) -> int:
+    return int(code)
 
 
 def _map_esp_modes(raw_modes: Any, table: Mapping[int, str]) -> list[str]:
@@ -382,7 +375,7 @@ def _esp_int_eq_prop(code: int, attr: str = "state") -> property:
 class _EspBaseEntity(Entity):
     """Common device/state/suffix-reclaim base for bridged ESPHome entities."""
 
-    __slots__ = ("_bridge", "_mac", "_node_id", "_removed")
+    __slots__ = ("_bridge", "_cached_device_info", "_mac", "_node_id", "_removed")
 
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -392,6 +385,7 @@ class _EspBaseEntity(Entity):
         self._node_id = node_id
         self._mac = mac.upper()
         self._removed: bool = False
+        self._cached_device_info: DeviceInfo | None = None
 
     def _can_write_state(self) -> bool:
         if self._removed or self.hass is None or getattr(self, "enabled", True) is False:
@@ -421,7 +415,9 @@ class _EspBaseEntity(Entity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        return self._bridge.build_device_info(self._node_id, self._mac)
+        if self._cached_device_info is None:
+            self._cached_device_info = self._bridge.build_device_info(self._node_id, self._mac)
+        return self._cached_device_info
 
     async def _reclaim_on_suffix(self, domain: str | None = None) -> None:
         eid = str(getattr(self, "entity_id", "") or "")
@@ -488,11 +484,10 @@ class _UniHomeEspEntity(_EspBaseEntity):
     def notify_state(self) -> None:
         if not self._can_write_state():
             return
-        if not getattr(self, "_attr_force_update", False):
-            snap = (self.available, self._raw_state())
-            if snap == self._last_snap:
-                return
-            self._last_snap = snap
+        snap = (self.available, self._raw_state())
+        if snap == self._last_snap:
+            return
+        self._last_snap = snap
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
@@ -503,15 +498,17 @@ class _UniHomeEspEntity(_EspBaseEntity):
 class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
     """Bridged ESPHome numeric or text sensor."""
 
-    __slots__ = ("_dec", "_coalesce_handle")
-    _unrecorded_attributes = frozenset({"full_value"})
+    __slots__ = ("_dec", "_coalesce_handle", "_skip_throttle")
+    _unrecorded_attributes = getattr(SensorEntity, "_unrecorded_attributes", frozenset()) | frozenset({"full_value"})
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._coalesce_handle: Any = None
         is_text = esp_kind == "text_sensor"
+        self._skip_throttle = is_text
         self._dec: int | None = None
         self._attr_device_class = _coerce_enum(SensorDeviceClass, getattr(info, "device_class", None))
+        self._attr_force_update = bool(getattr(info, "force_update", False))
         if not is_text:
             unit = str(getattr(info, "unit_of_measurement", "") or "").strip()
             self._attr_native_unit_of_measurement = unit or None
@@ -524,7 +521,6 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
                 self._attr_state_class = _coerce_enum(SensorStateClass, _STATE_CLASS_INT_MAP[sc])
             elif sc not in (None, 0, ""):
                 self._attr_state_class = _coerce_enum(SensorStateClass, str(getattr(sc, "name", sc)))
-            self._attr_force_update = bool(getattr(info, "force_update", False))
 
     def _cancel_coalesce(self) -> None:
         handle = self._coalesce_handle
@@ -534,12 +530,19 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
             if callable(cancel):
                 cancel()
 
+    def _snapshot(self) -> tuple[Any, Any, str | None]:
+        avail = self.available
+        val = self.native_value
+        raw = self._valid_state()
+        full = raw if isinstance(raw, str) and len(raw) > 255 else None
+        return (avail, val, full)
+
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None
         if not self._can_write_state():
             return
-        snap = (self.available, self.native_value)
-        if snap == self._last_snap:
+        snap = self._snapshot()
+        if not bool(getattr(self, "_attr_force_update", False)) and snap == self._last_snap:
             return
         self._last_snap = snap
         self.async_write_ha_state()
@@ -561,18 +564,17 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
         if not self._can_write_state():
             self._cancel_coalesce()
             return
-        if getattr(self, "_attr_force_update", False):
+        snap = self._snapshot()
+        if bool(getattr(self, "_attr_force_update", False)):
             self._cancel_coalesce()
+            self._last_snap = snap
             self.async_write_ha_state()
             return
-        avail = self.available
-        val = self.native_value
-        snap = (avail, val)
         prev = self._last_snap
         if snap == prev:
             self._cancel_coalesce()
             return
-        if prev is None or prev[0] != avail or prev[1] is None or val is None:
+        if self._skip_throttle or prev is None or prev[0] != snap[0] or prev[1] is None or snap[1] is None:
             self._cancel_coalesce()
             self._last_snap = snap
             self.async_write_ha_state()
@@ -632,8 +634,19 @@ class UniHomeEspSwitch(_UniHomeEspEntity, SwitchEntity):
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
-        dc_cls = getattr(ha_switch, "SwitchDeviceClass", None)
-        self._attr_device_class = _coerce_enum(dc_cls, getattr(info, "device_class", None))
+        self._attr_device_class = _coerce_enum(SwitchDeviceClass, getattr(info, "device_class", None))
+        obj_id = str(getattr(info, "object_id", "") or "").strip()
+        is_aux = bool(_AUX_SWITCH_RE.search(f"{obj_id} {self._attr_name}"))
+        if self._attr_entity_category is None and is_aux:
+            self._attr_entity_category = EntityCategory.CONFIG
+        elif self._attr_device_class is None and self._attr_entity_category is None:
+            dinfo = _mgr_device_info(bridge.manager, node_id)
+            dev_txt = " ".join(
+                str(dinfo.get(k) or "")
+                for k in ("name", "friendly_name", "model", "project_name")
+            )
+            if _PLUG_HINT_RE.search(f"{dev_txt} {node_id} {obj_id} {self._attr_name}"):
+                self._attr_device_class = SwitchDeviceClass.OUTLET
         self._attr_assumed_state = bool(getattr(info, "assumed_state", False))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -646,6 +659,8 @@ class UniHomeEspSwitch(_UniHomeEspEntity, SwitchEntity):
 class UniHomeEspNumber(_UniHomeEspEntity, NumberEntity):
     """Bridged ESPHome number entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_native_min_value = float(getattr(info, "min_value", 0.0) or 0.0)
@@ -655,8 +670,7 @@ class UniHomeEspNumber(_UniHomeEspEntity, NumberEntity):
         self._attr_native_step = step if step > 0 else 1.0
         unit = str(getattr(info, "unit_of_measurement", "") or "").strip()
         self._attr_native_unit_of_measurement = unit or None
-        dc_cls = getattr(ha_number, "NumberDeviceClass", None)
-        self._attr_device_class = _coerce_enum(dc_cls, getattr(info, "device_class", None))
+        self._attr_device_class = _coerce_enum(NumberDeviceClass, getattr(info, "device_class", None))
         raw_mode = getattr(info, "mode", 0)
         if isinstance(raw_mode, int):
             self._attr_mode = _NUMBER_MODE_INT_MAP.get(raw_mode, NumberMode.AUTO)
@@ -678,10 +692,11 @@ class UniHomeEspNumber(_UniHomeEspEntity, NumberEntity):
 class UniHomeEspButton(_UniHomeEspEntity, ButtonEntity):
     """Bridged ESPHome button entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
-        dc_cls = getattr(ha_button, "ButtonDeviceClass", None)
-        self._attr_device_class = _coerce_enum(dc_cls, getattr(info, "device_class", None))
+        self._attr_device_class = _coerce_enum(ButtonDeviceClass, getattr(info, "device_class", None))
 
     @property
     def available(self) -> bool:
@@ -693,6 +708,8 @@ class UniHomeEspButton(_UniHomeEspEntity, ButtonEntity):
 
 class UniHomeEspSelect(_UniHomeEspEntity, SelectEntity):
     """Bridged ESPHome select entity."""
+
+    __slots__ = ()
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
@@ -710,8 +727,13 @@ class UniHomeEspSelect(_UniHomeEspEntity, SelectEntity):
 class UniHomeEspLight(_UniHomeEspEntity, LightEntity):
     """Bridged ESPHome light entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
+        obj_id = str(getattr(info, "object_id", "") or "").strip()
+        if self._attr_entity_category is None and _AUX_LIGHT_RE.search(f"{obj_id} {self._attr_name}"):
+            self._attr_entity_category = EntityCategory.CONFIG
         modes = self._map_color_modes(getattr(info, "supported_color_modes", None) or [])
         self._attr_supported_color_modes = modes
         effects = [str(e) for e in (getattr(info, "effects", None) or []) if str(e)]
@@ -827,6 +849,8 @@ class UniHomeEspLight(_UniHomeEspEntity, LightEntity):
 class UniHomeEspClimate(_UniHomeEspEntity, ClimateEntity):
     """Bridged ESPHome climate entity (including custom external_components)."""
 
+    __slots__ = ("_builtin_fan_modes", "_builtin_presets")
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         raw_unit = str(getattr(getattr(info, "temperature_unit", None), "name", getattr(info, "temperature_unit", "")) or "")
@@ -910,8 +934,7 @@ class UniHomeEspClimate(_UniHomeEspEntity, ClimateEntity):
         )
         if mapped is None:
             return None
-        act_cls = getattr(ha_climate, "HVACAction", None)
-        return _coerce_enum(act_cls, mapped) or mapped if act_cls is not None else mapped
+        return _coerce_enum(HVACAction, mapped) or mapped
 
     native_current_temperature = _esp_float_prop("current_temperature")
     native_target_temperature = _esp_float_prop("target_temperature")
@@ -1017,6 +1040,8 @@ alias_legacy_temperature_props(UniHomeEspClimate, ClimateEntity)
 class UniHomeEspCover(_UniHomeEspEntity, CoverEntity):
     """Bridged ESPHome cover entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_device_class = _coerce_enum(CoverDeviceClass, getattr(info, "device_class", None))
@@ -1057,7 +1082,7 @@ class UniHomeEspCover(_UniHomeEspEntity, CoverEntity):
             )
 
     async def async_set_cover_tilt_position(self, **kwargs: Any) -> None:
-        tilt = _finite_float(kwargs.get(getattr(ha_cover, "ATTR_TILT_POSITION", "tilt_position")))
+        tilt = _finite_float(kwargs.get(ATTR_TILT_POSITION))
         if tilt is not None:
             await self._bridge.manager.send_cover(
                 self._node_id, self._key, tilt=max(0.0, min(1.0, tilt / 100.0))
@@ -1066,6 +1091,8 @@ class UniHomeEspCover(_UniHomeEspEntity, CoverEntity):
 
 class UniHomeEspFan(_UniHomeEspEntity, FanEntity):
     """Bridged ESPHome fan entity."""
+
+    __slots__ = ()
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
@@ -1151,15 +1178,16 @@ class UniHomeEspFan(_UniHomeEspEntity, FanEntity):
 class UniHomeEspLock(_UniHomeEspEntity, LockEntity):
     """Bridged ESPHome lock entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_assumed_state = bool(getattr(info, "assumed_state", False))
         cf = str(getattr(info, "code_format", "") or "").strip()
         if cf:
             self._attr_code_format = cf
-        lf_cls = getattr(ha_lock, "LockEntityFeature", None)
-        if lf_cls is not None and getattr(info, "supports_open", False):
-            self._attr_supported_features = getattr(lf_cls, "OPEN", 0)
+        if getattr(info, "supports_open", False):
+            self._attr_supported_features = LockEntityFeature.OPEN
 
     is_jammed = _esp_int_eq_prop(3)
     is_locking = _esp_int_eq_prop(4)
@@ -1190,6 +1218,8 @@ class UniHomeEspLock(_UniHomeEspEntity, LockEntity):
 class UniHomeEspText(_UniHomeEspEntity, TextEntity):
     """Bridged ESPHome text entity."""
 
+    __slots__ = ()
+
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._attr_native_min = max(0, int(getattr(info, "min_length", 0) or 0))
@@ -1215,6 +1245,7 @@ class UniHomeEspText(_UniHomeEspEntity, TextEntity):
 class UniHomeEspWaterHeater(_UniHomeEspEntity, WaterHeaterEntity):
     """Bridged ESPHome water_heater entity."""
 
+    __slots__ = ()
     native_current_temperature = _esp_float_prop("current_temperature")
     native_target_temperature = _esp_float_prop("target_temperature")
 
@@ -1270,6 +1301,7 @@ alias_legacy_temperature_props(UniHomeEspWaterHeater, WaterHeaterEntity)
 class UniHomeEspUpdate(_EspBaseEntity, UpdateEntity):
     """Firmware OTA update entity for an ESPHome node."""
 
+    __slots__ = ()
     _attr_device_class = UpdateDeviceClass.FIRMWARE
     _attr_name = "Firmware"
     _attr_entity_category = EntityCategory.CONFIG
@@ -1485,11 +1517,16 @@ def _looks_like_collision_suffix(eid: str, base_eid: str, suffix: str, *names: A
     return True
 
 
-def _str_aliases(entry: Any) -> set[str]:
+def _str_aliases(entry: Any) -> list[str]:
     raw = getattr(entry, "aliases", None) if entry is not None else None
     if not raw:
-        return set()
-    return {a for a in raw if isinstance(a, str)}
+        return []
+    items = (
+        sorted(a for a in raw if isinstance(a, str))
+        if isinstance(raw, (set, frozenset))
+        else [a for a in raw if isinstance(a, str)]
+    )
+    return list(dict.fromkeys(items))
 
 
 def _copy_missing_metadata(
@@ -1643,6 +1680,7 @@ def _get_or_create_kwargs(
     *,
     entry: Any = None,
     original_name: Any = None,
+    snapshot: Any = None,
 ) -> dict[str, Any]:
     """Build compatible keyword arguments for ``EntityRegistry.async_get_or_create``."""
     reg_kw: dict[str, Any] = {}
@@ -1652,6 +1690,20 @@ def _get_or_create_kwargs(
         reg_kw["original_name"] = original_name
     if entry is not None and _util.accepts_kw(get_or_create, "config_entry"):
         reg_kw["config_entry"] = entry
+    if snapshot is not None:
+        for attr_name in (
+            "device_id",
+            "original_icon",
+            "original_device_class",
+            "entity_category",
+            "disabled_by",
+            "hidden_by",
+            "supported_features",
+            "capabilities",
+        ):
+            val = getattr(snapshot, attr_name, None)
+            if val is not None and _util.accepts_kw(get_or_create, attr_name):
+                reg_kw[attr_name] = dict(val) if attr_name == "capabilities" and isinstance(val, Mapping) else val
     return reg_kw
 
 
@@ -1659,6 +1711,9 @@ def _snapshot_entry_metadata(entry_obj: Any) -> Any:
     """Capture user-editable metadata fields from a registry entry before removal."""
     if entry_obj is None:
         return None
+    raw_opts = getattr(entry_obj, "options", None) or {}
+    raw_cats = getattr(entry_obj, "categories", None) or {}
+    raw_caps = getattr(entry_obj, "capabilities", None) or {}
     return SimpleNamespace(
         name=getattr(entry_obj, "name", None),
         icon=getattr(entry_obj, "icon", None),
@@ -1667,7 +1722,56 @@ def _snapshot_entry_metadata(entry_obj: Any) -> Any:
         labels=set(getattr(entry_obj, "labels", None) or ()),
         original_name=getattr(entry_obj, "original_name", None),
         config_entry_id=getattr(entry_obj, "config_entry_id", None),
+        device_id=getattr(entry_obj, "device_id", None),
+        original_icon=getattr(entry_obj, "original_icon", None),
+        original_device_class=getattr(entry_obj, "original_device_class", None),
+        entity_category=getattr(entry_obj, "entity_category", None),
+        hidden_by=getattr(entry_obj, "hidden_by", None),
+        disabled_by=getattr(entry_obj, "disabled_by", None),
+        supported_features=getattr(entry_obj, "supported_features", None),
+        capabilities=dict(raw_caps) if isinstance(raw_caps, Mapping) else {},
+        options={str(k): dict(v) for k, v in raw_opts.items() if isinstance(v, Mapping)},
+        categories=dict(raw_cats) if isinstance(raw_cats, Mapping) else {},
     )
+
+
+def _restore_rebound_entry_state(
+    ent_reg: Any,
+    upd_fn: Callable[..., Any] | None,
+    target_eid: str,
+    old_snap: Any,
+    cur_entry: Any,
+) -> Any:
+    """Restore ``hidden_by``, ``disabled_by``, ``categories``, and ``options`` lost on recreate."""
+    if old_snap is None or not target_eid:
+        return cur_entry
+    if callable(upd_fn):
+        kw: dict[str, Any] = {}
+        for fld in ("hidden_by", "disabled_by"):
+            val = getattr(old_snap, fld, None)
+            if val is not None and getattr(cur_entry, fld, None) is None:
+                kw[fld] = val
+        cats = getattr(old_snap, "categories", None) or {}
+        if cats and not getattr(cur_entry, "categories", None):
+            kw["categories"] = dict(cats)
+        if kw:
+            try:
+                upd_fn(target_eid, **kw)
+            except Exception as err:
+                _LOG.debug("Failed to restore registry state onto %s: %s", target_eid, err)
+                for single_k, single_v in kw.items():
+                    with contextlib.suppress(Exception):
+                        upd_fn(target_eid, **{single_k: single_v})
+            cur_entry = _util.get_entity_entry(ent_reg, target_eid) or cur_entry
+    upd_opts = getattr(ent_reg, "async_update_entity_options", None)
+    if callable(upd_opts):
+        cur_opts = getattr(cur_entry, "options", None) or {}
+        for opt_dom, opt_val in (getattr(old_snap, "options", None) or {}).items():
+            if isinstance(opt_val, Mapping) and opt_dom not in cur_opts:
+                with contextlib.suppress(Exception):
+                    upd_opts(target_eid, opt_dom, dict(opt_val))
+        cur_entry = _util.get_entity_entry(ent_reg, target_eid) or cur_entry
+    return cur_entry
 
 
 def _rebind_entity_id_clean(
@@ -1697,6 +1801,7 @@ def _rebind_entity_id_clean(
 
     rm_fn = getattr(ent_reg, "async_remove", None)
     get_or_create = getattr(ent_reg, "async_get_or_create", None)
+    old_snap: Any = None
     if not is_live and uid and callable(rm_fn) and callable(get_or_create):
         old_snap = _snapshot_entry_metadata(_util.get_entity_entry(ent_reg, cur_eid))
         eff_orig_name = (
@@ -1712,7 +1817,7 @@ def _rebind_entity_id_clean(
             _remove_hass_state(hass, cur_eid)
             _purge_stale_tombstone(ent_reg, domain, uid, keep_eid=target_eid)
             reg_kw = _get_or_create_kwargs(
-                get_or_create, target_eid, entry=eff_entry, original_name=eff_orig_name
+                get_or_create, target_eid, entry=eff_entry, original_name=eff_orig_name, snapshot=old_snap
             )
             created = get_or_create(domain, DOMAIN, uid, **reg_kw)
             created_eid = str(getattr(created, "entity_id", "") or "")
@@ -1722,6 +1827,7 @@ def _rebind_entity_id_clean(
                     for src in all_sources:
                         _copy_missing_metadata(upd_fn, target_eid, src, created, include_sets=True)
                         created = _util.get_entity_entry(ent_reg, target_eid) or created
+                created = _restore_rebound_entry_state(ent_reg, upd_fn, target_eid, old_snap, created)
                 return True, created
             if created_eid:
                 cur_eid = created_eid
@@ -1736,9 +1842,11 @@ def _rebind_entity_id_clean(
         _LOG.warning("Failed to rebind UniHome entity %s -> %s: %s", cur_eid, target_eid, err)
         return False, None
     cur_entry = _util.get_entity_entry(ent_reg, target_eid)
-    for src in meta_sources:
+    all_sources = (*meta_sources, old_snap) if old_snap is not None else meta_sources
+    for src in all_sources:
         _copy_missing_metadata(upd_fn, target_eid, src, cur_entry, include_sets=True)
         cur_entry = _util.get_entity_entry(ent_reg, target_eid) or cur_entry
+    cur_entry = _restore_rebound_entry_state(ent_reg, upd_fn, target_eid, old_snap, cur_entry)
     return True, cur_entry
 
 
@@ -1780,23 +1888,29 @@ def _collect_official_esphome_entries(
 
             dev_reg = dr.async_get(hass)
             entries_for_ce = getattr(dr, "async_entries_for_config_entry", None)
-            get_dev = getattr(dev_reg, "async_get_device", None)
-            if callable(entries_for_ce) and (not hex_mac or callable(get_dev)):
+            has_lookup = callable(getattr(dev_reg, "async_get_devices", None)) or callable(
+                getattr(dev_reg, "async_get_device", None)
+            )
+            if callable(entries_for_ce) and (not hex_mac or has_lookup):
                 for cid in matched_entry_ids:
                     for dev in entries_for_ce(dev_reg, cid):
                         if did := getattr(dev, "id", None):
                             dev_ids.add(did)
-                if hex_mac and callable(get_dev):
+                if hex_mac and has_lookup:
                     colon_mac = ":".join(hex_mac[i : i + 2] for i in range(0, 12, 2))
                     for conns in ({("mac", colon_mac)}, {("bluetooth", colon_mac)}):
-                        if (dev := get_dev(connections=conns)) is not None and (did := getattr(dev, "id", None)):
+                        if (dev := _util.get_device(dev_reg, connections=conns)) is not None and (
+                            did := getattr(dev, "id", None)
+                        ):
                             dev_ids.add(did)
                     for ident in (
                         ("esphome", hex_mac),
                         ("esphome", colon_mac),
                         ("esphome", colon_mac.upper()),
                     ):
-                        if (dev := get_dev(identifiers={ident})) is not None and (did := getattr(dev, "id", None)):
+                        if (dev := _util.get_device(dev_reg, identifiers={ident})) is not None and (
+                            did := getattr(dev, "id", None)
+                        ):
                             dev_ids.add(did)
             else:
                 for dev in _util.iter_device_entries(dev_reg):
@@ -1882,6 +1996,8 @@ class EspHomeHaBridge:
         "_reclaim_task",
         "_reclaim_dirty",
         "_handover_tasks",
+        "_bg_tasks",
+        "_device_info_cache",
         "_unsub_state",
         "_unsub_node",
         "_unsub_entry_changed",
@@ -1903,6 +2019,8 @@ class EspHomeHaBridge:
         self._reclaim_dirty: bool = False
         self._startup_reclaimed: bool = False
         self._handover_tasks: dict[str, Any] = {}
+        self._bg_tasks: set[Any] = set()
+        self._device_info_cache: dict[tuple[str, str], DeviceInfo] = {}
         self._unsub_state = self._manager.add_state_listener(self._on_state_frame)
         self._unsub_node = self._manager.add_node_listener(self._on_node_state)
         self._unsub_entry_changed = self._subscribe_entry_changed()
@@ -1973,9 +2091,11 @@ class EspHomeHaBridge:
                     self._cleanup_stale_duplicate_entities(node_id, spec)
                     if self._manager is not None and hasattr(self._manager, "disconnect"):
                         if self.is_node_connected(node_id) or getattr(self._manager, "persistent", False):
-                            _schedule_hass_task(
-                                getattr(self._rt, "hass", None),
-                                lambda nid=node_id: self._manager.disconnect(nid),
+                            self._track_bg_task(
+                                _schedule_hass_task(
+                                    getattr(self._rt, "hass", None),
+                                    lambda nid=node_id: self._manager.disconnect(nid),
+                                )
                             )
         if is_disabled_or_removed and not any_matched:
             self.reclaim_suffixed_entities()
@@ -2006,6 +2126,14 @@ class EspHomeHaBridge:
             add_done(_done)
         return True
 
+    def _track_bg_task(self, task: Any) -> Any:
+        if task is not None:
+            self._bg_tasks.add(task)
+            add_done = getattr(task, "add_done_callback", None)
+            if callable(add_done):
+                add_done(self._bg_tasks.discard)
+        return task
+
     def _maybe_start_persistent(self, node_id: str) -> None:
         hass = getattr(self._rt, "hass", None)
         create_task = getattr(hass, "async_create_task", None) if hass is not None else None
@@ -2016,7 +2144,7 @@ class EspHomeHaBridge:
             and callable(create_task)
             and callable(start_p)
         ):
-            create_task(start_p())
+            self._track_bg_task(create_task(start_p()))
 
     async def _async_disable_handover(self, entry: Any, node_id: str) -> None:
         await asyncio.sleep(0)
@@ -2171,6 +2299,7 @@ class EspHomeHaBridge:
             return False
 
     def build_device_info(self, node_id: str, mac: str) -> DeviceInfo:
+        cache_key = (node_id, mac.upper())
         spec = self._manager.get_spec(node_id)
         dinfo = _mgr_device_info(self._manager, node_id)
         clean_mac = (mac or (spec.mac if spec else "") or str(dinfo.get("mac_address") or "")).strip().upper()
@@ -2179,28 +2308,38 @@ class EspHomeHaBridge:
             or (spec.friendly_name if spec else "")
             or (spec.name if spec else node_id)
         )
+        mfr = str(dinfo.get("manufacturer") or "Espressif / ESPHome")
+        model = str(dinfo.get("model") or (spec.project if spec else "") or "ESPHome Node")
+        bt_mac = str(dinfo.get("bluetooth_mac_address") or "").strip().upper()
+        sw = str(dinfo.get("esphome_version") or "").strip()
+        host_url = f"http://{spec.host}" if spec is not None and spec.host and not is_fake_ip(spec.host) else ""
+        area = str(dinfo["suggested_area"]) if dinfo.get("suggested_area") else ""
+        meta_sig = (clean_mac, name, mfr, model, bt_mac, sw, host_url, area)
+        cached = self._device_info_cache.get(cache_key)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == meta_sig:
+            return cached[1]
         kw: dict[str, Any] = {
             "identifiers": {(DOMAIN, f"esphome:{clean_mac}" if clean_mac else f"esphome:{node_id}")},
             "name": name,
-            "manufacturer": str(dinfo.get("manufacturer") or "Espressif / ESPHome"),
-            "model": str(dinfo.get("model") or (spec.project if spec else "") or "ESPHome Node"),
+            "manufacturer": mfr,
+            "model": model,
         }
         conns: set[tuple[str, str]] = set()
         if len(clean_mac) == 17 and clean_mac.count(":") == 5:
             conns.add(("mac", clean_mac.lower()))
-        bt_mac = str(dinfo.get("bluetooth_mac_address") or "").strip().upper()
         if len(bt_mac) == 17 and bt_mac.count(":") == 5:
             conns.add(("bluetooth", bt_mac.lower()))
         if conns:
             kw["connections"] = conns
-        sw = str(dinfo.get("esphome_version") or "").strip()
         if sw:
             kw["sw_version"] = sw
-        if spec is not None and spec.host and not is_fake_ip(spec.host):
-            kw["configuration_url"] = f"http://{spec.host}"
-        if dinfo.get("suggested_area"):
-            kw["suggested_area"] = str(dinfo["suggested_area"])
-        return DeviceInfo(**kw)
+        if host_url:
+            kw["configuration_url"] = host_url
+        if area:
+            kw["suggested_area"] = area
+        info = DeviceInfo(**kw)
+        self._device_info_cache[cache_key] = (meta_sig, info)
+        return info
 
     async def async_refresh_versions(self, force: bool = False) -> None:
         if hasattr(self._rt, "is_esphome_enabled") and not self._rt.is_esphome_enabled():
@@ -2340,8 +2479,10 @@ class EspHomeHaBridge:
             try:
                 dev_reg = dr.async_get(hass)
                 target_ident = (DOMAIN, f"esphome:{mac}")
-                if callable(get_dev := getattr(dev_reg, "async_get_device", None)):
-                    d = get_dev(identifiers={target_ident})
+                if callable(getattr(dev_reg, "async_get_devices", None)) or callable(
+                    getattr(dev_reg, "async_get_device", None)
+                ):
+                    d = _util.get_device(dev_reg, identifiers={target_ident})
                     cand_devs = [d] if d is not None else []
                 else:
                     cand_devs = [
@@ -2495,14 +2636,16 @@ class EspHomeHaBridge:
             dreg = dev_reg or dr.async_get(hass)
         except Exception:
             return ""
-        get_dev = getattr(dreg, "async_get_device", None)
-        if not callable(get_dev):
+        if not (
+            callable(getattr(dreg, "async_get_devices", None))
+            or callable(getattr(dreg, "async_get_device", None))
+        ):
             return ""
-        unihome_dev = get_dev(identifiers={(DOMAIN, f"esphome:{clean_mac}")})
+        unihome_dev = _util.get_device(dreg, identifiers={(DOMAIN, f"esphome:{clean_mac}")}, config_entry_id=entry_id)
         if unihome_dev is None or getattr(unihome_dev, "area_id", None):
             return ""
         if entry_id:
-            dev_entries = {str(e) for e in (getattr(unihome_dev, "config_entries", ()) or ()) if e}
+            dev_entries = set(_util.device_config_entry_ids(unihome_dev))
             if dev_entries and str(entry_id) not in dev_entries:
                 return ""
         mac_set = {_util.norm_mac_colon(m) for m in (clean_mac, (dinfo or {}).get("bluetooth_mac_address") or "") if m}
@@ -2523,12 +2666,12 @@ class EspHomeHaBridge:
         for m in mac_set:
             hex_m = _clean_hex_mac(m)
             for ident in (("esphome", hex_m), ("esphome", m.lower()), ("esphome", m.upper())):
-                cand = get_dev(identifiers={ident})
+                cand = _util.get_device(dreg, identifiers={ident})
                 if _is_official_esphome(cand) and (aid := getattr(cand, "area_id", None)):
                     matched_areas.add(str(aid))
             for ckind in ("mac", "bluetooth"):
                 with contextlib.suppress(TypeError):
-                    cand = get_dev(connections={(ckind, m.lower())})
+                    cand = _util.get_device(dreg, connections={(ckind, m.lower())})
                     if _is_official_esphome(cand) and (aid := getattr(cand, "area_id", None)):
                         matched_areas.add(str(aid))
         if not matched_areas:
@@ -2876,16 +3019,7 @@ class EspHomeHaBridge:
                 from homeassistant.helpers import entity_registry as er
 
                 ent_reg = er.async_get(hass)
-                for_ce = getattr(er, "async_entries_for_config_entry", None)
-                ce_entries = list(
-                    for_ce(ent_reg, entry_id)
-                    if callable(for_ce)
-                    else [
-                        re_ent
-                        for re_ent in _util.iter_entity_entries(ent_reg)
-                        if getattr(re_ent, "config_entry_id", None) == entry_id
-                    ]
-                )
+                ce_entries = _util.entries_for_config_entry(ent_reg, entry_id)
                 for reg_entry in ce_entries:
                     ruid = str(getattr(reg_entry, "unique_id", "") or "")
                     if not ruid.startswith(mac_prefix) or ruid not in present_uids:
@@ -2987,16 +3121,21 @@ class EspHomeHaBridge:
             with contextlib.suppress(Exception):
                 from homeassistant.helpers import entity_registry as er
 
-                for reg_entry in ce_entries:
+                latest_ce_entries = _util.entries_for_config_entry(ent_reg, entry_id)
+                for reg_entry in latest_ce_entries:
                     ruid = str(getattr(reg_entry, "unique_id", "") or "")
                     if not ruid.startswith(mac_prefix):
                         continue
                     disabled_by = getattr(reg_entry, "disabled_by", None)
                     if ruid not in active_uids and disabled_by is None:
-                        ent_reg.async_update_entity(
-                            reg_entry.entity_id,
-                            disabled_by=er.RegistryEntryDisabler.INTEGRATION,
-                        )
+                        try:
+                            ent_reg.async_update_entity(
+                                reg_entry.entity_id,
+                                disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+                            )
+                        except Exception as err:
+                            _LOG.debug("Failed to disable stale ESPHome entity %s: %s", reg_entry.entity_id, err)
+                            continue
                         for live_ent in list(self._entities_by_node.get(node_id, ())):
                             if str(getattr(live_ent, "unique_id", "") or "") == ruid:
                                 if hasattr(live_ent, "_removed"):
@@ -3007,7 +3146,10 @@ class EspHomeHaBridge:
                         and ruid not in disabled_default_uids
                         and disabled_by == er.RegistryEntryDisabler.INTEGRATION
                     ):
-                        ent_reg.async_update_entity(reg_entry.entity_id, disabled_by=None)
+                        try:
+                            ent_reg.async_update_entity(reg_entry.entity_id, disabled_by=None)
+                        except Exception as err:
+                            _LOG.debug("Failed to re-enable ESPHome entity %s: %s", reg_entry.entity_id, err)
         return added_total
 
     def _on_state_frame(self, node_id: str, key: int, _state: Any) -> None:
@@ -3017,6 +3159,11 @@ class EspHomeHaBridge:
 
     def _on_node_state(self, node_id: str, connected: bool) -> None:
         if connected:
+            for k in [k for k in self._device_info_cache if k[0] == node_id]:
+                self._device_info_cache.pop(k, None)
+            for ent in self._entities_by_node.get(node_id, ()):
+                if hasattr(ent, "_cached_device_info"):
+                    ent._cached_device_info = None
             self.sync_node_entities(node_id)
         for ent in list(self._entities_by_node.get(node_id, ())):
             if hasattr(ent, "notify_state"):
@@ -3156,22 +3303,23 @@ class EspHomeHaBridge:
                 continue
 
             ha_dev = None
-            if dev_reg is not None:
-                get_dev = getattr(dev_reg, "async_get_device", None)
-                if callable(get_dev):
-                    for ident in (
-                        (DOMAIN, f"esphome:{mac}") if mac else None,
-                        (DOMAIN, f"esphome:{nid}"),
-                        (DOMAIN, f"esphome:{hex_mac}") if hex_mac else None,
-                    ):
-                        if ident is None:
-                            continue
-                        ha_dev = get_dev(identifiers={ident})
-                        if ha_dev is not None:
-                            break
-                    if ha_dev is None and len(mac) == 17:
-                        with contextlib.suppress(TypeError):
-                            ha_dev = get_dev(connections={("mac", mac.lower())})
+            if dev_reg is not None and (
+                callable(getattr(dev_reg, "async_get_devices", None))
+                or callable(getattr(dev_reg, "async_get_device", None))
+            ):
+                for ident in (
+                    (DOMAIN, f"esphome:{mac}") if mac else None,
+                    (DOMAIN, f"esphome:{nid}"),
+                    (DOMAIN, f"esphome:{hex_mac}") if hex_mac else None,
+                ):
+                    if ident is None:
+                        continue
+                    ha_dev = _util.get_device(dev_reg, identifiers={ident})
+                    if ha_dev is not None:
+                        break
+                if ha_dev is None and len(mac) == 17:
+                    with contextlib.suppress(TypeError):
+                        ha_dev = _util.get_device(dev_reg, connections={("mac", mac.lower())})
 
             reg_ents: list[Any] = []
             if ent_reg is not None and ha_dev is not None:
@@ -3379,6 +3527,12 @@ class EspHomeHaBridge:
                 task.cancel()
         if hasattr(self, "_handover_tasks"):
             self._handover_tasks.clear()
+        for task in list(getattr(self, "_bg_tasks", ())):
+            if task is not None and not task.done():
+                task.cancel()
+        if hasattr(self, "_bg_tasks"):
+            self._bg_tasks.clear()
+        self._device_info_cache.clear()
         self._adders.clear()
         self._added_uids.clear()
         self._entities_by_key.clear()

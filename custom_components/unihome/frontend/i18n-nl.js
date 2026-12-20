@@ -75,4 +75,5 @@ export default {
  ssh_plaintext: "Loopback-klare tekst verkiezen", ssh_probe: "Testen", ssh_enable: "Opslaan & inschakelen", ssh_clear: "Wissen",
  ssh_probe_ok: "Bereikbaar", ch_ssh_tunnel: "SSH-tunnel", ch_lan_direct: "LAN direct", ch_mtls: "mTLS",
  cloud_oauth_paste: "Plak omgeleide URL of code", cloud_oauth_submit: "OAuth voltooien", central_add_ip: "Handmatig hub-IP (zonder SSH)",
+ type_alarm_control_panel: "Alarmpaneel", type_number: "Nummer", type_select: "Selectie",
 };

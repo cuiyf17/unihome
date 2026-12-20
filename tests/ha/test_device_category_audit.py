@@ -311,11 +311,11 @@ async def test_esphome_entity_removal_hiding_and_firmware_uid(hass) -> None:
     await ent.async_added_to_hass()
     ent.notify_state()
     assert writes == 1
-    ent.enabled = False
+    ent.registry_entry = SimpleNamespace(disabled_by="user")
     state_obj.state = False
     ent.notify_state()
     assert writes == 1
-    ent.enabled = True
+    ent.registry_entry = None
     ent.add_to_platform_abort()
     state_obj.state = True
     ent.notify_state()
@@ -432,6 +432,7 @@ async def test_mqtt_immediate_session_close_and_mesh_state_store_reserve(tmp_pat
     assert "_loaded" in MeshStateStore.__slots__
     assert "_reserved_seq" in MeshStateStore.__slots__
     assert store._loaded is False
+    await store.ensure_seq_reserved(1, fsync=True)
     seq0 = store.next_seq(1)
     assert seq0 == 1
     assert store._reserved_seq == store.seq + SEQ_BLOCK_RESERVE

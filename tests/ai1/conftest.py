@@ -199,8 +199,10 @@ class FakeOpenAI:
 @pytest.fixture
 async def fake_ai():
     srv = await FakeOpenAI().start()
-    yield srv
-    await srv.stop()
+    try:
+        yield srv
+    finally:
+        await srv.stop()
 
 
 @pytest.fixture
@@ -208,8 +210,10 @@ async def session():
     import aiohttp
 
     s = aiohttp.ClientSession()
-    yield s
-    await s.close()
+    try:
+        yield s
+    finally:
+        await s.close()
 
 
 def status(code: int) -> Callable[[Any], web.Response]:

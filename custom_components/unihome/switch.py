@@ -4,11 +4,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from homeassistant.components import switch as ha_switch
-from homeassistant.components.switch import SwitchEntity
-from homeassistant.const import STATE_ON
+from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
+from homeassistant.const import STATE_ON, EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from unihome.core.device_classify import G2H_DEFAULT_MODEL
 from unihome.core.values import safe_bool
 
 from ._platform_helpers import make_platform_setup, video_device_info
@@ -22,10 +22,9 @@ class UniHomeSwitch(UniHomeEntity, RestoreEntity, SwitchEntity):
         super().__init__(rt, info, desc, use_device_name)
         self._restored: bool | None = None
         self._role = "on" if self.has("on") else "value"
-        dc_cls = getattr(ha_switch, "SwitchDeviceClass", None)
         raw_dc = getattr(desc, "device_class", None) or self.desc_opts.get("device_class")
-        if dc_cls is not None and raw_dc:
-            self._attr_device_class = coerce_device_class(dc_cls, raw_dc)
+        if raw_dc:
+            self._attr_device_class = coerce_device_class(SwitchDeviceClass, raw_dc)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -51,11 +50,12 @@ class UniHomeSwitch(UniHomeEntity, RestoreEntity, SwitchEntity):
 class UniHomeG2hIrSwitch(SwitchEntity):
     """Zero-polling switch for G2H 940nm infrared night-vision LEDs (``gpio62``)."""
 
-    __slots__ = ("_cfg", "_disabled", "_is_on", "rt", "source_id")
+    __slots__ = ("_cfg", "_disabled", "_is_on", "_sync_task", "rt", "source_id")
 
     _attr_has_entity_name = True
     _attr_should_poll = False
     _attr_icon = "mdi:led-on"
+    _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(self, rt: Any, source_id: str, cfg: Mapping[str, Any]) -> None:
         self.rt = rt
@@ -63,6 +63,7 @@ class UniHomeG2hIrSwitch(SwitchEntity):
         self._cfg: dict[str, Any] = dict(cfg)
         self._disabled = False
         self._is_on: bool | None = None
+        self._sync_task: Any = None
         self._attr_unique_id = f"unihome_video_ir_{source_id}"
         lang = str(getattr(rt, "language", "zh") or "zh").lower()
         self._attr_name = "红外夜视补光" if lang.startswith("zh") else "IR Night Vision LED"
@@ -82,7 +83,7 @@ class UniHomeG2hIrSwitch(SwitchEntity):
             self.source_id,
             self._cfg,
             default_manufacturer="Aqara",
-            default_model="lumi.camera.gwagl02",
+            default_model=G2H_DEFAULT_MODEL,
             use_kind_for_model=False,
         )
 
@@ -118,7 +119,17 @@ class UniHomeG2hIrSwitch(SwitchEntity):
                 return
         spawn = getattr(getattr(self, "hass", None), "async_create_task", None)
         if callable(spawn):
-            spawn(self.async_sync_state())
+            task = spawn(self.async_sync_state())
+            self._sync_task = task
+            if task is not None and hasattr(task, "add_done_callback"):
+                task.add_done_callback(lambda t: setattr(self, "_sync_task", None) if self._sync_task is t else None)
+
+    async def async_will_remove_from_hass(self) -> None:
+        task = getattr(self, "_sync_task", None)
+        self._sync_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        await super().async_will_remove_from_hass()
 
     async def async_sync_state(self) -> None:
         video = getattr(self.rt, "video", None)
@@ -144,9 +155,15 @@ class UniHomeG2hIrSwitch(SwitchEntity):
 async def _async_setup_video_switches(hass: Any, entry: Any, async_add_entities: Any) -> None:
     """Attach the dynamic G2H IR night-vision switch adder to ``rt.video``."""
     rt = getattr(entry, "runtime_data", None)
-    video = getattr(rt, "video", None) if rt is not None else None
+    if rt is None:
+        return
+    video = getattr(rt, "attached_video", None)
+    if video is None and not isinstance(getattr(type(rt), "video", None), property):
+        video = getattr(rt, "video", None)
     if video is not None:
         video.attach_switch_platform(async_add_entities)
+    else:
+        rt._pending_switch_adder = async_add_entities
 
 
 async_setup_entry = make_platform_setup(

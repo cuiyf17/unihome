@@ -27,8 +27,10 @@ from pathlib import Path
 from typing import Any
 
 from unihome.core.customizes.spec_patch import is_finite_number as _finite_num
+from unihome.core.spec_store import is_rodata_available
 
 DATA = Path(__file__).parent / "data" / "miio2miot.json"
+_DEFAULT_DATA = DATA
 _DATA_LOCK = threading.RLock()
 _PROP_KEY = re.compile(r"^prop\.(\d+)\.(\d+)$")
 _ACTION_KEY = re.compile(r"^action\.(\d+)\.(\d+)$")
@@ -266,8 +268,7 @@ class MiioModelMap:
         return {f"{s}.{p}": r.prop for (s, p), r in self.rules.items()}
 
 
-@lru_cache(maxsize=1)
-def _data_cached() -> dict[str, Any]:
+def _load_data_raw() -> dict[str, Any]:
     try:
         try:
             with open(DATA, "rb") as fh:
@@ -285,6 +286,11 @@ def _data_cached() -> dict[str, Any]:
         return {}
 
 
+@lru_cache(maxsize=1)
+def _data_cached() -> dict[str, Any]:
+    return _load_data_raw()
+
+
 def _data() -> dict[str, Any]:
     with _DATA_LOCK:
         return _data_cached()
@@ -292,14 +298,24 @@ def _data() -> dict[str, Any]:
 
 _data.cache_info = _data_cached.cache_info  # type: ignore[attr-defined]
 _data.cache_clear = _data_cached.cache_clear  # type: ignore[attr-defined]
-
-
+_ORIG_DATA_FN = _data
 _LOWER_CACHE: tuple[dict[str, Any], int, dict[str, str]] | None = None
 _ACTIVE_DATA_REF: tuple[dict[str, Any], int] | None = None
 
 
+def _use_rodata() -> bool:
+    return (
+        DATA == _DEFAULT_DATA
+        and _data is _ORIG_DATA_FN
+        and _data_cached.cache_info().currsize == 0
+        and is_rodata_available()
+    )
+
+
 def _sync_data_cache() -> dict[str, Any]:
     global _ACTIVE_DATA_REF
+    if _use_rodata():
+        return {}
     data = _data()
     with _DATA_LOCK:
         ref = _ACTIVE_DATA_REF
@@ -324,6 +340,10 @@ def clear_cache() -> None:
 def _lookup_raw(model: str) -> Any:
     """Look up ``model`` in the mapping table, prioritizing exact match then case-insensitive."""
     global _LOWER_CACHE
+    if _use_rodata():
+        from unihome.core.spec_store import get_spec_store
+
+        return get_spec_store().miio_raw(model)
     data = _data()
     if model in data:
         return data[model]
@@ -371,6 +391,13 @@ def _entry(model: str, depth: int = 0) -> dict[str, Any] | None:
 
 
 def models() -> list[str]:
+    if _use_rodata():
+        from unihome.core.spec_store import get_spec_store
+
+        fn = getattr(get_spec_store(), "miio_models", None)
+        if callable(fn):
+            return sorted(str(k) for k in fn())
+        return sorted(k for k in _load_data_raw() if isinstance(k, str))
     return sorted(k for k in _data() if isinstance(k, str))
 
 

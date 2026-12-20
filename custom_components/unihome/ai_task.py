@@ -116,7 +116,7 @@ class UniHomeAiTaskEntity(_UniHomeAiEntityMixin, ai_task.AITaskEntity):
                 raise HomeAssistantError("AI Task did not return valid JSON") from None
         else:
             data = cleaned or raw
-        record_assistant(chat_log, getattr(self, "entity_id", self._attr_unique_id), cleaned or str(data))
+        record_assistant(chat_log, getattr(self, "entity_id", None) or self._attr_unique_id, cleaned or str(data))
         return ai_task.GenDataTaskResult(
             conversation_id=conversation_id_for(chat_log),
             data=data,

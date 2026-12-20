@@ -205,10 +205,14 @@ assert.deepEqual(parsed, {{
   name: "客厅空调",
   did: "ac1",
   model: "xiaomi.aircondition.mt0",
+  urn: "",
+  fw: "",
+  protocol: "wifi",
   path: "central_mips",
   p50_ms: 17.9,
   home: "我的家",
   room: "客厅",
+  paths: [{{ name: "central_mips", p50_ms: 17.9, avail: true }}],
 }});
 assert.equal("ip" in parsed, false);
 assert.equal("mac" in parsed, false);

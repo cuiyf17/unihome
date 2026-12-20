@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -64,52 +65,47 @@ async def _child(n: int, seconds: float) -> dict:
     from tests.helpers import add_numbered_lights_plugs, light_plug_harness
     from unihome.core.types import TransportKind
 
-    ticks = count_loop_ticks(asyncio.get_running_loop())
+    with count_loop_ticks(asyncio.get_running_loop()) as ticks, tempfile.TemporaryDirectory(prefix="ha_load_") as tmp:
+        hass, h = light_plug_harness(tmp)
+        devs = add_numbered_lights_plugs(h, n)
+        t0 = time.perf_counter()
+        entry = await h.setup()              # poll off during setup (the stub waits for all tasks)
+        setup_s = time.perf_counter() - t0
+        entry.options = {**entry.options, "poll_interval": 60}   # then the normal 60 s safety poll
+        entry.runtime_data.start_polling()
+        await asyncio.sleep(1.0)
+        ents = len(h.entities(entry))
+        tr = h.transports[TransportKind.XIAOMIHUB]
 
-    tmp = Path(os.environ.get("KIROCREW_SCRATCH") or os.environ.get("TMPDIR") or "/tmp") / f"ha_load_{os.getpid()}"
-    tmp.mkdir(parents=True, exist_ok=True)
-    hass, h = light_plug_harness(str(tmp))
-    devs = add_numbered_lights_plugs(h, n)
-    t0 = time.perf_counter()
-    entry = await h.setup()              # poll off during setup (the stub waits for all tasks)
-    setup_s = time.perf_counter() - t0
-    entry.options = {**entry.options, "poll_interval": 60}   # then the normal 60 s safety poll
-    entry.runtime_data.start_polling()
-    await asyncio.sleep(1.0)
-    _ = setup_s = time.perf_counter() - t0
-    ents = len(h.entities(entry))
-    tr = h.transports[TransportKind.XIAOMIHUB]
+        async def window(push: bool) -> dict:
+            c0, k0, w0 = time.process_time(), ticks[0], time.perf_counter()
+            sent = 0
+            driver = 0                       # our own 0.1 s pacing sleeps, subtracted below
+            if push:      # every device once per minute, spread evenly
+                per_s = n / 60.0
+                due = 0.0
+                while time.perf_counter() - w0 < seconds:
+                    due += per_s * 0.1
+                    while due >= 1:
+                        d = devs[sent % n]
+                        tr.emit(d.did, 2, 1, bool(sent // n % 2 == 0))
+                        sent += 1
+                        due -= 1
+                    await asyncio.sleep(0.1)
+                    driver += 1
+            else:
+                await asyncio.sleep(seconds)
+            wall = time.perf_counter() - w0
+            cpu = time.process_time() - c0
+            return {"cpu_s_per_min": round(cpu * 60 / wall, 3),
+                    "wakeups_per_s": round((ticks[0] - k0 - driver) / wall, 1),
+                    "pushes": sent, "rss_mb": _rss_mb()}
 
-    async def window(push: bool) -> dict:
-        c0, k0, w0 = time.process_time(), ticks[0], time.perf_counter()
-        sent = 0
-        driver = 0                       # our own 0.1 s pacing sleeps, subtracted below
-        if push:      # every device once per minute, spread evenly
-            per_s = n / 60.0
-            due = 0.0
-            while time.perf_counter() - w0 < seconds:
-                due += per_s * 0.1
-                while due >= 1:
-                    d = devs[sent % n]
-                    tr.emit(d.did, 2, 1, bool(sent // n % 2 == 0))
-                    sent += 1
-                    due -= 1
-                await asyncio.sleep(0.1)
-                driver += 1
-        else:
-            await asyncio.sleep(seconds)
-        wall = time.perf_counter() - w0
-        cpu = time.process_time() - c0
-        return {"cpu_s_per_min": round(cpu * 60 / wall, 3),
-                "wakeups_per_s": round((ticks[0] - k0 - driver) / wall, 1),
-                "pushes": sent, "rss_mb": _rss_mb()}
-
-    idle = await window(False)
-    busy = await window(True)
-    await hass.config_entries.async_unload(entry.entry_id)
-    import shutil
-
-    shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            idle = await window(False)
+            busy = await window(True)
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
     return {"devices": n, "entities": ents, "setup_s": round(setup_s, 2), "idle": idle, "push_1_per_min": busy}
 
 

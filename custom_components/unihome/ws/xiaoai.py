@@ -14,9 +14,9 @@ import logging
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
 
+from ..core.redact import scrub
 from .common import _answer, _fail as _common_fail, _need_ident, _need_rt, make_ws_cmd
 
 _LOG = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ def _fail(connection: Any, msg: dict, e: Exception) -> None:
     from unihome.voice.xiaoai_bridge import BridgeSettingsError
 
     if isinstance(e, BridgeSettingsError):
-        connection.send_error(msg["id"], "invalid_format", str(e)[:200])
+        connection.send_error(msg["id"], "invalid_format", scrub(str(e))[:200])
     elif isinstance(e, MinaAuthError):
         connection.send_error(
             msg["id"],
@@ -44,7 +44,7 @@ def _fail(connection: Any, msg: dict, e: Exception) -> None:
             "the cloud login has no session XiaoAI can use",
         )
     elif isinstance(e, MinaError):
-        connection.send_error(msg["id"], "xiaoai_cloud", str(e)[:200])
+        connection.send_error(msg["id"], "xiaoai_cloud", scrub(str(e))[:200])
     else:
         _common_fail(connection, msg, e, logger=_LOG, level=logging.DEBUG)
 
@@ -117,10 +117,4 @@ async def ws_xiaoai_speaker_set(hass: HomeAssistant, connection: Any, msg: dict)
 XIAOAI_COMMANDS = (ws_xiaoai_status, ws_xiaoai_speakers, ws_xiaoai_settings_set,
                    ws_xiaoai_speaker_set)
 
-
-def async_register(hass: HomeAssistant) -> None:
-    for cmd in XIAOAI_COMMANDS:
-        websocket_api.async_register_command(hass, cmd)
-
-
-__all__ = ["XIAOAI_COMMANDS", "async_register"]
+__all__ = ["XIAOAI_COMMANDS"]

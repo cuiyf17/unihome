@@ -5,6 +5,7 @@
     "assist_pipeline",
     "bluetooth",
     "conversation",
+    "google_assistant",
     "homekit",
     "network",
     "recorder"
@@ -23,9 +24,12 @@
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/elvin-li/unihome/issues",
+  "loggers": [
+    "unihome"
+  ],
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.4.2",
+  "version": "0.6.15",
   "zeroconf": [
     "_miot-central._tcp.local.",
     "_aqara._tcp.local.",

@@ -227,8 +227,14 @@ def decode_command(spec: EntitySpec, payload: str) -> Any:
 
 def decode_int(payload: str, lo: int, hi: int) -> int:
     try:
-        v = int(float(payload.strip()))
+        num = float(payload.strip())
     except ValueError:
+        raise EntityError(f"bad integer {payload!r}") from None
+    if not math.isfinite(num):
+        raise EntityError(f"bad integer {payload!r}")
+    try:
+        v = int(num)
+    except (ValueError, OverflowError):
         raise EntityError(f"bad integer {payload!r}") from None
     if not lo <= v <= hi:
         raise EntityError(f"value {v} outside {lo}..{hi}")

@@ -12,8 +12,10 @@ from unihome.platforms._lan_common import (
     cached_spec_doc,
     light_spec_doc,
     make_lazy_spec_getattr,
+    make_mac_or_raw_did,
     norm_mac_colon,
     norm_mac_compact,
+    opt_int,
     spec_prop,
 )
 
@@ -114,13 +116,7 @@ def get_spec_doc() -> dict[str, Any]:
 
 def make_did(identifier: str) -> str:
     """Build a deterministic ``wiz:<id>`` device identifier."""
-    raw = str(identifier or "").strip()
-    if raw.startswith(DID_PREFIX):
-        return raw
-    compact = norm_mac_compact(raw).lower()
-    if len(compact) == 12 and all(c in "0123456789abcdef" for c in compact):
-        return f"{DID_PREFIX}{compact}"
-    return f"{DID_PREFIX}{raw}"
+    return make_mac_or_raw_did(DID_PREFIX, identifier, lower_mac=True)
 
 
 def device_info(
@@ -154,12 +150,7 @@ def device_info(
 
 
 def _opt_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return round(float(value))
-    except (TypeError, ValueError):
-        return None
+    return opt_int(value, allow_bool=False, round_float=True)
 
 
 def _parse_color(value: Any) -> tuple[int, int, int]:

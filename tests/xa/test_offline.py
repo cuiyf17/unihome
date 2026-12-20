@@ -11,6 +11,7 @@ from unihome.core.types import DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.transports.base import TransportError
 from unihome.transports.cloud import CloudError
 
+from tests.helpers import wait_until
 from tests.ha.conftest import FAKE_TOKEN, LIGHT_URN, PLUG_URN
 from .conftest import DOMAIN, FakeTransport, stored_account
 
@@ -161,7 +162,7 @@ async def test_central_device_list_timeout_then_recovery_without_restart(hass, h
     central = harness.transports[TransportKind.CENTRAL_MIPS]
     assert central.attempts == 1 and not central.health.connected
 
-    await asyncio.sleep(0.4)          # it retries by itself
+    await wait_until(lambda: central.attempts >= 2 and rt.hub.device("c1").online is True, timeout=5.0)
     await hass.async_block_till_done()
     assert central.attempts == 2
     for did in ("c1", "c2"):
@@ -180,7 +181,10 @@ async def test_central_device_list_timeout_then_recovery_without_restart(hass, h
         rt.supervisor.reads.boot_read.pop(did, None)
     await central._connect()
     rt.supervisor._tick()
-    await asyncio.sleep(0.6)
+    await wait_until(
+        lambda: rt.available("c1") and rt.available("c2") and set(rt.supervisor.reads.last_read) == {"c1", "c2"},
+        timeout=5.0,
+    )
     await hass.async_block_till_done()
     assert rt.available("c1") and rt.available("c2")
     assert set(rt.supervisor.reads.last_read) == {"c1", "c2"}      # re-read after recovery

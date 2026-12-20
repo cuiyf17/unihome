@@ -1,3 +1,5 @@
+from typing import Any
+
 from homeassistant.components._base import Entity, StrEnum
 
 
@@ -9,4 +11,6 @@ class SourceType(StrEnum):
 
 
 class TrackerEntity(Entity):
-    pass
+    @property
+    def source_type(self) -> Any:
+        return getattr(self, "_attr_source_type", None)

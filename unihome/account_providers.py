@@ -232,10 +232,29 @@ def _is_self_signed_ca_pem(pem_bytes: bytes) -> bool:
         return False
 
 
-async def fetch_peer_ca(host: str, port: int, bundle: Any, timeout: float = 5.0) -> bytes:
-    """PEM of the hub's root CA (when sent) or leaf cert for TOFU pinning."""
+def _select_peer_ca(chain_ders: list[bytes]) -> bytes:
     from unihome.transports.central_mips.certs import is_ca_cert
 
+    chain_pems = [ssl.DER_cert_to_PEM_cert(der).encode("ascii") for der in chain_ders]
+    all_pem = b"".join(chain_pems)
+    known_root = mijia_root_from(all_pem)
+    if known_root:
+        return known_root
+    if getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0):
+        known_ca = mijia_ca_bundle_from(all_pem)
+        if known_ca:
+            return known_ca
+    for pem_b in chain_pems:
+        if _is_self_signed_ca_pem(pem_b):
+            return pem_b
+    for pem_b in chain_pems:
+        if not is_ca_cert(pem_b):
+            return pem_b
+    return chain_pems[0]
+
+
+async def fetch_peer_ca(host: str, port: int, bundle: Any, timeout: float = 5.0) -> bytes:
+    """PEM of the hub's root CA (when sent) or leaf cert for TOFU pinning."""
     ctx = await asyncio.to_thread(_client_ctx_for_fetch, bundle)
     async with asyncio.timeout(timeout):
         _r, w = await asyncio.open_connection(host, port, ssl=ctx)
@@ -245,27 +264,11 @@ async def fetch_peer_ca(host: str, port: int, bundle: Any, timeout: float = 5.0)
         chain = chain_fn() if callable(chain_fn) else None
         if chain:
             enc_der = getattr(ssl, "ENCODING_DER", 2)
-            chain_pems = [
-                ssl.DER_cert_to_PEM_cert(
-                    c if isinstance(c, bytes) else c.public_bytes(enc_der)
-                ).encode("ascii")
+            chain_ders = [
+                c if isinstance(c, bytes) else c.public_bytes(enc_der)
                 for c in chain
             ]
-            all_pem = b"".join(chain_pems)
-            known_root = mijia_root_from(all_pem)
-            if known_root:
-                return known_root
-            if getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0):
-                known_ca = mijia_ca_bundle_from(all_pem)
-                if known_ca:
-                    return known_ca
-            for pem_b in chain_pems:
-                if _is_self_signed_ca_pem(pem_b):
-                    return pem_b
-            for pem_b in chain_pems:
-                if not is_ca_cert(pem_b):
-                    return pem_b
-            return chain_pems[0]
+            return await asyncio.to_thread(_select_peer_ca, chain_ders)
         der = sslobj.getpeercert(binary_form=True)
     finally:
         w.close()
@@ -362,6 +365,7 @@ class PinningCertProvider:
         self._lock = asyncio.Lock()
         self._known_ca: bytes | None = None
         self._root_miss_until: float = 0.0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     async def _bundle(self) -> Any:
         from unihome.transports.central_mips import CertsUnavailable
@@ -599,13 +603,27 @@ class PinningCertProvider:
         if removed and self._persist is not None:
             res = self._persist("central_pins", dict(self.pins))
             if res is not None and inspect.isawaitable(res):
+                async def _run_persist(aw: Any) -> None:
+                    await aw
+
                 try:
-                    asyncio.get_running_loop().create_task(res)
+                    loop = asyncio.get_running_loop()
                 except RuntimeError:
                     close = getattr(res, "close", None)
                     if callable(close):
                         close()
+                else:
+                    task = loop.create_task(_run_persist(res))
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._on_persist_done)
         return removed
+
+    def _on_persist_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                _LOG.warning("persisting central_pins failed: %s", type(exc).__name__)
 
     def report_auth_failure(self) -> Any:
         """The hub refused the client cert: let the cert's owner renew it."""

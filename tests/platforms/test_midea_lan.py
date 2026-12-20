@@ -802,7 +802,7 @@ def test_midea_platform_registry_entities_and_options() -> None:
     clim_ac = next(e for e in ents_ac if e.platform is EntityPlatform.CLIMATE)
     assert clim_ac.props["target_temperature"].siid == 2
     assert clim_ac.props["target_temperature"].piid == 3
-    assert clim_ac.options["temp_range"] == (12.0, 43.0, 0.5)
+    assert clim_ac.options["temp_range"] == (13.0, 43.0, 0.5)
     assert "swing" in clim_ac.props and "swing_horizontal" in clim_ac.props
 
     ents_cc = build_entities(parse_spec(SPEC_DOC_CC), MODEL_CC, hide_non_standard=False)

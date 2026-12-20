@@ -1,5 +1,5 @@
 // Lazy-loaded device control and settings dialog view.
-import { COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, haFormatState, hasValState, isIsoTimestamp, isZhLang, lazyDraft, openMoreInfo, opt, pickLocale, rangeSlider, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
+import { areClipUrlsFresh, bumpClipCacheVersion, COMMON_STATE_ZH, copyText, ensureStyle, esc as _esc, fieldHtml, fmtBytes, fmtClipBytes, fmtClipDuration, fmtClipEventType, fmtClipTime, fmtEventTime, fmtFloat, fmtIsoFinishTime, fmtLocalFullTime, fmtMs, fmtOptionLabel, fmtRelTime, fmtScaledValUnit, fmtStep, fmtUnit, fmtUptime, getClipCacheVersion, haFormatState, hasValState, isClipUrlFresh, isIsoTimestamp, isZhLang, lazyDraft, openCameraArchive, openMoreInfo, opt, pickLocale, rangeSlider, safeClipUrl, safeImgSrc, safeNum, setHaWebRtcMuted, sliderPct, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, syncHaWebRtcVideo } from "./view-utils.js";
 
 export { fmtBytes, fmtScaledValUnit, fmtUnit, fmtUptime };
 
@@ -190,6 +190,14 @@ const L = {
     lg_return_editor: "返回灯组管理",
     lg_return_missing: "原灯组已不存在或无权限访问",
     lg_selected_other: "已选成员（当前筛选外或未在候选列表）",
+    cur_state_title: "当前开关与运行状态",
+    log_title: "状态变更日志",
+    log_empty_24h: "近 24 小时暂无状态变更记录",
+    log_empty_7d: "近 7 天暂无状态变更记录",
+    log_refresh: "刷新日志",
+    log_more: "展开更多",
+    log_less: "收起",
+    changed_at: "变更于",
   },
   en: {
     tab_control: "Control",
@@ -377,6 +385,14 @@ const L = {
     lg_return_editor: "Back to Group Manager",
     lg_return_missing: "Original light group no longer exists or is inaccessible",
     lg_selected_other: "Selected members (outside current filter or candidate list)",
+    cur_state_title: "Current Switch & Operating State",
+    log_title: "Activity Log",
+    log_empty_24h: "No state changes in the last 24h",
+    log_empty_7d: "No state changes in the last 7 days",
+    log_refresh: "Refresh logs",
+    log_more: "Show more",
+    log_less: "Show less",
+    changed_at: "Changed",
   },
 };
 
@@ -384,7 +400,7 @@ const HVAC_ZH={off:"关闭",cool:"制冷",heat:"制热",dry:"除湿",fan_only:"�
 const FAN_ZH={auto:"自动",breeze:"微风",low:"低风","medium low":"中低",medium_low:"中低","medium-low":"中低",medium:"中风",mid:"中风",middle:"中风","medium high":"中高",medium_high:"中高","medium-high":"中高",high:"高风",basic:"标准","full speed":"强力",full_speed:"强力",quiet:"静音",silent:"静音",mute:"静音",turbo:"强力",strong:"强力",boost:"强力",full:"强力",sleep:"睡眠",natural:"自然风",gentle:"柔风",soft:"柔风",diffuse:"柔风"};
 const PRESET_ZH={none:"常规",normal:"常规",standard:"标准",smart:"智能","clothes drying":"干衣",clothes_drying:"干衣",continuous:"连续",eco:"节能",away:"离家",boost:"强力",turbo:"强力",comfort:"舒适",home:"在家",sleep:"睡眠",activity:"活动",quiet:"静音",silent:"静音",auto:"自动",baby:"母婴",health:"健康","wind free":"无风感","anti direct":"防直吹",heater:"电辅热"};
 const SWING_ZH={on:"开启",off:"关闭",vertical:"上下扫风",horizontal:"左右扫风",both:"立体扫风",auto:"自动扫风",all:"全向扫风",none:"定风"};
-const CONN_ZH={conn_mesh:"蓝牙 Mesh 网关",conn_ble:"蓝牙直连 (BLE)",conn_zigbee:"Zigbee 网关",conn_wifi:"Wi-Fi 局域网",conn_zhonghong:"中弘中央空调网关",mesh:"蓝牙 Mesh",ble:"蓝牙 (BLE)",zigbee:"Zigbee",wifi:"Wi-Fi",lan:"局域网直连",cloud:"米家云端",zhonghong:"中弘中央空调网关",haier:"海尔本地直连",home_connect:"Home Connect 云端",homeconnect:"博西局域网",aqara:"绿米局域网",esphome:"ESPHome 本地直连",matter:"Matter",thread:"Thread",light_group:"本地联动灯组"};
+const CONN_ZH={conn_mesh:"蓝牙 Mesh 网关",conn_ble:"蓝牙直连 (BLE)",conn_zigbee:"Zigbee 网关",conn_wifi:"Wi-Fi 局域网",conn_zhonghong:"中弘中央空调网关",mesh:"蓝牙 Mesh",ble:"蓝牙 (BLE)",zigbee:"Zigbee",wifi:"Wi-Fi",lan:"局域网直连",cloud:"米家云端",zhonghong:"中弘中央空调网关",haier:"海尔本地直连",home_connect:"Home Connect 云端",homeconnect:"博西局域网",aqara:"绿米局域网",esphome:"ESPHome 本地直连",matter:"Matter",thread:"Thread",light_group:"本地联动灯组",ha_entity:"HA 现有实体"};
 const ENT_ZH={switch:"开关","switch status":"电源开关",light:"照明开关","indicator light":"指示灯","physical controls locked":"童锁","child lock":"童锁","power-on state":"上电默认状态","default power-on state":"上电默认状态",firmware:"固件版本",battery:"电量","battery level":"电池电量",temperature:"温度","indoor temperature":"室内温度","target temperature":"目标温度","relative humidity":"相对湿度",humidity:"湿度",illumination:"光照度",illuminance:"光照度","motion detection":"人体移动","occupancy status":"存在状态","no motion duration":"无人持续时间",fault:"设备故障","device fault":"设备故障","air conditioner fault":"空调故障","air conditioner":"空调","working time":"运行时长","filter life level":"滤芯剩余寿命","fan level":"风速档位",mode:"运行模式","delay off":"延时关闭","flex switch":"凌动模式","wireless switch":"转无线开关","normal switch":"普通开关","inching switch":"点动开关","turn off indicator light":"关闭指示灯","night light":"夜灯开关","night light switch":"夜灯开关","color temperature":"色温",brightness:"亮度",volume:"音量",mute:"静音",smoke:"烟雾告警",gas:"燃气告警","water leak":"漏水检测",moisture:"浸水状态",door:"门磁状态",lock:"门锁状态",conductivity:"土壤电导率",formaldehyde:"甲醛浓度","idle time":"无人时长",power:"电源",remote:"遥控器",motion:"人体移动",led:"指示灯",sleep:"睡眠状态",supply:"供电","has someone duration":"有人持续时长","no one duration":"无人持续时长","customized property":"自定义属性","door open":"门状态","pause program":"暂停程序","resume program":"继续程序","start program":"启动程序","stop program":"停止程序","remaining time":"剩余时间","program progress":"程序进度","silence on demand":"按需静音",pair:"配对"};
 const STATE_ZH={...COMMON_STATE_ZH,"no faults":"无故障","no fault":"无故障",detected:"检测到",clear:"未检测到",occupied:"有人",unoccupied:"无人",breeze:"微风",low:"低","medium low":"中低",medium_low:"中低",medium:"中","medium high":"中高",medium_high:"中高",high:"高",quiet:"静音",silent:"静音",strong:"强力",turbo:"强力",boost:"强力",eco:"节能",comfort:"舒适",standard:"标准",sleep:"睡眠",natural:"自然风",warm:"暖光",cool:"冷光",daylight:"日光",default:"默认",remember:"断电记忆","power off":"默认关闭","power on":"默认开启","always on":"常亮","always off":"常灭","normal switch":"普通开关","wireless switch":"无线开关","flex switch":"凌动开关","inching switch":"点动开关",leak:"漏水告警",overheat:"过热告警",enabled:"已启用",disabled:"已禁用",false:"关闭",true:"开启","not charging":"未充电","authorized always":"始终允许","authorized when in use":"使用时允许",...HVAC_ZH};
 const EVENT_TYPE_ZH={click:"单击",single:"单击",single_click:"单击",press:"按压",short_press:"短按",double:"双击",double_click:"双击",double_press:"双击",hold:"长按",long_press:"长按",long_click:"长按",long_click_press:"长按",ring:"响铃",doorbell:"门铃",motion:"移动触发",detected:"检测到",cleared:"已恢复",opened:"已打开",closed:"已关闭",rotate:"旋转",shake:"摇一摇",flip:"翻转",locked:"已上锁",unlocked:"已解锁",alarm:"告警"};
@@ -571,8 +587,9 @@ const RGB_SWATCHES = [
 export const STYLES = `
 .dlg-scrim{position:fixed;inset:0;z-index:9998;background:light-dark(rgba(15,23,42,.38),rgba(2,6,23,.68));touch-action:none}
 .dlg-scrim[hidden]{display:none !important}
-dialog.dev-dlg{padding:0;border:1px solid color-mix(in oklab,var(--uh-div) 92%,transparent);border-radius:24px;background:#f4f6f9;background:var(--primary-background-color,var(--uh-s0,#f4f6f9));color:#1a202c;color:var(--primary-text-color,var(--uh-pt,#1a202c));width:min(94vw,544px);max-width:544px;max-height:min(90dvh,860px);box-shadow:0 8px 24px rgba(15,23,42,.14);margin:auto;overflow:hidden;overscroll-behavior:contain}
+dialog.dev-dlg{padding:0;border:1px solid color-mix(in oklab,var(--uh-div) 92%,transparent);border-radius:24px;background:#f4f6f9;background:var(--primary-background-color,var(--uh-s0,#f4f6f9));color:#1a202c;color:var(--primary-text-color,var(--uh-pt,#1a202c));width:min(94vw,544px);max-width:544px;height:fit-content;max-height:min(90vh,860px);max-height:min(90dvh,860px);box-shadow:0 8px 24px rgba(15,23,42,.14);margin:auto;overflow:hidden;overscroll-behavior:contain}
 dialog.dev-dlg[open]{display:flex;flex-direction:column;opacity:1;transform:none;animation:uhDlgIn .18s cubic-bezier(.22,1,.36,1)}
+dialog.dev-dlg[open]:empty{display:none !important}
 dialog.dev-dlg[open]:not(:modal){position:fixed;inset:0;z-index:9999;margin:auto}
 dialog.dev-dlg.ios-sheet[open]{position:fixed;top:auto;left:0;right:0;bottom:0;z-index:9999;width:100%;max-width:100%;height:85vh;height:85dvh;max-height:92vh;max-height:92dvh;margin:0;border-radius:24px 24px 0 0;border-bottom:0;box-shadow:none;display:flex !important;flex-direction:column !important;opacity:1 !important;transform:none !important;animation:none !important;visibility:visible !important;-webkit-transform:translateZ(0)}
 dialog.dev-dlg.ios-sheet .dlg-grab{display:block;width:40px;height:4px;margin:10px auto 0}
@@ -756,7 +773,15 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .ht-svg-wrap{position:relative;touch-action:pan-y;user-select:none}
 .ht-svg{display:block;width:100%;height:auto;overflow:visible}
 .ht-tooltip{position:absolute;top:6px;inset-inline-start:10px;z-index:3;pointer-events:none;padding:4px 9px;border-radius:9px;font-size:11.5px;font-weight:500;background:color-mix(in oklab,var(--uh-s1) 94%,var(--uh-s0));border:1px solid var(--uh-div);box-shadow:0 3px 10px rgba(15,23,42,.12);white-space:nowrap}
-.ht-tooltip[hidden]{display:none !important}
+.ht-tooltip[hidden],.ht-svg [hidden]{display:none !important}
+.ht-note{margin:2px 0 0;font-size:11.5px;text-align:center;color:var(--uh-sec)}
+.ht-stat-pair{display:grid;gap:3px;margin-top:2px}
+.ht-sv{display:flex;align-items:baseline;gap:4px;min-inline-size:0;flex-wrap:wrap}
+.ht-sv b{font-size:12.5px}
+.ht-sv em{font-style:normal;font-size:10.5px;color:var(--uh-sec);margin-inline-start:auto}
+.ht-dot{width:6px;height:6px;border-radius:50%;flex:none;align-self:center}
+.ht-ax-t{fill:light-dark(#c2410c,#fb923c)}
+.ht-ax-h{fill:light-dark(#0369a1,#38bdf8)}
 .ht-shimmer{height:152px;border-radius:12px;background:linear-gradient(90deg,color-mix(in oklab,var(--uh-sec) 8%,transparent) 25%,color-mix(in oklab,var(--uh-sec) 15%,transparent) 50%,color-mix(in oklab,var(--uh-sec) 8%,transparent) 75%);background-size:200% 100%;animation:htShimmer 1.3s infinite linear}
 @keyframes htShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .ht-empty{min-height:110px;display:flex;align-items:center;justify-content:center;font-size:12.5px;color:var(--uh-sec);border-radius:12px;border:1px dashed var(--uh-div)}
@@ -778,6 +803,31 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .dev-presets.ctr{justify-content:center}
 .mi-copy-btn{min-height:24px;padding:2px 8px;font-size:11.5px;text-transform:none;letter-spacing:0}
 .f1{flex:1}
+.ios-ic.on{background:color-mix(in oklab,var(--dlg-acc) 20%,transparent);color:var(--dlg-acc)}
+.bento-sub{font-size:11px;color:var(--uh-sec);margin-top:-2px}
+.dev-log-hd{flex-wrap:wrap;gap:6px}
+.dev-log-acts{margin-inline-start:auto;display:inline-flex;align-items:center;gap:6px}
+.dev-log-list{list-style:none;margin:0;padding:0}
+.dev-log-item{display:flex;align-items:flex-start;gap:10px;padding:10px 16px;border-top:1px solid color-mix(in oklab,var(--uh-div) 84%,transparent)}
+.dev-log-item:first-child{border-top:0}
+.dev-log-dot{width:8px;height:8px;border-radius:50%;margin-top:6px;flex:none;background:color-mix(in oklab,var(--uh-sec) 45%,transparent)}
+.dev-log-dot.ok{background:var(--uh-ok,#10b981)}
+.dev-log-dot.warn{background:var(--uh-warn,#f59e0b)}
+.dev-log-dot.err{background:var(--uh-err,#ef4444)}
+.dev-log-main{flex:1;min-inline-size:0;display:grid;gap:2px}
+.dev-log-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px}
+.dev-log-top b{font-weight:550;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-log-src{font-size:11.5px;color:var(--uh-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-log-time{flex:none;font-size:11.5px;color:var(--uh-sec);white-space:nowrap;margin-top:2px}
+.dev-log-foot{padding:8px 16px 12px;border-top:1px solid color-mix(in oklab,var(--uh-div) 84%,transparent);display:flex;justify-content:center}
+.dev-log-empty{padding:16px;text-align:center;font-size:12.5px;color:var(--uh-sec)}
+.dev-log-shimmer{padding:12px 16px;display:grid;gap:8px}
+.dev-log-shimmer i{display:block;height:14px;border-radius:6px;background:linear-gradient(90deg,color-mix(in oklab,var(--uh-sec) 8%,transparent) 25%,color-mix(in oklab,var(--uh-sec) 15%,transparent) 50%,color-mix(in oklab,var(--uh-sec) 8%,transparent) 75%);background-size:200% 100%;animation:htShimmer 1.3s infinite linear}
+.dev-clip-list{display:grid;gap:8px;padding:10px 14px}
+.dev-clip-row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;border:1px solid var(--uh-div);background:color-mix(in oklab,var(--uh-s2) 32%,var(--uh-s1))}
+.dev-clip-thumb{width:96px;height:54px;object-fit:cover;border-radius:8px;background:var(--uh-s1);flex:none}
+.dev-clip-player{padding:10px 14px;border-bottom:1px solid var(--uh-div)}
+.dev-clip-player video{width:100%;max-height:300px;border-radius:10px;background:#000;display:block}
 @media (max-width:600px){
   dialog.dev-dlg{width:100%;max-width:100%;height:85vh;height:85dvh;max-height:92vh;max-height:92dvh;margin:auto 0 0;border-radius:24px 24px 0 0}
   dialog.dev-dlg[open]{animation:none}
@@ -786,6 +836,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
   .dlg-grab{display:block}
   .mi-scenes{grid-template-columns:repeat(2,minmax(0,1fr))}
   .bento-grid,.raw-grid,.aq-grid{grid-template-columns:1fr}
+  .dev-clip-row{flex-wrap:wrap}
   .route-flow{flex-wrap:wrap;gap:6px}
   .route-flow .line{min-width:12px}
   .ios-row-top .spark{display:none}
@@ -796,9 +847,10 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
   .lg-pick-row .lg-set-btn{margin-inline-start:auto}
 }
 @media (pointer:coarse){.mi-seg-btn{min-height:38px;padding:7px 14px}}
-@media (prefers-reduced-motion:reduce){dialog.dev-dlg[open],.mi-lamp-orb,.mi-curt-l,.mi-curt-r{transition:none !important;animation:none !important}}
+@media (prefers-reduced-motion:reduce){dialog.dev-dlg[open],.mi-lamp-orb,.mi-curt-l,.mi-curt-r,.dev-log-shimmer i,.ht-shimmer{transition:none !important;animation:none !important}}
 @media (forced-colors:active){
   dialog.dev-dlg,.mi-stage,.ios-group,.bento-tile,.dev-fold{border:1.5px solid CanvasText}
+  .dev-log-dot{border:1px solid CanvasText}
   .dev-tabs [role="tab"][aria-selected="true"]{color:Highlight}
   .dev-tabs [role="tab"][aria-selected="true"]::after{border-block-end:3px solid Highlight}
 }
@@ -833,18 +885,30 @@ export function initDialog(dlg, panel) {
   if (!dlg || dlg._uhInit) return;
   dlg._uhInit = true;
   dlg.addEventListener("close", () => {
-    stopAllHaWebRtc("dlg:");
+    if (dlg.open || dlg.hasAttribute?.("open") || dlg._opening) return;
+    stopAllHaWebRtc("dlg:", panel);
     if (panel._s.devDid || panel._s.devCfg) { panel._s.devDid = ""; panel._s.devTab = ""; panel._s.devCfg = 0; }
     if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
     if (panel._scrim) panel._scrim.hidden = true;
     dlg.classList?.remove("ios-sheet");
+    dlg._lastHtml = "";
+    dlg.returnValue = "";
     dlg.replaceChildren();
   });
   if (typeof HTMLDialogElement === "undefined" || !("closedBy" in HTMLDialogElement.prototype)) {
-    dlg.addEventListener("click", (ev) => {
-      if (ev.target !== dlg) return;
+    const _outsideDlg = (ev) => {
       const r = dlg.getBoundingClientRect();
-      if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) {
+      if (!r.width || !r.height) return false;
+      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+    };
+    let _pressedOutside = false;
+    dlg.addEventListener("pointerdown", (ev) => {
+      _pressedOutside = ev.target === dlg && _outsideDlg(ev);
+    });
+    dlg.addEventListener("pointerup", (ev) => {
+      const wasOut = _pressedOutside;
+      _pressedOutside = false;
+      if (wasOut && ev.target === dlg && _outsideDlg(ev)) {
         if (panel._closeDlg) panel._closeDlg(true);
         else dlg.close();
       }
@@ -911,8 +975,14 @@ export function initDialog(dlg, panel) {
     if (lo > 0 && Math.abs(pts[lo - 1].x - vbX) <= Math.abs(best.x - vbX)) best = pts[lo - 1];
     const { line, dot1, dot2, tip } = st;
     if (line) { line.setAttribute("x1", best.x.toFixed(1)); line.setAttribute("x2", best.x.toFixed(1)); line.removeAttribute("hidden"); }
-    if (dot1 && best.y1 != null) { dot1.setAttribute("cx", best.x.toFixed(1)); dot1.setAttribute("cy", best.y1.toFixed(1)); dot1.removeAttribute("hidden"); }
-    if (dot2 && best.y2 != null) { dot2.setAttribute("cx", best.x.toFixed(1)); dot2.setAttribute("cy", best.y2.toFixed(1)); dot2.removeAttribute("hidden"); }
+    if (dot1) {
+      if (best.y1 != null) { dot1.setAttribute("cx", best.x.toFixed(1)); dot1.setAttribute("cy", best.y1.toFixed(1)); dot1.removeAttribute("hidden"); }
+      else dot1.setAttribute("hidden", "");
+    }
+    if (dot2) {
+      if (best.y2 != null) { dot2.setAttribute("cx", best.x.toFixed(1)); dot2.setAttribute("cy", best.y2.toFixed(1)); dot2.removeAttribute("hidden"); }
+      else dot2.setAttribute("hidden", "");
+    }
     if (tip) {
       tip.textContent = best.label || "";
       tip.hidden = false;
@@ -1025,6 +1095,10 @@ function entIcon(e) {
 
 const db = (fn, lbl, { cls = "btn sm", dis = "", attrs = "" } = {}) =>
   `<button type="button" class="${cls}" ${dis} data-a="lazy" data-mod="device" data-fn="${fn}"${attrs ? ` ${attrs}` : ""}>${lbl}</button>`;
+const entDomain = (e) => {
+  const eid = String(e?.entity_id || "");
+  return e?.domain || (eid.includes(".") ? eid.split(".")[0] : "") || e?.platform || "";
+};
 const sb = (dom, svc, eid, lbl, { cls = "btn sm", dis = "", attrs = "" } = {}, esc = _esc) =>
   `<button type="button" class="${cls}" ${dis} data-a="svc" data-domain="${esc(dom)}" data-svc="${esc(svc)}" data-eid="${esc(eid)}"${attrs ? ` ${attrs}` : ""}>${lbl}</button>`;
 const togSvc = (on, dom, eid, dis = "", esc = _esc) =>
@@ -1087,6 +1161,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
   const hint = entHint(e, st, activeInHa, isZh);
   const metaHtml = [
     !activeInHa && e.siid != null ? `<span class="pill pri">${esc(s.miot_direct)}</span>${tag ? `<code>${esc(tag)}</code>` : ""}` : "",
+    !activeInHa && e.video_sid && e.key === "ir_led" ? `<span class="pill pri">${esc(isZh ? "G2H 直连" : "G2H Direct")}</span>` : "",
     hint ? `<span>${esc(hint)}</span>` : "",
   ].filter(Boolean).join("");
 
@@ -1128,6 +1203,10 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       }
     }
   }
+  if (!activeInHa && e.video_sid && e.key === "ir_led") {
+    const on = e.cur_val === true || e.cur_val === "on" || st.state === "on";
+    return wrap(`<button type="button" class="tog ${on ? "on" : ""}" aria-pressed="${on}" data-a="lazy" data-mod="device" data-fn="g2h_ir_toggle" data-sid="${esc(e.video_sid)}" data-did="${esc(did)}" data-cur="${on ? "1" : "0"}"></button>`);
+  }
 
   const eidAttr = `data-eid="${esc(eid)}"`;
   switch (e.platform) {
@@ -1139,14 +1218,18 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       const brRow = hasBr ? srow({ min: 0, max: 100, value: brDisp, pct: sliderPct(brDisp, 0, 100), unit: "%", mode: "light_br", dis: disHa, attrs: eidAttr, escFn: esc }, `${brDisp}%`) : "";
       return wrap(togSvc(on, "light", eid, disHa, esc), brRow);
     }
-    case "switch": case "valve": case "siren": case "remote":
-      return wrap(togSvc(st.state === "on", e.platform, eid, disHa, esc));
+    case "valve": {
+      const isOpen = st.state === "open" || st.state === "opening";
+      return wrap(`<button type="button" class="tog ${isOpen ? "on" : ""}" ${disHa} aria-pressed="${isOpen}" data-a="svc" data-domain="${esc(entDomain(e))}" data-svc="${isOpen ? "close_valve" : "open_valve"}" data-eid="${esc(eid)}"></button>`);
+    }
+    case "switch": case "input_boolean": case "siren": case "remote":
+      return wrap(togSvc(st.state === "on", entDomain(e), eid, disHa, esc));
     case "select": {
       const opts = Array.isArray(a.options) && a.options.length ? a.options : (Array.isArray(e.choices) ? e.choices.map((c) => c.l) : []);
       return wrap(opts.length ? `<select ${disHa} data-ch="dev_ctl" data-mode="sel_opt" ${eidAttr}>${opts.map((v) => opt(v, optFmt(v), String(v) === String(st.state), false, esc)).join("")}</select>` : `<span class="dev-val">${esc(optFmt(st.state))}</span>`);
     }
     case "number": {
-      const mn = a.min ?? (e.vrange ? e.vrange[0] : 0), mx = a.max ?? (e.vrange ? e.vrange[1] : 100), step = a.step ?? (e.vrange ? e.vrange[2] : 1);
+      const mn = safeNum(a.min ?? (e.vrange ? e.vrange[0] : 0), 0), mx = safeNum(a.max ?? (e.vrange ? e.vrange[1] : 100), 100), step = safeNum(a.step ?? (e.vrange ? e.vrange[2] : 1), 1);
       const hasKnown = hasValState(st.state) && !isNaN(Number(st.state)), val = hasKnown ? Number(st.state) : mn;
       const u = fmtUnit(a.unit_of_measurement || e.unit, isZh), uTxt = u ? ` ${esc(u)}` : "";
       const dispTxt = hasKnown ? `${esc(fmtStep(val, step))}${uTxt}` : esc(fmtState(st.state, isZh) || "–");
@@ -1158,7 +1241,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       const canTemp = a.supported_features == null || Boolean(a.supported_features & 1);
       const canOp = opList.length > 0 && (a.supported_features == null || Boolean(a.supported_features & 2));
       const canOnOff = a.supported_features == null || Boolean(a.supported_features & 8);
-      const minT = a.min_temp ?? 30, maxT = a.max_temp ?? 75, step = a.target_temp_step ?? 1;
+      const minT = safeNum(a.min_temp, 30), maxT = safeNum(a.max_temp, 75), step = safeNum(a.target_temp_step, 1);
       const hasT = a.temperature != null && !isNaN(Number(a.temperature)), tv = hasT ? Number(a.temperature) : minT, tvTxt = fmtStep(tv, step);
       const infoTxt = [a.current_temperature != null ? `${fmtState(a.current_temperature, isZh)}°C` : "", hasT ? `→ ${tvTxt}°C` : (on && st.state !== "on" ? fmtWhMode(st.state, isZh) : "")].filter(Boolean).join(" ");
       const togBtn = canOnOff ? togSvc(on, "water_heater", eid, disHa, esc) : `<button type="button" class="tog ${on ? "on" : ""}" ${disHa} aria-pressed="${on}" data-a="lazy" data-mod="device" data-fn="wh_mode" ${eidAttr} data-mode="${esc(on ? "off" : (opList.find((m) => m !== "off") || "on"))}"></button>`;
@@ -1169,7 +1252,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
     case "climate": {
       const on = hasValState(st.state) && st.state !== "off";
       const hvacModes = Array.isArray(a.hvac_modes) ? a.hvac_modes : [];
-      const mn = a.min_temp ?? 16, mx = a.max_temp ?? 30, step = a.target_temp_step ?? 0.5;
+      const mn = safeNum(a.min_temp, 16), mx = safeNum(a.max_temp, 30), step = safeNum(a.target_temp_step, 0.5);
       const hasT = a.temperature != null && !isNaN(Number(a.temperature)), tv = hasT ? Number(a.temperature) : mn;
       const tvTxt = hasT ? `${fmtStep(tv, step)}°C` : fmtHvacMode(st.state, isZh);
       const tRow = srow({ min: mn, max: mx, step, value: tv, pct: hasT ? sliderPct(tv, mn, mx) : 0, unit: "°C", mode: "clim_temp", dis: disHa, attrs: eidAttr, escFn: esc }, esc(tvTxt));
@@ -1178,18 +1261,26 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
     }
     case "fan": {
       const on = st.state === "on", hasPct = a.percentage != null || ((a.supported_features || 0) & 1);
-      const pctVal = a.percentage != null ? Number(a.percentage) : (on ? 50 : 0), step = a.percentage_step || 1;
+      const pctVal = a.percentage != null ? safeNum(a.percentage, 0) : (on ? 50 : 0), step = safeNum(a.percentage_step, 1) || 1;
       const pctRow = hasPct ? srow({ min: 0, max: 100, step, value: pctVal, pct: sliderPct(pctVal, 0, 100), unit: "%", mode: "fan_pct", dis: disHa, attrs: eidAttr, escFn: esc }, `${fmtStep(pctVal, step)}%`) : "";
       return wrap(togSvc(on, "fan", eid, disHa, esc), pctRow);
     }
     case "cover": {
-      const hasPos = a.current_position != null || ((a.supported_features || 0) & 4);
+      const sf = a.supported_features;
+      const canOpen = sf == null || Boolean(sf & 1);
+      const canClose = sf == null || Boolean(sf & 2);
+      const canStop = sf == null || Boolean(sf & 8);
+      const hasPos = a.current_position != null || (sf != null && Boolean(sf & 4));
       const pos = a.current_position != null ? Number(a.current_position) : (st.state === "open" ? 100 : 0);
-      const cmds = `<div class="icbs">${sb("cover", "open_cover", eid, esc(s.open), { dis: disHa }, esc)}${sb("cover", "stop_cover", eid, esc(s.stop), { dis: disHa }, esc)}${sb("cover", "close_cover", eid, esc(s.close_cover), { dis: disHa }, esc)}</div>`;
+      const btns = [];
+      if (canOpen) btns.push(sb("cover", "open_cover", eid, esc(s.open), { dis: disHa }, esc));
+      if (canStop) btns.push(sb("cover", "stop_cover", eid, esc(s.stop), { dis: disHa }, esc));
+      if (canClose) btns.push(sb("cover", "close_cover", eid, esc(s.close_cover), { dis: disHa }, esc));
+      const cmds = btns.length ? `<div class="icbs">${btns.join("")}</div>` : "";
       return wrap(cmds, hasPos ? srow({ min: 0, max: 100, value: pos, pct: sliderPct(pos, 0, 100), unit: "%", mode: "cover_pos", dis: disHa, attrs: eidAttr, escFn: esc }, `${pos}%`) : "");
     }
     case "humidifier": {
-      const on = st.state === "on", mn = a.min_humidity ?? 30, mx = a.max_humidity ?? 80, hv = a.humidity ?? 55;
+      const on = st.state === "on", mn = safeNum(a.min_humidity, 30), mx = safeNum(a.max_humidity, 80), hv = safeNum(a.humidity, 55);
       return wrap(togSvc(on, "humidifier", eid, disHa, esc), srow({ min: mn, max: mx, value: hv, pct: sliderPct(hv, mn, mx), unit: "%", mode: "hum_pct", dis: disHa, attrs: eidAttr, escFn: esc }, `${hv}%`));
     }
     case "time": {
@@ -1197,7 +1288,7 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       const m = /^(\d{1,2}:\d{2})/.exec(rawT);
       return wrap(`<input type="time" value="${esc(m ? m[1].padStart(5, "0") : "")}" ${disHa} data-ch="dev_ctl" data-mode="time_val" ${eidAttr}>`);
     }
-    case "button": return wrap(sb("button", "press", eid, `${icon("gesture-tap-button", 15)}${esc(s.press)}`, { dis: disHa }, esc));
+    case "button": case "input_button": return wrap(sb(entDomain(e), "press", eid, `${icon("gesture-tap-button", 15)}${esc(s.press)}`, { dis: disHa }, esc));
     case "text":
       return wrap(`<span class="dev-val">${esc(fmtState(st.state, isZh))}</span>`, `<div class="dev-srow"><input type="text" data-bind="lazy.device.txt_${esc(e.key)}" value="${esc(st.state === "unknown" || st.state === "unavailable" ? "" : st.state)}" style="flex:1">${db("text_set", esc(s.apply), { dis: disHa, attrs: `${eidAttr} data-key="${esc(e.key)}"` })}</div>`);
     default: {
@@ -1262,7 +1353,7 @@ function buildCamProxyUrl(panel, camEid, ts) {
   const camSt = panel?._hass?.states?.[camEid];
   const attrs = camSt?.attributes || {};
   const tok = String(attrs.access_token || "").trim();
-  const ep = String(attrs.entity_picture || "").trim();
+  const ep = safeImgSrc(attrs.entity_picture);
   const base = tok
     ? `/api/camera_proxy/${encodeURIComponent(camEid)}?token=${encodeURIComponent(tok)}`
     : (ep || `/api/camera_proxy/${encodeURIComponent(camEid)}`);
@@ -1270,7 +1361,7 @@ function buildCamProxyUrl(panel, camEid, ts) {
   return `${base}${base.includes("?") ? "&" : "?"}t=${encodeURIComponent(ts)}`;
 }
 
-function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
+function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh, archiveDid = "" }) {
   if (!camEid) return "";
   const isRtc = draft.rtc_eid === camEid;
   const rtcSt = isRtc ? (draft.rtc_state || "connecting") : "idle";
@@ -1282,7 +1373,7 @@ function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
   const camSrc = effTs ? buildCamProxyUrl(panel, camEid, effTs) : "";
   const muted = draft.rtc_muted !== false;
   const camBusy = !!draft.cam_busy;
-  if (isRtc) syncHaWebRtcVideo(`dlg:${camEid}`, muted);
+  if (isRtc) syncHaWebRtcVideo(`dlg:${camEid}`, muted, panel);
   return `<div class="mi-cam-wrap">
     <span class="mi-cam-badge"${badgeTxt ? "" : " hidden"}>${esc(badgeTxt)}</span>
     ${isRtc
@@ -1296,10 +1387,11 @@ function renderRtcStageBox(camEid, name, draft, panel, s, esc, icon, { isZh }) {
       : `<button type="button" class="btn pri sm" data-a="lazy" data-mod="device" data-fn="rtc_start" data-eid="${esc(camEid)}">${icon("play", 15)}${esc(s.cam_webrtc_play)}</button>`}
     <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="cam_refresh" data-eid="${esc(camEid)}" ${camBusy ? "disabled" : ""}>${icon("refresh", 15, camBusy ? "spin" : "")}${esc(s.cam_refresh)}</button>
     <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="more_info" data-eid="${esc(camEid)}">${icon("camera-outline", 15)}${esc(s.cam_stream)}</button>
+    ${archiveDid ? `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="go_cam_archive" data-did="${esc(archiveDid)}">${icon("tune", 15)}${esc(isZh ? "本地录像" : "Local Archive")}</button>` : ""}
   </div>`;
 }
 
-function renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, draft = {}) {
+function renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, draft = {}, archiveDid = "") {
   const camEnt = (dev.entities || []).find((e) => !e.disabled && e.platform === "camera" && e.entity_id) || null;
   const evEnt = sensEnts.find((se) => !se.disabled && (se.platform === "event" || isIsoTimestamp(entState(panel, se).state))) || null;
   const motionEnt = sensEnts.find((se) => !se.disabled && se.platform === "binary_sensor") || null;
@@ -1318,7 +1410,7 @@ function renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, dr
   if (batVal != null && hasValState(batVal) && !isNaN(Number(batVal))) subParts.push(`${s.battery || (isZh ? "电量" : "Battery")} ${batVal}%`);
   if (dev.protocol) subParts.push(connLabel(dev.protocol, isZh));
   const stripHtml = buildHeroStrip(dev, sensEnts.filter((se) => se !== evEnt), panel, esc, icon, isZh, true, "camera");
-  const rtcHtml = camEnt ? renderRtcStageBox(camEnt.entity_id, dev.name, draft, panel, s, esc, icon, { isZh }) : "";
+  const rtcHtml = camEnt ? renderRtcStageBox(camEnt.entity_id, dev.name, draft, panel, s, esc, icon, { isZh, archiveDid }) : "";
   return `<section class="mi-stage ${dev.online ? "lit" : ""}">
     <div class="mi-stage-top">
       <div class="mi-lamp-orb ${dev.online ? "on" : ""}">${icon("camera-outline", 32)}</div>
@@ -1391,7 +1483,7 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
   if (prim.platform === "climate") {
     const on = st.state !== "off" && st.state !== "unavailable" && st.state !== "unknown";
     const hvacModes = Array.isArray(a.hvac_modes) ? a.hvac_modes : [];
-    const minT = a.min_temp ?? 16, maxT = a.max_temp ?? 30, step = a.target_temp_step ?? 0.5;
+    const minT = safeNum(a.min_temp, 16), maxT = safeNum(a.max_temp, 30), step = safeNum(a.target_temp_step, 0.5);
     const hasT = a.temperature != null && !isNaN(Number(a.temperature));
     const tv = hasT ? Number(a.temperature) : minT;
     const tvTxt = fmtStep(tv, step);
@@ -1421,7 +1513,7 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
         return ctlBlock({ ic: icon(ic, 15), title: esc(lbl), out: cur != null ? `<output>${esc(fmtFn(cur, isZh, panel, eid))}</output>` : "", body: `<div class="dev-presets mi-seg-grid" role="group" aria-label="${esc(lbl)}">${segButtons({ items: a[lk], cur, disHa, fn, eid, dv: fn, fmt: (v) => fmtFn(v, isZh, panel, eid), esc })}</div>` });
       }).join("");
     const canHum = (((a.supported_features || 0) & 4) || a.humidity != null || a.target_humidity != null) && (a.min_humidity != null || a.max_humidity != null || a.humidity != null || a.target_humidity != null);
-    const mnH = a.min_humidity ?? 30, mxH = a.max_humidity ?? 80, hv = Number(a.humidity ?? a.target_humidity ?? 50);
+    const mnH = safeNum(a.min_humidity, 30), mxH = safeNum(a.max_humidity, 80), hv = safeNum(a.humidity ?? a.target_humidity, 50);
     const humBlock = canHum ? ctlBlock({ ic: icon("water-percent", 15), title: esc(s.humidity), out: `<output>${hv}%</output>`, body: rangeSlider({ min: mnH, max: mxH, step: 1, value: hv, pct: sliderPct(hv, mnH, mxH), unit: "%", mode: "clim_hum", dis: disHa, attrs: `data-eid="${esc(eid)}"`, escFn: esc }) }) : "";
     const acChips = ctlEnts.filter((ce) => ce !== prim && !ce.disabled && ce.platform === "switch" && ce.entity_id && /^(eco|heater|dryer|sleep|soft_wind|screen)/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const acChipsHtml = acChips.length ? `<div class="mi-chip-row">${acChips.map((ce) => { const cst = entState(panel, ce), cOn = cst.state === "on"; return `<button type="button" class="btn sm mi-seg-btn ${cOn ? "pri on" : ""}" aria-pressed="${cOn}" data-a="svc" data-domain="switch" data-svc="${cOn ? "turn_off" : "turn_on"}" data-eid="${esc(ce.entity_id)}">${esc(cleanEntName(ce, isZh, dev.name))}</button>`; }).join("")}</div>` : "";
@@ -1489,16 +1581,28 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
 
   if (prim.platform === "cover") {
     const sf = a.supported_features;
-    const canPos = sf == null || Boolean(sf & 4);
+    const canOpen = sf == null || Boolean(sf & 1);
+    const canClose = sf == null || Boolean(sf & 2);
+    const canPos = (sf == null && a.current_position != null) || Boolean(sf != null && (sf & 4));
     const canStop = sf == null || Boolean(sf & 8);
-    const pos = a.current_position != null ? Number(a.current_position) : (st.state === "open" ? 100 : 0);
+    const hasRealPos = a.current_position != null && Number.isFinite(Number(a.current_position));
+    const isAssumed = Boolean(a.assumed_state);
+    const isUnconfirmed = !hasValState(st.state);
+    const pos = hasRealPos ? Number(a.current_position) : (st.state === "open" ? 100 : (st.state === "closed" ? 0 : 50));
     const panelW = Math.max(4, Math.min(50, (100 - pos) / 2));
-    return `<section class="mi-stage lit">
-      <div class="mi-curtain-box"><div class="mi-curt-l" style="width:${panelW}%"></div><div class="mi-curt-r" style="width:${panelW}%"></div><div class="mi-curt-val">${pos}%</div></div>
+    const stateBadgeText = isUnconfirmed
+      ? (isZh ? "未确认 · 无实测回报" : "Unconfirmed · No feedback")
+      : (isAssumed && !hasRealPos ? (isZh ? "估算 · 无实测回报" : "Assumed · No feedback") : "");
+    const curtainLabel = hasRealPos
+      ? `${pos}%`
+      : (isUnconfirmed ? (isZh ? "未确认" : "Unconfirmed") : (isAssumed ? (isZh ? "估算" : "Assumed") : `${pos}%`));
+    return `<section class="mi-stage${isAssumed || isUnconfirmed ? "" : " lit"}">
+      <div class="mi-curtain-box"><div class="mi-curt-l" style="width:${panelW}%"></div><div class="mi-curt-r" style="width:${panelW}%"></div><div class="mi-curt-val">${esc(curtainLabel)}</div></div>
+      ${stateBadgeText ? `<div style="text-align:center"><span class="pill">${esc(stateBadgeText)}</span></div>` : ""}
       <div class="dev-presets" style="justify-content:center">
-        <button type="button" class="btn sm pri" ${disHa} data-a="svc" data-domain="cover" data-svc="open_cover" data-eid="${esc(eid)}">${icon("arrow-up", 15)}${esc(s.open)}</button>
+        ${canOpen ? `<button type="button" class="btn sm pri" ${disHa} data-a="svc" data-domain="cover" data-svc="open_cover" data-eid="${esc(eid)}">${icon("arrow-up", 15)}${esc(s.open)}</button>` : ""}
         ${canStop ? `<button type="button" class="btn sm" ${disHa} data-a="svc" data-domain="cover" data-svc="stop_cover" data-eid="${esc(eid)}">${icon("stop", 15)}${esc(s.stop)}</button>` : ""}
-        <button type="button" class="btn sm" ${disHa} data-a="svc" data-domain="cover" data-svc="close_cover" data-eid="${esc(eid)}">${icon("arrow-down", 15)}${esc(s.close_cover)}</button>
+        ${canClose ? `<button type="button" class="btn sm" ${disHa} data-a="svc" data-domain="cover" data-svc="close_cover" data-eid="${esc(eid)}">${icon("arrow-down", 15)}${esc(s.close_cover)}</button>` : ""}
       </div>
       ${canPos ? ctlBlock({ title: esc(s.position), out: `<output>${pos}%</output>`, body: `${rangeSlider({ min: 0, max: 100, value: pos, pct: sliderPct(pos, 0, 100), unit: "%", mode: "cover_pos", dis: disHa, attrs: `data-eid="${esc(eid)}"`, escFn: esc })}<div class="dev-presets">${[0, 25, 50, 100].map((p) => `<button type="button" class="btn sm" ${disHa} data-a="lazy" data-mod="device" data-fn="cover_pos_preset" data-eid="${esc(eid)}" data-pos="${p}">${p}%</button>`).join("")}</div>` }) : ""}
       ${a.current_tilt_position != null ? (() => { const tp = sliderPct(Number(a.current_tilt_position) || 0, 0, 100); return ctlBlock({ title: esc(s.tilt), out: `<output>${Math.round(tp)}%</output>`, body: rangeSlider({ min: 0, max: 100, value: Math.round(tp), pct: tp, unit: "%", mode: "cover_tilt", dis: disHa, attrs: `data-eid="${esc(eid)}"`, escFn: esc }) }); })() : ""}
@@ -1513,9 +1617,9 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const isPur = isFan && /purifier|净化器/i.test(`${dev.model || ""} ${dev.name || ""}`);
     const isDeh = !isFan && (a.device_class === "dehumidifier" || /derh|dehumidif|除湿/i.test(`${dev.model || ""} ${dev.name || ""}`));
     const hasSpeed = !isFan || a.percentage != null || Boolean(sf & 1);
-    const val = isFan ? (a.percentage ?? (on ? 50 : 0)) : (a.humidity ?? 55);
-    const mn = isFan ? 0 : (a.min_humidity ?? 30), mx = isFan ? 100 : (a.max_humidity ?? 80);
-    const step = isFan ? (a.percentage_step || 1) : 1;
+    const val = isFan ? (a.percentage != null ? safeNum(a.percentage, on ? 50 : 0) : (on ? 50 : 0)) : safeNum(a.humidity, 55);
+    const mn = isFan ? 0 : safeNum(a.min_humidity, 30), mx = isFan ? 100 : safeNum(a.max_humidity, 80);
+    const step = isFan ? (safeNum(a.percentage_step, 1) || 1) : 1;
     const pct = sliderPct(val, mn, mx);
     const valTxt = fmtStep(val, step);
     const modeList = isFan ? a.preset_modes : a.available_modes;
@@ -1575,8 +1679,9 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const evSt = evEnt ? entState(panel, evEnt) : null;
     const evTxt = evSt && hasValState(evSt.state) ? `${s.recent_unlock}: ${[fmtEventType(evSt.attributes?.event_type || "", isZh), fmtEventTime(evSt.state, isZh)].filter(Boolean).join(" · ")}` : "";
     const lockSub = [cleanEntName(prim, isZh, dev && dev.name), doorTxt, evTxt].filter(Boolean).join(" · ");
+    const arcCam = _resolveArchiveCam(dev, panel);
     const lockCamHtml = dev.lock_camera_eid
-      ? `<div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, draft, panel, s, esc, icon, { isZh })}</div>`
+      ? `<div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, draft, panel, s, esc, icon, { isZh, archiveDid: arcCam.did })}</div>`
       : "";
     return `<section class="mi-stage lit">
       <div class="mi-stage-top">
@@ -1620,7 +1725,7 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const isOn = hasValState(st.state) && st.state !== "off" && st.state !== "standby";
     const sleepEnt = ctlEnts.find((ce) => !ce.disabled && ce.platform === "switch" && /sleep|privacy|休眠|隐私/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const motionEnt = ctlEnts.find((ce) => !ce.disabled && ce.platform === "switch" && /motion|detect|移动|侦测/i.test(`${ce.key || ""} ${ce.name || ""}`));
-    const irEnt = ctlEnts.find((ce) => !ce.disabled && ce.platform === "switch" && /ir_led|night_vision|红外|补光|夜视/i.test(`${ce.key || ""} ${ce.name || ""}`));
+    const irEnt = ctlEnts.find((ce) => (!ce.disabled || (ce.key === "ir_led" && ce.video_sid)) && ce.platform === "switch" && /ir_led|night_vision|红外|补光|夜视/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const snapBtn = ctlEnts.find((ce) => !ce.disabled && ce.platform === "button" && /snap|photo|capture|抓拍/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const ptzUp = ctlEnts.find((ce) => !ce.disabled && ce.platform === "button" && /up|tilt_up|上/i.test(`${ce.key || ""} ${ce.name || ""}`));
     const ptzDn = ctlEnts.find((ce) => !ce.disabled && ce.platform === "button" && /down|tilt_down|下/i.test(`${ce.key || ""} ${ce.name || ""}`));
@@ -1631,7 +1736,8 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     const ptzBtn = (ent, ic, extraStyle = "") => ent?.entity_id
       ? `<button type="button" class="icb" data-a="svc" data-domain="button" data-svc="press" data-eid="${esc(ent.entity_id)}" title="${esc(cleanEntName(ent, isZh, dev.name))}" aria-label="${esc(cleanEntName(ent, isZh, dev.name))}"${extraStyle ? ` style="${extraStyle}"` : ""}>${icon(ic, 16)}</button>`
       : "<span></span>";
-    const rtcBox = eid ? renderRtcStageBox(eid, dev.name, draft, panel, s, esc, icon, { isZh }) : "";
+    const arcCam = _resolveArchiveCam(dev, panel);
+    const rtcBox = eid ? renderRtcStageBox(eid, dev.name, draft, panel, s, esc, icon, { isZh, archiveDid: arcCam.did }) : "";
     return `<section class="mi-stage ${isOn ? "lit" : ""}">
       <div class="mi-stage-top">
         <div class="mi-lamp-orb ${isOn ? "on" : ""}">${icon("camera-outline", 32)}</div>
@@ -1643,7 +1749,15 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
         ${snapBtn?.entity_id ? `<button type="button" class="btn sm" data-a="svc" data-domain="button" data-svc="press" data-eid="${esc(snapBtn.entity_id)}">${icon("camera-outline", 15)}${esc(s.cam_snap)}</button>` : ""}
         ${sleepEnt?.entity_id ? (() => { const on2 = entState(panel, sleepEnt).state === "on"; return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(sleepEnt.entity_id)}">${esc(s.cam_sleep)}</button>`; })() : ""}
         ${motionEnt?.entity_id ? (() => { const on2 = entState(panel, motionEnt).state === "on"; return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(motionEnt.entity_id)}">${icon("motion-sensor", 14)}${esc(s.cam_motion)}</button>`; })() : ""}
-        ${irEnt?.entity_id ? (() => { const on2 = entState(panel, irEnt).state === "on"; return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(irEnt.entity_id)}">${icon("brightness-6", 14)}${esc(s.cam_ir)}</button>`; })() : ""}
+        ${irEnt ? (() => {
+          const irSt = entState(panel, irEnt);
+          const directG2h = !!(irEnt.video_sid && (irEnt.disabled || !irEnt.entity_id || irSt.state === "unavailable"));
+          const on2 = directG2h ? (irEnt.cur_val === true || irEnt.cur_val === "on" || irSt.state === "on") : irSt.state === "on";
+          if (directG2h) {
+            return `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" aria-pressed="${on2}" data-a="lazy" data-mod="device" data-fn="g2h_ir_toggle" data-sid="${esc(irEnt.video_sid)}" data-did="${esc(dev.did)}" data-cur="${on2 ? "1" : "0"}">${icon("brightness-6", 14)}${esc(s.cam_ir)}</button>`;
+          }
+          return irEnt.entity_id ? `<button type="button" class="btn sm ${on2 ? "pri on" : ""}" aria-pressed="${on2}" data-a="svc" data-domain="switch" data-svc="${on2 ? "turn_off" : "turn_on"}" data-eid="${esc(irEnt.entity_id)}">${icon("brightness-6", 14)}${esc(s.cam_ir)}</button>` : "";
+        })() : ""}
       </div>
       ${hasPtz ? `<div class="uh-ctl-block"><div class="uh-ctl-hd"><span>${esc(s.cam_ptz)}</span></div><div class="mi-ptz"><span></span>${ptzBtn(ptzUp, "arrow-up")}<span></span>${ptzBtn(ptzL, "chevron-right", "transform:scaleX(-1)")}${ptzBtn(ptzHome, "radiobox-marked")}${ptzBtn(ptzR, "chevron-right")}<span></span>${ptzBtn(ptzDn, "arrow-down")}<span></span></div></div>` : ""}
       ${stripHtml}
@@ -1673,13 +1787,27 @@ function renderHero(dev, prim, st, sensEnts, panel, s, esc, icon, lang, ctlEnts 
     </section>`;
   }
 
-  if (prim.platform === "switch") {
+  if (prim.platform === "switch" || prim.platform === "input_boolean") {
     const on = st.state === "on";
+    const dom = entDomain(prim);
     return `<section class="mi-stage ${on ? "lit" : ""}">
       <div class="mi-stage-top">
         <div class="mi-lamp-orb ${on ? "on" : ""}">${icon(deviceIcon ? deviceIcon(dev, on) : "power-socket-eu", 32)}</div>
         <div class="mi-stage-kpi"><div class="big">${esc(on ? s.power_on : s.power_off)}</div><div class="sub">${esc(cleanEntName(prim, isZh, dev && dev.name))}</div></div>
-        <button type="button" class="mi-pwr ${on ? "on" : ""}" ${disHa} aria-pressed="${on}" data-a="svc" data-domain="switch" data-svc="${on ? "turn_off" : "turn_on"}" data-eid="${esc(eid)}">⏻</button>
+        <button type="button" class="mi-pwr ${on ? "on" : ""}" ${disHa} aria-pressed="${on}" data-a="svc" data-domain="${esc(dom)}" data-svc="${on ? "turn_off" : "turn_on"}" data-eid="${esc(eid)}">⏻</button>
+      </div>
+      ${stripHtml}
+    </section>`;
+  }
+
+  if (prim.platform === "valve") {
+    const isOpen = st.state === "open" || st.state === "opening";
+    const dom = entDomain(prim);
+    return `<section class="mi-stage ${isOpen ? "lit" : ""}">
+      <div class="mi-stage-top">
+        <div class="mi-lamp-orb ${isOpen ? "on" : ""}">${icon(deviceIcon ? deviceIcon(dev, isOpen) : "toggle-switch", 32)}</div>
+        <div class="mi-stage-kpi"><div class="big">${esc(fmtState(st.state, isZh))}</div><div class="sub">${esc(cleanEntName(prim, isZh, dev && dev.name))}</div></div>
+        <button type="button" class="mi-pwr ${isOpen ? "on" : ""}" ${disHa} aria-pressed="${isOpen}" data-a="svc" data-domain="${esc(dom)}" data-svc="${isOpen ? "close_valve" : "open_valve"}" data-eid="${esc(eid)}">⏻</button>
       </div>
       ${stripHtml}
     </section>`;
@@ -1942,15 +2070,7 @@ export function isTempHumidityDevice(dev, sensEnts, isAqDev, hasControls) {
 }
 
 function _fmtHtRelTime(tsMs, isZh) {
-  if (!tsMs || !Number.isFinite(tsMs)) return "";
-  const sec = Math.max(0, Math.round((Date.now() - tsMs) / 1000));
-  if (sec < 60) return isZh ? "刚刚更新" : "Just now";
-  const mins = Math.round(sec / 60);
-  if (mins < 60) return isZh ? `${mins} 分钟前` : `${mins}m ago`;
-  const hrs = Math.round(mins / 60);
-  if (hrs < 48) return isZh ? `${hrs} 小时前` : `${hrs}h ago`;
-  const days = Math.round(hrs / 24);
-  return isZh ? `${days} 天前` : `${days}d ago`;
+  return fmtRelTime(tsMs, isZh, "刚刚更新");
 }
 
 function _fmtHtTick(ms, range) {
@@ -2180,7 +2300,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
   if (!tempEnt && !humEnt) return "";
   const range = ["24h", "7d", "30d"].includes(draft.ht_range) ? draft.ht_range : "24h";
   const hasBoth = !!(tempEnt && humEnt);
-  let metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt ? "temp" : "hum");
+  let metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt && humEnt ? "both" : (tempEnt ? "temp" : "hum"));
   if (!hasBoth) metric = tempEnt ? "temp" : "hum";
 
   const tempUnit = tempEnt ? fmtUnit((entState(panel, tempEnt).attributes || {}).unit_of_measurement || tempEnt.unit || "°C", isZh) : "°C";
@@ -2191,7 +2311,12 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
 
   const activePts = metric === "hum" ? hPts : tPts;
   const activeUnit = metric === "hum" ? humUnit : tempUnit;
-  const st = _buildHtSeriesStats(activePts);
+  const isBoth = metric === "both" && hasBoth;
+  const fmtHum = (v) => { const r = Number(v.toFixed(1)); return Number.isInteger(r) ? String(r) : r.toFixed(1); };
+  const fmtActive = (v) => (metric === "hum" ? fmtHum(v) : v.toFixed(1));
+  const tSt = _buildHtSeriesStats(tPts);
+  const hSt = _buildHtSeriesStats(hPts);
+  const st = metric === "hum" ? hSt : tSt;
 
   const metricTabs = hasBoth
     ? `<div class="ht-seg" role="group" aria-label="${esc(isZh ? "图表指标" : "Chart metric")}">
@@ -2203,23 +2328,28 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     ${[["24h", isZh ? "24小时" : "24h"], ["7d", isZh ? "7天" : "7d"], ["30d", isZh ? "30天" : "30d"]].map(([id, lbl]) => `<button type="button" aria-pressed="${range === id}" data-a="lazy" data-mod="device" data-fn="ht_range" data-val="${id}">${esc(lbl)}</button>`).join("")}
   </div>`;
 
-  const statsHtml = st ? `<div class="ht-stats">
-    <div class="ht-stat"><small>${esc(isZh ? "最高" : "High")}</small><b class="num">${st.max.toFixed(1)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.maxTs, range))}</small></div>
-    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><b class="num">${st.avg.toFixed(1)}${esc(activeUnit)}</b><small>${esc(metric === "hum" ? (isZh ? "相对湿度" : "Humidity") : (isZh ? "均值" : "Mean"))}</small></div>
-    <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><b class="num">${st.min.toFixed(1)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.minTs, range))}</small></div>
-  </div>` : "";
+  const svRow = (color, valTxt, unitTxt, noteTxt) => `<div class="ht-sv"><span class="ht-dot" style="background:${color}"></span><b class="num">${valTxt}${esc(unitTxt)}</b><em>${esc(noteTxt)}</em></div>`;
+  const statsHtml = isBoth && (tSt || hSt) ? `<div class="ht-stats">
+    <div class="ht-stat"><small>${esc(isZh ? "最高" : "High")}</small><div class="ht-stat-pair">${tSt ? svRow("#f97316", tSt.max.toFixed(1), tempUnit, _fmtHtTick(tSt.maxTs, range)) : ""}${hSt ? svRow("#0ea5e9", fmtHum(hSt.max), humUnit, _fmtHtTick(hSt.maxTs, range)) : ""}</div></div>
+    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><div class="ht-stat-pair">${tSt ? svRow("#f97316", tSt.avg.toFixed(1), tempUnit, isZh ? "温度" : "Temp") : ""}${hSt ? svRow("#0ea5e9", fmtHum(hSt.avg), humUnit, isZh ? "湿度" : "Hum") : ""}</div></div>
+    <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><div class="ht-stat-pair">${tSt ? svRow("#f97316", tSt.min.toFixed(1), tempUnit, _fmtHtTick(tSt.minTs, range)) : ""}${hSt ? svRow("#0ea5e9", fmtHum(hSt.min), humUnit, _fmtHtTick(hSt.minTs, range)) : ""}</div></div>
+  </div>` : (st ? `<div class="ht-stats">
+    <div class="ht-stat"><small>${esc(isZh ? "最高" : "High")}</small><b class="num">${fmtActive(st.max)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.maxTs, range))}</small></div>
+    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><b class="num">${fmtActive(st.avg)}${esc(activeUnit)}</b><small>${esc(metric === "hum" ? (isZh ? "相对湿度" : "Humidity") : (isZh ? "均值" : "Mean"))}</small></div>
+    <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><b class="num">${fmtActive(st.min)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.minTs, range))}</small></div>
+  </div>` : "");
 
   let chartBody;
   if (hist.status === "loading" && !tPts.length && !hPts.length) {
     chartBody = `<div class="ht-shimmer" aria-label="${esc(isZh ? "加载历史记录…" : "Loading history…")}"></div>`;
-  } else if ((metric === "both" && !tPts.length && !hPts.length) || (metric !== "both" && !activePts.length)) {
+  } else if ((isBoth && !tPts.length && !hPts.length) || (!isBoth && !activePts.length)) {
     chartBody = `<div class="ht-empty">${esc(isZh ? "暂无历史记录" : "No history recorded yet")}</div>`;
   } else {
-    const W = 480, H = 168, padL = 38, padR = 14, padT = 14, padB = 24;
+    const W = 480, H = isBoth ? 176 : 168, padL = 48, padR = isBoth ? 44 : 14, padT = isBoth ? 24 : 14, padB = 24;
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const isF = _isTempF(tempUnit);
     const tComfLo = isF ? 64.4 : 18, tComfHi = isF ? 78.8 : 26;
-    const timePts = metric === "both" ? [...tPts, ...hPts] : (metric === "hum" ? hPts : tPts);
+    const timePts = isBoth ? [...tPts, ...hPts] : (metric === "hum" ? hPts : tPts);
     let minTs = Infinity, maxTs = -Infinity;
     for (const p of timePts) {
       if (p.ts < minTs) minTs = p.ts;
@@ -2230,7 +2360,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     const singleTs = timePts.every((p) => p.ts === minTs);
     const xOf = (ts) => singleTs ? padL + plotW / 2 : padL + ((ts - minTs) / (maxTs - minTs)) * plotW;
 
-    const boundsFor = (pts, comfortMin, comfortMax) => {
+    const boundsFor = (pts, comfortMin, comfortMax, clampPct = false) => {
       if (!pts.length) return { lo: comfortMin, hi: comfortMax };
       let lo = Infinity, hi = -Infinity;
       for (const p of pts) {
@@ -2239,10 +2369,19 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
       }
       if (hi - lo < 2) { const mid = (lo + hi) / 2; lo = mid - 2; hi = mid + 2; }
       const pad = (hi - lo) * 0.14;
-      return { lo: lo - pad, hi: hi + pad };
+      let outLo = lo - pad, outHi = hi + pad;
+      if (clampPct) {
+        outLo = Math.max(0, outLo);
+        outHi = Math.min(100, outHi);
+        if (outHi - outLo < 2) {
+          outLo = Math.max(0, outHi - 4);
+          outHi = Math.min(100, outLo + 4);
+        }
+      }
+      return { lo: outLo, hi: outHi };
     };
-    const b1 = boundsFor(metric === "hum" ? hPts : tPts, metric === "hum" ? 40 : tComfLo, metric === "hum" ? 60 : tComfHi);
-    const b2 = boundsFor(hPts, 40, 60);
+    const b1 = boundsFor(metric === "hum" ? hPts : tPts, metric === "hum" ? 40 : tComfLo, metric === "hum" ? 60 : tComfHi, metric === "hum");
+    const b2 = boundsFor(hPts, 40, 60, true);
     const yOf = (v, b) => padT + plotH - ((v - b.lo) / Math.max(0.01, b.hi - b.lo)) * plotH;
 
     const isHumMain = metric === "hum";
@@ -2257,10 +2396,21 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
       return bot > top + 2 ? `<rect x="${padL}" y="${top.toFixed(1)}" width="${plotW}" height="${(bot - top).toFixed(1)}" fill="rgba(16,185,129,0.08)" rx="2"/>` : "";
     })();
 
+    const axisHeaders = isBoth
+      ? `<text x="${padL}" y="11" text-anchor="start" font-size="10" font-weight="600" class="ht-ax-t">${esc(`${isZh ? "温度" : "Temp"}(${tempUnit})`)}</text><text x="${W - padR}" y="11" text-anchor="end" font-size="10" font-weight="600" class="ht-ax-h">${esc(`${isZh ? "湿度" : "Hum"}(${humUnit})`)}</text>`
+      : "";
+
     const gridLines = [0, 0.5, 1].map((f) => {
       const y = padT + f * plotH;
       const v = b1.hi - f * (b1.hi - b1.lo);
-      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3"/><text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.55">${v.toFixed(isHumMain ? 0 : 1)}</text>`;
+      const lTxt = `${isHumMain ? Math.round(v) : v.toFixed(1)}${esc(activeUnit)}`;
+      const lAttr = isBoth ? `class="ht-ax-t" fill-opacity="0.9"` : `fill="currentColor" fill-opacity="0.55"`;
+      let rLbl = "";
+      if (isBoth) {
+        const v2 = b2.hi - f * (b2.hi - b2.lo);
+        rLbl = `<text x="${W - padR + 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="start" font-size="9.5" class="ht-ax-h" fill-opacity="0.9">${Math.round(v2)}${esc(humUnit)}</text>`;
+      }
+      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3"/><text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="9.5" ${lAttr}>${lTxt}</text>${rLbl}`;
     }).join("");
 
     const c1 = (metric === "hum" ? hPts : tPts).map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b1), p }));
@@ -2275,15 +2425,21 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     }
 
     let secSvg = "";
-    const c2 = metric === "both" ? hPts.map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b2), p })) : [];
+    const c2 = isBoth ? hPts.map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b2), p })) : [];
+    const overlapSingle = isBoth && c1.length === 1 && c2.length === 1 && Math.abs(c1[0].y - c2[0].y) <= 4;
     if (c2.length >= 2) {
       secSvg = `<path d="${_smoothSvgPath(c2)}" fill="none" stroke="${secColor}" stroke-width="2" stroke-linecap="round" stroke-dasharray="5 3"/>`;
     } else if (c2.length === 1) {
-      secSvg = `<circle cx="${c2[0].x.toFixed(1)}" cy="${c2[0].y.toFixed(1)}" r="3.5" fill="${secColor}"/>`;
+      const secGuide = (!c1.length || Math.abs(c2[0].y - c1[0].y) > 4)
+        ? `<line x1="${padL}" y1="${c2[0].y.toFixed(1)}" x2="${W - padR}" y2="${c2[0].y.toFixed(1)}" stroke="${secColor}" stroke-opacity="0.32" stroke-dasharray="4 4" stroke-width="1.5"/>`
+        : "";
+      const c2x = overlapSingle ? c2[0].x + 5 : c2[0].x;
+      secSvg = `${secGuide}<circle cx="${c2x.toFixed(1)}" cy="${c2[0].y.toFixed(1)}" r="${overlapSingle ? "4.5" : "3.5"}" fill="${secColor}"${overlapSingle ? ' stroke="#fff" stroke-width="1.4"' : ""}/>`;
     }
 
-    const xTicks = [0, 0.5, 1].map((f) => {
-      const ts = minTs + f * (maxTs - minTs);
+    const tickFracs = singleTs ? [0.5] : [0, 0.5, 1];
+    const xTicks = tickFracs.map((f) => {
+      const ts = singleTs ? minTs : minTs + f * (maxTs - minTs);
       const anchor = f === 0 ? "start" : (f === 1 ? "end" : "middle");
       const tx = f === 0 ? padL : (f === 1 ? W - padR : padL + f * plotW);
       return `<text x="${tx.toFixed(1)}" y="${H - 5}" text-anchor="${anchor}" font-size="10" fill="currentColor" fill-opacity="0.55">${esc(_fmtHtTick(ts, range))}</text>`;
@@ -2299,30 +2455,32 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
         }
       }
       const tStr = _fmtHtTick(c.p.ts, range);
-      const lbl = metric === "both" && near2
-        ? `${tStr} · ${c.p.val.toFixed(1)}${tempUnit} / ${near2.p.val.toFixed(0)}${humUnit}`
-        : `${tStr} · ${c.p.val.toFixed(isHumMain ? 0 : 1)}${activeUnit}${c.p.min != null && c.p.max != null && range !== "24h" ? ` (${c.p.min.toFixed(0)}–${c.p.max.toFixed(0)})` : ""}`;
+      const lbl = isBoth && near2
+        ? `${tStr} · ${c.p.val.toFixed(1)}${tempUnit} / ${fmtHum(near2.p.val)}${humUnit}`
+        : `${tStr} · ${fmtActive(c.p.val)}${activeUnit}${c.p.min != null && c.p.max != null && range !== "24h" ? ` (${fmtActive(c.p.min)}–${fmtActive(c.p.max)})` : ""}`;
       return { x: Number(c.x.toFixed(1)), y1: Number(c.y.toFixed(1)), y2: near2 ? Number(near2.y.toFixed(1)) : null, label: lbl };
     });
 
     const ttlId = `uh-ht-ttl-${String(dev.did || "").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const singleNote = singleTs ? `<p class="ht-note">${esc(isZh ? "当前仅 1 条记录，待下次数值变化后自动连成曲线" : "Only 1 data point so far; a line will appear after the next reading.")}</p>` : "";
+    const c1x = overlapSingle ? c1[0].x - 5 : (c1.length === 1 ? c1[0].x : 0);
     chartBody = `<div class="ht-svg-wrap" data-pts="${esc(JSON.stringify(scrubPts))}">
       <div class="ht-tooltip" hidden></div>
       <svg class="ht-svg" role="img" viewBox="0 0 ${W} ${H}" aria-labelledby="${ttlId}">
         <title id="${ttlId}">${esc(`${dev.name || dev.did} ${isZh ? "历史趋势" : "History"}`)}</title>
         <defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${mainColor}" stop-opacity="0.24"/><stop offset="100%" stop-color="${mainColor}" stop-opacity="0.01"/></linearGradient></defs>
-        ${metric !== "both" ? cBand : ""}
-        ${gridLines}${ribbon}
+        ${!isBoth ? cBand : ""}
+        ${axisHeaders}${gridLines}${ribbon}
         ${area1 ? `<path d="${area1}" fill="url(#${gradId})"/>` : ""}
         ${c1.length >= 2 ? `<path d="${path1}" fill="none" stroke="${mainColor}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>` : ""}
-        ${c1.length === 1 ? `<circle cx="${c1[0].x.toFixed(1)}" cy="${c1[0].y.toFixed(1)}" r="4" fill="${mainColor}"/>` : ""}
+        ${c1.length === 1 ? `<line x1="${padL}" y1="${c1[0].y.toFixed(1)}" x2="${W - padR}" y2="${c1[0].y.toFixed(1)}" stroke="${mainColor}" stroke-opacity="0.32" stroke-dasharray="4 4" stroke-width="1.5"/><circle cx="${c1x.toFixed(1)}" cy="${c1[0].y.toFixed(1)}" r="${overlapSingle ? "4.5" : "4"}" fill="${mainColor}"${overlapSingle ? ' stroke="#fff" stroke-width="1.4"' : ""}/>` : ""}
         ${secSvg}
         <line data-ht-cross x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="2 2" hidden/>
         <circle data-ht-dot1 cx="0" cy="0" r="4" fill="${mainColor}" stroke="#fff" stroke-width="1.5" hidden/>
         <circle data-ht-dot2 cx="0" cy="0" r="3.5" fill="${secColor}" stroke="#fff" stroke-width="1.5" hidden/>
         ${xTicks}
       </svg>
-    </div>`;
+    </div>${singleNote}`;
   }
 
   const primaryMoreEid = (metric === "hum" && humEnt?.entity_id) || tempEnt?.entity_id || humEnt?.entity_id || "";
@@ -2335,7 +2493,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
 
 function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, isZh) {
   const { tempEnt, humEnt, batEnt } = _extractHtEntities(sensEnts);
-  const usedEnts = new Set([tempEnt, humEnt, batEnt].filter(Boolean));
+  const usedEnts = new Set([tempEnt, humEnt].filter(Boolean));
   const readNum = (e) => {
     if (!e) return { valid: false, num: null, unit: "", ts: null };
     const ss = entState(panel, e), sa = ss.attributes || {};
@@ -2348,7 +2506,7 @@ function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, is
   };
   const tInfo = readNum(tempEnt), hInfo = readNum(humEnt), bInfo = readNum(batEnt);
   const range = ["24h", "7d", "30d"].includes(draft.ht_range) ? draft.ht_range : "24h";
-  const metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt ? "temp" : "hum");
+  const metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt && humEnt ? "both" : (tempEnt ? "temp" : "hum"));
   const hist = _ensureHtHistory(panel, dev.did, tempEnt?.entity_id || "", humEnt?.entity_id || "", range);
   const tDelta = tempEnt?.entity_id ? _computeTrendDelta(hist.series[tempEnt.entity_id], range, 0.2) : null;
   const hDelta = humEnt?.entity_id ? _computeTrendDelta(hist.series[humEnt.entity_id], range, 1.0) : null;
@@ -2356,7 +2514,10 @@ function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, is
   const comfort = _evalComfortComposite(tInfo.num, hInfo.num, isZh, tInfo.unit);
   const latestTs = Math.max(tInfo.ts || 0, hInfo.ts || 0);
   const relTs = latestTs > 0 ? _fmtHtRelTime(latestTs, isZh) : "";
-  const batHtml = bInfo.valid ? `<span class="pill ${bInfo.num <= 15 ? "err" : (bInfo.num <= 30 ? "warn" : "")} num">${icon("battery-60", 13)}${Math.round(bInfo.num)}%</span>` : "";
+  const batCls = !bInfo.valid ? "muted" : (bInfo.num <= 15 ? "err" : (bInfo.num <= 30 ? "warn" : ""));
+  const batHtml = batEnt
+    ? `<button type="button" class="pill ${batCls} num" data-a="lazy" data-mod="device" data-fn="more_info" data-eid="${esc(batEnt.entity_id)}" title="${esc(s.ha_more)}">${icon("battery-60", 13)}${bInfo.valid ? `${Math.round(bInfo.num)}%` : "–"}</button>`
+    : "";
 
   const colHtml = (e, info, kind, delta) => {
     if (!e) return "";
@@ -2386,6 +2547,621 @@ function renderTempHumiditySection(dev, sensEnts, panel, draft, s, esc, icon, is
 
   const chartHtml = _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, isZh);
   return { html: `${heroHtml}${chartHtml}`, usedEnts };
+}
+
+const _STATELESS_CTL_PLATFORMS = new Set(["button", "scene", "remote", "notify"]);
+const _LOG_SKIP_DCS = new Set([
+  "temperature", "humidity", "power", "energy", "voltage", "current",
+  "illuminance", "battery", "signal_strength", "pm25", "pm10",
+  "carbon_dioxide", "volatile_organic_compounds", "atmospheric_pressure",
+  "data_rate", "data_size", "duration",
+]);
+const _LOG_CACHE = new Map();
+const _LOG_INFLIGHT = new Map();
+const _LOG_MAX = 32;
+const _LOG_TTL_MS = 30_000;
+
+function _logCacheSet(key, val) {
+  if (_LOG_CACHE.has(key)) _LOG_CACHE.delete(key);
+  else if (_LOG_CACHE.size >= _LOG_MAX) _LOG_CACHE.delete(_LOG_CACHE.keys().next().value);
+  _LOG_CACHE.set(key, val);
+}
+
+function _clearDevLogCache(did) {
+  if (!did) return;
+  const pfx = `${did}:`;
+  for (const k of [..._LOG_CACHE.keys()]) if (k.startsWith(pfx)) _LOG_CACHE.delete(k);
+}
+
+const _CLIP_CACHE = new Map();
+const _CLIP_INFLIGHT = new Map();
+const _CLIP_TTL_MS = 30_000;
+
+function _clipCacheKey(did) {
+  return `${did}@v${getClipCacheVersion()}`;
+}
+
+function _setDevClipsCache(did, clips, device) {
+  const key = _clipCacheKey(did);
+  if (_CLIP_CACHE.has(key)) _CLIP_CACHE.delete(key);
+  else if (_CLIP_CACHE.size >= _LOG_MAX) _CLIP_CACHE.delete(_CLIP_CACHE.keys().next().value);
+  _CLIP_CACHE.set(key, { at: Date.now(), clips: Array.isArray(clips) ? clips : [], device: device || null });
+}
+
+function _resolveArchiveCam(dev, panel) {
+  if (!dev) return { did: "", eid: "" };
+  const ecoArc = panel?._s?.eco?.video?.archive;
+  const hasEligible = Boolean(ecoArc && Array.isArray(ecoArc.eligible_devices));
+  const eligible = hasEligible ? ecoArc.eligible_devices : [];
+  const lockEid = String(dev.lock_camera_eid || "").trim();
+  const camEnt = (dev.entities || []).find((e) => !e.disabled && e.platform === "camera" && e.entity_id) || null;
+  const isDisallowed = (dObj) => {
+    if (!dObj) return true;
+    const dId = String(dObj.did || "").trim();
+    const proto = String(dObj.protocol || "").toLowerCase();
+    const mdl = String(dObj.model || "").toLowerCase();
+    if (!dId || dObj.ha_entity_card || dObj.bridged_ha) return true;
+    if (["ha_entity", "esphome", "haier", "haier_lan", "homeconnect", "zhonghong", "sgcc", "zigbee", "matter", "hap", "homekit"].includes(proto)) return true;
+    if (/^(lumi\.|aqara|tp-link|tplink|tl-|tapo|ezviz|hikvision|dahua|reolink|imou)/i.test(mdl)) return true;
+    if (/^(blt\.|ir\.|group\.|ha:|esphome:)/i.test(dId)) return true;
+    return false;
+  };
+  if (lockEid) {
+    const hit = eligible.find((x) => x.entity_id === lockEid);
+    if (hit?.did) return { did: hit.did, eid: lockEid };
+    if (hasEligible) return { did: "", eid: "" };
+    const matchedDev = (panel?._s?.devices || []).find((d2) => d2 && d2.did !== dev.did && (d2.entities || []).some((e) => e.entity_id === lockEid));
+    if (matchedDev && !isDisallowed(matchedDev)) {
+      return { did: matchedDev.did, eid: lockEid };
+    }
+    return { did: "", eid: "" };
+  }
+  const devDid = String(dev.did || "").trim();
+  if (!devDid) return { did: "", eid: "" };
+  const hitByDid = eligible.find((x) => x.did === devDid || (camEnt && x.entity_id === camEnt.entity_id));
+  if (hitByDid?.did) return { did: hitByDid.did, eid: camEnt?.entity_id || hitByDid.entity_id || "" };
+  if (hasEligible) return { did: "", eid: "" };
+  const camAttrs = camEnt ? (panel?._hass?.states?.[camEnt.entity_id]?.attributes || null) : null;
+  if (camAttrs && (camAttrs.video_mode === "xiaomi_p2p_webrtc" || camAttrs.last_clip_media_source_id)) {
+    return { did: devDid, eid: camEnt.entity_id };
+  }
+  if (isDisallowed(dev)) return { did: "", eid: "" };
+  const looksCam = Boolean(camEnt || /cateye|doorbell|camera/i.test(`${dev.category || ""} ${dev.model || ""}`));
+  if (looksCam && !dev.lock_camera_eid) {
+    return { did: devDid, eid: camEnt?.entity_id || "" };
+  }
+  return { did: "", eid: "" };
+}
+
+function _ensureDevClips(panel, did, openDid) {
+  if (!panel || typeof panel._ws !== "function" || !did) return { status: "empty", clips: [], device: null };
+  const key = _clipCacheKey(did);
+  const cached = _CLIP_CACHE.get(key);
+  const cacheFresh = Boolean(cached && areClipUrlsFresh(cached.clips));
+  if (cached && cacheFresh && (Date.now() - cached.at) < _CLIP_TTL_MS) {
+    return { status: "ready", clips: cached.clips, device: cached.device };
+  }
+  if (_CLIP_INFLIGHT.has(key)) {
+    return { status: cacheFresh ? "ready" : "loading", clips: cacheFresh ? cached.clips : [], device: cached ? cached.device : null };
+  }
+  const p = (async () => {
+    const res = await panel._ws("unihome/ecosystem_action", {
+      protocol: "video",
+      action: "archive_list",
+      config: { filter_did: did, limit: 24 },
+    });
+    _setDevClipsCache(did, res?.clips || [], res?.device || null);
+  })().catch(() => {
+    _setDevClipsCache(did, [], null);
+  }).finally(() => {
+    _CLIP_INFLIGHT.delete(key);
+    if (panel?._s?.devDid === openDid) {
+      if (typeof panel._renderDlg === "function") panel._renderDlg();
+      else if (typeof panel._render === "function") panel._render(1);
+    }
+  });
+  _CLIP_INFLIGHT.set(key, p);
+  return { status: "loading", clips: cacheFresh ? cached.clips : [], device: cached ? cached.device : null };
+}
+
+function _renderDeviceClipsCard(dev, arcCam, panel, draft, s, esc, icon, isZh) {
+  if (!arcCam || !arcCam.did) return "";
+  const did = arcCam.did;
+  const st = _ensureDevClips(panel, did, dev.did);
+  const devInfo = st.device;
+  if (devInfo && devInfo.eligible === false && (!st.clips || !st.clips.length)) return "";
+  const clips = Array.isArray(st.clips) ? st.clips : [];
+  const isDevEnabled = !!(devInfo ? (devInfo.enabled && devInfo.selected) : false);
+  const busy = panel._busy;
+  const syncBusy = !!(busy && (busy.has(`clip:${did}:sync`) || busy.has(`clip:${did}:del`)));
+  const showAll = !!draft.clip_all;
+  const visible = showAll ? clips : clips.slice(0, 6);
+  const playUrl = draft.dev_clip_did === did && isClipUrlFresh(draft.dev_clip_playing) ? safeClipUrl(draft.dev_clip_playing) : "";
+  const playPoster = draft.dev_clip_did === did && isClipUrlFresh(draft.dev_clip_poster) ? safeClipUrl(draft.dev_clip_poster) : "";
+  const delConfirm = String(draft.dev_clip_del_confirm || "");
+
+  const hdr = `<div class="ios-row"><div class="ios-row-top" style="flex-wrap:wrap;gap:8px">
+    <div style="display:flex;align-items:center;gap:8px;min-inline-size:0">
+      <span class="pill ${isDevEnabled ? "ok" : ""}">${esc(isDevEnabled ? (isZh ? "已开启归档" : "Archiving") : (isZh ? "未开启归档" : "Off"))}</span>
+      <span class="muted" style="font-size:12px">${esc(isZh ? `${devInfo ? Number(devInfo.clip_count || clips.length) : clips.length} 条${devInfo && devInfo.total_bytes ? ` · ${fmtClipBytes(devInfo.total_bytes)}` : ""}` : `${devInfo ? Number(devInfo.clip_count || clips.length) : clips.length} clip(s)`)}</span>
+    </div>
+    <span class="f1"></span>
+    ${(!devInfo || devInfo.eligible !== false) ? `<label class="tog-row" style="margin:0"><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="dev_arc_toggle" data-did="${esc(did)}"${isDevEnabled ? " checked" : ""}><span>${esc(isZh ? "自动保存" : "Auto-Save")}</span></label>` : ""}
+    <div class="acts">
+      <button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="dev_clip_sync" data-did="${esc(did)}" ${syncBusy ? "disabled" : ""}>${icon("refresh", 14, syncBusy ? "spin" : "")}${esc(isZh ? "立即拉取" : "Sync")}</button>
+      <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="dev_clip_refresh" data-did="${esc(did)}" ${st.status === "loading" ? "disabled" : ""}>${icon("refresh", 14, st.status === "loading" ? "spin" : "")}${esc(isZh ? "刷新" : "Refresh")}</button>
+      <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="go_cam_archive" data-did="${esc(did)}">${icon("tune", 14)}${esc(isZh ? "全部录像" : "Archive")}</button>
+    </div>
+  </div></div>`;
+
+  const player = playUrl
+    ? `<div class="dev-clip-player">
+        <div class="kv mb8" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <span>${icon("play", 15)} <b>${esc(draft.dev_clip_title || (isZh ? "本地录像回放" : "Clip Playback"))}</b></span>
+          <span class="acts">
+            <a class="btn sm" href="${esc(playUrl)}" download>${icon("arrow-down", 14)}${esc(isZh ? "下载" : "Save")}</a>
+            <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="dev_clip_stop">${icon("close", 14)}${esc(isZh ? "关闭" : "Close")}</button>
+          </span>
+        </div>
+        <video controls playsinline preload="metadata"${playPoster ? ` poster="${esc(playPoster)}"` : ""} src="${esc(playUrl)}"></video>
+      </div>`
+    : "";
+
+  let body = "";
+  if (st.status === "loading" && !clips.length) {
+    body = `<div class="ios-row"><span class="muted" style="font-size:12.5px">${esc(isZh ? "正在加载该设备的事件录像…" : "Loading event clips…")}</span></div>`;
+  } else if (!clips.length) {
+    body = `<div class="ios-row"><span class="muted" style="font-size:12.5px">${esc(isZh ? "暂无已归档事件录像，开启「自动保存」或点击「立即拉取」即可保存到本地。" : "No archived clips for this device yet.")}</span></div>`;
+  } else {
+    body = `<div class="dev-clip-list">${visible.map((c) => {
+      const u = safeClipUrl(c.url);
+      const tu = isClipUrlFresh(c.thumb_url) ? safeClipUrl(c.thumb_url) : "";
+      const evLabel = fmtClipEventType(c.event_type, isZh);
+      const durLabel = fmtClipDuration(c.duration_s, isZh);
+      const title = `${fmtClipTime(c.create_time_ms)} · ${evLabel}`;
+      const meta = `${durLabel ? `${durLabel} · ` : ""}${fmtClipBytes(c.size_bytes)}`;
+      const cKey = `${c.did}:${c.filename}`;
+      const armed = delConfirm === cKey;
+      return `<div class="dev-clip-row">
+        ${tu ? `<img class="dev-clip-thumb" loading="lazy" width="96" height="54" src="${esc(tu)}" alt="${esc(evLabel)}">` : ""}
+        <div class="ios-info"><b>${esc(title)}</b><small>${esc(meta)}</small></div>
+        <div class="acts">
+          ${u ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="dev_clip_play" data-did="${esc(did)}" data-url="${esc(u)}" data-poster="${esc(tu)}" data-title="${esc(title)}">${icon("play", 14)}${esc(isZh ? "播放" : "Play")}</button>` : ""}
+          ${u ? `<a class="btn sm" href="${esc(u)}" download="${esc(c.filename || "clip.mp4")}">${icon("arrow-down", 14)}${esc(isZh ? "下载" : "Save")}</a>` : ""}
+          ${armed
+            ? `<button type="button" class="btn sm err" data-a="lazy" data-mod="device" data-fn="dev_clip_del" data-did="${esc(c.did)}" data-filename="${esc(c.filename)}" data-filter-did="${esc(did)}">${icon("delete-outline", 14)}${esc(isZh ? "确认删除" : "Confirm")}</button>`
+            : `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="dev_clip_del_arm" data-did="${esc(c.did)}" data-filename="${esc(c.filename)}">${icon("delete-outline", 14)}${esc(isZh ? "删除" : "Delete")}</button>`}
+        </div>
+      </div>`;
+    }).join("")}${clips.length > 6 ? `<button type="button" class="btn sm" style="justify-self:start" data-a="lazy" data-mod="device" data-fn="dev_clip_more">${esc(showAll ? (isZh ? "收起" : "Show Less") : (isZh ? `显示全部 ${clips.length} 条` : `Show All (${clips.length})`))}</button>` : ""}</div>`;
+  }
+  return iosGroup(icon("play", 15), isZh ? "事件录像" : "Event Clips", `${hdr}${player}${body}`);
+}
+
+function _fmtControlStatusMeta(dev, e, panel, s, isZh) {
+  const ss = entState(panel, e);
+  const sa = ss.attributes || {};
+  const raw = ss.state !== "unknown" && ss.state !== "unavailable"
+    ? ss.state
+    : (e.cur_val != null ? String(e.cur_val) : ss.state);
+  const rawLow = String(raw ?? "").trim().toLowerCase();
+  const isUnavail = rawLow === "unavailable" || rawLow === "unknown" || rawLow === "";
+  const pf = e.platform;
+  let stateText;
+  if (pf === "switch" || pf === "light" || pf === "fan" || pf === "humidifier") {
+    stateText = rawLow === "on" ? s.power_on : (rawLow === "off" ? s.power_off : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+  } else if (pf === "climate") {
+    stateText = rawLow === "off" ? s.power_off : fmtHvacMode(raw, isZh);
+  } else if (pf === "water_heater") {
+    stateText = rawLow === "off" ? s.power_off : fmtWhMode(raw, isZh);
+  } else if (pf === "cover") {
+    if (sa.assumed_state) {
+      stateText = rawLow === "open"
+        ? (isZh ? "估算·开" : "Est. open")
+        : (rawLow === "closed" ? (isZh ? "估算·关" : "Est. closed") : (isZh ? "估算" : "Assumed"));
+    } else if (!hasValState(raw)) {
+      stateText = isZh ? "未确认" : "Unconfirmed";
+    } else {
+      stateText = rawLow === "open" ? (isZh ? "已打开" : "Open") : (rawLow === "closed" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+    }
+  } else if (pf === "lock") {
+    stateText = rawLow === "locked" ? (isZh ? "已上锁" : "Locked") : (rawLow === "unlocked" ? (isZh ? "已解锁" : "Unlocked") : fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id));
+  } else {
+    stateText = fmtState(raw, isZh, e.option_labels || null, panel, e.entity_id);
+    const rawUnit = sa.unit_of_measurement || e.unit || "";
+    const u = hasValState(raw) ? fmtUnit(rawUnit, isZh) : "";
+    if (u && !String(stateText).trim().endsWith(u)) stateText = `${stateText} ${u}`;
+  }
+
+  const isOn = !isUnavail && !(pf === "cover" && sa.assumed_state) && (
+    pf === "climate" || pf === "water_heater"
+      ? rawLow !== "off"
+      : (pf === "lock" ? rawLow === "unlocked" : ACTIVE_ST.has(rawLow))
+  );
+  let pillCls = "";
+  if (rawLow === "unavailable" || rawLow === "triggered") pillCls = "err";
+  else if (pf === "lock") pillCls = rawLow === "locked" ? "ok" : (rawLow === "unlocked" ? "warn" : "");
+  else if (isOn) pillCls = "ok";
+
+  const metaParts = [];
+  if (pf === "light" && rawLow === "on") {
+    if (sa.brightness != null && Number.isFinite(Number(sa.brightness))) {
+      metaParts.push(`${Math.max(1, Math.min(100, Math.round((Number(sa.brightness) / 255) * 100)))}%`);
+    }
+    if (sa.color_temp_kelvin != null && Number.isFinite(Number(sa.color_temp_kelvin))) {
+      metaParts.push(`${Math.round(Number(sa.color_temp_kelvin))}K`);
+    }
+    if (sa.effect && String(sa.effect).toLowerCase() !== "none") {
+      metaParts.push(fmtState(sa.effect, isZh, null, panel, e.entity_id));
+    }
+  } else if (pf === "climate") {
+    if (rawLow !== "off" && sa.temperature != null && Number.isFinite(Number(sa.temperature))) {
+      metaParts.push(`${isZh ? "目标" : "Target"} ${sa.temperature}°C`);
+    }
+    if (sa.current_temperature != null && Number.isFinite(Number(sa.current_temperature))) {
+      metaParts.push(`${isZh ? "室温" : "Indoor"} ${sa.current_temperature}°C`);
+    }
+    if (rawLow !== "off" && sa.fan_mode) metaParts.push(fmtFanMode(sa.fan_mode, isZh, panel, e.entity_id));
+  } else if (pf === "water_heater") {
+    if (rawLow !== "off" && sa.temperature != null && Number.isFinite(Number(sa.temperature))) {
+      metaParts.push(`${isZh ? "目标" : "Target"} ${sa.temperature}°C`);
+    }
+    if (sa.current_temperature != null && Number.isFinite(Number(sa.current_temperature))) {
+      metaParts.push(`${isZh ? "水温" : "Water"} ${sa.current_temperature}°C`);
+    }
+  } else if (pf === "cover" && sa.current_position != null && Number.isFinite(Number(sa.current_position))) {
+    metaParts.push(`${Math.round(Number(sa.current_position))}%`);
+  } else if (pf === "fan" && rawLow === "on") {
+    if (sa.percentage != null && Number.isFinite(Number(sa.percentage))) metaParts.push(`${Math.round(Number(sa.percentage))}%`);
+    if (sa.preset_mode) metaParts.push(fmtPresetMode(sa.preset_mode, isZh, panel, e.entity_id));
+  } else if (pf === "humidifier" && rawLow === "on") {
+    if (sa.humidity != null && Number.isFinite(Number(sa.humidity))) metaParts.push(`${isZh ? "目标" : "Target"} ${Math.round(Number(sa.humidity))}%`);
+    if (sa.current_humidity != null && Number.isFinite(Number(sa.current_humidity))) metaParts.push(`${isZh ? "当前" : "Now"} ${Math.round(Number(sa.current_humidity))}%`);
+  } else if (pf === "media_player" && !["off", "unavailable", "unknown", ""].includes(rawLow)) {
+    if (sa.volume_level != null && Number.isFinite(Number(sa.volume_level))) {
+      metaParts.push(`${s.volume} ${Math.round(Number(sa.volume_level) * 100)}%`);
+    }
+  }
+
+  if (dev && (dev.protocol === "light_group" || (Array.isArray(dev.light_group_entities) && dev.light_group_entities.length)) && Array.isArray(dev.light_group_entities)) {
+    const hs = panel?._hass?.states || {};
+    let onCnt = 0;
+    for (const mid of dev.light_group_entities) {
+      if (String(hs[mid]?.state || "").toLowerCase() === "on") onCnt++;
+    }
+    metaParts.push(`${onCnt}/${dev.light_group_entities.length} ${isZh ? "成员开启" : "members on"}`);
+  }
+
+  const tsRaw = ss.last_changed || ss.last_updated || "";
+  const changedStr = tsRaw ? fmtEventTime(tsRaw, isZh) : "";
+  const fullTs = tsRaw ? fmtLocalFullTime(tsRaw) : "";
+  return { raw, stateText, isOn, pillCls, metaParts, tsRaw, changedStr, fullTs };
+}
+
+function _renderControlStatusSection(dev, statusEnts, panel, s, esc, icon, isZh) {
+  if (!statusEnts.length) return "";
+  const rows = statusEnts.map((e) => {
+    const info = _fmtControlStatusMeta(dev, e, panel, s, isZh);
+    const subBits = info.metaParts.map((m) => `<span>${esc(m)}</span>`);
+    if (info.changedStr) {
+      subBits.push(`<time datetime="${esc(info.tsRaw)}"${info.fullTs ? ` title="${esc(info.fullTs)}"` : ""}>${esc(s.changed_at)} ${esc(info.changedStr)}</time>`);
+    }
+    return `<div class="ios-row"><div class="ios-row-top">
+      <div class="ios-ic ${info.isOn ? "on" : ""}">${icon(entIcon(e), 16)}</div>
+      <div class="ios-info"><b title="${esc(e.name || e.entity_id || "")}">${esc(cleanEntName(e, isZh, dev.name))}</b>${subBits.length ? `<small>${subBits.join("<span>·</span>")}</small>` : ""}</div>
+      <span class="pill ${info.pillCls}"><span class="dot" aria-hidden="true"></span>${esc(info.stateText)}</span>
+      ${haInfoBtn(e, esc, icon, s)}
+    </div></div>`;
+  });
+
+  if (Array.isArray(dev?.light_group_entities) && dev.light_group_entities.length) {
+    const hs = panel?._hass?.states || {};
+    for (const rawEid of dev.light_group_entities) {
+      const eid = String(rawEid || "").trim();
+      if (!eid) continue;
+      const st = hs[eid] || hs[eid.toLowerCase()] || { state: "unknown", attributes: {} };
+      const ref = resolveLightGroupMember(panel, eid);
+      const lbl = _formatMemberLabel(ref, st, eid, isZh);
+      const low = String(st.state || "unknown").toLowerCase();
+      const on = low === "on";
+      const unavail = low === "unavailable" || low === "unknown";
+      const stTxt = on ? s.power_on : (low === "off" ? s.power_off : fmtState(low, isZh, null, panel, eid));
+      const pCls = on ? "ok" : (low === "unavailable" ? "err" : "");
+      const tsRaw = st.last_changed || st.last_updated || "";
+      const changedStr = tsRaw ? fmtEventTime(tsRaw, isZh) : "";
+      const fullTs = tsRaw ? fmtLocalFullTime(tsRaw) : "";
+      const ic = eid.startsWith("light.") ? "lightbulb-outline" : "toggle-switch";
+      rows.push(`<div class="ios-row"><div class="ios-row-top">
+        <div class="ios-ic ${on ? "on" : ""}">${icon(ic, 15)}</div>
+        <div class="ios-info"><b title="${esc(eid)}">${esc(lbl)}</b><small><code>${esc(eid)}</code>${changedStr ? `<span>·</span><time datetime="${esc(tsRaw)}"${fullTs ? ` title="${esc(fullTs)}"` : ""}>${esc(s.changed_at)} ${esc(changedStr)}</time>` : ""}</small></div>
+        <span class="pill ${pCls}${unavail ? "" : ""}"><span class="dot" aria-hidden="true"></span>${esc(stTxt)}</span>
+      </div></div>`);
+    }
+  }
+  return iosGroup(icon("toggle-switch", 15), esc(s.cur_state_title), rows.join(""));
+}
+
+function _collectDeviceLogEntities(dev, ctlEnts, sensEnts) {
+  const eids = [];
+  const byEid = new Map();
+  const addEnt = (e) => {
+    const eid = String(e?.entity_id || "").trim();
+    if (!eid || e.disabled || byEid.has(eid) || eids.length >= 24) return;
+    byEid.set(eid, e);
+    eids.push(eid);
+  };
+  for (const e of ctlEnts || []) {
+    if (!["scene", "remote", "notify"].includes(e.platform)) addEnt(e);
+  }
+  for (const e of sensEnts || []) {
+    if (e.platform === "binary_sensor" || e.platform === "event") {
+      addEnt(e);
+    } else if (e.platform === "sensor") {
+      const dc = String(e.device_class || "").toLowerCase();
+      if (isFaultEnt(e) || dc === "enum" || (!e.unit && !_LOG_SKIP_DCS.has(dc))) addEnt(e);
+    }
+  }
+  if (Array.isArray(dev?.light_group_entities)) {
+    for (const rawEid of dev.light_group_entities) {
+      if (eids.length >= 12) break;
+      const eid = String(rawEid || "").trim();
+      if (eid && !byEid.has(eid)) {
+        byEid.set(eid, { entity_id: eid, platform: eid.split(".")[0] || "light" });
+        eids.push(eid);
+      }
+    }
+  }
+  return { eids, byEid };
+}
+
+function _parseLogTsMs(v) {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return v < 1e12 ? v * 1000 : v;
+  }
+  if (typeof v === "string" && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function _normLogbookRows(rawRows) {
+  const list = [];
+  for (const r of rawRows || []) {
+    if (!r || typeof r !== "object") continue;
+    const ts = _parseLogTsMs(r.when);
+    if (ts == null) continue;
+    const eid = String(r.entity_id || "").trim();
+    if (!eid) continue;
+    const evType = r.attributes?.event_type ? String(r.attributes.event_type) : "";
+    const state = r.state != null ? String(r.state) : "";
+    const msg = r.message != null ? String(r.message) : "";
+    list.push({
+      ts,
+      entity_id: eid,
+      state,
+      event_type: evType,
+      name: r.name ? String(r.name) : "",
+      message: msg,
+      context_name: r.context_name ? String(r.context_name) : "",
+      context_entity_id: r.context_entity_id ? String(r.context_entity_id) : "",
+      context_domain: r.context_domain ? String(r.context_domain) : "",
+      context_service: r.context_service ? String(r.context_service) : "",
+      context_user_id: r.context_user_id ? String(r.context_user_id) : "",
+    });
+  }
+  list.sort((a, b) => b.ts - a.ts);
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const k = `${Math.floor(item.ts / 1000)}|${item.entity_id}|${item.state}|${item.message}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(item);
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
+function _normHistoryLogRows(rawObj) {
+  const list = [];
+  if (!rawObj || typeof rawObj !== "object" || Array.isArray(rawObj)) return list;
+  for (const [eid, rows] of Object.entries(rawObj)) {
+    let prev = null;
+    for (const r of rows || []) {
+      if (!r || typeof r !== "object") continue;
+      const st = String(r.s !== undefined ? r.s : (r.state !== undefined ? r.state : "")).trim();
+      if (!st) continue;
+      const ts = _parseLogTsMs(r.lu !== undefined ? r.lu : (r.lc !== undefined ? r.lc : (r.last_changed || r.last_updated)));
+      if (ts == null) continue;
+      if (prev === st) continue;
+      prev = st;
+      list.push({ ts, entity_id: eid, state: st, event_type: "", name: "", message: "" });
+    }
+  }
+  list.sort((a, b) => b.ts - a.ts);
+  return list.slice(0, 60);
+}
+
+function _ensureDevLog(panel, did, eids, range) {
+  if (!panel || typeof panel._ws !== "function" || !eids.length) return { status: "empty", items: [] };
+  const key = `${did}:${range}:${eids.join(",")}`;
+  const cached = _LOG_CACHE.get(key);
+  if (cached && (Date.now() - cached.at) < _LOG_TTL_MS) {
+    _LOG_CACHE.delete(key);
+    _LOG_CACHE.set(key, cached);
+    return { status: "ready", items: cached.items };
+  }
+  if (_LOG_INFLIGHT.has(key)) return { status: cached ? "ready" : "loading", items: cached ? cached.items : [] };
+
+  const now = new Date();
+  const msBack = range === "7d" ? 7 * 86400e3 : 24 * 3600e3;
+  const startIso = new Date(now.getTime() - msBack).toISOString();
+  const endIso = now.toISOString();
+
+  const p = (async () => {
+    let items = null;
+    try {
+      const lbRes = await panel._ws("logbook/get_events", {
+        start_time: startIso,
+        end_time: endIso,
+        entity_ids: eids,
+      });
+      if (Array.isArray(lbRes)) items = _normLogbookRows(lbRes);
+    } catch { /* Fall back to history WS if logbook is disabled or returns error. */ }
+    if (items === null) {
+      const histRes = await panel._ws("history/history_during_period", {
+        start_time: startIso,
+        end_time: endIso,
+        entity_ids: eids,
+        include_start_time_state: false,
+        significant_changes_only: true,
+        minimal_response: true,
+        no_attributes: true,
+      }).catch(() => ({}));
+      items = _normHistoryLogRows(histRes);
+    }
+    _logCacheSet(key, { at: Date.now(), items });
+  })().catch(() => {
+    _logCacheSet(key, { at: Date.now() - (_LOG_TTL_MS - 10_000), items: [] });
+  }).finally(() => {
+    _LOG_INFLIGHT.delete(key);
+    if (panel?._s?.devDid === did && (!panel?._s?.devTab || panel._s.devTab === "sensors")) {
+      if (typeof panel._renderDlg === "function") panel._renderDlg();
+      else if (typeof panel._render === "function") panel._render(1);
+    }
+  });
+  _LOG_INFLIGHT.set(key, p);
+  return { status: cached ? "ready" : "loading", items: cached ? cached.items : [] };
+}
+
+function _fmtLogEntry(item, byEid, dev, panel, s, isZh) {
+  const eid = item.entity_id;
+  const ent = byEid.get(eid) || null;
+  const hs = panel?._hass?.states?.[eid];
+  const label = ent
+    ? cleanEntName(ent, isZh, dev?.name)
+    : (hs?.attributes?.friendly_name || item.name || eid);
+  const pf = ent?.platform || eid.split(".")[0] || "";
+  const dc = String(ent?.device_class || hs?.attributes?.device_class || "").toLowerCase();
+  const raw = String(item.state || "").trim();
+  const low = raw.toLowerCase();
+
+  let stateText = "";
+  let tone = "";
+  if (pf === "event") {
+    stateText = item.event_type ? fmtEventType(item.event_type, isZh) : (item.message || (isIsoTimestamp(raw) ? (isZh ? "已触发" : "Triggered") : fmtState(raw, isZh)));
+    tone = "ok";
+  } else if (pf === "binary_sensor") {
+    const isOn = low === "on";
+    if (dc === "occupancy" || dc === "presence" || dc === "motion") {
+      stateText = isOn ? (isZh ? "有人" : "Detected") : (low === "off" ? (isZh ? "无人" : "Clear") : fmtState(raw, isZh));
+      tone = isOn ? "ok" : "";
+    } else if (dc === "door" || dc === "window" || dc === "opening" || dc === "garage_door") {
+      stateText = isOn ? (isZh ? "已打开" : "Open") : (low === "off" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh));
+      tone = isOn ? "warn" : "";
+    } else if (dc === "moisture") {
+      stateText = isOn ? (isZh ? "漏水告警" : "Wet") : (low === "off" ? (isZh ? "正常" : "Dry") : fmtState(raw, isZh));
+      tone = isOn ? "err" : "ok";
+    } else if (dc === "smoke" || dc === "gas" || dc === "tamper" || dc === "problem") {
+      stateText = isOn ? (isZh ? "告警" : "Alert") : (low === "off" ? (isZh ? "正常" : "Normal") : fmtState(raw, isZh));
+      tone = isOn ? "err" : "ok";
+    } else if (dc === "light") {
+      stateText = isOn ? (isZh ? "有光" : "Light") : (low === "off" ? (isZh ? "无光" : "Dark") : fmtState(raw, isZh));
+      tone = isOn ? "ok" : "";
+    } else {
+      stateText = isOn ? (isZh ? "触发" : "On") : (low === "off" ? (isZh ? "恢复" : "Off") : fmtState(raw, isZh));
+      tone = isOn ? "ok" : "";
+    }
+  } else if (pf === "switch" || pf === "light" || pf === "fan" || pf === "humidifier") {
+    stateText = low === "on" ? s.power_on : (low === "off" ? s.power_off : fmtState(raw, isZh, ent?.option_labels || null, panel, eid));
+    tone = low === "on" ? "ok" : "";
+  } else if (pf === "climate") {
+    stateText = low === "off" ? s.power_off : fmtHvacMode(raw, isZh);
+    tone = low !== "off" && low !== "unavailable" && low !== "unknown" ? "ok" : "";
+  } else if (pf === "water_heater") {
+    stateText = low === "off" ? s.power_off : fmtWhMode(raw, isZh);
+    tone = low !== "off" && low !== "unavailable" && low !== "unknown" ? "ok" : "";
+  } else if (pf === "cover") {
+    stateText = low === "open" ? (isZh ? "已打开" : "Open") : (low === "closed" ? (isZh ? "已关闭" : "Closed") : fmtState(raw, isZh));
+    tone = low === "open" || low === "opening" ? "ok" : "";
+  } else if (pf === "lock") {
+    stateText = low === "locked" ? (isZh ? "已上锁" : "Locked") : (low === "unlocked" ? (isZh ? "已解锁" : "Unlocked") : fmtState(raw, isZh));
+    tone = low === "locked" ? "ok" : (low === "unlocked" ? "warn" : "");
+  } else if (raw) {
+    stateText = isIsoTimestamp(raw) ? fmtEventTime(raw, isZh) : fmtState(raw, isZh, ent?.option_labels || null, panel, eid);
+  } else if (item.message) {
+    stateText = item.message;
+  }
+  if (low === "unavailable") tone = "err";
+
+  let source = "";
+  if (item.context_name) {
+    source = item.context_name;
+  } else if (item.context_entity_id) {
+    const ctxSt = panel?._hass?.states?.[item.context_entity_id];
+    source = ctxSt?.attributes?.friendly_name || item.context_entity_id;
+  } else if (item.context_domain && item.context_service) {
+    source = `${item.context_domain}.${item.context_service}`;
+  } else if (item.context_user_id) {
+    source = isZh ? "HA 操作" : "HA action";
+  }
+
+  const dt = new Date(item.ts);
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const sameDay = dt.getFullYear() === now.getFullYear() && dt.getMonth() === now.getMonth() && dt.getDate() === now.getDate();
+  const timeTxt = sameDay
+    ? `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`
+    : `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  const iso = dt.toISOString();
+  const fullTs = fmtLocalFullTime(iso);
+  return { label, stateText: stateText || "–", tone, source, timeTxt, iso, fullTs };
+}
+
+function _renderDeviceLogCard(dev, ctlEnts, sensEnts, panel, draft, s, esc, icon, isZh) {
+  const { eids, byEid } = _collectDeviceLogEntities(dev, ctlEnts, sensEnts);
+  if (!eids.length) return "";
+  const range = draft.log_range === "7d" ? "7d" : "24h";
+  const res = _ensureDevLog(panel, dev.did, eids, range);
+  const items = res.items || [];
+  const limit = draft.log_all ? 40 : 10;
+  const shown = items.slice(0, limit);
+
+  const rangeTabs = `<div class="ht-seg" role="group" aria-label="${esc(isZh ? "日志范围" : "Log range")}">
+    ${[["24h", isZh ? "24小时" : "24h"], ["7d", isZh ? "7天" : "7d"]].map(([id, lbl]) => `<button type="button" aria-pressed="${range === id}" data-a="lazy" data-mod="device" data-fn="dev_log_range" data-val="${id}">${esc(lbl)}</button>`).join("")}
+  </div>`;
+  const refreshBtn = `<button type="button" class="icb" data-a="lazy" data-mod="device" data-fn="dev_log_refresh" data-did="${esc(dev.did)}" title="${esc(s.log_refresh)}" aria-label="${esc(s.log_refresh)}">${icon("refresh", 14, res.status === "loading" ? "spin" : "")}</button>`;
+
+  let body;
+  if (res.status === "loading" && !items.length) {
+    body = '<div class="dev-log-shimmer" aria-hidden="true"><i></i><i></i><i></i></div>';
+  } else if (!items.length) {
+    body = `<div class="dev-log-empty">${esc(range === "7d" ? s.log_empty_7d : s.log_empty_24h)}</div>`;
+  } else {
+    body = `<ol class="dev-log-list" role="list">${shown.map((it) => {
+      const f = _fmtLogEntry(it, byEid, dev, panel, s, isZh);
+      return `<li class="dev-log-item">
+        <span class="dev-log-dot ${f.tone}" aria-hidden="true"></span>
+        <div class="dev-log-main">
+          <div class="dev-log-top"><b>${esc(f.label)}</b><span>${esc(f.stateText)}</span></div>
+          ${f.source ? `<div class="dev-log-src">${esc(f.source)}</div>` : ""}
+        </div>
+        <time class="dev-log-time num" datetime="${esc(f.iso)}" title="${esc(f.fullTs)}">${esc(f.timeTxt)}</time>
+      </li>`;
+    }).join("")}</ol>`;
+    if (items.length > 10) {
+      body += `<div class="dev-log-foot"><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="dev_log_more">${esc(draft.log_all ? s.log_less : `${s.log_more} (${items.length - 10})`)}</button></div>`;
+    }
+  }
+
+  return `<section class="ios-group">
+    <div class="ios-hd dev-log-hd">${icon("text-box-outline", 15)}<span>${esc(s.log_title)}</span><div class="dev-log-acts">${rangeTabs}${refreshBtn}</div></div>
+    ${body}
+  </section>`;
 }
 
 function renderDispBlock(dev, s, esc, icon, isZh, panel) {
@@ -2549,9 +3325,10 @@ export function classifyDeviceEntities(dev, ents, panel) {
       devSetEnts.push(e);
       continue;
     }
+    const isDirectG2hIr = e.key === "ir_led" && !!e.video_sid;
     if (
       e.entity_category === "config"
-      || e.disabled
+      || (e.disabled && !isDirectG2hIr)
       || (!e.primary && !/dual_heater/i.test(txt) && !/^resn\d+/i.test(e.key || "") && _FEAT_SET_RE.test(txt))
     ) {
       featEnts.push(e);
@@ -2567,7 +3344,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const isZh = isZhLang(lang);
   const d = draft || lazyDraft(panel, "device");
   if (d._did && d._did !== dev.did) {
-    stopAllHaWebRtc("dlg:");
+    stopAllHaWebRtc("dlg:", panel);
     d.rtc_eid = "";
     d.rtc_state = "";
     d.rtc_err = "";
@@ -2583,9 +3360,24 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const children = devs.filter((x) => x.parent_did === dev.did);
   const parent = dev.parent_did ? devs.find((x) => x.did === dev.parent_did) : null;
 
-  const prim = ctlEnts.find((e) => e.primary && !e.disabled) || ctlEnts.find((e) => !e.disabled) || ctlEnts[0] || null;
+  const _HERO_PLATS = new Set([
+    "light", "climate", "water_heater", "cover", "fan", "humidifier",
+    "vacuum", "lock", "media_player", "alarm_control_panel", "switch", "input_boolean", "valve",
+  ]);
+  const _isPwrSw = (e) => (e.platform === "switch" || e.platform === "input_boolean") && !e.disabled && (
+    /^(?:power|on|on_off|on_off_status|power_status|power_switch|main_switch|switch)$/i.test(e.key || "")
+    || (/电源|开关|on_?off|power/i.test(`${e.key || ""} ${e.name || ""}`)
+      && !/lock|童锁|alarm|报警|door|开门|light|灯|mute|静音|beep|蜂鸣|appoint|预约|resn|heat|烘干|dry|uv|杀菌|steriliz|dispense|投放/i.test(`${e.key || ""} ${e.name || ""}`))
+  );
+  const prim = ctlEnts.find((e) => e.primary && !e.disabled && _HERO_PLATS.has(e.platform))
+    || ctlEnts.find(_isPwrSw)
+    || ctlEnts.find((e) => e.primary && !e.disabled)
+    || ctlEnts.find((e) => !e.disabled && _HERO_PLATS.has(e.platform))
+    || ctlEnts.find((e) => !e.disabled)
+    || ctlEnts[0]
+    || null;
   const primSt = prim ? entState(panel, prim) : { state: "unknown", attributes: {} };
-  const active = dev.online && (prim && (prim.platform === "climate" || prim.platform === "water_heater")
+  const active = dev.online && !(prim && prim.platform === "cover" && primSt.attributes?.assumed_state) && (prim && (prim.platform === "climate" || prim.platform === "water_heater")
     ? !["off", "unavailable", "unknown", ""].includes(primSt.state)
     : ACTIVE_ST.has(primSt.state));
   const type = deviceType ? deviceType(dev) : "other";
@@ -2596,12 +3388,16 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const pathLabel = (n) => {
     if (n === "home_connect") return isZh ? "Home Connect 云端" : "Home Connect Cloud";
     if (n === "light_group") return isZh ? "本地联动灯组" : "Local Light Group";
+    if (n === "ha_entity") return isZh ? "HA 现有实体" : "HA Entity";
     return panel && typeof panel._pathLabel === "function" ? panel._pathLabel(n) : n;
   };
 
-  const activeCtlCount = ctlEnts.filter((e) => !e.disabled).length;
+  const isLiveCtl = (e) => !e.disabled || (e.key === "ir_led" && !!e.video_sid);
+  const activeCtlCount = ctlEnts.filter(isLiveCtl).length;
+  const statusEnts = ctlEnts.filter((e) => isLiveCtl(e) && !_STATELESS_CTL_PLATFORMS.has(e.platform));
   const hasControls = Boolean(activeCtlCount || isSpeaker || children.length);
   const sensCount = sensEnts.length + diagEnts.length;
+  const sensTabCount = statusEnts.length + sensCount;
   const featTabCount = featEnts.length + dispCount;
   const devSetTabCount = devSetEnts.length + noiseEnts.length;
   let activeTab = tab || ((isAqDev && sensCount) ? "sensors" : (hasControls ? "control" : (sensCount ? "sensors" : (featTabCount ? "settings" : "link"))));
@@ -2611,11 +3407,11 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     ? [
         ["control", "tune", s.tab_control, activeCtlCount + children.length],
         ["settings", "tune", s.tab_settings, featTabCount],
-        ["sensors", "thermometer", s.tab_sensors, sensCount],
+        ["sensors", "thermometer", s.tab_sensors, sensTabCount],
         ["link", "cog-outline", s.tab_link, devSetTabCount],
       ]
     : [
-        ["sensors", "thermometer", s.tab_sensors, sensCount],
+        ["sensors", "thermometer", s.tab_sensors, sensTabCount],
         ["settings", "tune", s.tab_settings, featTabCount],
         ["link", "cog-outline", s.tab_link, devSetTabCount],
       ];
@@ -2625,7 +3421,7 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   const isSchedEnt = (e) => /预约\d|定时\d|定时器|resn\d|schedule|timer|start_in_relative/i.test(`${e.name || ""} ${e.key || ""} ${e.entity_id || ""}`);
   const splitEnts = (list) => {
     const main = [], sched = [], dis = [];
-    for (const e of list) (e.disabled ? dis : isSchedEnt(e) ? sched : main).push(e);
+    for (const e of list) ((e.disabled && !(e.key === "ir_led" && e.video_sid)) ? dis : isSchedEnt(e) ? sched : main).push(e);
     return { main, sched, dis };
   };
   const schedFold = (list, bindKey = "sched_open") => {
@@ -2672,6 +3468,8 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     } else if (prim) {
       const heroHtml = renderHero(dev, prim, primSt, sensEnts, panel, s, esc, icon, lang, ctlEnts, d, deviceIcon);
       if (heroHtml) activeBody += heroHtml;
+      const arcCamCtl = _resolveArchiveCam(dev, panel);
+      if (arcCamCtl.did) activeBody += _renderDeviceClipsCard(dev, arcCamCtl, panel, d, s, esc, icon, isZh);
       if (dev.protocol === "light_group" || (Array.isArray(dev.light_group_entities) && dev.light_group_entities.length)) {
         activeBody += renderLightGroupMembersControl(dev, panel, esc, icon, isZh);
       }
@@ -2697,11 +3495,13 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     }
     if (!activeBody) activeBody = `<div class="empty" style="padding:32px 16px">${icon("tune", 36)}<p>${esc(s.no_controls)}</p></div>`;
   } else if (activeTab === "settings") {
+    const isLightGroup = dev.protocol === "light_group" || (Array.isArray(dev.light_group_entities) && dev.light_group_entities.length > 0);
+    const lgMembersHtml = isLightGroup ? renderLightGroupMembersControl(dev, panel, esc, icon, isZh, "settings") : "";
     const { main: featMain, sched: featSched, dis: featDisabled } = splitEnts(featEnts);
     const featBody = featMain.length
       ? `<div class="ios-row hint"><small class="muted">${esc(s.cfg_hint)}</small></div>${featMain.map(ctlRow).join("")}`
-      : (!featSched.length && !featDisabled.length && !dispCount ? `<div class="ios-row"><span class="muted" style="font-size:13px">${esc(s.cfg_empty)}</span><div class="acts" style="margin-top:4px">${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}${devSetTabCount ? ` (${devSetTabCount})` : ""}`, { cls: "btn sm pri", attrs: 'data-tab="link"' })}${hasControls ? db("tab", `${icon("tune", 14)}${esc(s.tab_control)}`, { attrs: 'data-tab="control"' }) : ""}</div></div>` : "");
-    activeBody = `${featBody ? iosGroup(icon("tune", 15), esc(s.cfg_title), featBody) : ""}${schedFold(featSched, "cfg_sched_open")}${disabledFold(featDisabled, "tune", ctlRow, "cfg_dis_open", s.hidden_feat_disabled)}${renderDispBlock(dev, s, esc, icon, isZh, panel)}`;
+      : (!featSched.length && !featDisabled.length && !dispCount && !lgMembersHtml ? `<div class="ios-row"><span class="muted" style="font-size:13px">${esc(s.cfg_empty)}</span><div class="acts" style="margin-top:4px">${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}${devSetTabCount ? ` (${devSetTabCount})` : ""}`, { cls: "btn sm pri", attrs: 'data-tab="link"' })}${hasControls ? db("tab", `${icon("tune", 14)}${esc(s.tab_control)}`, { attrs: 'data-tab="control"' }) : ""}</div></div>` : "");
+    activeBody = `${lgMembersHtml}${featBody ? iosGroup(icon("tune", 15), esc(s.cfg_title), featBody) : ""}${schedFold(featSched, "cfg_sched_open")}${disabledFold(featDisabled, "tune", ctlRow, "cfg_dis_open", s.hidden_feat_disabled)}${renderDispBlock(dev, s, esc, icon, isZh, panel)}`;
   } else if (activeTab === "sensors") {
     const sensActive = sensEnts.filter((e) => !e.disabled), sensDisabled = sensEnts.filter((e) => e.disabled);
     const diagActive = diagEnts.filter((e) => !e.disabled), diagDisabled = diagEnts.filter((e) => e.disabled);
@@ -2725,7 +3525,10 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
         const unitSuffix = unit && !String(val).trim().endsWith(unit) ? ` <small class="muted" style="font-size:13px;font-weight:500">${esc(unit)}</small>` : "";
         body = `${esc(val)}${unitSuffix}`;
       }
-      return `<div class="bento-tile"><div class="bento-top"><div class="ios-ic">${icon(entIcon(e), 15)}</div><span class="bento-lbl" title="${esc(e.name)}">${esc(lbl)}</span>${haInfoBtn(e, esc, icon, s)}</div><div class="bento-val">${body}</div></div>`;
+      const chRaw = e.platform === "binary_sensor" ? (ss.last_changed || "") : "";
+      const chStr = chRaw ? fmtEventTime(chRaw, isZh) : "";
+      const subTime = chStr ? `<div class="bento-sub"><time datetime="${esc(chRaw)}" title="${esc(fmtLocalFullTime(chRaw))}">${esc(s.changed_at)} ${esc(chStr)}</time></div>` : "";
+      return `<div class="bento-tile"><div class="bento-top"><div class="ios-ic">${icon(entIcon(e), 15)}</div><span class="bento-lbl" title="${esc(e.name)}">${esc(lbl)}</span>${haInfoBtn(e, esc, icon, s)}</div><div class="bento-val">${body}</div>${subTime}</div>`;
     };
     const diagRow = (e) => {
       const ss = entState(panel, e), sa = ss.attributes || {};
@@ -2746,10 +3549,12 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       }
       return `<div class="ios-row"><div class="ios-row-top"><div class="ios-ic">${icon(entIcon(e), 16)}</div><div class="ios-info"><b title="${esc(e.name)}">${esc(cleanEntName(e, isZh, dev.name))}</b></div>${rightVal}${e.disabled && e.entity_id ? db("enable_ent", esc(s.enable_ent), { attrs: `data-eid="${esc(e.entity_id)}"` }) : ""}${haInfoBtn(e, esc, icon, s)}</div></div>`;
     };
-    const cateyeHero = !hasControls && /cateye|doorbell/i.test(dev.model || "") ? renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, d) : "";
-    const lockDoorHero = !hasControls && dev.lock_camera_eid && isLockDev ? `<section class="mi-stage lit"><div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, d, panel, s, esc, icon, { isZh })}</div></section>` : "";
+    const arcCamSens = _resolveArchiveCam(dev, panel);
+    const cateyeHero = !hasControls && /cateye|doorbell/i.test(dev.model || "") ? renderCateyeHero(dev, sensEnts, diagEnts, panel, s, esc, icon, isZh, d, arcCamSens.did) : "";
+    const lockDoorHero = !hasControls && dev.lock_camera_eid && isLockDev ? `<section class="mi-stage lit"><div class="uh-ctl-block"><div class="uh-ctl-hd">${icon("camera-outline", 15)}<span>${esc(s.lock_cam_title)}</span><span class="sp"></span><code>${esc(dev.lock_camera_eid)}</code></div>${renderRtcStageBox(dev.lock_camera_eid, dev.name, d, panel, s, esc, icon, { isZh, archiveDid: arcCamSens.did })}</div></section>` : "";
+    const devClipsCard = !hasControls && arcCamSens.did ? _renderDeviceClipsCard(dev, arcCamSens, panel, d, s, esc, icon, isZh) : "";
     const aqRes = isAqDev ? renderAirQualityStage(dev, sensEnts, ctlEnts, featEnts, panel, s, esc, icon, isZh) : null;
-    const isHtDev = !aqRes && !cateyeHero && !lockDoorHero && isTempHumidityDevice(dev, sensEnts, isAqDev, hasControls);
+    const isHtDev = !aqRes && !cateyeHero && !lockDoorHero && !isLockDev && isTempHumidityDevice(dev, sensEnts, isAqDev, hasControls);
     const htRes = isHtDev ? renderTempHumiditySection(dev, sensEnts, panel, d, s, esc, icon, isZh) : null;
     let aqChartHtml = "";
     if (aqRes) {
@@ -2760,12 +3565,14 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     const htHero = htRes ? htRes.html : "";
     const usedSet = aqRes ? aqRes.usedEnts : (htRes ? htRes.usedEnts : null);
     const remSensActive = usedSet ? sensActive.filter((e) => !usedSet.has(e)) : sensActive;
+    const statusGroup = _renderControlStatusSection(dev, statusEnts, panel, s, esc, icon, isZh);
     const sensGrid = remSensActive.length ? `<div class="bento-grid">${remSensActive.map(tileHtml).join("")}</div>` : "";
+    const logCard = _renderDeviceLogCard(dev, ctlEnts, sensEnts, panel, d, s, esc, icon, isZh);
     const diagGroup = diagActive.length ? iosGroup(icon("information-outline", 15), esc(s.diag_title), diagActive.map(diagRow).join("")) : "";
     const sensFold = disabledFold([...sensDisabled, ...diagDisabled], "information-outline", diagRow, "sens_dis_open", s.hidden_sens_disabled);
     const quickActs = !hasControls && !aqRes && !htRes ? `<div class="acts" style="margin-top:12px">${featTabCount > 0 ? db("tab", `${icon("tune", 14)}${esc(s.tab_settings)} (${featTabCount})`, { attrs: 'data-tab="settings"' }) : ""}${db("tab", `${icon("cog-outline", 14)}${esc(s.tab_link)}`, { attrs: 'data-tab="link"' })}</div>` : "";
-    activeBody = aqHero || htHero || cateyeHero || lockDoorHero || sensGrid || diagGroup || sensFold
-      ? `${aqHero}${htHero}${cateyeHero}${lockDoorHero}${sensGrid}${diagGroup}${sensFold}${quickActs}`
+    activeBody = aqHero || htHero || cateyeHero || lockDoorHero || devClipsCard || statusGroup || sensGrid || logCard || diagGroup || sensFold
+      ? `${aqHero}${htHero}${cateyeHero}${lockDoorHero}${devClipsCard}${statusGroup}${sensGrid}${logCard}${diagGroup}${sensFold}${quickActs}`
       : `<div class="empty" style="padding:32px 16px">${icon("thermometer", 36)}<p>${esc(s.sens_empty)}</p></div>${quickActs}`;
   } else {
     const specBusy = busy && busy.has("spec:" + dev.did);
@@ -2774,7 +3581,8 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       ? `${iosGroup(icon("cog-outline", 15), esc(s.dev_cfg_title), `<div class="ios-row hint"><small class="muted">${esc(s.dev_cfg_hint)}</small></div>${devSetMain.map(ctlRow).join("")}`)}${schedFold(devSetSched, "dev_sched_open")}${disabledFold(devSetDisabled, "cog-outline", ctlRow, "dev_dis_open", s.hidden_dev_disabled)}`
       : "";
     const noiseFold = disabledFold(noiseEnts, "console", ctlRow, "noise_dis_open", s.hidden_noise_disabled);
-    const isNonMiotProto = dev.bridged_ha || ["zhonghong", "homeconnect", "haier", "haier_lan", "esphome", "sgcc"].includes(String(dev.protocol || "").toLowerCase());
+    const isHaCard = Boolean(dev.ha_entity_card || dev.protocol === "ha_entity");
+    const isNonMiotProto = isHaCard || dev.bridged_ha || ["zhonghong", "homeconnect", "haier", "haier_lan", "esphome", "sgcc"].includes(String(dev.protocol || "").toLowerCase());
     const toolsGroup = !isNonMiotProto ? iosGroup(icon("swap-horizontal", 15), esc(s.tools_title), `<div class="ios-row"><div class="acts"><button type="button" class="btn sm" data-a="spec_refresh" data-did="${esc(dev.did)}" ${specBusy ? "disabled" : ""}>${icon("refresh", 15, specBusy ? "spin" : "")}${esc(s.spec_refresh)}</button>${dev.model ? db("go_customizes", `${icon("tune", 15)}${esc(s.customizes_btn)}`, { cls: "btn pri sm", attrs: `data-model="${esc(dev.model)}"` }) : ""}</div></div>`) : "";
     const rawFold = !isNonMiotProto ? `<details class="dev-fold" data-bind="lazy.device.raw_open" ${d.raw_open ? "open" : ""}>
       <summary>${icon("console", 16)}<span>${esc(s.raw_title)}</span><span class="f1"></span>${icon("chevron-down", 18, "muted")}</summary>
@@ -2851,7 +3659,19 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
 
     const specUrl = dev.spec_url && /^https:\/\/home\.miot-spec\.com\//.test(dev.spec_url) ? dev.spec_url : "";
     const bkPill = dev.bindkey === "set" ? `<span class="pill ok">${icon("key-variant", 13)}${esc(s.key_set)}</span>` : (dev.protocol === "ble" || dev.protocol === "mesh" || dev.bindkey ? db("go_keys", `${icon("shield-key-outline", 14)}${esc(s.key_missing)}`) : "");
-    const diagSummary = JSON.stringify({ name: dev.name || "", did: dev.did || "", model: dev.model || "", path: dev.path || "", p50_ms: dev.p50_ms ?? null, home: dev.home || "", room: dev.room || "" });
+    const diagSummary = JSON.stringify({
+      name: dev.name || "",
+      did: dev.did || "",
+      model: dev.model || "",
+      urn: dev.urn || "",
+      fw: dev.fw_version || "",
+      protocol: dev.protocol || "",
+      path: dev.path || "",
+      p50_ms: dev.p50_ms ?? null,
+      home: dev.home || "",
+      room: dev.room || "",
+      paths: paths.map((p) => ({ name: p.name, p50_ms: p.p50_ms ?? null, avail: p.available !== false })),
+    });
     const infoGroup = iosGroup(icon("information-outline", 15), esc(s.info_title), `<div class="ios-row"><div class="kv">
       <span>${esc(s.did)}</span><span><code>${esc(dev.did)}</code> ${db("copy_txt", esc(s.copy), { cls: "btn sm mi-copy-btn", attrs: `data-txt="${esc(dev.did)}"` })}</span>
       ${dev.home ? `<span>${esc(s.home)}</span><span>${esc(dev.home)}</span>` : ""}
@@ -2865,7 +3685,8 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
       <span>${esc(s.latency)}</span><span class="num">p50 ${fmtMs(dev.p50_ms)} · p95 ${fmtMs(dev.p95_ms)} ${esc(s.ms)}${dev.circuit === "open" ? ` · <span class="err">${esc(s.circuit_open)}</span>` : ""}</span>
       ${(dev.fallbacks || []).length ? `<span>${esc(s.fallbacks)}</span><span>${dev.fallbacks.map((f) => esc(pathLabel(f))).join(" → ")}</span>` : ""}
     </div></div>`, `<span class="f1"></span>${db("copy_txt", `${icon("text-box-outline", 13)}${esc(s.copy_summary)}`, { cls: "btn sm mi-copy-btn", attrs: `data-txt="${esc(diagSummary)}"` })}`);
-    activeBody = `${devSetGroup}${noiseFold}${lgDevGroup}${genGroup}${netGroup}${infoGroup}${toolsGroup}${rawFold}`;
+    const haCardGroup = isHaCard ? iosGroup(icon("plus", 15), esc(isZh ? "已有 HA 实体卡片" : "Pinned HA Entity Card"), `<div class="ios-row"><div class="ios-info"><b><code>${esc(dev.ha_entity_id || "")}</code></b><small>${esc(isZh ? "直接复用原有 HA 实体与服务，不新建重复实体或 HomeKit 桥接。" : "Reuses existing HA entity & services without duplicates or extra HomeKit bridges.")}</small></div></div><div class="ios-row"><div class="acts"><button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="ha_ent_delete" data-eid="${esc(dev.ha_entity_id || String(dev.did || "").replace(/^ha_ent:/, ""))}">${icon("delete-outline", 14)}${esc(isZh ? "从 UniHome 主页移除卡片（保留原实体）" : "Remove Card from UniHome (Keep HA Entity)")}</button></div></div>`) : "";
+    activeBody = `${devSetGroup}${noiseFold}${haCardGroup}${lgDevGroup}${genGroup}${netGroup}${infoGroup}${toolsGroup}${rawFold}`;
   }
 
   const isFav = !!(panel && panel._favs && panel._favs.has(dev.did));
@@ -3060,8 +3881,9 @@ function collectLightGroupCandidates(panel, isZh = true) {
   return out;
 }
 
-function renderLightGroupMembersControl(dev, panel, esc, icon, isZh) {
+function renderLightGroupMembersControl(dev, panel, esc, icon, isZh, mode = "control") {
   const s = loc(isZh ? "zh" : "en");
+  const isSettings = mode === "settings";
   const eids = Array.isArray(dev.light_group_entities) && dev.light_group_entities.length
     ? dev.light_group_entities
     : (dev.entities?.[0]?.attributes?.entity_id || []);
@@ -3089,15 +3911,21 @@ function renderLightGroupMembersControl(dev, panel, esc, icon, isZh) {
       <div class="ios-info"><b>${esc(label)}</b><small>${subParts.join(" · ")}</small></div>
       <div class="lg-mem-acts">
         <span class="pill ${unavail ? "err" : (isOn ? "ok" : "")}">${esc(unavail ? (isZh ? "离线" : "Unavailable") : (isOn ? `${isZh ? "已开启" : "On"}${br}` : (isZh ? "已关闭" : "Off")))}</span>
-        <button type="button" class="btn sm lg-set-btn" data-a="lazy" data-mod="device" data-fn="lg_member_settings" data-eid="${esc(eid || rawEid)}" title="${esc(ref ? s.lg_member_set_tip : s.lg_member_missing)}" aria-label="${esc(setAria)}">${icon("cog-outline", 14)}<span>${esc(s.lg_member_set)}</span></button>
+        <button type="button" class="btn sm${isSettings ? " pri" : ""} lg-set-btn" data-a="lazy" data-mod="device" data-fn="lg_member_settings" data-eid="${esc(eid || rawEid)}" title="${esc(ref ? s.lg_member_set_tip : s.lg_member_missing)}" aria-label="${esc(setAria)}">${icon("cog-outline", 14)}<span>${esc(s.lg_member_set)}</span></button>
         <button type="button" class="btn sm ${isOn ? "" : "pri"}" ${unavail ? "disabled" : ""} data-a="svc" data-domain="${dom}" data-svc="${isOn ? "turn_off" : "turn_on"}" data-eid="${esc(eid || rawEid)}">${esc(isOn ? (isZh ? "关闭" : "Off") : (isZh ? "开启" : "On"))}</button>
       </div>
     </div></div>`;
   }).join("");
+  const hintRow = isSettings
+    ? `<div class="ios-row hint"><small class="muted">${esc(isZh ? "点击成员右侧「设置」将进入该灯具的功能设置页，顶部提供一键返回当前灯组按钮。" : "Click Settings on a member to open its device settings with a 1-click return button at the top.")}</small></div>`
+    : "";
+  const heading = isSettings
+    ? (isZh ? "成员灯具功能设置" : "Member Light Settings")
+    : (isZh ? "组内成员灯具快捷控制" : "Member Lights");
   return iosGroup(
     icon("lightbulb", 15),
-    `${isZh ? "组内成员灯具快捷控制" : "Member Lights"} (${eids.length})`,
-    rows,
+    `${heading} (${eids.length})`,
+    `${hintRow}${rows}`,
     `<span style="flex:1"></span><button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="tab" data-tab="link">${icon("tune", 14)}${esc(isZh ? "管理成员" : "Edit Members")}</button>`,
   );
 }
@@ -3250,6 +4078,64 @@ function renderDeviceLightGroupSection(dev, panel, d, esc, icon, isZh) {
   );
 }
 
+const _SUPPORTED_HA_ENT_DOMAINS = new Set([
+  "cover", "switch", "light", "fan", "climate", "water_heater", "lock", "button",
+  "vacuum", "humidifier", "media_player", "valve", "sensor", "binary_sensor",
+  "number", "select", "input_boolean", "input_button",
+]);
+
+function _collectExistingHaEntityCandidates(panel, isZh, draft) {
+  const states = panel?._hass?.states || {};
+  const allDevs = panel?._devs || panel?._s?.devices || [];
+  const nativeEids = new Set();
+  const pinnedMap = new Map();
+  for (const dev of allDevs) {
+    const isCard = Boolean(dev && (dev.ha_entity_card || dev.protocol === "ha_entity"));
+    if (isCard) {
+      const eid = String(dev.ha_entity_id || String(dev.did || "").replace(/^ha_ent:/, "")).trim().toLowerCase();
+      if (eid) pinnedMap.set(eid, dev);
+      continue;
+    }
+    for (const ent of dev?.entities || []) {
+      const eid = String(ent?.entity_id || "").trim().toLowerCase();
+      if (eid) nativeEids.add(eid);
+    }
+  }
+  const q = String(draft?.ha_ent_q || "").trim().toLowerCase();
+  const domFilter = String(draft?.ha_ent_dom || "all").trim().toLowerCase();
+  const mainDoms = new Set(["cover", "switch", "light", "fan", "climate", "lock", "button", "sensor", "binary_sensor"]);
+  const domainRank = (dom) => (dom === "cover" ? 0 : (dom === "switch" || dom === "light" || dom === "lock" || dom === "climate" ? 1 : 2));
+  const out = [];
+  for (const [rawEid, st] of Object.entries(states)) {
+    const eid = String(rawEid || "").trim().toLowerCase();
+    if (!eid || nativeEids.has(eid)) continue;
+    const dot = eid.indexOf(".");
+    if (dot <= 0) continue;
+    const dom = eid.slice(0, dot);
+    if (!_SUPPORTED_HA_ENT_DOMAINS.has(dom)) continue;
+    if (domFilter !== "all") {
+      if (domFilter === "other") {
+        if (mainDoms.has(dom)) continue;
+      } else if (dom !== domFilter) {
+        continue;
+      }
+    }
+    const name = String(st?.attributes?.friendly_name || "").trim() || eid;
+    if (q && !eid.includes(q) && !name.toLowerCase().includes(q)) continue;
+    out.push({
+      entity_id: eid,
+      domain: dom,
+      name,
+      state: String(st?.state ?? "unknown"),
+      assumed: Boolean(st?.attributes?.assumed_state),
+      pinned: pinnedMap.has(eid),
+      pinnedDev: pinnedMap.get(eid) || null,
+    });
+  }
+  out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? 1 : -1) : domainRank(a.domain) - domainRank(b.domain) || a.name.localeCompare(b.name, isZh ? "zh-CN" : "en")));
+  return { items: out, pinned: [...pinnedMap.values()] };
+}
+
 export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
   const isZh = isZhLang(lang);
   const dp = panel?._dp || { dh: "", lg: 0, hs: 0, ro: [] };
@@ -3286,6 +4172,54 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
     ? `<div class="ios-row"><div style="display:grid;gap:6px"><small class="muted">${esc(isZh ? "同房间一键建组：" : "1-click room presets:")}</small><div class="lg-chips">${quickRooms.map(([rm, items]) => `<button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="lg_room_quick" data-room="${esc(rm)}">${icon("plus", 13)}${esc(rm)} (${items.length})</button>`).join("")}</div></div></div>`
     : "";
   const lgEditorHtml = draft.lg_editing ? renderLightGroupFormBody({ draft, candidates, rooms, esc, icon, isZh, gid: String(draft.lg_id || ""), showCancel: true, panel }) : "";
+  const { items: haEntItems, pinned: haPinned } = _collectExistingHaEntityCandidates(panel, isZh, draft);
+  const haDomTabs = [
+    ["all", isZh ? "全部" : "All"],
+    ["cover", isZh ? "门控 / 窗帘" : "Cover"],
+    ["switch", isZh ? "开关" : "Switch"],
+    ["light", isZh ? "灯光" : "Light"],
+    ["climate", isZh ? "空调" : "Climate"],
+    ["fan", isZh ? "风扇" : "Fan"],
+    ["lock", isZh ? "门锁" : "Lock"],
+    ["button", isZh ? "按钮" : "Button"],
+    ["sensor", isZh ? "传感器" : "Sensor"],
+    ["other", isZh ? "其他" : "Other"],
+  ];
+  const curHaDom = String(draft.ha_ent_dom || "all");
+  const haPinnedHtml = haPinned.length
+    ? haPinned.map((g) => {
+        const eid = String(g.ha_entity_id || String(g.did || "").replace(/^ha_ent:/, ""));
+        return `<div class="ios-row"><div class="ios-row-top">
+          <div class="ios-ic">${icon("plus", 16, g.online ? "pri" : "muted")}</div>
+          <div class="ios-info"><b>${esc(g.name || eid)}</b><small><code>${esc(eid)}</code>${g.room ? ` · ${esc(g.room)}` : ""}</small></div>
+          <div class="acts" style="display:flex;gap:4px">
+            <button type="button" class="btn sm" data-a="lazy" data-mod="device" data-fn="open_did" data-did="${esc(g.did)}">${esc(isZh ? "控制" : "Control")}</button>
+            <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="ha_ent_delete" data-eid="${esc(eid)}" aria-label="${esc(isZh ? "移除卡片" : "Remove")}">${icon("delete-outline", 14)}</button>
+          </div>
+        </div></div>`;
+      }).join("")
+    : "";
+  const haCandRows = haEntItems.slice(0, 40).map((it) => {
+    const stateDesc = it.assumed
+      ? (isZh ? `估算 · ${it.state}` : `Assumed · ${it.state}`)
+      : (it.state === "unknown" ? (isZh ? "未确认" : "Unconfirmed") : it.state);
+    return `<div class="ios-row"><div class="ios-row-top">
+      <div class="ios-info"><b>${esc(it.name)}</b><small><code>${esc(it.entity_id)}</code> · ${esc(stateDesc)}</small></div>
+      ${it.pinned
+        ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="device" data-fn="ha_ent_delete" data-eid="${esc(it.entity_id)}">${esc(isZh ? "移除" : "Remove")}</button>`
+        : `<button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="ha_ent_add" data-eid="${esc(it.entity_id)}">${icon("plus", 14)}${esc(isZh ? "添加" : "Add")}</button>`}
+    </div></div>`;
+  }).join("");
+  const haEntGroupHtml = `<div class="ios-group">
+    <div class="ios-hd">${icon("plus", 15)}${esc(isZh ? "添加已有 HA 实体卡片" : "Add Existing HA Entity Cards")}<span style="flex:1"></span><span class="muted num">${haEntItems.length}</span></div>
+    <div class="ios-row hint"><small class="muted">${esc(isZh ? "搜索并添加其他集成或 YAML（如 MQTT cover）创建的已有实体，无需关联设备；直接复用原实体，不产生重复实体或 HomeKit 桥接，移除不影响原自动化。" : "Search & pin existing HA entities (including YAML/MQTT entities without device_id). Reuses original entities with no duplicates or extra HomeKit bridges.")}</small></div>
+    ${haPinnedHtml}
+    <div class="ios-row"><div class="raw-grid">
+      ${fieldHtml(esc(isZh ? "搜索名称 / 实体 ID" : "Search name or entity_id"), `<input type="search" data-bind="lazy.device.ha_ent_q" value="${esc(draft.ha_ent_q || "")}" placeholder="${esc(isZh ? "例如：cover.garage 或 车库门" : "e.g. cover.garage")}">`)}
+      ${fieldHtml(esc(isZh ? "指定房间（可选）" : "Assign room (optional)"), `<input type="text" list="uh-ha-ent-rooms" data-bind="lazy.device.ha_ent_room" value="${esc(draft.ha_ent_room || "")}" placeholder="${esc(isZh ? "留空则按 HA 区域" : "Auto from HA area")}"><datalist id="uh-ha-ent-rooms">${rooms.map((r) => `<option value="${esc(r.includes(" · ") ? r.split(" · ").pop() : r)}"></option>`).join("")}</datalist>`)}
+    </div><div class="lg-chips" style="margin-top:8px">${haDomTabs.map(([dm, lb]) => `<button type="button" class="btn sm ${curHaDom === dm ? "pri" : ""}" data-a="lazy" data-mod="device" data-fn="ha_ent_filter_dom" data-dom="${esc(dm)}">${esc(lb)}</button>`).join("")}</div></div>
+    ${haCandRows || `<div class="ios-row"><div class="ios-info"><small>${esc(isZh ? "没有匹配的 HA 实体，请尝试清空筛选条件或更换关键词。" : "No matching HA entities found.")}</small></div></div>`}
+  </div>`;
   const lgModes = [
     [0, isZh ? "全部灯光" : "All lights"],
     [1, isZh ? "隐藏灯组内单灯" : "Hide grouped lights"],
@@ -3316,6 +4250,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
       <button type="button" class="dlg-close" data-a="dev_close" title="${isZh ? "关闭" : "Close"}" aria-label="${isZh ? "关闭" : "Close"}">${icon("close", 18)}</button>
     </div>
     <div class="dlg-body">
+      ${draft.ha_ent_picker ? haEntGroupHtml : ""}
       <div class="ios-group">
         <div class="ios-hd">${icon("home-automation", 15)}${isZh ? "家庭与设备过滤" : "Home & Device Filters"}</div>
         ${homeSelect}
@@ -3326,6 +4261,7 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
           <label><input type="checkbox" role="switch" class="sw" data-ch="dev_ctl" data-mode="prefs_hs" ${dp.hs ? "checked" : ""}></label>
         </div></div>
       </div>
+      ${!draft.ha_ent_picker ? haEntGroupHtml : ""}
       <div class="ios-group">
         <div class="ios-hd">${icon("lightbulb", 15)}${esc(isZh ? "灯组配置与管理" : "Light Group Manager")}<span style="flex:1"></span><button type="button" class="btn sm pri" data-a="lazy" data-mod="device" data-fn="lg_new">${icon("plus", 14)}${esc(isZh ? "新建灯组" : "New Group")}</button></div>
         ${lgListHtml}
@@ -3345,9 +4281,14 @@ export function renderDevicePrefsDialog({ panel, esc = _esc, icon, lang }) {
 }
 
 function closeDlg(panel) {
-  stopAllHaWebRtc("dlg:");
+  stopAllHaWebRtc("dlg:", panel);
   panel._s.devDid = "";
-  if (panel._s?.lazyDraft?.device?.lg_return) delete panel._s.lazyDraft.device.lg_return;
+  const devDraft = panel._s?.lazyDraft?.device;
+  if (devDraft) {
+    for (const k of ["lg_return", "dev_clip_playing", "dev_clip_poster", "dev_clip_title", "dev_clip_did", "dev_clip_del_confirm"]) {
+      delete devDraft[k];
+    }
+  }
   panel._tsC = null;
   if (panel._closeDlg) panel._closeDlg();
   else if (panel._dlg && panel._dlg.open) panel._dlg.close();
@@ -3409,41 +4350,54 @@ async function _applyLightGroupSync(panel, res, fallbackItem, prevRev) {
   }
 }
 
-export async function handleAction({ fn, el, ds, panel }) {
+export async function handleAction({ fn, el, ds, panel, WS }) {
   const isZh = isZhLang(panel._effLang && panel._effLang());
   const s = loc(panel._effLang && panel._effLang());
   const draft = lazyDraft(panel, "device");
   const renderDlg = () => (panel._renderDlg ? panel._renderDlg() : panel._render(1));
   const clearRtc = (eid) => {
-    if (eid) stopHaWebRtc(`dlg:${eid}`); else stopAllHaWebRtc("dlg:");
+    if (eid) stopHaWebRtc(`dlg:${eid}`, {}, panel); else stopAllHaWebRtc("dlg:", panel);
     draft.rtc_eid = ""; draft.rtc_state = ""; draft.rtc_err = "";
   };
   const actSpec = _ACT_SVC[fn];
   if (actSpec) return panel._hass.callService(actSpec[0], actSpec[1], { entity_id: ds.eid, ...actSpec[2](ds) });
   switch (fn) {
     case "tab": {
-      stopAllHaWebRtc("dlg:"); draft.rtc_eid = ""; panel._s.devTab = ds.tab || "control";
+      stopAllHaWebRtc("dlg:", panel); draft.rtc_eid = "";
+      for (const k of ["dev_clip_playing", "dev_clip_poster", "dev_clip_title", "dev_clip_did", "dev_clip_del_confirm"]) delete draft[k];
+      panel._s.devTab = ds.tab || "control";
       const b = panel._dlg?.querySelector?.(".dlg-body"); if (b) b.scrollTop = 0;
       return renderDlg();
     }
     case "open_did":
       if (ds.did) {
-        stopAllHaWebRtc("dlg:"); panel._s.lazyDraft.device = {}; panel._s.devDid = ds.did; panel._s.devTab = "";
+        stopAllHaWebRtc("dlg:", panel); panel._s.lazyDraft.device = {}; panel._s.devDid = ds.did; panel._s.devTab = "";
         const b = panel._dlg?.querySelector?.(".dlg-body"); if (b) b.scrollTop = 0;
         const ts = panel._dlg?.querySelector?.(".dev-tabs"); if (ts) ts.scrollLeft = 0;
         return renderDlg();
       }
       return;
     case "ht_metric":
-      draft.ht_metric = ["temp", "hum", "both"].includes(ds.val) ? ds.val : "temp";
+      draft.ht_metric = ["temp", "hum", "both"].includes(ds.val) ? ds.val : "both";
       return renderDlg();
     case "ht_range":
       draft.ht_range = ["24h", "7d", "30d"].includes(ds.val) ? ds.val : "24h";
       return renderDlg();
+    case "dev_log_range":
+      draft.log_range = ds.val === "7d" ? "7d" : "24h";
+      draft.log_all = false;
+      return renderDlg();
+    case "dev_log_refresh":
+      _clearDevLogCache(ds.did || panel._s?.devDid || "");
+      return renderDlg();
+    case "dev_log_more":
+      draft.log_all = !draft.log_all;
+      return renderDlg();
     case "rtc_start": {
       const camEid = ds.eid || "";
       if (!camEid) return;
-      stopAllHaWebRtc("dlg:");
+      stopAllHaWebRtc("dlg:", panel);
+      delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
       const openDid = panel._s?.devDid;
       draft._did = openDid; draft.rtc_eid = camEid; draft.rtc_state = "connecting"; draft.rtc_err = "";
       renderDlg();
@@ -3469,7 +4423,7 @@ export async function handleAction({ fn, el, ds, panel }) {
     case "rtc_mute": {
       const camEid = ds.eid || draft.rtc_eid || "";
       draft.rtc_muted = !(draft.rtc_muted !== false);
-      setHaWebRtcMuted(`dlg:${camEid}`, draft.rtc_muted);
+      setHaWebRtcMuted(`dlg:${camEid}`, draft.rtc_muted, panel);
       if (el && panel._dlg?.contains?.(el) && el.lastChild?.nodeType === 3) {
         el.lastChild.nodeValue = draft.rtc_muted ? s.cam_unmute : s.cam_mute;
         panel._dlg._lastHtml = panel._dlg.innerHTML;
@@ -3485,6 +4439,89 @@ export async function handleAction({ fn, el, ds, panel }) {
       if (ds.model) panel._s.lazyDraft.customizes = { ...(panel._s.lazyDraft.customizes || {}), model: ds.model, scope: "home" };
       return panel._go("customizes");
     case "go_keys": closeDlg(panel); return panel._go("keys");
+    case "go_cam_archive": clearRtc(); closeDlg(panel); return openCameraArchive(panel, WS, ds.did ? { did: ds.did, tab: "clips" } : {});
+    case "dev_clip_play": {
+      const url = safeClipUrl(ds.url);
+      if (!url) return;
+      if (!isClipUrlFresh(url)) {
+        delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
+        bumpClipCacheVersion();
+        return renderDlg();
+      }
+      clearRtc();
+      delete draft.dev_clip_del_confirm;
+      draft.dev_clip_did = String(ds.did || "");
+      draft.dev_clip_playing = url;
+      draft.dev_clip_poster = safeClipUrl(ds.poster);
+      draft.dev_clip_title = String(ds.title || "");
+      return renderDlg();
+    }
+    case "dev_clip_stop":
+      delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
+      return renderDlg();
+    case "dev_clip_more":
+      draft.clip_all = !draft.clip_all;
+      return renderDlg();
+    case "dev_clip_refresh":
+      bumpClipCacheVersion();
+      delete draft.dev_clip_del_confirm;
+      return renderDlg();
+    case "dev_clip_sync": {
+      const targetDid = String(ds.did || "").trim();
+      if (!targetDid) return;
+      const busy = (panel._busy ||= new Set());
+      const bKey = `clip:${targetDid}:sync`;
+      busy.add(bKey);
+      renderDlg();
+      try {
+        const res = await panel._ws("unihome/ecosystem_action", {
+          protocol: "video",
+          action: "archive_sync",
+          config: { did: targetDid, filter_did: targetDid, limit: 24 },
+        });
+        bumpClipCacheVersion();
+        _setDevClipsCache(targetDid, res?.clips || [], res?.device || null);
+        if (res?.video && panel._s?.eco) panel._s.eco.video = res.video;
+        const sc = Number(res?.saved || 0);
+        panel._toast(isZh ? (sc > 0 ? `已归档 ${sc} 条新录像` : "同步完成，暂无新录像") : (sc > 0 ? `Archived ${sc} new clip(s)` : "Up to date"));
+      } finally {
+        busy.delete(bKey);
+        renderDlg();
+      }
+      return;
+    }
+    case "dev_clip_del_arm":
+      if (ds.did && ds.filename) draft.dev_clip_del_confirm = `${ds.did}:${ds.filename}`;
+      return renderDlg();
+    case "dev_clip_del": {
+      const cDid = String(ds.did || "").trim();
+      const cFn = String(ds.filename || "").trim();
+      const fDid = String(ds.filterDid || cDid).trim();
+      if (!cDid || !cFn) return;
+      delete draft.dev_clip_del_confirm;
+      const busy = (panel._busy ||= new Set());
+      const bKey = `clip:${fDid}:del`;
+      busy.add(bKey);
+      renderDlg();
+      try {
+        const res = await panel._ws("unihome/ecosystem_action", {
+          protocol: "video",
+          action: "archive_delete",
+          config: { did: cDid, filename: cFn, filter_did: fDid, limit: 24 },
+        });
+        if (draft.dev_clip_playing && String(draft.dev_clip_playing).includes(cFn)) {
+          delete draft.dev_clip_playing; delete draft.dev_clip_poster; delete draft.dev_clip_title; delete draft.dev_clip_did;
+        }
+        bumpClipCacheVersion();
+        _setDevClipsCache(fDid, res?.clips || [], res?.device || null);
+        if (res?.video && panel._s?.eco) panel._s.eco.video = res.video;
+        panel._toast(s.saved);
+      } finally {
+        busy.delete(bKey);
+        renderDlg();
+      }
+      return;
+    }
     case "copy_txt": return copyText(ds.txt || "", panel, s.copied);
     case "light_scene": {
       if (ds.fx) return panel._hass.callService("light", "turn_on", { entity_id: ds.eid, effect: ds.fx });
@@ -3559,6 +4596,23 @@ export async function handleAction({ fn, el, ds, panel }) {
       const hasHomeEdit = draft.edit_home !== undefined;
       const editHome = hasHomeEdit ? String(draft.edit_home || "").trim() : undefined;
       const prevHome = String((dev && dev.home) || "").trim();
+      if (dev && (dev.ha_entity_card || dev.protocol === "ha_entity")) {
+        const eid = String(dev.ha_entity_id || String(ds.did || "").replace(/^ha_ent:/, "")).trim().toLowerCase();
+        const nextHome = parsedHome || (hasHomeEdit ? editHome : prevHome);
+        const prevRev = panel?._devRev | 0;
+        const res = await panel._ws("unihome/ha_entity_card_save", {
+          entity_id: eid,
+          name: newName,
+          room: newRoom,
+          home: String(nextHome || "").trim(),
+        });
+        await _applyLightGroupSync(panel, res, res?.device || null, prevRev);
+        delete draft.edit_name;
+        delete draft.edit_room;
+        delete draft.edit_home;
+        panel._toast(s.gen_saved);
+        return panel._render();
+      }
       const didLow = String(ds.did || "").toLowerCase();
       const devs = await panel._ws("config/device_registry/list");
       const haDev = (Array.isArray(devs) ? devs : []).find((x) => (dev && dev.ha_device_id && x.id === dev.ha_device_id) || (Array.isArray(x.identifiers) && x.identifiers.some((id) => id[0] === "unihome" && (id[1] === ds.did || String(id[1] || "").toLowerCase() === didLow))));
@@ -3612,6 +4666,29 @@ export async function handleAction({ fn, el, ds, panel }) {
       setMiotCurVal(panel, ds.did, ds.siid, ds.piid, next);
       panel._toast(s.saved);
       return panel._render();
+    }
+    case "g2h_ir_toggle": {
+      const sid = String(ds.sid || "").trim();
+      const next = ds.cur !== "1";
+      const res = await panel._ws("unihome/ecosystem_action", {
+        protocol: "video",
+        action: "g2h_ir_led",
+        config: { id: sid, enabled: next },
+      });
+      const irOn = res && typeof res.ir_on === "boolean" ? res.ir_on : next;
+      const irState = irOn ? "on" : "off";
+      for (const list of [panel._devs, panel._s?.devices]) {
+        if (!Array.isArray(list)) continue;
+        const dev = list.find((d) => d && d.did === ds.did);
+        const ent = dev?.entities?.find((e) => e && e.key === "ir_led");
+        if (ent) { ent.cur_val = irState; ent.state = irState; }
+      }
+      if (res && res.video && panel._s) {
+        if (!panel._s.eco) panel._s.eco = {};
+        panel._s.eco.video = res.video;
+      }
+      panel._toast(`${s.cam_ir} · ${irOn ? s.power_on : s.power_off}`);
+      return renderDlg();
     }
     case "miot_action":
       await panel._hass.callService("unihome", "call_action", { did: ds.did, siid: Number(ds.siid), aiid: Number(ds.aiid), params: [] });
@@ -3782,6 +4859,8 @@ export async function handleAction({ fn, el, ds, panel }) {
       const retLabel = fromCfg
         ? String(draft.lg_name || "").trim()
         : String(curDev?.name || draft.lg_name || curDid).trim();
+      const b = panel._dlg?.querySelector?.(".dlg-body, .dlg-b");
+      const ts = panel._dlg?.querySelector?.(".dev-tabs");
       const retCtx = (fromCfg || curDid)
         ? {
             devDid: fromCfg ? "" : curDid,
@@ -3789,18 +4868,18 @@ export async function handleAction({ fn, el, ds, panel }) {
             devCfg: fromCfg ? 1 : 0,
             label: retLabel,
             memberEid: eid,
+            scrollTop: b ? Number(b.scrollTop) || 0 : 0,
+            tabsScrollLeft: ts ? Number(ts.scrollLeft) || 0 : 0,
             draft: _cloneLgDraft(draft),
           }
         : null;
-      stopAllHaWebRtc("dlg:");
+      stopAllHaWebRtc("dlg:", panel);
       if (!panel._s.lazyDraft) panel._s.lazyDraft = {};
       panel._s.lazyDraft.device = retCtx ? { _did: targetDid, lg_return: retCtx } : { _did: targetDid };
       panel._s.devCfg = 0;
       panel._s.devDid = targetDid;
       panel._s.devTab = "settings";
-      const b = panel._dlg?.querySelector?.(".dlg-body");
       if (b) b.scrollTop = 0;
-      const ts = panel._dlg?.querySelector?.(".dev-tabs");
       if (ts) ts.scrollLeft = 0;
       return renderDlg();
     }
@@ -3815,17 +4894,22 @@ export async function handleAction({ fn, el, ds, panel }) {
           return renderDlg();
         }
       }
-      stopAllHaWebRtc("dlg:");
+      stopAllHaWebRtc("dlg:", panel);
       if (!panel._s.lazyDraft) panel._s.lazyDraft = {};
       panel._s.lazyDraft.device = _cloneLgDraft(ret.draft);
       panel._s.devCfg = ret.devCfg ? 1 : 0;
       panel._s.devDid = ret.devCfg ? "" : String(ret.devDid || "");
       panel._s.devTab = ret.devCfg ? "" : String(ret.devTab || "control");
-      const b = panel._dlg?.querySelector?.(".dlg-body");
-      if (b) b.scrollTop = 0;
-      const ts = panel._dlg?.querySelector?.(".dev-tabs");
-      if (ts) ts.scrollLeft = 0;
-      return renderDlg();
+      const restoreScroll = () => {
+        const nb = panel._dlg?.querySelector?.(".dlg-body, .dlg-b");
+        if (nb) nb.scrollTop = Number(ret.scrollTop) || 0;
+        const nt = panel._dlg?.querySelector?.(".dev-tabs");
+        if (nt) nt.scrollLeft = Number(ret.tabsScrollLeft) || 0;
+      };
+      const res = panel._renderDlg ? panel._renderDlg(1) : renderDlg();
+      restoreScroll();
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restoreScroll);
+      return res;
     }
     case "lg_toggle_ent": {
       const eid = String(ds.eid || "").trim().toLowerCase();
@@ -3903,6 +4987,39 @@ export async function handleAction({ fn, el, ds, panel }) {
       panel._toast(isZh ? "已解散灯组" : "Light group deleted");
       return renderDlg();
     }
+    case "ha_ent_filter_dom":
+      draft.ha_ent_dom = String(ds.dom || "all");
+      return renderDlg();
+    case "ha_ent_add": {
+      const eid = String(ds.eid || "").trim().toLowerCase();
+      if (!eid) return;
+      const prevRev = panel?._devRev | 0;
+      const roomOv = String(draft.ha_ent_room || "").trim();
+      const res = await panel._ws("unihome/ha_entity_card_save", {
+        entity_id: eid,
+        ...(roomOv ? { room: roomOv } : {}),
+      });
+      await _applyLightGroupSync(panel, res, res?.device || null, prevRev);
+      panel._toast(isZh ? "已添加到 UniHome 主页" : "Entity card added");
+      return renderDlg();
+    }
+    case "ha_ent_delete": {
+      const eid = String(ds.eid || "").trim().toLowerCase().replace(/^ha_ent:/, "");
+      if (!eid) return;
+      const prevRev = panel?._devRev | 0;
+      const delRes = await panel._ws("unihome/ha_entity_card_delete", { entity_id: eid });
+      await _applyLightGroupSync(
+        panel,
+        delRes,
+        { did: `ha_ent:${eid}`, removed: true },
+        prevRev
+      );
+      if (panel._s?.devDid === `ha_ent:${eid}`) {
+        closeDlg(panel);
+      }
+      panel._toast(isZh ? "已从 UniHome 移除（原 HA 实体保留）" : "Removed from UniHome (HA entity untouched)");
+      return panel._s?.devCfg ? renderDlg() : panel._render();
+    }
   }
 }
 
@@ -3964,6 +5081,29 @@ export async function handleChange({ el, ds, panel }) {
       draft.lg_all_mode = !!el.checked;
       return panel._renderDlg ? panel._renderDlg() : panel._render(1);
     }
+    case "dev_arc_toggle": {
+      const targetDid = String(ds.did || "").trim();
+      if (!targetDid) return;
+      const prev = _CLIP_CACHE.get(_clipCacheKey(targetDid));
+      let res;
+      try {
+        res = await panel._ws("unihome/ecosystem_action", {
+          protocol: "video",
+          action: "archive_device_save",
+          config: { did: targetDid, selected: !!el.checked },
+        });
+      } catch (err) {
+        el.checked = !el.checked;
+        if (panel._renderDlg) panel._renderDlg();
+        else panel._render(1);
+        throw err;
+      }
+      bumpClipCacheVersion();
+      if (prev && areClipUrlsFresh(prev.clips)) _setDevClipsCache(targetDid, prev.clips, res?.device || null);
+      if (res?.video && panel._s?.eco) panel._s.eco.video = res.video;
+      panel._toast(s.saved);
+      return panel._renderDlg ? panel._renderDlg() : panel._render(1);
+    }
     case "lg_sync_on_off": {
       const draft = lazyDraft(panel, "device");
       draft.lg_sync_on_off = !!el.checked;
@@ -3989,4 +5129,27 @@ export async function handleChange({ el, ds, panel }) {
       return panel._render(1);
     }
   }
+}
+
+export async function loadDeviceExtendedDetail(panel, did, entityId) {
+  const cleanDid = String(did || "").trim();
+  const cleanEid = String(entityId || "").trim();
+  const legacyAttrs = (panel && panel._hass && panel._hass.states && cleanEid && panel._hass.states[cleanEid] && panel._hass.states[cleanEid].attributes) || {};
+  if (panel && typeof panel._ws === "function") {
+    try {
+      const res = await panel._ws("unihome/device_extended_detail", { did: cleanDid, entity_id: cleanEid });
+      if (res && res.ok) return res;
+    } catch (_err) {
+      // Fall back to legacy attributes if state was hydrated before upgrade.
+    }
+  }
+  return {
+    ok: true,
+    did: cleanDid,
+    entity_id: cleanEid,
+    route: legacyAttrs.mesh_route || {},
+    proxy_rssi: legacyAttrs.proxy_rssi || {},
+    ble_engine: {},
+    spec_summary: legacyAttrs.raw_spec || {},
+  };
 }

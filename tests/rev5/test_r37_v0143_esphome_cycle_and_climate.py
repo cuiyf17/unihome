@@ -113,7 +113,7 @@ async def test_esphome_disable_reenable_disable_cycle_preserves_history_without_
 
     old_ents = _register_official()
     ent_reg.async_update_entity(old_ents[0].entity_id, name="设定水量", area_id="kitchen")
-    ent_reg.async_update_entity(old_ents[2].entity_id, name="能率热水器", aliases={"热水器温控"})
+    ent_reg.async_update_entity(old_ents[2].entity_id, name="能率热水器", aliases=["热水器温控"])
 
     mgr = EspHomeManager(persistent=False)
     spec = EspHomeNodeSpec(
@@ -218,7 +218,7 @@ async def test_esphome_disable_reenable_disable_cycle_preserves_history_without_
     ]
     assert all(e.disabled_by is None for e in restored_ents)
     assert restored_ents[0].name == "设定水量"
-    assert restored_ents[2].aliases == {"热水器温控"}
+    assert restored_ents[2].aliases == ["热水器温控"]
     assert "noritzcontroller" not in bridge._entities_by_node
 
     # Cycle 3: Disable official ESPHome a 2nd time -> UniHome MUST recreate & adopt seamlessly (not empty!)

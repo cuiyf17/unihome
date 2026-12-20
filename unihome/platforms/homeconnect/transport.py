@@ -196,6 +196,14 @@ class HomeConnectTransport(BaseLanPlatformTransport):
         self._last_op_rtt_ms[dev.info.did] = self._record_rtt_since(t0)
         return {"ok": True}
 
+    def _set_online(self, dev: ManagedLanDevice, online: bool) -> None:
+        was_online = dev.online
+        super()._set_online(dev, online)
+        b = bool(online)
+        if was_online is not online or dev.values.get(C.CONNECTIVITY) is not b:
+            dev.values[C.CONNECTIVITY] = b
+            self._publish_prop(dev.info.did, C.CONNECTIVITY, b)
+
     def snapshot(self) -> dict[str, Any]:
         devices = []
         for dev in self._devices.values():

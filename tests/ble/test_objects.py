@@ -105,3 +105,13 @@ def test_2026_mibeacon_radar_co2_and_button_presses():
     # Extended button presses (rotate=4, hold=5)
     assert decode_object(0x1001, bytes([1, 2, 4]))[0].value["press"] == "rotate"
     assert decode_object(0x1001, bytes([1, 0, 5]))[0].value["press"] == "hold"
+
+
+def test_decode_object_handles_int_and_none_model():
+    # R2[20]: catalog.ble_models() yields int product IDs; lock/door EIDs must not raise AttributeError
+    assert decode_object(0x4C15, b"\x01", model=19363)  # type: ignore[arg-type]
+    assert decode_object(0x5015, b"\x02", model=None)  # type: ignore[arg-type]
+    assert isinstance(decode_object(0x4A14, bytes(9), model=19363), list)  # type: ignore[arg-type]
+    assert isinstance(decode_object(0x4E14, bytes(9), model=None), list)  # type: ignore[arg-type]
+    assert isinstance(decode_object(0x4A07, bytes(5), model=19363), list)  # type: ignore[arg-type]
+    assert isinstance(decode_object(0x4E07, bytes(5), model=None), list)  # type: ignore[arg-type]

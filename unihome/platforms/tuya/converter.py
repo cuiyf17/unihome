@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
@@ -10,6 +11,8 @@ from unihome.platforms._lan_common import (
     RO,
     RW,
     climate_spec_doc,
+    make_prefixed_did,
+    parse_prefixed_did,
     props_map_to_values,
     spec_prop,
 )
@@ -326,18 +329,12 @@ def spec_for_model(model: str | None) -> tuple[str, dict[str, Any]]:
 
 def make_did(device_id: str) -> str:
     """Build a canonical UniHome ``tuya:<device_id>`` identifier."""
-    text = str(device_id).strip()
-    if text.startswith(DID_PREFIX):
-        return text
-    return f"{DID_PREFIX}{text}"
+    return make_prefixed_did(DID_PREFIX, device_id)
 
 
 def parse_did(did: str) -> str | None:
     """Extract the raw Tuya ``device_id`` from ``tuya:<device_id>`` or return None."""
-    if isinstance(did, str) and did.startswith(DID_PREFIX):
-        rest = did[len(DID_PREFIX) :].strip()
-        return rest or None
-    return None
+    return parse_prefixed_did(DID_PREFIX, did)
 
 
 def device_info(
@@ -394,18 +391,15 @@ def _as_float(val: Any) -> float | None:
     if isinstance(val, bool):
         return None
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        fval = float(val)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return fval if math.isfinite(fval) else None
 
 
 def _as_int(val: Any) -> int | None:
-    if isinstance(val, bool):
-        return None
-    try:
-        return round(float(val))
-    except (TypeError, ValueError):
-        return None
+    fval = _as_float(val)
+    return None if fval is None else round(fval)
 
 
 def _decode_enum(val: Any, str_map: Mapping[str, int], valid_ints: Container[int]) -> int | None:

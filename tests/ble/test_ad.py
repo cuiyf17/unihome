@@ -50,3 +50,30 @@ def test_esphome_garbage_and_unknown_type():
     assert ad.parse_esphome_message(ad.ESPHOME_MSG_LE_RAW_ADVS, b"\x0b") == []
     assert ad.parse_esphome_message(1, b"\x08\x01") == []
     assert ad.parse_esphome_message(ad.ESPHOME_MSG_LE_ADV, struct.pack("<B", 0x09) + b"\x00") == []
+
+
+def test_ad_accepts_bytearray_and_writable_memoryview():
+    raw = fe95_adv(ad.build_ad_structure(0x09, b"Sensor"))
+    for wrap in (bytearray, lambda b: memoryview(bytearray(b))):
+        buf = wrap(raw)
+        assert ad.has_relevant_ble_ad(buf) is True
+        parsed = ad.parse_ad_structures(MAC, -55, buf)
+        assert parsed.name == "Sensor" and parsed.mibeacon is not None
+        rel = ad.parse_relevant_ad_structures(MAC, -55, buf)
+        assert rel is not None and rel.mibeacon is not None
+
+        batch = ad.build_esphome_raw_advs([(MAC, -60, raw)])
+        advs = ad.parse_esphome_message(ad.ESPHOME_MSG_LE_RAW_ADVS, wrap(batch))
+        assert len(advs) == 1 and advs[0].mibeacon is not None
+
+        sd = ad.pb_bytes(1, wrap(b"0000fe95-0000-1000-8000-00805f9b34fb")) + ad.pb_bytes(3, wrap(b"\x01\x02"))
+        msg = ad.pb_varint(1, int(MAC.replace(":", ""), 16)) + ad.pb_bytes(5, wrap(sd))
+        (leg,) = ad.parse_esphome_message(ad.ESPHOME_MSG_LE_ADV, wrap(msg))
+        assert leg.service_data[0xFE95] == b"\x01\x02"
+
+
+def test_uuid_to_u16_rejects_signed_and_non_hex_strings():
+    assert ad.uuid_to_u16("fe95") == 0xFE95
+    assert ad.uuid_to_u16("0000FE95-0000-1000-8000-00805F9B34FB") == 0xFE95
+    for bad in ("-001", "+001", "0x01", "0000-001-0000-1000-8000-00805f9b34fb", "0000+001-0000-1000-8000-00805f9b34fb"):
+        assert ad.uuid_to_u16(bad) is None

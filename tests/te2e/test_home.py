@@ -255,7 +255,8 @@ async def test_flapping_hub_is_demoted_then_returns(hass, spec_loader):
     rows = {r["name"]: r for r in ex}
     assert ex[0]["name"] == "gateway_root" and "demoted_failures" in rows["xiaomihub"]["why"]
     assert ex[-1]["name"] == "xiaomihub"              # after every working path
-    await asyncio.sleep(0.55)                         # failures age out
+    base_clock = rt.stack.router._clock
+    rt.stack.router._clock = lambda: base_clock() + 0.6  # failures age out past failure_memory=0.5
     assert first(rt, "1001") == "xiaomihub"
 
 

@@ -130,9 +130,11 @@ class LinkClient:
     async def _open_and_handshake(self) -> None:
         ep = self.endpoint
         if ep.kind == "unix":
+            if len(ep.address.encode("utf-8")) > 103:
+                raise LinkError("unix socket path too long")
             self._reader, self._writer = await asyncio.open_unix_connection(ep.address)
         else:
-            self._reader, self._writer = await asyncio.open_connection(ep.address, ep.port)
+            self._reader, self._writer = await asyncio.open_connection(ep.address.strip("[]"), ep.port)
             configure_tcp_socket(self._writer)
         cnonce = secrets.token_bytes(NONCE_LEN)
         self._writer.write(C.encode_frame(C.HELLO, 0, [C.VERSION, self._name, cnonce, 0]))

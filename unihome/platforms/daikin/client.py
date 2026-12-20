@@ -31,8 +31,8 @@ class DaikinConfig:
     mac: str = ""
     name: str = ""
     variant: str | None = None
-    uuid: str = ""
-    key: str = ""
+    uuid: str = field(default="", repr=False)
+    key: str = field(default="", repr=False)
     use_ssl: bool | None = None
     timeout: float = 5.0
     poll_interval: float = 4.0
@@ -230,10 +230,10 @@ class DaikinLanClient:
             return 404, {}
         if status == 403:
             raise P.DaikinProtocolError(
-                f"HTTP 403 Forbidden for {path} (verify X-Daikin-uuid / BRP072C key)"
+                f"HTTP 403 Forbidden for {P.PATH_REGISTER_TERMINAL} (verify X-Daikin-uuid / BRP072C key)"
             )
         if status != 200:
-            raise P.DaikinProtocolError(f"unexpected HTTP {status} for {path}")
+            raise P.DaikinProtocolError(f"unexpected HTTP {status} for {P.PATH_REGISTER_TERMINAL}")
         return status, P.parse_daikin_response(body, strict=strict)
 
     async def register_terminal(
@@ -250,10 +250,10 @@ class DaikinLanClient:
         status, _headers, body = await self._http_get(path)
         if status == 403:
             raise P.DaikinProtocolError(
-                f"HTTP 403 Forbidden for {path} (verify X-Daikin-uuid / BRP072C key)"
+                f"HTTP 403 Forbidden for {P.PATH_REGISTER_TERMINAL} (verify X-Daikin-uuid / BRP072C key)"
             )
         if status != 200:
-            raise P.DaikinProtocolError(f"unexpected HTTP {status} for {path}")
+            raise P.DaikinProtocolError(f"unexpected HTTP {status} for {P.PATH_REGISTER_TERMINAL}")
         return P.parse_daikin_response(body, strict=True)
 
     async def get_basic_info(self) -> dict[str, str]:

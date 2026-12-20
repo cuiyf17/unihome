@@ -22,7 +22,7 @@ from typing import Any
 
 from unihome.net import mqtt as _n
 from unihome.net.backoff import Backoff
-from unihome.net.engine import cancel_tasks
+from unihome.net.engine import cancel_tasks, finish_cleanup
 from unihome.net.mqtt import (
     CONNACK_REASONS as CONNACK_REASONS,
     ConnectRefused as ConnectRefused,
@@ -136,10 +136,16 @@ class MqttClient(_n.MqttClient):
             raise
 
     async def stop(self) -> None:
-        await super().stop()
-        tasks = list(self._tasks)
-        self._tasks.clear()
-        await cancel_tasks(tasks, exclude_current=False)
+        try:
+            await super().stop()
+        finally:
+            tasks = list(self._tasks)
+            self._tasks.clear()
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            if tasks:
+                await finish_cleanup(cancel_tasks(tasks, exclude_current=False))
 
     async def _subscribe_many(self, subs: dict[str, int]) -> list[int]:
         return await self.subscribe_many(subs)

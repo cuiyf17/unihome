@@ -1,6 +1,7 @@
 """Binary sensor platform."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import asyncio
 from typing import Any
 
@@ -9,10 +10,20 @@ from homeassistant.const import STATE_ON, EntityCategory
 from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from unihome.core.device_classify import is_lumi_motion_model
+
 from ._platform_helpers import make_platform_setup
 from .entity import UniHomeEntity, binary_invert_flag, coerce_device_class, role_ref
 
 DEFAULT_LUMI_MOTION_TIMEOUT_S = 90.0
+
+
+def _in_running_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
 
 
 def _motion_timeout_for(
@@ -28,11 +39,13 @@ def _motion_timeout_for(
     if dc not in ("motion", "occupancy"):
         return None
     model = str(getattr(info, "model", "") or "").lower()
-    if not model.startswith(("lumi.sensor_motion", "lumi.motion.")):
+    if not is_lumi_motion_model(model):
         return None
     try:
-        from unihome.core.customizes.store import load_customizes
+        from unihome.core.customizes.store import _shipped, _use_rodata, load_customizes
 
+        if not _use_rodata() and _shipped.cache_info().currsize == 0 and _in_running_event_loop():
+            return DEFAULT_LUMI_MOTION_TIMEOUT_S
         cfg = load_customizes().model_options(model) or {}
         raw = cfg.get("occupancy_timeout", cfg.get("motion_timeout"))
         if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
@@ -48,6 +61,7 @@ class UniHomeBinarySensor(UniHomeEntity, RestoreEntity, BinarySensorEntity):
         "_invert",
         "_motion_active",
         "_motion_timeout",
+        "_motion_timeout_deferred",
         "_restored",
     )
 
@@ -60,6 +74,16 @@ class UniHomeBinarySensor(UniHomeEntity, RestoreEntity, BinarySensorEntity):
         self._attr_device_class = coerce_device_class(BinarySensorDeviceClass, dc)
         # MIoT contact-state is true while the contact is closed; HA "door" is on = open.
         self._invert = binary_invert_flag(desc)
+        self._motion_timeout_deferred = False
+        if (
+            "motion_timeout" not in self.desc_opts
+            and dc in ("motion", "occupancy")
+            and is_lumi_motion_model(getattr(info, "model", ""))
+        ):
+            from unihome.core.customizes.store import _shipped, _use_rodata
+
+            if not _use_rodata() and _shipped.cache_info().currsize == 0 and _in_running_event_loop():
+                self._motion_timeout_deferred = True
         self._motion_timeout = _motion_timeout_for(info, dc, self.desc_opts)
 
     def _cancel_motion_timer(self) -> None:
@@ -85,7 +109,7 @@ class UniHomeBinarySensor(UniHomeEntity, RestoreEntity, BinarySensorEntity):
             return
         self._motion_active = False
         self._last_snap = self._state_snapshot()
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     def _handle_event(self, ev: Any) -> bool:
         if not getattr(self, "_motion_timeout", None):
@@ -118,7 +142,7 @@ class UniHomeBinarySensor(UniHomeEntity, RestoreEntity, BinarySensorEntity):
                         self._cancel_motion_timer()
                     if prev is not active:
                         self._last_snap = self._state_snapshot()
-                        self.async_write_ha_state()
+                        self._safe_write_ha_state()
                         return
                     if self._last_snap is not None and self.available == self._last_snap[0]:
                         return
@@ -126,12 +150,26 @@ class UniHomeBinarySensor(UniHomeEntity, RestoreEntity, BinarySensorEntity):
 
     def _on_bus_event(self, ev: Any) -> None:
         if self._handle_event(ev):
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         val = await self.async_restore_last_value()
         mt = getattr(self, "_motion_timeout", None)
+        if getattr(self, "_motion_timeout_deferred", False):
+            self._motion_timeout_deferred = False
+            from unihome.core.customizes.store import _shipped, _use_rodata
+
+            if not _use_rodata() and _shipped.cache_info().currsize == 0:
+                exec_job = getattr(getattr(self, "hass", None), "async_add_executor_job", None)
+                if callable(exec_job):
+                    await exec_job(_shipped)
+                else:
+                    await asyncio.to_thread(_shipped)
+            if mt == DEFAULT_LUMI_MOTION_TIMEOUT_S:
+                mt = self._motion_timeout = _motion_timeout_for(
+                    self.info, getattr(self.desc, "device_class", None), self.desc_opts
+                )
         if val is not None and not (mt and val == STATE_ON):
             self._restored = val == STATE_ON
         if mt:
@@ -200,7 +238,7 @@ class UniHomeGatewayConnectivity(UniHomeEntity, BinarySensorEntity):
                 if snap == self._last_snap:
                     return
                 self._last_snap = snap
-                self.async_write_ha_state()
+                self._safe_write_ha_state()
             return
         super()._on_push(kind, payload)
 
@@ -211,4 +249,21 @@ def _binary_factory(rt, info, desc, use_device_name=False):
     return UniHomeBinarySensor(rt, info, desc, use_device_name)
 
 
-async_setup_entry = make_platform_setup("binary_sensor", _binary_factory, esphome=True)
+async def _post_setup_router_wan(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    rw_opt = (getattr(entry, "options", None) or {}).get("router_wan")
+    if isinstance(rw_opt, Mapping) and rw_opt.get("enabled"):
+        rt = getattr(entry, "runtime_data", None)
+        ensure = getattr(rt, "async_ensure_router_wan", None)
+        coord = await ensure() if callable(ensure) else None
+        if coord is not None:
+            from .ecosystems.router_wan import RouterWanBinarySensor
+
+            async_add_entities([RouterWanBinarySensor(coord)])
+
+
+async_setup_entry = make_platform_setup(
+    "binary_sensor",
+    _binary_factory,
+    esphome=True,
+    post_setup=_post_setup_router_wan,
+)

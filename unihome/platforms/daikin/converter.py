@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
@@ -12,6 +13,7 @@ from unihome.platforms._lan_common import (
     climate_spec_doc,
     coerce_bool,
     make_lazy_spec_getattr,
+    make_mac_or_raw_did,
     norm_mac_colon,
     norm_mac_compact,
     spec_prop,
@@ -245,10 +247,12 @@ def make_did(identifier: str) -> str:
     raw = str(identifier or "").strip()
     if raw.startswith(DID_PREFIX):
         return raw
-    if "." in raw or ":" in raw and len(norm_mac_compact(raw)) != 12:
+    if "." in raw or (":" in raw and len(norm_mac_compact(raw)) != 12):
         return f"{DID_PREFIX}{raw}"
     compact = norm_mac_compact(raw)
-    return f"{DID_PREFIX}{compact or raw}"
+    if compact:
+        return f"{DID_PREFIX}{compact}"
+    return make_mac_or_raw_did(DID_PREFIX, raw)
 
 
 def device_info(
@@ -280,20 +284,26 @@ def device_info(
 
 
 def _parse_float(raw: Any) -> float | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     text = str(raw).strip()
     if text in P._NUMERIC_SENTINELS:
         return None
     try:
-        return float(text)
-    except ValueError:
+        val = float(text)
+    except (ValueError, OverflowError):
         return None
+    return val if math.isfinite(val) else None
 
 
 def _parse_int(raw: Any) -> int | None:
     val = _parse_float(raw)
-    return None if val is None else round(val)
+    if val is None:
+        return None
+    try:
+        return round(val)
+    except (ValueError, OverflowError):
+        return None
 
 
 def decode_payload(

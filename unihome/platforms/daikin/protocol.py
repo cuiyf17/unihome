@@ -212,7 +212,10 @@ def build_http_get_request(
     return "\r\n".join(lines).encode("ascii")
 
 
-def _decode_chunked(raw: bytes) -> bytes:
+_MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _decode_chunked(raw: bytes, *, max_body_bytes: int = _MAX_HTTP_BODY_BYTES) -> bytes:
     out = bytearray()
     pos = 0
     total = len(raw)
@@ -221,10 +224,16 @@ def _decode_chunked(raw: bytes) -> bytes:
         if line_end < 0:
             raise DaikinProtocolError("incomplete chunked HTTP body")
         size_token = raw[pos:line_end].split(b";", 1)[0].strip()
+        if not size_token or size_token.startswith((b"+", b"-")):
+            raise DaikinProtocolError(f"invalid HTTP chunk size {size_token!r}")
         try:
             size = int(size_token, 16)
         except ValueError as exc:
             raise DaikinProtocolError(f"invalid HTTP chunk size {size_token!r}") from exc
+        if size < 0:
+            raise DaikinProtocolError(f"invalid negative HTTP chunk size {size_token!r}")
+        if len(out) + size > max_body_bytes:
+            raise DaikinProtocolError("chunked HTTP body exceeds maximum size")
         pos = line_end + 2
         if size == 0:
             break
@@ -294,11 +303,18 @@ async def read_http_response(
             ) from exc
         if length < 0:
             raise DaikinProtocolError("negative Content-Length")
+        if length > _MAX_HTTP_BODY_BYTES:
+            raise DaikinProtocolError("HTTP response body exceeds maximum size")
         if len(rest) >= length:
             body = rest[:length]
         else:
             needed = length - len(rest)
-            more = await reader.readexactly(needed)
+            try:
+                more = await reader.readexactly(needed)
+            except asyncio.IncompleteReadError as exc:
+                raise DaikinProtocolError(
+                    f"incomplete HTTP response body (expected {length} bytes, got {len(rest) + len(exc.partial)})"
+                ) from exc
             body = rest + more
     else:
         tail = await reader.read()

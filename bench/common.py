@@ -38,6 +38,7 @@ def loopback_only() -> Iterator[None]:
     """
     real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
     real_sendto = socket.socket.sendto
+    real_sendmsg = getattr(socket.socket, "sendmsg", None)
 
     def connect(self, addr):
         _check_addr(addr)
@@ -52,12 +53,21 @@ def loopback_only() -> Iterator[None]:
             _check_addr(args[-1])
         return real_sendto(self, data, *args)
 
+    def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+        if address is not None:
+            _check_addr(address)
+        return real_sendmsg(self, buffers, ancdata, flags, address)  # type: ignore[misc]
+
     socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto = connect, connect_ex, sendto
+    if real_sendmsg is not None:
+        socket.socket.sendmsg = sendmsg  # type: ignore[method-assign]
     try:
         yield
     finally:
         socket.socket.connect, socket.socket.connect_ex, socket.socket.sendto = (
             real_connect, real_connect_ex, real_sendto)
+        if real_sendmsg is not None:
+            socket.socket.sendmsg = real_sendmsg  # type: ignore[method-assign]
 
 
 # ---------------------------------------------------------------------- stats
@@ -130,10 +140,11 @@ async def until(pred: Callable[[], bool], timeout: float = 5.0, step: float = 0.
 
 
 # --------------------------------------------------------------------- memory
-def count_loop_ticks(loop: asyncio.AbstractEventLoop) -> list[int]:
-    """Count the loop's iterations from now on: returns ``[n]``, bumped by every ``_run_once``
-    (CPython's event-loop step; a wake-up counter for the idle benches)."""
+@contextlib.contextmanager
+def count_loop_ticks(loop: asyncio.AbstractEventLoop) -> Iterator[list[int]]:
+    """Count the loop's iterations while entered: yields ``[n]`` and restores ``_run_once`` on exit."""
     ticks = [0]
+    had_own = "_run_once" in loop.__dict__
     real = loop._run_once                                  # type: ignore[attr-defined]
 
     def counted() -> None:
@@ -141,7 +152,13 @@ def count_loop_ticks(loop: asyncio.AbstractEventLoop) -> list[int]:
         real()
 
     loop._run_once = counted                               # type: ignore[attr-defined]
-    return ticks
+    try:
+        yield ticks
+    finally:
+        if had_own:
+            loop._run_once = real                          # type: ignore[attr-defined]
+        else:
+            delattr(loop, "_run_once")
 
 
 def rss_mb(pid: int | None = None) -> float:

@@ -8,6 +8,7 @@ import contextlib
 from dataclasses import dataclass, field
 import hmac
 import inspect
+import json
 import logging
 import math
 import time
@@ -318,6 +319,33 @@ async def _write_gatt_chunks_paced(
             await coro
 
 
+def _norm_proxy_alias(raw: Any) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    hex_only = txt.replace(":", "").replace("-", "").replace(".", "")
+    if len(hex_only) == 12:
+        try:
+            int(hex_only, 16)
+            return ":".join(hex_only[i:i + 2].upper() for i in range(0, 12, 2))
+        except ValueError:
+            pass
+    return txt.casefold()
+
+
+def _mac_plus_offset(mac: str, delta: int) -> str:
+    norm = _norm_proxy_alias(mac)
+    parts = norm.split(":")
+    if len(parts) != 6:
+        return ""
+    try:
+        raw = [int(p, 16) for p in parts]
+    except ValueError:
+        return ""
+    raw[5] = (raw[5] + delta) & 0xFF
+    return ":".join(f"{b:02X}" for b in raw)
+
+
 @dataclass(slots=True)
 class ProxyConfig:
     """Configuration for a standalone ESPHome Bluetooth Proxy connection."""
@@ -328,10 +356,14 @@ class ProxyConfig:
     name: str = ""
     enabled: bool = True
     room: str = ""
+    mac: str = ""
 
     @property
     def key(self) -> str:
         return self.name.strip() or f"{self.host}:{self.port}"
+
+    def conn_sig(self) -> tuple[str, int, str, bool]:
+        return (self.host, self.port, self.noise_psk, self.enabled)
 
 
 @dataclass(slots=True)
@@ -399,35 +431,160 @@ class ActiveGattSession:
     last_tx_at: float = 0.0
     sar: meshmod.ProxyAssembler = field(default_factory=meshmod.ProxyAssembler)
     ema_rssi: float | None = None
+    generation: int = 0
 
 
 class SharedProxyAdapter:
     """Socket-sharing adapter reusing an existing ``EspHomeManager`` node connection."""
 
     __slots__ = (
+        "_bound_client",
         "_conn_unsubs",
         "_mgr",
         "_notify_unsubs",
         "_on_gatt_notify",
+        "_rtt_ms",
         "name",
-        "rtt_ms",
     )
 
     def __init__(self, manager: Any, node_id: str, on_gatt_notify: Callable[[str, int, int, bytes], None]) -> None:
         self._mgr = manager
         self.name = node_id
         self._on_gatt_notify = on_gatt_notify
+        self._bound_client: Any = None
         self._notify_unsubs: dict[tuple[int, int], Callable[[], Any]] = {}
         self._conn_unsubs: dict[int, Callable[[], Any]] = {}
-        self.rtt_ms: float | None = None
+        self._rtt_ms: float | None = None
+
+    @property
+    def rtt_ms(self) -> float | None:
+        client = self._client
+        live = _finite_float(getattr(client, "rtt_ms", None)) if client is not None else None
+        if live is not None:
+            self._rtt_ms = live
+            return live
+        if client is not None:
+            cid = int(getattr(client, "_native_conn_id", 0) or 0)
+            if cid > 0:
+                with contextlib.suppress(Exception):
+                    from unihome.net.io_hub import get_io_hub
+
+                    hub = get_io_hub()
+                    if hub is not None and callable(getattr(hub, "esphome_rtt_ms", None)):
+                        hub_rtt = _finite_float(hub.esphome_rtt_ms(cid))
+                        if hub_rtt is not None:
+                            self._rtt_ms = hub_rtt
+                            return hub_rtt
+        return self._rtt_ms
+
+    @rtt_ms.setter
+    def rtt_ms(self, value: float | None) -> None:
+        self._rtt_ms = _finite_float(value) if value is not None else None
 
     @property
     def _client(self) -> Any | None:
         return self._mgr.get_client(self.name)
 
     @property
+    def device_info_obj(self) -> Any | None:
+        client = self._client
+        return getattr(client, "device_info_obj", None) if client is not None else None
+
+    @property
+    def host(self) -> str:
+        client = self._client
+        if client is not None:
+            h = str(getattr(client, "host", "") or "").strip()
+            if h:
+                return h
+        health = self._mgr.node_health(self.name)
+        return str(health.get("host") or "") if isinstance(health, Mapping) else ""
+
+    @property
+    def port(self) -> int:
+        client = self._client
+        if client is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                p = int(getattr(client, "port", 0) or 0)
+                if p > 0:
+                    return p
+        health = self._mgr.node_health(self.name)
+        with contextlib.suppress(TypeError, ValueError):
+            if isinstance(health, Mapping):
+                p = int(health.get("port") or 6053)
+                if p > 0:
+                    return p
+        return 6053
+
+    @property
+    def supports_active_ble(self) -> bool:
+        client = self._client
+        if client is not None and hasattr(client, "supports_active_ble"):
+            return bool(client.supports_active_ble)
+        fn = getattr(self._mgr, "ble_feature_flags", None)
+        if callable(fn):
+            flags = int(fn(self.name))
+            return bool(flags & BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS)
+        health = self._mgr.node_health(self.name)
+        flags = int(health.get("bluetooth_proxy_feature_flags") or 0) if isinstance(health, Mapping) else 0
+        return bool(flags & BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS)
+
+    @property
+    def supports_active_connections(self) -> bool:
+        return self.supports_active_ble
+
+    @property
+    def connections_limit(self) -> int:
+        client = self._client
+        if client is not None and hasattr(client, "connections_limit"):
+            with contextlib.suppress(TypeError, ValueError):
+                return max(0, int(client.connections_limit or 0))
+        health = self._mgr.node_health(self.name)
+        if isinstance(health, Mapping):
+            with contextlib.suppress(TypeError, ValueError):
+                return max(0, int(health.get("ble_slots_limit") or 0))
+        return 0
+
+    @property
+    def subscription_confirmed(self) -> bool:
+        client = self._client
+        return bool(getattr(client, "subscription_confirmed", False)) if client is not None else False
+
+    @property
+    def subscription_conflict(self) -> bool:
+        client = self._client
+        return bool(getattr(client, "subscription_conflict", False)) if client is not None else False
+
+    @property
+    def scanner_state(self) -> Any:
+        client = self._client
+        return getattr(client, "scanner_state", None) if client is not None else None
+
+    @property
+    def scanner_mode(self) -> Any:
+        client = self._client
+        return getattr(client, "scanner_mode", None) if client is not None else None
+
+    @property
     def connected(self) -> bool:
         return self._client is not None
+
+    @property
+    def ble_connected_addrs(self) -> frozenset[int] | None:
+        client = self._client
+        if client is None:
+            return frozenset()
+        addrs = getattr(client, "ble_connected_addrs", None)
+        if isinstance(addrs, (set, frozenset)):
+            return frozenset(addrs)
+        if self._conn_unsubs:
+            return frozenset(self._conn_unsubs)
+        return None
+
+    def _ensure_gatt_notify(self, client: Any) -> None:
+        if hasattr(client, "_on_gatt_notify") and getattr(client, "_on_gatt_notify", None) is None:
+            client._on_gatt_notify = self._on_gatt_notify
+            self._bound_client = client
 
     @property
     def connections_free(self) -> int:
@@ -435,13 +592,16 @@ class SharedProxyAdapter:
         if callable(fn):
             return int(fn(self.name))
         health = self._mgr.node_health(self.name)
-        free = int(health.get("ble_slots_free") or 0)
-        if free > 0:
-            return free
+        if isinstance(health, Mapping) and health.get("ble_slots_free") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                limit = int(health.get("ble_slots_limit") or 0)
+                free = int(health["ble_slots_free"])
+                if free > 0 or limit > 0:
+                    return max(0, free)
         client = self._client
         if client is not None and hasattr(client, "connections_free"):
-            return int(client.connections_free or 0)
-        flags = int(health.get("bluetooth_proxy_feature_flags") or 0)
+            return max(0, int(client.connections_free or 0))
+        flags = int(health.get("bluetooth_proxy_feature_flags") or 0) if isinstance(health, Mapping) else 0
         return 1 if (flags & 0x02) and int(health.get("ble_slots_limit") or 0) == 0 else 0
 
     @property
@@ -497,6 +657,7 @@ class SharedProxyAdapter:
         if client is None:
             raise EspHomeApiError(f"shared client disconnected: {self.name}")
         if callable(getattr(client, "ble_connect", None)):
+            self._ensure_gatt_notify(client)
             return int(await client.ble_connect(address, address_type=address_type, use_cache=use_cache, timeout=timeout))
         conn_fn = getattr(client, "bluetooth_device_connect", None)
         if not callable(conn_fn):
@@ -507,6 +668,7 @@ class SharedProxyAdapter:
             if not fut.done():
                 fut.set_result((bool(connected), int(mtu or 23), int(error or 0)))
             elif not connected:
+                self._conn_unsubs.pop(address, None)
                 self._on_gatt_notify(self.name, address, 0, b"")
 
         ff_fn = getattr(self._mgr, "ble_feature_flags", None)
@@ -586,6 +748,7 @@ class SharedProxyAdapter:
         if client is None:
             raise EspHomeApiError(f"shared client disconnected: {self.name}")
         if callable(getattr(client, "ble_start_notify", None)):
+            self._ensure_gatt_notify(client)
             await client.ble_start_notify(address, handle, enable=enable, timeout=timeout)
             return
         if not enable:
@@ -641,7 +804,11 @@ class SharedProxyAdapter:
             return
         await asyncio.wait_for(client.bluetooth_gatt_write_descriptor(address, handle, data), timeout=timeout)
 
-    async def close(self) -> None:
+    def close_sync(self) -> None:
+        for client in (self._client, self._bound_client):
+            if client is not None and getattr(client, "_on_gatt_notify", None) is self._on_gatt_notify:
+                client._on_gatt_notify = None
+        self._bound_client = None
         for unsub in list(self._notify_unsubs.values()):
             if callable(unsub):
                 with contextlib.suppress(Exception):
@@ -652,6 +819,9 @@ class SharedProxyAdapter:
                 with contextlib.suppress(Exception):
                     unsub()
         self._conn_unsubs.clear()
+
+    async def close(self) -> None:
+        self.close_sync()
 
 
 class EspHomeProxyPool:
@@ -690,9 +860,12 @@ class EspHomeProxyPool:
 
         self._configs: dict[str, ProxyConfig] = {}
         self._clients: dict[str, Any] = {}
+        self._proxy_aliases: dict[str, str] = {}
         self._shared_nodes: set[str] = set()
         self._excluded_sources: set[str] = set()
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._proxy_gen_seq: int = 0
+        self._proxy_gens: dict[str, int] = {}
         self._proxy_disc_events: dict[str, asyncio.Event] = {}
         self._candidates: dict[tuple[str, str], ProxyCandidate] = {}
         self._nearby_proxies: dict[tuple[str, str], _NearbyProxy] = {}
@@ -738,6 +911,28 @@ class EspHomeProxyPool:
 
         if self._mesh_unsub is None:
             self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
+
+    def set_adapter(self, adapter: BleAdapter) -> None:
+        """Re-bind this pool to *adapter*, cleanly unsubscribing old adapter listeners first."""
+        if self.adapter is adapter:
+            if self._mesh_unsub is None:
+                self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
+            if self._running and self._adv_unsub is None:
+                self._adv_unsub = self.adapter.add_adv_listener(self._on_adapter_adv, relevant_only=True)
+            return
+        if self._adv_unsub is not None:
+            with contextlib.suppress(Exception):
+                self._adv_unsub()
+            self._adv_unsub = None
+        if self._mesh_unsub is not None:
+            with contextlib.suppress(Exception):
+                self._mesh_unsub()
+            self._mesh_unsub = None
+        self.adapter = adapter
+        self._tracked_addr_cache_key = None
+        self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
+        if self._running:
+            self._adv_unsub = self.adapter.add_adv_listener(self._on_adapter_adv, relevant_only=True)
 
     def _refresh_tracked_cache(self) -> tuple[frozenset[int], frozenset[str]]:
         keys_obj = getattr(self.adapter, "keys", None)
@@ -788,7 +983,14 @@ class EspHomeProxyPool:
     def is_excluded_source(self, source_node: str | None) -> bool:
         """Return True for non-ESPHome proxy sources (e.g. local radio or SSH router taps)."""
         s = str(source_node or "").strip()
-        return not s or s == "local" or s.startswith("router_ble:") or s in self._excluded_sources
+        sl = s.lower()
+        return (
+            not s
+            or sl == "local"
+            or sl == "core bluetooth"
+            or s.startswith("router_ble:")
+            or s in self._excluded_sources
+        )
 
     def set_excluded_sources(self, sources: Iterable[str] | None) -> None:
         """Exclude non-ESPHome BLE source IDs (e.g. router SSH proxies) and purge stale caches."""
@@ -809,19 +1011,194 @@ class EspHomeProxyPool:
             for k in ex:
                 pmap.pop(k, None)
 
+    def _refresh_proxy_aliases(self) -> None:
+        """Build alias map (BT MAC, WiFi MAC, name, unambiguous +2 offset) -> proxy_key."""
+        auth: dict[str, set[str]] = {}
+        fallback: dict[str, set[str]] = {}
+        all_keys: list[str] = list(dict.fromkeys([*self._configs.keys(), *self._clients.keys()]))
+        for pk in all_keys:
+            a_set = auth.setdefault(pk, set())
+            f_set = fallback.setdefault(pk, set())
+            pk_norm = _norm_proxy_alias(pk)
+            if pk_norm:
+                a_set.add(pk_norm)
+            cfg = self._configs.get(pk)
+            if cfg is not None:
+                if cfg.name:
+                    nn = _norm_proxy_alias(cfg.name)
+                    if nn:
+                        a_set.add(nn)
+                if cfg.mac:
+                    nm = _norm_proxy_alias(cfg.mac)
+                    if ":" in nm:
+                        a_set.add(nm)
+                        off = _mac_plus_offset(nm, 2)
+                        if off:
+                            f_set.add(off)
+            cl = self._clients.get(pk)
+            if cl is None:
+                continue
+            dinfo = getattr(cl, "device_info_obj", None)
+            if dinfo is not None:
+                bt_m = _norm_proxy_alias(getattr(dinfo, "bluetooth_mac_address", ""))
+                if ":" in bt_m:
+                    a_set.add(bt_m)
+                wf_m = _norm_proxy_alias(getattr(dinfo, "mac_address", ""))
+                if ":" in wf_m:
+                    a_set.add(wf_m)
+                    off = _mac_plus_offset(wf_m, 2)
+                    if off:
+                        f_set.add(off)
+                dn = _norm_proxy_alias(getattr(dinfo, "name", ""))
+                if dn:
+                    a_set.add(dn)
+            for attr in ("bluetooth_mac_address",):
+                bv = _norm_proxy_alias(getattr(cl, attr, ""))
+                if ":" in bv:
+                    a_set.add(bv)
+            for attr in ("mac_address", "mac"):
+                wv = _norm_proxy_alias(getattr(cl, attr, ""))
+                if ":" in wv:
+                    a_set.add(wv)
+                    off = _mac_plus_offset(wv, 2)
+                    if off:
+                        f_set.add(off)
+            cl_name = _norm_proxy_alias(getattr(cl, "name", ""))
+            if cl_name:
+                a_set.add(cl_name)
+            inner_cl = getattr(cl, "_client", None)
+            inner_name = _norm_proxy_alias(getattr(inner_cl, "name", "")) if inner_cl is not None else ""
+            if inner_name:
+                a_set.add(inner_name)
+            mgr = getattr(cl, "_mgr", None)
+            if mgr is not None:
+                dinfo_fn = getattr(mgr, "device_info", None)
+                md = dinfo_fn(getattr(cl, "name", pk)) if callable(dinfo_fn) else None
+                if isinstance(md, Mapping):
+                    bt_m = _norm_proxy_alias(md.get("bluetooth_mac_address", ""))
+                    if ":" in bt_m:
+                        a_set.add(bt_m)
+                    wf_m = _norm_proxy_alias(md.get("mac_address", ""))
+                    if ":" in wf_m:
+                        a_set.add(wf_m)
+                        off = _mac_plus_offset(wf_m, 2)
+                        if off:
+                            f_set.add(off)
+                    dn = _norm_proxy_alias(md.get("name", ""))
+                    if dn:
+                        a_set.add(dn)
+                spec_fn = getattr(mgr, "get_spec", None)
+                spec = spec_fn(getattr(cl, "name", pk)) if callable(spec_fn) else None
+                if spec is not None:
+                    sm = _norm_proxy_alias(getattr(spec, "mac", ""))
+                    if ":" in sm:
+                        a_set.add(sm)
+                        off = _mac_plus_offset(sm, 2)
+                        if off:
+                            f_set.add(off)
+                    sn = _norm_proxy_alias(getattr(spec, "name", ""))
+                    if sn:
+                        a_set.add(sn)
+
+        auth_counts: dict[str, int] = {}
+        for aset in auth.values():
+            for a in aset:
+                auth_counts[a] = auth_counts.get(a, 0) + 1
+        fb_counts: dict[str, int] = {}
+        for fset in fallback.values():
+            for a in fset:
+                fb_counts[a] = fb_counts.get(a, 0) + 1
+
+        aliases: dict[str, str] = {}
+        for pk, aset in auth.items():
+            for a in aset:
+                if auth_counts.get(a, 0) == 1:
+                    aliases[a] = pk
+        for pk, fset in fallback.items():
+            for a in fset:
+                if a not in aliases and fb_counts.get(a, 0) == 1:
+                    aliases[a] = pk
+        self._proxy_aliases = aliases
+
+    def _resolve_proxy_key(self, raw_source: str) -> str:
+        src = str(raw_source or "").strip()
+        if not src:
+            return ""
+        clients = getattr(self, "_clients", None)
+        configs = getattr(self, "_configs", None)
+        if (clients is not None and src in clients) or (configs is not None and src in configs):
+            return src
+        aliases = getattr(self, "_proxy_aliases", None)
+        return aliases.get(_norm_proxy_alias(src), src) if aliases else src
+
+    def _remap_cached_proxy_sources(self) -> None:
+        """Migrate cached nearby/candidate/RSSI/affinity entries learned under a proxy alias."""
+        for nk, entry in list(self._nearby_proxies.items()):
+            old_pk, mac = nk
+            new_pk = self._resolve_proxy_key(old_pk)
+            if new_pk == old_pk:
+                continue
+            self._nearby_proxies.pop(nk, None)
+            entry.proxy_key = new_pk
+            dst_k = (new_pk, mac)
+            prev = self._nearby_proxies.get(dst_k)
+            if prev is None or entry.last_seen >= prev.last_seen:
+                self._nearby_proxies[dst_k] = entry
+
+        for ck, cand in list(self._candidates.items()):
+            old_pk, mac = ck
+            new_pk = self._resolve_proxy_key(old_pk)
+            if new_pk == old_pk:
+                continue
+            self._candidates.pop(ck, None)
+            cand.proxy_key = new_pk
+            dst_k = (new_pk, mac)
+            prev_c = self._candidates.get(dst_k)
+            if prev_c is None or cand.last_seen >= prev_c.last_seen:
+                self._candidates[dst_k] = cand
+
+        for bk, bo_val in list(self._cand_backoff.items()):
+            old_pk, mac = bk
+            new_pk = self._resolve_proxy_key(old_pk)
+            if new_pk == old_pk:
+                continue
+            self._cand_backoff.pop(bk, None)
+            dst_k = (new_pk, mac)
+            prev_b = self._cand_backoff.get(dst_k)
+            if prev_b is None or bo_val[1] > prev_b[1]:
+                self._cand_backoff[dst_k] = bo_val
+
+        for pmap in self._device_proxy_rssi.values():
+            for old_pk in [k for k in pmap if self._resolve_proxy_key(k) != k]:
+                new_pk = self._resolve_proxy_key(old_pk)
+                sample = pmap.pop(old_pk)
+                prev_s = pmap.get(new_pk)
+                if prev_s is None or sample.last_seen >= prev_s.last_seen:
+                    pmap[new_pk] = sample
+
+        for aff in self._device_affinity.values():
+            if aff.owner_proxy:
+                aff.owner_proxy = self._resolve_proxy_key(aff.owner_proxy)
+            if aff.backup_proxy:
+                aff.backup_proxy = self._resolve_proxy_key(aff.backup_proxy)
+
     def _on_adapter_adv(self, adv: Advertisement) -> None:
         if self._in_adapter_forward or not adv.mesh_proxy:
             return
-        if self.is_excluded_source(adv.source_node):
+        raw_src = str(adv.source_node or "").strip()
+        if self.is_excluded_source(raw_src):
             return
-        if adv.source_node in self._shared_nodes and any(
+        pkey = self._resolve_proxy_key(raw_src) if raw_src else ""
+        if pkey and self.is_excluded_source(pkey):
+            return
+        if pkey in self._shared_nodes and any(
             getattr(mgr, "_ble_adv_callback", None) == self.adapter.ingest_advertisement
             for mgr in self._attached_managers
         ):
             return
         self.ingest_advertisement(
             adv,
-            proxy_key=adv.source_node,
+            proxy_key=pkey,
             forward_to_adapter=False,
         )
 
@@ -909,6 +1286,7 @@ class EspHomeProxyPool:
                 bool(getattr(cl, "supports_adv_tx", False)) if cl is not None else False,
                 int(getattr(cl, "connections_free", 0) or 0) if cl is not None else 0,
                 bool(getattr(cl, "subscription_conflict", False)) if cl is not None else False,
+                k in self._sessions or (self._session is not None and self._session.proxy_key == k),
             )
             for k in all_keys
         )
@@ -937,7 +1315,14 @@ class EspHomeProxyPool:
             br = self._breakers.get(k)
             is_open = br is not None and br.state is BreakerState.OPEN
             has_conflict = bool(getattr(cl, "subscription_conflict", False)) if cl is not None else False
-            if cl is None or not getattr(cl, "connected", False) or is_open or has_conflict:
+            free_slots = max(0, int(getattr(cl, "connections_free", 0) or 0)) if cl is not None else 0
+            can_tx = (
+                free_slots > 0
+                or (bool(getattr(cl, "supports_adv_tx", False)) if cl is not None else False)
+                or k in self._sessions
+                or (self._session is not None and self._session.proxy_key == k)
+            )
+            if cl is None or not getattr(cl, "connected", False) or is_open or (has_conflict and not can_tx):
                 roles[k] = "standby"
                 continue
             h = self._health.get(k)
@@ -954,10 +1339,13 @@ class EspHomeProxyPool:
             ack_ms = h.ema_ack_ms if h is not None else None
             ack_score = max(-10.0, 8.0 - min(float(ack_ms), 2000.0) * 0.008) if isinstance(ack_ms, (int, float)) else 0.0
             adv_bonus = 15.0 if getattr(cl, "supports_adv_tx", False) else 0.0
-            slot_bonus = min(4, max(0, int(getattr(cl, "connections_free", 0) or 0))) * 3.0
+            slot_bonus = min(4, free_slots) * 3.0
             cov_bonus = min(10.0, covered_devices.get(k, 0) * 1.2)
             br_penalty = -10.0 if (br is not None and br.state is BreakerState.HALF_OPEN) else 0.0
-            total = 50.0 + sr_score + rtt_score + ack_score + adv_bonus + slot_bonus + cov_bonus + br_penalty
+            conflict_penalty = -12.0 if has_conflict else 0.0
+            total = (
+                50.0 + sr_score + rtt_score + ack_score + adv_bonus + slot_bonus + cov_bonus + br_penalty + conflict_penalty
+            )
             scores[k] = round(total, 1)
             eligible.append(k)
 
@@ -1060,12 +1448,20 @@ class EspHomeProxyPool:
         self._primary_key = self._session.proxy_key if self._session is not None else ""
         return self._session
 
+    def _next_proxy_gen(self, proxy_key: str) -> int:
+        self._proxy_gen_seq += 1
+        gen = self._proxy_gen_seq
+        self._proxy_gens[proxy_key] = gen
+        return gen
+
     def _clear_session(
         self,
         *,
         proxy_key: str | None = None,
         notify: bool = True,
         promote: bool = True,
+        expected_gen: int | None = None,
+        require_gen_match: bool = False,
     ) -> ActiveGattSession | None:
         self._reconcile_sessions()
         if proxy_key is None:
@@ -1080,6 +1476,20 @@ class EspHomeProxyPool:
             else:
                 self._gatt_wake.set()
             return popped
+
+        cur_sess = self._sessions.get(proxy_key)
+        if cur_sess is None and self._session is not None and self._session.proxy_key == proxy_key:
+            cur_sess = self._session
+        if expected_gen is not None:
+            if require_gen_match:
+                if cur_sess is None or expected_gen == 0 or cur_sess.generation != expected_gen:
+                    return None
+            else:
+                active_gen = self._proxy_gens.get(proxy_key)
+                if active_gen is not None and active_gen != expected_gen:
+                    return None
+                if cur_sess is not None and cur_sess.generation not in (0, expected_gen):
+                    return None
 
         popped = self._sessions.pop(proxy_key, None)
         if self._session is not None and self._session.proxy_key == proxy_key:
@@ -1239,6 +1649,26 @@ class EspHomeProxyPool:
         return any(bool(getattr(c, "connected", False)) for c in self._clients.values())
 
     @property
+    def has_unconflicted_proxy(self) -> bool:
+        return any(
+            bool(getattr(c, "connected", False)) and not bool(getattr(c, "subscription_conflict", False))
+            for c in self._clients.values()
+        )
+
+    @property
+    def has_gatt_proxy(self) -> bool:
+        if self.active_session is not None:
+            return True
+        for c in self._clients.values():
+            if not bool(getattr(c, "connected", False)):
+                continue
+            flags = int(getattr(getattr(c, "device_info_obj", None), "bluetooth_proxy_feature_flags", 0) or 0)
+            active_ok = bool(getattr(c, "supports_active_connections", flags & BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS))
+            if active_ok and int(getattr(c, "connections_free", 0) or 0) > 0:
+                return True
+        return False
+
+    @property
     def has_adv_tx(self) -> bool:
         return any(
             bool(getattr(c, "connected", False) and getattr(c, "supports_adv_tx", False))
@@ -1251,6 +1681,17 @@ class EspHomeProxyPool:
             k for k, c in self._clients.items()
             if getattr(c, "connected", False) and getattr(c, "supports_adv_tx", False)
         ]
+
+    def best_proxy_rtt_ms(self) -> float | None:
+        """Return lowest finite proxy TCP RTT (ms) across connected proxies, if available."""
+        best: float | None = None
+        for cl in self._clients.values():
+            if not getattr(cl, "connected", False):
+                continue
+            rtt = _finite_float(getattr(cl, "rtt_ms", None))
+            if rtt is not None and (best is None or rtt < best):
+                best = rtt
+        return best
 
     def _build_proxy_row(self, key: str, *, cfg: ProxyConfig | None, assigned: int) -> dict[str, Any]:
         client = self._clients.get(key)
@@ -1268,6 +1709,7 @@ class EspHomeProxyPool:
             "room": cfg.room if cfg is not None else (str(getattr(client, "room", "") or "") if client is not None else ""),
             "connected": bool(getattr(client, "connected", False)),
             "connections_free": int(getattr(client, "connections_free", 0) or 0) if client is not None else 0,
+            "connections_limit": int(getattr(client, "connections_limit", 0) or 0) if client is not None else 0,
             "supports_adv_tx": bool(getattr(client, "supports_adv_tx", False)) if client is not None else False,
             "breaker": br.state.value if br is not None else BreakerState.CLOSED.value,
             "rtt_ms": round(float(rtt), 1) if isinstance(rtt, (int, float)) else None,
@@ -1290,6 +1732,11 @@ class EspHomeProxyPool:
         if cfg is not None:
             row["host"] = cfg.host
             row["port"] = cfg.port
+        elif client is not None:
+            host = str(getattr(client, "host", "") or "").strip()
+            if host:
+                row["host"] = host
+                row["port"] = int(getattr(client, "port", 6053) or 6053)
         return row
 
     @property
@@ -1412,6 +1859,8 @@ class EspHomeProxyPool:
             "device_assignments": self.device_assignments_snapshot(now=now),
             "adv_tx": self.has_adv_tx,
             "adv_total": self.adv_total,
+            "candidate_count": len(self._candidates),
+            "nearby_1828_count": len(self._nearby_proxies),
             "mesh_gatt_rx_total": self.mesh_gatt_rx_total,
             "mesh_tx_total": self.mesh_tx_total,
             "last_gatt_error": self.last_gatt_error,
@@ -1426,6 +1875,7 @@ class EspHomeProxyPool:
             name=str(row.get("proxy_id") or row.get("name") or "").strip(),
             enabled=bool(row.get("enabled", True)),
             room=str(row.get("room") or row.get("area") or "").strip(),
+            mac=str(row.get("mac") or "").strip().upper(),
         )
         if not cfg.host or cfg.key in self._shared_nodes:
             return
@@ -1534,20 +1984,55 @@ class EspHomeProxyPool:
 
     def _bind_shared_node(self, manager: Any, node_id: str) -> None:
         # Stop any redundant standalone socket for this node.
-        if node_id in self._tasks:
+        if node_id in self._tasks or node_id in self._proxy_gens:
             self._stop_proxy_task(node_id)
         self._shared_nodes.add(node_id)
+        self._next_proxy_gen(node_id)
         self._clients[node_id] = SharedProxyAdapter(manager, node_id, self._handle_gatt_notify)
+        self._refresh_proxy_aliases()
+        self._remap_cached_proxy_sources()
+        self.recheck_nearby_network_matches()
         self.elect_cluster_roles()
 
     def _unbind_shared_node(self, node_id: str) -> None:
         self._shared_nodes.discard(node_id)
-        self._clients.pop(node_id, None)
+        gen = self._proxy_gens.pop(node_id, None)
+        adapter = self._clients.pop(node_id, None)
+        if isinstance(adapter, SharedProxyAdapter):
+            snap_rtt = _finite_float(adapter.rtt_ms)
+            if snap_rtt is not None:
+                self._health_seeds.setdefault(node_id, {})["rtt_ms"] = round(max(1.0, min(2000.0, snap_rtt)), 2)
+            adapter.close_sync()
         lk = self._proxy_tx_locks.get(node_id)
         if lk is not None and not lk.locked():
             self._proxy_tx_locks.pop(node_id, None)
-        self._clear_session(proxy_key=node_id, notify=True)
+        self._clear_session(proxy_key=node_id, notify=True, expected_gen=gen)
+        self._refresh_proxy_aliases()
         self.elect_cluster_roles()
+
+    def coalesce_stagger_batch(
+        self,
+        items: Sequence[tuple[str, str, Any, str, str]],
+        *,
+        now_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Coalesce and stagger a burst of `(target_id, attr, val, lane, gw_key)` commands via Rust."""
+        stagger: Any = getattr(self, "_stagger_q", None)
+        if stagger is None:
+            try:
+                from unihome.core.native import get_native_core
+
+                cls = getattr(get_native_core(), "BatchStaggerQueue", None)
+                if not callable(cls):
+                    return []
+                stagger = cls()
+                self._stagger_q = stagger
+            except Exception:
+                return []
+        ts = int(now_ms if now_ms is not None else time.time() * 1000)
+        for target_id, attr, value, lane, gw_key in items:
+            stagger.enqueue(str(target_id), str(attr), json.dumps(value), str(lane), str(gw_key), ts)
+        return json.loads(stagger.pop_ready_json(ts, len(items) + 16))
 
     def set_proxies(self, proxies: list[ProxyConfig]) -> None:
         """Configure standalone proxy endpoints (skips nodes already shared by ``EspHomeManager``)."""
@@ -1555,9 +2040,9 @@ class EspHomeProxyPool:
             p.key: p for p in proxies if p.enabled and p.host and p.key not in self._shared_nodes
         }
         removed = set(self._configs) - set(incoming)
-        modified = {
+        conn_modified = {
             k for k, cfg in incoming.items()
-            if k in self._configs and self._configs[k] != cfg
+            if k in self._configs and self._configs[k].conn_sig() != cfg.conn_sig()
         }
         new_map: dict[str, ProxyConfig] = {}
         for k, cfg in incoming.items():
@@ -1584,13 +2069,16 @@ class EspHomeProxyPool:
         if self._health_seeds:
             for stale_seed in [k for k in self._health_seeds if k not in new_map and k not in self._shared_nodes]:
                 self._health_seeds.pop(stale_seed, None)
+        self._refresh_proxy_aliases()
+        self._remap_cached_proxy_sources()
         if not self._running:
             return
-        for key in removed | modified:
+        for key in removed | conn_modified:
             self._stop_proxy_task(key)
         for key, cfg in new_map.items():
             if key not in self._tasks or self._tasks[key].done():
-                self._tasks[key] = asyncio.create_task(self._proxy_runner(cfg), name=f"mesh-proxy-{key}")
+                gen = self._next_proxy_gen(key)
+                self._tasks[key] = asyncio.create_task(self._proxy_runner(cfg, gen), name=f"mesh-proxy-{key}")
 
     async def start(self) -> None:
         if self._running:
@@ -1602,12 +2090,14 @@ class EspHomeProxyPool:
             self._mesh_unsub = self.adapter.add_mesh_listener(self._on_decoded_mesh_message)
         for key, cfg in list(self._configs.items()):
             if key not in self._shared_nodes and (key not in self._tasks or self._tasks[key].done()):
-                self._tasks[key] = asyncio.create_task(self._proxy_runner(cfg), name=f"mesh-proxy-{key}")
+                gen = self._next_proxy_gen(key)
+                self._tasks[key] = asyncio.create_task(self._proxy_runner(cfg, gen), name=f"mesh-proxy-{key}")
         if self._manager_task is None or self._manager_task.done():
             self._manager_task = asyncio.create_task(self._gatt_manager_loop(), name="mesh-gatt-mgr")
 
     async def stop(self) -> None:
         self._running = False
+        self._proxy_gens.clear()
         self._gatt_wake.set()
         for ev in self._proxy_disc_events.values():
             ev.set()
@@ -1625,35 +2115,42 @@ class EspHomeProxyPool:
             with contextlib.suppress(Exception):
                 self._mesh_unsub()
             self._mesh_unsub = None
-        tasks: list[asyncio.Task[Any]] = []
+        mgr_and_bg: list[asyncio.Task[Any]] = []
         if self._manager_task is not None:
             self._manager_task.cancel()
-            tasks.append(self._manager_task)
+            mgr_and_bg.append(self._manager_task)
             self._manager_task = None
-        for key in list(self._tasks):
-            t = self._tasks.pop(key, None)
-            if t is not None and not t.done():
-                t.cancel()
-                tasks.append(t)
         for t in list(self._bg_tasks):
             if not t.done():
                 t.cancel()
-            tasks.append(t)
+            mgr_and_bg.append(t)
         self._bg_tasks.clear()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if mgr_and_bg:
+            await asyncio.gather(*mgr_and_bg, return_exceptions=True)
         old_sessions = self.active_sessions
         self._clear_session(notify=False)
         for sess in old_sessions:
             cl = self._clients.get(sess.proxy_key)
             if cl is not None and getattr(cl, "connected", False):
-                with contextlib.suppress(BaseException):
-                    await cl.ble_disconnect(sess.ble_addr_int)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(cl.ble_disconnect(sess.ble_addr_int), timeout=1.5)
+        proxy_tasks: list[asyncio.Task[Any]] = []
+        for key in list(self._tasks):
+            t = self._tasks.pop(key, None)
+            if t is not None and not t.done():
+                t.cancel()
+                proxy_tasks.append(t)
+        if proxy_tasks:
+            await asyncio.gather(*proxy_tasks, return_exceptions=True)
         for k, cl in self._clients.items():
             self._snapshot_client_rtt(k, cl)
+        shared_adapters = [
+            cl for nid in list(self._shared_nodes)
+            if isinstance((cl := self._clients.get(nid)), SharedProxyAdapter)
+        ]
         for nid in list(self._shared_nodes):
             self._unbind_shared_node(nid)
-        clients = list(self._clients.values())
+        clients = list(self._clients.values()) + shared_adapters
         self._clients.clear()
         self._shared_nodes.clear()
         if clients:
@@ -1661,16 +2158,19 @@ class EspHomeProxyPool:
         self._session = None
 
     def _stop_proxy_task(self, key: str) -> None:
+        old_gen = self._proxy_gens.pop(key, None)
         ev = self._proxy_disc_events.pop(key, None)
         if ev is not None:
             ev.set()
         t = self._tasks.pop(key, None)
         if t is not None and not t.done():
             t.cancel()
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
         client = self._clients.pop(key, None)
         if client is not None and not isinstance(client, SharedProxyAdapter):
             self._spawn_bg(client.close(), name=f"mesh-proxy-close-{key}")
-        self._clear_session(proxy_key=key, notify=True)
+        self._clear_session(proxy_key=key, notify=True, expected_gen=old_gen)
         self.elect_cluster_roles()
 
     def _build_client(self, cfg: ProxyConfig) -> EspHomeProxyClient:
@@ -1686,13 +2186,15 @@ class EspHomeProxyPool:
             on_disconnect=lambda _pname, _reason, k=cfg.key: self._handle_proxy_disconnect(k),
         )
 
-    async def _proxy_runner(self, cfg: ProxyConfig) -> None:
+    async def _proxy_runner(self, cfg: ProxyConfig, gen: int | None = None) -> None:
+        if gen is None:
+            gen = self._proxy_gens.get(cfg.key) or self._next_proxy_gen(cfg.key)
         bo = ConnectionBackoff(1.5, 30.0)
         br = self._breaker_for(cfg.key)
         disc_ev = asyncio.Event()
         self._proxy_disc_events[cfg.key] = disc_ev
         try:
-            while self._running and self._configs.get(cfg.key) is cfg:
+            while self._running and self._configs.get(cfg.key) is cfg and self._proxy_gens.get(cfg.key) == gen:
                 if not br.acquire():
                     if br.state is BreakerState.OPEN:
                         rem = max(0.25, (br._opened_at + br._cur_cooldown) - time.monotonic())
@@ -1702,14 +2204,18 @@ class EspHomeProxyPool:
                     continue
                 client = self._build_client(cfg)
                 if self._client_factory is None:
-                    client._on_raw_adv = lambda _pname, adv, k=cfg.key, cl=client: self._on_client_raw_adv(k, cl, adv)
+                    client._on_raw_adv = (
+                        lambda _pname, adv, k=cfg.key, cl=client, g=gen: self._on_client_raw_adv(k, cl, adv, gen=g)
+                    )
                     client._on_gatt_notify = (
-                        lambda _pname, addr, handle, data, k=cfg.key, cl=client: self._on_client_gatt_notify(
-                            k, cl, addr, handle, data
+                        lambda _pname, addr, handle, data, k=cfg.key, cl=client, g=gen: self._on_client_gatt_notify(
+                            k, cl, addr, handle, data, gen=g
                         )
                     )
                     client._on_disconnect = (
-                        lambda _pname, _reason, k=cfg.key, ev=disc_ev, cl=client: self._on_client_disconnect(k, cl, ev)
+                        lambda _pname, _reason, k=cfg.key, ev=disc_ev, cl=client, g=gen: self._on_client_disconnect(
+                            k, cl, ev, gen=g
+                        )
                     )
                 seed_rtt = self._health_seeds.get(cfg.key, {}).get("rtt_ms")
                 if isinstance(seed_rtt, (int, float)):
@@ -1720,11 +2226,26 @@ class EspHomeProxyPool:
                 try:
                     await client.connect(timeout=10.0)
                     await client.subscribe_bluetooth()
+                    if (
+                        not self._running
+                        or self._configs.get(cfg.key) is not cfg
+                        or self._proxy_gens.get(cfg.key) != gen
+                        or self._clients.get(cfg.key) is not client
+                    ):
+                        break
                     session_t0 = time.monotonic()
                     br.record_success()
+                    self._refresh_proxy_aliases()
+                    self._remap_cached_proxy_sources()
+                    self.recheck_nearby_network_matches()
                     self.elect_cluster_roles(now=session_t0)
                     self._gatt_wake.set()
-                    while self._running and client.connected and self._configs.get(cfg.key) is cfg:
+                    while (
+                        self._running
+                        and client.connected
+                        and self._configs.get(cfg.key) is cfg
+                        and self._proxy_gens.get(cfg.key) == gen
+                    ):
                         disc_ev.clear()
                         if not client.connected:
                             break
@@ -1739,43 +2260,81 @@ class EspHomeProxyPool:
                     br.record_failure()
                     wait_s = bo.after_session(time.monotonic() - session_t0) if session_t0 else bo.next()
                 finally:
-                    self._snapshot_client_rtt(cfg.key, client)
-                    if self._clients.get(cfg.key) is client:
+                    is_current = (
+                        self._proxy_gens.get(cfg.key) == gen and self._clients.get(cfg.key) is client
+                    )
+                    if is_current:
+                        self._snapshot_client_rtt(cfg.key, client)
                         self._clients.pop(cfg.key, None)
-                    self._clear_session(proxy_key=cfg.key, notify=True)
-                    self.elect_cluster_roles()
+                        self._clear_session(proxy_key=cfg.key, notify=True, expected_gen=gen)
+                        self.elect_cluster_roles()
+                    else:
+                        self._clear_session(
+                            proxy_key=cfg.key,
+                            notify=False,
+                            expected_gen=gen,
+                            require_gen_match=True,
+                        )
                     with contextlib.suppress(Exception):
                         await client.close()
-                if not self._running or self._configs.get(cfg.key) is not cfg:
+                if not self._running or self._configs.get(cfg.key) is not cfg or self._proxy_gens.get(cfg.key) != gen:
                     return
                 await asyncio.sleep(wait_s)
         finally:
             if self._proxy_disc_events.get(cfg.key) is disc_ev:
                 self._proxy_disc_events.pop(cfg.key, None)
+            cur_task = asyncio.current_task()
+            if cur_task is not None and self._tasks.get(cfg.key) is cur_task:
+                self._tasks.pop(cfg.key, None)
 
-    def _on_client_raw_adv(self, proxy_key: str, client: Any, adv: Advertisement) -> None:
-        if self._clients.get(proxy_key) is not client:
+    def _on_client_raw_adv(
+        self,
+        proxy_key: str,
+        client: Any,
+        adv: Advertisement,
+        *,
+        gen: int | None = None,
+    ) -> None:
+        if (gen is not None and self._proxy_gens.get(proxy_key) != gen) or self._clients.get(proxy_key) is not client:
             return
         self.ingest_advertisement(adv, proxy_key=proxy_key)
 
-    def _on_client_gatt_notify(self, proxy_key: str, client: Any, addr: int, handle: int, data: bytes) -> None:
-        if self._clients.get(proxy_key) is not client:
+    def _on_client_gatt_notify(
+        self,
+        proxy_key: str,
+        client: Any,
+        addr: int,
+        handle: int,
+        data: bytes,
+        *,
+        gen: int | None = None,
+    ) -> None:
+        if (gen is not None and self._proxy_gens.get(proxy_key) != gen) or self._clients.get(proxy_key) is not client:
             return
         self._handle_gatt_notify(proxy_key, addr, handle, data)
 
-    def _on_client_disconnect(self, proxy_key: str, client: Any, disc_ev: asyncio.Event | None = None) -> None:
+    def _on_client_disconnect(
+        self,
+        proxy_key: str,
+        client: Any,
+        disc_ev: asyncio.Event | None = None,
+        *,
+        gen: int | None = None,
+    ) -> None:
         if disc_ev is not None:
             disc_ev.set()
-        if self._clients.get(proxy_key) is not client:
+        if (gen is not None and self._proxy_gens.get(proxy_key) != gen) or self._clients.get(proxy_key) is not client:
             return
-        self._handle_proxy_disconnect(proxy_key)
+        self._handle_proxy_disconnect(proxy_key, gen=gen)
 
-    def _handle_proxy_disconnect(self, proxy_key: str) -> None:
+    def _handle_proxy_disconnect(self, proxy_key: str, *, gen: int | None = None) -> None:
+        if gen is not None and self._proxy_gens.get(proxy_key) != gen:
+            return
         self._breaker_for(proxy_key).force_open()
         ev = self._proxy_disc_events.get(proxy_key)
         if ev is not None:
             ev.set()
-        self._clear_session(proxy_key=proxy_key, notify=True)
+        self._clear_session(proxy_key=proxy_key, notify=True, expected_gen=gen)
         self.elect_cluster_roles()
 
     def observe_device_rssi(
@@ -1821,12 +2380,15 @@ class EspHomeProxyPool:
     ) -> int:
         """Process raw BLE adv from a proxy: track 0x1828 candidates & fan out to BleAdapter."""
         now = adv.rx_mono or time.monotonic()
-        snode = proxy_key or adv.source_node
-        if snode and self.is_excluded_source(snode):
+        raw_snode = proxy_key or adv.source_node
+        snode = self._resolve_proxy_key(raw_snode) if raw_snode else ""
+        if (snode and self.is_excluded_source(snode)) or (
+            raw_snode and raw_snode != snode and self.is_excluded_source(raw_snode)
+        ):
             if forward_to_adapter:
                 self._in_adapter_forward = True
                 try:
-                    return self.adapter.ingest_advertisement(adv, source_node=snode)
+                    return self.adapter.ingest_advertisement(adv, source_node=snode or raw_snode)
                 finally:
                     self._in_adapter_forward = False
             return 0
@@ -1933,11 +2495,16 @@ class EspHomeProxyPool:
                 self._in_adapter_forward = False
         else:
             count = 0
-        if dec is not None and dec.has_pending_segment_acks():
-            self._schedule_pending_segment_acks()
+        if dec is not None:
+            dec_iv = int(getattr(dec, "iv_index", 0) or 0)
+            if dec_iv > self.state.iv_index:
+                self.state.update_iv_index(dec_iv, persist=True)
+            if dec.has_pending_segment_acks():
+                self._schedule_pending_segment_acks()
         return count
 
     def _handle_gatt_notify(self, proxy_key: str, addr: int, handle: int, data: bytes) -> None:
+        proxy_key = self._resolve_proxy_key(proxy_key)
         self._reconcile_sessions()
         sess = self._sessions.get(proxy_key)
         if sess is None or sess.ble_addr_int != addr:
@@ -2237,7 +2804,8 @@ class EspHomeProxyPool:
                                                 await asyncio.wait_for(old_cl.ble_disconnect(old.ble_addr_int), timeout=2.0)
                                     roamed = await self.connect_gatt_candidate(best)
                                     if not roamed and self._session is None:
-                                        self._promote_primary_session()
+                                        if self._promote_primary_session() is None and old is not None:
+                                            self._notify_gatt_disconnected()
                     elif self.has_adv_tx:
                         self._schedule_pending_segment_acks()
                     if self._session is None:
@@ -2330,6 +2898,7 @@ class EspHomeProxyPool:
             if self.state.keys_ready:
                 async with self._proxy_tx_lock(cand.proxy_key):
                     try:
+                        await self.state.ensure_seq_reserved(1, fsync=True)
                         chunks = meshmod.build_proxy_config_blacklist(
                             net_key=self.state.net_key,
                             iv_index=self.state.tx_iv_index,
@@ -2386,6 +2955,7 @@ class EspHomeProxyPool:
             client = self._clients.get(cand.proxy_key)
             if client is None or not getattr(client, "connected", False) or int(getattr(client, "connections_free", 0)) <= 0:
                 return False
+            start_gen = self._proxy_gens.get(cand.proxy_key, 0)
             addr_int = _mac_to_int(cand.ble_mac)
             deadline = time.monotonic() + max(5.0, float(timeout))
             health = self._health_for(cand.proxy_key)
@@ -2444,6 +3014,14 @@ class EspHomeProxyPool:
                     health.record_outcome(False)
                     self._breaker_for(cand.proxy_key).record_failure()
                     return False
+                if self._clients.get(cand.proxy_key) is not client or (
+                    start_gen != 0 and self._proxy_gens.get(cand.proxy_key) != start_gen
+                ):
+                    if getattr(client, "connected", False) and hasattr(client, "ble_disconnect"):
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(client.ble_disconnect(addr_int), timeout=2.0)
+                    return False
+                sess.generation = start_gen
                 sess.rssi = cand.rssi
                 sess.ema_rssi = cand.ema_rssi if cand.ema_rssi is not None else float(cand.rssi)
                 prev_sess = self._sessions.get(cand.proxy_key)
@@ -2473,7 +3051,13 @@ class EspHomeProxyPool:
                 return True
             except asyncio.CancelledError:
                 if not replace_primary:
-                    self._clear_session(proxy_key=cand.proxy_key, notify=False)
+                    stale = self._clients.get(cand.proxy_key) is not client
+                    self._clear_session(
+                        proxy_key=cand.proxy_key,
+                        notify=False,
+                        expected_gen=start_gen if start_gen else None,
+                        require_gen_match=stale,
+                    )
                 if (
                     getattr(client, "connected", False)
                     and hasattr(client, "ble_disconnect")
@@ -2484,7 +3068,13 @@ class EspHomeProxyPool:
             except Exception as exc:
                 self.last_gatt_error = f"{cand.proxy_key} -> {cand.ble_mac}: {exc}"
                 if not replace_primary:
-                    self._clear_session(proxy_key=cand.proxy_key, notify=False)
+                    stale = self._clients.get(cand.proxy_key) is not client
+                    self._clear_session(
+                        proxy_key=cand.proxy_key,
+                        notify=False,
+                        expected_gen=start_gen if start_gen else None,
+                        require_gen_match=stale,
+                    )
                 if (
                     getattr(client, "connected", False)
                     and hasattr(client, "ble_disconnect")
@@ -2952,6 +3542,19 @@ class EspHomeProxyPool:
                     return None
                 alt = self.select_best_candidate(ignore_backoff=False, exclude=failed_cand)
                 if alt is not None and await self.connect_gatt_candidate(alt, timeout=4.0):
+                    return await _attempt_sessions(primary=False)
+            elif (
+                not self.has_active_gatt
+                and self.state.keys_ready
+                and not self.external_gatt_active()
+            ):
+                if prefer_adv_fallback and self.has_adv_tx:
+                    self._gatt_wake.set()
+                    return None
+                if not self._candidates and self._nearby_proxies:
+                    self.recheck_nearby_network_matches()
+                cand = self.select_best_candidate(ignore_backoff=False, prefer_mac=target_mac)
+                if cand is not None and await self.connect_gatt_candidate(cand, timeout=6.0):
                     return await _attempt_sessions(primary=False)
             return None
 

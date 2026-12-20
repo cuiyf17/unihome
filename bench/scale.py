@@ -114,8 +114,7 @@ async def _child(n: int, idle: float, profile_top: int, mem_top: int = 0) -> dic
     from tests.helpers import add_numbered_lights_plugs, light_plug_harness
 
     rss_imported = rss_mb()
-    ticks = count_loop_ticks(asyncio.get_running_loop())
-    with tempfile.TemporaryDirectory(prefix="uh_scale_", dir=os.environ.get("KIROCREW_SCRATCH")) as tmp:
+    with count_loop_ticks(asyncio.get_running_loop()) as ticks, tempfile.TemporaryDirectory(prefix="uh_scale_") as tmp:
         hass, h = light_plug_harness(tmp)
         _index_device_registry()
         add_numbered_lights_plugs(h, n)
@@ -149,22 +148,24 @@ async def _child(n: int, idle: float, profile_top: int, mem_top: int = 0) -> dic
                           "kb": round(st.size_diff / 1024, 1), "blocks": st.count_diff} for st in files[:mem_top]]
             tracemalloc.stop()
         ents = len(h.entities(entry))
-        await asyncio.sleep(0.5)                     # let stragglers finish before measuring idle
-        push_only = await _window(idle, ticks, {})
-        rt = entry.runtime_data
-        entry.options = {**entry.options, "poll_interval": 60}
-        rt.start_polling()
-        await asyncio.sleep(0.2)
-        poll_60 = await _window(idle, ticks)
-        out: dict[str, Any] = {
-            "devices": n, "entities": ents, "ready_ms": round(ready_ms, 1),
-            "start_cpu_ms": round(cpu_ms, 1), "start_cpu_ms_per_device": round(cpu_ms / max(1, n), 3),
-            "rss_after_imports_mb": rss_imported, "rss_after_setup_mb": rss_setup,
-            "push_only_idle": push_only, "poll_60s_idle": poll_60, "rss_idle_mb": rss_mb(),
-        }
-        if mem_rows:
-            out["mem_top"], out["mem_files"] = mem_rows, mem_files
-        await hass.config_entries.async_unload(entry.entry_id)
+        try:
+            await asyncio.sleep(0.5)                 # let stragglers finish before measuring idle
+            push_only = await _window(idle, ticks, {})
+            rt = entry.runtime_data
+            entry.options = {**entry.options, "poll_interval": 60}
+            rt.start_polling()
+            await asyncio.sleep(0.2)
+            poll_60 = await _window(idle, ticks)
+            out: dict[str, Any] = {
+                "devices": n, "entities": ents, "ready_ms": round(ready_ms, 1),
+                "start_cpu_ms": round(cpu_ms, 1), "start_cpu_ms_per_device": round(cpu_ms / max(1, n), 3),
+                "rss_after_imports_mb": rss_imported, "rss_after_setup_mb": rss_setup,
+                "push_only_idle": push_only, "poll_60s_idle": poll_60, "rss_idle_mb": rss_mb(),
+            }
+            if mem_rows:
+                out["mem_top"], out["mem_files"] = mem_rows, mem_files
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
     if prof is not None:
         out["profile_top"] = _top(prof, profile_top)
         out["profile_cum_top"] = _top_cum(prof, profile_top)
@@ -197,7 +198,19 @@ def _top_cum(prof: Any, n: int) -> list[dict[str, Any]]:
     return rows[:n]
 
 
+def _prewarm_pyc() -> None:
+    import compileall
+
+    for target in (ROOT / "unihome", ROOT / "custom_components" / "unihome", ROOT / "tests" / "ha", ROOT / "bench"):
+        if target.is_dir():
+            compileall.compile_dir(str(target), quiet=1)
+    helpers = ROOT / "tests" / "helpers.py"
+    if helpers.is_file():
+        compileall.compile_file(str(helpers), quiet=1)
+
+
 def run_sizes(sizes: list[int], idle: float, profile_top: int = 0, mem_top: int = 0) -> dict[str, Any]:
+    _prewarm_pyc()
     out: dict[str, Any] = {}
     for n in sizes:
         p = subprocess.run([sys.executable, "-m", "bench.scale", "--child", str(n), "--idle", str(idle),

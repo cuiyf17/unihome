@@ -144,9 +144,9 @@ async def test_light_group_coalesces_64_member_burst_and_preserves_edges(hass):
     def _capture_write(self_ent) -> None:
         writes.append((self_ent.is_on, self_ent.brightness, self_ent.color_temp_kelvin))
 
-    # Instrument the base class write method without bypassing our async_write_ha_state snapshot.
-    orig_base = UniHomeLightGroupEntity.__mro__[1].async_write_ha_state
-    UniHomeLightGroupEntity.__mro__[1].async_write_ha_state = _capture_write
+    # Instrument the base class write hook without bypassing @final async_write_ha_state snapshot.
+    orig_base = UniHomeLightGroupEntity.__mro__[1]._async_write_ha_state
+    UniHomeLightGroupEntity.__mro__[1]._async_write_ha_state = _capture_write
     try:
         hass.states.gets = 0
         ent.async_write_ha_state()
@@ -190,7 +190,7 @@ async def test_light_group_coalesces_64_member_burst_and_preserves_edges(hass):
         await asyncio.sleep(0.18)
         assert writes == []
     finally:
-        UniHomeLightGroupEntity.__mro__[1].async_write_ha_state = orig_base
+        UniHomeLightGroupEntity.__mro__[1]._async_write_ha_state = orig_base
 
 
 async def test_flush_panel_multi_full_rows_shares_home_lookup_maps(hass, harness):

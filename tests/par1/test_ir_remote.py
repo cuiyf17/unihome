@@ -102,7 +102,7 @@ async def test_ir_remote_learn_send_lan_delete_and_cloud_fallback(hass, harness)
     )]
 
     # Delete stored command -> sending it raises HomeAssistantError
-    await remote.async_delete_command(["power"], device="tv")
+    await remote.async_delete_command(command=["power"], device="tv")
     assert remote.extra_state_attributes == {"stored_devices": [], "stored_commands": 0}
     with pytest.raises(HomeAssistantError):
         await remote.async_send_command(["power"], device="tv")

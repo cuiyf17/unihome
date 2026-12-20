@@ -24,7 +24,7 @@ class Info(SimpleNamespace):
 
 
 class FakeClient:
-    """Minimal aioesphomeapi.APIClient stand-in."""
+    """Minimal EspHomeNativeClient stand-in."""
 
     def __init__(self, spec: EspHomeNodeSpec | None = None, *, fail_connect: bool = False,
                  infos: list[Any] | None = None, dinfo: Any = "default") -> None:
@@ -213,15 +213,18 @@ async def test_spawn_bg_logs_failures_without_raising() -> None:
     assert mgr._bg_tasks == set()
 
 
-def test_resolve_client_without_library(monkeypatch: pytest.MonkeyPatch) -> None:
-    mgr = EspHomeManager()
+def test_resolve_client_uses_native_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unihome.platforms.esphome.native_client import EspHomeNativeClient
+
     monkeypatch.setitem(sys.modules, "aioesphomeapi", None)
-    with pytest.raises(RuntimeError, match="aioesphomeapi_unavailable"):
-        mgr._resolve_client(_spec())
-    seen: dict[str, Any] = {}
-    monkeypatch.setitem(sys.modules, "aioesphomeapi", SimpleNamespace(APIClient=lambda **kw: seen.update(kw) or "c"))
-    assert mgr._resolve_client(_spec(password="pw", noise_psk="k")) == "c"
-    assert seen["password"] == "pw" and seen["noise_psk"] == "k" and seen["port"] == 6053
+    mgr = EspHomeManager()
+    cli = mgr._resolve_client(_spec(password="pw", noise_psk="k"))
+    assert isinstance(cli, EspHomeNativeClient)
+    assert cli.host == "10.0.0.5"
+    assert cli.port == 6053
+    assert cli.password == "pw"
+    assert cli.noise_psk == "k"
+    assert cli.name == "n1"
 
 
 async def test_connect_populates_entities_states_and_ble() -> None:
@@ -472,7 +475,7 @@ async def test_start_persistent_noop_when_disabled_and_start_failure_cleanup(mon
     assert mgr._nodes["n1"].reconnect_logic is None and cli.disconnects == 1
 
 
-async def test_start_persistent_uses_aioesphomeapi_reconnect_logic_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_start_persistent_with_injected_reconnect_cls(monkeypatch: pytest.MonkeyPatch) -> None:
     made: list[dict[str, Any]] = []
 
     class RL(_RL):
@@ -483,20 +486,22 @@ async def test_start_persistent_uses_aioesphomeapi_reconnect_logic_when_availabl
     class Cli(FakeClient):
         zeroconf_manager = object()
 
-    monkeypatch.setitem(sys.modules, "aioesphomeapi", SimpleNamespace(ReconnectLogic=RL))
+    assert mg.EspHomeManager._resolve_reconnect_logic_cls() is None
     mgr = EspHomeManager(client_factory=lambda s: Cli(), persistent=True, zeroconf_instance="zc")
     mgr.set_specs([_spec("n1")])
-    assert await mgr.start_persistent() == ["n1"]
+    rt = mgr._nodes["n1"]
+    assert await mgr._start_node_persistent("n1", rt, reconnect_cls=RL) is True
     kw = made[0]
     assert kw["zeroconf_instance"] == "zc" and kw["name"] == "n1"
-    # drive the callbacks the way the library would
+    # drive the callbacks the way a reconnect runner would
+    rt.client.connected = True
     await kw["on_connect"]()
     assert mgr.snapshot_node("n1")["connected"] is True
+    rt.client.connected = False
     await kw["on_disconnect"](False)
     assert mgr.snapshot_node("n1")["connected"] is False
     await kw["on_connect_error"](RuntimeError("tls"))
     assert mgr.snapshot_node("n1")["last_error"] == "tls"
-    rt = mgr._nodes["n1"]
 
     async def bad_list() -> Any:
         raise OSError("list failed")
@@ -512,9 +517,12 @@ async def test_connect_restarts_a_stalled_persistent_node(monkeypatch: pytest.Mo
     rt = mgr._nodes["n1"]
     old = _RL()
     rt.reconnect_logic = old
-    rt.connected, rt.client = True, FakeClient()
+    rt.client = FakeClient()
+    rt.client.connected = True
+    rt.connected = True
     assert (await mgr.connect("n1"))["connected"] is True       # healthy persistent node: returned as is
     rt.connected = False
+    rt.client.connected = False
     restarted: list[int] = []
 
     async def fake_start() -> list[str]:
@@ -532,7 +540,9 @@ async def test_connect_restarts_a_stalled_persistent_node(monkeypatch: pytest.Mo
     async with rt.lock:
         waiter = asyncio.get_running_loop().create_task(mgr.connect("n1"))
         await asyncio.sleep(0)
-        rt.connected, rt.client = True, FakeClient()
+        rt.client = FakeClient()
+        rt.client.connected = True
+        rt.connected = True
     assert (await waiter)["connected"] is True and rt.reconnect_logic.stopped == 0
 
     # not persistent any more: falls back to an on-demand connection

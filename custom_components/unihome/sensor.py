@@ -8,6 +8,7 @@ import time
 from typing import Any, ClassVar
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor.const import DEVICE_CLASS_UNITS as _HA_DC_UNITS
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -18,14 +19,9 @@ from unihome.core.values import safe_bool
 from ._platform_helpers import make_platform_setup
 from .entity import _PUSH_KINDS, UniHomeEntity, binary_invert_flag, coerce_device_class
 
-try:
-    from homeassistant.components.sensor.const import DEVICE_CLASS_UNITS as _HA_DC_UNITS
-except Exception:
-    _HA_DC_UNITS = {}
-
 _HA_DC_UNIT_STRS: dict[Any, frozenset[str | None]] = {
     dc: frozenset(str(x) if x is not None else None for x in units)
-    for dc, units in (_HA_DC_UNITS or {}).items()
+    for dc, units in _HA_DC_UNITS.items()
 }
 
 _MISSING = object()
@@ -108,6 +104,38 @@ def _parse_restored_number(
         return None
 
 
+def _parse_restored_datetime(raw: str) -> dt.datetime | None:
+    """Parse a persisted ISO datetime string into a timezone-aware ``datetime``."""
+    parsed: dt.datetime | None = None
+    try:
+        from homeassistant.util import dt as dt_util
+
+        parsed = dt_util.parse_datetime(raw)
+    except Exception:
+        try:
+            parsed = dt.datetime.fromisoformat(raw)
+        except (ValueError, TypeError):
+            return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.UTC)
+    return parsed
+
+
+def _parse_restored_date(raw: str) -> dt.date | None:
+    """Parse a persisted ISO date string into a ``date``."""
+    try:
+        from homeassistant.util import dt as dt_util
+
+        return dt_util.parse_date(raw)
+    except Exception:
+        try:
+            return dt.date.fromisoformat(raw)
+        except (ValueError, TypeError):
+            return None
+
+
 class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
     __slots__ = (
         "_dc_name",
@@ -118,7 +146,7 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
         "_restored",
     )
 
-    _unrecorded_attributes = frozenset({"full_value"})
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({"full_value"})
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
@@ -152,7 +180,7 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
             self._dc_name = dc
             if valid_prec:
                 self._attr_suggested_display_precision = prec    # derived from the spec step
-            if dc in ("date", "timestamp"):
+            if dc in ("date", "timestamp", "uptime"):
                 self._attr_state_class = None
             else:
                 sc = self.desc_opts.get("state_class")
@@ -162,8 +190,30 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
         await super().async_added_to_hass()
         val: Any = await self.async_restore_last_value()
         if val is not None:
-            if getattr(self, "_attr_state_class", None) is not None:
+            dc = self._dc_name or (
+                str(self._attr_device_class)
+                if getattr(self, "_attr_device_class", None) is not None
+                else None
+            )
+            if self._enum:
+                opts = self.options
+                if opts and val not in opts:
+                    val = None
+            elif dc in ("timestamp", "uptime"):
+                val = _parse_restored_datetime(val)
+            elif dc == "date":
+                val = _parse_restored_date(val)
+            elif (
+                getattr(self, "_attr_state_class", None) is not None
+                or getattr(self, "_attr_native_unit_of_measurement", None) is not None
+                or getattr(self, "_attr_device_class", None) is not None
+                or self._prec is not None
+            ):
                 val = _parse_restored_number(val, prec=self._prec, dc=self._dc_name)
+            else:
+                parsed = _parse_restored_number(val, prec=self._prec, dc=self._dc_name)
+                if parsed is not None:
+                    val = parsed
             self._restored = val
         self._last_emitted = (self.available, self.native_value)
 
@@ -173,12 +223,25 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
             return False
         avail = self.available
         nv = self.native_value
-        return (
-            prev[0] == avail
-            and type(prev[1]) is type(nv)
-            and (prev[1] is nv or prev[1] == nv)
-            and not (isinstance(nv, str) and len(nv) == 255 and nv.endswith("..."))
-        )
+        if prev[0] != avail:
+            return False
+        if isinstance(nv, str) and len(nv) == 255 and nv.endswith("..."):
+            return False
+        prev_v = prev[1]
+        if type(prev_v) is type(nv) and (prev_v is nv or prev_v == nv):
+            return True
+        if (
+            not self._enum
+            and self._prec is None
+            and getattr(self, "_attr_state_class", None) == SensorStateClass.MEASUREMENT
+            and isinstance(prev_v, float)
+            and isinstance(nv, float)
+            and math.isfinite(prev_v)
+            and math.isfinite(nv)
+        ):
+            deadband = max(0.01, abs(prev_v) * 0.002)
+            return abs(nv - prev_v) < deadband
+        return False
 
     def _write_or_coalesce(self, kind: str, prev_snap: tuple[Any, ...] | None) -> None:
         if (
@@ -197,13 +260,14 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
         self._last_write_ts = time.monotonic()
         if self._is_same_emitted():
             return
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
-    def async_write_ha_state(self) -> None:
+    @callback
+    def _async_write_ha_state(self) -> None:
         if getattr(self, "hass", None) is None:
             return
         self._last_emitted = (self.available, self.native_value)
-        super().async_write_ha_state()
+        super()._async_write_ha_state()
 
     @property
     def options(self) -> Any:  # HA enum options (ENUM device class only)
@@ -323,8 +387,14 @@ class UniHomeLinkStat(UniHomeEntity, SensorEntity):
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._attr_native_unit_of_measurement = self._UNITS.get(self.stat)
         self._attr_device_class = self._CLASSES.get(self.stat)
-        if self.stat in ("latency", "failed", "rssi"):
-            self._attr_state_class = SensorStateClass.MEASUREMENT
+
+    @callback
+    def _async_write_ha_state(self) -> None:
+        if getattr(self, "hass", None) is None:
+            return
+        self._last_avail = self.available
+        self._last_val = self.native_value
+        super()._async_write_ha_state()
 
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None
@@ -337,7 +407,7 @@ class UniHomeLinkStat(UniHomeEntity, SensorEntity):
         self._last_write_ts = time.monotonic()
         self._last_avail = avail
         self._last_val = val
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     @callback
     def _on_push(self, kind: str, payload: Any = None) -> None:
@@ -345,37 +415,27 @@ class UniHomeLinkStat(UniHomeEntity, SensorEntity):
             return
         if kind == "event" and self.stat != "last_seen":
             return
-        if kind != "display" and getattr(self, "_coalesce_handle", None) is not None:
-            return
         avail = self.available
         val = self.native_value
         prev_avail = getattr(self, "_last_avail", _MISSING)
         prev_val = getattr(self, "_last_val", _MISSING)
         if avail == prev_avail and val == prev_val:
             return
-        if (
-            kind != "display"
-            and prev_avail is not _MISSING
-            and avail == prev_avail
-            and prev_val is not None
-            and val is not None
-        ):
-            if self.stat == "rssi" and isinstance(val, (int, float)) and isinstance(prev_val, (int, float)):
-                if abs(float(val) - float(prev_val)) < 3.0:
-                    return
-            elif self.stat == "latency" and isinstance(val, (int, float)) and isinstance(prev_val, (int, float)):
-                if abs(float(val) - float(prev_val)) < max(1.0, abs(float(prev_val)) * 0.1):
-                    return
         if kind == "display" or prev_avail is _MISSING or avail != prev_avail or prev_val is None or val is None:
-            ch = getattr(self, "_coalesce_handle", None)
-            if ch is not None:
-                ch.cancel()
-                self._coalesce_handle = None
+            self._cancel_coalesce()
             self._last_avail = avail
             self._last_val = val
             self._last_write_ts = time.monotonic()
-            self.async_write_ha_state()
+            self._safe_write_ha_state()
             return
+        if getattr(self, "_coalesce_handle", None) is not None:
+            return
+        if self.stat == "rssi" and isinstance(val, (int, float)) and isinstance(prev_val, (int, float)):
+            if abs(float(val) - float(prev_val)) < 3.0:
+                return
+        elif self.stat == "latency" and isinstance(val, (int, float)) and isinstance(prev_val, (int, float)):
+            if abs(float(val) - float(prev_val)) < max(1.0, abs(float(prev_val)) * 0.1):
+                return
         self._schedule_coalesced_write(_LINK_STAT_COALESCE_S)
 
     @property
@@ -468,7 +528,7 @@ class UniHomeCloudStatSensor(UniHomeEntity, RestoreEntity, SensorEntity):
                 if snap == self._last_snap:
                     return
                 self._last_snap = snap
-                self.async_write_ha_state()
+                self._safe_write_ha_state()
             return
         super()._on_push(kind, payload)
 
@@ -495,17 +555,27 @@ def _factory(rt, info, desc, use_device_name=False):
     return UniHomeSensor(rt, info, desc, use_device_name)
 
 
-async def _post_setup_sgcc(hass: Any, entry: Any, async_add_entities: Any) -> None:
-    sgcc_opt = (getattr(entry, "options", None) or {}).get("sgcc")
+async def _post_setup_sensors(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    opts = getattr(entry, "options", None) or {}
+    sgcc_opt = opts.get("sgcc")
     if isinstance(sgcc_opt, Mapping) and sgcc_opt.get("enabled"):
         from .ecosystems.sgcc_sensor import async_setup_sgcc_sensors
 
         await async_setup_sgcc_sensors(hass, entry, async_add_entities)
+    rw_opt = opts.get("router_wan")
+    if isinstance(rw_opt, Mapping) and rw_opt.get("enabled"):
+        rt = getattr(entry, "runtime_data", None)
+        ensure = getattr(rt, "async_ensure_router_wan", None)
+        coord = await ensure() if callable(ensure) else None
+        if coord is not None:
+            from .ecosystems.router_wan import ROUTER_WAN_SENSORS, RouterWanSensor
+
+            async_add_entities([RouterWanSensor(coord, desc) for desc in ROUTER_WAN_SENSORS])
 
 
 async_setup_entry = make_platform_setup(
     "sensor",
     _factory,
     esphome=True,
-    post_setup=_post_setup_sgcc,
+    post_setup=_post_setup_sensors,
 )

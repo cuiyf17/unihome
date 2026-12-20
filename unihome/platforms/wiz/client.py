@@ -57,6 +57,7 @@ class WizLanClient:
     """Async UDP 38899 JSON client for one WiZ smart bulb or fixture."""
 
     __slots__ = (
+        "_closing",
         "_create_endpoint",
         "_lock",
         "_proto",
@@ -87,6 +88,7 @@ class WizLanClient:
         self._transport: asyncio.DatagramTransport | None = None
         self._proto: _WizUdpProtocol | None = None
         self._req_id = 0
+        self._closing = False
 
     def _next_id(self) -> int:
         self._req_id = (self._req_id % 0x7FFFFFFF) + 1
@@ -99,6 +101,7 @@ class WizLanClient:
             and self._proto is not None
         ):
             return self._transport, self._proto
+        self._closing = False
         loop = asyncio.get_running_loop()
         endpoint_fn = self._create_endpoint or loop.create_datagram_endpoint
         proto = _WizUdpProtocol()
@@ -109,6 +112,10 @@ class WizLanClient:
             ),
             timeout=max(0.1, float(self.cfg.timeout)),
         )
+        if self._closing:
+            with contextlib.suppress(Exception):
+                transport.close()
+            raise ConnectionError("WiZ client closed during connect")
         self._transport = transport
         self._proto = proto
         return transport, proto
@@ -122,6 +129,7 @@ class WizLanClient:
 
     async def close(self) -> None:
         """Close the underlying UDP datagram transport."""
+        self._closing = True
         self._reset_endpoint()
 
     async def _rpc(
@@ -151,7 +159,10 @@ class WizLanClient:
                 if isinstance(item, Exception):
                     self._reset_endpoint()
                     raise item
-                msg = P.decode_json_message(item)
+                try:
+                    msg = P.decode_json_message(item)
+                except P.WizProtocolError:
+                    continue
                 resp_method = msg.get("method")
                 if resp_method is not None and resp_method != method:
                     continue

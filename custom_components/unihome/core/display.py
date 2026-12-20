@@ -10,8 +10,8 @@ Stored in the entry options as ``display = {unique_id: {...}}``:
   way round. Defaults 0 and false.
 * climate: ``{"temp_sensor": entity_id}``. Optional external temperature sensor entity id to use
   as ``current_temperature`` (for AC companions without an indoor temp probe). Defaults ``""``.
-* switch: ``{"expose_as_light": bool}``. Optional flag to expose a switch as a light in voice/bridge
-  integrations. Defaults ``False``.
+* switch: ``{"expose_as_light": bool, "invert": bool}``. Optional flags to expose a switch as a
+  light and optionally invert on/off polarity. Defaults ``False`` and ``False``.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "climate": {"temp_sensor": ""},
 }
 OPTIONAL_DEFAULTS: dict[str, dict[str, Any]] = {
-    "switch": {"expose_as_light": False},
+    "switch": {"expose_as_light": False, "invert": False},
 }
 
 
@@ -79,6 +79,10 @@ def normalize_one(platform: str, body: Any) -> dict[str, Any]:
         if not isinstance(body["expose_as_light"], bool):
             raise DisplayError("expose_as_light must be true or false")
         out["expose_as_light"] = body["expose_as_light"]
+    if "invert" in body:
+        if not isinstance(body["invert"], bool):
+            raise DisplayError("invert must be true or false")
+        out["invert"] = body["invert"]
     return {k: v for k, v in out.items() if defaults[k] != v}
 
 

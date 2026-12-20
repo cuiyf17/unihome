@@ -12,7 +12,17 @@
       },
       "reauth_confirm": {
         "title": "Xiaomi に再ログイン",
-        "description": "Xiaomi クラウドが保存済みのログインを拒否しました。Mi Home アプリでこの QR コードをスキャンし、アプリで確認してから送信を押してください。その間もローカルデバイスは動作し続けます。\n\n![QRコード]({qr})\n\nカメラがない場合は、Mi Home アプリの入ったスマートフォンで {url} を開いてください。"
+        "description": "Xiaomi クラウドが保存済みのログインを拒否しました。Mi Home アプリでこの QR コードをスキャンし、アプリで確認してから送信を押してください。その間もローカルデバイスは動作し続けます。\n\n![QRコード]({qr})\n\nカメラがない場合は、Mi Home アプリの入ったスマートフォンで {url} を開いてください。",
+        "data": {
+          "code_or_url": "認証コードまたはリダイレクト URL"
+        }
+      },
+      "reauth_oauth": {
+        "title": "Xiaomi に再ログイン",
+        "description": "Xiaomi クラウドが保存済みのログインを拒否しました。{url} を開いて Xiaomi にログインし、下の欄に認証コードまたはリダイレクト URL を貼り付けて送信を押してください。その間もローカルデバイスは動作し続けます。",
+        "data": {
+          "code_or_url": "認証コードまたはリダイレクト URL"
+        }
       },
       "cloud_qr": {
         "title": "Mi Home でログイン",
@@ -23,18 +33,18 @@
         }
       },
       "cloud_xh_pick": {
-        "title": "Choose Mi Home account",
-        "description": "Found {count} existing xiaomi_home account(s). Pick which account to import, or scan a QR code for a separate Mi Home session.\n\nIf xiaomi_home stays active alongside UniHome, scanning a separate QR code isolates OAuth refresh_token rotation so neither integration invalidates the other.",
+        "title": "Mi Home アカウントを選択",
+        "description": "{count} 件の既存 xiaomi_home アカウントが見つかりました。インポートするアカウントを選択するか、別の Mi Home セッション用に QR コードをスキャンしてください。\n\nxiaomi_home を UniHome と併用し続ける場合は、別の QR コードをスキャンすることで OAuth refresh_token の更新を分離し、相互のログアウトを防げます。",
         "data": {
-          "xh_account": "Mi Home account"
+          "xh_account": "Mi Home アカウント"
         }
       },
       "cloud_homes": {
-        "title": "Choose homes & devices",
-        "description": "Synced {count} devices across homes ({homes}). Select which homes UniHome should load now (you can change filters anytime in the UniHome panel).",
+        "title": "ホームとデバイスを選択",
+        "description": "ホーム（{homes}）全体で {count} 台のデバイスを同期しました。今すぐ UniHome に読み込むホームを選択してください（フィルターは UniHome パネルでいつでも変更できます）。",
         "data": {
-          "homes": "Homes to load",
-          "defer_entities": "Defer entity creation (choose devices manually in the UniHome panel)"
+          "homes": "読み込むホーム",
+          "defer_entities": "エンティティ作成を保留（UniHome パネルで手動選択）"
         }
       }
     },
@@ -59,8 +69,45 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "すべての設定（ハブ、接続経路、クラウドログイン、BLE キー、ログ）はサイドバーの UniHome パネルにあります：{panel}。送信を押すと変更せずにこのウィンドウを閉じます。"
+        "description": "ここで設定する SmartCore セクションを選択するか、変更せずに閉じます。その他の設定（ハブ、接続経路、クラウドログイン、BLE キー、ログ）はサイドバーの UniHome パネルにあります：{panel}。",
+        "data": {
+          "section": "操作"
+        }
+      },
+      "smartcore_hap": {
+        "title": "SmartCore ネイティブ HomeKit ブリッジ",
+        "description": "ネイティブ Rust HAP R2 ブリッジを設定します（移行は UniHome パネルで行います）。",
+        "data": {
+          "enabled": "SmartCore HomeKit ブリッジを有効にする",
+          "bridge_name": "ブリッジ名",
+          "port": "HAP TCP ポート"
+        }
+      },
+      "smartcore_matter": {
+        "title": "SmartCore ネイティブ Matter ブリッジ",
+        "description": "Google Home（Gemini Home）および Apple Home 向けの Rust Matter 1.3 ブリッジを設定します。",
+        "data": {
+          "enabled": "SmartCore Matter ブリッジを有効にする",
+          "node_label": "ブリッジラベル",
+          "listen_port": "Matter UDP ポート",
+          "strip_global_ipv6": "グローバル IPv6 を除外（macOS ではリンクローカル優先）"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "SmartCore Gemini Home エンジン",
+        "description": "Rust ネイティブの意味グラフとローカル高速インテントを設定します。",
+        "data": {
+          "enabled": "SmartCore Gemini Home 会話エージェントを有効にする",
+          "protocol": "プロトコル (auto / gemini / openai)",
+          "base_url": "API ベース URL",
+          "model": "モデル名",
+          "local_fast_intent": "ローカル <0.5ms 高速インテントを有効にする"
+        }
       }
+    },
+    "error": {
+      "invalid_port": "1 から 65535 の有効なポート番号を入力してください。",
+      "invalid_protocol": "auto、gemini、または openai を選択してください。"
     }
   },
   "selector": {
@@ -78,6 +125,14 @@
         "us": "アメリカ合衆国",
         "ru": "ロシア",
         "i2": "インド"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "変更せず閉じる（UniHome パネルですべて管理）",
+        "smartcore_hap": "SmartCore ネイティブ HomeKit ブリッジ",
+        "smartcore_matter": "SmartCore ネイティブ Matter ブリッジ (Google Home)",
+        "smartcore_gemini": "SmartCore Gemini Home 会話エンジン"
       }
     }
   },
@@ -240,6 +295,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "スピーカー：MiNA TTS 読み上げ",
+      "description": "Xiaomi MiNA text_to_speech を使って直接テキストを読み上げます（oh2p 等でミュート解除なしに動作します）。",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "スピーカーの MIoT デバイス ID"
+        },
+        "text": {
+          "name": "テキスト",
+          "description": "読み上げるテキスト（1..500 文字）"
+        }
+      }
+    },
     "gateway_control": {
       "name": "ゲートウェイ：ペアリング・削除・再起動",
       "description": "root 済み Xiaomi/Aqara ゲートウェイを操作します。既定ではドライランとして実行予定を返します。実際に送信するにはドライランをオフにし、確認欄にアクション名を入力してください（再起動には root 確認語も必要です）。",
@@ -279,36 +348,36 @@
       "description": "対応する Xiaomi/Aqara 統合をスキャンし、entity_id とメタデータを UniHome へ安全に引き継ぎます（既定はドライラン）。",
       "fields": {
         "sources": {
-          "name": "Sources",
-          "description": "Optional source domain list"
+          "name": "移行元ドメイン",
+          "description": "移行元ドメインのリスト（任意）"
         },
         "backup": {
-          "name": "Create backup",
-          "description": "Create SHA-256 backup before applying"
+          "name": "バックアップを作成",
+          "description": "適用前に SHA-256 バックアップを作成"
         },
         "rename_entity_ids": {
-          "name": "Preserve entity IDs",
-          "description": "Rename UniHome entities to original entity_ids"
+          "name": "エンティティ ID を保持",
+          "description": "UniHome エンティティを元の entity_id にリネーム"
         },
         "copy_metadata": {
-          "name": "Copy metadata",
-          "description": "Copy areas, labels, aliases, names, icons, and options"
+          "name": "メタデータをコピー",
+          "description": "エリア、ラベル、エイリアス、名前、アイコン、オプションをコピー"
         },
         "disable_source_entities": {
-          "name": "Disable source entities",
-          "description": "Disable migrated source entities"
+          "name": "移行元エンティティを無効化",
+          "description": "移行した元のエンティティを無効化"
         },
         "disable_source_entries": {
-          "name": "Disable source config entries",
-          "description": "Disable source integration config entries"
+          "name": "移行元設定エントリを無効化",
+          "description": "移行元インテグレーションの設定エントリを無効化"
         },
         "dry_run": {
-          "name": "Dry run",
-          "description": "Preview only (default)"
+          "name": "ドライラン",
+          "description": "プレビューのみ（既定）"
         },
         "tag": {
-          "name": "Backup tag",
-          "description": "Optional label for the backup snapshot"
+          "name": "バックアップタグ",
+          "description": "バックアップスナップショットの任意ラベル"
         }
       }
     },
@@ -317,8 +386,8 @@
       "description": "SHA-256 を検証し、移行スナップショットを損失なく復元します。",
       "fields": {
         "backup_id": {
-          "name": "Backup ID",
-          "description": "Identifier of the stored migration snapshot"
+          "name": "バックアップ ID",
+          "description": "保存済み移行スナップショットの識別子"
         }
       }
     },
@@ -351,6 +420,16 @@
           "description": "指定したスピーカーまたは最寄りのスピーカーで応答を読み上げます"
         }
       }
+    },
+    "optimize_memory": {
+      "name": "システムメモリを最適化",
+      "description": "管理者専用: UniHome の一時キャッシュを削減し、OS アロケータ（jemalloc/glibc/darwin）に空きページの解放を促し、必要に応じて孤立した削除済みエンティティ/デバイスレジストリ項目を削除します。",
+      "fields": {
+        "purge_deleted_registry": {
+          "name": "孤立した削除済みレジストリ項目を削除",
+          "description": "アクティブな統合履歴を保持したまま、孤立した deleted_entities と deleted_devices のトゥームストーンを削除します。"
+        }
+      }
     }
   },
   "exceptions": {
@@ -378,8 +457,8 @@
       "description": "UniHome は Xiaomi セントラルハブ用のクライアント証明書を更新できませんでした（{error}）。現在の証明書が期限切れになるとハブが接続を拒否します。Xiaomi ログインが有効か確認してください。更新に成功するとこの通知は自動で消えます。"
     },
     "esphome_ble_conflict": {
-      "title": "ESPHome Bluetooth proxy subscription conflict",
-      "description": "ESPHome proxy node(s) ({proxies}) did not confirm BLE advertisement subscription. ESPHome bluetooth_proxy allows only one active advertisement subscriber per node. Disconnect overlapping integrations or rely on UniHome's shared ESPHome bridge, then reload."
+      "title": "ESPHome Bluetooth プロキシ購読の競合",
+      "description": "ESPHome プロキシノード（{proxies}）が BLE アドバタイズ購読を確認できませんでした。ESPHome bluetooth_proxy はノードあたり 1 つのアクティブな購読者のみを許可します。重複する統合を切断するか UniHome の共有 ESPHome ブリッジを使用して再読み込みしてください。"
     }
   },
   "system_health": {
@@ -394,12 +473,37 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "ルーター WAN 状態"
+      }
+    },
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "ルーター外部 IP"
+      },
+      "router_wan_uptime": {
+        "name": "ルーター WAN 稼働時間"
+      },
+      "router_wan_bytes_received": {
+        "name": "ルーター WAN 受信量"
+      },
+      "router_wan_bytes_sent": {
+        "name": "ルーター WAN 送信量"
+      },
       "sgcc_balance": {
         "name": "電気料金残高"
       },
       "sgcc_last_day_usage": {
         "name": "前日の使用電力量"
+      },
+      "sgcc_last_day_cost": {
+        "name": "前日の電気料金"
       },
       "sgcc_month_usage": {
         "name": "今月の使用電力量"

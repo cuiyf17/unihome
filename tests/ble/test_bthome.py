@@ -156,3 +156,90 @@ def test_parse_bthome_v1_rejects_non_finite_float() -> None:
     nan_payload = bytes([0x45, 0x02]) + struct.pack("<f", float("nan"))
     with pytest.raises(BTHomeError, match="non-finite"):
         parse_bthome(BTHOME_V1_UUID16, nan_payload, mac="AA:BB:CC:DD:EE:10")
+
+
+def test_parse_bthome_accepts_bytearray_and_writable_memoryview(monkeypatch) -> None:
+    from unihome.ble import bthome as bt_mod
+
+    mac = "54:48:E6:8F:80:A5"
+    mac_be = bytes.fromhex(mac.replace(":", ""))
+    key = bytes.fromhex("231d39c1d7cc1ab1aee224cd096db932")
+    cnt = struct.pack("<I", 42)
+    plain_v2 = bytes([0x02]) + struct.pack("<h", 2400)
+    nonce_v2 = mac_be + struct.pack("<HB", BTHOME_V2_UUID16, 0x43) + cnt
+    ct_v2 = AESCCM(key, tag_length=4).encrypt(nonce_v2, plain_v2, None)
+    # dev_info=0x43 -> v2, encrypted, has_mac=True
+    payload_v2 = bytes([0x43]) + mac_be[::-1] + ct_v2[:-4] + cnt + ct_v2[-4:]
+
+    for wrap in (bytearray, lambda b: memoryview(bytearray(b))):
+        f = parse_bthome(BTHOME_V2_UUID16, wrap(payload_v2), bindkey=wrap(key))
+        assert f.mac == mac and f.counter == 42
+        assert {m.name: m.value for m in f.measurements} == {"temperature": 24.0}
+
+    # Verify cryptography fallback also handles bytearray and writable memoryview
+    monkeypatch.setattr(bt_mod, "_NATIVE_AES_CCM_DECRYPT", None)
+    for wrap in (bytearray, lambda b: memoryview(bytearray(b))):
+        f_fb = parse_bthome(BTHOME_V2_UUID16, wrap(payload_v2), bindkey=wrap(key))
+        assert f_fb.mac == mac and f_fb.counter == 42
+
+
+def test_encrypted_bthome_monotonic_counter_and_64bit_replay_window(monkeypatch) -> None:
+    from unihome.ble import adapter as adapter_mod
+
+    mac = "54:48:E6:8F:80:A5"
+    mac_be = bytes.fromhex(mac.replace(":", ""))
+    key = bytes.fromhex("231d39c1d7cc1ab1aee224cd096db932")
+    t_now = [1000.0]
+    monkeypatch.setattr(adapter_mod.time, "monotonic", lambda: t_now[0])
+
+    def make_v2(counter: int, temp_x100: int = 2300) -> bytes:
+        cnt = struct.pack("<I", counter)
+        plain = bytes([0x02]) + struct.pack("<h", temp_x100)
+        nonce = mac_be + struct.pack("<HB", BTHOME_V2_UUID16, 0x41) + cnt
+        ct = AESCCM(key, tag_length=4).encrypt(nonce, plain, None)
+        return bytes([0x41]) + ct[:-4] + cnt + ct[-4:]
+
+    def make_v1(counter: int, temp_x100: int = 2300) -> bytes:
+        cnt = struct.pack("<I", counter)
+        plain = bytes([0x23, 0x02]) + struct.pack("<h", temp_x100)
+        nonce = mac_be + struct.pack("<H", BTHOME_V1_ENC_UUID16) + cnt
+        ct = AESCCM(key, tag_length=4).encrypt(nonce, plain, None)
+        return ct[:-4] + cnt + ct[-4:]
+
+    bus = EventBus()
+    adp = BleAdapter(
+        bus,
+        CachedKeyProvider([BleKeyInfo(mac=mac, bindkey=key, did="bt_enc_1")]),
+        BleSettings(dedup_window=4),
+    )
+
+    f_10 = make_v2(10)
+    assert adp.ingest_bthome(BTHOME_V2_UUID16, f_10, mac=mac) == 1
+
+    # Push > dedup_window (4) newer frames (11..30) to evict any short FIFO
+    for c in range(11, 31):
+        assert adp.ingest_bthome(BTHOME_V2_UUID16, make_v2(c), mac=mac) == 1
+
+    # Replaying old encrypted frame c=10 must STILL be rejected (inside 64-bit window & seen)
+    assert adp.ingest_bthome(BTHOME_V2_UUID16, f_10, mac=mac) == 0
+
+    # Out-of-order unseen frame within 64-bit window (c=5) accepted once, then rejected on replay
+    f_5 = make_v2(5)
+    assert adp.ingest_bthome(BTHOME_V2_UUID16, f_5, mac=mac) == 1
+    assert adp.ingest_bthome(BTHOME_V2_UUID16, f_5, mac=mac) == 0
+
+    # Advance past 64 and reject stale frame outside 64-bit window
+    assert adp.ingest_bthome(BTHOME_V2_UUID16, make_v2(100), mac=mac) == 1
+    assert adp.ingest_bthome(BTHOME_V2_UUID16, make_v2(20), mac=mac) == 0
+
+    # Reboot recovery after >= 600s silence accepts reset counter (v1 encrypted too)
+    t_now[0] += 650.0
+    assert adp.ingest_bthome(BTHOME_V1_ENC_UUID16, make_v1(0), mac=mac) == 1
+    assert adp.ingest_bthome(BTHOME_V1_ENC_UUID16, make_v1(0), mac=mac) == 0
+
+    # Unencrypted BTHome still uses dev.recent dedup
+    mac2 = "AA:BB:CC:DD:EE:99"
+    adp2 = BleAdapter(bus, settings=BleSettings(accept_bthome_plain=True, dedup_window=4))
+    plain_p = bytes([0x40, 0x00, 1, 0x02]) + struct.pack("<h", 2100)
+    assert adp2.ingest_bthome(BTHOME_V2_UUID16, plain_p, mac=mac2) == 1
+    assert adp2.ingest_bthome(BTHOME_V2_UUID16, plain_p, mac=mac2) == 0

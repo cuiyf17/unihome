@@ -75,4 +75,5 @@ export default {
  ssh_plaintext: "Предпочитать loopback без TLS", ssh_probe: "Проверить", ssh_enable: "Сохранить и включить", ssh_clear: "Очистить",
  ssh_probe_ok: "Доступен", ch_ssh_tunnel: "SSH-туннель", ch_lan_direct: "Прямой LAN", ch_mtls: "mTLS",
  cloud_oauth_paste: "Вставьте URL перенаправления или code", cloud_oauth_submit: "Завершить OAuth", central_add_ip: "IP хаба вручную (без SSH)",
+ type_alarm_control_panel: "Охранная панель", type_number: "Число", type_select: "Выбор",
 };

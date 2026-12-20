@@ -14,21 +14,29 @@ import re
 import socket
 import time
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from .._util import (
     iter_device_entries,
+    iter_pairs,
     norm_host as _norm_host,
     norm_mac_colon as _norm_mac_colon,
     run_blocking,
 )
+from ..native import try_native_core as _native_core
 from .xiaomi import is_battery_p2p_model
+from unihome.core.device_classify import (
+    G2H_DEFAULT_MODEL,
+    G2H_MODELS,
+    G2H_PRO_DEFAULT_MODEL,
+    G2H_PRO_MODELS,
+)
 from unihome.net.engine import safe_close_writer, tcp_probe
 
 _LOG = logging.getLogger(__name__)
 
-_G2H_MODELS = frozenset({"lumi.camera.gwagl02", "lumi.camera.gwag03", "znsxj12lm"})
-_G2H_PRO_MODELS = frozenset({"lumi.camera.agl001", "lumi.camera.gwpagl01", "znsxj15lm", "lumi.camera.g3", "znsxj13lm"})
+_G2H_MODELS = G2H_MODELS
+_G2H_PRO_MODELS = G2H_PRO_MODELS
 
 _STRIP_MAC_SUFFIX_RE = re.compile(
     r"\s*[-–—(（]\s*(?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}\s*[)）]?\s*$"
@@ -41,6 +49,15 @@ _HEX4_SUFFIX_RE = re.compile(r"g2h(?:\s*pro)?[-_\s(]+([0-9a-f]{4})\b", re.IGNORE
 _SLUG_MAC12_RE = re.compile(r"(?:^|_)((?:[0-9a-f]{2}_){5}[0-9a-f]{2}|[0-9a-f]{12})$", re.IGNORECASE)
 _LUMI_ID_MAC_RE = re.compile(r"^lumi\d*\.([0-9a-f]{12})$", re.IGNORECASE)
 _DIGEST_KV_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^\s,]+))')
+_MD5_HEX_RE = re.compile(r"[0-9a-fA-F]{32}")
+
+
+def _safe_port(value: Any, default: int = 554) -> int:
+    with contextlib.suppress(TypeError, ValueError):
+        port = int(value or 0)
+        if 1 <= port <= 65535:
+            return port
+    return default
 
 # Verified firmware offsets keyed by /tmp/out/camera.orig MD5.
 _G2H_KNOWN_OFFSETS: dict[str, tuple[int, int, str]] = {
@@ -68,6 +85,9 @@ def infer_rtsp_sub_path(path: str, brand: str = "") -> str:
     p = str(path or "").strip()
     if not p:
         return ""
+    core = _native_core()
+    if core is not None:
+        return str(core.infer_rtsp_sub_path(p) or "")
     if m := _EZVIZ_CH_RE.match(p):
         return f"{m.group(1)}02{m.group(2) or ''}"
     if m := _EZVIZ_LEGACY_RE.match(p):
@@ -84,7 +104,13 @@ def infer_rtsp_sub_path(path: str, brand: str = "") -> str:
 
 def ezviz_fallback_path(path: str) -> str:
     """Return legacy EZVIZ ``/h264/ch{N}/main/av_stream`` path for ISAPI ``/Streaming/Channels/{N}01``."""
-    m = _ISAPI_CH_NUM_RE.match(str(path or "").strip())
+    p = str(path or "").strip()
+    if not p:
+        return ""
+    core = _native_core()
+    if core is not None:
+        return str(core.ezviz_fallback_path(p) or "")
+    m = _ISAPI_CH_NUM_RE.match(p)
     return f"/h264/ch{m.group(1)}/main/av_stream" if m else ""
 
 
@@ -95,6 +121,9 @@ def slug_source_id(raw: str) -> str:
 
 def find_g2h_patch_offsets(data: bytes) -> dict[str, Any]:
     """Locate and verify task-table and ``irled_proc`` patch offsets inside a G2H ``camera`` ELF."""
+    core = _native_core()
+    if core is not None:
+        return dict(core.g2h_find_patch_offsets(bytes(data)))
     if len(data) < 4096 or data[:4] != b"\x7fELF" or data[4] != 1:
         raise ValueError("not a valid 32-bit ARM ELF G2H camera binary")
 
@@ -165,6 +194,18 @@ def find_g2h_patch_offsets(data: bytes) -> dict[str, Any]:
 
 def patch_g2h_camera_binary(data: bytes) -> tuple[bytes, dict[str, Any]]:
     """Patch G2H ``camera`` ELF in memory to enable ``rtsp_task`` alongside HomeKit with no IR blink."""
+    core = _native_core()
+    if core is not None:
+        res = core.g2h_patch_camera_binary(bytes(data))
+        meta = {
+            "md5": res["original_md5"],
+            "patched_md5": res["patched_md5"],
+            "task_offset": int(res["task_offset"]),
+            "irled_offset": int(res["irled_offset"]),
+            "task_patched": bool(res["task_already_patched"]),
+            "irled_patched": bool(res["irled_already_patched"]),
+        }
+        return bytes(res["patched_binary"]), meta
     meta = find_g2h_patch_offsets(data)
     buf = bytearray(data)
     task_off = int(meta["task_offset"])
@@ -317,6 +358,19 @@ def _build_digest_auth_header(
     username: str,
     password: str,
 ) -> str:
+    core = _native_core()
+    if core is not None:
+        hdr = core.rtsp_build_auth_header(
+            method,
+            uri,
+            username,
+            password,
+            challenge,
+            "00000001",
+            "unihome01",
+        )
+        if hdr:
+            return str(hdr)
     params = {
         k.lower(): (v1 if v1 is not None and v1 != "" else (v2 or ""))
         for k, v1, v2 in _DIGEST_KV_RE.findall(challenge)
@@ -374,16 +428,50 @@ async def async_probe_rtsp(
         clean_path = f"{clean_path}?{parts.query}"
     req_url = f"rtsp://{host}:{port}{clean_path}"
     has_creds = parts.username is not None or parts.password is not None
-    user = parts.username or ""
-    pw = parts.password or ""
+    user = unquote(parts.username) if parts.username is not None else ""
+    pw = unquote(parts.password) if parts.password is not None else ""
 
     def _fmt_req(cseq: int, auth_header: str = "") -> bytes:
+        core = _native_core()
+        if core is not None:
+            extra: list[tuple[str, str]] = []
+            if method == "DESCRIBE":
+                extra.append(("Accept", "application/sdp"))
+            if auth_header:
+                extra.append(("Authorization", auth_header))
+            return str(core.rtsp_build_request(method, req_url, cseq, extra)).encode()
         hdrs = [f"{method} {req_url} RTSP/1.0", f"CSeq: {cseq}", "User-Agent: UniHome/1.0"]
         if method == "DESCRIBE":
             hdrs.append("Accept: application/sdp")
         if auth_header:
             hdrs.append(f"Authorization: {auth_header}")
         return ("\r\n".join(hdrs) + "\r\n\r\n").encode()
+
+    def _parse_rtsp_reply(raw_text: str) -> tuple[int, str, list[tuple[str, str]], str]:
+        lines = raw_text.splitlines()
+        first_line = lines[0] if lines else ""
+        m = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first_line)
+        reason = m.group(2).strip() if m else ""
+        core = _native_core()
+        if core is not None:
+            parsed = core.rtsp_parse_response(raw_text.encode("utf-8", errors="ignore"))
+            status_code = int(parsed.get("status_code") or 0)
+            headers = [(str(k), str(v)) for k, v in (parsed.get("headers") or ())]
+            body = str(parsed.get("body") or "")
+            return status_code, reason, headers, body
+        if not m:
+            return 0, "", [], ""
+        head_body = re.split(r"\r?\n\r?\n", raw_text, maxsplit=1)
+        head_text = head_body[0]
+        body = head_body[1] if len(head_body) == 2 else ""
+        headers = []
+        for ln in head_text.splitlines()[1:]:
+            if not ln.strip():
+                break
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers.append((k.strip(), v.strip()))
+        return int(m.group(1)), reason, headers, body
 
     t_start = asyncio.get_running_loop().time()
     use_single_socket = _send_rtsp_once is _ORIG_SEND_RTSP_ONCE
@@ -402,16 +490,13 @@ async def async_probe_rtsp(
         except (OSError, TimeoutError) as err:
             return {"ok": False, "reachable": False, "status": 0, "error": str(err) or type(err).__name__}
 
-        lines = text.splitlines()
-        first_line = lines[0] if lines else ""
-        m = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first_line)
-        if not m:
+        status, reason, headers, body = _parse_rtsp_reply(text)
+        if status <= 0:
+            first_line = text.splitlines()[0] if text else ""
             return {"ok": False, "reachable": bool(text), "status": 0, "error": first_line or "invalid_rtsp_reply"}
-        status = int(m.group(1))
-        reason = m.group(2).strip()
 
         if status == 401 and has_creds and (user or pw):
-            www_headers = [ln.split(":", 1)[1].strip() for ln in lines[1:] if ln.lower().startswith("www-authenticate:")]
+            www_headers = [v for k, v in headers if k.lower() == "www-authenticate"]
             digest_ch = next((h for h in www_headers if h.lower().startswith("digest ")), "")
             basic_ch = next((h for h in www_headers if h.lower().startswith("basic")), "")
             auth_hdr = ""
@@ -441,19 +526,20 @@ async def async_probe_rtsp(
                     with contextlib.suppress(OSError, TimeoutError):
                         text2 = await _send_rtsp_once(host, port, req2, rem_timeout)
                 if text2:
-                    lines2 = text2.splitlines()
-                    first2 = lines2[0] if lines2 else ""
-                    m2 = re.match(r"RTSP/\d\.\d\s+(\d{3})\s*(.*)", first2)
-                    if m2:
+                    st2, rsn2, hdrs2, body2 = _parse_rtsp_reply(text2)
+                    if st2 > 0:
                         text = text2
-                        status = int(m2.group(1))
-                        reason = m2.group(2).strip()
+                        status = st2
+                        reason = rsn2
+                        headers = hdrs2
+                        body = body2
 
-        server_hdr = next(
-            (ln.split(":", 1)[1].strip() for ln in text.splitlines()[1:] if ln.lower().startswith("server:")),
-            "",
-        )
-        codecs = sorted(set(re.findall(r"a=rtpmap:\d+\s+([A-Za-z0-9_-]+)/", text)))
+        server_hdr = next((v for k, v in headers if k.lower() == "server"), "")
+        core = _native_core()
+        if core is not None:
+            codecs = list(core.rtsp_extract_sdp_codecs(body or text))
+        else:
+            codecs = sorted(set(re.findall(r"a=rtpmap:\d+\s+([A-Za-z0-9_-]+)/", body or text)))
         return {
             "ok": status == 200,
             "reachable": True,
@@ -488,12 +574,19 @@ def build_g2h_busybox_patch_cmd(
     expected_md5: str = "",
 ) -> str:
     """Build a ``dd``-free BusyBox RAM patch command for ``/tmp/out/camera`` verified by size/MD5."""
+    if int(task_off) < 0 or int(irled_off) < 0:
+        raise ValueError("invalid or overlapping G2H binary patch offsets")
+    core = _native_core()
+    if core is not None:
+        return str(core.g2h_build_busybox_patch_cmd(int(task_off), int(irled_off), expected_md5 or None))
     patches = sorted(((int(irled_off), b"\x00\x20\x70\x47"), (int(task_off), b"rtsp_task")), key=lambda x: x[0])
     (o1, b1), (o2, b2) = patches
     if o1 < 0 or o1 + len(b1) > o2:
         raise ValueError("invalid or overlapping G2H binary patch offsets")
     p1 = _octal_printf_payload(b1)
     p2 = _octal_printf_payload(b2)
+    if expected_md5 and not _MD5_HEX_RE.fullmatch(expected_md5):
+        raise ValueError("expected_md5 must be strictly 32 ASCII hex characters")
     md5_chk = f"[ \"$(md5sum /tmp/out/camera.uh | awk '{{print $1}}')\" = \"{expected_md5}\" ] && " if expected_md5 else ""
     return (
         "rm -f /tmp/out/camera.uh && "
@@ -512,7 +605,12 @@ def build_g2h_busybox_patch_cmd(
 
 
 def _analyze_g2h_gz_b64(b64_gz: str) -> tuple[int, int, str]:
-    raw_bin = gzip.decompress(base64.b64decode(b64_gz))
+    gz_raw = base64.b64decode(b64_gz)
+    core = _native_core()
+    if core is not None:
+        res = core.g2h_patch_camera_gz(gz_raw)
+        return int(res["task_offset"]), int(res["irled_offset"]), str(res["patched_md5"])
+    raw_bin = gzip.decompress(gz_raw)
     meta = find_g2h_patch_offsets(raw_bin)
     task_off = int(meta["task_offset"])
     irled_off = int(meta["irled_offset"])
@@ -821,9 +919,9 @@ def _extract_host(val: Any) -> str:
 
 
 def _mac_from_dev(dev: Any) -> str:
-    for c_kind, c_val in getattr(dev, "connections", ()) or ():
-        if str(c_kind) == "mac" and c_val:
-            return _norm_mac_colon(str(c_val))
+    for c_kind, c_val in iter_pairs(getattr(dev, "connections", ())):
+        if c_kind == "mac" and c_val:
+            return _norm_mac_colon(c_val)
     return ""
 
 
@@ -1102,7 +1200,7 @@ async def async_scan_lan_video_candidates(
             cur["sub_path"] = "/720p"
             cur["brand"] = "Aqara"
             cur["model"] = (
-                "lumi.camera.agl001"
+                G2H_PRO_DEFAULT_MODEL
                 if md_low in ("", "znsxj15lm")
                 else md_raw
             )
@@ -1114,7 +1212,7 @@ async def async_scan_lan_video_candidates(
                 cur["path"] = "/14"
                 cur["sub_path"] = "/15"
                 cur["brand"] = "Aqara"
-                cur["model"] = "lumi.camera.gwagl02" if md_low in ("", "znsxj12lm") else md_raw
+                cur["model"] = G2H_DEFAULT_MODEL if md_low in ("", "znsxj12lm") else md_raw
                 cur["raw_name"] = inst
                 cur["telnet_user"] = "root"
                 cur["auto_ram_rtsp"] = False
@@ -1281,13 +1379,16 @@ def discover_local_video_candidates(
     gw_room_hints: dict[str, tuple[str, str]] = {}
     if hass is not None:
         with contextlib.suppress(Exception):
-            from homeassistant.helpers import area_registry as ar, device_registry as dr
+            from homeassistant.helpers import area_registry as ar
 
             areg = ar.async_get(hass)
             for aid, aobj in (getattr(areg, "areas", None) or {}).items():
                 aname = str(getattr(aobj, "name", "") or "").strip()
                 if aname:
                     area_names[str(aid)] = aname
+        with contextlib.suppress(Exception):
+            from homeassistant.helpers import device_registry as dr
+
             dreg = dr.async_get(hass)
             for dev in iter_device_entries(dreg):
                 eids = getattr(dev, "config_entries", ()) or ()
@@ -1300,10 +1401,12 @@ def discover_local_video_candidates(
                         gw_room_hints.setdefault(str(eid), (dev_custom, dev_area))
 
     if hass is not None and getattr(hass, "config_entries", None) is not None:
+        entries: list[Any] = []
         with contextlib.suppress(Exception):
             entries = list(hass.config_entries.async_entries())
-            ez_creds: dict[str, tuple[str, str, str]] = {}
-            for entry in entries:
+        ez_creds: dict[str, tuple[str, str, str]] = {}
+        for entry in entries:
+            with contextlib.suppress(Exception):
                 if (
                     str(getattr(entry, "domain", "") or "").lower() == "ezviz"
                     and str((getattr(entry, "data", None) or {}).get("type") or "") == "CAMERA_ACCOUNT"
@@ -1320,13 +1423,15 @@ def discover_local_video_candidates(
                             cpath,
                         )
 
-            dev_by_ident: dict[tuple[str, str], Any] = {}
-            for d_list in dev_by_entry.values():
-                for dev in d_list:
-                    for i_dom, i_val in getattr(dev, "identifiers", ()) or ():
-                        dev_by_ident[(str(i_dom).lower(), str(i_val))] = dev
+        dev_by_ident: dict[tuple[str, str], Any] = {}
+        for d_list in dev_by_entry.values():
+            for dev in d_list:
+                for i_dom, i_val in iter_pairs(getattr(dev, "identifiers", ())):
+                    if i_dom and i_val:
+                        dev_by_ident[(i_dom.lower(), i_val)] = dev
 
-            for entry in entries:
+        for entry in entries:
+            with contextlib.suppress(Exception):
                 if getattr(entry, "source", None) == "ignore":
                     continue
                 dom = str(getattr(entry, "domain", "") or "").lower()
@@ -1345,38 +1450,39 @@ def discover_local_video_candidates(
                     coord_data = getattr(getattr(entry, "runtime_data", None), "data", None)
                     if isinstance(coord_data, Mapping):
                         for serial, cam in coord_data.items():
-                            if not isinstance(cam, Mapping):
-                                continue
-                            local_ip = _norm_host(str(cam.get("local_ip") or ""))
-                            if not local_ip:
-                                continue
-                            s_key = str(serial).strip()
-                            u, pw, cpath = ez_creds.get(s_key, ("admin", "", ""))
-                            dev = dev_by_ident.get(("ezviz", s_key))
-                            d_mac = _norm_mac_colon(str(cam.get("mac_address") or "")) or (_mac_from_dev(dev) if dev else "")
-                            d_room = area_names.get(str(getattr(dev, "area_id", "") or ""), "") if dev else ""
-                            d_name = str((getattr(dev, "name_by_user", None) if dev else None) or cam.get("name") or s_key).strip()
-                            d_model = str((getattr(dev, "model", None) if dev else None) or cam.get("device_sub_category") or "")
-                            r_port = int(cam.get("local_rtsp_port") or 554)
-                            r_path = cpath or "/Streaming/Channels/101"
-                            sid = f"ezviz_{slug_source_id(d_mac or s_key or local_ip)}"
-                            _upsert(sid, {
-                                "id": sid,
-                                "kind": "rtsp",
-                                "name": d_name or local_ip,
-                                "brand": "EZVIZ",
-                                "model": d_model,
-                                "host": local_ip,
-                                "port": r_port,
-                                "path": r_path,
-                                "sub_path": infer_rtsp_sub_path(r_path, "EZVIZ"),
-                                "username": u,
-                                "password": pw,
-                                "mac": d_mac,
-                                "room": d_room,
-                                "ha_entry_id": eid,
-                                "ha_disabled": is_disabled,
-                            })
+                            with contextlib.suppress(Exception):
+                                if not isinstance(cam, Mapping):
+                                    continue
+                                local_ip = _norm_host(str(cam.get("local_ip") or ""))
+                                if not local_ip:
+                                    continue
+                                s_key = str(serial).strip()
+                                u, pw, cpath = ez_creds.get(s_key, ("admin", "", ""))
+                                dev = dev_by_ident.get(("ezviz", s_key))
+                                d_mac = _norm_mac_colon(str(cam.get("mac_address") or "")) or (_mac_from_dev(dev) if dev else "")
+                                d_room = area_names.get(str(getattr(dev, "area_id", "") or ""), "") if dev else ""
+                                d_name = str((getattr(dev, "name_by_user", None) if dev else None) or cam.get("name") or s_key).strip()
+                                d_model = str((getattr(dev, "model", None) if dev else None) or cam.get("device_sub_category") or "")
+                                r_port = _safe_port(cam.get("local_rtsp_port"), 554)
+                                r_path = cpath or "/Streaming/Channels/101"
+                                sid = f"ezviz_{slug_source_id(d_mac or s_key or local_ip)}"
+                                _upsert(sid, {
+                                    "id": sid,
+                                    "kind": "rtsp",
+                                    "name": d_name or local_ip,
+                                    "brand": "EZVIZ",
+                                    "model": d_model,
+                                    "host": local_ip,
+                                    "port": r_port,
+                                    "path": r_path,
+                                    "sub_path": infer_rtsp_sub_path(r_path, "EZVIZ"),
+                                    "username": u,
+                                    "password": pw,
+                                    "mac": d_mac,
+                                    "room": d_room,
+                                    "ha_entry_id": eid,
+                                    "ha_disabled": is_disabled,
+                                })
                         continue
                     if not (edata.get("ip_address") or edata.get("host")):
                         continue
@@ -1454,7 +1560,7 @@ def discover_local_video_candidates(
                             "kind": "g2h_ram",
                             "name": user_name or clean_camera_name(title, kind="g2h_ram", mac=mac, model=model),
                             "brand": "Aqara",
-                            "model": model or "lumi.camera.gwagl02",
+                            "model": model or G2H_DEFAULT_MODEL,
                             "host": host,
                             "port": 554,
                             "path": "/14",
@@ -1471,7 +1577,7 @@ def discover_local_video_candidates(
                             "kind": "aqara_rtsp",
                             "name": user_name or clean_camera_name(title, kind="aqara_rtsp", mac=mac, model=model),
                             "brand": "Aqara",
-                            "model": model or "lumi.camera.agl001",
+                            "model": model or G2H_PRO_DEFAULT_MODEL,
                             "host": host,
                             "port": 8554,
                             "path": "/1080p",
@@ -1485,16 +1591,28 @@ def discover_local_video_candidates(
                 if not host:
                     continue
                 raw_src = str(edata.get("stream_source") or "")
-                parsed = urlsplit(raw_src) if "://" in raw_src else None
-                port = int(getattr(parsed, "port", None) or edata.get("port") or 554)
+                parsed = None
+                parsed_port: int | None = None
+                if "://" in raw_src:
+                    with contextlib.suppress(ValueError):
+                        parsed = urlsplit(raw_src)
+                        parsed_port = parsed.port
+                port = _safe_port(parsed_port if parsed_port is not None else edata.get("port"), 554)
                 default_p = (
                     "/Streaming/Channels/101"
                     if dom in ("ezviz", "hikvision", "hikvisioncam")
                     else ("/cam/realmonitor?channel=1&subtype=0" if dom in ("dahua", "amcrest") else "/stream1")
                 )
-                path = getattr(parsed, "path", "") or default_p
-                if not path.startswith("/"):
-                    path = f"/{path}"
+                raw_path = getattr(parsed, "path", "") or ""
+                raw_query = getattr(parsed, "query", "") or ""
+                if raw_path:
+                    path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+                    if raw_query:
+                        path = f"{path}?{raw_query}"
+                elif raw_query:
+                    path = f"/?{raw_query}"
+                else:
+                    path = default_p
                 sid = f"{dom}_{slug_source_id(mac or host or eid)}"
                 model_low = model.lower()
                 if "tplink" in model_low or "tl-" in model_low or dom == "tapo_control":
@@ -1508,6 +1626,8 @@ def discover_local_video_candidates(
                 else:
                     brand = dom.upper()
                 friendly = user_name or str(edata.get("name") or "").strip() or clean_camera_name(title, mac=mac, model=model)
+                url_user = unquote(parsed.username) if (parsed is not None and parsed.username is not None) else ""
+                url_pw = unquote(parsed.password) if (parsed is not None and parsed.password is not None) else ""
                 _upsert(sid, {
                     "id": sid,
                     "kind": "rtsp",
@@ -1518,8 +1638,8 @@ def discover_local_video_candidates(
                     "port": port,
                     "path": path,
                     "sub_path": infer_rtsp_sub_path(path, brand),
-                    "username": str(edata.get("username") or ("admin" if brand in ("EZVIZ", "Hikvision", "Dahua") else "")),
-                    "password": str(edata.get("password") or ""),
+                    "username": str(edata.get("username") or url_user or ("admin" if brand in ("EZVIZ", "Hikvision", "Dahua") else "")),
+                    "password": str(edata.get("password") or url_pw or ""),
                     "mac": mac,
                     "room": room,
                     "ha_entry_id": eid,
@@ -1541,7 +1661,7 @@ def discover_local_video_candidates(
             "kind": "g2h_ram",
             "name": clean_camera_name(str(row.get("name") or ""), kind="g2h_ram", mac=mac, model=model),
             "brand": "Aqara",
-            "model": model or "lumi.camera.gwagl02",
+            "model": model or G2H_DEFAULT_MODEL,
             "host": host,
             "port": 554,
             "path": "/14",
@@ -1569,7 +1689,7 @@ def discover_local_video_candidates(
                 "kind": "g2h_ram",
                 "name": clean_camera_name(name, kind="g2h_ram", mac=mac, model=model),
                 "brand": "Aqara",
-                "model": model or "lumi.camera.gwagl02",
+                "model": model or G2H_DEFAULT_MODEL,
                 "host": host,
                 "port": 554,
                 "path": "/14",
@@ -1583,7 +1703,7 @@ def discover_local_video_candidates(
                 "kind": "aqara_rtsp",
                 "name": clean_camera_name(name, kind="aqara_rtsp", mac=mac, model=model),
                 "brand": "Aqara",
-                "model": model or "lumi.camera.agl001",
+                "model": model or G2H_PRO_DEFAULT_MODEL,
                 "host": host,
                 "port": 8554,
                 "path": "/1080p",

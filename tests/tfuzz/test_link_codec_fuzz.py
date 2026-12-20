@@ -52,10 +52,15 @@ def test_int_out_of_range(n):
         C.encode_value(n)
 
 
-@given(st.integers(0, 1 << 64))
+@given(st.integers(0, (1 << 64) - 1))
 def test_uvarint_round_trip(n):
     enc = C.enc_uvarint(n)
     assert C.dec_uvarint(enc, 0) == (n, len(enc))
+
+
+def test_uvarint_rejects_over_u64():
+    with pytest.raises(C.CodecError):
+        C.dec_uvarint(C.enc_uvarint(1 << 64), 0)
 
 
 @given(st.binary(max_size=200))

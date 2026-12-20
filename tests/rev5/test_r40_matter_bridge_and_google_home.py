@@ -270,10 +270,28 @@ def test_mapper_all_domains_variants_filters_companion_merging_and_exporters() -
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "sensor.h", "device_class": "humidity"})).device_type_name == "HumiditySensor"  # type: ignore[union-attr]
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "sensor.p", "device_class": "power"})).device_type_name == "ElectricalSensor"  # type: ignore[union-attr]
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "sensor.pm", "device_class": "pm25"})).device_type_name == "AirQualitySensor"  # type: ignore[union-attr]
+    bat_spec = map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "sensor.bat", "device_class": "battery"}))
+    assert bat_spec is not None and bat_spec.device_type == 0x0011 and bat_spec.device_type_name == "PowerSource"
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "binary_sensor.m", "device_class": "motion"})).device_type_name == "OccupancySensor"  # type: ignore[union-attr]
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "binary_sensor.l", "device_class": "moisture"})).device_type_name == "WaterLeakDetector"  # type: ignore[union-attr]
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "binary_sensor.s", "device_class": "smoke"})).device_type_name == "SmokeCOAlarm"  # type: ignore[union-attr]
+    assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "binary_sensor.r", "device_class": "rain"})).device_type_name == "RainSensor"  # type: ignore[union-attr]
+    assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "binary_sensor.c", "device_class": "cold"})).device_type_name == "WaterFreezeDetector"  # type: ignore[union-attr]
+    assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "binary_sensor.chg", "device_class": "battery_charging"})) is None
+    wall_sw = map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "switch.wall", "device_class": "switch"}))
+    assert wall_sw is not None and wall_sw.device_type == 0x010F and wall_sw.device_type_name == "MountedOnOffControl"
+    pur_fan = map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "fan.air_purifier_1", "name": "空气净化器"}))
+    assert pur_fan is not None and pur_fan.device_type == 0x002D and pur_fan.device_type_name == "AirPurifier"
+    pump_sw = map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "switch.re_shui_xun_huan_beng", "name": "热水循环泵"}))
+    assert pump_sw is not None and pump_sw.device_type == 0x0303 and pump_sw.device_type_name == "Pump"
+    valve_sw = map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "switch.yard_sprinkler", "name": "庭院喷淋阀"}))
+    assert valve_sw is not None and valve_sw.device_type == 0x0042 and valve_sw.device_type_name == "WaterValve"
+    db_evt = map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "event.front_doorbell", "device_class": "doorbell"}))
+    assert db_evt is not None and db_evt.device_type == 0x0148 and db_evt.device_type_name == "Doorbell"
+    db_bs = map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "binary_sensor.front_doorbell", "device_class": "doorbell"}))
+    assert db_bs is not None and db_bs.device_type == 0x0148 and db_bs.device_type_name == "Doorbell"
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "media_player.tv", "device_class": "tv"})).device_type_name == "BasicVideoPlayer"  # type: ignore[union-attr]
+    assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "media_player.proj", "device_class": "projector"})).device_type_name == "BasicVideoPlayer"  # type: ignore[union-attr]
     assert map_entity_to_matter(EntitySnapshot.from_mapping({"entity_id": "automation.a"})) is None
 
     # Companion sensor merging & BridgeFilter modes.

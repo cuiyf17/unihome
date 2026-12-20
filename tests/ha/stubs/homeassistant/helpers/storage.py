@@ -4,7 +4,17 @@ from typing import Any
 
 
 class Store:
-    def __init__(self, hass: Any, version: int, key: str, private: bool = False) -> None:
+    def __init__(
+        self,
+        hass: Any,
+        version: int,
+        key: str,
+        private: bool = False,
+        *,
+        encoder: Any = None,
+        atomic_writes: bool = False,
+        **_kw: Any,
+    ) -> None:
         self._mem = hass.data.setdefault("_stores", {})
         self.key = key
 

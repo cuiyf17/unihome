@@ -555,6 +555,27 @@ def test_all_appliance_category_urns_and_digital_model_detection() -> None:
     assert dish_prof.category == "dishwasher"
     assert any(a.key == "running_mode_sel" and a.platform == "select" for a in dish_prof.attrs)
 
+    dish_ordered = profile_from_digital_model(
+        "EYBW15266K",
+        "洗碗机",
+        [
+            {"name": "machMode", "desc": "工作状态", "readable": True, "writable": False, "valueRange": {"type": "LIST", "dataList": [{"data": "1", "desc": "待机"}, {"data": "2", "desc": "运行"}]}},
+            {"name": "rinseAidStatus", "desc": "缺漂洗剂", "readable": True, "writable": False, "valueRange": {"type": "LIST", "dataList": [{"data": "true"}, {"data": "false"}]}},
+            {"name": "lockStatus", "desc": "童锁", "readable": True, "writable": True, "valueRange": {"type": "LIST", "dataList": [{"data": "true"}, {"data": "false"}]}},
+            {"name": "stopCurrentAlarm", "desc": "洗碗机停止报警", "readable": False, "writable": True, "valueRange": {"type": "LIST", "dataList": [{"data": "true"}]}},
+            {"name": "onOffStatus", "desc": "电源开关", "readable": True, "writable": True, "valueRange": {"type": "LIST", "dataList": [{"data": "true"}, {"data": "false"}]}},
+        ],
+    )
+    dish_ents = build_entities(
+        parse_spec(profile_spec_doc(dish_ordered)), dish_ordered.model, hide_non_standard=True
+    )
+    prim_ents = [e for e in dish_ents if e.primary]
+    assert len(prim_ents) == 1
+    assert prim_ents[0].platform is Platform.SWITCH
+    assert prim_ents[0].key == "switch_2_4"
+    assert "电源开关" in prim_ents[0].name
+    assert any(e.platform is Platform.BUTTON and "洗碗机停止报警" in e.name for e in dish_ents)
+
     # 6. Refrigerator -> multi-zone setpoints + mode switches.
     fridge_raw = [
         {"name": "refrigeratorTemperature", "desc": "冷藏室温度", "readable": True, "writable": True, "valueRange": {"type": "STEP", "dataStep": {"minValue": 2, "maxValue": 9, "step": 1, "dataType": "int"}}},

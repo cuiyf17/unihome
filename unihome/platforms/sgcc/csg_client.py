@@ -489,3 +489,66 @@ class CSGApi:
                     continue
                 rows.append({"day": d_str, "dayElePq": item.get("power")})
         return rows
+
+    def current_month_charge_detail(self, acct: dict[str, Any], year: int, month: int) -> dict[str, Any] | None:
+        """Fetch current-month daily charges and live ladder tariff via ``charge/queryDayElectricChargeByMPoint``."""
+        area_code, binding_id, mp_id = _csg_meta(acct)
+        ym = f"{int(year)}{int(month):02d}"
+        _, data = self._post(
+            "charge/queryDayElectricChargeByMPoint",
+            {
+                "areaCode": area_code,
+                "eleCustId": binding_id,
+                "yearMonth": ym,
+                "meteringPointId": mp_id,
+            },
+            with_auth=True,
+        )
+        self._raise_for_status("charge/queryDayElectricChargeByMPoint", data)
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            return None
+
+        def _f(v: Any) -> float | None:
+            if v in (None, "") or isinstance(v, bool):
+                return None
+            try:
+                val = float(v)
+            except (TypeError, ValueError):
+                return None
+            return val if val >= 0 else None
+
+        daily_charges: dict[str, float] = {}
+        daily_powers: dict[str, float] = {}
+        for item in payload.get("result") or ():
+            if not isinstance(item, dict):
+                continue
+            d_str = str(item.get("date") or "").strip()[:10]
+            if not d_str:
+                continue
+            chg = _f(item.get("charge"))
+            if chg is not None:
+                daily_charges[d_str] = round(chg, 4)
+            pwr = _f(item.get("power"))
+            if pwr is not None:
+                daily_powers[d_str] = pwr
+
+        raw_tier = payload.get("ladderEle")
+        tier: int | None = None
+        if not isinstance(raw_tier, bool) and raw_tier not in (None, ""):
+            try:
+                t_int = int(raw_tier)
+                if t_int in (1, 2, 3):
+                    tier = t_int
+            except (TypeError, ValueError):
+                pass
+        return {
+            "month": f"{int(year):04d}-{int(month):02d}",
+            "daily_charges": daily_charges,
+            "daily_powers": daily_powers,
+            "total_cost": _f(payload.get("totalElectricity")),
+            "total_usage": _f(payload.get("totalPower")),
+            "tier": tier,
+            "remaining_kwh": _f(payload.get("ladderEleSurplus")),
+            "tariff": _f(payload.get("ladderEleTariff")),
+        }

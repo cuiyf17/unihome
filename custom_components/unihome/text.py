@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from homeassistant.components.text import TextEntity
 
-from ._platform_helpers import make_platform_setup, role_str_prop
+from ._platform_helpers import make_platform_setup
 from .entity import UniHomeEntity
 
 MAX_LEN = 255
@@ -11,7 +11,14 @@ MAX_LEN = 255
 
 class UniHomeText(UniHomeEntity, TextEntity):
     __slots__ = ()
-    native_value = role_str_prop()
+
+    @property
+    def native_value(self) -> str | None:
+        v = self.pv()
+        if v is None:
+            return None
+        s = str(v)
+        return s[:MAX_LEN] if len(s) > MAX_LEN else s
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)

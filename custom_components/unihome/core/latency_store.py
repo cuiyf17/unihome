@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+import weakref
 from collections.abc import Mapping
 from typing import Any
 
@@ -14,7 +15,35 @@ _LOG = logging.getLogger(__name__)
 STORE_VERSION = 1
 STORE_KEY = f"{DOMAIN}.latency_seeds"
 _CACHE_KEY = f"{DOMAIN}._latency_store_cache"
+_LAST_SAVE_KEY = f"{DOMAIN}._latency_last_save"
 DEFAULT_SEED_TTL_S = 7 * 86400.0
+_LAST_SAVE_FALLBACK: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+
+
+def _get_last_save_mono(hass: Any) -> float | None:
+    if hass is None:
+        return None
+    data = getattr(hass, "data", None)
+    if isinstance(data, dict):
+        val = data.get(_LAST_SAVE_KEY)
+        return float(val) if isinstance(val, (int, float)) else None
+    try:
+        return _LAST_SAVE_FALLBACK.get(hass)
+    except TypeError:
+        return None
+
+
+def _set_last_save_mono(hass: Any, ts: float) -> None:
+    if hass is None:
+        return
+    data = getattr(hass, "data", None)
+    if isinstance(data, dict):
+        data[_LAST_SAVE_KEY] = ts
+        return
+    try:
+        _LAST_SAVE_FALLBACK[hass] = ts
+    except TypeError:
+        pass
 
 
 def _valid_ms(ms_val: Any) -> float | None:
@@ -320,8 +349,13 @@ async def async_save_seeds(
     *,
     include_op_seeds: bool = False,
     saved_at: float | None = None,
+    min_interval_s: float = 0.0,
 ) -> int:
     """Export measured router p50 latencies and persist non-empty seeds to HA storage."""
+    if min_interval_s > 0.0 and hass is not None:
+        last_ts = _get_last_save_mono(hass)
+        if last_ts is not None and (time.monotonic() - last_ts) < float(min_interval_s):
+            return 0
     export_fn = getattr(router, "export_latency_seeds", None)
     if not callable(export_fn):
         return 0
@@ -369,6 +403,8 @@ async def async_save_seeds(
     except Exception as err:
         _LOG.debug("latency seed save failed: %s", type(err).__name__)
         return 0
+    if hass is not None:
+        _set_last_save_mono(hass, time.monotonic())
     if cache is not None:
         cache[1] = {str(d): dict(p) for d, p in seeds_dict.items() if isinstance(p, Mapping)}
         cache[2] = (

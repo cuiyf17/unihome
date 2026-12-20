@@ -337,6 +337,8 @@ def _infer_bridged_category(name: str, model: str, ents: list[Mapping[str, Any]]
         return "oven"
     if any(k in txt for k in ("fridge", "freezer", "冰箱", "冷柜")):
         return "fridge"
+    if any(k in txt for k in ("bath-heater", "bath_heater", "bhf_light", "浴霸", "yuba")):
+        return "climate"
     active = [
         e for e in ents
         if e.get("entity_category") not in ("config", "diagnostic") and not e.get("disabled")
@@ -520,7 +522,7 @@ def _extract_ha_device_entities(
             "unit": str(attrs.get("unit_of_measurement") or ""),
             "cur_val": st_val,
             "state": st_val,
-            "disabled": False,
+            "disabled": getattr(ent, "disabled_by", None) is not None,
             "supported_features": int(attrs.get("supported_features") or getattr(ent, "supported_features", 0) or 0),
         }
         if source_domain:

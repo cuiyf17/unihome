@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 import contextlib
 from dataclasses import dataclass
@@ -16,9 +15,17 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 from .._util import close_obj as _close_obj
 from ..core.cloud import StoreTokenStore, make_qr_fetcher
+from ._still_cache import StillImageCache
+from unihome.core.device_classify import BATTERY_P2P_MODEL_TOKENS, is_battery_p2p_model
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.api import AuthError, CloudError, TwoFactorRequired
-from unihome.transports.cloud.legacy import LegacyApi, LegacyAuth, _strip
+from unihome.transports.cloud.legacy import (
+    LegacyApi,
+    LegacyAuth,
+    _extract_sts_cookies,
+    _is_allowed_xiaomi_url,
+    _strip,
+)
 from unihome.transports.cloud.regions import CloudEndpoints
 
 _LOG = logging.getLogger(__name__)
@@ -29,6 +36,7 @@ _EVENT_STILL_NEG_TTL_S = 60.0
 _EVENT_STILL_MAX_ENTRIES = 12
 _EVENT_STILL_MAX_BYTES = 4 * 1024 * 1024
 _MAX_AUTH_SESSIONS = 4
+_CONFIRMED_QR_GRACE_S = 60.0
 _VENDOR_NAMES = {
     1: "tutk",
     3: "agora",
@@ -45,6 +53,7 @@ class _QrFlow:
     login_url: str = ""
     state: str = "pending"
     error: str = ""
+    confirmed_at: float | None = None
     task: asyncio.Task[Any] | None = None
 
 
@@ -59,38 +68,46 @@ class _TwoFactorFlow:
 
 def generate_x25519_keypair_hex() -> tuple[str, str]:
     """Generate an ephemeral X25519 keypair and return ``(public_hex, private_hex)``."""
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import (
-        Encoding,
-        NoEncryption,
-        PrivateFormat,
-        PublicFormat,
-    )
+    try:
+        from ..native import get_native_core
 
-    priv = X25519PrivateKey.generate()
-    pub_bytes = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    priv_bytes = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-    return pub_bytes.hex(), priv_bytes.hex()
+        pub_bytes, priv_bytes = get_native_core().xiaomi_x25519_keypair()
+        return bytes(pub_bytes).hex(), bytes(priv_bytes).hex()
+    except Exception:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            NoEncryption,
+            PrivateFormat,
+            PublicFormat,
+        )
 
-
-_BATTERY_P2P_MODEL_TOKENS = (
-    ".cateye.",
-    "doorbell",
-    ".lock.",
-    "bw300",
-    "bw400",
-    "bw500",
-    "cs-cb",
-    "cs-bc",
-    "cs-db",
-    "cs-dp",
-)
+        priv = X25519PrivateKey.generate()
+        pub_bytes = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        priv_bytes = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+        return pub_bytes.hex(), priv_bytes.hex()
 
 
-def is_battery_p2p_model(model: str) -> bool:
-    """True when *model* is a sleeping/battery doorbell, cateye, or smart lock camera."""
-    ml = (model or "").lower()
-    return any(tok in ml for tok in _BATTERY_P2P_MODEL_TOKENS)
+def derive_x25519_shared_secret_hex(private_hex: str, peer_public_hex: str) -> str:
+    """Derive a 32-byte X25519 shared secret hex string via ``unihome_core`` with cryptography fallback."""
+    priv_bytes = bytes.fromhex(private_hex)
+    peer_bytes = bytes.fromhex(peer_public_hex)
+    try:
+        from ..native import get_native_core
+
+        return bytes(get_native_core().xiaomi_x25519_shared_secret(priv_bytes, peer_bytes)).hex()
+    except Exception:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import (
+            X25519PrivateKey,
+            X25519PublicKey,
+        )
+
+        priv = X25519PrivateKey.from_private_bytes(priv_bytes)
+        pub = X25519PublicKey.from_public_bytes(peer_bytes)
+        return priv.exchange(pub).hex()
+
+
+_BATTERY_P2P_MODEL_TOKENS = BATTERY_P2P_MODEL_TOKENS
 
 
 def _is_transient_p2p_wake_error(err: CloudError) -> bool:
@@ -120,27 +137,17 @@ def _unwrap_result(body: Any) -> dict[str, Any]:
 
 
 def decrypt_smartcamera_image(enc_bytes: bytes, ssecurity_b64: str, iv: bytes) -> bytes | None:
-    """Decrypt AES-CBC + PKCS7 Xiaomi smartcamera thumbnail or pass through plain JPEG/PNG."""
+    """Decrypt AES-CBC + PKCS7 Xiaomi smartcamera thumbnail via Rust ``unihome_core``."""
     if not enc_bytes:
         return None
-    if enc_bytes.startswith((b"\xff\xd8", b"\x89PNG")):
-        return bytes(enc_bytes) if len(enc_bytes) <= _EVENT_STILL_MAX_BYTES else None
-    if not ssecurity_b64 or len(iv) != 16:
-        return None
-    with contextlib.suppress(Exception):
-        from cryptography.hazmat.primitives import padding as sym_padding
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from unihome.core.native import get_native_core
 
-        aes_key = base64.b64decode(ssecurity_b64)
-        if len(aes_key) not in (16, 24, 32):
-            return None
-        dec = Cipher(algorithms.AES(aes_key), modes.CBC(iv)).decryptor()
-        padded = dec.update(enc_bytes) + dec.finalize()
-        unpad = sym_padding.PKCS7(128).unpadder()
-        plain = unpad.update(padded) + unpad.finalize()
-        if len(plain) <= _EVENT_STILL_MAX_BYTES and plain.startswith((b"\xff\xd8", b"\x89PNG")):
-            return bytes(plain)
-    return None
+    plain = get_native_core().decrypt_smartcamera_image(
+        bytes(enc_bytes), str(ssecurity_b64 or ""), bytes(iv)
+    )
+    if plain is None or len(plain) > _EVENT_STILL_MAX_BYTES:
+        return None
+    return bytes(plain)
 
 
 def build_xiaomi_p2p_url(
@@ -226,16 +233,30 @@ class XiaomiVideoAuth:
         self._api: LegacyApi | None = None
         self._loaded = False
         self._no_dedicated_token = False
+        self._api_lock: asyncio.Lock | None = None
         self._session_seq = 0
         self._qr_sessions: dict[str, Any] = {}
         self._2fa_sessions: dict[str, _TwoFactorFlow] = {}
-        self._still_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
-        self._still_cache_bytes = 0
-        self._still_inflight: dict[str, asyncio.Task[bytes | None]] = {}
-        self._still_gen: dict[str, int] = {}
+        self._still = StillImageCache(
+            ttl_s=_EVENT_STILL_TTL_S,
+            neg_ttl_s=_EVENT_STILL_NEG_TTL_S,
+            max_entries=_EVENT_STILL_MAX_ENTRIES,
+            max_bytes=_EVENT_STILL_MAX_BYTES,
+        )
+        self._still_cache = self._still.cache
+        self._still_inflight = self._still.inflight
+        self._still_gen = self._still.gen
         self._wake_tasks: set[asyncio.Task[Any]] = set()
         self._wake_retry_interval_s = 1.0
         self._post_wake_settle_s = 0.8
+
+    @property
+    def _still_cache_bytes(self) -> int:
+        return self._still.total_bytes
+
+    @_still_cache_bytes.setter
+    def _still_cache_bytes(self, value: int) -> None:
+        self._still.total_bytes = max(0, int(value))
 
     async def async_preload(self) -> None:
         """Warm dedicated video token store from disk so readiness checks avoid disk I/O later."""
@@ -260,28 +281,35 @@ class XiaomiVideoAuth:
             return self._api
         if self._no_dedicated_token:
             return None
-        store = self._ensure_store()
-        if store is None:
-            return None
-        if not self._loaded:
-            self._loaded = True
-            saved = await store.load()
-            if (
-                not isinstance(saved, Mapping)
-                or saved.get("kind") != LegacyAuth._TOKEN_KIND
-                or not saved.get("ssecurity")
-                or not saved.get("service_token")
-            ):
-                self._no_dedicated_token = True
+        if self._api_lock is None:
+            self._api_lock = asyncio.Lock()
+        async with self._api_lock:
+            if self._api is not None:
+                return self._api
+            if self._no_dedicated_token:
                 return None
-            auth = LegacyAuth(self._endpoints(), store)
-            auth._token = dict(saved)
-            auth._loaded = True
-            self._auth = auth
-            self._api = LegacyApi(auth)
-            return self._api
-        self._no_dedicated_token = True
-        return None
+            store = self._ensure_store()
+            if store is None:
+                return None
+            if not self._loaded:
+                self._loaded = True
+                saved = await store.load()
+                if (
+                    not isinstance(saved, Mapping)
+                    or saved.get("kind") != LegacyAuth._TOKEN_KIND
+                    or not saved.get("ssecurity")
+                    or not saved.get("service_token")
+                ):
+                    self._no_dedicated_token = True
+                    return None
+                auth = LegacyAuth(self._endpoints(), store)
+                auth._token = dict(saved)
+                auth._loaded = True
+                self._auth = auth
+                self._api = LegacyApi(auth)
+                return self._api
+            self._no_dedicated_token = True
+            return None
 
     async def async_get_api(self) -> LegacyApi | None:
         """Return active RC4 ``LegacyApi`` from main runtime account or dedicated video store."""
@@ -329,7 +357,11 @@ class XiaomiVideoAuth:
         now = time.monotonic()
         for lid, entry in list(self._qr_sessions.items()):
             if isinstance(entry, _QrFlow):
-                stale = entry.state in ("expired", "error") or now >= entry.deadline
+                if entry.state == "confirmed":
+                    grace_until = max(entry.deadline, entry.confirmed_at or entry.deadline) + _CONFIRMED_QR_GRACE_S
+                    stale = now >= grace_until
+                else:
+                    stale = entry.state in ("expired", "error") or now >= entry.deadline
                 if only_done and not stale:
                     continue
             else:
@@ -373,6 +405,7 @@ class XiaomiVideoAuth:
             await _close_obj(flow.auth)
         else:
             flow.state = "confirmed"
+            flow.confirmed_at = time.monotonic()
 
     async def async_qr_start(self, region: str = "cn") -> dict[str, Any]:
         """Start an isolated Mi Home QR login with background long-polling for Xiaomi P2P video."""
@@ -450,6 +483,7 @@ class XiaomiVideoAuth:
         self._api = LegacyApi(entry.auth)
         self._loaded = True
         self._no_dedicated_token = False
+        self.clear_still_cache()
         return {"ok": True, "status": "confirmed", **(await self.async_status())}
 
     async def async_password_login(self, username: str, password: str, region: str = "cn") -> dict[str, Any]:
@@ -487,6 +521,7 @@ class XiaomiVideoAuth:
         self._api = LegacyApi(auth)
         self._loaded = True
         self._no_dedicated_token = False
+        self.clear_still_cache()
         return {"ok": True, "status": "confirmed", **(await self.async_status())}
 
     async def _start_2fa(self, auth: LegacyAuth, notification_url: str) -> dict[str, Any]:
@@ -569,93 +604,123 @@ class XiaomiVideoAuth:
         hdr = {"User-Agent": flow.auth.user_agent}
         cookies = {"identity_session": flow.identity_session} if flow.identity_session else {}
         base = flow.auth.endpoints.account_base
-        async with sess.post(
-            f"{base}/identity/auth/verify{vname}?_flag={flow.flag}&ticket={quote(ticket)}&trust=false&_json=true",
-            headers=hdr,
-            cookies=cookies,
-        ) as r:
-            v1 = _strip(await r.text())
-        if int(v1.get("code") or 0) != 0 or not v1.get("location"):
-            return {"ok": False, "status": "error", "error": f"验证码校验失败 ({v1.get('desc') or v1.get('code')})"}
+        adopted_auth = False
+        try:
+            async with sess.post(
+                f"{base}/identity/auth/verify{vname}?_flag={flow.flag}&ticket={quote(ticket)}&trust=false&_json=true",
+                headers=hdr,
+                cookies=cookies,
+            ) as r:
+                v1 = _strip(await r.text())
+            if int(v1.get("code") or 0) != 0 or not v1.get("location"):
+                return {"ok": False, "status": "error", "error": f"验证码校验失败 ({v1.get('desc') or v1.get('code')})"}
 
-        url = str(v1["location"])
-        user_id = c_user_id = pass_token = service_token = ssecurity = ""
-        followed_skip = False
-        for _ in range(8):
-            parsed = urlparse(url)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                break
-            async with sess.get(url, headers=hdr, allow_redirects=False) as r:
-                for ck_name in ("userId", "cUserId", "passToken", "serviceToken"):
-                    ck = r.cookies.get(ck_name)
-                    if ck is None or not ck.value:
+            url = str(v1["location"])
+            api_host = (urlparse(flow.auth.endpoints.legacy_api_base).hostname or "").strip().lower()
+            preferred_hosts = (
+                (api_host, "api.io.mi.com") if api_host and api_host != "api.io.mi.com" else ("api.io.mi.com",)
+            )
+            best_token: tuple[int, int, str] | None = None
+            seq = 0
+            user_id = c_user_id = pass_token = ssecurity = ""
+            followed_skip = False
+            for _ in range(8):
+                parsed = urlparse(url)
+                if not _is_allowed_xiaomi_url(url, flow.auth.endpoints):
+                    self._2fa_sessions.pop(verify_id, None)
+                    await _close_obj(flow.auth)
+                    return {"ok": False, "status": "error", "error": "二次验证跳转地址不受信任"}
+                async with sess.get(url, headers=hdr, allow_redirects=False) as r:
+                    cands, pt, uid_ck, cuid_ck = _extract_sts_cookies(
+                        r, parsed.hostname or "", preferred_hosts
+                    )
+                    if pt:
+                        pass_token = pt
+                    if uid_ck:
+                        user_id = uid_ck
+                    if cuid_ck:
+                        c_user_id = cuid_ck
+                    for tier, val in cands:
+                        seq += 1
+                        cand = (tier, seq, val)
+                        if best_token is None or (cand[0], cand[1]) > (best_token[0], best_token[1]):
+                            best_token = cand
+                    ext = r.headers.get("Extension-Pragma")
+                    if ext and not ssecurity:
+                        with contextlib.suppress(ValueError, TypeError):
+                            ssecurity = str(json.loads(ext).get("ssecurity") or "")
+                    if ssecurity and best_token is not None and best_token[0] >= 3:
+                        break
+                    loc = r.headers.get("Location")
+                    if 300 <= r.status < 400 and loc:
+                        next_url = urljoin(url, loc)
+                        if not _is_allowed_xiaomi_url(next_url, flow.auth.endpoints):
+                            self._2fa_sessions.pop(verify_id, None)
+                            await _close_obj(flow.auth)
+                            return {"ok": False, "status": "error", "error": "二次验证跳转地址不受信任"}
+                        url = next_url
                         continue
-                    if ck_name == "userId":
-                        user_id = ck.value
-                    elif ck_name == "cUserId":
-                        c_user_id = ck.value
-                    elif ck_name == "passToken":
-                        pass_token = ck.value
-                    elif ck_name == "serviceToken":
-                        service_token = ck.value
-                ext = r.headers.get("Extension-Pragma")
-                if ext and not ssecurity:
-                    with contextlib.suppress(ValueError, TypeError):
-                        ssecurity = str(json.loads(ext).get("ssecurity") or "")
-                loc = r.headers.get("Location")
-                if 300 <= r.status < 400 and loc:
-                    url = urljoin(url, loc)
-                    continue
-                if not followed_skip:
-                    skip_vals = parse_qs(parsed.query).get("skipUrl")
-                    if skip_vals and skip_vals[0]:
-                        followed_skip = True
-                        url = urljoin(url, skip_vals[0])
-                        continue
-                break
+                    if not followed_skip:
+                        skip_vals = parse_qs(parsed.query).get("skipUrl")
+                        if skip_vals and skip_vals[0]:
+                            followed_skip = True
+                            next_url = urljoin(url, skip_vals[0])
+                            if not _is_allowed_xiaomi_url(next_url, flow.auth.endpoints):
+                                self._2fa_sessions.pop(verify_id, None)
+                                await _close_obj(flow.auth)
+                                return {"ok": False, "status": "error", "error": "二次验证跳转地址不受信任"}
+                            url = next_url
+                            continue
+                    break
 
-        self._2fa_sessions.pop(verify_id, None)
-        if ssecurity and service_token:
-            tok: dict[str, Any] = {
-                "kind": "legacy",
-                "user_id": user_id,
-                "c_user_id": c_user_id,
-                "ssecurity": ssecurity,
-                "service_token": service_token,
-            }
-            if pass_token:
-                tok["pass_token"] = pass_token
-            flow.auth._token = tok
-            flow.auth._loaded = True
-            await flow.auth.store.save(tok)
-        elif user_id and pass_token:
-            ok = await flow.auth._login_with_pass_token(user_id, pass_token)
-            if not ok:
+            service_token = best_token[2] if best_token is not None else ""
+            self._2fa_sessions.pop(verify_id, None)
+            if ssecurity and service_token:
+                tok: dict[str, Any] = {
+                    "kind": "legacy",
+                    "user_id": user_id,
+                    "c_user_id": c_user_id,
+                    "ssecurity": ssecurity,
+                    "service_token": service_token,
+                }
+                if pass_token:
+                    tok["pass_token"] = pass_token
+                flow.auth._token = tok
+                flow.auth._loaded = True
+                await flow.auth.store.save(tok)
+            elif user_id and pass_token:
+                ok = await flow.auth._login_with_pass_token(user_id, pass_token)
+                if not ok:
+                    await _close_obj(flow.auth)
+                    return {"ok": False, "status": "error", "error": "二次验证通过但换取视频令牌失败"}
+            else:
                 await _close_obj(flow.auth)
-                return {"ok": False, "status": "error", "error": "二次验证通过但换取视频令牌失败"}
-        else:
-            await _close_obj(flow.auth)
-            return {"ok": False, "status": "error", "error": "二次验证未返回完整视频会话凭据"}
+                return {"ok": False, "status": "error", "error": "二次验证未返回完整视频会话凭据"}
 
-        await _close_obj(self._api)
-        await _close_obj(self._auth)
-        self._auth = flow.auth
-        self._api = LegacyApi(flow.auth)
-        self._loaded = True
-        self._no_dedicated_token = False
-        return {"ok": True, "status": "confirmed", **(await self.async_status())}
+            await _close_obj(self._api)
+            await _close_obj(self._auth)
+            self._auth = flow.auth
+            self._api = LegacyApi(flow.auth)
+            adopted_auth = True
+            self._loaded = True
+            self._no_dedicated_token = False
+            self.clear_still_cache()
+            return {"ok": True, "status": "confirmed", **(await self.async_status())}
+        except BaseException:
+            if not adopted_auth:
+                self._2fa_sessions.pop(verify_id, None)
+                await _close_obj(flow.auth)
+            raise
 
     async def _cancel_and_await_background_tasks(self) -> None:
-        pending: list[asyncio.Task[Any]] = []
-        for task in (*self._still_inflight.values(), *self._wake_tasks):
+        pending: list[asyncio.Task[Any]] = list(self._still.drain_tasks())
+        for task in self._wake_tasks:
             if not task.done():
                 task.cancel()
             pending.append(task)
-        self._still_inflight.clear()
         self._wake_tasks.clear()
-        self._still_cache.clear()
-        self._still_cache_bytes = 0
-        self._still_gen.clear()
+        self._still.clear_entries()
+        self._still.gen.clear()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
@@ -687,30 +752,10 @@ class XiaomiVideoAuth:
         self._no_dedicated_token = False
 
     def _prune_still_cache(self, now: float) -> None:
-        for did, (val, ts) in list(self._still_cache.items()):
-            ttl = _EVENT_STILL_TTL_S if val is not None else _EVENT_STILL_NEG_TTL_S
-            if (now - ts) >= ttl:
-                self._still_cache.pop(did, None)
-                if val is not None:
-                    self._still_cache_bytes = max(0, self._still_cache_bytes - len(val))
+        self._still.prune(now)
 
     def _cache_still(self, did: str, data: bytes | None, now: float) -> None:
-        self._prune_still_cache(now)
-        prev = self._still_cache.pop(did, None)
-        if prev is not None and prev[0] is not None:
-            self._still_cache_bytes = max(0, self._still_cache_bytes - len(prev[0]))
-        if data is not None and len(data) > _EVENT_STILL_MAX_BYTES:
-            return
-        data_len = len(data) if data is not None else 0
-        while self._still_cache and (
-            len(self._still_cache) >= _EVENT_STILL_MAX_ENTRIES
-            or (data_len > 0 and self._still_cache_bytes + data_len > _EVENT_STILL_MAX_BYTES)
-        ):
-            _, (evicted, _) = self._still_cache.popitem(last=False)
-            if evicted is not None:
-                self._still_cache_bytes = max(0, self._still_cache_bytes - len(evicted))
-        self._still_cache[did] = (data, now)
-        self._still_cache_bytes += data_len
+        self._still.put(did, data, now)
 
     def _cache_still_if_current(
         self,
@@ -719,23 +764,15 @@ class XiaomiVideoAuth:
         now: float,
         gen: int | None,
     ) -> None:
-        if gen is not None and self._still_gen.get(did, 0) != gen:
+        if not self._still.is_gen_current(did, gen):
             return
-        self._cache_still(did, data, now)
+        self._still.put(did, data, now)
 
     def invalidate_still(self, did: str) -> None:
-        self._still_gen[did] = self._still_gen.get(did, 0) + 1
-        popped = self._still_cache.pop(did, None)
-        if popped is not None and popped[0] is not None:
-            self._still_cache_bytes = max(0, self._still_cache_bytes - len(popped[0]))
-        self._still_inflight.pop(did, None)
+        self._still.invalidate(did, cancel_inflight=False)
 
     def clear_still_cache(self) -> None:
-        for did in set(self._still_gen) | set(self._still_cache) | set(self._still_inflight):
-            self._still_gen[did] = self._still_gen.get(did, 0) + 1
-        self._still_cache.clear()
-        self._still_cache_bytes = 0
-        self._still_inflight.clear()
+        self._still.clear()
 
     async def _post_plain(
         self,
@@ -928,23 +965,16 @@ class XiaomiVideoAuth:
         if force:
             self.invalidate_still(did_s)
         else:
-            now = time.monotonic()
-            self._prune_still_cache(now)
-            cached = self._still_cache.get(did_s)
-            if cached is not None:
-                self._still_cache.move_to_end(did_s)
-                return cached[0]
+            hit, cached_val = self._still.get(did_s, time.monotonic())
+            if hit:
+                return cached_val
         inflight = self._still_inflight.get(did_s)
         if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
-        gen = self._still_gen.get(did_s, 0)
+        gen = self._still.current_gen(did_s)
         task = asyncio.create_task(self._async_fetch_cloud_event_still(did_s, model, gen=gen))
-        self._still_inflight[did_s] = task
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if self._still_inflight.get(did_s) is task:
-                self._still_inflight.pop(did_s, None)
+        self._still.track_task(did_s, task)
+        return await asyncio.shield(task)
 
     async def _async_fetch_cloud_event_still(
         self,
@@ -996,32 +1026,10 @@ class XiaomiVideoAuth:
         file_id = str(ev.get("fileId") or "").strip()
         sto_id = str(ev.get("imgStoreId") or "").strip()
         if file_id and sto_id:
-            try:
-                tok_fn = getattr(getattr(api, "auth", None), "session_token", None)
-                tok = await tok_fn() if callable(tok_fn) else {}
-                ssecurity = str((tok or {}).get("ssecurity") or "")
-                svc_tok = str((tok or {}).get("service_token") or "")
-                iv = os.urandom(16)
-                async with asyncio.timeout(5.0):
-                    enc_raw = await self._post_plain(
-                        "/miot/camera/app/v1/img",
-                        {
-                            "did": str(did),
-                            "fileId": file_id,
-                            "stoId": sto_id,
-                            "segmentIv": base64.b64encode(iv).decode("ascii"),
-                        },
-                        base_url=ep.smartcamera_processor_base,
-                        method="GET",
-                        raw_bytes=True,
-                        extra_params={"yetAnotherServiceToken": svc_tok} if svc_tok else None,
-                    )
-                plain = decrypt_smartcamera_image(enc_raw, ssecurity, iv)
-                if plain is not None:
-                    self._cache_still_if_current(did, plain, now, gen)
-                    return plain
-            except Exception as err:
-                _LOG.debug("smartcamera encrypted image fetch failed (%s)", type(err).__name__)
+            plain = await self._download_encrypted_still(api, ep, did, file_id, sto_id)
+            if plain is not None:
+                self._cache_still_if_current(did, plain, now, gen)
+                return plain
 
         img_url = str(ev.get("imgStoreUrl") or ev.get("picUrl") or "").strip()
         if not img_url or not img_url.startswith("https://"):
@@ -1053,3 +1061,178 @@ class XiaomiVideoAuth:
             _LOG.debug("smartcamera event thumbnail download failed (%s)", type(err).__name__)
         self._cache_still_if_current(did, None, now, gen)
         return None
+
+    async def async_list_cloud_events(
+        self,
+        did: str,
+        model: str,
+        *,
+        begin_ms: int | None = None,
+        end_ms: int | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List recent SmartCamera cloud events without waking battery devices."""
+        did_s = str(did or "").strip()
+        model_s = str(model or "").strip()
+        if not did_s:
+            return []
+        api = await self.async_get_api()
+        if api is None:
+            return []
+        ep = self._endpoints()
+        eff_end = int(end_ms) if end_ms is not None else int(time.time() * 1000) + 60_000
+        eff_begin = max(0, int(begin_ms)) if begin_ms is not None else max(0, eff_end - 86_400_000)
+        eff_limit = max(1, min(int(limit), 50))
+        async with asyncio.timeout(8.0):
+            res = await self._post_plain(
+                "/common/app/get/eventlist",
+                {
+                    "did": did_s,
+                    "model": model_s,
+                    "doorBell": is_battery_p2p_model(model_s),
+                    "eventType": "Default",
+                    "needMerge": True,
+                    "sortType": "DESC",
+                    "region": ep.region.upper(),
+                    "language": "zh_CN",
+                    "beginTime": eff_begin,
+                    "endTime": eff_end,
+                    "limit": eff_limit,
+                },
+                base_url=ep.smartcamera_api_base,
+                method="GET",
+            )
+        raw_events = res.get("thirdPartPlayUnits") or res.get("eventList") or res.get("list") or []
+        if not isinstance(raw_events, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for ev in raw_events:
+            if not isinstance(ev, Mapping):
+                continue
+            file_id = str(ev.get("fileId") or "").strip()
+            if not file_id:
+                continue
+            is_over = True
+            raw_extra = ev.get("extraInfo")
+            if isinstance(raw_extra, str) and raw_extra.strip():
+                with contextlib.suppress(ValueError, TypeError):
+                    extra_obj = json.loads(raw_extra)
+                    if isinstance(extra_obj, Mapping) and "is_over" in extra_obj:
+                        is_over = bool(int(extra_obj["is_over"]))
+            elif isinstance(raw_extra, Mapping) and "is_over" in raw_extra:
+                with contextlib.suppress(ValueError, TypeError):
+                    is_over = bool(int(raw_extra["is_over"]))
+            try:
+                create_ms = int(ev.get("createTime") or 0)
+            except (TypeError, ValueError):
+                create_ms = 0
+            try:
+                dur_s = max(0.0, float(ev.get("duration") or 0.0))
+            except (TypeError, ValueError):
+                dur_s = 0.0
+            try:
+                exp_ms = int(ev.get("expireTime") or 0)
+            except (TypeError, ValueError):
+                exp_ms = 0
+            out.append({
+                "did": did_s,
+                "model": model_s,
+                "file_id": file_id,
+                "img_store_id": str(ev.get("imgStoreId") or "").strip(),
+                "event_type": str(ev.get("eventType") or "").strip() or "Event",
+                "create_time_ms": create_ms,
+                "duration_s": dur_s,
+                "is_alarm": bool(ev.get("isAlarm", True)),
+                "is_over": is_over,
+                "expire_time_ms": exp_ms,
+            })
+        return out
+
+    async def async_fetch_cloud_event_m3u8(
+        self,
+        did: str,
+        model: str,
+        file_id: str,
+        *,
+        is_alarm: bool = True,
+        video_codec: str = "H264",
+    ) -> str | None:
+        """Fetch the SmartCamera HLS ``.m3u8`` playlist text for *file_id*."""
+        did_s = str(did or "").strip()
+        fid_s = str(file_id or "").strip()
+        if not did_s or not fid_s:
+            return None
+        api = await self.async_get_api()
+        if api is None:
+            return None
+        ep = self._endpoints()
+        tok_fn = getattr(getattr(api, "auth", None), "session_token", None)
+        tok = await tok_fn() if callable(tok_fn) else {}
+        svc_tok = str((tok or {}).get("service_token") or "")
+        async with asyncio.timeout(10.0):
+            raw = await self._post_plain(
+                "/common/app/m3u8",
+                {
+                    "did": did_s,
+                    "model": str(model or "").strip(),
+                    "fileId": fid_s,
+                    "isAlarm": bool(is_alarm),
+                    "videoCodec": str(video_codec or "H264"),
+                },
+                base_url=ep.smartcamera_api_base,
+                method="GET",
+                raw_bytes=True,
+                extra_params={"yetAnotherServiceToken": svc_tok} if svc_tok else None,
+            )
+        txt = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else ""
+        return txt if txt.lstrip().startswith("#EXTM3U") else None
+
+    async def _download_encrypted_still(
+        self,
+        api: LegacyApi,
+        ep: CloudEndpoints,
+        did: str,
+        file_id: str,
+        img_store_id: str,
+    ) -> bytes | None:
+        try:
+            tok_fn = getattr(getattr(api, "auth", None), "session_token", None)
+            tok = await tok_fn() if callable(tok_fn) else {}
+            ssecurity = str((tok or {}).get("ssecurity") or "")
+            svc_tok = str((tok or {}).get("service_token") or "")
+            iv = os.urandom(16)
+            async with asyncio.timeout(5.0):
+                enc_raw = await self._post_plain(
+                    "/miot/camera/app/v1/img",
+                    {
+                        "did": str(did),
+                        "fileId": str(file_id),
+                        "stoId": str(img_store_id),
+                        "segmentIv": base64.b64encode(iv).decode("ascii"),
+                    },
+                    base_url=ep.smartcamera_processor_base,
+                    method="GET",
+                    raw_bytes=True,
+                    extra_params={"yetAnotherServiceToken": svc_tok} if svc_tok else None,
+                )
+            return decrypt_smartcamera_image(enc_raw, ssecurity, iv)
+        except Exception as err:
+            _LOG.debug("smartcamera encrypted image fetch failed (%s)", type(err).__name__)
+            return None
+
+    async def async_download_cloud_still_by_id(
+        self,
+        did: str,
+        file_id: str,
+        img_store_id: str,
+    ) -> bytes | None:
+        """Download and decrypt a SmartCamera event thumbnail by explicit ``file_id`` / ``img_store_id``."""
+        did_s = str(did or "").strip()
+        fid_s = str(file_id or "").strip()
+        sto_s = str(img_store_id or "").strip()
+        if not (did_s and fid_s and sto_s):
+            return None
+        api = await self.async_get_api()
+        if api is None:
+            return None
+        return await self._download_encrypted_still(api, self._endpoints(), did_s, fid_s, sto_s)

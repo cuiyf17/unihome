@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import enum
-import functools
+import math
 import socket
 import struct
 import time
@@ -19,8 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
+from unihome.core.native import get_native_core
 from unihome.net.jsonwire import dumps_bytes, loads_object
 from unihome.platforms._lan_common import crc16_ansi, norm_mac_colon, norm_mac_compact
 
@@ -136,25 +135,16 @@ def plug_has_energy(devtype: int) -> bool:
     return devtype_kind(devtype) in ("sp2s", "sp3s", "sp4b", "mp1s")
 
 
-@functools.lru_cache(maxsize=16)
-def _aes_cbc_cipher(key: bytes, iv: bytes) -> Cipher[modes.CBC]:
-    return Cipher(algorithms.AES(key), modes.CBC(iv))
-
-
 def aes_encrypt(
     payload: bytes,
     key: bytes = INIT_KEY,
     iv: bytes = INIT_IV,
 ) -> bytes:
-    """Zero-pad *payload* to a 16-byte boundary and encrypt with AES-128-CBC."""
-    key_b = key if type(key) is bytes else bytes(key)
-    iv_b = iv if type(iv) is bytes else bytes(iv)
-    if len(key_b) != 16 or len(iv_b) != 16:
-        raise BroadlinkProtocolError("AES key and IV must each be 16 bytes")
-    padding = (-len(payload)) & 0x0F
-    padded = (payload if type(payload) is bytes else bytes(payload)) if not padding else bytes(payload) + bytes(padding)
-    encryptor = _aes_cbc_cipher(key_b, iv_b).encryptor()
-    return encryptor.update(padded) + encryptor.finalize()
+    """Zero-pad *payload* to a 16-byte boundary and encrypt with Rust AES-128-CBC."""
+    try:
+        return get_native_core().broadlink_aes_encrypt(bytes(payload), bytes(key), bytes(iv))
+    except ValueError as exc:
+        raise BroadlinkProtocolError(str(exc)) from exc
 
 
 def aes_decrypt(
@@ -162,17 +152,11 @@ def aes_decrypt(
     key: bytes = INIT_KEY,
     iv: bytes = INIT_IV,
 ) -> bytes:
-    """Decrypt AES-128-CBC *ciphertext* (must be a non-empty multiple of 16 bytes)."""
-    key_b = key if type(key) is bytes else bytes(key)
-    iv_b = iv if type(iv) is bytes else bytes(iv)
-    if len(key_b) != 16 or len(iv_b) != 16:
-        raise BroadlinkProtocolError("AES key and IV must each be 16 bytes")
-    if not ciphertext or (len(ciphertext) % 16) != 0:
-        raise BroadlinkProtocolError(
-            f"AES ciphertext must be a non-empty multiple of 16 bytes, got {len(ciphertext)}"
-        )
-    decryptor = _aes_cbc_cipher(key_b, iv_b).decryptor()
-    return decryptor.update(ciphertext if type(ciphertext) is bytes else bytes(ciphertext)) + decryptor.finalize()
+    """Decrypt Rust AES-128-CBC *ciphertext* (must be a non-empty multiple of 16 bytes)."""
+    try:
+        return get_native_core().broadlink_aes_decrypt(bytes(ciphertext), bytes(key), bytes(iv))
+    except ValueError as exc:
+        raise BroadlinkProtocolError(str(exc)) from exc
 
 
 # ------------------------------------------------------------------ discovery
@@ -288,26 +272,21 @@ def pack_packet(
     key: bytes = INIT_KEY,
     iv: bytes = INIT_IV,
 ) -> bytes:
-    """Pack and AES-128-CBC encrypt a ``0x5aa5aa555aa5aa55`` Broadlink UDP packet."""
+    """Pack and AES-128-CBC encrypt a ``0x5aa5aa555aa5aa55`` Broadlink UDP packet via Rust."""
     mac_bytes = parse_mac_bytes(mac)
-    p_checksum = sum(payload, 0xBEAF) & 0xFFFF
-    encrypted = aes_encrypt(payload, key=key, iv=iv)
-    packet = bytearray(0x38 + len(encrypted))
-    packet[0x00:0x08] = PACKET_MAGIC
-    _PKT_META_STRUCT.pack_into(
-        packet,
-        0x24,
-        int(devtype) & 0xFFFF,
-        int(packet_type) & 0xFFFF,
-        int(count) & 0xFFFF,
-        mac_bytes[::-1],
-        int(device_id) & 0xFFFFFFFF,
-        p_checksum,
-    )
-    packet[0x38:] = encrypted
-    checksum = sum(packet, 0xBEAF) & 0xFFFF
-    _U16_LE.pack_into(packet, 0x20, checksum)
-    return bytes(packet)
+    try:
+        return get_native_core().broadlink_pack_packet(
+            int(devtype) & 0xFFFF,
+            int(packet_type) & 0xFFFF,
+            int(count) & 0xFFFF,
+            mac_bytes,
+            int(device_id) & 0xFFFFFFFF,
+            bytes(payload),
+            bytes(key),
+            bytes(iv),
+        )
+    except ValueError as exc:
+        raise BroadlinkProtocolError(str(exc)) from exc
 
 
 def unpack_packet(
@@ -317,31 +296,16 @@ def unpack_packet(
     iv: bytes = INIT_IV,
     check_error: bool = True,
 ) -> BroadlinkPacket:
-    """Validate checksums, check error header, and decrypt a Broadlink response."""
-    if len(resp) < 0x34:
-        raise BroadlinkProtocolError(f"packet too short: {len(resp)} bytes")
-    if resp[0x00:0x08] != PACKET_MAGIC:
-        raise BroadlinkProtocolError("bad Broadlink packet magic")
-
-    nom_checksum, err, devtype, packet_type, count, mac_rev, device_id = _PKT_UNPACK_STRUCT.unpack_from(
-        resp, 0x20
-    )
-    real_checksum = (sum(resp, 0xBEAF) - resp[0x20] - resp[0x21]) & 0xFFFF
-    if nom_checksum != real_checksum:
-        raise BroadlinkProtocolError(
-            f"packet checksum mismatch: expected {nom_checksum:#06x}, got {real_checksum:#06x}"
+    """Validate checksums, check error header, and decrypt a Broadlink response via Rust."""
+    try:
+        devtype, packet_type, count, mac, device_id, err, payload = get_native_core().broadlink_unpack_packet(
+            bytes(resp),
+            bytes(key) if key is not None else None,
+            bytes(iv),
+            bool(check_error),
         )
-
-    if check_error and err != 0:
-        raise BroadlinkProtocolError(f"Broadlink device error {err}")
-
-    mac = mac_rev[::-1]
-    enc_body = resp[0x38:] if len(resp) > 0x38 else b""
-    if enc_body and key is not None:
-        payload = aes_decrypt(enc_body, key=key, iv=iv)
-    else:
-        payload = bytes(enc_body)
-
+    except ValueError as exc:
+        raise BroadlinkProtocolError(str(exc)) from exc
     return BroadlinkPacket(
         devtype=devtype,
         packet_type=packet_type,
@@ -645,6 +609,18 @@ def _build_sp4_packet(flag: int, state: Mapping[str, Any], *, type_b: bool) -> b
     return bytes(packet)
 
 
+def _safe_sp4_float(raw: Any, field: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise BroadlinkProtocolError(f"invalid SP4 {field} value: {raw!r}")
+    try:
+        fval = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BroadlinkProtocolError(f"invalid SP4 {field} value: {exc}") from exc
+    if not math.isfinite(fval):
+        raise BroadlinkProtocolError(f"non-finite SP4 {field} value: {raw!r}")
+    return fval
+
+
 def _parse_sp4_payload(payload: bytes, *, type_b: bool) -> dict[str, Any]:
     len_offset = 0x0A if type_b else 0x08
     json_offset = 0x0E if type_b else 0x0C
@@ -660,7 +636,10 @@ def _parse_sp4_payload(payload: bytes, *, type_b: bool) -> dict[str, Any]:
         for attr in ("current", "volt", "power", "totalconsum", "overload"):
             val = obj.pop(attr, -1)
             if val != -1:
-                obj[attr] = val / 1000.0
+                scaled = _safe_sp4_float(val, attr) / 1000.0
+                if not math.isfinite(scaled):
+                    raise BroadlinkProtocolError(f"non-finite SP4B field {attr}: {val!r}")
+                obj[attr] = scaled
     return obj
 
 
@@ -747,7 +726,8 @@ def parse_plug_power_response(devtype: int, payload: bytes) -> PlugState:
     kind = devtype_kind(devtype)
     if kind in ("sp4", "sp4b"):
         obj = _parse_sp4_payload(payload, type_b=(kind == "sp4b"))
-        power_w = float(obj["power"]) if isinstance(obj.get("power"), (int, float)) else None
+        raw_power = obj.get("power")
+        power_w = _safe_sp4_float(raw_power, "power") if raw_power is not None else None
         nightlight = bool(obj["ntlight"]) if "ntlight" in obj else None
         return PlugState(
             power=bool(obj.get("pwr", False)),
@@ -793,7 +773,8 @@ def parse_plug_energy_response(devtype: int, payload: bytes) -> float:
             raise BroadlinkProtocolError(f"invalid SP3S energy bytes {bcd_hex!r}") from exc
     if kind == "sp4b":
         obj = _parse_sp4_payload(payload, type_b=True)
-        return float(obj.get("power", 0.0))
+        raw_power = obj.get("power")
+        return 0.0 if raw_power is None else _safe_sp4_float(raw_power, "power")
     if kind == "mp1s":
         if len(payload) < 26:
             raise BroadlinkProtocolError(f"MP1S energy payload too short: {len(payload)} bytes")

@@ -26,17 +26,61 @@ from unihome.transports.cloud.tokens import TokenStore
 TOKEN_PATH = "/v2/ha/oauth/get_token"
 REFRESH_MARGIN_S = 300.0  # refresh this long before expiry
 DEFAULT_EXPIRES_S = 3600.0
+MIN_EXPIRES_S = 1.0
+MAX_EXPIRES_S = 315_360_000.0  # 10 years; prevents epoch+ttl overflow or subnormal rounding
 KEEPALIVE_S = 120.0  # idle HTTPS connection kept for the next poll
+_OAUTH_AUTH_ERROR_CODES = frozenset({
+    401,
+    403,
+    70016,
+    96001,
+    96006,
+    96008,
+    96009,
+    96010,
+    96011,
+    96012,
+    96013,
+    96014,
+    96015,
+    96016,
+    96017,
+})
+_OAUTH_AUTH_ERROR_HINTS = (
+    "invalid_grant",
+    "invalid_client",
+    "invalid_token",
+    "invalid code",
+    "invalid refresh",
+    "bad code",
+    "bad refresh",
+    "token invalid",
+    "expired",
+    "unauthorized",
+    "revoked",
+    "access denied",
+)
+
+
+def _is_oauth_auth_rejection(exc: CloudError) -> bool:
+    code = exc.code
+    if isinstance(code, int) and not isinstance(code, bool) and code in _OAUTH_AUTH_ERROR_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(hint in msg for hint in _OAUTH_AUTH_ERROR_HINTS)
 
 
 def _expires_in(v: Any) -> float:
-    """Token lifetime in seconds; a missing, non-numeric, non-finite or non-positive value
-    (NaN would never compare stale, Infinity never expire) falls back to the default."""
+    """Token lifetime in seconds; a missing, non-numeric, non-finite or out-of-range value
+    (NaN would never compare stale, subnormals round away when added to epoch, huge floats
+    overflow to Infinity) falls back to the default."""
+    if isinstance(v, bool):
+        return DEFAULT_EXPIRES_S
     try:
         f = float(v)
     except (TypeError, ValueError, OverflowError):
         return DEFAULT_EXPIRES_S
-    return f if 0.0 < f < float("inf") else DEFAULT_EXPIRES_S
+    return f if MIN_EXPIRES_S <= f <= MAX_EXPIRES_S else DEFAULT_EXPIRES_S
 
 
 async def _json_body(r: Any, what: str) -> Any:
@@ -53,11 +97,12 @@ async def _json_body(r: Any, what: str) -> Any:
 class _SessionOwner:
     #: ``kind`` of the stored token this client owns; :meth:`_load` ignores any other kind.
     _TOKEN_KIND = ""
-    __slots__ = ("_own", "_session")
+    __slots__ = ("_close_task", "_own", "_session")
 
     def __init__(self, session: aiohttp.ClientSession | None) -> None:
         self._session = session
         self._own = session is None
+        self._close_task: asyncio.Task[None] | None = None
 
     async def _load(self) -> None:
         """Read the stored token once (needs ``store``, ``_token`` and ``_loaded``)."""
@@ -81,9 +126,21 @@ class _SessionOwner:
         return self._session
 
     async def close_session(self) -> None:
-        if self._own and self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None if self._own else self._session
+        if not self._own:
+            return
+        sess = self._session
+        task = getattr(self, "_close_task", None)
+        if sess is not None:
+            self._session = None
+            if task is None or task.done():
+                task = asyncio.ensure_future(sess.close())
+                self._close_task = task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            finally:
+                if task.done() and getattr(self, "_close_task", None) is task:
+                    self._close_task = None
 
 
 class OAuthClient(_SessionOwner):
@@ -180,7 +237,9 @@ class OAuthClient(_SessionOwner):
         try:
             res = _result(body, "get_token")
         except CloudError as e:
-            raise AuthError(str(e), code=e.code) from None
+            if _is_oauth_auth_rejection(e):
+                raise AuthError(str(e), code=e.code) from None
+            raise
         if not isinstance(res, dict) or not res.get("access_token") or not res.get("refresh_token"):
             raise AuthError("token endpoint returned no token")
         prev = self._token if isinstance(self._token, dict) else {}

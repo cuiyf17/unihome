@@ -16,10 +16,11 @@ from typing import Any
 from unihome.core.bus import AVAILABILITY, DEVICES, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.core.values import safe_bool
+from unihome.net.engine import clamp_rtt_spike, spawn_bg_task
 from unihome.platforms._lan_common import norm_mac_compact
 from unihome.transports.base import NotSupported, Transport, TransportError
 
-from .cloud import HaierCloudWsSession
+from .cloud import HaierCloudWsSession, HaierCredentials
 from .profiles import (
     HaierAttrSpec,
     HaierProfile,
@@ -500,6 +501,7 @@ class HaierLanTransport(Transport):
         key_refresher: Callable[[str], Any] | None = None,
         cloud_bridge: Callable[[], Any] | None = None,
         persist: Callable[[str, Any], Any] | None = None,
+        on_creds_updated: Callable[[HaierCredentials], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(bus)
@@ -509,6 +511,7 @@ class HaierLanTransport(Transport):
         self._key_refresher = key_refresher
         self._cloud_bridge = cloud_bridge
         self._persist = persist
+        self._on_creds_updated = on_creds_updated
         self._cloud_ws: HaierCloudWsSession | None = None
         self._cloud_online: dict[str, bool] = {}
         self._lock_enforce_at: dict[str, float] = {}
@@ -520,6 +523,7 @@ class HaierLanTransport(Transport):
         self._devs: dict[str, _HaierDev] = {}
         self._by_cloud_id: dict[str, _HaierDev] = {}
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._rtt_spike_pending: bool = False
         first_cfg: HaierLanConfig | None = None
         for cfg in configs:
             if first_cfg is None:
@@ -605,16 +609,8 @@ class HaierLanTransport(Transport):
             if publish:
                 self._publish_attr(dev, sib.key, sval)
 
-    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
-        self._bg_tasks.discard(task)
-        if not task.cancelled():
-            with contextlib.suppress(BaseException):
-                task.exception()
-
     def _spawn_bg_task(self, coro: Any) -> None:
-        task = asyncio.create_task(coro)
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._on_bg_task_done)
+        spawn_bg_task(self._bg_tasks, coro)
 
     def _publish_and_sync_prop(
         self, dev: _HaierDev, key: PropKey, attr_name: str, val: Any
@@ -796,6 +792,8 @@ class HaierLanTransport(Transport):
         ) or (self._cloud_ws is not None and self._cloud_ws.connected)
         self.health.connected = any_up
         self.health.state = "connected" if any_up else "reconnecting"
+        if not any_up:
+            self._rtt_spike_pending = False
 
     def _dev_for_cloud_id(self, cloud_did: str) -> _HaierDev | None:
         return self._by_cloud_id.get(norm_mac_compact(cloud_did))
@@ -953,7 +951,12 @@ class HaierLanTransport(Transport):
             self._set_dev_online(dev, online)
 
     def _on_session_rtt(self, rtt_ms: float) -> None:
-        self._record_rtt(rtt_ms, alpha=0.3, preserve_existing=False, clock=self._clock)
+        sample, self._rtt_spike_pending = clamp_rtt_spike(
+            self.health.rtt_ms_ewma,
+            rtt_ms,
+            self._rtt_spike_pending,
+        )
+        self._record_rtt(sample, alpha=0.3, preserve_existing=False, clock=self._clock)
 
     async def _refresh_key_for(self, dev: _HaierDev, device_id: str) -> tuple[str, int | None] | None:
         refresher = self._key_refresher
@@ -1049,6 +1052,7 @@ class HaierLanTransport(Transport):
                     on_attrs=self._on_cloud_attrs,
                     on_schema=self._on_cloud_schema,
                     on_online=self._on_cloud_online,
+                    on_creds_updated=self._on_creds_updated,
                 )
                 self._cloud_ws.start()
         self.health.state = "connecting" if has_sessions else ("connected" if self._devs else "idle")
@@ -1069,6 +1073,7 @@ class HaierLanTransport(Transport):
             await stop_fn()
         self._cloud_online.clear()
         self._last_op_rtt_ms.clear()
+        self._rtt_spike_pending = False
         self._last_dm_sig.clear()
         for dev in self._devs.values():
             if dev.timer is not None:
@@ -1326,20 +1331,27 @@ class HaierLanTransport(Transport):
                             )
                             continue
                         norm_val = _norm_mode_value(is_lhpa200, attr_name, value)
+                        if not (is_lhpa200 and attr_name in _USS_WRITABLE_ATTRS):
+                            if not spec.cloud_key or self._cloud_ws is None or not self._cloud_ws.connected:
+                                raise TransportError("haier cloud session not connected for digital-model control")
                         dev.pending[attr_name] = (norm_val, self._clock() + self._confirm_window)
                         opt_pv = PropValue(key=key, value=norm_val, code=0, source=self.kind)
                         self.bus.publish(PROP, opt_pv)
                         self._arm(dev)
                         if not (is_lhpa200 and attr_name in _USS_WRITABLE_ATTRS):
-                            if not spec.cloud_key or self._cloud_ws is None or not self._cloud_ws.connected:
-                                dev.pending.pop(attr_name, None)
-                                raise TransportError("haier cloud session not connected for digital-model control")
                             try:
                                 results[key] = await self._send_cloud_prop_locked(
                                     dev, key, spec, norm_val, cloud_id, publish=False
                                 )
                             except Exception as err:
                                 dev.pending.pop(attr_name, None)
+                                if attr_name in dev.attrs:
+                                    self.bus.publish(
+                                        PROP,
+                                        PropValue(
+                                            key=key, value=dev.attrs[attr_name], code=0, source=self.kind
+                                        ),
+                                    )
                                 self._record_error(err)
                                 raise TransportError(str(err)) from err
                             continue

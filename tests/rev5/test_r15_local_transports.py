@@ -179,8 +179,10 @@ def test_stack_adapter_options_providers_and_preload():
     prov = stack_adapter.make_providers(account=acct, options={}, spec_loader=None)
     assert prov.aqara_cloud() is api_sentinel
 
+    gw_catalog.clear_cache()
     stack_adapter._preload_sync_resources()
-    assert gw_catalog.load.cache_info().currsize >= 1
+    assert gw_catalog.is_loaded() is True
+    assert gw_catalog.load.cache_info().currsize == 0
 
 
 # ------------------------------------------------------------------ 2. central_mips

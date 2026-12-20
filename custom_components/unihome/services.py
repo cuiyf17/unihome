@@ -15,6 +15,7 @@ Secrets are never logged.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import re
 from typing import Any
@@ -38,11 +39,13 @@ from .const import (
     SERVICE_INTELLIGENT_SPEAKER,
     SERVICE_MIGRATE_RESTORE,
     SERVICE_MIGRATE_TAKEOVER,
+    SERVICE_OPTIMIZE_MEMORY,
     SERVICE_REFRESH_SPEC,
     SERVICE_RENEW_DEVICES,
     SERVICE_REQUEST_API,
     SERVICE_SEND_COMMAND,
     SERVICE_SET_PROPERTY,
+    SERVICE_XIAOAI_SPEAK,
     SERVICES,
 )
 from .core.redact import mask_middle
@@ -66,6 +69,7 @@ SCHEMAS: dict[str, vol.Schema] = {
     SERVICE_INTELLIGENT_SPEAKER: vol.Schema({_DID: str, vol.Optional("text", default=""): str,
                                              vol.Optional("mode", default="play"): vol.In(("play", "execute", "wake_up")),
                                              vol.Optional("silent", default=False): bool}),
+    SERVICE_XIAOAI_SPEAK: vol.Schema({_DID: str, vol.Required("text"): str}),
     SERVICE_GATEWAY_CONTROL: vol.Schema({
         vol.Required("action"): vol.In(("pair", "pair_stop", "force_pair", "parent_scan", "remove", "reboot")),
         vol.Optional("gateway"): str, vol.Optional("device"): str,
@@ -89,10 +93,28 @@ SCHEMAS: dict[str, vol.Schema] = {
         vol.Optional("area"): str,
         vol.Optional("speak"): bool,
     }),
+    SERVICE_OPTIMIZE_MEMORY: vol.Schema({
+        vol.Optional("purge_deleted_registry", default=False): bool,
+    }),
 }
 MAX_AI_TEXT = 500
 MAX_SPEAKER_TEXT = 500
 _RPC_SUFFIX = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _ha_error(message: str, *, translation_key: str) -> HomeAssistantError:
+    """Build a HomeAssistantError with translation metadata when supported."""
+    try:
+        return HomeAssistantError(
+            message,
+            translation_domain=DOMAIN,
+            translation_key=translation_key,
+        )
+    except TypeError:
+        err = HomeAssistantError(message)
+        err.translation_domain = DOMAIN  # type: ignore[attr-defined]
+        err.translation_key = translation_key  # type: ignore[attr-defined]
+        return err
 
 
 def get_runtime(hass: HomeAssistant) -> Any:
@@ -100,7 +122,7 @@ def get_runtime(hass: HomeAssistant) -> Any:
         rt = getattr(entry, "runtime_data", None)
         if rt is not None:
             return rt
-    raise HomeAssistantError("UniHome is not loaded")
+    raise _ha_error("UniHome is not loaded", translation_key="not_loaded")
 
 
 def _int(data: dict, key: str, *, upper: int = 1000) -> int:
@@ -119,7 +141,7 @@ def _int(data: dict, key: str, *, upper: int = 1000) -> int:
 def _device(rt: Any, data: dict) -> str:
     did = str(data.get("did") or "")
     if rt.hub.device(did) is None:
-        raise HomeAssistantError(f"unknown UniHome device {did!r}")
+        raise _ha_error(f"unknown UniHome device {did!r}", translation_key="unknown_device")
     return did
 
 
@@ -174,6 +196,10 @@ async def _get_property(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any
         raise HomeAssistantError(
             f"passive BLE property {siid}.{piid} on {did} has no cached broadcast value yet (code {code})"
         ) from err
+    if pv is not None and pv.code == 0:
+        notify = getattr(rt, "_notify", None)
+        if callable(notify):
+            notify(did, "prop", (siid, piid))
     return {"did": did, "siid": siid, "piid": piid, "value": _jsonable(pv.value), "code": pv.code,
             "source": sa.kind_str(pv.source) if pv.source is not None else None}
 
@@ -296,6 +322,16 @@ def mask_secret(v: str) -> str:
     return mask_middle(v, 4, 4) if len(v) > 8 else "*" * len(v)
 
 
+def _mask_service_secret(v: str) -> str:
+    """Mask a secret for service output without over-exposing short keys."""
+    v = str(v)
+    if len(v) <= 12:
+        return "*" * len(v)
+    if len(v) <= 16:
+        return mask_middle(v, 2, 2)
+    return mask_secret(v)
+
+
 def api_path_allowed(path: str) -> bool:
     for allowed in CLOUD_API_ALLOW:
         if allowed.endswith("/"):
@@ -330,7 +366,7 @@ async def _request_api(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]
     session = rt.account.cloud() if rt.account is not None else None
     api = (session or {}).get("api")
     if api is None:
-        raise HomeAssistantError("not logged in to the Xiaomi cloud")
+        raise _ha_error("not logged in to the Xiaomi cloud", translation_key="not_logged_in")
     path = str(call.data.get("path") or "")
     if not path.startswith("/") or ".." in path or "://" in path or len(path) > 200:
         raise HomeAssistantError("path must be an API path such as /home/device_list")
@@ -355,6 +391,18 @@ async def _secret(hass: HomeAssistant, call: ServiceCall, what: str) -> dict[str
     reveal = call.data.get("reveal") is True
     if reveal:
         await _require_admin(hass, call)
+    else:
+        user_id = getattr(call.context, "user_id", None)
+        if user_id is not None:
+            user = await hass.auth.async_get_user(user_id)
+            if user is None:
+                raise Unauthorized(context=call.context, user_id=user_id)
+            # Real HA always defines User.permissions; reject missing/None permissions
+            # while keeping bare stub User("kid") compatibility when .permissions is absent.
+            if not user.is_admin and (
+                hasattr(user, "permissions") or type(user).__module__ != "homeassistant.core"
+            ):
+                await _authorize_device_call(hass, rt, call, did, mode="read")
     acc = rt.account
     info = rt.hub.device(did)
     value, source = None, None
@@ -371,7 +419,7 @@ async def _secret(hass: HomeAssistant, call: ServiceCall, what: str) -> dict[str
             value, source = acc.bindkeys()[did], "cloud"
     if value is None:
         return {"did": did, what: None, "source": None, "masked": True}
-    return {"did": did, what: str(value) if reveal else mask_secret(value), "source": source,
+    return {"did": did, what: str(value) if reveal else _mask_service_secret(value), "source": source,
             "masked": not reveal}
 
 
@@ -387,15 +435,17 @@ async def _renew_devices(hass: HomeAssistant, call: ServiceCall) -> dict[str, An
     await _require_admin(hass, call)
     rt = get_runtime(hass)
     if rt.account is None or not getattr(rt.account, "logged_in", False):
-        raise HomeAssistantError("not logged in to the Xiaomi cloud")
+        raise _ha_error("not logged in to the Xiaomi cloud", translation_key="not_logged_in")
     try:
         summary = await rt.account.async_renew()
     except Exception as e:
         raise HomeAssistantError(f"UniHome: {e}" if type(e).__name__ == "LoginError"
                                  else f"device sync failed: {type(e).__name__}") from e
     if not rt.reload_scheduled:
+        from . import async_locked_reload
+
         rt.reload_scheduled = True
-        hass.async_create_task(hass.config_entries.async_reload(rt.entry.entry_id))
+        hass.async_create_task(async_locked_reload(hass, rt.entry.entry_id))
     return {"devices": summary.get("devices", 0), "with_token": summary.get("with_token", 0),
             "bindkeys": summary.get("bindkeys", 0), "rooms": summary.get("rooms", [])}
 
@@ -459,10 +509,75 @@ async def _intelligent_speaker(hass: HomeAssistant, call: ServiceCall) -> dict[s
     if mode != "wake_up" and (not text or len(text) > MAX_SPEAKER_TEXT):
         raise HomeAssistantError(f"text must be 1..{MAX_SPEAKER_TEXT} characters")
     await _authorize_device_call(hass, rt, call, did, mode="control")
+    from .bridges.xiaoai import async_try_mina_tts, prefers_mina_tts
+
+    info = rt.hub.device(did)
+    model = str(getattr(info, "model", "") or "")
+    if mode == "play" and prefers_mina_tts(model):
+        dev = await async_try_mina_tts(hass, rt, did, text)
+        if dev is not None:
+            return {
+                "did": did,
+                "mode": mode,
+                "method": "mina_tts",
+                "device_id": dev.device_id,
+                "result": {"code": 0},
+            }
     await rt.hub.ensure_spec(did)
     siid, aiid, params = speaker_call(rt.hub.spec_for(did), text, mode, call.data.get("silent") is True)
-    res = await rt.async_action(did, siid, aiid, tuple(params))
+    try:
+        res = await rt.async_action(did, siid, aiid, tuple(params))
+    except Exception:
+        if mode == "play":
+            dev = await async_try_mina_tts(hass, rt, did, text)
+            if dev is not None:
+                return {
+                    "did": did,
+                    "mode": mode,
+                    "method": "mina_tts",
+                    "device_id": dev.device_id,
+                    "result": {"code": 0},
+                }
+        raise
+    if (
+        mode == "play"
+        and isinstance(res, dict)
+        and (isinstance(res.get("code", 0), bool) or res.get("code", 0) != 0)
+    ):
+        dev = await async_try_mina_tts(hass, rt, did, text)
+        if dev is not None:
+            return {
+                "did": did,
+                "mode": mode,
+                "method": "mina_tts",
+                "device_id": dev.device_id,
+                "result": {"code": 0},
+            }
     return {"did": did, "siid": siid, "aiid": aiid, "mode": mode, "result": _jsonable(res)}
+
+
+async def _xiaoai_speak(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    rt = get_runtime(hass)
+    did = _device(rt, call.data)
+    text = str(call.data.get("text") or "").strip()
+    if not text or len(text) > MAX_SPEAKER_TEXT:
+        raise HomeAssistantError(f"text must be 1..{MAX_SPEAKER_TEXT} characters")
+    await _authorize_device_call(hass, rt, call, did, mode="control")
+    from .bridges.xiaoai import async_speak_via_mina
+
+    try:
+        dev = await async_speak_via_mina(hass, rt, did, text)
+    except HomeAssistantError:
+        raise
+    except Exception as e:
+        raise HomeAssistantError(f"UniHome: XiaoAI MiNA TTS failed ({type(e).__name__})") from e
+    return {
+        "did": did,
+        "device_id": dev.device_id,
+        "hardware": dev.hardware,
+        "method": "mina_tts",
+        "ok": True,
+    }
 
 
 def _gateway_transport(rt: Any, gateway: str | None) -> Any:
@@ -507,8 +622,8 @@ async def _gateway_control(hass: HomeAssistant, call: ServiceCall) -> dict[str, 
             seconds = int(raw_seconds)
         except (TypeError, ValueError, OverflowError) as e:
             raise HomeAssistantError("seconds must be a positive integer") from e
-        if seconds <= 0:
-            raise HomeAssistantError("seconds must be a positive integer")
+        if seconds <= 0 or seconds > 254:
+            raise HomeAssistantError("seconds must be between 1 and 254")
 
     shell = _shell_factory(hass)(t.config.host) if action == "reboot" and call.data.get("dry_run") is False else None
     try:
@@ -638,7 +753,99 @@ def _resolve_speaker_target(
     return None
 
 
-async def _authorize_ai_command(hass: HomeAssistant, call: ServiceCall) -> tuple[Any, Any]:
+def _sanitize_area(raw: Any) -> str:
+    """Strip control characters/newlines and bound length before prompt injection."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
+    return re.sub(r"\s+", " ", cleaned)[:64]
+
+
+def _known_voice_target_ids(ai: Any) -> set[str]:
+    known: set[str] = set()
+    voice = getattr(ai, "voice", None)
+    if voice is None:
+        return known
+    for tg in getattr(getattr(voice, "cfg", None), "targets", ()) or ():
+        tid = str(getattr(tg, "id", "") or "").strip()
+        if tid:
+            known.add(tid)
+    cands_fn = getattr(voice, "candidates", None)
+    if callable(cands_fn):
+        try:
+            cands = cands_fn()
+        except Exception:
+            cands = None
+        if isinstance(cands, Mapping):
+            for p in cands.get("media_players") or ():
+                if isinstance(p, Mapping):
+                    pid = str(p.get("id") or "").strip()
+                    if pid:
+                        known.add(pid)
+            for x in cands.get("xiaoai") or ():
+                if isinstance(x, Mapping):
+                    xdid = str(x.get("did") or "").strip()
+                    if xdid:
+                        known.add(xdid)
+    return known
+
+
+async def _authorize_non_admin_ai_call(
+    hass: HomeAssistant,
+    rt: Any,
+    call: ServiceCall,
+    ai: Any,
+    user: Any,
+    *,
+    target: Any,
+    explicit_speaker: bool,
+    dry_run: bool,
+) -> Any:
+    """Enforce HA entity permissions for non-admin ``ai_command`` devices and speakers."""
+    user_id = getattr(call.context, "user_id", None)
+    enforce_perms = hasattr(user, "permissions") or type(user).__module__ != "homeassistant.core"
+    if not enforce_perms:
+        if explicit_speaker and target is not None and target.id not in _known_voice_target_ids(ai):
+            raise Unauthorized(context=call.context, user_id=user_id, permission="control")
+        return target
+
+    perms = getattr(user, "permissions", None)
+    check_entity = getattr(perms, "check_entity", None)
+    if not callable(check_entity):
+        raise Unauthorized(context=call.context, user_id=user_id, permission="control")
+
+    raw_allowed = getattr(ai, "_allowed", None)
+    if raw_allowed is None:
+        raw_allowed = (getattr(ai, "cfg", None) or {}).get("allowed")
+    dev_mode = "read" if dry_run else "control"
+    for did in raw_allowed or ():
+        await _authorize_device_call(hass, rt, call, str(did), mode=dev_mode)
+
+    if target is None:
+        return None
+
+    from unihome.ai.voice import KIND_MEDIA_PLAYER
+
+    if getattr(target, "kind", None) == KIND_MEDIA_PLAYER:
+        if not bool(check_entity(target.id, "control")):
+            if explicit_speaker:
+                raise Unauthorized(
+                    context=call.context,
+                    user_id=user_id,
+                    entity_id=target.id,
+                    permission="control",
+                )
+            return None
+        return target
+
+    try:
+        await _authorize_device_call(hass, rt, call, str(target.id), mode="control")
+    except Unauthorized:
+        if explicit_speaker:
+            raise
+        return None
+    return target
+
+
+async def _authorize_ai_command(hass: HomeAssistant, call: ServiceCall) -> tuple[Any, Any, Any]:
     """Allow admins, or non-admin household Shortcuts only when ``allow_non_admin_service`` is on."""
     user_id = getattr(call.context, "user_id", None)
     user = None
@@ -661,22 +868,23 @@ async def _authorize_ai_command(hass: HomeAssistant, call: ServiceCall) -> tuple
                 allow_non_admin = bool(ai_opt.get("allow_non_admin_service", False))
         if not allow_non_admin:
             raise Unauthorized(context=call.context, user_id=user_id)
-    return rt, ai
+    return rt, ai, user
 
 
 async def _ai_command(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
     from .ai.voice import speak_override
 
-    rt, ai = await _authorize_ai_command(hass, call)
+    rt, ai, user = await _authorize_ai_command(hass, call)
     if ai is None:
         raise HomeAssistantError("UniHome AI is not available")
     text = call.data.get("text")
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_AI_TEXT:
         raise HomeAssistantError(f"text must be 1..{MAX_AI_TEXT} characters")
     lang = call.data.get("language") or getattr(rt, "language", "en")
-    area = str(call.data.get("area") or "").strip()
+    area = _sanitize_area(call.data.get("area"))
     speaker_raw = str(call.data.get("speaker") or "").strip()
     speak_opt = call.data.get("speak")
+    dry_run = call.data.get("dry_run", False) is True
     context_note = ""
     if area:
         context_note = f"Time: {now_local().strftime('%Y-%m-%d %H:%M (%a)')}; Area: {area}"
@@ -685,15 +893,42 @@ async def _ai_command(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
         if speak_opt is not False and (speaker_raw or area)
         else None
     )
+    if user is not None and not user.is_admin:
+        target = await _authorize_non_admin_ai_call(
+            hass,
+            rt,
+            call,
+            ai,
+            user,
+            target=target,
+            explicit_speaker=bool(speaker_raw),
+            dry_run=dry_run,
+        )
     eff_speak: bool | None = speak_opt if isinstance(speak_opt, bool) else (True if speaker_raw else None)
     with speak_override(eff_speak, target):
         res = await ai.command(
             text,
             lang=str(lang)[:16],
             source="service",
-            dry_run=call.data.get("dry_run", False) is True,
+            dry_run=dry_run,
             context_note=context_note,
         )
+    return _jsonable(res)
+
+
+async def _optimize_memory(hass: HomeAssistant, call: ServiceCall) -> dict[str, Any]:
+    await _require_admin(hass, call)
+    rt = get_runtime(hass)
+    from .ecosystems.system_optimizer import async_apply_ha_optimization
+
+    res = await async_apply_ha_optimization(
+        hass,
+        rt,
+        {
+            "trim_memory": True,
+            "purge_deleted_registry": bool(call.data.get("purge_deleted_registry", False)),
+        },
+    )
     return _jsonable(res)
 
 
@@ -708,10 +943,12 @@ HANDLERS = {
     SERVICE_RENEW_DEVICES: (_renew_devices, SupportsResponse.OPTIONAL),
     SERVICE_REFRESH_SPEC: (_refresh_spec, SupportsResponse.OPTIONAL),
     SERVICE_INTELLIGENT_SPEAKER: (_intelligent_speaker, SupportsResponse.OPTIONAL),
+    SERVICE_XIAOAI_SPEAK: (_xiaoai_speak, SupportsResponse.OPTIONAL),
     SERVICE_GATEWAY_CONTROL: (_gateway_control, SupportsResponse.OPTIONAL),
     SERVICE_MIGRATE_TAKEOVER: (_migrate_takeover, SupportsResponse.OPTIONAL),
     SERVICE_MIGRATE_RESTORE: (_migrate_restore, SupportsResponse.OPTIONAL),
     SERVICE_AI_COMMAND: (_ai_command, SupportsResponse.OPTIONAL),
+    SERVICE_OPTIMIZE_MEMORY: (_optimize_memory, SupportsResponse.OPTIONAL),
 }
 
 

@@ -63,7 +63,9 @@ class YeelightTransport(BaseLanPlatformTransport):
     def _on_client_disconnect(self, did: str) -> None:
         mdev = self._devices.get(did)
         if mdev is not None and self._started:
+            mdev.next_poll_at = 0.0
             self._set_online(mdev, False)
+            self._wake_poller()
 
     def _should_schedule_readback(self, dev: ManagedLanDevice) -> bool:
         if not dev.pending:

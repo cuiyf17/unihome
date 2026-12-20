@@ -25,12 +25,102 @@ import time
 from typing import Any
 
 from unihome.net.backoff import Backoff, after_session, stable_after
-from unihome.net.engine import cancel_task, configure_tcp_socket, finish_cleanup, safe_close_writer
+from unihome.net.engine import cancel_task, cancel_tasks, configure_tcp_socket, finish_cleanup, safe_close_writer
+from unihome.net.io_hub import get_io_hub, io_hub_enabled
 
 from . import protocol as P
 
 READ_CHUNK = 1024
 UDP_BUS_POLL_EVERY = 30
+_ORIG_OPEN_CONNECTION = asyncio.open_connection
+
+
+class _NativeTcpReader:
+    __slots__ = ("_buf", "_closed", "_err", "_ev")
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._ev = asyncio.Event()
+        self._closed = False
+        self._err: BaseException | None = None
+
+    def feed_data(self, data: bytes) -> None:
+        if data:
+            self._buf.extend(data)
+            self._ev.set()
+
+    def feed_eof(self, reason: str = "eof") -> None:
+        self._closed = True
+        low = str(reason or "").lower()
+        if low and low != "eof" and self._err is None:
+            self._err = ConnectionResetError(reason)
+        self._ev.set()
+
+    async def read(self, n: int = -1) -> bytes:
+        while not self._buf:
+            if self._err is not None:
+                raise self._err
+            if self._closed:
+                return b""
+            self._ev.clear()
+            await self._ev.wait()
+        if n < 0 or n >= len(self._buf):
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+
+class _NativeTcpWriter:
+    __slots__ = ("_cid", "_closing", "_hub", "_reader")
+
+    def __init__(self, reader: _NativeTcpReader) -> None:
+        self._reader = reader
+        self._hub: Any = None
+        self._cid: int | None = None
+        self._closing = False
+
+    def attach(self, hub: Any, cid: int) -> None:
+        self._hub = hub
+        self._cid = cid
+        if self._closing:
+            with contextlib.suppress(Exception):
+                hub.close_tcp(cid)
+
+    def write(self, data: bytes) -> None:
+        if self._closing or self._hub is None or self._cid is None:
+            raise ConnectionError("zhonghong gateway not connected")
+        try:
+            self._hub.send_tcp(self._cid, data)
+        except RuntimeError as exc:
+            raise ConnectionResetError(f"zhonghong TCP send failed: {exc}") from exc
+
+    async def drain(self) -> None:
+        if self._closing or self._hub is None or self._cid is None:
+            raise ConnectionError("zhonghong gateway not connected")
+
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        return default
+
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        hub, cid = self._hub, self._cid
+        self._hub = None
+        self._cid = None
+        if hub is not None and cid is not None:
+            with contextlib.suppress(Exception):
+                hub.close_tcp(cid)
+        self._reader.feed_eof("eof")
+
+    async def wait_closed(self) -> None:
+        return None
 
 
 @dataclass(slots=True)
@@ -163,6 +253,12 @@ class _ZhongHongBaseClient:
     def _wake_idle_loop(self) -> None:
         return
 
+    def _after_frames(self) -> None:
+        return
+
+    def _on_acks_changed(self) -> None:
+        return
+
     def _reset_idle_backoff(self) -> None:
         self._idle_unchanged = 0
         self._wake_idle_loop()
@@ -291,6 +387,7 @@ class _ZhongHongBaseClient:
                 self._on_frame(f)
             except Exception:            # a consumer bug must not kill the socket
                 continue
+        self._after_frames()
 
     async def send_command(self, function: int, value: int, outdoor: int, indoor: int) -> float:
         """Write one value (paced by min_command_gap) and await its 7-byte echo."""
@@ -321,6 +418,7 @@ class _ZhongHongBaseClient:
         finally:
             if ack_key is not None:
                 _discard_ack(self._acks, ack_key, fut)
+                self._on_acks_changed()
 
     async def _send_query(self, frame: bytes) -> None:
         if not self._has_link():
@@ -405,8 +503,35 @@ class ZhongHongClient(_ZhongHongBaseClient):
 
     async def _session(self) -> None:
         cfg = self.cfg
-        reader, writer = await asyncio.wait_for(self._open(cfg.host, cfg.port),
-                                                cfg.connect_timeout)
+        reader: Any = None
+        writer: Any = None
+        use_native = (
+            self._open is _ORIG_OPEN_CONNECTION
+            and asyncio.open_connection is _ORIG_OPEN_CONNECTION
+            and self._clock is time.monotonic
+            and io_hub_enabled("tcp")
+        )
+        if use_native:
+            hub = get_io_hub()
+            if hub is not None:
+                n_reader = _NativeTcpReader()
+                n_writer = _NativeTcpWriter(n_reader)
+                try:
+                    cid = await hub.open_tcp(
+                        cfg.host,
+                        cfg.port,
+                        connect_timeout=cfg.connect_timeout,
+                        on_data=n_reader.feed_data,
+                        on_closed=n_reader.feed_eof,
+                    )
+                except NotImplementedError:
+                    n_writer.close()
+                else:
+                    n_writer.attach(hub, cid)
+                    reader, writer = n_reader, n_writer
+        if reader is None or writer is None:
+            reader, writer = await asyncio.wait_for(self._open(cfg.host, cfg.port),
+                                                    cfg.connect_timeout)
         self._reader, self._writer = reader, writer
         configure_tcp_socket(writer)
         self.decoder = P.FrameReader(None)
@@ -468,8 +593,7 @@ class ZhongHongClient(_ZhongHongBaseClient):
                     raise exc
             raise ConnectionError("zhonghong session ended")
         finally:
-            await cancel_task(reader_task)
-            await cancel_task(probe_task)
+            await cancel_tasks((reader_task, probe_task))
 
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:
         decoder = self.decoder
@@ -643,13 +767,19 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         self._probe_sent_at: float | None = None
         self._last_dgram: tuple[bytes, int, list[P.Frame]] | None = None
         self._last_bus_dgram: tuple[bytes, int, list[P.Frame]] | None = None
+        self._native_hub: Any = None
+        self._native_sock_id: int | None = None
+        self._native_done_fut: asyncio.Future[None] | None = None
+        self._last_native_poll_cfg: tuple[Any, ...] | None = None
         self.dropped_bytes = 0
 
     def _clear_waiters(self) -> None:
         _cleanup_future(self._rx_waiter)
         _cleanup_future(self._sleep_waiter)
+        _cleanup_future(self._native_done_fut)
         self._rx_waiter = None
         self._sleep_waiter = None
+        self._native_done_fut = None
 
     async def _close_with(self, err: str) -> None:
         self._notify_closed(err, "zhonghong UDP session closed")
@@ -657,11 +787,99 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         self._udp_error = None
         self._last_dgram = None
         self._last_bus_dgram = None
+        self._last_native_poll_cfg = None
+        nhub, sid = self._native_hub, self._native_sock_id
+        self._native_hub = None
+        self._native_sock_id = None
+        if nhub is not None and sid is not None:
+            with contextlib.suppress(Exception):
+                nhub.close_udp(sid)
         tr, self._transport = self._transport, None
         if tr is not None:
             tr.close()
 
-    def _sendto(self, data: bytes) -> float:
+    def _can_use_native_udp(self, loop: asyncio.AbstractEventLoop) -> bool:
+        return (
+            self._create_endpoint is None
+            and self._clock is time.monotonic
+            and io_hub_enabled("udp")
+            and "create_datagram_endpoint" not in getattr(loop, "__dict__", {})
+        )
+
+    def _sync_native_udp_poll(self) -> None:
+        hub = self._native_hub
+        sid = self._native_sock_id
+        if hub is None or sid is None:
+            return
+        cfg = self.cfg
+        dedup_enabled = (
+            not self._awaiting_uid
+            and not self._acks
+            and (
+                any(u.on for u in self._unit_states.values())
+                or self._idle_unchanged >= 6
+            )
+        )
+        if self._awaiting_uid or not self._got_frame_flag:
+            params: tuple[Any, ...] = (bool(dedup_enabled), None, b"", 0, b"", 1000, 3)
+            if params == self._last_native_poll_cfg:
+                return
+            self._last_native_poll_cfg = params
+            with contextlib.suppress(Exception):
+                hub.configure_udp_poll(sid, dedup_enabled=bool(dedup_enabled), interval_ms=None)
+            return
+        interval_ms = int(max(50.0, self._effective_interval(cfg.poll_interval) * 1000.0))
+        gw = self.active_gateway
+        primary_payload = P.query_all(gw)
+        secondary_payload = P.query_bus(gw)
+        probe_timeout_ms = int(max(50.0, cfg.probe_timeout * 1000.0))
+        max_failures = int(cfg.max_probe_failures)
+        params = (
+            dedup_enabled,
+            interval_ms,
+            primary_payload,
+            UDP_BUS_POLL_EVERY,
+            secondary_payload,
+            probe_timeout_ms,
+            max_failures,
+        )
+        if params == self._last_native_poll_cfg:
+            return
+        self._last_native_poll_cfg = params
+        with contextlib.suppress(Exception):
+            hub.configure_udp_poll(
+                sid,
+                dedup_enabled=dedup_enabled,
+                interval_ms=interval_ms,
+                primary_payload=primary_payload,
+                secondary_every=UDP_BUS_POLL_EVERY,
+                secondary_payload=secondary_payload,
+                probe_timeout_ms=probe_timeout_ms,
+                max_failures=max_failures,
+            )
+
+    def _after_frames(self) -> None:
+        self._sync_native_udp_poll()
+
+    def _on_acks_changed(self) -> None:
+        self._sync_native_udp_poll()
+
+    def _on_native_closed(self, reason: str) -> None:
+        low = str(reason or "").lower()
+        exc: Exception = TimeoutError(reason) if "udp polls" in low else ConnectionResetError(reason)
+        self._on_udp_error(exc)
+        fut = self._native_done_fut
+        if fut is not None and not fut.done():
+            fut.set_exception(exc)
+
+    def _sendto(self, data: bytes, *, expect_reply: bool = False) -> float:
+        if self._native_hub is not None and self._native_sock_id is not None:
+            t0 = self._clock()
+            try:
+                self._native_hub.send_udp(self._native_sock_id, data, expect_reply=expect_reply)
+            except Exception as exc:
+                raise ConnectionError(f"zhonghong UDP send failed: {exc}") from exc
+            return t0
         tr = self._transport
         if tr is None or tr.is_closing():
             raise ConnectionError("zhonghong gateway not connected")
@@ -670,6 +888,9 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         return t0
 
     async def _send_command_frame(self, data: bytes) -> float:
+        if self._native_hub is not None and self._native_sock_id is not None:
+            self._sync_native_udp_poll()
+            return self._sendto(data, expect_reply=True)
         return self._sendto(data)
 
     async def _wait_rx(self, timeout: float, *, handshake: bool = False) -> None:
@@ -707,16 +928,39 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
     async def _session(self) -> None:
         cfg = self.cfg
         loop = asyncio.get_running_loop()
-        create = self._create_endpoint or loop.create_datagram_endpoint
-        async with asyncio.timeout(cfg.connect_timeout):
-            tr, _ = await create(
-                lambda: _UdpProto(self), remote_addr=(cfg.host, cfg.port)
-            )
-        if self._stopped:
-            tr.close()
-            raise ConnectionError("zhonghong UDP session closed")
-        self._transport = tr
+        opened_native = False
+        if self._can_use_native_udp(loop):
+            hub = get_io_hub()
+            if hub is not None:
+                try:
+                    sid = hub.open_udp(
+                        cfg.host,
+                        cfg.port,
+                        on_datagram=self._on_datagram,
+                        on_closed=self._on_native_closed,
+                    )
+                except NotImplementedError:
+                    opened_native = False
+                else:
+                    if self._stopped:
+                        hub.close_udp(sid)
+                        raise ConnectionError("zhonghong UDP session closed")
+                    self._native_hub = hub
+                    self._native_sock_id = sid
+                    opened_native = True
+        if not opened_native:
+            create = self._create_endpoint or loop.create_datagram_endpoint
+            async with asyncio.timeout(cfg.connect_timeout):
+                tr, _ = await create(
+                    lambda: _UdpProto(self), remote_addr=(cfg.host, cfg.port)
+                )
+            if self._stopped:
+                tr.close()
+                raise ConnectionError("zhonghong UDP session closed")
+            self._transport = tr
         self._clear_waiters()
+        if opened_native:
+            self._native_done_fut = loop.create_future()
         self._udp_error = None
         self._got_frame_flag = False
         self._rx_flag = False
@@ -724,6 +968,7 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         self._last_cmd_ts = None
         self._last_dgram = None
         self._last_bus_dgram = None
+        self._last_native_poll_cfg = None
         self._unit_states.clear()
         self._idle_unchanged = 0
         self.active_gateway = cfg.gateway_addr
@@ -748,6 +993,32 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
             with contextlib.suppress(TimeoutError):
                 await self._wait_rx(wait_s, handshake=True)
         self._awaiting_uid = False
+        if opened_native and self._native_done_fut is not None:
+            self._sync_native_udp_poll()
+            fut = self._native_done_fut
+            poll_guard = max(0.5, min(5.0, float(cfg.poll_interval)))
+            try:
+                while not fut.done():
+                    if self._udp_error is not None:
+                        raise self._udp_error
+                    if (
+                        self._stopped
+                        or self._native_hub is None
+                        or getattr(self._native_hub, "_closed", False)
+                        or self._native_sock_id is None
+                    ):
+                        if self._stopped:
+                            return
+                        raise ConnectionResetError("io_hub closed")
+                    try:
+                        await asyncio.wait_for(asyncio.shield(fut), timeout=poll_guard)
+                    except TimeoutError:
+                        continue
+                await fut
+            finally:
+                if self._native_done_fut is fut:
+                    _cleanup_future(fut)
+            return
         await self._poll_loop()
 
     def _wake_idle_loop(self) -> None:
@@ -813,6 +1084,12 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
         self.active_gateway = frames[0].gateway
         self.probe_failures = 0
         self._awaiting_uid = False
+        if self._native_hub is not None and self._native_sock_id is not None and self.connected:
+            with contextlib.suppress(Exception):
+                rtt = self._native_hub.udp_rtt_ms(self._native_sock_id)
+                if rtt is not None and rtt != self.last_probe_rtt_ms:
+                    self.last_probe_rtt_ms = float(rtt)
+                    self._on_rtt(self.last_probe_rtt_ms)
         if not self.connected:
             self.sessions += 1
             self.connected = True
@@ -836,6 +1113,8 @@ class ZhongHongUdpClient(_ZhongHongBaseClient):
     # -------------------------------------------------------------- sending
 
     def _has_link(self) -> bool:
+        if self._native_hub is not None and self._native_sock_id is not None:
+            return True
         tr = self._transport
         return tr is not None and not tr.is_closing()
 

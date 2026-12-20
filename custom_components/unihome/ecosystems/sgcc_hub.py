@@ -80,6 +80,7 @@ class SgccHub:
         self._store_obj: Any = None
         self._budget_path = self._dir / "budget.json"
         self._session_path = self._dir / "session.json"
+        self._sgcc_app_session_path = self._dir / "sgcc_app_session.json"
         self._csg_session_path = self._dir / "csg_session.json"
         self._api_factory = api_factory
         self._stats_importer = stats_importer
@@ -94,6 +95,8 @@ class SgccHub:
         self._published_stat_segments: dict[str, dict[str, str]] = {}
         self._stats_seeded = False
         self._csg_session_present: bool | None = None
+        self._sgcc_session_present: bool | None = None
+        self._sgcc_app_session_present: bool | None = None
         self._account_data_changed: bool = False
         self._tariff_cache: dict[tuple[Any, ...], Any] = {}
 
@@ -176,25 +179,55 @@ class SgccHub:
     def _has_credentials(self, cfg: dict[str, Any], *, require_password: bool = False) -> bool:
         if self._provider(cfg) == "csg":
             return bool(cfg.get("auth_token") or self._csg_session_present)
+        if self._sgcc_app_session_present or self._sgcc_session_present:
+            return True
         return bool(cfg.get("account") and (not require_password or cfg.get("password")))
 
     async def _async_has_credentials(self, cfg: dict[str, Any], *, require_password: bool = False) -> bool:
         if self._provider(cfg) == "csg":
             if cfg.get("auth_token"):
                 return True
-            if self._csg_session_present is None:
-                self._csg_session_present = bool(await self._run_blocking(self._csg_session_path.is_file))
+            self._csg_session_present = bool(await self._run_blocking(self._csg_session_path.is_file))
             return bool(self._csg_session_present)
-        return bool(cfg.get("account") and (not require_password or cfg.get("password")))
+        if cfg.get("account") and (not require_password or cfg.get("password")):
+            return True
+        from unihome.platforms.sgcc.app_client import has_valid_app_session
+        from unihome.platforms.sgcc.client import has_reusable_session
+
+        self._sgcc_app_session_present = bool(
+            await self._run_blocking(has_valid_app_session, self._sgcc_app_session_path)
+        )
+        if self._sgcc_app_session_present:
+            return True
+        self._sgcc_session_present = bool(
+            await self._run_blocking(
+                has_reusable_session,
+                self._session_path,
+                account=str(cfg.get("account") or ""),
+            )
+        )
+        return bool(self._sgcc_session_present)
 
     def start(self) -> None:
         """Start periodic background refresh if SGCC is enabled, or stop if disabled."""
         cfg = self._cfg()
-        has_creds = (
-            bool(cfg.get("auth_token") or self._csg_session_present is not False)
-            if self._provider(cfg) == "csg"
-            else self._has_credentials(cfg)
-        )
+        if self._provider(cfg) == "csg":
+            has_creds = bool(cfg.get("auth_token") or self._csg_session_present is True)
+            if not has_creds and self._csg_session_present is None:
+                has_creds = self._csg_session_path.is_file()
+        else:
+            has_creds = bool(
+                (cfg.get("account") and cfg.get("password"))
+                or self._sgcc_app_session_present is True
+                or self._sgcc_session_present is True
+            )
+            if not has_creds and (
+                self._sgcc_app_session_present is None or self._sgcc_session_present is None
+            ):
+                has_creds = (
+                    (self._sgcc_app_session_present is None and self._sgcc_app_session_path.is_file())
+                    or (self._sgcc_session_present is None and self._session_path.is_file())
+                )
         if not cfg.get("enabled") or not has_creds:
             if self._task is not None:
                 task, self._task = self._task, None
@@ -233,7 +266,7 @@ class SgccHub:
         first = True
         while True:
             cfg = self._cfg()
-            if not cfg.get("enabled") or not await self._async_has_credentials(cfg):
+            if not cfg.get("enabled") or not await self._async_has_credentials(cfg, require_password=True):
                 break
             hours = max(1, int(cfg.get("fresh_hours") or FRESH_HOURS_DEFAULT))
             delay: float = hours * 3600
@@ -242,7 +275,7 @@ class SgccHub:
                 delay = await self._first_delay(delay)
             await asyncio.sleep(delay)
             cfg = self._cfg()
-            if not cfg.get("enabled") or not await self._async_has_credentials(cfg):
+            if not cfg.get("enabled") or not await self._async_has_credentials(cfg, require_password=True):
                 break
             try:
                 await self.async_sync(force=False)
@@ -280,6 +313,13 @@ class SgccHub:
                 state_path=self._csg_session_path,
                 login_gate=gate,
             )
+        from unihome.platforms.sgcc.app_client import SGCCAppApi, has_valid_app_session
+
+        if has_valid_app_session(self._sgcc_app_session_path):
+            return SGCCAppApi(
+                phone=str(cfg.get("account") or ""),
+                state_path=self._sgcc_app_session_path,
+            )
         from unihome.platforms.sgcc.client import SGCCApi
 
         return SGCCApi(
@@ -288,6 +328,55 @@ class SgccHub:
             state_path=self._session_path,
             login_gate=gate,
         )
+
+    def _make_sgcc_app_api(self, phone: str = "") -> Any:
+        from unihome.platforms.sgcc.app_client import SGCCAppApi
+
+        return SGCCAppApi(
+            phone=phone or str(self._cfg().get("account") or ""),
+            state_path=self._sgcc_app_session_path,
+        )
+
+    @staticmethod
+    def _call_and_close(api: Any, fn: Callable[[Any], Any]) -> Any:
+        try:
+            return fn(api)
+        finally:
+            close = getattr(api, "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+
+    async def async_sgcc_sms_send(self, phone: str) -> dict[str, str]:
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_sgcc_app_api(phone),
+                lambda api: api.send_login_sms(phone),
+            )
+        )
+
+    async def async_sgcc_sms_login(
+        self,
+        phone: str,
+        code: str,
+        code_key: str = "",
+        business_type: str = "",
+    ) -> dict[str, Any]:
+        res = await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_sgcc_app_api(phone),
+                lambda api: api.login_with_sms(
+                    phone,
+                    code,
+                    code_key=code_key,
+                    business_type=business_type,
+                ),
+            )
+        )
+        self.cooldown_until = 0.0
+        self.last_error = ""
+        self._sgcc_app_session_present = True
+        return res
 
     def _make_csg_auth_api(self) -> Any:
         from unihome.platforms.sgcc.csg_client import CSGApi
@@ -300,18 +389,51 @@ class SgccHub:
         )
 
     async def async_csg_qr_start(self, channel: str = "app") -> dict[str, str]:
-        return await self._run_blocking(lambda: self._make_csg_auth_api().create_login_qr(channel))
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.create_login_qr(channel),
+            )
+        )
 
     async def async_csg_qr_poll(self, login_id: str) -> tuple[bool, str]:
-        return await self._run_blocking(lambda: self._make_csg_auth_api().poll_login_qr(login_id))
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.poll_login_qr(login_id),
+            )
+        )
 
     async def async_csg_sms_send(self, phone: str) -> bool:
-        return await self._run_blocking(lambda: self._make_csg_auth_api().send_login_sms(phone))
+        return await self._run_blocking(
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.send_login_sms(phone),
+            )
+        )
 
     async def async_csg_sms_login(self, phone: str, code: str, password: str = "") -> str:
         return await self._run_blocking(
-            lambda: self._make_csg_auth_api().login_with_sms(phone, code, password)
+            lambda: self._call_and_close(
+                self._make_csg_auth_api(),
+                lambda api: api.login_with_sms(phone, code, password),
+            )
         )
+
+    async def async_import_sgcc_session(self, raw_session: str = "", *, account: str = "") -> dict[str, Any]:
+        """Validate and store a browser-verified 95598 session, clearing cooldown locks."""
+        from unihome.platforms.sgcc.client import import_session_state
+
+        await self._run_blocking(
+            import_session_state,
+            self._session_path,
+            account=account,
+            raw_session=raw_session,
+        )
+        self.cooldown_until = 0.0
+        self.last_error = ""
+        self._sgcc_session_present = True
+        return await self.async_status_payload()
 
     async def async_clear_bad_password_cache(self) -> bool:
         """Clear cached SGCC bad-password mark so re-saved credentials can attempt login."""
@@ -335,12 +457,14 @@ class SgccHub:
 
         api = self._make_api(cfg)
         ver_before = getattr(self._store, "version", None)
+        updated_ids: list[str] = []
+        supports_save = False
+        succeeded = False
         try:
             api.connect()
             today = dt.date.today()
             yesterday = today - dt.timedelta(days=1)
             raw_accounts = api.accounts()
-            updated_ids: list[str] = []
             upsert_fn = self._store.upsert_account
             supports_save = _util.accepts_kw(upsert_fn, "save")
             for acct in raw_accounts:
@@ -377,6 +501,38 @@ class SgccHub:
                 for s, e in _year_spans(since, yesterday):
                     raw_daily.extend(api.daily(acct, s, e))
 
+                charge_detail_fn = getattr(api, "current_month_charge_detail", None)
+                if callable(charge_detail_fn):
+                    try:
+                        detail = charge_detail_fn(acct, yesterday.year, yesterday.month)
+                    except Exception as err:
+                        _LOG.debug("CSG charge detail skipped for %s: %s", uid, err)
+                        detail = None
+                    if isinstance(detail, dict):
+                        daily_chgs = detail.get("daily_charges") or {}
+                        daily_pwrs = detail.get("daily_powers") or {}
+                        seen_days: set[str] = set()
+                        for r in raw_daily:
+                            d_key = str(r.get("day") or "")[:10]
+                            if d_key:
+                                seen_days.add(d_key)
+                                if d_key in daily_chgs:
+                                    r["dayEleCost"] = daily_chgs[d_key]
+                        for d_key, pwr_val in daily_pwrs.items():
+                            if d_key not in seen_days:
+                                raw_daily.append({
+                                    "day": d_key,
+                                    "dayElePq": pwr_val,
+                                    **({"dayEleCost": daily_chgs[d_key]} if d_key in daily_chgs else {}),
+                                })
+                        ladder_meta = {
+                            k: detail[k]
+                            for k in ("month", "tier", "tariff", "remaining_kwh", "total_cost")
+                            if detail.get(k) is not None
+                        }
+                        if any(k in ladder_meta for k in ("tier", "tariff", "total_cost")):
+                            meta["csg_ladder"] = ladder_meta
+
                 upsert_kw: dict[str, Any] = {
                     "meta": meta,
                     "balance": bal,
@@ -388,15 +544,16 @@ class SgccHub:
                     upsert_kw["save"] = False
                 upsert_fn(uid, **upsert_kw)
                 updated_ids.append(uid)
-            ver_after = getattr(self._store, "version", None)
-            self._account_data_changed = (
-                (ver_before is None and bool(updated_ids))
-                or (ver_before != ver_after)
-            )
-            if save and supports_save and self._account_data_changed:
-                self._flush_store_sync()
+            succeeded = True
             return updated_ids
         finally:
+            ver_after = getattr(self._store, "version", None)
+            if (ver_before is None and bool(updated_ids)) or (ver_before != ver_after):
+                self._account_data_changed = True
+            if supports_save and self._account_data_changed and (save or not succeeded):
+                with contextlib.suppress(Exception):
+                    self._flush_store_sync()
+                    self._account_data_changed = False
             self.cooldown_until = max(self.cooldown_until, float(api.cooldown_until or 0.0))
             # one SGCCApi (cookie jar, HTTP opener) per sync: release it, also after a failure
             close = getattr(api, "close", None)
@@ -560,7 +717,6 @@ class SgccHub:
 
     def _persist_sync_meta_sync(self, synced_at: float) -> None:
         data_changed = self._account_data_changed
-        self._account_data_changed = False
         compact_stats = self._compact_published_stats()
         compact_segs = self._compact_published_segments()
         load_fn = getattr(self._store, "load", None)
@@ -584,6 +740,7 @@ class SgccHub:
                         meta["last_sync_at"] = synced_at
                 if dirty:
                     save_fn()
+                self._account_data_changed = False
             return
         put_meta = getattr(self._store, "put_meta", None)
         if callable(put_meta):
@@ -596,6 +753,7 @@ class SgccHub:
                 not callable(get_meta) or get_meta("published_stat_segments") != compact_segs
             )
             if not (data_changed or stats_dirty or segs_dirty or not has_last):
+                self._account_data_changed = False
                 return
             if _util.accepts_kw(put_meta, "save"):
                 if compact_stats is not None:
@@ -609,6 +767,9 @@ class SgccHub:
                 if compact_segs is not None:
                     put_meta("published_stat_segments", compact_segs)
                 put_meta("last_sync_at", synced_at)
+            self._account_data_changed = False
+        elif not data_changed:
+            self._account_data_changed = False
 
     def _prepare_sync_outputs(
         self,
@@ -640,24 +801,37 @@ class SgccHub:
             if not force and self.last_sync_at and (time.time() - self.last_sync_at) < fresh_s:
                 return {"skipped": True, "reason": "fresh", "status": await self.async_status_payload()}
 
-            from unihome.platforms.sgcc.client import ApiError
+            from unihome.platforms.sgcc.client import ApiAuthError, ApiError, ApiSessionDead
 
             try:
                 account_ids = await self._run_blocking(self._sync_blocking, cfg, save=False)
             except ApiError as err:
                 self.last_error = str(err)
+                if isinstance(err, (ApiSessionDead, ApiAuthError)):
+                    self._csg_session_present = None
+                    self._sgcc_app_session_present = None
+                    self._sgcc_session_present = None
                 raise
 
+            try:
+                series_list, status = await self._run_blocking(
+                    self._prepare_sync_outputs,
+                    cfg,
+                    account_ids,
+                )
+                imported = self._publish_statistics(series_list)
+            except Exception:
+                if self._account_data_changed:
+                    with contextlib.suppress(Exception):
+                        await self._run_blocking(self._flush_store_sync)
+                        self._account_data_changed = False
+                raise
+
+            sync_ts = time.time()
+            await self._run_blocking(self._persist_sync_meta_sync, sync_ts)
             self.last_error = ""
-            self.last_sync_at = time.time()
+            self.last_sync_at = sync_ts
             self._meta_loaded = True
-            series_list, status = await self._run_blocking(
-                self._prepare_sync_outputs,
-                cfg,
-                account_ids,
-            )
-            imported = self._publish_statistics(series_list)
-            await self._run_blocking(self._persist_sync_meta_sync, self.last_sync_at)
             self._notify_listeners()
             return {
                 "skipped": False,
@@ -668,11 +842,11 @@ class SgccHub:
 
     def _build_account_record(self, uid: str, override: str) -> dict[str, Any]:
         from unihome.platforms.sgcc.statistics import cost_statistic_id as _cost_sid, display_tag, usage_statistic_id as _usage_sid
-        from unihome.platforms.sgcc.tariff import month_status, price_table
+        from unihome.platforms.sgcc.tariff import daily_costs, month_status, price_table
 
         snap = self._store.account_snapshot(uid)
         tariff = self._get_calibrated_tariff(uid, snap, override)
-        ms = month_status(tariff, snap["daily"], months=snap["months"])
+        ms = month_status(tariff, snap["daily"], months=snap["months"], meta=snap["meta"])
         monthly_history = []
         for m in snap["months"][-24:]:
             mon = m.get("month")
@@ -690,6 +864,17 @@ class SgccHub:
             })
         bal = dict(snap["balance"] or {})
         latest_day = snap["daily"][-1] if snap["daily"] else {}
+        latest_date = latest_day.get("date")
+        last_day_cost: float | None = None
+        last_day_cost_estimated: bool | None = None
+        if latest_date:
+            for row in daily_costs(tariff, snap["daily"], snap["months"]):
+                if row.get("date") == latest_date:
+                    cost_val = row.get("cost")
+                    if isinstance(cost_val, (int, float)) and not isinstance(cost_val, bool):
+                        last_day_cost = round(float(cost_val), 2)
+                        last_day_cost_estimated = bool(row.get("estimated", True))
+                    break
         usage_sid_fn = globals().get("usage_statistic_id") or _usage_sid
         cost_sid_fn = globals().get("cost_statistic_id") or _cost_sid
         try:
@@ -719,6 +904,8 @@ class SgccHub:
             "month_estimate": estimate_val,
             "last_day_usage": latest_day.get("total_usage"),
             "last_day_date": latest_day.get("date"),
+            "last_day_cost": last_day_cost,
+            "last_day_cost_estimated": last_day_cost_estimated,
             "month": ms,
             "monthly_history": monthly_history,
             "price_table": price_table(tariff),
@@ -756,19 +943,31 @@ class SgccHub:
                 "month_estimate": rec["raw_month_estimate"],
                 "last_day_usage": rec["last_day_usage"],
                 "last_day_date": rec["last_day_date"],
+                "last_day_cost": rec["last_day_cost"],
+                "last_day_cost_estimated": rec["last_day_cost_estimated"],
                 "month": rec["month"],
                 "monthly_history": rec["monthly_history"],
                 "price_table": rec["price_table"],
                 "synced_at": rec["synced_at"],
             })
 
+        from unihome.platforms.sgcc.app_client import has_valid_app_session
+        from unihome.platforms.sgcc.client import has_reusable_session
+
         has_csg_sess = bool(cfg.get("auth_token") or self._csg_session_path.is_file())
         self._csg_session_present = bool(self._csg_session_present or has_csg_sess) if cfg.get("auth_token") else has_csg_sess
+        has_sgcc_app_sess = has_valid_app_session(self._sgcc_app_session_path)
+        self._sgcc_app_session_present = has_sgcc_app_sess
+        has_sgcc_sess = has_reusable_session(self._session_path, account=account)
+        self._sgcc_session_present = has_sgcc_sess
         return {
             "enabled": bool(cfg.get("enabled")),
             "provider": self._provider(cfg),
             "account_masked": masked_account,
             "has_password": bool(cfg.get("password")),
+            "has_sgcc_app_session": has_sgcc_app_sess,
+            "sgcc_channel": "app_sms" if has_sgcc_app_sess else "web",
+            "has_sgcc_session": has_sgcc_sess,
             "has_token": has_csg_sess,
             "tariff_override": override,
             "daily_budget": budget_status(self._budget_path, budget=budget),

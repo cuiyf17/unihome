@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ._common import str_pairs
 from .migrate_model import (
     _ATTR_CANON,
     _canon_attr,
@@ -76,7 +77,7 @@ def _extract_dids_from_token(token: str) -> tuple[set[str], set[str], set[str]]:
             dids.add(candidate)
         elif candidate.startswith("lumi."):
             dids.add(candidate.lower())
-            ieee = candidate[5:].lower().lstrip("0x")
+            ieee = candidate[5:].lower().removeprefix("0x")
             if ieee:
                 dids.add(ieee)
         elif candidate.startswith("0x") and len(candidate) >= 10:
@@ -109,13 +110,13 @@ def extract_device_keys(dev: DeviceSnapshot) -> dict[str, Any]:
     for m in dev.extra_macs:
         _record_mac(m, macs, ble_ids)
 
-    for _dom, val in dev.identifiers:
+    for _dom, val in str_pairs(dev.identifiers):
         d, b, m = _extract_dids_from_token(val)
         dids.update(d)
         ble_ids.update(b)
         macs.update(m)
 
-    for ctype, cval in dev.connections:
+    for ctype, cval in str_pairs(dev.connections):
         low_type = str(ctype).lower()
         if _record_mac(cval, macs, ble_ids, as_ble=(low_type in ("bluetooth", "ble"))):
             continue
@@ -398,7 +399,7 @@ def _match_entities_for_devices(
     for td_id, td in target_devices_by_id.items():
         pool: list[EntitySnapshot] = list(target_by_dev.get(td_id, []))
         seen_eids = {e.entity_id for e in pool}
-        for dom, val in td.identifiers:
+        for dom, val in str_pairs(td.identifiers):
             if dom == TARGET_DOMAIN:
                 for te in target_by_did.get(val, []):
                     if te.entity_id not in seen_eids:
@@ -410,7 +411,7 @@ def _match_entities_for_devices(
     td_by_did: dict[str, DeviceSnapshot] = {}
     td_by_mac: dict[str, DeviceSnapshot] = {}
     for td in target_devices_by_id.values():
-        for dom, val in td.identifiers:
+        for dom, val in str_pairs(td.identifiers):
             if dom == TARGET_DOMAIN and val not in td_by_did:
                 td_by_did[val] = td
         for mac in extract_device_keys(td)["macs"]:

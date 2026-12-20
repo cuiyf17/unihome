@@ -143,6 +143,7 @@ async def test_scan_lan_brands_concurrent_tolerance_and_hints():
         "daikin": _fail_daikin,
         "broadlink": AsyncMock(return_value=[SimpleNamespace(host="10.0.0.30", port=80, mac="112233445566", name="AUX AC", model="AUX", devtype=0x4E2A)]),
         "tuya": AsyncMock(return_value=[SimpleNamespace(host="10.0.0.40", port=6668, gw_id="dev1", version="3.3", product_key="pk1", name="Plug")]),
+        "panasonic": AsyncMock(return_value=[]),
         "aqara": AsyncMock(return_value=[]),
     }
 

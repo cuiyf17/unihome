@@ -3,8 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.components import lock as ha_lock
-from homeassistant.components.lock import LockEntity
+from homeassistant.components.lock import LockEntity, LockEntityFeature
 
 from unihome.core.values import safe_bool
 
@@ -26,10 +25,9 @@ class UniHomeLock(UniHomeEntity, LockEntity):
             locked_writable = True if prop is None else bool(getattr(prop, "writable", False))
         self._can_lock = bool(self.has_action("lock") or locked_writable)
         self._can_unlock = bool(self.has_action("unlock") or locked_writable)
-        lf_cls = getattr(ha_lock, "LockEntityFeature", None)
-        if lf_cls is not None:
-            open_flag = getattr(lf_cls, "OPEN", 0) if self.has_action("open") else 0
-            self._attr_supported_features = lf_cls(open_flag)
+        self._attr_supported_features = (
+            LockEntityFeature.OPEN if self.has_action("open") else LockEntityFeature(0)
+        )
 
     async def async_lock(self, **kwargs: Any) -> None:
         if not self._can_lock:

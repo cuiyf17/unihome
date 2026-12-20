@@ -145,7 +145,7 @@ LHPA200_PROFILE = HaierProfile(
             device_class="energy",
             cloud_key="energySaved",
         ),
-        HaierAttrSpec("dual_heater", "双源速热", "switch", writable=True, cloud_key="dualHeaterMode"),
+        HaierAttrSpec("dual_heater", "双源速热", "switch", writable=True, cloud_key="dualHeaterMode", entity_category="config"),
         HaierAttrSpec(
             "odd_hot_water",
             "剩余热水量",
@@ -162,7 +162,7 @@ LHPA200_PROFILE = HaierProfile(
             value_map=(("1", "保温"), ("2", "加热")),
         ),
         # Cloud digital-model reservation, limit, and clock attributes (piids 15..31).
-        HaierAttrSpec("resn1_running", "预约1启停", "switch", writable=True, cloud_key="resn1RunningStatus"),
+        HaierAttrSpec("resn1_running", "预约1启停", "switch", writable=True, cloud_key="resn1RunningStatus", entity_category="config"),
         HaierAttrSpec(
             "resn1_cycle",
             "预约1循环",
@@ -207,7 +207,7 @@ LHPA200_PROFILE = HaierProfile(
             int_value=True,
         ),
         HaierAttrSpec("resn1_result", "预约1执行结果", "binary_sensor", cloud_key="resn1Result"),
-        HaierAttrSpec("resn2_running", "预约2启停", "switch", writable=True, cloud_key="resn2RunningStatus"),
+        HaierAttrSpec("resn2_running", "预约2启停", "switch", writable=True, cloud_key="resn2RunningStatus", entity_category="config"),
         HaierAttrSpec(
             "resn2_cycle",
             "预约2循环",
@@ -815,6 +815,10 @@ def profile_from_digital_model(
                 known_cloud.add(ckey)
                 known_keys.add(key)
                 continue
+            if not readable and not writable:
+                known_cloud.add(ckey)
+                known_keys.add(key)
+                continue
             if is_bool and len(dlist) == 2:
                 plat = "switch" if writable else "binary_sensor"
                 attrs.append(HaierAttrSpec(key, desc, plat, writable=writable, cloud_key=ckey))
@@ -904,6 +908,13 @@ def profile_from_digital_model(
                 )
         elif vtype == "TIME" and writable:
             attrs.append(HaierAttrSpec(key, desc, "time", writable=True, cloud_key=ckey))
+        elif vtype == "BOOLEAN":
+            if not readable and not writable:
+                known_cloud.add(ckey)
+                known_keys.add(key)
+                continue
+            plat = "switch" if writable else "binary_sensor"
+            attrs.append(HaierAttrSpec(key, desc, plat, writable=writable, cloud_key=ckey))
         known_cloud.add(ckey)
         known_keys.add(key)
 
@@ -960,10 +971,22 @@ def profile_descriptors(model: str) -> list[dict[str, Any]]:
     ]
 
 
+_POWER_MIOT_KEYS: frozenset[str] = frozenset({
+    "power",
+    "on",
+    "on_off",
+    "on_off_status",
+    "power_status",
+    "power_switch",
+})
+
 _MIOT_PROP_MAP: dict[str, tuple[str, str]] = {
     "power": ("on", "00000006"),
     "on": ("on", "00000006"),
+    "on_off": ("on", "00000006"),
     "on_off_status": ("on", "00000006"),
+    "power_status": ("on", "00000006"),
+    "power_switch": ("on", "00000006"),
     "mode": ("mode", "00000008"),
     "operation_mode": ("mode", "00000008"),
     "heating_mode": ("mode", "00000008"),
@@ -1038,6 +1061,8 @@ def profile_spec_doc(model_or_profile: str | HaierProfile) -> dict[str, Any]:
     props: list[dict[str, Any]] = []
     for idx, attr in enumerate(prof.attrs):
         if attr.key == "scour_target_temp" and has_primary_target:
+            prop_name, prop_code = attr.key.replace("_", "-"), f"{0x00001000 + idx:08X}"
+        elif attr.key in _POWER_MIOT_KEYS and attr.platform != "switch":
             prop_name, prop_code = attr.key.replace("_", "-"), f"{0x00001000 + idx:08X}"
         else:
             prop_name, prop_code = _MIOT_PROP_MAP.get(

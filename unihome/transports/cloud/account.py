@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import secrets
 import time
@@ -285,15 +286,29 @@ class CloudAccount:
                 return retry_key
         return None
 
-    async def _bindkey(self, did: str, warnings: list[str], pdid: int = 0) -> tuple[str, str | None]:
+    async def _bindkey(
+        self,
+        did: str,
+        warnings: list[str],
+        pdid: int = 0,
+        abort_event: asyncio.Event | None = None,
+    ) -> tuple[str, str | None]:
+        if abort_event is not None and abort_event.is_set():
+            return did, None
         async with self._sem:
+            if abort_event is not None and abort_event.is_set():
+                return did, None
             try:
                 return did, await self._call_ble_bindkey(did, pdid=pdid)
             except TransportError as e:
-                warnings.append(f"bindkey {did}: {e}")
+                status = getattr(e, "status", None)
+                if abort_event is not None and (status in (401, 403, 404) or isinstance(e, AuthError)):
+                    abort_event.set()
+                if status not in (403, 404):
+                    warnings.append(f"bindkey {did}: {e}")
                 return did, None
 
-    async def sync_account(self) -> AccountSnapshot:
+    async def sync_account(self, *, bindkey_budget_s: float = 25.0) -> AccountSnapshot:
         """Devices are required; rooms, bindkeys and the central cert are best
         effort and reported in ``warnings`` when they fail."""
         snap = AccountSnapshot(region=self.region, auth_style=self.api.style,
@@ -404,14 +419,46 @@ class CloudAccount:
                     if self.api.style == "oauth":
                         stop_ble = True
             if not stop_ble and len(ble_devs) > 1:
-                for did, key in await asyncio.gather(
-                    *(
-                        self._bindkey(d.did, snap.warnings, pdid=_extract_device_pdid(d))
-                        for d in ble_devs[1:]
+                abort_event = asyncio.Event()
+                tasks = [
+                    asyncio.create_task(
+                        self._bindkey(
+                            d.did,
+                            snap.warnings,
+                            pdid=_extract_device_pdid(d),
+                            abort_event=abort_event,
+                        )
                     )
-                ):
-                    if key:
-                        snap.ble_bindkeys[did] = key
+                    for d in ble_devs[1:]
+                ]
+                budget = max(0.05, float(bindkey_budget_s))
+                completed = 0
+                try:
+                    async with asyncio.timeout(budget):
+                        for fut in asyncio.as_completed(tasks):
+                            did, key = await fut
+                            completed += 1
+                            if key:
+                                snap.ble_bindkeys[did] = key
+                except TimeoutError:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                        elif not t.cancelled():
+                            with contextlib.suppress(Exception):
+                                did, key = t.result()
+                                if key and did not in snap.ble_bindkeys:
+                                    snap.ble_bindkeys[did] = key
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    snap.warnings.append(
+                        f"ble bindkeys partial ({completed}/{len(tasks)} fetched within {budget:.1f}s budget)"
+                    )
+                except BaseException:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
 
         if self.want_central_cert:
             if self.api.style != "oauth":

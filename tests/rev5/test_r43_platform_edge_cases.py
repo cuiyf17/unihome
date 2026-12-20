@@ -455,3 +455,60 @@ def test_event_na_fallback_and_collision_preservation() -> None:
     assert attrs["source_p2"] == "knob"
     assert attrs["angle"] == 30
     assert attrs["angle_p1"] == 60
+
+
+def test_event_attributes_resolves_spec_value_list_labels() -> None:
+    """Spec-backed event argument enums (e.g. loock.lock.t1pro operation-method) expose readable labels."""
+    from unihome.core.spec import DeviceSpec, SpecProperty, SpecService, Urn, ValueListItem
+
+    op_prop = SpecProperty(
+        siid=2,
+        piid=1,
+        urn=Urn.parse("urn:miot-spec-v2:property:operation-method:00000096:loock-t1pro:1"),
+        format="uint8",
+        access=(),
+        value_list=(
+            ValueListItem(1, "Password"),
+            ValueListItem(2, "Fingerprint"),
+            ValueListItem(6, "NFC"),
+        ),
+    )
+    spec = DeviceSpec(
+        urn=Urn.parse("urn:miot-spec-v2:device:lock:0000A038:loock-t1pro:1"),
+        services={
+            2: SpecService(
+                siid=2,
+                urn=Urn.parse("urn:miot-spec-v2:service:lock:00007855:loock-t1pro:1"),
+                properties={1: op_prop},
+            )
+        },
+    )
+
+    ev = Event(
+        did="lock1",
+        siid=2,
+        eiid=1,
+        args=[{"piid": 1, "value": 2}, {"piid": 2, "value": 7}],
+        source=TransportKind.CLOUD_MQTT,
+    )
+    attrs = event_attributes(ev, spec)
+    assert attrs["arg_1"] == 2
+    assert attrs["arg_1_label"] == "Fingerprint"
+    assert attrs["operation_method"] == "Fingerprint"
+    assert attrs["method"] == "Fingerprint"
+    assert attrs["arg_2"] == 7
+
+    # Unlisted integer preserves raw arg without fabricating label
+    ev_unlisted = Event(did="lock1", siid=2, eiid=1, args=[{"piid": 1, "value": 99}], source=TransportKind.CLOUD_MQTT)
+    attrs_unlisted = event_attributes(ev_unlisted, spec)
+    assert attrs_unlisted["arg_1"] == 99
+    assert "arg_1_label" not in attrs_unlisted
+    assert "operation_method" not in attrs_unlisted
+    assert "method" not in attrs_unlisted
+
+    # Bool True must not match int 1 ("Password") on uint8 prop
+    ev_bool = Event(did="lock1", siid=2, eiid=1, args=[{"piid": 1, "value": True}], source=TransportKind.CLOUD_MQTT)
+    attrs_bool = event_attributes(ev_bool, spec)
+    assert attrs_bool["arg_1"] is True
+    assert "arg_1_label" not in attrs_bool
+    assert "operation_method" not in attrs_bool

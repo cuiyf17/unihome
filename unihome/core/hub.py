@@ -19,15 +19,31 @@ import re
 import sys
 import time
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Set as AbstractSet
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
 from unihome.core import bus as topics
 from unihome.core.bus import EventBus
+from unihome.core.device_state import (
+    DeviceAvailability,
+    DeviceCapabilities,
+    DeviceControlAuthority,
+    DeviceIdentity,
+)
+from unihome.core.scale_s400 import (
+    S400_EVENT_EIID,
+    S400_EVENT_SIID,
+    S400_VIRTUAL_SIID,
+    decode_s400_packed,
+    extract_s400_event_raw,
+    is_s400_model,
+)
 from unihome.core.spec import _PLACEHOLDER_SPEC_PREFIXES, INT_FORMATS, DeviceSpec, SpecError, SpecLoader
 from unihome.core.types import (
+    CLIENT_FILLED_ORIGIN,
+    SUPERSEDED_WRITE_ORIGIN,
     DEFAULT_PRIORITY,
     ActionCall,
     DeviceInfo,
@@ -44,6 +60,7 @@ from unihome.core.values import (
     coerce_value,
     decode_value,
 )
+from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, TransportError
 
 if TYPE_CHECKING:
     from unihome.core.entities import EntityDesc, Overrides
@@ -57,16 +74,35 @@ _VIRTUAL_SENSOR_SIID = 90
 _VIRTUAL_PROP_NAMES: dict[int, tuple[str, ...]] = {
     1: ("temperature",),
     2: ("relative-humidity", "humidity"),
-    3: ("battery-level",),
+    3: ("battery-level", "battery"),
     4: ("illumination", "illuminance"),
     5: ("contact-state", "door-state", "window-state"),
     6: ("occupancy-status", "motion-state", "presence-status"),
     7: ("no-one-duration", "no-motion-duration"),
     8: ("submersion-state", "water-leak"),
     9: ("smoke-status", "smoke-concentration", "status"),
+    20: ("near-occupancy", "customized-property-1"),
+    21: ("no-one-duration",),
+    22: ("has-someone-duration",),
+    23: ("occupancy-status",),
+    24: ("customized-property-1",),
+    25: ("moisture", "soil-moisture"),
+    26: ("conductivity", "soil-conductivity"),
+    27: ("hcho-density", "formaldehyde"),
+    28: ("co2-density",),
+    29: ("atmospheric-pressure",),
+    30: ("pm2.5-density",),
+    31: ("pm10-density",),
+    32: ("voltage",),
+    33: ("low-battery", "battery-low"),
+    34: ("gas-concentration", "gas-sensor-state"),
+    35: ("filter-left-level", "brush-left-level"),
+    36: ("detection-distance", "target-distance"),
 }
 
 # BleAdapter direct virtual readings (siid 2..5) -> semantic index in _VIRTUAL_PROP_NAMES.
+# Keys 10 (action) and 11 (rssi) are reserved by XiaomiHub's SENSOR_SIID=90 table,
+# so BLE-only virtual props use 20..24 to avoid RSSI/action collisions.
 _BLE_TO_VIRTUAL_PIID: dict[tuple[int, int], int] = {
     (2, 1): 1,   # temperature
     (2, 2): 2,   # humidity
@@ -76,10 +112,28 @@ _BLE_TO_VIRTUAL_PIID: dict[tuple[int, int], int] = {
     (4, 2): 6,   # motion
     (4, 3): 8,   # moisture_leak
     (4, 4): 9,   # smoke
+    (4, 12): 20, # occupancy_close_range
     (5, 1): 7,   # no_motion
+    (5, 5): 23,  # occupancy_zones_mask
+    (5, 10): 21, # no_one_minutes
+    (5, 11): 22, # has_someone_minutes
+    (5, 12): 24, # occupancy_close_range_mask
+    (2, 4): 25,  # soil_moisture
+    (2, 5): 26,  # conductivity
+    (2, 6): 27,  # formaldehyde
+    (2, 8): 28,  # co2
+    (2, 9): 29,  # pressure
+    (2, 10): 30, # pm25
+    (2, 11): 31, # pm10
+    (3, 2): 32,  # voltage
+    (3, 3): 33,  # battery_low
+    (4, 5): 34,  # gas
+    (5, 2): 35,  # consumable
+    (5, 6): 36,  # occupancy_distance_m
 }
 
 
+_BLE_VIRTUAL_ORIGIN = "ble_virtual"
 _UNSET = object()
 
 
@@ -89,6 +143,15 @@ def _is_ble_source(source: Any) -> bool:
     if type(source) is str:
         return source == "ble"
     return source == "ble" or getattr(source, "value", None) == "ble" or str(source) == "ble"
+
+
+def _is_ble_virtual_pv(pv: PropValue) -> bool:
+    if pv.origin == _BLE_VIRTUAL_ORIGIN:
+        return True
+    src = pv.source
+    return src is not None and (
+        src is TransportKind.BLE or (type(src) is not TransportKind and _is_ble_source(src))
+    )
 
 
 _PLACEHOLDER_MODEL_PREFIXES = _PLACEHOLDER_SPEC_PREFIXES
@@ -171,11 +234,109 @@ class DeviceRecord:
     field_rank: dict[str, int] = field(default_factory=dict)
     availability: dict[Any, bool] = field(default_factory=dict)
     last_seen: float = field(default_factory=time.monotonic)
+    identity: DeviceIdentity = field(init=False)
+    capabilities: DeviceCapabilities = field(default_factory=DeviceCapabilities)
+    availability_state: DeviceAvailability = field(init=False)
+    control: DeviceControlAuthority = field(init=False)
     _sources_frozen: frozenset[TransportKind] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.identity = DeviceIdentity(
+            did=self.info.did,
+            name=self.info.name or "",
+            model=self.info.model or "",
+            urn=self.info.urn or "",
+            mac=self.info.mac or "",
+        )
+        self.availability_state = DeviceAvailability(
+            by_source=self.availability,
+            online=self.info.online,
+            last_seen=self.last_seen,
+        )
+        self.control = DeviceControlAuthority(transport_rank=self.field_rank)
 
 
 def _rank(source: TransportKind | None) -> int:
     return DEFAULT_PRIORITY.get(source, _UNRANKED) if source is not None else _UNRANKED
+
+
+def _unpack_prop_key(key: object) -> tuple[str, int, int] | None:
+    if isinstance(key, PropKey):
+        return (key.did, key.siid, key.piid)
+    if isinstance(key, tuple) and len(key) == 3:
+        return (str(key[0]), int(key[1]), int(key[2]))
+    return None
+
+
+class _HubStateView(MutableMapping[PropKey, PropValue]):
+    """Zero-overhead MutableMapping adapter exposing ``Hub._did_values`` as ``Hub._state``."""
+
+    __slots__ = ("_did_values",)
+
+    def __init__(self, did_values: dict[str, dict[tuple[int, int], PropValue]]) -> None:
+        self._did_values = did_values
+
+    def __getitem__(self, key: PropKey | tuple[str, int, int]) -> PropValue:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            raise KeyError(key)
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        if dmap is None:
+            raise KeyError(key)
+        return dmap[(siid, piid)]
+
+    def __setitem__(self, key: PropKey | tuple[str, int, int], value: PropValue) -> None:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            raise TypeError(f"expected PropKey or (did, siid, piid) tuple, got {type(key).__name__}")
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        if dmap is None:
+            self._did_values[did] = {(siid, piid): value}
+        else:
+            dmap[(siid, piid)] = value
+
+    def __delitem__(self, key: PropKey | tuple[str, int, int]) -> None:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            raise KeyError(key)
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        if dmap is None:
+            raise KeyError(key)
+        del dmap[(siid, piid)]
+        if not dmap:
+            self._did_values.pop(did, None)
+
+    def __iter__(self) -> Iterator[PropKey]:
+        for did, dmap in list(self._did_values.items()):
+            for siid, piid in list(dmap):
+                yield PropKey(did, siid, piid)
+
+    def __len__(self) -> int:
+        return sum(len(dmap) for dmap in self._did_values.values())
+
+    def __contains__(self, key: object) -> bool:
+        parts = _unpack_prop_key(key)
+        if parts is None:
+            return False
+        did, siid, piid = parts
+        dmap = self._did_values.get(did)
+        return dmap is not None and (siid, piid) in dmap
+
+
+def _offline_vote_is_authoritative(orig: Any, did: str) -> bool:
+    """Return False when *orig* is disconnected or explicitly declines offline authority for *did*."""
+    if orig is None:
+        return True
+    auth_fn = getattr(orig, "is_device_offline_authoritative", None)
+    if callable(auth_fn):
+        return bool(auth_fn(did))
+    health = getattr(orig, "health", None)
+    if health is not None and getattr(health, "connected", True) is False:
+        return False
+    return True
 
 
 class Hub:
@@ -198,10 +359,14 @@ class Hub:
         self._devices: dict[str, DeviceRecord] = {}
         self._devices_view: Mapping[str, DeviceInfo] | None = None
         self._children_idx: dict[str, list[DeviceInfo]] | None = None
-        self._state: dict[PropKey, PropValue] = {}
-        self._did_values: dict[str, dict[tuple[int, int], Any]] = {}
+        self._did_values: dict[str, dict[tuple[int, int], PropValue]] = {}
         self._write_ts: dict[PropKey, float] = {}
-        self._push_ts: dict[PropKey, float] = {}
+        self._write_seq: int = 0
+        self._last_write_seq: dict[PropKey, int] = {}
+        self._last_device_ts: dict[PropKey, float] = {}
+        self._unconfirmed_writes: dict[PropKey, tuple[float, Any]] = {}
+        self._write_fail_count: dict[str, int] = {}
+        self._recovery_dirty: dict[str, float] = {}
         self._spec_tasks: dict[str, asyncio.Future] = {}
         self._dev_specs: dict[str, DeviceSpec] = {}
         self._virtual_index: dict[int, tuple[DeviceSpec, dict[int, tuple[int, int, Any]]]] = {}
@@ -212,6 +377,14 @@ class Hub:
         self._spec_listeners: tuple[Callable[[str, DeviceSpec], None], ...] = ()
         self._unsubs: list[Callable[[], None]] = []
         self._avail_origins: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+        self._all_origins: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+        self._origin_tokens: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+        self._known_origin_tokens: set[int] = set()
+        self._next_origin_token: int = 0
+
+    @property
+    def _state(self) -> MutableMapping[PropKey, PropValue]:
+        return _HubStateView(self._did_values)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -221,6 +394,7 @@ class Hub:
         self._unsubs = [
             self.bus.subscribe(topics.DEVICES, self._on_devices),
             self.bus.subscribe(topics.PROP, self._on_prop),
+            self.bus.subscribe(topics.EVENT, self._on_event),
             self.bus.subscribe(topics.AVAILABILITY, self._on_avail),
         ]
 
@@ -232,6 +406,31 @@ class Hub:
             if not t.done():
                 t.cancel()
         self._spec_tasks.clear()
+
+    def forget_device(self, did: str, *, keep_device: bool = False) -> None:
+        """Prune cached state, push timestamps, write timestamps, and specs for *did*."""
+        if not did:
+            return
+        self._did_values.pop(did, None)
+        self._write_fail_count.pop(did, None)
+        self._recovery_dirty.pop(did, None)
+        self.spec_errors.pop(did, None)
+        self._dev_specs.pop(did, None)
+        t = self._spec_tasks.pop(did, None)
+        if t is not None and not t.done():
+            t.cancel()
+        for store_map in (
+            self._write_ts,
+            self._last_write_seq,
+            self._last_device_ts,
+            self._unconfirmed_writes,
+        ):
+            for k in [k for k in store_map if k.did == did]:
+                store_map.pop(k, None)
+        self._bridging = {k for k in self._bridging if k.did != did}
+        if not keep_device and self._devices.pop(did, None) is not None:
+            self._devices_view = None
+            self._children_idx = None
 
     async def __aenter__(self) -> Hub:
         self.start()
@@ -281,6 +480,17 @@ class Hub:
         r = self._devices.get(did)
         return r.info if r else None
 
+    def device_record(self, did: str) -> DeviceRecord | None:
+        return self._devices.get(did)
+
+    def device_capabilities(self, did: str) -> DeviceCapabilities | None:
+        r = self._devices.get(did)
+        return r.capabilities if r else None
+
+    def control_authority(self, did: str) -> DeviceControlAuthority | None:
+        r = self._devices.get(did)
+        return r.control if r else None
+
     def sources(self, did: str) -> set[TransportKind]:
         r = self._devices.get(did)
         return set(r.sources) if r else set()
@@ -320,12 +530,11 @@ class Hub:
     def _merge_one_rec(
         self, source: TransportKind | None, new: DeviceInfo, *, origin: Any = None, now: float
     ) -> tuple[bool, bool, DeviceInfo]:
-        rank = _rank(source)
         did = new.did
         rec = self._devices.get(did)
+        writable_flag = new.extra.get("writable") if (new.extra and "writable" in new.extra) else None
         if rec is None:
-            model = sys.intern(new.model) if type(new.model) is str and new.model else new.model
-            info = DeviceInfo(did=did, model=model)
+            info = DeviceInfo(did=did, model="")
             rec = DeviceRecord(info=info, last_seen=now)
             self._devices[did] = rec
             self._devices_view = None
@@ -333,115 +542,91 @@ class Hub:
             if source is not None:
                 rec.sources.add(source)
                 rec._sources_frozen = None
-            fr = rec.field_rank
-            if new.ip:
-                info.ip = new.ip
-                fr["ip"] = rank
-            if new.token:
-                info.token = new.token
-                fr["token"] = rank
-            if new.parent_did:
-                info.parent_did = new.parent_did
-                fr["parent_did"] = rank
-            if new.name:
-                info.name = new.name
-            if new.urn:
-                info.urn = sys.intern(new.urn) if type(new.urn) is str else new.urn
-            if new.mac:
-                info.mac = new.mac
-            if new.protocol:
-                proto = new.protocol
-                info.protocol = sys.intern(proto) if type(proto) is str else proto
+            rec.availability_state.touch(source, now)
+            rec.control.merge_transport_fields(info, new, source)
+            rec.identity.merge(
+                info,
+                new,
+                source,
+                is_placeholder_model_fn=is_placeholder_model,
+                is_placeholder_name_fn=is_placeholder_name,
+            )
+            rec.capabilities.merge(info, new, source)
             if new.extra:
-                extra_urn = new.extra.get("urn")
-                if not info.urn and isinstance(extra_urn, str) and extra_urn.strip():
-                    info.urn = sys.intern(extra_urn.strip())
                 info_extra = info.extra
                 for k, v in new.extra.items():
-                    if v is not None:
+                    if k not in ("room", "home_id") and v is not None:
                         info_extra[k] = v
             if new.online is not None:
                 self._set_avail(rec, source, new.online, origin=origin)
+            rec.control.update_source(source, writable=writable_flag, availability=rec.availability)
             return True, True, info
 
         is_new, changed = False, False
         info = rec.info
         rec.last_seen = now
+        rec.availability_state.touch(source, now)
         if source is not None and source not in rec.sources:
             rec.sources.add(source)
             rec._sources_frozen = None
 
-        fr = rec.field_rank
-        v_ip = new.ip
-        if v_ip:
-            cur_rank = fr.get("ip")
-            if info.ip is None or cur_rank is None or rank <= cur_rank:
-                if info.ip != v_ip:
-                    info.ip = v_ip
-                    changed = True
-                fr["ip"] = rank
-        v_tok = new.token
-        if v_tok:
-            cur_rank = fr.get("token")
-            if info.token is None or cur_rank is None or rank <= cur_rank:
-                if info.token != v_tok:
-                    info.token = v_tok
-                    changed = True
-                fr["token"] = rank
-        v_par = new.parent_did
-        if v_par:
-            cur_rank = fr.get("parent_did")
-            if info.parent_did is None or cur_rank is None or rank <= cur_rank:
-                if info.parent_did != v_par:
-                    info.parent_did = v_par
-                    self._children_idx = None
-                    changed = True
-                fr["parent_did"] = rank
+        t_changed, parent_changed = rec.control.merge_transport_fields(info, new, source)
+        changed |= t_changed
+        if parent_changed:
+            self._children_idx = None
 
-        v_model = new.model
-        if v_model and info.model != v_model and not (
-            is_placeholder_model(v_model) and info.model and not is_placeholder_model(info.model)
-        ):
-            info.model = sys.intern(v_model) if type(v_model) is str else v_model
-            changed = True
-        v_name = new.name
-        if v_name and info.name != v_name and not (
-            is_placeholder_name(v_name, did=did, model=v_model)
-            and info.name
-            and not is_placeholder_name(info.name, did=did, model=info.model)
-        ):
-            info.name = v_name
-            changed = True
-        v_urn = new.urn
-        if v_urn and info.urn != v_urn:
-            if info.urn:
-                self._dev_specs.pop(did, None)
-            info.urn = sys.intern(v_urn) if type(v_urn) is str else v_urn
-            changed = True
-        v_mac = new.mac
-        if v_mac and info.mac != v_mac:
-            info.mac = v_mac
-            changed = True
-        v_proto = new.protocol
-        if v_proto and info.protocol != v_proto:
-            info.protocol = sys.intern(v_proto) if type(v_proto) is str else v_proto
-            changed = True
+        id_changed, urn_replaced = rec.identity.merge(
+            info,
+            new,
+            source,
+            is_placeholder_model_fn=is_placeholder_model,
+            is_placeholder_name_fn=is_placeholder_name,
+        )
+        changed |= id_changed
+        if urn_replaced:
+            self._dev_specs.pop(did, None)
+            rec.capabilities.spec_loaded = False
+
+        changed |= rec.capabilities.merge(info, new, source)
+
+        if new.online is not None:
+            changed |= self._set_avail(rec, source, new.online, origin=origin)
+        rec.control.update_source(source, writable=writable_flag, availability=rec.availability)
 
         if new.extra:
-            extra_urn = new.extra.get("urn")
-            if not info.urn and isinstance(extra_urn, str) and extra_urn.strip():
-                info.urn = sys.intern(extra_urn.strip())
-                changed = True
             info_extra = info.extra
             for k, v in new.extra.items():
-                if k == "room" and not v and info_extra.get("room"):
+                if k in ("room", "home_id") or v is None:
                     continue
+                if k == "urn":
+                    v_str = v.strip() if isinstance(v, str) else v
+                    if not v_str or (info.urn and v_str != info.urn):
+                        continue
+                elif k == "writable":
+                    if rec.control.writable_sources and not v:
+                        continue
                 if info_extra.get(k) != v:
                     info_extra[k] = v
                     changed = True
-        if new.online is not None:
-            changed |= self._set_avail(rec, source, new.online, origin=origin)
         return is_new, changed, info
+
+    def _origin_key(self, source: TransportKind | None, origin: Any) -> Any:
+        if origin is None:
+            return source
+        try:
+            oid = self._origin_tokens.get(origin)
+            if oid is None:
+                self._next_origin_token += 1
+                oid = self._next_origin_token
+                self._origin_tokens[origin] = oid
+            self._all_origins[oid] = origin
+            self._known_origin_tokens.add(oid)
+        except TypeError:
+            oid = id(origin)
+        if callable(getattr(origin, "is_device_confirmed_online", None)):
+            with contextlib.suppress(TypeError):
+                self._avail_origins[oid] = origin
+        return (source, oid)
 
     def _set_avail(
         self,
@@ -451,49 +636,75 @@ class Hub:
         *,
         origin: Any = None,
     ) -> bool:
-        key: Any = (source, id(origin)) if origin is not None else source
-        if origin is not None and callable(getattr(origin, "is_device_confirmed_online", None)):
-            with contextlib.suppress(TypeError):
-                self._avail_origins[id(origin)] = origin
+        key: Any = self._origin_key(source, origin)
         online = bool(online)
         avail = rec.availability
         cleared = avail.pop(None, None) is not None if source is not None else False
-        if (
-            not cleared
-            and avail.get(key) is online
-            and not (source is TransportKind.ESPHOME_MESH and online and rec.info.online is False)
-        ):
+        if self._known_origin_tokens:
+            stale = [
+                k
+                for k in avail
+                if isinstance(k, tuple)
+                and k[1] in self._known_origin_tokens
+                and (
+                    k[1] not in self._all_origins
+                    or getattr(self._all_origins[k[1]], "_stopped", False) is True
+                )
+            ]
+            for sk in stale:
+                avail.pop(sk, None)
+                cleared = True
+        if not cleared and avail.get(key) is online and rec.info.online is online:
             return False
         avail[key] = online
         if len(avail) == 1:
             merged = online
         else:
             has_confirmed = False
+            has_unconfirmed_true = False
+            has_active_false = False
             unconfirmed_mesh: list[Any] = []
             for k, v in avail.items():
-                if v is not True:
-                    continue
-                is_mesh = k is TransportKind.ESPHOME_MESH or (
-                    isinstance(k, tuple) and k[0] is TransportKind.ESPHOME_MESH
-                )
-                orig = self._avail_origins.get(k[1]) if (is_mesh and isinstance(k, tuple)) else None
-                if orig is not None and not orig.is_device_confirmed_online(rec.info.did):
-                    unconfirmed_mesh.append(orig)
-                else:
-                    has_confirmed = True
+                if v is True:
+                    is_mesh = k is TransportKind.ESPHOME_MESH or (
+                        isinstance(k, tuple) and k[0] is TransportKind.ESPHOME_MESH
+                    )
+                    orig = self._avail_origins.get(k[1]) if isinstance(k, tuple) else None
+                    if orig is not None and not orig.is_device_confirmed_online(rec.info.did):
+                        has_unconfirmed_true = True
+                        if is_mesh:
+                            unconfirmed_mesh.append(orig)
+                    else:
+                        has_confirmed = True
+                elif v is False:
+                    orig_all = self._all_origins.get(k[1]) if isinstance(k, tuple) else None
+                    if _offline_vote_is_authoritative(orig_all, rec.info.did):
+                        has_active_false = True
             if has_confirmed:
                 merged = True
-            elif any(v is False for v in avail.values()):
+            elif has_active_false:
                 merged = False
                 for orig in unconfirmed_mesh:
                     mark = getattr(orig, "mark_device_unreachable", None)
                     if callable(mark):
                         mark(rec.info.did, emit=False)
+            elif has_unconfirmed_true:
+                merged = True
             else:
-                merged = any(avail.values())
+                merged = False
+        now = time.monotonic()
+        rec.availability_state.touch(source, now)
+        if merged is True:
+            self._write_fail_count.pop(rec.info.did, None)
         if rec.info.online != merged:
+            prev_online = rec.info.online
             rec.info.online = merged
+            rec.availability_state.set_merged_online(merged, now)
+            rec.control.recompute_roles(avail)
+            if prev_online is False and merged is True:
+                self._recovery_dirty[rec.info.did] = now
             return True
+        rec.control.recompute_roles(avail)
         return False
 
     # ------------------------------------------------------------ bus input
@@ -512,6 +723,36 @@ class Hub:
         if self._set_avail(rec, source, bool(online), origin=origin) and self._device_listeners:
             self._emit_device(rec.info, False)
 
+    def _on_event(self, ev: Any) -> None:
+        did = getattr(ev, "did", None)
+        if not did:
+            return
+        if getattr(ev, "siid", None) != S400_EVENT_SIID or getattr(ev, "eiid", None) != S400_EVENT_EIID:
+            return
+        rec = self._devices.get(did)
+        if rec is None or not is_s400_model(rec.info.model):
+            return
+        raw = extract_s400_event_raw(getattr(ev, "args", None))
+        decoded = decode_s400_packed(raw)
+        if not decoded:
+            return
+        ts = getattr(ev, "ts", None)
+        eff_ts = time.monotonic() if ts is None else float(ts)
+        source = getattr(ev, "source", None)
+        origin = getattr(ev, "origin", None)
+        for piid, val in decoded.items():
+            pv = PropValue(
+                key=PropKey(did, S400_VIRTUAL_SIID, piid),
+                value=val,
+                code=0,
+                ts=eff_ts,
+                source=source,
+                origin=origin,
+            )
+            if not self._unsubs:
+                self._store(pv)
+            self.bus.publish(topics.PROP, pv)
+
     def _on_prop(self, pv: Any) -> None:
         if type(pv) is not PropValue and not isinstance(pv, PropValue):
             return
@@ -523,14 +764,12 @@ class Hub:
             return
         siid = key.siid
         did = key.did
+        self._write_fail_count.pop(did, None)
         if siid == _VIRTUAL_SENSOR_SIID:
             if self._store(pv):
                 self._bridge_virtual_prop(pv, key.piid)
             return
-        src = pv.source
-        if src is not None and (
-            src is TransportKind.BLE or (type(src) is not TransportKind and _is_ble_source(src))
-        ):
+        if _is_ble_virtual_pv(pv):
             vpiid = _BLE_TO_VIRTUAL_PIID.get((siid, key.piid))
             if vpiid is not None:
                 spec = self._dev_specs.get(did)
@@ -540,7 +779,7 @@ class Hub:
                 val_raw = pv.value
                 ble_adapter_val = (
                     isinstance(val_raw, bool)
-                    if vpiid in (5, 6, 8, 9)
+                    if vpiid in (5, 6, 8, 9, 20, 33, 34)
                     else (isinstance(val_raw, (int, float)) and not isinstance(val_raw, bool))
                 )
                 if ble_adapter_val:
@@ -562,29 +801,45 @@ class Hub:
                 if spec is not None and spec.prop(siid, key.piid) is None:
                     self._store(pv, _spec=None)
                     return
-        state = self._state
-        cur = state.get(key)
+        did_values = self._did_values
+        dmap = did_values.get(did)
+        sp_key = (siid, key.piid)
+        cur = dmap.get(sp_key) if dmap is not None else None
         ts = pv.ts
         if cur is not None and cur.ts > ts:
+            if _LOG.isEnabledFor(logging.DEBUG):
+                _LOG.debug(
+                    "hub prop drop stale %s %d:%d=%r src=%s",
+                    did,
+                    siid,
+                    key.piid,
+                    pv.value,
+                    getattr(pv.source, "value", pv.source),
+                )
             return
         val = pv.value
         dev_specs = self._dev_specs
         if dev_specs:
             spec = dev_specs.get(did)
             if spec is not None:
-                pv, val = _decode_pv_with_spec(spec, key, pv, val)
-        state[key] = pv
-        self._push_ts[key] = ts
-        did_values = self._did_values
-        dmap = did_values.get(did)
+                pv, _ = _decode_pv_with_spec(spec, key, pv, val)
+        if _LOG.isEnabledFor(logging.DEBUG):
+            _LOG.debug(
+                "hub prop %s %d:%d=%r src=%s",
+                did,
+                siid,
+                key.piid,
+                pv.value,
+                getattr(pv.source, "value", pv.source),
+            )
         if dmap is None:
-            did_values[did] = {(siid, key.piid): val}
-        elif cur is None:
-            dmap[(siid, key.piid)] = val
+            did_values[did] = {sp_key: pv}
         else:
-            cur_val = cur.value
-            if type(val) is not type(cur_val) or val != cur_val:
-                dmap[(siid, key.piid)] = val
+            dmap[sp_key] = pv
+        if ts >= self._last_device_ts.get(key, 0.0):
+            self._last_device_ts[key] = ts
+        if self._unconfirmed_writes:
+            self._unconfirmed_writes.pop(key, None)
 
     def _virtual_target(self, spec: DeviceSpec, vpiid: int) -> tuple[int, int, Any] | None:
         sid = id(spec)
@@ -596,13 +851,21 @@ class Hub:
             for p in spec.iter_props():
                 if (p.readable or p.notifiable) and p.name not in by_name:
                     by_name[p.name] = p
+            is_occ_spec = ("occupancy-status" in by_name) or any(
+                s.name == "occupancy-sensor" for s in spec.services.values()
+            )
             idx: dict[int, tuple[int, int, Any]] = {}
             for k, names in _VIRTUAL_PROP_NAMES.items():
                 for want in names:
+                    if k in (20, 24) and want == "customized-property-1" and not is_occ_spec:
+                        continue
                     p = by_name.get(want)
-                    if p is not None:
-                        idx[k] = (p.siid, p.piid, p)
-                        break
+                    if p is None:
+                        continue
+                    if k in (23, 24) and not (p.is_numeric and not p.is_bool):
+                        continue
+                    idx[k] = (p.siid, p.piid, p)
+                    break
             self._virtual_index[sid] = (spec, idx)
         else:
             idx = entry[1]
@@ -618,6 +881,10 @@ class Hub:
             return
         siid, piid, prop = hit
         val = pv.value
+        if eff_vpiid == 7 and prop.unit == "minutes" and isinstance(val, (int, float)) and not isinstance(val, bool):
+            val = int(round(val / 60.0))
+        elif eff_vpiid in (21, 22) and prop.unit == "seconds" and isinstance(val, (int, float)) and not isinstance(val, bool):
+            val = int(val) * 60
         if isinstance(val, bool) and not prop.is_bool and prop.is_numeric:
             val = int(val)
         elif isinstance(val, int) and not isinstance(val, bool) and prop.is_bool:
@@ -649,22 +916,20 @@ class Hub:
                 vpiid = _BLE_TO_VIRTUAL_PIID.get((s, p))
                 if vpiid is not None:
                     vkeys.append((PropKey(did, s, p), vpiid))
-        for vk, vpiid in vkeys:
-            pv = self._state.get(vk)
+        for vk, vpiid in sorted(vkeys, key=lambda item: (item[0].siid, item[0].piid)):
+            pv = dmap.get((vk.siid, vk.piid))
             if pv is None or pv.code != 0:
                 continue
             if vk.siid != _VIRTUAL_SENSOR_SIID:
-                if not _is_ble_source(pv.source):
+                if not _is_ble_virtual_pv(pv):
                     continue
                 hit = self._virtual_target(spec, vpiid) if spec is not None else None
                 if hit is None:
                     if spec is not None and spec.prop(vk.siid, vk.piid) is None:
                         continue
-                    self._state.pop(vk, None)
                     dmap.pop((vk.siid, vk.piid), None)
                     continue
                 if (hit[0], hit[1]) != (vk.siid, vk.piid):
-                    self._state.pop(vk, None)
                     dmap.pop((vk.siid, vk.piid), None)
                 else:
                     continue
@@ -691,49 +956,59 @@ class Hub:
         if pv.code != 0:
             return False
         key = pv.key
+        did = key.did
+        sp_key = (key.siid, key.piid)
+        did_values = self._did_values
+        dmap = did_values.get(did)
+        cur = dmap.get(sp_key) if dmap is not None else None
         is_push = kind == "push"
         if not is_push and kind == "read":
-            if read_t0 is not None and self._push_ts:
-                p_ts = self._push_ts.get(key)
-                if p_ts is not None and p_ts >= read_t0:
-                    return False
+            if read_t0 is not None and cur is not None and cur.ts >= read_t0:
+                return False
             if self._write_ts:
                 self._prune_write_ts(time.monotonic())
                 if key in self._write_ts:
                     return False
-        state = self._state
-        cur = state.get(key)
         ts = pv.ts
         if cur is not None and cur.ts > ts:
             return False  # out of order: keep the newer value
         val = pv.value
-        did = key.did
         spec = (self._dev_specs.get(did) if self._dev_specs else None) if _spec is _UNSET else _spec
         if spec is not None:
-            pv, val = _decode_pv_with_spec(spec, key, pv, val)
-        state[key] = pv
-        if is_push:
-            self._push_ts[key] = ts
-        did_values = self._did_values
-        dmap = did_values.get(did)
+            pv, _ = _decode_pv_with_spec(spec, key, pv, val)
         if dmap is None:
-            did_values[did] = {(key.siid, key.piid): val}
-        elif cur is None or type(val) is not type(cur.value) or val != cur.value:
-            dmap[(key.siid, key.piid)] = val
+            did_values[did] = {sp_key: pv}
+        else:
+            dmap[sp_key] = pv
+        if kind != "write" or pv.origin != CLIENT_FILLED_ORIGIN:
+            prev_dev_ts = self._last_device_ts.get(key, 0.0)
+            if ts >= prev_dev_ts:
+                self._last_device_ts[key] = ts
+        if is_push:
+            self._unconfirmed_writes.pop(key, None)
+        elif kind == "read":
+            uw = self._unconfirmed_writes.get(key)
+            if uw is not None and (read_t0 is None or read_t0 >= uw[0]):
+                self._unconfirmed_writes.pop(key, None)
         return True
 
     # ---------------------------------------------------------------- state
 
+    def _get_pv(self, key: PropKey) -> PropValue | None:
+        dmap = self._did_values.get(key.did)
+        return dmap.get((key.siid, key.piid)) if dmap is not None else None
+
     def cached(self, key: PropKey) -> PropValue | None:
-        return self._state.get(key)
+        return self._get_pv(key)
 
     def cached_value(self, did: str, siid: int, piid: int) -> Any:
         dmap = self._did_values.get(did)
-        return None if dmap is None else dmap.get((siid, piid))
+        pv = dmap.get((siid, piid)) if dmap is not None else None
+        return pv.value if pv is not None else None
 
     def state(self, did: str) -> dict[tuple[int, int], Any]:
         dmap = self._did_values.get(did)
-        return dict(dmap) if dmap else {}
+        return {k: pv.value for k, pv in dmap.items()} if dmap else {}
 
     # ----------------------------------------------------------------- spec
 
@@ -747,7 +1022,12 @@ class Hub:
         if task is None:
             task = asyncio.ensure_future(self._resolve_spec(did))
             tasks[did] = task
-            task.add_done_callback(lambda _t, d=did: tasks.pop(d, None))
+
+            def _cleanup(t: asyncio.Future[DeviceSpec | None], d: str = did) -> None:
+                if tasks.get(d) is t:
+                    tasks.pop(d, None)
+
+            task.add_done_callback(_cleanup)
         return await asyncio.shield(task)
 
     async def _resolve_spec(self, did: str) -> DeviceSpec | None:
@@ -767,6 +1047,11 @@ class Hub:
         self.spec_errors.pop(did, None)
         if not info.urn:
             info.urn = sys.intern(spec.type) if type(spec.type) is str else spec.type
+        if (rec := self._devices.get(did)) is not None:
+            rec.identity.seed_urn_from_spec(info.urn or "")
+            rec.capabilities.spec_loaded = True
+            if info.urn and not rec.capabilities.urn:
+                rec.capabilities.urn = info.urn
         self._dev_specs[did] = spec
         self._replay_virtual_props(did)
         self._emit_spec(did, spec)
@@ -774,6 +1059,8 @@ class Hub:
 
     def set_spec(self, did: str, spec: DeviceSpec) -> None:
         self._dev_specs[did] = spec
+        if (rec := self._devices.get(did)) is not None:
+            rec.capabilities.spec_loaded = True
         self.spec_errors.pop(did, None)
         self._replay_virtual_props(did)
         self._emit_spec(did, spec)
@@ -794,11 +1081,15 @@ class Hub:
             spec = await self.ensure_spec(did)
             if spec is None:
                 return []
-        from unihome.core.customizes.store import _shipped as _shipped_customizes
+        from unihome.core.customizes.store import _shipped as _shipped_customizes, _use_rodata
         from unihome.core.entities import build_entities
 
         rec = self._devices.get(did)
-        if self.overrides is None and _shipped_customizes.cache_info().currsize == 0:
+        if (
+            self.overrides is None
+            and not _use_rodata()
+            and _shipped_customizes.cache_info().currsize == 0
+        ):
             await asyncio.to_thread(_shipped_customizes)
         return build_entities(spec, rec.info.model if rec else "", self.overrides)
 
@@ -817,7 +1108,7 @@ class Hub:
             now = time.monotonic()
             need = []
             for k in keys:
-                cur = self._state.get(k)
+                cur = self._get_pv(k)
                 if cur is not None and now - cur.ts <= max_age:
                     result[k] = cur
                 else:
@@ -837,9 +1128,24 @@ class Hub:
                     if p is not None:
                         check_readable(p)
             read_t0 = time.monotonic()
-            for pv in await self.router.get_props(need):
+            fetched = await self.router.get_props(need)
+            for pv in fetched:
                 self._store(pv, kind="read", read_t0=read_t0)
-                result[pv.key] = self._state.get(pv.key, pv) if pv.code == 0 else pv
+                result[pv.key] = (self._get_pv(pv.key) or pv) if pv.code == 0 else pv
+            if _LOG.isEnabledFor(logging.DEBUG):
+                dids = list(dict.fromkeys(k.did for k in need))[:6]
+                errs = [
+                    (pv.key.did, pv.key.siid, pv.key.piid, pv.code)
+                    for pv in fetched
+                    if pv.code != 0
+                ][:6]
+                _LOG.debug(
+                    "hub get_props n=%d %.0fms dids=%s errs=%s",
+                    len(need),
+                    (time.monotonic() - read_t0) * 1000.0,
+                    dids,
+                    errs,
+                )
         return [result.get(k) or PropValue(key=k, value=None, code=-1) for k in keys]
 
     async def get(self, did: str, siid: int, piid: int, *, max_age: float | None = None) -> Any:
@@ -876,8 +1182,36 @@ class Hub:
             out.append(PropValue(key=PropKey(did, siid, piid), value=v))
         if not out:
             return []
+        self._write_seq += 1
+        write_seq = self._write_seq
         t0 = time.monotonic()
-        res = await self.router.set_props(out)
+        try:
+            res = await self.router.set_props(out)
+        except DeviceOffline:
+            self._write_fail_count.pop(did, None)
+            self._mark_write_offline(did)
+            raise
+        except TransportError:
+            cnt = self._write_fail_count.get(did, 0) + 1
+            if cnt >= 2:
+                self._write_fail_count.pop(did, None)
+                self._mark_write_offline(did)
+            else:
+                self._write_fail_count[did] = cnt
+            raise
+        if any(r.code in (0, 1) for r in res):
+            self._write_fail_count.pop(did, None)
+        elif res and all(r.code in DEVICE_OFFLINE_CODES for r in res):
+            self._write_fail_count.pop(did, None)
+            self._mark_write_offline(did)
+        if _LOG.isEnabledFor(logging.DEBUG):
+            _LOG.debug(
+                "hub set_props %s n=%d %.0fms res=%s",
+                did,
+                len(out),
+                (time.monotonic() - t0) * 1000.0,
+                [(r.key.siid, r.key.piid, r.code, getattr(r.source, "value", r.source)) for r in res],
+            )
         sent = {pv.key: pv for pv in out}
         now = time.monotonic()
         if self._write_ts:
@@ -886,19 +1220,151 @@ class Hub:
             if r.key not in sent:
                 continue
             rk = r.key
-            if r.code == 0:
+            if r.code in (0, 1):
+                if r.origin == SUPERSEDED_WRITE_ORIGIN:
+                    continue
+                if write_seq < self._last_write_seq.get(rk, 0):
+                    continue
+                self._last_write_seq[rk] = write_seq
                 self._write_ts[rk] = now
-                val = r.value if r.value is not None else sent[rk].value
-                self._store(PropValue(key=rk, value=val, source=r.source, ts=now), kind="write")
-            elif r.code == 1:
-                self._write_ts[rk] = now
-                p_ts = self._push_ts.get(rk)
-                if p_ts is None or p_ts < t0:
+                echoed = r.code == 0 and r.value is not None and r.origin != CLIENT_FILLED_ORIGIN
+                val = r.value if echoed else sent[rk].value
+                self._unconfirmed_writes[rk] = (now, val)
+                last_dev_ts = self._last_device_ts.get(rk, 0.0)
+                if echoed or last_dev_ts < t0:
                     self._store(
-                        PropValue(key=rk, value=sent[rk].value, source=r.source, ts=now),
+                        PropValue(
+                            key=rk,
+                            value=val,
+                            source=r.source,
+                            ts=now,
+                            origin=r.origin if echoed else CLIENT_FILLED_ORIGIN,
+                        ),
                         kind="write",
                     )
         return res
+
+    # ------------------------------------------------- push catch-up state
+
+    def has_fresh_confirmed_online(
+        self,
+        did: str,
+        *,
+        exclude_source: TransportKind | None = None,
+        max_age_s: float = 60.0,
+        now: float | None = None,
+    ) -> bool:
+        """Return True when an independent transport reports *did* freshly confirmed online."""
+        rec = self._devices.get(did)
+        if rec is None:
+            return False
+        cur_now = time.monotonic() if now is None else float(now)
+        for key, online in rec.availability.items():
+            if online is not True:
+                continue
+            k_src = key[0] if isinstance(key, tuple) else key
+            if exclude_source is not None and k_src is exclude_source:
+                continue
+            if not isinstance(k_src, TransportKind):
+                continue
+            orig = self._avail_origins.get(key[1]) if isinstance(key, tuple) else None
+            if orig is not None and not orig.is_device_confirmed_online(did):
+                continue
+            seen_ts = rec.availability_state.source_last_seen.get(k_src)
+            if seen_ts is not None and (cur_now - seen_ts) <= max_age_s:
+                return True
+        return False
+
+    def _mark_write_offline(self, did: str) -> None:
+        rec = self._devices.get(did)
+        if rec is None or rec.info.online is False:
+            return
+        for k in list(rec.availability):
+            rec.availability[k] = False
+        now = time.monotonic()
+        rec.info.online = False
+        rec.availability_state.set_merged_online(False, now)
+        rec.control.recompute_roles(rec.availability)
+        if self._device_listeners:
+            self._emit_device(rec.info, False)
+        self.bus.publish(topics.AVAILABILITY, topics.AvailEvent(did, False, None))
+
+    def mark_recovery_needed(self, did: str) -> None:
+        """Mark *did* for a targeted catch-up read after disconnect/offline recovery."""
+        if did:
+            self._recovery_dirty[did] = time.monotonic()
+
+    def needs_recovery_read(self, did: str) -> bool:
+        return did in self._recovery_dirty
+
+    def clear_recovery_needed(self, did: str) -> None:
+        self._recovery_dirty.pop(did, None)
+
+    def unconfirmed_write_keys(
+        self,
+        did: str,
+        *,
+        grace_s: float = 3.0,
+        max_age_s: float = 300.0,
+        now: float | None = None,
+    ) -> list[PropKey]:
+        """Return write keys on *did* that have not received a confirming push or read yet."""
+        if not self._unconfirmed_writes:
+            return []
+        cur_now = time.monotonic() if now is None else float(now)
+        out: list[PropKey] = []
+        expired: list[PropKey] = []
+        for k, (wts, _val) in self._unconfirmed_writes.items():
+            if k.did != did:
+                continue
+            age = cur_now - wts
+            if age > max_age_s:
+                expired.append(k)
+            elif age >= grace_s:
+                out.append(k)
+        for k in expired:
+            self._unconfirmed_writes.pop(k, None)
+        return out
+
+    def select_catchup_keys(
+        self,
+        did: str,
+        keys: Sequence[PropKey],
+        *,
+        stale_after_s: float,
+        write_confirm_grace_s: float = 3.0,
+        now: float | None = None,
+    ) -> tuple[list[PropKey], str]:
+        """Return ``(keys_to_read, reason)`` for a push-covered device needing selective catch-up.
+
+        Only properties that are recovered from offline/disconnect (``"recovery"``),
+        unconfirmed after a control write (``"unconfirmed_write"``), or missing/stale
+        beyond ``stale_after_s`` (``"stale"``) are selected.
+        """
+        key_list = list(keys)
+        if not key_list:
+            return [], ""
+        if did in self._recovery_dirty:
+            return key_list, "recovery"
+        cur_now = time.monotonic() if now is None else float(now)
+        unconfirmed = set(
+            self.unconfirmed_write_keys(did, grace_s=write_confirm_grace_s, now=cur_now)
+        )
+        need: list[PropKey] = []
+        saw_unconfirmed = False
+        did_values = self._did_values
+        for k in key_list:
+            if k in unconfirmed:
+                need.append(k)
+                saw_unconfirmed = True
+                continue
+            dmap = did_values.get(k.did)
+            pv = dmap.get((k.siid, k.piid)) if dmap is not None else None
+            if pv is None or (cur_now - float(pv.ts)) >= stale_after_s:
+                need.append(k)
+        if not need:
+            return [], ""
+        return need, ("unconfirmed_write" if saw_unconfirmed else "stale")
 
     async def set(self, did: str, siid: int, piid: int, value: Any, *, clamp: bool = False) -> None:
         res = await self.set_props(did, {(siid, piid): value}, clamp=clamp)

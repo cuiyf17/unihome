@@ -200,3 +200,81 @@ async def test_stop_unsubscribes(doc):
         publish_devices(bus, TK.MIIO_LAN, DeviceInfo(did="1", model="m"))
     publish_devices(bus, TK.MIIO_LAN, DeviceInfo(did="2", model="m"))
     assert set(hub.devices) == {"1"}
+
+
+def test_four_plane_preserves_identity_capabilities_and_control_on_failover(setup):
+    bus, _, hub = setup
+    # 1. Cloud discovery seeds canonical identity, room, home, and mesh capability
+    publish_devices(
+        bus,
+        TK.CLOUD_HTTP,
+        DeviceInfo(
+            did="mesh1",
+            model="lemesh.light.wy0d02",
+            name="次卧吸顶灯",
+            mac="AA:BB:CC:DD:EE:01",
+            protocol="mesh",
+            urn="urn:miot-spec-v2:device:light:0000A001:lemesh-wy0d02:1",
+            online=True,
+            extra={"room": "次卧", "home_id": "h1", "pdid": 3169},
+        ),
+    )
+    # 2. Local mesh & backup transports join with conflicting generic name, model, empty/wrong room & ble protocol
+    publish_devices(
+        bus,
+        TK.CENTRAL_MIPS,
+        DeviceInfo(did="mesh1", model="lemesh.light.wy0d02", protocol="mesh", online=True),
+    )
+    publish_devices(
+        bus,
+        TK.ESPHOME_MESH,
+        DeviceInfo(
+            did="mesh1",
+            model="miot.mesh.3169",
+            name="Mesh 3169",
+            protocol="ble",
+            urn="urn:miot-spec-v2:device:switch:0000A003:generic:1",
+            online=True,
+            extra={"room": "走廊", "home_id": ""},
+        ),
+    )
+    publish_devices(
+        bus,
+        TK.BLE,
+        DeviceInfo(did="mesh1", model="xiaomi.ble.3169", name="BLE 3169", protocol="ble", online=True),
+    )
+    d = hub.device("mesh1")
+    assert d is not None
+    assert d.name == "次卧吸顶灯"
+    assert d.model == "lemesh.light.wy0d02"
+    assert d.protocol == "mesh"
+    assert d.urn == "urn:miot-spec-v2:device:light:0000A001:lemesh-wy0d02:1"
+    assert d.extra["room"] == "次卧"
+    assert d.extra["home_id"] == "h1"
+
+    rec = hub.device_record("mesh1")
+    assert rec is not None
+    assert rec.capabilities.pdid == 3169
+    assert rec.capabilities.protocols == {"mesh", "ble"}
+
+    # 3. Primary/backup control authority failover (CENTRAL_MIPS outranks CLOUD_HTTP & ESPHOME_MESH; BLE is observer)
+    ctrl = hub.control_authority("mesh1")
+    assert ctrl is not None
+    assert ctrl.primary_source is TK.CENTRAL_MIPS
+    assert TK.BLE in ctrl.readonly_sources
+    assert TK.BLE not in ctrl.writable_sources
+    assert ctrl.role_by_source[TK.CENTRAL_MIPS] == "primary"
+    assert ctrl.role_by_source[TK.ESPHOME_MESH] == "backup"
+    assert ctrl.role_by_source[TK.BLE] == "observer"
+
+    # Central MIPS goes offline -> ESPHOME_MESH becomes primary; identity & capabilities untouched
+    bus.publish(topics.AVAILABILITY, ("mesh1", False, TK.CENTRAL_MIPS))
+    assert ctrl.primary_source is TK.ESPHOME_MESH
+    assert hub.device("mesh1").online is True
+    assert hub.device("mesh1").name == "次卧吸顶灯"
+    assert hub.device("mesh1").protocol == "mesh"
+
+    # Central MIPS recovers -> reclaims primary without losing writable or identity planes
+    bus.publish(topics.AVAILABILITY, ("mesh1", True, TK.CENTRAL_MIPS))
+    assert ctrl.primary_source is TK.CENTRAL_MIPS
+

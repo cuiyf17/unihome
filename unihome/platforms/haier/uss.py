@@ -9,7 +9,6 @@ import contextlib
 from dataclasses import dataclass
 import functools
 import hashlib
-import hmac
 import json
 import logging
 import random
@@ -22,10 +21,9 @@ from typing import Any
 import weakref
 import zlib
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
+from unihome.core.native import get_native_core
 from unihome.net.engine import configure_tcp_socket
-from unihome.platforms._lan_common import norm_mac_compact
+from unihome.platforms._lan_common import norm_mac_compact, opt_int
 from unihome.transports.base import NotSupported
 
 from .protocol import HaierProtocolError
@@ -114,12 +112,7 @@ _GATEWAY_AUTH_BLOCK = (
 
 
 def _opt_int(val: object) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        return int(val)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+    return opt_int(val, allow_bool=False, round_float=False)
 
 # Trust anchor for Haier's China uSDK MQTT gateway (gw.haier.net).
 _CHINA_GW_CA_PEM = """-----BEGIN CERTIFICATE-----
@@ -401,60 +394,32 @@ def parse_hello_resp(
 
 @functools.lru_cache(maxsize=16)
 def uss_aes_key(local_key: str) -> bytes:
-    """Derive 16-byte uSS AES-128 key as MD5 of the 32-char ASCII hex *local_key*."""
-    clean = local_key.strip()
-    if not clean:
-        raise HaierProtocolError("haier uSS requires localKey")
-    return hashlib.md5(clean.encode("ascii")).digest()
-
-
-@functools.lru_cache(maxsize=16)
-def _uss_cipher(key: bytes) -> Cipher:
-    return Cipher(algorithms.AES(key), modes.CBC(_ZERO_IV))
-
-
-def _aes_cbc(key: bytes, data: bytes | bytearray | memoryview, *, decrypt: bool) -> bytes:
-    cipher = _uss_cipher(key)
-    op = cipher.decryptor() if decrypt else cipher.encryptor()
-    return op.update(data) + op.finalize()
+    """Derive 16-byte uSS AES-128 key via Rust ``unihome_core``."""
+    try:
+        return get_native_core().haier_uss_aes_key(str(local_key))
+    except ValueError as exc:
+        raise HaierProtocolError(str(exc)) from exc
 
 
 def destuff_epp(blob: bytes) -> bytes:
     """Unescape ``FF 55 -> FF`` inside any EPP frame carried by *blob*."""
-    at = blob.find(EPP_HEAD)
-    if at < 0:
-        return blob
-    body = blob[at + 2 :]
-    if _EPP_ESCAPE not in body:
-        return blob
-    return blob[: at + 2] + body.replace(_EPP_ESCAPE, b"\xff")
+    return get_native_core().haier_destuff_epp(bytes(blob))
 
 
 def stuff_epp(frame: bytes) -> bytes:
     """Escape ``FF -> FF 55`` after the leading ``FF FF`` delimiter of *frame*."""
-    if not frame.startswith(EPP_HEAD):
-        return frame
-    body = frame[2:]
-    if b"\xff" not in body:
-        return frame
-    return EPP_HEAD + body.replace(b"\xff", _EPP_ESCAPE)
+    return get_native_core().haier_stuff_epp(bytes(frame))
 
 
 def biz_decrypt(ciphertext: bytes, local_key: str) -> tuple[int, bytes]:
     """Decrypt a uSS biz-data payload, verify integrity MD5, and return ``(biz_sn, body)``."""
-    n = (len(ciphertext) // 16) * 16
-    if n < 48:
-        raise HaierProtocolError("uSS biz ciphertext too short")
-    pt = _aes_cbc(uss_aes_key(local_key), ciphertext[:n], decrypt=True)
-    rawlen, sn = _BIZ_HDR_STRUCT.unpack_from(pt, 0)
-    datalen = rawlen - 0x28
-    if not 0x28 < rawlen <= min(len(ciphertext) - 2, 0xE028) or 0x2A + datalen > len(pt):
-        raise HaierProtocolError(
-            f"uSS biz decrypt bad rawlen={rawlen} (payload={len(ciphertext)}B); check localKey"
-        )
-    if not hmac.compare_digest(hashlib.md5(pt[0x26 : 0x26 + datalen + 4]).digest(), pt[6:22]):
-        raise HaierProtocolError("uSS biz MD5 integrity check failed; wrong or stale localKey")
-    return sn, destuff_epp(pt[0x2A : 0x2A + datalen])
+    try:
+        return get_native_core().haier_biz_decrypt(bytes(ciphertext), str(local_key))
+    except ValueError as exc:
+        msg = str(exc)
+        if "localKey" not in msg:
+            msg = f"{msg}; check localKey"
+        raise HaierProtocolError(msg) from exc
 
 
 def biz_encrypt(sn: int, data: bytes, local_key: str, *, pre4: bytes | None = None) -> bytes:
@@ -465,18 +430,10 @@ def biz_encrypt(sn: int, data: bytes, local_key: str, *, pre4: bytes | None = No
         nonce5 = pre4[:5]
     else:
         nonce5 = pre4 + f"{random.randint(0, 9)}".encode("ascii")
-    pre4b = nonce5[:4]
-    rawlen = 0x28 + len(data)
-    pt = (
-        _BIZ_HDR_STRUCT.pack(rawlen, sn & 0xFFFFFFFF)
-        + hashlib.md5(pre4b + data).digest()
-        + b"\x00" * 16
-        + pre4b
-        + data
-    )
-    if len(pt) % 16:
-        pt += b"\x00" * (16 - len(pt) % 16)
-    return _aes_cbc(uss_aes_key(local_key), pt, decrypt=False) + nonce5
+    try:
+        return get_native_core().haier_biz_encrypt(int(sn) & 0xFFFFFFFF, bytes(data), str(local_key), nonce5)
+    except ValueError as exc:
+        raise HaierProtocolError(str(exc)) from exc
 
 
 def build_epp_frame(frame_type: int, cmd: bytes, data: bytes = b"") -> bytes:
@@ -1203,6 +1160,9 @@ class HaierUssSession:
     def start(self) -> None:
         """Start background uSS v2 session supervisor without blocking."""
         self._stopped = False
+        self._last_error = None
+        if not self._attrs:
+            self._ready_ev.clear()
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._supervisor(), name=f"haier_uss:{self.host}")
 
@@ -1212,7 +1172,10 @@ class HaierUssSession:
         tasks = [t for t in (self._ka_task, self._task) if t is not None and not t.done()]
         for task in tasks:
             task.cancel()
-        self._fail_waiters(HaierProtocolError("haier uSS session closed"))
+        closed_err = HaierProtocolError("haier uSS session closed")
+        self._last_error = closed_err
+        self._fail_waiters(closed_err)
+        self._ready_ev.set()
         await self._close_writer()
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1231,12 +1194,16 @@ class HaierUssSession:
         """Wait for initial appliance status frame on this persistent session."""
         if self._attrs:
             return dict(self._attrs)
+        if self._stopped:
+            raise self._last_error or HaierProtocolError("haier uSS session closed")
         try:
             await asyncio.wait_for(self._ready_ev.wait(), timeout=max(0.1, float(timeout)))
         except TimeoutError as err:
             if self._last_error is not None:
                 raise self._last_error from err
             raise
+        if self._stopped and not self._attrs:
+            raise self._last_error or HaierProtocolError("haier uSS session closed")
         return dict(self._attrs)
 
     def _emit_state(self, up: bool, err: Exception | None) -> None:
@@ -1285,7 +1252,7 @@ class HaierUssSession:
             writer.write(frame)
             await asyncio.wait_for(writer.drain(), timeout=self.timeout)
 
-    async def probe_heartbeat(self, *, timeout_s: float = 1.5) -> float | None:
+    async def probe_heartbeat(self, *, timeout_s: float = 1.5, record_rtt: bool = True) -> float | None:
         if self._stopped or self._writer is None:
             return None
         loop = asyncio.get_running_loop()
@@ -1299,12 +1266,16 @@ class HaierUssSession:
                 sn = self._hb_sn
                 self._hb_sn += 1
                 t0 = self._clock()
+                idle_s = max(0.0, t0 - self._last_rx_at) if self._last_rx_at > 0.0 else 0.0
                 writer.write(encode_uss(INFO_HEARTBEAT, sn, b"", type_byte=self._speak, session=self._session_id))
                 await asyncio.wait_for(writer.drain(), timeout=min(self.timeout, timeout_s))
             t1 = await asyncio.wait_for(fut, timeout=timeout_s)
             rtt_ms = max(0.05, (t1 - t0) * 1000.0)
-            self._last_rtt_ms = rtt_ms
-            if self._on_rtt is not None:
+            had_rtt = self._last_rtt_ms is not None
+            if record_rtt:
+                self._last_rtt_ms = rtt_ms
+            is_idle_wake = had_rtt and idle_s >= 0.8 and rtt_ms >= 40.0
+            if record_rtt and not is_idle_wake and self._on_rtt is not None:
                 with contextlib.suppress(Exception):
                     self._on_rtt(rtt_ms)
             return rtt_ms
@@ -1392,7 +1363,7 @@ class HaierUssSession:
                     await self._close_writer()
                     break
                 if self._last_rtt_ms is None or not ok or (cycle % hb_every == 0):
-                    await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5))
+                    await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5), record_rtt=ok)
                 elapsed = max(0.0, self._clock() - cycle_t0)
                 next_sleep = max(min(0.1, self.keepalive_s), self.keepalive_s - elapsed)
         except asyncio.CancelledError:
@@ -1619,8 +1590,7 @@ def derive_gateway_auth(username_body: str | None = None) -> tuple[str, str]:
     """Derive ``(username, password)`` for Haier's uSDK MQTT gateway CONNECT packet."""
     body = username_body if username_body is not None else f"{secrets.randbelow(100_000_000):08d}"
     key = hashlib.md5(body.encode("ascii")).digest()
-    enc = Cipher(algorithms.AES(key), modes.CBC(_ZERO_IV)).encryptor()
-    return "01" + body, (enc.update(_GATEWAY_AUTH_BLOCK) + enc.finalize()).hex()
+    return "01" + body, get_native_core().aes_ecb(key, _GATEWAY_AUTH_BLOCK).hex()
 
 
 def localkey_request_payload(device_id: str, access_token: str, *, sn: str | int) -> str:

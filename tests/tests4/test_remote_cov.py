@@ -195,8 +195,8 @@ async def test_learn_command_polling_timeout_and_validation(monkeypatch: pytest.
 async def test_delete_command_updates_state_and_added_to_hass(monkeypatch: pytest.MonkeyPatch) -> None:
     ent = _remote(monkeypatch, transports=[])
     await ent._store.async_put("d1", "default", "a", "AA")
-    await ent.async_delete_command("a")
-    await ent.async_delete_command(["", None])
+    await ent.async_delete_command(command="a")
+    await ent.async_delete_command(command=["", None])
     assert ent.written == 1 and ent.extra_state_attributes["stored_commands"] == 0
     from custom_components.unihome.entity import UniHomeEntity
 

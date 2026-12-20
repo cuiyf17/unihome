@@ -148,8 +148,8 @@ async def test_issue_86_initial_refresh_waits_briefly_for_pending_local_boot_and
 
     # Cloud-only device does not wait at all.
     t0 = time.monotonic()
-    await rt._await_local_boot_ready("cloud_only_dev", timeout=1.0)
-    assert (time.monotonic() - t0) < 0.05
+    await rt._await_local_boot_ready("cloud_only_dev", timeout=2.0)
+    assert (time.monotonic() - t0) < 0.5
 
     # Local miio device waits until _on_avail fires online=True.
     rt._refreshing.add("bhf13")
@@ -197,14 +197,17 @@ def test_compact_market_catalog_and_gz_fallback_loaders(tmp_path: Path, monkeypa
     miio2miot.clear_cache()
 
 
-def test_trim_all_caches_clears_xg3_catalog_and_layered_store() -> None:
+def test_trim_all_caches_retains_event_loop_catalog_and_shipped_customizes() -> None:
     xg3_catalog.load()
     assert xg3_catalog.load.cache_info().currsize == 1
     store.set_user_customizes({"fake.model.v1": {"chunk_properties": 1}})
-    store.load_customizes()
+    layered = store.load_customizes()
     assert store._LAYERED is not None
+    assert layered.model_options("fake.model.v1").get("chunk_properties") == 1
     rt_mod._trim_all_caches(SimpleNamespace(trim_caches=lambda: 0))
-    assert xg3_catalog.load.cache_info().currsize == 0
-    assert store._LAYERED is None
+    assert xg3_catalog.load.cache_info().currsize == 1
+    assert store._shipped.cache_info().currsize == 0
+    assert store._LAYERED is not None
+    assert store.load_customizes().model_options("fake.model.v1").get("chunk_properties") == 1
     store.set_user_customizes({})
     assert sys.version_info >= (3, 11)

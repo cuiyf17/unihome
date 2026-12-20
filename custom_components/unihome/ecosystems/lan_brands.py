@@ -5,14 +5,18 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
+import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from unihome.platforms._lan_common import ipv4_broadcast_addrs, norm_mac_colon
 
 from .._util import norm_mac_hex, update_entry_options, valid_port
 from ..core.redact import MASK
+from .config import _clean_host
 
 _MAX_SCAN_CACHE = 64
 
@@ -28,6 +32,7 @@ LAN_BRANDS: tuple[str, ...] = (
     "yeelight",
     "wiz",
     "hue",
+    "panasonic",
 )
 ALL_ECOSYSTEM_BRANDS: tuple[str, ...] = (*LAN_BRANDS, "aqara", "haier")
 
@@ -43,6 +48,7 @@ DEFAULT_PORTS: dict[str, int] = {
     "yeelight": 55443,
     "wiz": 38899,
     "hue": 443,
+    "panasonic": 3610,
     "aqara": 9898,
     "haier": 56800,
 }
@@ -69,6 +75,9 @@ _HA_DOMAIN_MAP: dict[str, str] = {
     "aqara_gateway": "aqara",
     "xiaomi_aqara": "aqara",
     "haier": "haier",
+    "panasonic_smart_china": "panasonic",
+    "panasonic_cc": "panasonic",
+    "echonetlite": "panasonic",
 }
 
 
@@ -406,10 +415,14 @@ def redact_lan_brand_options(brand: str, raw: Mapping[str, Any] | None) -> dict[
             item["port"] = _valid_port(d.get("port"), default_port)
             item["enabled"] = bool(d.get("enabled", True))
             devs_out.append(item)
-    return {
+    out_res: dict[str, Any] = {
         "enabled": bool(cfg.get("enabled", False)),
         "devices": devs_out,
     }
+    raw_cloud = cfg.get("cloud_devices")
+    if brand == "panasonic" and isinstance(raw_cloud, Sequence) and not isinstance(raw_cloud, (str, bytes)):
+        out_res["cloud_devices"] = [_strip_device_secrets(d) for d in raw_cloud if isinstance(d, Mapping)]
+    return out_res
 
 
 def _transport_brand_stats(runtime: Any) -> dict[str, dict[str, int]]:
@@ -429,6 +442,8 @@ def _transport_brand_stats(runtime: Any) -> dict[str, dict[str, int]]:
         "YeelightTransport": "yeelight",
         "WizTransport": "wiz",
         "HueTransport": "hue",
+        "PanasonicLanTransport": "panasonic",
+        "PanasonicChinaCloudTransport": "panasonic",
         "HaierLanTransport": "haier",
         "AqaraLanTransport": "aqara",
     }
@@ -765,6 +780,20 @@ def _normalize_brand_discovery(brand: str, item: Any) -> dict[str, Any]:
             name=mod_name or f"WiZ ({host})", model=_ga(item, "model") or mod_name or "WiZ",
             version=_ga(item, "fw_version"), source="udp_38899",
         )
+    if brand == "panasonic":
+        proto = _ga(item, "protocol") or "echonet"
+        dflt_p = 57223 if proto == "taiseia" else 3610
+        eoj_raw = _graw(item, "eoj")
+        tid_raw = _graw(item, "type_id")
+        return _discovery_row(
+            brand, host, dflt_p if port is None else port, dflt_p, mac=mac,
+            device_id=_ga(item, "device_id") or mac or host,
+            name=_ga(item, "name") or f"Panasonic ({host})",
+            model=_ga(item, "model") or "panasonic.ac.lan",
+            protocol=proto, eoj=list(eoj_raw) if isinstance(eoj_raw, (list, tuple)) else None,
+            type_id=int(tid_raw) if tid_raw not in (None, "") else None,
+            ready_zero_key=True, needs_key="", source=proto,
+        )
     bid = _ga(item, "bridge_id")
     return _discovery_row(
         brand, host, 443 if port is None else port, 443, mac=mac, bridge_id=bid, device_id=bid or mac,
@@ -799,6 +828,7 @@ async def async_scan_lan_brands(
                 "yeelight",
                 "wiz",
                 "hue",
+                "panasonic",
                 "aqara",
             )
         )
@@ -850,6 +880,10 @@ async def async_scan_lan_brands(
             from unihome.platforms.hue import async_discover_hue
 
             return lambda: async_discover_hue(timeout=min(timeout, 1.5))
+        if brand == "panasonic":
+            from unihome.platforms.panasonic import async_discover_panasonic
+
+            return lambda: async_discover_panasonic(timeout=min(timeout, 1.5))
         if brand == "aqara":
             return lambda: async_discover_aqara_whois(timeout=min(timeout, 1.4))
         return None
@@ -952,8 +986,7 @@ def _build_stored_device(
         host = prev_host
     else:
         host = cfg_host or prev_host
-    if not host:
-        raise ValueError("host is required")
+    host = _clean_host(host, "host", allow_empty=False)
     port = _valid_port(cfg.get("port") or prev.get("port"), DEFAULT_PORTS.get(brand, 80))
     rec: dict[str, Any] = {
         "host": host,
@@ -1026,17 +1059,51 @@ def _build_stored_device(
         _set_if(rec, "bridge_id", _opt_str(cfg.get("bridge_id") or prev.get("bridge_id")))
         if "use_ssl" in cfg or "use_ssl" in prev:
             rec["use_ssl"] = bool(cfg.get("use_ssl", prev.get("use_ssl", True)))
+    elif brand == "panasonic":
+        proto = _opt_str(cfg.get("protocol") or prev.get("protocol")).lower() or "auto"
+        rec["protocol"] = proto
+        rec["port"] = _valid_port(cfg.get("port") or prev.get("port"), 57223 if proto == "taiseia" else 3610)
+        eoj_v = cfg.get("eoj", prev.get("eoj"))
+        if isinstance(eoj_v, (list, tuple)) and len(eoj_v) == 3:
+            rec["eoj"] = [int(x) & 0xFF for x in eoj_v]
+        tid_v = cfg.get("type_id", prev.get("type_id"))
+        if tid_v not in (None, "") and not isinstance(tid_v, bool):
+            rec["type_id"] = int(tid_v)
     return rec
 
 
 def _cfg_int(cfg: Mapping[str, Any], prev: Mapping[str, Any], key: str, default: int) -> int:
-    raw = cfg.get(key, prev.get(key, default))
+    raw = cfg.get(key)
+    if raw in (None, ""):
+        raw = prev.get(key, default)
+    if isinstance(raw, bool):
+        return default
     if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return default
         try:
-            return int(raw, 0) if raw else default
+            return int(s, 0)
         except ValueError:
             return default
-    return int(raw or default)
+    try:
+        return int(raw) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _scan_timeout(raw_val: Any) -> float:
+    if raw_val in (None, ""):
+        return 1.6
+    if isinstance(raw_val, bool):
+        raise ValueError("invalid scan timeout")
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid scan timeout") from exc
+    if not math.isfinite(val) or val < 0.2 or val > 15.0:
+        raise ValueError("scan timeout must be between 0.2 and 15.0 seconds")
+    return val
 
 
 async def _probe_single_brand_device(
@@ -1051,9 +1118,7 @@ async def _probe_single_brand_device(
 
     def sec(k: str) -> str:
         return _resolve_secret(cfg.get(k), prev.get(k))
-    host = op("host")
-    if not host:
-        raise ValueError("host is required")
+    host = _clean_host(op("host"), "host", allow_empty=False)
     port = _valid_port(cfg.get("port") or prev.get("port"), DEFAULT_PORTS.get(brand, 80))
 
     if brand in ("gree", "yeelight", "wiz"):
@@ -1116,6 +1181,17 @@ async def _probe_single_brand_device(
         from unihome.platforms.haier import probe_haier_lan
 
         res = await probe_haier_lan(host=host, port=port, mac=op("mac"), key=sec("key"), model=op("model", "LHPA200-1.0HU1"))
+    elif brand == "panasonic":
+        from unihome.platforms.panasonic import probe_panasonic_lan
+
+        raw_p = cfg.get("port") if cfg.get("port") not in (None, "") else prev.get("port")
+        pana_port = (_valid_port(raw_p, 0) or None) if raw_p not in (None, "") else None
+        res = await probe_panasonic_lan(
+            host=host,
+            port=pana_port,
+            protocol=op("protocol", "auto"),
+            timeout=2.5,
+        )
     elif brand == "aqara":
         from . import _aqara_udp_whois
 
@@ -1265,7 +1341,10 @@ def _upsert_brand_device(
     else:
         devs.append(rec)
     devs = dedup_stored_brand_devices(brand, devs)
-    opts[brand] = {"enabled": True, "devices": devs}
+    next_brand = {"enabled": True, "devices": devs}
+    if isinstance(cur.get("cloud_devices"), list) and cur.get("cloud_devices"):
+        next_brand["cloud_devices"] = list(cur["cloud_devices"])
+    opts[brand] = next_brand
     return added, rec
 
 
@@ -1355,6 +1434,7 @@ async def async_handle_lan_brands_action(
             runtime._hc_oauth_flow = {
                 "code_verifier": flow["code_verifier"],
                 "region": flow["region"],
+                "state": flow["state"],
                 "ts": time.monotonic(),
             }
         return {
@@ -1369,11 +1449,27 @@ async def async_handle_lan_brands_action(
         from unihome.platforms.homeconnect import async_fetch_cloud_profiles
 
         flow = getattr(runtime, "_hc_oauth_flow", None) if runtime is not None else None
+        if isinstance(flow, Mapping) and flow.get("ts") is not None:
+            if time.monotonic() - float(flow["ts"]) > 600.0:
+                if runtime is not None:
+                    runtime._hc_oauth_flow = None
+                raise ValueError("OAuth login session expired, please restart OAuth login")
         verifier = _opt_str(raw_cfg.get("code_verifier") or (flow or {}).get("code_verifier"))
         region = _opt_str(raw_cfg.get("region") or (flow or {}).get("region") or _default_hc_region(hass))
         code_or_url = _opt_str(raw_cfg.get("code_or_url") or raw_cfg.get("code") or raw_cfg.get("url"))
         if not verifier or not code_or_url:
             raise ValueError("Please start OAuth login first and paste the redirected code/URL")
+        expected_state = _opt_str((flow or {}).get("state") if isinstance(flow, Mapping) else "")
+        if expected_state:
+            url_state = ""
+            if "://" in code_or_url or code_or_url.startswith("?"):
+                url_state = _opt_str((parse_qs(urlsplit(code_or_url).query).get("state") or [""])[0])
+            cfg_state = _opt_str(raw_cfg.get("state"))
+            if url_state and cfg_state and not secrets.compare_digest(url_state, cfg_state):
+                raise ValueError("OAuth state mismatch; please restart OAuth login")
+            provided_state = url_state or cfg_state
+            if not provided_state or not secrets.compare_digest(provided_state, expected_state):
+                raise ValueError("OAuth state mismatch; please restart OAuth login")
         profiles = await async_fetch_cloud_profiles(code_or_url, verifier, region=region)
         if runtime is not None:
             runtime._hc_oauth_flow = None
@@ -1402,9 +1498,7 @@ async def async_handle_lan_brands_action(
     if action == "hue_pair":
         from unihome.platforms.hue import async_pair_hue_bridge
 
-        host = _opt_str(raw_cfg.get("host"))
-        if not host:
-            raise ValueError("host is required for hue_pair")
+        host = _clean_host(raw_cfg.get("host"), "host", allow_empty=False)
         port = _valid_port(raw_cfg.get("port"), DEFAULT_PORTS["hue"])
         pair_res = await async_pair_hue_bridge(
             host,
@@ -1438,12 +1532,48 @@ async def async_handle_lan_brands_action(
             "lan_brands": build_lan_brands_summary(hass, opts, runtime),
         }
 
+    if action == "panasonic_cloud_login":
+        from .panasonic_cloud import panasonic_manager
+
+        res = await panasonic_manager(hass, entry).async_login(
+            _opt_str(raw_cfg.get("username") or raw_cfg.get("user")),
+            str(raw_cfg.get("password") or raw_cfg.get("pass") or ""),
+        )
+        cur_opts = dict(getattr(entry, "options", None) or opts)
+        res["lan_brands"] = build_lan_brands_summary(hass, cur_opts, runtime)
+        return res
+
+    if action == "panasonic_cloud_sync":
+        from .panasonic_cloud import panasonic_manager
+
+        res = await panasonic_manager(hass, entry).async_sync()
+        cur_opts = dict(getattr(entry, "options", None) or opts)
+        res["lan_brands"] = build_lan_brands_summary(hass, cur_opts, runtime)
+        return res
+
+    if action == "panasonic_cloud_logout":
+        from .panasonic_cloud import panasonic_manager
+
+        res = await panasonic_manager(hass, entry).async_logout()
+        cur_opts = dict(getattr(entry, "options", None) or opts)
+        res["lan_brands"] = build_lan_brands_summary(hass, cur_opts, runtime)
+        return res
+
+    if action == "panasonic_cloud_status":
+        from .panasonic_cloud import panasonic_manager
+
+        return {"ok": True, "panasonic_account": await panasonic_manager(hass, entry).async_status()}
+
     if action == "status":
         return {"ok": True, "lan_brands": build_lan_brands_summary(hass, opts, runtime)}
 
     if action == "scan":
         req_brands = raw_cfg.get("brands")
-        timeout = float(raw_cfg.get("timeout") or 1.6)
+        if req_brands is not None and (
+            isinstance(req_brands, (str, bytes)) or not isinstance(req_brands, Sequence)
+        ):
+            raise ValueError("brands must be a list of brand identifiers")
+        timeout = _scan_timeout(raw_cfg.get("timeout"))
         scan = await async_scan_lan_brands(hass, opts, brands=req_brands, timeout=timeout)
         if runtime is not None:
             runtime._lan_scan_cache = list(scan["discovered"])[:_MAX_SCAN_CACHE]
@@ -1488,18 +1618,21 @@ async def async_handle_lan_brands_action(
             dkey = _device_match_key(brand, dev)
             dhost = _opt_str(dev.get("host")).lower()
             ddid = _opt_str(dev.get("device_id")).lower()
-            matched = dkey == target_key or (
-                target_did and ddid == target_did
-            ) or (
-                not target_did and target_host and dhost == target_host
+            matched = (
+                dkey == target_key
+                or (bool(target_did) and ddid == target_did)
+                or (bool(target_host) and dhost == target_host and (not target_did or not ddid))
             )
             if not matched:
                 kept.append(dev)
         if len(kept) != len(devs):
-            new_bcfg = {
-                "enabled": bool(kept) and bool(cur.get("enabled", True)),
+            cloud_devs = list(cur.get("cloud_devices") or ()) if isinstance(cur.get("cloud_devices"), list) else []
+            new_bcfg: dict[str, Any] = {
+                "enabled": bool(kept or cloud_devs) and bool(cur.get("enabled", True)),
                 "devices": kept,
             }
+            if cloud_devs:
+                new_bcfg["cloud_devices"] = cloud_devs
             if new_bcfg != cur:
                 opts[brand] = new_bcfg
                 if entry is not None:
@@ -1511,16 +1644,19 @@ async def async_handle_lan_brands_action(
             raise ValueError(f"unsupported brand {brand!r}")
         cur = dict(opts.get(brand) or {}) if isinstance(opts.get(brand), Mapping) else {}
         devs = [dict(d) for d in (cur.get("devices") or ()) if isinstance(d, Mapping)]
+        cloud_devs = list(cur.get("cloud_devices") or ()) if isinstance(cur.get("cloud_devices"), list) else []
         enabled_val = msg.get("enabled") if "enabled" in msg and msg["enabled"] is not None else raw_cfg.get("enabled", True)
         new_bcfg = {"enabled": bool(enabled_val), "devices": devs}
-        if new_bcfg != cur and (cur or devs or new_bcfg["enabled"]):
+        if cloud_devs:
+            new_bcfg["cloud_devices"] = cloud_devs
+        if new_bcfg != cur and (cur or devs or cloud_devs or new_bcfg["enabled"]):
             opts[brand] = new_bcfg
             if entry is not None:
                 update_entry_options(hass, entry, **{brand: new_bcfg})
         return {"ok": True, "lan_brands": build_lan_brands_summary(hass, opts, runtime)}
 
     if action == "connect_ready":
-        scan = await async_scan_lan_brands(hass, opts, brands=LAN_BRANDS, timeout=float(raw_cfg.get("timeout") or 1.6))
+        scan = await async_scan_lan_brands(hass, opts, brands=LAN_BRANDS, timeout=_scan_timeout(raw_cfg.get("timeout")))
         if runtime is not None:
             runtime._lan_scan_cache = list(scan["discovered"])[:_MAX_SCAN_CACHE]
         changed_brands: set[str] = set()

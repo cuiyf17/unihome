@@ -207,3 +207,47 @@ def test_parse_mesh_address_and_sar_selective_retransmit():
     dec_ctl = m.decrypt_network_pdu(partial_acks[0], NET, 0)
     assert dec_ctl is not None and dec_ctl.ctl is True
     assert struct.unpack(">I", dec_ctl.transport_pdu[3:7])[0] == 0b001
+
+
+def test_mesh_decoder_iv_update_uses_tx_iv_index_and_rx_seg_iv_index():
+    ack_seqs = iter(range(10, 20))
+    dec = m.MeshDecoder(
+        NET, APP, iv_index=4, own_address=0x0010, controller_addr=0x0010, next_seq=lambda: next(ack_seqs)
+    )
+    assert dec.iv_update is False
+    assert dec.tx_iv_index == 4
+
+    # Receive Secure Network Beacon indicating IV Update in progress for iv_index=5
+    bcn = m.build_secure_beacon(NET, iv_index=5, flags=0x02)
+    info = dec.ingest_beacon(bcn)
+    assert info is not None and info["iv_update"] is True
+    assert dec.iv_index == 5
+    assert dec.iv_update is True
+    assert dec.tx_iv_index == 4  # SIG Mesh: TX uses iv_index - 1 during IV Update
+
+    # build_access_pdus defaults eff_iv to tx_iv_index (4)
+    pdus, _ = dec.build_access_pdus(0x0022, m.OP_ONOFF_SET + b"\x01\x01", seq=1)
+    assert len(pdus) == 1
+    assert m.decrypt_network_pdu(pdus[0], NET, 4) is not None
+
+    # Segmented RX arriving on IV Index 4 while dec.iv_index == 5 must ACK with iv_index=4
+    long_access = m.OP_MIOT_STATUS + bytes(range(16))
+    enc = m.encrypt_access(APP, dev=False, iv_index=4, seq=0x000300, src=0x0022, dst=0x0010, access=long_access)
+    chunks = [enc[i:i + 12] for i in range(0, len(enc), 12)]
+    for i, ch in enumerate(chunks):
+        hdr = (0 << 23) | (0x0300 << 10) | (i << 5) | (len(chunks) - 1)
+        lt = bytes([0x80 | 0x40 | m.k4(APP)]) + hdr.to_bytes(3, "big") + ch
+        pdu = m.encrypt_network_pdu(
+            net_key=NET, iv_index=4, ctl=False, ttl=5, seq=0x000300 + i, src=0x0022, dst=0x0010, transport_pdu=lt
+        )
+        dec.ingest_network_pdu(pdu)
+    acks = dec.pop_pending_segment_acks()
+    assert len(acks) == 1
+    dec_ack = m.decrypt_network_pdu(acks[0], NET, 4)
+    assert dec_ack is not None and dec_ack.iv_index == 4
+
+    # Completing IV Update (iv_update=False) switches tx_iv_index to 5
+    bcn_done = m.build_secure_beacon(NET, iv_index=5, flags=0x00)
+    dec.ingest_beacon(bcn_done)
+    assert dec.iv_update is False
+    assert dec.tx_iv_index == 5

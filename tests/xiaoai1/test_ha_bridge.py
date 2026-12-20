@@ -20,6 +20,7 @@ from tests.ha.conftest import (  # noqa: F401  (fixtures)
     spec_loader,
     ws,
 )
+from custom_components.unihome.ws import async_register_commands  # noqa: E402  (after the HA stubs)
 from custom_components.unihome.ws import xiaoai as ws_xiaoai  # noqa: E402  (after the HA stubs)
 from custom_components.unihome.bridges import xiaoai as glue  # noqa: E402
 from tests.xiaoai1.conftest import FAKE_PASS, fake_mina, http  # noqa: F401
@@ -67,7 +68,6 @@ async def _setup(harness, http, fm, *, pass_token=True):
     fake = FakeAi()
     rt.ai.command = fake.command          # the real AI manager stays; only its answer is faked
     rt.fake_ai = fake
-    ws_xiaoai.async_register(harness.hass)
     return entry, rt
 
 
@@ -205,7 +205,7 @@ async def test_no_pass_token_no_requests(harness, http, fake_mina, ws):
 
 
 async def test_not_loaded(hass, ws):
-    ws_xiaoai.async_register(hass)
+    async_register_commands(hass)
     _c, _i, err = await ws("unihome/xiaoai_status")
     assert err[0] == "not_loaded"
 

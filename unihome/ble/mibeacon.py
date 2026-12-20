@@ -26,12 +26,16 @@ import re
 import struct
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any
 
+from unihome.core.native import get_native_core
 from unihome.core.values import accepts
 
-if TYPE_CHECKING:
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+from . import protocol_core as _pc
+
+_NATIVE = get_native_core()
+_DECRYPT_V2_CTR_FN = _NATIVE.decrypt_mibeacon_v2_ctr
+_AES_CCM_DECRYPT_FN = _NATIVE.aes_ccm_decrypt
+_AES_CCM_ENCRYPT_FN = _NATIVE.aes_ccm_encrypt
 
 FE95_UUID128 = "0000fe95-0000-1000-8000-00805f9b34fb"
 
@@ -48,40 +52,12 @@ _NONCE_V2 = struct.Struct("<HHB3B5s")
 
 # the 4 bytes Xiaomi inserts when a 12 byte token is expanded to a legacy beacon key
 _LEGACY_KEY_PAD = bytes.fromhex("8d3d3c97")
-_CCM_CACHE: dict[bytes, AESCCM] = {}
-_AES_ALG_CACHE: dict[bytes, Any] = {}
 _MAC_LE_TO_STR: dict[bytes, str] = {}
 _MAC_BE_TO_STR: dict[bytes, str] = {}
 _MAC_STR_CACHE: dict[str, tuple[str, bytes]] = {}
 _MAC_BE_CACHE: dict[str, tuple[str, bytes]] = {}
 _PLACEHOLDER_BYTES = frozenset({b"\x00" * 12, b"\xff" * 12, b"\x00" * 16, b"\xff" * 16})
 _PLACEHOLDER_STRS = frozenset({"0" * 24, "f" * 24, "0" * 32, "f" * 32})
-_CIPHER_CLS: Any = None
-_MODES_MOD: Any = None
-
-
-def _get_ccm(bindkey: bytes) -> AESCCM:
-    ccm = _CCM_CACHE.get(bindkey)
-    if ccm is None:
-        from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
-        if len(_CCM_CACHE) >= _MAX_CACHE:
-            _CCM_CACHE.pop(next(iter(_CCM_CACHE)))
-        ccm = AESCCM(bindkey, tag_length=4)
-        _CCM_CACHE[bindkey] = ccm
-    return ccm
-
-
-def _get_aes_alg(key: bytes) -> Any:
-    alg = _AES_ALG_CACHE.get(key)
-    if alg is None:
-        from cryptography.hazmat.primitives.ciphers import algorithms
-
-        if len(_AES_ALG_CACHE) >= _MAX_CACHE:
-            _AES_ALG_CACHE.pop(next(iter(_AES_ALG_CACHE)))
-        alg = algorithms.AES(key)
-        _AES_ALG_CACHE[key] = alg
-    return alg
 
 
 class MiBeaconError(ValueError):
@@ -177,9 +153,9 @@ def mac_to_bytes(mac: str) -> bytes:
 
 def mac_str_from_le(raw6: bytes) -> str:
     """Convert 6 little-endian MAC bytes into ``"AA:BB:CC:DD:EE:FF"`` using a bounded cache."""
-    mac = _MAC_LE_TO_STR.get(raw6)
+    key = raw6 if type(raw6) is bytes else bytes(raw6)
+    mac = _MAC_LE_TO_STR.get(key)
     if mac is None:
-        key = bytes(raw6)
         mac = key[::-1].hex(":").upper()
         if len(_MAC_LE_TO_STR) >= _MAX_MAC_CACHE:
             _MAC_LE_TO_STR.pop(next(iter(_MAC_LE_TO_STR)))
@@ -189,9 +165,9 @@ def mac_str_from_le(raw6: bytes) -> str:
 
 def mac_str_from_be(raw6: bytes) -> str:
     """Convert 6 big-endian MAC bytes into ``"AA:BB:CC:DD:EE:FF"`` using a bounded cache."""
-    mac = _MAC_BE_TO_STR.get(raw6)
+    key = raw6 if type(raw6) is bytes else bytes(raw6)
+    mac = _MAC_BE_TO_STR.get(key)
     if mac is None:
-        key = bytes(raw6)
         mac = key.hex(":").upper()
         if len(_MAC_BE_TO_STR) >= _MAX_MAC_CACHE:
             _MAC_BE_TO_STR.pop(next(iter(_MAC_BE_TO_STR)))
@@ -230,6 +206,7 @@ def _mac_str_and_le(fallback_mac: str) -> tuple[str, bytes]:
 
 def parse_frame(raw: bytes, fallback_mac: str = "") -> MiBeaconFrame:
     """Parse FE95 service data. Raises :class:`MiBeaconError` when malformed."""
+    raw = raw if type(raw) is bytes else bytes(raw)
     if len(raw) < 5 or len(raw) > _MAX_FRAME:
         raise MiBeaconError("bad length")
     fctrl, pid, cnt = _HDR_STRUCT.unpack_from(raw, 0)
@@ -286,42 +263,30 @@ def parse_frame(raw: bytes, fallback_mac: str = "") -> MiBeaconFrame:
 
 def expand_legacy_key(key: bytes) -> bytes:
     """Turn a 12 byte token into the 16 byte v2/v3 beacon key; 16 byte keys pass through."""
-    if len(key) == 12:
-        return key[:6] + _LEGACY_KEY_PAD + key[6:]
-    if len(key) == 16:
-        return key
-    raise MiBeaconError("bindkey must be 16 bytes (or a 12 byte legacy token)")
+    try:
+        return _pc.expand_legacy_beaconkey(key, strict=True)
+    except ValueError as exc:
+        raise MiBeaconError(str(exc)) from exc
+
+
+def _as_byteslike(raw: bytes | bytearray | memoryview) -> bytes | bytearray | memoryview:
+    return raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
 
 
 def _ccm_keystream_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
-    """CCM payload encryption/decryption without tag (counter blocks start at 1)."""
-    global _CIPHER_CLS, _MODES_MOD
+    """CCM payload encryption/decryption via Rust ``unihome_core`` (counter blocks start at 1)."""
     if len(nonce) != 13:
         raise MiBeaconError("legacy nonce must be 13 bytes")
     if len(data) > 65535 * 16:
         raise MiBeaconError("payload exceeds CCM 16-bit counter limit")
     if not data:
         return b""
-    if _CIPHER_CLS is None or _MODES_MOD is None:
-        from cryptography.hazmat.primitives.ciphers import Cipher, modes
-
-        _CIPHER_CLS = Cipher
-        _MODES_MOD = modes
-    enc = _CIPHER_CLS(_get_aes_alg(key), _MODES_MOD.CTR(b"\x01" + nonce + b"\x00\x01")).encryptor()
-    return enc.update(data) + enc.finalize()
+    return _DECRYPT_V2_CTR_FN(_as_byteslike(key), _as_byteslike(nonce), _as_byteslike(data))
 
 
 def is_placeholder_bindkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
     """Return True if ``raw`` is an all-zero or all-F placeholder Xiaomi BeaconKey."""
-    if raw is None:
-        return False
-    if isinstance(raw, bytes):
-        return raw in _PLACEHOLDER_BYTES
-    if isinstance(raw, (bytearray, memoryview)):
-        return len(raw) in (12, 16) and bytes(raw) in _PLACEHOLDER_BYTES
-    if isinstance(raw, str):
-        return raw.strip().lower() in _PLACEHOLDER_STRS
-    return False
+    return _pc.is_placeholder_beaconkey(raw)
 
 
 def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
@@ -343,9 +308,15 @@ def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
         if len(p) < 8:
             raise MiBeaconError("encrypted payload too short")
         e0, e1, e2 = p[-7], p[-6], p[-5]
-        nonce = _NONCE_V4.pack(frame.mac_le, frame.product_id, frame.frame_cnt, e0, e1, e2)
+        nonce = _pc.build_mibeacon_v4_nonce(frame.mac_le, frame.product_id, frame.frame_cnt, e0, e1, e2)
         try:
-            plain = _get_ccm(bindkey).decrypt(nonce, p[:-7] + p[-4:], b"\x11")
+            plain = _AES_CCM_DECRYPT_FN(
+                _as_byteslike(bindkey),
+                nonce,
+                b"\x11",
+                p[:-7],
+                p[-4:],
+            )
         except Exception as exc:  # InvalidTag
             raise MiBeaconError("authentication failed") from exc
     else:
@@ -353,7 +324,7 @@ def decrypt_payload(frame: MiBeaconFrame, bindkey: bytes) -> tuple[bytes, int]:
         if len(p) < 5:
             raise MiBeaconError("encrypted payload too short")
         e0, e1, e2 = p[-4], p[-3], p[-2]
-        nonce = _NONCE_V2.pack(frame.frame_ctrl, frame.product_id, frame.frame_cnt, e0, e1, e2, frame.mac_le)
+        nonce = _pc.build_mibeacon_v2_nonce(frame.frame_ctrl, frame.product_id, frame.frame_cnt, e0, e1, e2, frame.mac_le)
         plain = _ccm_keystream_xor(key, nonce, p[:-4])
         pos, objs_ok, n_plain = 0, 0, len(plain)
         unpack_obj = _OBJ_STRUCT.unpack_from
@@ -387,20 +358,7 @@ def frame_counter(frame: MiBeaconFrame) -> int | None:
 
 def parse_objects(plain: bytes) -> list[MiBeaconObject]:
     """Split plaintext into ``eid u16 | len u8 | data`` objects (stops at the first bad one)."""
-    out: list[MiBeaconObject] = []
-    pos = 0
-    n = len(plain)
-    unpack_obj = _OBJ_STRUCT.unpack_from
-    append = out.append
-    while pos + 3 <= n:
-        eid, ln = unpack_obj(plain, pos)
-        pos += 3
-        end = pos + ln
-        if ln == 0 or end > n:
-            break
-        append(MiBeaconObject(eid, plain[pos:end]))
-        pos = end
-    return out
+    return [MiBeaconObject(eid, data) for eid, data in _pc.parse_mibeacon_objects(plain, stop_on_zero_len=True)]
 
 
 # ---- builders (used by tests and by anyone replaying fixtures) ----------------
@@ -431,15 +389,21 @@ def build_frame(
         if capability & 0x20:
             head += b"\x00\x00" if version >= 4 else b"\x00"
     ext = (ext_cnt & 0xFFFFFF).to_bytes(3, "little")
-    body = objects
-    if bindkey is not None and objects:
+    body = objects if type(objects) is bytes else bytes(objects)
+    if bindkey is not None and body:
         if version >= 4:
             nonce = mac_le + head[2:5] + ext
-            enc = _get_ccm(bindkey).encrypt(nonce, objects, b"\x11")
-            body = enc[:-4] + ext + enc[-4:]
+            ct, tag = _AES_CCM_ENCRYPT_FN(
+                _as_byteslike(bindkey),
+                nonce,
+                b"\x11",
+                body,
+                4,
+            )
+            body = ct + ext + tag
         else:
             key = expand_legacy_key(bindkey)
             nonce = head[0:5] + ext + mac_le[:5]
-            body = _ccm_keystream_xor(key, nonce, objects) + ext + b"\x00"
+            body = _ccm_keystream_xor(key, nonce, body) + ext + b"\x00"
     tail = _U16_LE.pack(mesh_info) if mesh_info is not None else b""
     return head + body + tail

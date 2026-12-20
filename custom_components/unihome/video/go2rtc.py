@@ -21,43 +21,25 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
-from homeassistant import const as _ha_const
+from homeassistant.components.camera import (
+    CameraWebRTCProvider,
+    WebRTCAnswer as HAWebRTCAnswer,
+    WebRTCCandidate as HAWebRTCCandidate,
+    WebRTCError,
+    WebRTCSendMessage,
+)
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from webrtc_models import RTCIceCandidateInit
 
 from .._util import run_blocking
+from ..native import try_native_core as _native_core
 from unihome.net.engine import kill_process, read_bounded_response
 
 if TYPE_CHECKING:
     import aiohttp
     from homeassistant.components.camera import Camera
-
-EVENT_HOMEASSISTANT_STOP = getattr(_ha_const, "EVENT_HOMEASSISTANT_STOP", "homeassistant_stop")
-
-
-class RTCIceCandidateInit:
-    def __init__(self, candidate: str = "") -> None:
-        self.candidate = candidate
-
-
-@dataclass(frozen=True)
-class HAWebRTCAnswer:
-    answer: str
-
-
-@dataclass(frozen=True)
-class HAWebRTCCandidate:
-    candidate: Any
-
-
-@dataclass(frozen=True)
-class WebRTCError:
-    code: str
-    message: str
-
-
-WebRTCSendMessage = Callable[[Any], None]
-_HA_WEBRTC_TYPES_CACHE: tuple[Any, Any, Any, Any] | None = None
 
 
 def __getattr__(name: str) -> Any:
@@ -71,31 +53,6 @@ def __getattr__(name: str) -> Any:
 
 def _aiohttp() -> Any:
     return sys.modules[__name__].aiohttp
-
-
-def _get_ha_webrtc_types() -> tuple[Any, Any, Any, Any]:
-    global _HA_WEBRTC_TYPES_CACHE, RTCIceCandidateInit, HAWebRTCAnswer, HAWebRTCCandidate, WebRTCError
-    if _HA_WEBRTC_TYPES_CACHE is not None:
-        return _HA_WEBRTC_TYPES_CACHE
-    try:
-        from webrtc_models import RTCIceCandidateInit as _IceInit
-        from homeassistant.components.camera import (
-            WebRTCAnswer as _Ans,
-            WebRTCCandidate as _Cand,
-            WebRTCError as _Err,
-        )
-
-        if "webrtc_models" in sys.modules:
-            RTCIceCandidateInit = _IceInit
-            HAWebRTCAnswer = _Ans
-            HAWebRTCCandidate = _Cand
-            WebRTCError = _Err
-            _HA_WEBRTC_TYPES_CACHE = (_IceInit, _Ans, _Cand, _Err)
-            return _HA_WEBRTC_TYPES_CACHE
-    except ImportError:
-        pass
-    _HA_WEBRTC_TYPES_CACHE = (RTCIceCandidateInit, HAWebRTCAnswer, HAWebRTCCandidate, WebRTCError)
-    return _HA_WEBRTC_TYPES_CACHE
 
 _LOG = logging.getLogger(__name__)
 
@@ -132,6 +89,9 @@ def _extract_candidate_ip(cand_str: str) -> str:
 
 
 def _is_blocked_webrtc_ip(addr_str: str, extra_blocked: frozenset[str] = frozenset()) -> bool:
+    core = _native_core()
+    if core is not None:
+        return bool(core.webrtc_is_blocked_ip(str(addr_str or ""), list(extra_blocked)))
     clean = _normalize_ip_token(addr_str)
     if not clean:
         return False
@@ -253,6 +213,9 @@ def _try_bind_webrtc_port(port: int) -> int:
 
 def scrub_media_url(text: str) -> str:
     """Redact userinfo and query-string secrets inside media URLs before logging or UI display."""
+    core = _native_core()
+    if core is not None:
+        return str(core.scrub_media_url(str(text or "")))
     cleaned = _CRED_RE.sub("://***@", str(text or ""))
     return _QUERY_SECRET_RE.sub(r"\1***", cleaned)
 
@@ -563,6 +526,7 @@ class Go2RtcSupervisor:
         self._started_at: float | None = None
         self._stop_unsub: Callable[[], None] | None = None
         self._registered_streams: dict[str, tuple[str, ...]] = {}
+        self._snapshot_seq: int = 0
         self._blocked_webrtc_ips: frozenset[str] = frozenset()
         self._preferred_webrtc_ips: tuple[str, ...] = ()
         self._net_profile_cache: tuple[float, list[str], frozenset[str]] | None = None
@@ -634,6 +598,11 @@ class Go2RtcSupervisor:
             self._ffmpeg_checked = True
         return bool(self._ffmpeg)
 
+    @property
+    def ffmpeg_path(self) -> str | None:
+        """Return the resolved ``ffmpeg`` binary path (call ``async_has_ffmpeg()`` first)."""
+        return self._ffmpeg
+
     def _cancel_idle_timer(self) -> None:
         if self._idle_handle is not None:
             self._idle_handle.cancel()
@@ -687,13 +656,8 @@ class Go2RtcSupervisor:
 
     async def ensure_started(self) -> tuple[aiohttp.ClientSession, str]:
         """Boot go2rtc on a private Unix socket on demand (<100 ms) and return HTTP client session."""
-        self._cancel_idle_timer()
-        if self.running and self._session is not None and not self._session.closed:
-            if self._active_streams == 0:
-                self._schedule_idle_timer()
-            return self._session, "http://localhost"
-
         async with self._start_lock:
+            self._cancel_idle_timer()
             if self.running and self._session is not None and not self._session.closed:
                 if self._active_streams == 0:
                     self._schedule_idle_timer()
@@ -764,11 +728,6 @@ class Go2RtcSupervisor:
                 # Wait briefly for the Unix socket API to respond.
                 deadline = time.monotonic() + 3.5
                 last_err = ""
-                unix_conn_cls = getattr(aiohttp_mod, "UnixConnector", None)
-                check_sock_exists = (
-                    isinstance(unix_conn_cls, type)
-                    and isinstance(getattr(self._session, "connector", None), unix_conn_cls)
-                )
                 while time.monotonic() < deadline:
                     if self._proc.returncode is not None:
                         if self._stderr_task is not None:
@@ -776,9 +735,6 @@ class Go2RtcSupervisor:
                                 await asyncio.wait_for(self._stderr_task, timeout=0.2)
                         last_err = "\n".join(self._stderr_tail).strip()
                         break
-                    if check_sock_exists and self._sock_path and not os.path.exists(self._sock_path):
-                        await asyncio.sleep(0.005)
-                        continue
                     try:
                         async with self._session.get("http://localhost/api", timeout=aiohttp_mod.ClientTimeout(total=0.4)) as r:
                             if r.status == 200:
@@ -848,14 +804,25 @@ class Go2RtcSupervisor:
         return None
 
     async def async_get_snapshot(self, stream_id: str, sources: list[str]) -> bytes | None:
-        session, base_url = await self.ensure_started()
         self.acquire_stream_ref()
+        snap_stream_id: str | None = None
         try:
-            await self.async_set_stream(stream_id, sources)
-            return await self._read_frame_jpeg(session, base_url, stream_id)
+            session, base_url = await self.ensure_started()
+            self._snapshot_seq += 1
+            snap_stream_id = f"{stream_id}__snap_{self._snapshot_seq}"
+            await self.async_set_stream(snap_stream_id, sources)
+            return await self._read_frame_jpeg(session, base_url, snap_stream_id)
         finally:
-            await self.async_delete_stream(stream_id)
-            self.release_stream_ref()
+            try:
+                if snap_stream_id is not None:
+                    delete_task = asyncio.create_task(self.async_delete_stream(snap_stream_id))
+                    try:
+                        await asyncio.shield(delete_task)
+                    except asyncio.CancelledError:
+                        delete_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                        raise
+            finally:
+                self.release_stream_ref()
 
     async def _cleanup_process(
         self,
@@ -913,7 +880,7 @@ class Go2RtcSupervisor:
         }
 
 
-class UniHomeWebRTCProvider:
+class UniHomeWebRTCProvider(CameraWebRTCProvider):
     """Home Assistant CameraWebRTCProvider delegating only live sessions to on-demand go2rtc."""
 
     def __init__(
@@ -942,6 +909,7 @@ class UniHomeWebRTCProvider:
         self._stream_gen: dict[str, int] = {}
         self._stream_cleaned_gen: dict[str, int] = {}
         self._pending_teardowns: dict[str, int] = {}
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def domain(self) -> str:
@@ -956,10 +924,6 @@ class UniHomeWebRTCProvider:
         if scheme not in _STANDARD_SCHEMES:
             return False
         try:
-            from homeassistant.components.camera import async_register_webrtc_provider as _reg  # noqa: F401
-        except ImportError:
-            return False
-        try:
             from homeassistant.components.camera.webrtc import DATA_WEBRTC_PROVIDERS
 
             providers = self._hass.data.get(DATA_WEBRTC_PROVIDERS) or ()
@@ -969,6 +933,15 @@ class UniHomeWebRTCProvider:
         except Exception:
             pass
         return True
+
+    async def async_register_camera(self, camera: Camera) -> None:
+        """Handle HA CameraWebRTCProvider camera registration."""
+
+    async def async_unregister_camera(self, camera: Camera) -> None:
+        """Handle HA CameraWebRTCProvider camera unregistration."""
+
+    async def async_on_camera_prefs_update(self, camera: Camera) -> None:
+        """Handle HA CameraWebRTCProvider camera preference updates."""
 
     def _stream_in_use(self, stream_id: str, *, exclude_session_id: str | None = None) -> bool:
         """Return True while any other active or non-aborted inflight session targets *stream_id*."""
@@ -1036,7 +1009,12 @@ class UniHomeWebRTCProvider:
         send_message: WebRTCSendMessage,
     ) -> None:
         """Resolve live stream URL on demand, start go2rtc if hibernated, and negotiate WebRTC."""
-        IceInitCls, AnsCls, CandCls, ErrCls = _get_ha_webrtc_types()
+        IceInitCls, AnsCls, CandCls, ErrCls = (
+            RTCIceCandidateInit,
+            HAWebRTCAnswer,
+            HAWebRTCCandidate,
+            WebRTCError,
+        )
         Go2RtcWsClient, Go2RtcAnswer, Go2RtcCandidate, WebRTCOffer, WsError = _get_ws_primitives()
         stream_id = _STREAM_ID_RE.sub("_", str(getattr(camera, "entity_id", "") or f"cam_{id(camera)}"))
 
@@ -1109,33 +1087,39 @@ class UniHomeWebRTCProvider:
 
             # Omit ffmpeg fallback producers whenever the camera stream codecs already match client capabilities.
             reg_sources = list(sources)
-            offer_low = str(offer_sdp or "").lower()
-            wants_video = (
-                "\nm=video " in offer_low
-                or "\r\nm=video " in offer_low
-                or offer_low.startswith("m=video ")
-            )
-            wants_audio = (
-                "\nm=audio " in offer_low
-                or "\r\nm=audio " in offer_low
-                or offer_low.startswith("m=audio ")
-            )
             codecs = tuple(
                 str(c).upper()
                 for c in (self._get_stream_codecs(camera) if callable(self._get_stream_codecs) else ())
             )
-            need_h264_fallback = (
-                wants_video
-                and "h265/90000" not in offer_low
-                and len(sources) == 1
-                and "H264" not in codecs
-            )
-            native_audio_ok = (
-                ("PCMA" in codecs and "pcma/8000" in offer_low)
-                or ("PCMU" in codecs and "pcmu/8000" in offer_low)
-                or ("OPUS" in codecs and "opus/48000" in offer_low)
-            )
-            need_opus_fallback = wants_audio and not native_audio_ok
+            core = _native_core()
+            if core is not None:
+                sdp_info = core.webrtc_analyze_sdp(str(offer_sdp or ""), list(codecs), len(sources))
+                need_h264_fallback = bool(sdp_info["need_h264_fallback"])
+                need_opus_fallback = bool(sdp_info["need_opus_fallback"])
+            else:
+                offer_low = str(offer_sdp or "").lower()
+                wants_video = (
+                    "\nm=video " in offer_low
+                    or "\r\nm=video " in offer_low
+                    or offer_low.startswith("m=video ")
+                )
+                wants_audio = (
+                    "\nm=audio " in offer_low
+                    or "\r\nm=audio " in offer_low
+                    or offer_low.startswith("m=audio ")
+                )
+                need_h264_fallback = (
+                    wants_video
+                    and "h265/90000" not in offer_low
+                    and len(sources) == 1
+                    and "H264" not in codecs
+                )
+                native_audio_ok = (
+                    ("PCMA" in codecs and "pcma/8000" in offer_low)
+                    or ("PCMU" in codecs and "pcmu/8000" in offer_low)
+                    or ("OPUS" in codecs and "opus/48000" in offer_low)
+                )
+                need_opus_fallback = wants_audio and not native_audio_ok
             if session_id in self._aborted_sessions:
                 await _cleanup_if_needed()
                 return
@@ -1188,6 +1172,20 @@ class UniHomeWebRTCProvider:
                         return
                     queued = list(active_sess.pending_candidates or ())
                     active_sess.pending_candidates = None
+                    core = _native_core()
+                    if core is not None and len(preferred_ips) <= 1:
+                        raw_cands = [
+                            str(getattr(getattr(m, "candidate", None), "candidate", "") or "")
+                            for m in queued
+                        ]
+                        filtered = core.webrtc_filter_sort_candidates(
+                            raw_cands,
+                            preferred_ips[0] if preferred_ips else None,
+                            list(blocked_ips),
+                        )
+                        for cand_str in filtered:
+                            send_message(CandCls(IceInitCls(cand_str)))
+                        return
                     queued.sort(
                         key=lambda m: _candidate_sort_key(
                             str(getattr(getattr(m, "candidate", None), "candidate", "") or ""),
@@ -1198,6 +1196,13 @@ class UniHomeWebRTCProvider:
                         send_message(cand_msg)
                 except asyncio.CancelledError:
                     return
+                except Exception as err:
+                    _LOG.debug("UniHome WebRTC candidate flush failed for %s: %s", session_id, err)
+
+            def _spawn_flush_task() -> None:
+                task = asyncio.create_task(_flush_candidates())
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                active_sess.flush_task = task
 
             @callback
             def on_messages(message: Any) -> None:
@@ -1211,14 +1216,14 @@ class UniHomeWebRTCProvider:
                     if active_sess.pending_candidates is not None:
                         active_sess.pending_candidates.append(cand_msg)
                         if active_sess.answer_sent_at > 0.0 and active_sess.flush_task is None:
-                            active_sess.flush_task = asyncio.create_task(_flush_candidates())
+                            _spawn_flush_task()
                         return
                     send_message(cand_msg)
                 elif isinstance(message, Go2RtcAnswer):
                     active_sess.answer_sent_at = time.monotonic()
                     send_message(AnsCls(message.sdp))
                     if active_sess.pending_candidates is not None and active_sess.flush_task is None:
-                        active_sess.flush_task = asyncio.create_task(_flush_candidates())
+                        _spawn_flush_task()
                 elif isinstance(message, WsError):
                     send_message(ErrCls("unihome_webrtc_offer_failed", scrub_media_url(message.error)))
 
@@ -1252,7 +1257,8 @@ class UniHomeWebRTCProvider:
             raise
         except HomeAssistantError as err:
             if session_id in self._aborted_sessions:
-                await _cleanup_if_needed(ws_client)
+                if not session_registered:
+                    await _cleanup_if_needed(ws_client)
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
@@ -1270,7 +1276,8 @@ class UniHomeWebRTCProvider:
             send_message(ErrCls("unihome_webrtc_offer_failed", scrub_media_url(str(err))))
         except Exception as err:
             if session_id in self._aborted_sessions:
-                await _cleanup_if_needed(ws_client)
+                if not session_registered:
+                    await _cleanup_if_needed(ws_client)
                 return
             popped = self._sessions.pop(session_id, None)
             if popped is not None:
@@ -1332,7 +1339,10 @@ class UniHomeWebRTCProvider:
         if sess is not None:
             gen = self._begin_stream_teardown(sess.stream_id)
             spawn = getattr(self._hass, "async_create_task", None) or asyncio.create_task
-            spawn(self._async_teardown_session(sess, stream_gen=gen))
+            task = spawn(self._async_teardown_session(sess, stream_gen=gen))
+            if task is not None and hasattr(task, "add_done_callback"):
+                self._teardown_tasks.add(task)
+                task.add_done_callback(self._teardown_tasks.discard)
             return
         if session_id in self._inflight_sessions:
             self._aborted_sessions.add(session_id)
@@ -1365,17 +1375,24 @@ class UniHomeWebRTCProvider:
 
     async def async_close_all_sessions(self) -> None:
         """Abort inflight offers and tear down all active WebRTC sessions cleanly."""
-        self._aborted_sessions.update(self._inflight_sessions)
+        for sid in self._inflight_sessions:
+            if sid not in self._sessions:
+                self._aborted_sessions.add(sid)
         self._inflight_candidates.clear()
         sessions = list(self._sessions.values())
         self._sessions.clear()
         self._opened_streams.clear()
-        if sessions:
-            pairs = [(sess, self._begin_stream_teardown(sess.stream_id)) for sess in sessions]
-            await asyncio.gather(
-                *(self._async_teardown_session(sess, stream_gen=gen) for sess, gen in pairs),
-                return_exceptions=True,
-            )
+        pending_td = [t for t in self._teardown_tasks if not t.done()]
+        self._teardown_tasks.clear()
+        coros = [
+            *(
+                self._async_teardown_session(sess, stream_gen=self._begin_stream_teardown(sess.stream_id))
+                for sess in sessions
+            ),
+            *pending_td,
+        ]
+        if coros:
+            await asyncio.gather(*coros, return_exceptions=True)
 
     async def async_get_image(
         self,

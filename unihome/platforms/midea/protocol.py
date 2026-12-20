@@ -239,17 +239,17 @@ def build_ac_set(
     beep_on: bool = True,
     msg_id: int | None = None,
 ) -> bytes:
-    """Build an 0xAC 0x40 state control frame with 0.5 C precision and 12-43 C alt range."""
+    """Build an 0xAC 0x40 state control frame with 0.5 C precision and 13-43 C range."""
     mid = _next_msg_id() if msg_id is None else (msg_id & 0xFF)
     beep = 0x40 if beep_on else 0
     pwr = 0x01 if power_on else 0
 
     rounded = round(float(target_temperature) * 2.0) / 2.0
-    rounded = max(12.0, min(43.5, rounded))
+    rounded = max(13.0, min(43.5, rounded))
     integral = int(rounded)
     has_half = (rounded - integral) >= 0.5
 
-    if 17 <= integral <= 30:
+    if 16 <= integral <= 30:
         temp_byte = (integral - 16) & 0x0F
         temp_alt = 0
     else:

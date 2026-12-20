@@ -121,14 +121,17 @@ def test_manifest_and_strings():
         assert set(doc["services"]) == {"send_command", "call_action", "set_property",
                                         "get_property", "request_api", "get_token", "get_bindkey",
                                         "renew_devices", "refresh_spec", "intelligent_speaker",
-                                        "gateway_control", "migrate_takeover", "migrate_restore",
-                                        "ai_command"}
+                                        "xiaoai_speak", "gateway_control", "migrate_takeover",
+                                        "migrate_restore", "ai_command", "optimize_memory"}
         assert "user" in doc["config"]["step"]
 
 
 async def test_options_flow_points_to_panel_and_changes_nothing(hass):
     entry = ConfigEntry(DOMAIN, data={"mode": "local"}, options={"poll_interval": 30})
+    hass.config_entries.entries[entry.entry_id] = entry
     flow = UniHomeConfigFlow.async_get_options_flow(entry)
+    flow.hass = hass
+    flow.handler = entry.entry_id
     res = await flow.async_step_init()
     assert res["type"] == "form" and res["description_placeholders"] == {"panel": "/unihome"}
     res = await flow.async_step_init({})

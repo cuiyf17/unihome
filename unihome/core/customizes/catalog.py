@@ -16,6 +16,7 @@ from typing import Any
 _LOG = logging.getLogger(__name__)
 
 MARKET_INDEX_FILE = Path(__file__).with_name("data") / "miot_models.json.gz"
+_DEFAULT_MARKET_INDEX_FILE = MARKET_INDEX_FILE
 _INDEX_LOCK = threading.RLock()
 
 
@@ -151,6 +152,10 @@ def bundled_model_urn(model: str) -> str | None:
     """Return the bundled MIoT spec URN for *model*, or ``None`` if absent."""
     if not model:
         return None
+    if MARKET_INDEX_FILE == _DEFAULT_MARKET_INDEX_FILE and _load_market_index_cached.cache_info().currsize == 0:
+        from unihome.core.spec_store import get_spec_store
+
+        return get_spec_store().model_urn(model)
     models, _ = load_market_index()
     return models.get(model)
 
@@ -164,6 +169,10 @@ def market_catalog_summary() -> dict[str, Any]:
                 "model_count": len(models),
                 "meta": dict(meta),
             }
+        if MARKET_INDEX_FILE == _DEFAULT_MARKET_INDEX_FILE:
+            from unihome.core.spec_store import get_spec_store
+
+            return get_spec_store().miot_models_summary()
         try:
             st = MARKET_INDEX_FILE.stat()
         except FileNotFoundError:

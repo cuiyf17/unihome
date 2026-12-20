@@ -407,14 +407,14 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
         assert "--device" in calls[-2]
         assert "--device" not in calls[-1]
 
-    # Case 1: True Homebrew Cellar CLI -> brew upgrade esphome + pip aioesphomeapi
+    # Case 1: True Homebrew Cellar CLI -> brew upgrade esphome (no pip aioesphomeapi)
     cellar_cli = tmp_path / "Cellar" / "esphome" / "2026.10.1" / "bin" / "esphome"
     cellar_cli.parent.mkdir(parents=True)
     cellar_cli.write_text("#!/opt/homebrew/Cellar/esphome/2026.10.1/libexec/bin/python\n", encoding="utf-8")
     with (
         patch("unihome.platforms.esphome.updater.find_esphome_cli", return_value=str(cellar_cli)),
         patch("unihome.platforms.esphome.updater.asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("unihome.platforms.esphome.updater._read_api_version", return_value="46.6.0"),
+        patch("unihome.platforms.esphome.updater._read_api_version", return_value="native-1.10"),
         patch("unihome.platforms.esphome.updater.shutil.which", return_value="/opt/homebrew/bin/brew"),
     ):
         calls.clear()
@@ -423,7 +423,7 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
         up_cellar = await upgrade_esphome_core(cli_path=str(cellar_cli))
         assert up_cellar["ok"] is True
         assert any("brew" in c[0] and "upgrade" in c and "esphome" in c for c in calls)
-        assert any("aioesphomeapi" in c for c in calls)
+        assert not any("aioesphomeapi" in c for c in calls)
 
     # Case 2: Pip-installed CLI under /opt/homebrew/bin with EXTERNALLY-MANAGED marker
     py_root = tmp_path / "hb_py"
@@ -440,7 +440,7 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
     with (
         patch("unihome.platforms.esphome.updater.find_esphome_cli", return_value=str(pip_cli)),
         patch("unihome.platforms.esphome.updater.asyncio.create_subprocess_exec", side_effect=fake_exec),
-        patch("unihome.platforms.esphome.updater._read_api_version", return_value="46.6.0"),
+        patch("unihome.platforms.esphome.updater._read_api_version", return_value="native-1.10"),
         patch("unihome.platforms.esphome.updater.shutil.which", return_value="/opt/homebrew/bin/brew"),
     ):
         calls.clear()
@@ -452,7 +452,7 @@ async def test_updater_ota_versions_and_upgrade_core(tmp_path: Path) -> None:
             c[0] == str(fake_py) and "--break-system-packages" in c and "esphome" in c
             for c in calls
         )
-        assert any("aioesphomeapi" in c for c in calls)
+        assert not any("aioesphomeapi" in c for c in calls)
         assert not any("brew" in c[0] for c in calls)
 
 
@@ -514,7 +514,7 @@ async def test_restore_entity_fallback_and_cloud_blt_availability() -> None:
     assert bs.is_on is False
     assert bs._restored is None
 
-    # cloud_http keeps emitting raw availability; UniHomeRuntime keeps passive blt.* available
+    # cloud_http keeps emitting raw availability; UniHomeRuntime respects real online state for blt.*
     bus = EventBus()
     avail: list = []
     bus.subscribe(AVAILABILITY, avail.append)
@@ -523,6 +523,7 @@ async def test_restore_entity_fallback_and_cloud_blt_availability() -> None:
         async def device_list(self):
             return [
                 DeviceInfo(did="blt.3.abc", model="lumi.flood.bmcn01", online=False),
+                DeviceInfo(did="blt.3.ok", model="lumi.flood.bmcn01", online=True),
                 DeviceInfo(did="1001", model="lumi.switch", online=False),
             ]
 
@@ -531,6 +532,7 @@ async def test_restore_entity_fallback_and_cloud_blt_availability() -> None:
     assert devs[0].online is False
     assert avail == [
         ("blt.3.abc", False, TransportKind.CLOUD_HTTP),
+        ("blt.3.ok", True, TransportKind.CLOUD_HTTP),
         ("1001", False, TransportKind.CLOUD_HTTP),
     ]
 
@@ -539,9 +541,95 @@ async def test_restore_entity_fallback_and_cloud_blt_availability() -> None:
     rt = UniHomeRuntime.__new__(UniHomeRuntime)
     by_did = {d.did: d for d in devs}
     rt.hub = SimpleNamespace(device=by_did.get)
-    assert rt.available("blt.3.abc") is True
+    assert rt.available("blt.3.abc") is False
+    assert rt.available("blt.3.ok") is True
     assert rt.available("1001") is False
 
 
 async def _coro(val):
     return val
+
+
+async def test_cloud_only_blt_thermometer_not_skipped_by_cloud_mqtt_wide_push():
+    from custom_components.unihome.runtime import UniHomeRuntime
+    from unihome.core.spec import DeviceSpec, SpecProperty, SpecService, Urn
+    from unihome.core.types import DeviceInfo, TransportKind
+
+    spec = DeviceSpec(
+        urn=Urn.parse("urn:miot-spec-v2:device:temperature-humidity-sensor:0000A00A:miaomiaoce-t2:1"),
+        services={
+            2: SpecService(
+                siid=2,
+                urn=Urn.parse("urn:miot-spec-v2:service:temperature-humidity-sensor:00007825:miaomiaoce-t2:1"),
+                properties={
+                    1: SpecProperty(
+                        siid=2, piid=1,
+                        urn=Urn.parse("urn:miot-spec-v2:property:temperature:00000020:miaomiaoce-t2:1"),
+                        format="float", access=("read", "notify"),
+                    ),
+                },
+            ),
+        },
+    )
+    info = DeviceInfo(did="blt.3.th1", model="miaomiaoce.sensor_ht.t2", protocol="ble", online=True)
+    polled: list[str] = []
+
+    class _FakeMqtt:
+        kind = TransportKind.CLOUD_MQTT
+        push_scope = "all"
+        health = SimpleNamespace(connected=True, state="connected")
+
+        def can_reach(self, did: str) -> bool:
+            return did == "blt.3.th1"
+
+        def has_push(self, did: str) -> bool:
+            return False
+
+    class _FakeHttp:
+        kind = TransportKind.CLOUD_HTTP
+        health = SimpleNamespace(connected=True, state="connected")
+
+        def can_reach(self, did: str) -> bool:
+            return did == "blt.3.th1"
+
+    rt = UniHomeRuntime.__new__(UniHomeRuntime)
+    rt.excluded = set()
+    rt._poll_interval = 60
+    rt._poll_backoff = {}
+    rt._sleepy_cloud_poll_at = {}
+    rt.option = lambda k, default=None: 60 if k == "poll_interval" else (False if k == "poll_only_if_no_local" else default)
+    rt.router = SimpleNamespace(transports=[_FakeMqtt(), _FakeHttp()])
+    rt._sleepy_cloud_http_available = lambda d: True
+    rt._sleepy_blt_effective_srcs = lambda d, srcs: srcs
+    rt._poll_transport_context = lambda: (
+        [_FakeMqtt()],
+        {},
+        [],
+        [],
+        rt.router,
+        lambda t, d: True,
+        lambda d, srcs: "cloud_mqtt" in srcs,
+        lambda d: False,
+        lambda d: False,
+        lambda d: False,
+        False,
+    )
+
+    async def _fake_get_props(keys):
+        polled.extend(k.did for k in keys)
+        return []
+
+    rt.hub = SimpleNamespace(
+        devices={"blt.3.th1": info},
+        device=lambda d: info if d == "blt.3.th1" else None,
+        sources=lambda d: [TransportKind.CLOUD_HTTP, TransportKind.CLOUD_MQTT] if d == "blt.3.th1" else [],
+        spec_for=lambda d: spec if d == "blt.3.th1" else None,
+        cached=lambda k: None,
+        get_props=_fake_get_props,
+    )
+    rt.supervisor = SimpleNamespace(
+        reads=SimpleNamespace(request_many=lambda dids, **kw: polled.extend(dids)),
+    )
+    rt.last_seen = {}
+    await rt.async_poll_once()
+    assert "blt.3.th1" in polled

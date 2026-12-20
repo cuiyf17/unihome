@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Mapping
+import sys
+import threading
+from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
@@ -28,6 +31,7 @@ from .const import (
 )
 from ._util import (
     accepts_kw as _accepts_kw,
+    run_blocking,
     stack_options as _stack_options,
     update_entry_options,
 )
@@ -56,6 +60,7 @@ if cv is None or not hasattr(cv, "config_entry_only_config_schema"):
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOG = logging.getLogger(__name__)
+_PRELOAD_LOCK = threading.Lock()
 
 # hass.data[DOMAIN] keys tests (or other hosts) may set to inject collaborators
 INJECT_STACK_FACTORY = "stack_factory"     # build_stack replacement
@@ -125,9 +130,9 @@ async def _spec_loader(hass: HomeAssistant, options: Mapping[str, Any] | None = 
     patch_file = hass.config.path("unihome_spec_patches.json")
     # Spec patch files are read while the loader is built off the event loop.
     if options is None:
-        return await hass.async_add_executor_job(sa.default_spec_loader, session, cache_dir, patch_file)
-    return await hass.async_add_executor_job(
-        lambda: sa.default_spec_loader(session, cache_dir, patch_file, options=options)
+        return await run_blocking(hass, sa.default_spec_loader, session, cache_dir, patch_file)
+    return await run_blocking(
+        hass, sa.default_spec_loader, session, cache_dir, patch_file, options=options
     )
 
 
@@ -149,11 +154,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         sanitize_stored_lan_brands(hass, entry)
     options = merged_options(dict(entry.options))
     options[CONF_MODE] = entry.data.get(CONF_MODE, MODE_LOCAL)
-    logging.getLogger("unihome").setLevel(str(options["log_level"]).upper())
+    _apply_log_level(options["log_level"], preserve_more_verbose=True)
 
     account = (data.get(INJECT_ACCOUNT) or _account)(hass, entry)
     rt: UniHomeRuntime | None = None
-    platforms_forwarded = False
+    stack: Any = None
+    platforms_attempted = False
     try:
         if not getattr(account, "client_id", True):
             account.client_id = str(entry.options.get(CONF_CENTRAL_CLIENT_ID) or "")
@@ -190,10 +196,52 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                 with contextlib.suppress(Exception):
                     await haier_manager(hass, entry).async_preload_profiles()
 
-        spec_loader, _ = await asyncio.gather(
-            _load_spec_loader(),
+        async def _preload_event_loop_caches() -> None:
+            inflight = data.get("_preload_task")
+            if isinstance(inflight, asyncio.Task) and not inflight.done():
+                await asyncio.shield(inflight)
+                return
+
+            def _warm() -> None:
+                with _PRELOAD_LOCK:
+                    with contextlib.suppress(Exception):
+                        from .runtime import integration_version
+
+                        integration_version()
+                    with contextlib.suppress(Exception):
+                        from unihome.core.spec_store import get_spec_store
+
+                        store = get_spec_store()
+                        if store.available:
+                            store.stats()
+                    with contextlib.suppress(Exception):
+                        from unihome.transports.gateway_root.converters import catalog as xg3_catalog
+
+                        if not xg3_catalog._use_rodata():
+                            xg3_catalog.load()
+                            from unihome.ble import catalog as ble_catalog
+
+                            ble_catalog._ble_eid_table()
+                    with contextlib.suppress(Exception):
+                        from unihome.core.customizes.store import _use_rodata, load_customizes
+
+                        if not _use_rodata():
+                            load_customizes()
+
+            task = asyncio.create_task(run_blocking(hass, _warm))
+            data["_preload_task"] = task
+            try:
+                await task
+            finally:
+                if data.get("_preload_task") is task:
+                    data.pop("_preload_task", None)
+
+        await asyncio.gather(
             _preload_haier(),
+            _preload_event_loop_caches(),
+            _preload_assist_pipeline(hass),
         )
+        spec_loader = await _load_spec_loader()
         try:
             config_dir = getattr(getattr(hass, "config", None), "config_dir", None)
             providers = sa.make_providers(account=account, options=options, spec_loader=spec_loader,
@@ -213,6 +261,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                     parts = StackParts(ble_source_factory=_ha_ble_src)
                 elif getattr(parts, "ble_source_factory", None) is None and dataclasses.is_dataclass(parts):
                     parts = dataclasses.replace(parts, ble_source_factory=_ha_ble_src)
+            elif sys.platform == "darwin":
+                raw_ble_opt = options.get("ble")
+                want_local_radio = (
+                    bool(options.get("ble_local_radio"))
+                    if "ble_local_radio" in options
+                    else bool(isinstance(raw_ble_opt, Mapping) and raw_ble_opt.get("local_radio"))
+                )
+                if want_local_radio:
+                    from unihome.ble.sources import NativeMacosBleSource, has_native_macos_ble
+
+                    if has_native_macos_ble():
+                        import dataclasses
+                        from unihome.stack import StackParts
+
+                        def _native_macos_ble_src(adapter: Any) -> Any:
+                            return NativeMacosBleSource(adapter)
+
+                        if parts is None:
+                            parts = StackParts(ble_source_factory=_native_macos_ble_src)
+                        elif (
+                            getattr(parts, "ble_source_factory", None) is None
+                            and dataclasses.is_dataclass(parts)
+                        ):
+                            parts = dataclasses.replace(parts, ble_source_factory=_native_macos_ble_src)
             stack = await sa.build(factory, options, bus, providers, parts,
                                    config_dir=config_dir)
         except sa.StackUnavailable as e:
@@ -222,6 +294,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
 
         rt = rt_mod.UniHomeRuntime(hass, entry, stack, bus, account=account)
         rt.applied_mode = options[CONF_MODE]
+        if _has_smartcore_enabled(options):
+            with contextlib.suppress(Exception):
+                _ = rt.smartcore.switchboard
         rt.start()
         entry.runtime_data = rt
         try:
@@ -252,17 +327,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             account.cert_listeners.append(lambda: _poke_central(stack))
             account.start_cert_renewal()
 
+        platforms_attempted = True
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        platforms_forwarded = True
         await rt.async_add_all(background_threshold=64)
         rt.apply_pins()
         rt.start_polling()
+        if _has_smartcore_enabled(options):
+            rt.smartcore.start_enabled()
         ai_opt = options.get("ai")
         if isinstance(ai_opt, Mapping) and ai_opt.get("enabled"):
             from .ai.control import attach as attach_ai
 
             attach_ai(hass, rt)
             await _ensure_ai_agent(hass, entry, rt)
+        if _smartcore_gemini_enabled(options):
+            await _ensure_smartcore_gemini_agent(hass, entry, rt)
 
         from .bridges import xiaoai as xiaoai_bridge
 
@@ -271,6 +350,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         from .panel import async_register_panel
 
         await async_register_panel(hass)
+        rt.schedule_post_setup_trim(delay_s=5.0)
+        ha_bus = getattr(hass, "bus", None)
+        listen_once = getattr(ha_bus, "async_listen_once", None)
+        if callable(listen_once):
+            async def _async_on_ha_stop(_event: Any = None) -> None:
+                if getattr(entry, "runtime_data", None) is rt:
+                    await _async_stop_runtime(hass, rt)
+
+            entry.async_on_unload(listen_once(EVENT_HOMEASSISTANT_STOP, _async_on_ha_stop))
         entry.async_on_unload(entry.add_update_listener(_async_options_updated))
         return True
     except BaseException:
@@ -285,19 +373,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             if ai is not None:
                 with contextlib.suppress(Exception):
                     await ai.async_stop()
-            if platforms_forwarded:
+            if platforms_attempted:
                 from .const import AI_PLATFORM, AI_STT_PLATFORM, AI_TASK_PLATFORM, AI_TTS_PLATFORM
 
-                extra_ai = [
-                    plat
-                    for flag, plat in (
-                        ("agent_loaded", AI_PLATFORM),
-                        ("stt_loaded", AI_STT_PLATFORM),
-                        ("tts_loaded", AI_TTS_PLATFORM),
-                        ("task_loaded", AI_TASK_PLATFORM),
-                    )
-                    if ai is not None and getattr(ai, flag, False)
-                ]
+                extra_ai: list[str] = []
+                for flag, plat in (
+                    ("agent_loaded", AI_PLATFORM),
+                    ("stt_loaded", AI_STT_PLATFORM),
+                    ("tts_loaded", AI_TTS_PLATFORM),
+                    ("task_loaded", AI_TASK_PLATFORM),
+                ):
+                    if ai is not None and getattr(ai, flag, False) and plat not in extra_ai:
+                        extra_ai.append(plat)
+                if getattr(rt, "_smartcore_agent_loaded", False) and AI_PLATFORM not in extra_ai:
+                    extra_ai.append(AI_PLATFORM)
+                for plat in getattr(rt, "_ai_platforms_attempted", ()) or ():
+                    if plat not in extra_ai:
+                        extra_ai.append(plat)
                 platforms = (*PLATFORMS, *extra_ai) if extra_ai else PLATFORMS
                 with contextlib.suppress(Exception):
                     await hass.config_entries.async_unload_platforms(entry, platforms)
@@ -308,6 +400,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             if getattr(entry, "runtime_data", None) is rt:
                 entry.runtime_data = None
         else:
+            if stack is not None:
+                was_started = getattr(stack, "started", None)
+                stop_stack = getattr(stack, "stop", None)
+                if callable(stop_stack):
+                    try:
+                        await sa.maybe_await(stop_stack())
+                    except Exception:
+                        _LOG.debug("stack cleanup after setup failure failed", exc_info=True)
+                if was_started is False:
+                    for name in ("ble_source", "router", "hub"):
+                        obj = getattr(stack, name, None)
+                        stop_fn = getattr(obj, "stop", None)
+                        if callable(stop_fn):
+                            try:
+                                await sa.maybe_await(stop_fn())
+                            except Exception:
+                                _LOG.debug("%s cleanup after setup failure failed", name, exc_info=True)
+                close_stack = getattr(stack, "async_close", None) or getattr(stack, "close", None)
+                if callable(close_stack):
+                    try:
+                        await sa.maybe_await(close_stack())
+                    except Exception:
+                        _LOG.debug("stack close after setup failure failed", exc_info=True)
             close = getattr(account, "async_close", None)
             if callable(close):
                 try:
@@ -315,6 +430,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                 except Exception:
                     _LOG.debug("account cleanup after setup failure failed", exc_info=True)
         raise
+
+
+def _apply_log_level(level: Any, *, preserve_more_verbose: bool = False) -> None:
+    lvl_name = str(level or "warning").strip().upper()
+    target = getattr(logging, lvl_name, logging.WARNING)
+    if not isinstance(target, int):
+        target = logging.WARNING
+    for name in ("unihome", "custom_components.unihome"):
+        lg = logging.getLogger(name)
+        if preserve_more_verbose and lg.level != logging.NOTSET and lg.level < target:
+            continue
+        lg.setLevel(target)
 
 
 def _attached_ai(rt: Any) -> Any:
@@ -340,28 +467,106 @@ def _canonical_stack_options(options: Mapping[str, Any]) -> dict[str, Any]:
     return opts
 
 
+def _has_smartcore_enabled(options: Mapping[str, Any] | None) -> bool:
+    sc_opt = options.get("smartcore") if isinstance(options, Mapping) else None
+    return isinstance(sc_opt, Mapping) and any(
+        isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
+        for k in ("hap", "matter", "gemini")
+    )
+
+
+def _smartcore_gemini_enabled(options: Mapping[str, Any] | None) -> bool:
+    sc = options.get("smartcore") if isinstance(options, Mapping) else None
+    gem = sc.get("gemini") if isinstance(sc, Mapping) else None
+    return bool(isinstance(gem, Mapping) and gem.get("enabled"))
+
+
+def _has_ha_component(hass: Any, *names: str) -> bool:
+    comps = getattr(getattr(hass, "config", None), "components", None)
+    if not comps:
+        return True
+    return any(n in comps for n in names)
+
+
+async def _preload_assist_pipeline(hass: HomeAssistant) -> None:
+    """Import ``assist_pipeline`` off the event loop when Assist is available."""
+    if not _has_ha_component(hass, "assist_pipeline"):
+        return
+    try:
+        from homeassistant.helpers.importlib import async_import_module
+
+        await async_import_module(hass, "homeassistant.components.assist_pipeline")
+        await async_import_module(hass, "homeassistant.components.assist_pipeline.pipeline")
+    except Exception:
+        _LOG.debug("assist_pipeline preload skipped", exc_info=True)
+
+
+async def _ensure_smartcore_gemini_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: Any) -> None:
+    """Forward ``conversation`` or add the Gemini entity when SmartCore Gemini Home is enabled."""
+    if not _has_ha_component(hass, "conversation"):
+        return
+    from .const import AI_PLATFORM
+    from .conversation import add_missing_conversation_agents
+
+    if getattr(rt, "_smartcore_agent_loaded", False):
+        return
+    if add_missing_conversation_agents(hass, entry, add_gemini=True):
+        rt._smartcore_agent_loaded = True
+        return
+    ai = _attached_ai(rt)
+    if ai is not None and getattr(ai, "agent_loaded", False):
+        rt._smartcore_agent_loaded = True
+        return
+    attempted = getattr(rt, "_ai_platforms_attempted", None)
+    if not isinstance(attempted, set):
+        attempted = set()
+        rt._ai_platforms_attempted = attempted
+    attempted.add(AI_PLATFORM)
+    await hass.config_entries.async_forward_entry_setups(entry, [AI_PLATFORM])
+    rt._smartcore_agent_loaded = True
+
+
 async def _ensure_ai_agent(hass: HomeAssistant, entry: UniHomeConfigEntry, rt: Any) -> None:
     """Forward active AI platforms on demand without adding entities while AI is off."""
     ai = _attached_ai(rt)
     if ai is None or not ai.enabled:
         return
+    has_conv = _has_ha_component(hass, "conversation")
+    has_assist = _has_ha_component(hass, "assist_pipeline", "conversation")
+    has_ai_task = _has_ha_component(hass, "ai_task")
+    if not (has_conv or has_assist or has_ai_task):
+        return
     from .const import AI_PLATFORM, AI_STT_PLATFORM, AI_TASK_PLATFORM, AI_TTS_PLATFORM
+    from .conversation import add_missing_conversation_agents
 
     todo: list[str] = []
-    if not ai.agent_loaded:
-        ai.agent_loaded = True
-        todo.append(AI_PLATFORM)
-    if ai.stt_cfg.enabled and not ai.stt_loaded:
-        ai.stt_loaded = True
+    mark_flags: list[str] = []
+    if has_conv and not ai.agent_loaded:
+        if add_missing_conversation_agents(hass, entry, add_ai=True) or getattr(
+            rt, "_smartcore_agent_loaded", False
+        ):
+            ai.agent_loaded = True
+        else:
+            mark_flags.append("agent_loaded")
+            todo.append(AI_PLATFORM)
+    if has_assist and ai.stt_cfg.enabled and not ai.stt_loaded:
+        mark_flags.append("stt_loaded")
         todo.append(AI_STT_PLATFORM)
-    if ai.tts_cfg.enabled and not ai.tts_loaded:
-        ai.tts_loaded = True
+    if has_assist and ai.tts_cfg.enabled and not ai.tts_loaded:
+        mark_flags.append("tts_loaded")
         todo.append(AI_TTS_PLATFORM)
-    if ai.task_cfg.enabled and not ai.task_loaded:
-        ai.task_loaded = True
+    if has_ai_task and ai.task_cfg.enabled and not ai.task_loaded:
+        mark_flags.append("task_loaded")
         todo.append(AI_TASK_PLATFORM)
     if todo:
+        attempted = getattr(rt, "_ai_platforms_attempted", None)
+        if not isinstance(attempted, set):
+            attempted = set()
+            rt._ai_platforms_attempted = attempted
+        attempted.update(todo)
         await hass.config_entries.async_forward_entry_setups(entry, todo)
+        for flag in mark_flags:
+            setattr(ai, flag, True)
 
 
 def _reload_lock_for(hass: HomeAssistant, _entry_id: str = "") -> asyncio.Lock:
@@ -372,9 +577,38 @@ def _reload_lock_for(hass: HomeAssistant, _entry_id: str = "") -> asyncio.Lock:
     return lock
 
 
+@contextlib.asynccontextmanager
+async def _acquire_reload_lock(hass: HomeAssistant, entry_id: str = "") -> AsyncIterator[None]:
+    """Serialize reload/unload/live-options; reentrant within the same task."""
+    dom = hass.data.setdefault(DOMAIN, {})
+    lock = _reload_lock_for(hass, entry_id)
+    holders = dom.setdefault("_reload_lock_holders", {})
+    key = id(lock)
+    me = asyncio.current_task()
+    if me is not None and holders.get(key) is me:
+        yield
+        return
+    async with lock:
+        if me is not None:
+            holders[key] = me
+        try:
+            yield
+        finally:
+            if me is not None and holders.get(key) is me:
+                holders.pop(key, None)
+
+
+def _live_runtime_active(entry: UniHomeConfigEntry, rt: Any) -> bool:
+    return (
+        rt is not None
+        and getattr(entry, "runtime_data", None) is rt
+        and not bool(getattr(rt, "_stopped", False))
+    )
+
+
 async def async_locked_reload(hass: HomeAssistant, entry_id: str) -> None:
     """Serialize config-entry reloads across options listeners and WS handlers."""
-    async with _reload_lock_for(hass, entry_id):
+    async with _acquire_reload_lock(hass, entry_id):
         get_entry = getattr(hass.config_entries, "async_get_entry", None)
         if callable(get_entry) and get_entry(entry_id) is None:
             return
@@ -384,34 +618,45 @@ async def async_locked_reload(hass: HomeAssistant, entry_id: str) -> None:
 def _can_apply_options_live(entry: UniHomeConfigEntry) -> bool:
     rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
     cur_mode = entry.data.get(CONF_MODE, MODE_LOCAL)
+    rw_cur = entry.options.get("router_wan")
+    rw_first_enable = (
+        rt is not None
+        and getattr(rt, "attached_router_wan", None) is None
+        and isinstance(rw_cur, Mapping)
+        and bool(rw_cur.get("enabled"))
+    )
     return bool(
         rt is not None
+        and not rw_first_enable
         and cur_mode == getattr(rt, "applied_mode", cur_mode)
         and _canonical_stack_options(entry.options) == _canonical_stack_options(rt.applied_options)
     )
 
 
 async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
-    rt: UniHomeRuntime = entry.runtime_data  # type: ignore[assignment]
+    rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
+    if not _live_runtime_active(entry, rt):
+        return
+    assert rt is not None
     cur_opts = dict(entry.options)
     prev_opts, rt.applied_options = rt.applied_options, cur_opts
-    if (prev_opts.get("ble_bindkeys") or prev_opts.get("bindkeys")) != (
-        cur_opts.get("ble_bindkeys") or cur_opts.get("bindkeys")
-    ):
-        rt.invalidate_ble_cache()
+    if cur_opts.get("log_level") != prev_opts.get("log_level"):
+        _apply_log_level(cur_opts.get("log_level", "warning"))
     if cur_opts.get("pins") != prev_opts.get("pins"):
         rt.apply_pins()          # live changes (pins, import filters, display): no stack rebuild
     if cur_opts.get("filters") != prev_opts.get("filters"):
         await rt.async_apply_filters()
+        if not _live_runtime_active(entry, rt):
+            return
     if cur_opts.get("display") != prev_opts.get("display"):
         await rt.async_apply_display(prev_opts)
+        if not _live_runtime_active(entry, rt):
+            return
     if cur_opts.get("auto_enable_switch_flex_mode") and not prev_opts.get("auto_enable_switch_flex_mode"):
         rt.schedule_switch_flex_mode(force=True)
     if (
         cur_opts.get("ble_auto_discover_join", True) != prev_opts.get("ble_auto_discover_join", True)
         or cur_opts.get("ble_mesh_reset_self_heal", True) != prev_opts.get("ble_mesh_reset_self_heal", True)
-        or cur_opts.get("ble_accept_unknown_plain") != prev_opts.get("ble_accept_unknown_plain")
-        or cur_opts.get("ble") != prev_opts.get("ble")
     ):
         rt.apply_ble_discovery_options()
     if cur_opts.get("ble_auto_discover_join", True) and not prev_opts.get("ble_auto_discover_join", True):
@@ -451,17 +696,50 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
         if ai is not None:
             ai.apply_options()
             await _ensure_ai_agent(hass, entry, rt)
+            if not _live_runtime_active(entry, rt):
+                return
         elif isinstance(cur_opts.get("ai"), Mapping) and cur_opts["ai"].get("enabled"):
             if getattr(rt, "ai", None) is not None:
                 await _ensure_ai_agent(hass, entry, rt)
+                if not _live_runtime_active(entry, rt):
+                    return
+    if cur_opts.get("smartcore") != prev_opts.get("smartcore"):
+        sc_opt = cur_opts.get("smartcore")
+        any_sc_on = isinstance(sc_opt, Mapping) and any(
+            isinstance(sc_opt.get(k), Mapping) and sc_opt[k].get("enabled")
+            for k in ("hap", "matter", "gemini")
+        )
+        sc_mgr = getattr(rt, "attached_smartcore", None)
+        if sc_mgr is None and any_sc_on:
+            sc_mgr = getattr(rt, "smartcore", None)
+        if sc_mgr is not None:
+            await sc_mgr.async_apply_options()
+            if not _live_runtime_active(entry, rt):
+                return
+        if _smartcore_gemini_enabled(cur_opts):
+            await _ensure_smartcore_gemini_agent(hass, entry, rt)
+            if not _live_runtime_active(entry, rt):
+                return
+    if cur_opts.get("router_wan") != prev_opts.get("router_wan"):
+        rw_opt = cur_opts.get("router_wan")
+        rw_en = isinstance(rw_opt, Mapping) and bool(rw_opt.get("enabled"))
+        rw = getattr(rt, "attached_router_wan", None)
+        if rw is None and rw_en:
+            await rt.async_ensure_router_wan()
+            if not _live_runtime_active(entry, rt):
+                return
+        elif rw is not None:
+            res = rw.apply_options()
+            if res.get("enabled"):
+                req = getattr(rw, "async_request_refresh", None)
+                if callable(req):
+                    await req()
+                    if not _live_runtime_active(entry, rt):
+                        return
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:
-    lock = _reload_lock_for(hass, entry.entry_id)
-    if not lock.locked() and _can_apply_options_live(entry):
-        await _apply_live_options(hass, entry)
-        return
-    async with lock:
+    async with _acquire_reload_lock(hass, entry.entry_id):
         get_entry = getattr(hass.config_entries, "async_get_entry", None)
         if callable(get_entry) and get_entry(entry.entry_id) is None:
             return
@@ -471,7 +749,25 @@ async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry)
         await hass.config_entries.async_reload(entry.entry_id)
 
 
+async def _async_stop_runtime(hass: HomeAssistant, rt: Any) -> None:
+    """Detach bridges, stop AI manager, and stop runtime cleanly."""
+    from .bridges import xiaoai as xiaoai_bridge
+
+    with contextlib.suppress(Exception):
+        await xiaoai_bridge.async_detach(hass, rt)
+    ai = _attached_ai(rt)
+    if ai is not None:
+        with contextlib.suppress(Exception):
+            await ai.async_stop()
+    await rt.async_stop()
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> bool:
+    async with _acquire_reload_lock(hass, str(getattr(entry, "entry_id", "") or "")):
+        return await _async_unload_entry_locked(hass, entry)
+
+
+async def _async_unload_entry_locked(hass: HomeAssistant, entry: UniHomeConfigEntry) -> bool:
     from .const import AI_PLATFORM, AI_STT_PLATFORM, AI_TASK_PLATFORM, AI_TTS_PLATFORM
 
     rt0 = getattr(entry, "runtime_data", None)
@@ -486,20 +782,38 @@ async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> 
         )
         if ai0 is not None and getattr(ai0, flag, False)
     ]
+    if rt0 is not None and getattr(rt0, "_smartcore_agent_loaded", False) and AI_PLATFORM not in extra_ai:
+        extra_ai.append(AI_PLATFORM)
+    if rt0 is not None:
+        for plat in getattr(rt0, "_ai_platforms_attempted", ()) or ():
+            if plat not in extra_ai:
+                extra_ai.append(plat)
     platforms = (*PLATFORMS, *extra_ai) if extra_ai else PLATFORMS
     ok = await hass.config_entries.async_unload_platforms(entry, platforms)
     if not ok:
         return False
     rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
     if rt is not None:
-        from .bridges import xiaoai as xiaoai_bridge
-
-        await xiaoai_bridge.async_detach(hass, rt)
-        ai = _attached_ai(rt)
-        if ai is not None:
-            await ai.async_stop()
-        await rt.async_stop()
+        await _async_stop_runtime(hass, rt)
         entry.runtime_data = None
+    eid = str(getattr(entry, "entry_id", "") or "")
+    if eid:
+        dom = hass.data.get(DOMAIN)
+        if isinstance(dom, dict):
+            for bucket in (
+                "_cloud_coords",
+                "_haier_managers",
+                "_haier_account",
+                "_panasonic_managers",
+                "_panasonic_account",
+                "_matter_bridge",
+                "_matter_bridge_managers",
+                "_conv_platforms",
+                "_trigger_dids",
+            ):
+                bmap = dom.get(bucket)
+                if isinstance(bmap, dict):
+                    bmap.pop(eid, None)
     if not any(
         getattr(e, "runtime_data", None) is not None
         for e in hass.config_entries.async_entries(DOMAIN)
@@ -507,6 +821,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> 
         from unihome.core.customizes.store import set_user_customizes
 
         set_user_customizes(None)
+        dr_mod = sys.modules.get(f"{__package__}.driver_registry")
+        if dr_mod is not None and callable(getattr(dr_mod, "unload_driver", None)):
+            for key in tuple(dr_mod.loaded_driver_keys()):
+                dr_mod.unload_driver(key)
     from .panel import async_unregister_panel
 
     async_unregister_panel(hass)

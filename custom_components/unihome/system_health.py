@@ -5,6 +5,7 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant, callback
 
+from . import _util
 from .runtime import integration_version
 from .ws.common import _runtime
 
@@ -30,8 +31,9 @@ async def system_health_info(hass: HomeAssistant) -> dict[str, Any]:
     else:
         cloud_rows = [r for r in rows if r["kind"] in ("cloud_http", "cloud_mqtt")]
         cloud = "ok" if any(r.get("connected") for r in cloud_rows) or not cloud_rows else "unreachable"
+    version = await _util.run_blocking(hass, integration_version)
     return {
-        "version": integration_version(),
+        "version": version,
         "cloud": cloud,
         "paths_up": f"{len(up)}/{len(rows)}",
         "paths": ", ".join(up) or "none",

@@ -85,7 +85,7 @@ async def test_esphome_live_disable_waits_for_unload_and_avoids_suffix_2(hass) -
         name="设定水量",
         icon="mdi:water-percent",
         area_id="kitchen",
-        aliases={"出水量"},
+        aliases=["出水量"],
         labels={"water"},
     )
     states.active.add(old_ent.entity_id)
@@ -190,7 +190,7 @@ async def test_esphome_live_disable_waits_for_unload_and_avoids_suffix_2(hass) -
     assert adopted.name == "设定水量"
     assert adopted.icon == "mdi:water-percent"
     assert adopted.area_id == "kitchen"
-    assert adopted.aliases == {"出水量"}
+    assert adopted.aliases == ["出水量"]
     assert adopted.labels == {"water"}
     assert ent_reg.async_get("number.noritzcontroller_set_water_volume_2") is None
     assert ent_reg.async_get("number.noritzcontroller_set_water_volume_esphome_backup") is None

@@ -27,10 +27,10 @@ HUBS: tuple[DeviceModel, ...] = (
         extra={"root": "telnet", "mqtt": True},
     ),
     DeviceModel(
-        model="lumi.camera.gwagl02", name="Aqara Camera Hub G3 (CN)", vendor=VENDOR, role="hub",
+        model="lumi.camera.gwpagl01", name="Aqara Camera Hub G3", vendor=VENDOR, role="hub",
         family="G3", protocol="zigbee", transports=("rooted", "cloud"),
-        converter="lumi_zigbee", aliases=("lumi.camera.gwpagl01",),
-        notes="gwpagl01 is the global variant. Rootable; internal mosquitto.",
+        converter="lumi_zigbee", aliases=("lumi.camera.gwpgl1",),
+        notes="gwpagl01 / gwpgl1 are Camera Hub G3 variants. Rootable; internal mosquitto.",
         extra={"root": "telnet", "mqtt": True, "camera": True, "homekit": True},
     ),
     DeviceModel(
@@ -53,6 +53,13 @@ HUBS: tuple[DeviceModel, ...] = (
         converter="lumi_zigbee", aliases=("lumi.gateway.agl004",),
         notes="Model ids unconfirmed. Matter/Thread bridge; rootable on supported firmware.",
         extra={"root": "telnet", "mqtt": True},
+    ),
+    DeviceModel(
+        model="lumi.camera.gwagl02", name="Aqara Camera Hub G2H", vendor=VENDOR, role="hub",
+        family="G2H", protocol="zigbee", transports=("rooted", "cloud"),
+        converter="lumi_zigbee",
+        notes="HomeKit / HKSV camera hub with Zigbee 3.0 (CN variant); rootable (telnet); no native RTSP/ONVIF; pair via HomeKit Device + go2rtc >= 1.9.15.",
+        extra={"root": "telnet", "mqtt": True, "camera": True, "homekit": True, "hksv": True, "go2rtc_min": "1.9.15"},
     ),
     DeviceModel(
         model="lumi.camera.gwag03", name="Aqara Camera Hub G2H", vendor=VENDOR, role="hub",

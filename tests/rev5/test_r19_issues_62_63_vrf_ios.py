@@ -17,6 +17,7 @@ for p in (str(ROOT / "tests" / "ha" / "stubs"), str(ROOT)):
         sys.path.insert(0, p)
 
 from custom_components.unihome.core import display as disp  # noqa: E402
+from custom_components.unihome import climate as climate_mod  # noqa: E402
 from custom_components.unihome.climate import UniHomeClimate  # noqa: E402
 from tests.miio.fake_device import FAKE_TOKEN, FakeDevice  # noqa: E402
 from tests.tha2.conftest import make  # noqa: E402
@@ -66,11 +67,7 @@ async def test_climate_bound_external_temp_sensor_live_and_fallback(monkeypatch)
 
         return _unsub
 
-    monkeypatch.setitem(
-        sys.modules,
-        "homeassistant.helpers.event",
-        SimpleNamespace(async_track_state_change_event=fake_track),
-    )
+    monkeypatch.setattr(climate_mod, "async_track_state_change_event", fake_track)
     hass = SimpleNamespace(states=states)
     ent.hass = hass
     ent.async_write_ha_state = MagicMock()

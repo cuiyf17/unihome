@@ -49,11 +49,25 @@ from unihome.transports.central_mips.ssh_bridge import (
     needs_legacy_rsa,
 )
 
-try:
-    from bleak import BleakClient, BleakScanner
-except Exception:  # pragma: no cover - optional fallback transport
-    BleakClient = None  # type: ignore[assignment,misc]
-    BleakScanner = None  # type: ignore[assignment,misc]
+_UNSET = object()
+BleakClient: Any = _UNSET
+BleakScanner: Any = _UNSET
+
+
+def _ensure_bleak() -> tuple[Any, Any]:
+    """Import bleak lazily so module import does not pull CoreBluetooth/bleak eagerly."""
+    global BleakClient, BleakScanner
+    if BleakClient is _UNSET or BleakScanner is _UNSET:
+        try:
+            from bleak import BleakClient as _BleakClient, BleakScanner as _BleakScanner
+        except Exception:  # pragma: no cover - optional fallback transport
+            _BleakClient = None
+            _BleakScanner = None
+        if BleakClient is _UNSET:
+            BleakClient = _BleakClient
+        if BleakScanner is _UNSET:
+            BleakScanner = _BleakScanner
+    return BleakClient, BleakScanner
 
 _LOG = logging.getLogger(__name__)
 
@@ -513,6 +527,11 @@ class RouterMiioCloudRpc:
         if ap:
             await asyncio.to_thread(_remove_askpass, ap)
 
+    def _cleanup_askpass_sync(self) -> None:
+        ap, self._askpass_path = self._askpass_path, None
+        if ap:
+            _remove_askpass(ap)
+
     async def _spawn_once(self, *, legacy_rsa: bool) -> asyncio.subprocess.Process:
         await self._cleanup_askpass()
         argv = _base_ssh_argv(self._cfg, legacy_rsa=legacy_rsa)
@@ -529,14 +548,21 @@ class RouterMiioCloudRpc:
                 env=env,
             )
         except BaseException:
-            await self._cleanup_askpass()
+            ap = self._askpass_path or (askpass_holder[-1] if askpass_holder else None)
+            self._askpass_path = None
+            if ap:
+                _remove_askpass(ap)
             raise
         return proc
 
-    async def connect(self) -> None:
+    async def _connect_locked(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
             return
         self._proc = await self._spawn_once(legacy_rsa=False)
+
+    async def connect(self) -> None:
+        async with self._lock:
+            await self._connect_locked()
 
     async def _restart_legacy_rsa(self) -> None:
         await self._close_proc()
@@ -552,16 +578,25 @@ class RouterMiioCloudRpc:
                 proc.stdin.write_eof()
         await kill_process(proc, terminate_timeout=1.5)
 
+    async def _close_resources(self) -> None:
+        try:
+            await self._close_proc()
+        finally:
+            await self._cleanup_askpass()
+
     async def close(self) -> None:
-        await finish_cleanup(self._close_proc(), grace=2.5)
-        await self._cleanup_askpass()
+        async with self._lock:
+            try:
+                await finish_cleanup(self._close_resources(), grace=2.5)
+            finally:
+                self._cleanup_askpass_sync()
 
     async def call(self, method: str, params: dict[str, Any], *, timeout: float = 15.0) -> dict[str, Any]:
         """Execute one Xiaomi Cloud JSON-RPC call via router ``127.0.0.1:54322``."""
         async with self._lock:
             last_err: Exception | None = None
             for attempt in range(2):
-                await self.connect()
+                await self._connect_locked()
                 proc = self._proc
                 if proc is None or proc.stdin is None or proc.stdout is None:
                     raise RuntimeError("router cloud RPC bridge unavailable")
@@ -597,12 +632,17 @@ class RouterMiioCloudRpc:
                         if method == "_sync.ble_mesh_provision_done" and res is not None:
                             return {"ok": True, "result": res}
                         raise RuntimeError(f"{method} invalid result: {res!r}")
+                except asyncio.CancelledError:
+                    self._cleanup_askpass_sync()
+                    await finish_cleanup(self._close_resources(), grace=2.5)
+                    raise
                 except Exception as exc:
                     last_err = exc
                     if attempt == 0 and needs_legacy_rsa(str(exc)):
                         await self._restart_legacy_rsa()
                         continue
-                    await self._close_proc()
+                    self._cleanup_askpass_sync()
+                    await finish_cleanup(self._close_resources(), grace=2.5)
                     raise
             raise last_err or RuntimeError(f"router cloud RPC {method} failed")
 
@@ -621,6 +661,22 @@ def _find_cccd_handle(ch: Any) -> int:
             if h:
                 return h
     return 0
+
+
+class _GattNotifyDispatcher:
+    """Central per-client GATT notify router keyed by ``addr_int``."""
+
+    def __init__(self, orig_notify: Callable[[str, int, int, bytes], Any] | None) -> None:
+        self.orig_notify = orig_notify
+        self.sessions: dict[int, EspHomeGattSession] = {}
+
+    def __call__(self, proxy_name: str, dev_addr: int, handle: int, data: bytes) -> None:
+        sess = self.sessions.get(dev_addr)
+        if sess is not None:
+            sess._handle_notify(handle, data)
+            return
+        if callable(self.orig_notify):
+            self.orig_notify(proxy_name, dev_addr, handle, data)
 
 
 class EspHomeGattSession:
@@ -648,8 +704,7 @@ class EspHomeGattSession:
         self._auth_cccd: int = 0
         self._ctrl_with_rsp: bool = True
         self._auth_with_rsp: bool = False
-        self._orig_notify: Callable[[str, int, int, bytes], Any] | None = None
-        self._wrapped_notify: Callable[[str, int, int, bytes], Any] | None = None
+        self._dispatcher: _GattNotifyDispatcher | None = None
         self._on_control: Callable[[bytes], None] | None = None
         self._on_auth: Callable[[bytes], None] | None = None
         self._on_disconnect: Callable[[], None] | None = None
@@ -663,21 +718,21 @@ class EspHomeGattSession:
             self._client = clients.get(self.proxy_key)
         return self._client
 
+    def _handle_notify(self, handle: int, data: bytes) -> None:
+        if handle == 0 and not data:
+            self._connected = False
+            if self._on_disconnect is not None:
+                with contextlib.suppress(Exception):
+                    self._on_disconnect()
+            return
+        if handle == self._h_ctrl and self._on_control is not None:
+            self._on_control(bytes(data))
+        elif handle == self._h_auth and self._on_auth is not None:
+            self._on_auth(bytes(data))
+
     def _dispatch_notify(self, _proxy_name: str, dev_addr: int, handle: int, data: bytes) -> None:
         if dev_addr == self._addr_int:
-            if handle == 0 and not data:
-                self._connected = False
-                if self._on_disconnect is not None:
-                    with contextlib.suppress(Exception):
-                        self._on_disconnect()
-                return
-            if handle == self._h_ctrl and self._on_control is not None:
-                self._on_control(bytes(data))
-            elif handle == self._h_auth and self._on_auth is not None:
-                self._on_auth(bytes(data))
-            return
-        if callable(self._orig_notify):
-            self._orig_notify(_proxy_name, dev_addr, handle, data)
+            self._handle_notify(handle, data)
 
     async def connect(self, *, timeout: float = 15.0) -> int:
         client = self._resolve_client()
@@ -728,9 +783,11 @@ class EspHomeGattSession:
             self._ctrl_with_rsp = False if not ctrl_props else bool((ctrl_props & 0x08) and not (ctrl_props & 0x04))
             self._auth_with_rsp = False if not auth_props else bool((auth_props & 0x08) and not (auth_props & 0x04))
 
-            self._orig_notify = getattr(client, "_on_gatt_notify", None)
-            self._wrapped_notify = self._dispatch_notify
-            client._on_gatt_notify = self._wrapped_notify
+            cur = getattr(client, "_on_gatt_notify", None)
+            dispatcher = cur if isinstance(cur, _GattNotifyDispatcher) else _GattNotifyDispatcher(cur)
+            dispatcher.sessions[self._addr_int] = self
+            client._on_gatt_notify = dispatcher
+            self._dispatcher = dispatcher
             return self.mtu
         except Exception:
             await self.close()
@@ -796,10 +853,12 @@ class EspHomeGattSession:
                 with contextlib.suppress(Exception):
                     await finish_cleanup(client.ble_disconnect(self._addr_int), grace=2.5)
         finally:
-            if client is not None and getattr(client, "_on_gatt_notify", None) is self._wrapped_notify:
-                client._on_gatt_notify = self._orig_notify
-            self._orig_notify = None
-            self._wrapped_notify = None
+            disp, self._dispatcher = self._dispatcher, None
+            if disp is not None:
+                if disp.sessions.get(self._addr_int) is self:
+                    disp.sessions.pop(self._addr_int, None)
+                if not disp.sessions and client is not None and getattr(client, "_on_gatt_notify", None) is disp:
+                    client._on_gatt_notify = disp.orig_notify
             self._on_control = None
             self._on_auth = None
             self._on_disconnect = None
@@ -832,7 +891,10 @@ class BleakGattSession:
         return False
 
     async def _resolve_target(self) -> Any:
-        if sys.platform != "darwin" or BleakScanner is None:
+        if sys.platform != "darwin":
+            return self.mac
+        _, scanner_cls = _ensure_bleak()
+        if scanner_cls is None:
             return self.mac
         mac_rev = bytes.fromhex(self.mac.replace(":", ""))[::-1]
         done = asyncio.Event()
@@ -844,12 +906,12 @@ class BleakGattSession:
                 done.set()
 
         try:
-            scanner = BleakScanner(detection_callback=_on_detect)
+            scanner = scanner_cls(detection_callback=_on_detect)
             async with scanner:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(done.wait(), timeout=self._scan_timeout)
         except TypeError:
-            discovered = await BleakScanner.discover(timeout=self._scan_timeout, return_adv=True)
+            discovered = await scanner_cls.discover(timeout=self._scan_timeout, return_adv=True)
             for dev, adv in discovered.values():
                 if self._adv_matches_target(dev, adv, mac_rev):
                     found[0] = dev
@@ -871,18 +933,19 @@ class BleakGattSession:
         return default
 
     async def connect(self, *, timeout: float = 15.0) -> int:
-        if BleakClient is None:
+        client_cls, _ = _ensure_bleak()
+        if client_cls is None:
             raise RuntimeError("bleak is unavailable")
         target = await self._resolve_target()
         self._on_disconnect = None
         try:
-            client = BleakClient(
+            client = client_cls(
                 target,
                 timeout=timeout,
                 disconnected_callback=lambda _c: callable(self._on_disconnect) and self._on_disconnect(),
             )
         except TypeError:
-            client = BleakClient(target, timeout=timeout)
+            client = client_cls(target, timeout=timeout)
         await client.connect()
         self._client = client
         self.mtu = max(23, int(getattr(client, "mtu_size", 23) or 23))

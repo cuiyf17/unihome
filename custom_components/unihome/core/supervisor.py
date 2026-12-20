@@ -31,6 +31,11 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from unihome.core.customizes.hints import device_hints
+from unihome.core.device_classify import (
+    SLEEPY_MODEL_TOKENS,
+    SLEEPY_URN_TOKENS,
+    ZIGBEE_SLEEPY_MODELS,
+)
 
 from .stack_adapter import kind_str
 
@@ -43,22 +48,14 @@ _MAINS_ACTUATOR_SERVICES = frozenset({
     "airer", "vacuum", "water-heater", "kettle", "cooker", "washer",
     "dishwasher", "oven", "microwave", "motor-controller", "valve",
 })
-_SLEEPY_MODEL_TOKENS = (
-    ".lock.", "doorbell", "cateye", "sensor_magnet", ".magnet",
-    "sensor_motion", ".motion.", "sensor_wleak", "water_leak", "wleak",
-    "sensor_smoke", ".smoke", "sensor_ht", "thermometer", "hygrometer",
-)
-_SLEEPY_URN_TOKENS = (
-    ":lock:", ":video-doorbell:", ":doorbell:", ":cateye:",
-    ":magnet-sensor:", ":motion-sensor:", ":water-leak:", ":water-leak-sensor:",
-    ":submersion-sensor:", ":smoke-sensor:", ":temperature-humidity-sensor:",
-)
+_SLEEPY_MODEL_TOKENS = SLEEPY_MODEL_TOKENS
+_SLEEPY_URN_TOKENS = SLEEPY_URN_TOKENS
 _SLEEPY_SPEC_SERVICES = frozenset({
     "lock", "video-doorbell", "doorbell", "magnet-sensor", "motion-sensor",
     "water-leak", "water-leak-sensor", "submersion-sensor", "smoke-sensor",
     "temperature-humidity-sensor",
 })
-_ZIGBEE_SLEEPY_MODELS = (".lock.", "doorbell", "cateye")
+_ZIGBEE_SLEEPY_MODELS = ZIGBEE_SLEEPY_MODELS
 _ZIGBEE_SLEEPY_URNS = (":lock:", ":video-doorbell:", ":doorbell:", ":cateye:")
 _ZIGBEE_SLEEPY_SVCS = frozenset({"lock", "video-doorbell", "doorbell"})
 
@@ -271,12 +268,30 @@ class ReadScheduler:
         self._urgent_q: collections.deque[str] = collections.deque()
         self._stagger_q: collections.deque[str] = collections.deque()
         self._queued_ready: set[str] = set()
+        self._ready_gen: dict[str, int] = {}
+        self._did_gen: dict[str, int] = {}
         self._workers: set[asyncio.Task[None]] = set()
+        self._cancelling_workers: set[asyncio.Task[None]] = set()
         self._stopped = False
         self._next_silence = clock() + SILENCE_CHECK_S
         self.reads = 0
         self.skipped = 0
         self._sem = asyncio.Semaphore(READ_CONCURRENCY)
+
+    def _bump_gen(self, did: str) -> None:
+        if did not in self._did_gen and len(self._did_gen) >= _MAX_TRACKED_DIDS:
+            self._did_gen.pop(next(iter(self._did_gen)), None)
+        self._did_gen[did] = self._did_gen.get(did, 0) + 1
+
+    def _remove_from_ready(self, did: str) -> None:
+        self._queued_ready.discard(did)
+        self._ready_gen.pop(did, None)
+        for q in (self._urgent_q, self._stagger_q):
+            while True:
+                try:
+                    q.remove(did)
+                except ValueError:
+                    break
 
     def forget(self, did: str) -> None:
         """Drop per-DID read and push-gap state when a device is excluded or removed."""
@@ -287,6 +302,12 @@ class ReadScheduler:
         self._pending_boot.discard(did)
         self._deadlines.pop(did, None)
         self.boot_read.pop(did, None)
+        self._remove_from_ready(did)
+        self._bump_gen(did)
+        if not self._deadlines and self._handle is not None:
+            self._handle.cancel()
+            self._handle = None
+            self._armed_due = None
 
     # -- input
 
@@ -319,7 +340,7 @@ class ReadScheduler:
     # -- scheduling
 
     def _eligible(self, did: str, *, boot: bool = False, now: float | None = None,
-                  count_skip: bool = True) -> bool:
+                  count_skip: bool = True, _sleepy_checked: bool = False) -> bool:
         clk = self.clock() if now is None else now
         if boot:
             seen = self.boot_read.get(did)
@@ -331,7 +352,7 @@ class ReadScheduler:
         spec = self.rt.hub.spec_for(did)
         if spec is None:
             return False
-        if is_sleepy_or_passive_device(info, spec):
+        if not _sleepy_checked and is_sleepy_or_passive_device(info, spec):
             return False
         if info.online is False and not did.startswith("proxy."):
             return False
@@ -386,7 +407,7 @@ class ReadScheduler:
         self._arm_timer(now)
 
     def request_many(self, dids: Iterable[str], delay: float = RECONNECT_READ_DELAY_S, *,
-                     boot: bool = False) -> None:
+                     boot: bool = False, _sleepy_checked: bool = False) -> None:
         """Schedule staggered per-device reads at ``delay + idx * 0.05`` seconds with a single timer."""
         if self._stopped:
             return
@@ -404,7 +425,7 @@ class ReadScheduler:
             if did in seen:
                 continue
             seen.add(did)
-            if not self._eligible(did, boot=boot, now=now, count_skip=True):
+            if not self._eligible(did, boot=boot, now=now, count_skip=True, _sleepy_checked=_sleepy_checked):
                 continue
             when_at = base + idx * 0.05
             idx += 1
@@ -420,12 +441,14 @@ class ReadScheduler:
     def _enqueue_due(self, items: list[tuple[str, int]]) -> None:
         for did, prio in items:
             if did in self._queued_ready:
+                self._ready_gen[did] = self._did_gen.get(did, 0)
                 if prio == 0:
                     with contextlib.suppress(ValueError):
                         self._stagger_q.remove(did)
                         self._urgent_q.append(did)
                 continue
             self._queued_ready.add(did)
+            self._ready_gen[did] = self._did_gen.get(did, 0)
             (self._urgent_q if prio == 0 else self._stagger_q).append(did)
 
     def _ensure_workers(self) -> None:
@@ -444,7 +467,13 @@ class ReadScheduler:
         while (ignore_stopped or not self._stopped) and (self._urgent_q or self._stagger_q):
             did = self._urgent_q.popleft() if self._urgent_q else self._stagger_q.popleft()
             self._queued_ready.discard(did)
-            await self._read(did)
+            gen = self._ready_gen.pop(did, self._did_gen.get(did, 0))
+            if (
+                self._did_gen.get(did, 0) != gen
+                or did in (getattr(self.rt, "excluded", ()) or ())
+            ):
+                continue
+            await self._read(did, gen=gen, ignore_stopped=ignore_stopped)
 
     def _fire(self) -> None:
         self._handle = None
@@ -539,8 +568,16 @@ class ReadScheduler:
             todo.append((did, prio))
         return todo
 
-    async def _read(self, did: str) -> None:
+    async def _read(
+        self, did: str, *, gen: int | None = None, ignore_stopped: bool = False
+    ) -> None:
         async with self._sem:
+            if (
+                (not ignore_stopped and self._stopped)
+                or (gen is not None and self._did_gen.get(did, 0) != gen)
+                or did in (getattr(self.rt, "excluded", ()) or ())
+            ):
+                return
             self.reads += 1
             try:
                 await self.rt.hub.refresh(did)
@@ -593,6 +630,10 @@ class ReadScheduler:
         self._urgent_q.clear()
         self._stagger_q.clear()
         self._queued_ready.clear()
+        self._ready_gen.clear()
+        for did in list(self._did_gen):
+            self._did_gen[did] += 1
+        self._queued_ready.clear()
         self._armed_due = None
         if self._handle is not None:
             self._handle.cancel()
@@ -601,10 +642,26 @@ class ReadScheduler:
             h.cancel()
         self._stagger_handles.clear()
         for w in tuple(self._workers):
+            if isinstance(w, asyncio.Task) and not w.done():
+                self._cancelling_workers.add(w)
+                w.add_done_callback(self._cancelling_workers.discard)
             cancel = getattr(w, "cancel", None)
             if callable(cancel):
                 cancel()
         self._workers.clear()
+
+    async def async_stop(self, timeout: float = 2.0) -> None:
+        """Cancel pending reads and await active/cancelling worker tasks up to *timeout* seconds."""
+        self.cancel()
+        pending = [w for w in tuple(self._cancelling_workers) if not w.done()]
+        if not pending:
+            return
+        done, still_pending = await asyncio.wait(pending, timeout=max(0.0, float(timeout)))
+        for t in done:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                t.result()
+        if still_pending:
+            _LOG.debug("%d ReadScheduler worker(s) did not finish within %.2fs", len(still_pending), timeout)
 
 
 # ---------------------------------------------------------------------- events
@@ -836,6 +893,11 @@ class Supervisor:
         self.reads.cancel()
         self._dismiss_central_notice()
 
+    async def async_stop(self, timeout: float = 2.0) -> None:
+        """Stop timers/subscriptions and await active ReadScheduler workers up to *timeout* seconds."""
+        self.stop()
+        await self.reads.async_stop(timeout=timeout)
+
     # -- health-change subscriptions
 
     def _sync_paths(self, paths: list[tuple[str, Any]]) -> None:
@@ -951,10 +1013,17 @@ class Supervisor:
 
     def wake(self) -> None:
         """Something changed (a device, its availability, a device list): look again within
-        ``TICK_S``. A no-op while the fast interval runs or before start."""
-        self._quiet = 0
+        ``TICK_S``. A no-op while the fast interval runs, before start, or in calm event-driven
+        mode when transport paths have not changed."""
         h = self._handle
-        if h is None or self._stopped or self._due - self.clock() <= TICK_S:
+        if h is None or self._stopped:
+            return
+        if not self._polled:
+            cur_path_ids = tuple(id(t) for _, t in self.rt._router_transports())
+            if cur_path_ids == self._path_ids:
+                return
+        self._quiet = 0
+        if self._due - self.clock() <= TICK_S:
             return
         h.cancel()
         self._schedule(TICK_S)
@@ -1003,7 +1072,7 @@ class Supervisor:
             else:
                 self.issues.clear(ISSUE_CENTRAL)
                 self._dismiss_central_notice()
-        elif central:
+        else:
             self.issues.clear(ISSUE_CENTRAL)
             self._dismiss_central_notice()
         cert = self.cert_error or next((e for e in (cert_renewal_error(t) for t in central) if e), "")
@@ -1092,11 +1161,11 @@ class Supervisor:
                 for d in upgrade_dids:
                     self.reads.last_read.pop(d, None)
                     self.reads.boot_read.pop(d, None)
-                self.reads.request_many(upgrade_dids, boot=False)
+                self.reads.request_many(upgrade_dids, boot=False, _sleepy_checked=True)
             if regular_dids:
-                self.reads.request_many(regular_dids, boot=boot)
+                self.reads.request_many(regular_dids, boot=boot, _sleepy_checked=True)
             return
-        self.reads.request_many(dids, boot=boot)
+        self.reads.request_many(dids, boot=boot, _sleepy_checked=True)
 
     def report_cert_renewal(self, ok: bool, reason: str = "") -> None:
         self.cert_error = "" if ok else (reason or "renewal failed")[:200]

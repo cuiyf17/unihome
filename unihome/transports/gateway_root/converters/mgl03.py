@@ -21,6 +21,7 @@ from typing import Any
 from unihome.core.entities import EntityDesc, Platform, PropRef
 from unihome.core.types import Event, PropKey, PropValue, TransportKind
 from unihome.net.jsonwire import dumps_bytes, loads_object
+from unihome.transports._common import coerce_int
 
 MGL03_MODELS: tuple[str, ...] = ("lumi.gateway.mgl03",)
 GATEWAY_MODEL_PREFIXES: tuple[str, ...] = (
@@ -90,16 +91,25 @@ def mgl03_entities() -> list[EntityDesc]:
     ]
 
 
+def _top_did(data: Mapping[str, Any]) -> str:
+    raw = data.get("did")
+    if raw in (None, "") or isinstance(raw, (bool, list, dict)):
+        return ""
+    return str(raw).strip()
+
+
 def decode_miio_props(payload: bytes | str | dict[str, Any], *, default_did: str | None = None) -> list[PropValue]:
     """Decode ``miio/report`` MIoT ``properties_changed`` or ``result`` frames."""
     data = payload if isinstance(payload, dict) else loads_object(payload)
     if not isinstance(data, dict):
         return []
+    top_did = _top_did(data)
 
     rows: list[Any] = []
     is_result = False
-    if data.get("method") == "properties_changed" and isinstance(data.get("params"), list):
-        rows = data["params"]
+    raw_params = data.get("params")
+    if data.get("method") == "properties_changed" and isinstance(raw_params, (list, dict)):
+        rows = raw_params if isinstance(raw_params, list) else [raw_params]
     elif isinstance(data.get("result"), list):
         rows = data["result"]
         is_result = True
@@ -110,14 +120,14 @@ def decode_miio_props(payload: bytes | str | dict[str, Any], *, default_did: str
     for item in rows:
         if not isinstance(item, dict) or "siid" not in item or "piid" not in item:
             continue
-        did = str(item.get("did") or default_did or "").strip()
+        did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
-        try:
-            siid = int(item["siid"])
-            piid = int(item["piid"])
-            code = int(item.get("code", 0) or 0)
-        except _BAD_INT:
+        siid = coerce_int(item["siid"])
+        piid = coerce_int(item["piid"])
+        raw_code = item.get("code", 0)
+        code = 0 if raw_code is None else coerce_int(raw_code)
+        if siid is None or piid is None or code is None:
             continue
         # ``set_properties`` acks in ``result`` carry code without value; decode_miio_write_acks handles them.
         if is_result and "value" not in item and code == 0:
@@ -138,18 +148,19 @@ def decode_miio_write_acks(
     data = payload if isinstance(payload, dict) else loads_object(payload)
     if not isinstance(data, dict) or not isinstance(data.get("result"), list):
         return []
+    top_did = _top_did(data)
     out: list[tuple[str, int, int, int]] = []
     for item in data["result"]:
         if not isinstance(item, dict) or "siid" not in item or "piid" not in item or "value" in item:
             continue
-        did = str(item.get("did") or default_did or "").strip()
+        did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
-        try:
-            siid = int(item["siid"])
-            piid = int(item["piid"])
-            code = int(item.get("code", 0) or 0)
-        except _BAD_INT:
+        siid = coerce_int(item["siid"])
+        piid = coerce_int(item["piid"])
+        raw_code = item.get("code", 0)
+        code = 0 if raw_code is None else coerce_int(raw_code)
+        if siid is None or piid is None or code is None:
             continue
         out.append((did, siid, piid, code))
     return out
@@ -191,19 +202,19 @@ def decode_miio_events(
         )]
     if method not in ("event_occured", "event_occurred"):
         return []
+    top_did = _top_did(data)
     raw_params = data.get("params")
     items = raw_params if isinstance(raw_params, list) else ([raw_params] if isinstance(raw_params, dict) else [])
     out: list[Event] = []
     for item in items:
         if not isinstance(item, dict) or "siid" not in item or "eiid" not in item:
             continue
-        did = str(item.get("did") or default_did or "").strip()
+        did = str(item.get("did") or top_did or default_did or "").strip()
         if not did:
             continue
-        try:
-            siid = int(item["siid"])
-            eiid = int(item["eiid"])
-        except _BAD_INT:
+        siid = coerce_int(item["siid"])
+        eiid = coerce_int(item["eiid"])
+        if siid is None or eiid is None:
             continue
         args = item.get("arguments")
         out.append(Event(

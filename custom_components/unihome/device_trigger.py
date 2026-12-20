@@ -12,12 +12,20 @@ entity is disabled.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
+
+from homeassistant.components.device_automation import DEVICE_TRIGGER_BASE_SCHEMA
+from homeassistant.components.device_automation.exceptions import (
+    InvalidDeviceAutomationConfig,
+)
+from homeassistant.core import HassJob, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import DOMAIN
 from .core.stack_adapter import kind_str
@@ -26,21 +34,6 @@ from .event import event_attributes, event_refs, event_types, resolve_event_type
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from homeassistant.core import CALLBACK_TYPE, HomeAssistant
-
-try:  # pragma: no cover - real HA
-    from homeassistant.components.device_automation import DEVICE_TRIGGER_BASE_SCHEMA
-    from homeassistant.components.device_automation.exceptions import (
-        InvalidDeviceAutomationConfig,
-    )
-except ImportError:  # offline stubs
-    DEVICE_TRIGGER_BASE_SCHEMA = vol.Schema({
-        vol.Required("platform"): "device",
-        vol.Required("domain"): DOMAIN,
-        vol.Required("device_id"): str,
-    })
-
-    class InvalidDeviceAutomationConfig(Exception):  # type: ignore[no-redef]
-        """Raised when a trigger names a device or event this integration does not have."""
 
 
 _LOG = logging.getLogger(__name__)
@@ -259,19 +252,26 @@ async def async_validate_trigger_config(
 
 
 def _runner(hass: Any, action: Any) -> Callable[[dict[str, Any]], None]:
-    try:  # pragma: no cover - real HA
-        from homeassistant.core import HassJob
+    def _dispatch_on_loop(fn: Callable[[], None]) -> None:
+        hass_loop = getattr(hass, "loop", None)
+        if hass_loop is not None:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not hass_loop and callable(getattr(hass_loop, "call_soon_threadsafe", None)):
+                hass_loop.call_soon_threadsafe(fn)
+                return
+        fn()
 
-        job = HassJob(action)
-        if hasattr(hass, "async_run_hass_job"):
-            return lambda data: hass.async_run_hass_job(job, data)
-    except ImportError:
-        pass
+    job = HassJob(action)
+    if hasattr(hass, "async_run_hass_job"):
+        return lambda data: _dispatch_on_loop(lambda: hass.async_run_hass_job(job, data))
 
     def run(data: dict[str, Any]) -> None:
         res = action(data)
         if inspect.isawaitable(res):
-            hass.async_create_task(res)
+            _dispatch_on_loop(lambda: hass.async_create_task(res))
     return run
 
 
@@ -324,6 +324,7 @@ async def async_attach_trigger(
             }
         })
 
+    @callback
     def on_push(kind: str, payload: Any) -> None:
         cur_rt = _runtime_for(hass, did) or rt
         if kind == "event":
@@ -349,16 +350,25 @@ async def async_attach_trigger(
                 prev_bool = last_states.get(prop_ref)
                 if cur_bool is None or cur_bool == prev_bool:
                     continue
+                if prev_bool is None and not cur_bool:
+                    last_states[prop_ref] = cur_bool
+                    continue
                 last_states[prop_ref] = cur_bool
                 fired_type = on_type if cur_bool else off_type
                 if fired_type == want_type:
                     _emit({"value": cur_raw}, f"{want_key} {want_type}")
                     return
 
-    try:
-        from homeassistant.helpers.dispatcher import async_dispatcher_connect
-    except ImportError:
-        async_dispatcher_connect = None
-    if callable(async_dispatcher_connect):
-        return async_dispatcher_connect(hass, f"{DOMAIN}_push_{did}", on_push)
-    return rt.subscribe(did, on_push)
+    unsub_disp = async_dispatcher_connect(hass, f"{DOMAIN}_push_{did}", on_push)
+    reg = getattr(rt, "register_trigger_did", None)
+    if not callable(reg):
+        return unsub_disp
+    unreg_did = reg(did)
+
+    def _unsub() -> None:
+        try:
+            unsub_disp()
+        finally:
+            unreg_did()
+
+    return _unsub

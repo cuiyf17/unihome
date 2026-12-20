@@ -36,8 +36,8 @@ class LinkConfig:
             raise ValueError("invalid tcp_port")
         validate_host_hint(self.host, error_msg="invalid link host")
         for p in self.socket_paths:
-            if not isinstance(p, str) or not p.startswith("/") or "\x00" in p or len(p) > 104:
-                raise ValueError("socket paths must be absolute and < 104 chars")
+            if not isinstance(p, str) or not p.startswith("/") or "\x00" in p or len(p.encode("utf-8")) > 103:
+                raise ValueError("socket paths must be absolute and <= 103 UTF-8 bytes")
         if len(self.key) > 256:
             raise ValueError("key too long")
         for name in ("connect_timeout_s", "request_timeout_s", "reconnect_min_s", "reconnect_max_s"):

@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import logging
 import re
 import struct
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from unihome.net.engine import finish_cleanup
@@ -36,6 +37,8 @@ from .ad import (
     QINGPING_UUID16,
     SWITCHBOT_UUID16,
     Advertisement,
+    mac_from_int,
+    uuid_to_u16,
 )
 from .bthome import BTHOME_UUID128_TO_16
 from .mibeacon import FE95_UUID128, mac_str_from_be, mac_str_from_le, normalize_mac, try_normalize_mac
@@ -244,12 +247,13 @@ def _clear_seen_devices(scanner: Any) -> None:
 
 
 def _service_uuid16(key: Any) -> int | None:
-    if isinstance(key, int) and not isinstance(key, bool):
-        return key if key in _RELEVANT_UUID16 else None
+    u16 = uuid_to_u16(key)
+    if u16 is not None:
+        return u16 if u16 in _RELEVANT_UUID16 else None
     ks = str(key).lower().strip()
     hit = _UUID_STR_TO_16.get(ks)
     if hit is not None:
-        return hit
+        return hit if hit in _RELEVANT_UUID16 else None
     if "fe95" in ks:
         return 0xFE95
     if "00001828-" in ks:
@@ -267,15 +271,249 @@ def has_bleak() -> bool:
     return True
 
 
+def has_native_macos_ble() -> bool:
+    """Return True when running on macOS with the compiled ``MacosBleScanner`` kernel."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        from unihome.core.native import get_native_core
+
+        core = get_native_core()
+        has_fn = getattr(core, "has_macos_ble", None)
+        scanner_cls = getattr(core, "MacosBleScanner", None)
+        return bool(callable(has_fn) and has_fn() and scanner_cls is not None)
+    except Exception:
+        return False
+
+
+class NativeMacosBleSource:
+    """Passive macOS CoreBluetooth scanner backed by ``unihome_core.MacosBleScanner``."""
+
+    __slots__ = (
+        "_factory",
+        "_fd",
+        "_last_err_ts",
+        "_loop",
+        "_scanner",
+        "_start_lock",
+        "_timeout_ms",
+        "adapter",
+        "running",
+    )
+
+    def __init__(
+        self,
+        adapter: BleAdapter,
+        *,
+        timeout_ms: int = 5000,
+        scanner_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self._timeout_ms = max(100, int(timeout_ms))
+        self._factory = scanner_factory
+        self._scanner: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._fd: int = -1
+        self._start_lock = asyncio.Lock()
+        self._last_err_ts: float = -60.0
+        self.running: bool = False
+
+    def _resolve_factory(self) -> Callable[..., Any]:
+        if self._factory is not None:
+            return self._factory
+        if sys.platform != "darwin":
+            raise SourceUnavailable("native macOS BLE scanner is only supported on macOS")
+        try:
+            from unihome.core.native import get_native_core
+
+            core = get_native_core()
+        except Exception as exc:
+            raise SourceUnavailable("unihome_core native kernel is unavailable") from exc
+        has_fn = getattr(core, "has_macos_ble", None)
+        scanner_cls = getattr(core, "MacosBleScanner", None)
+        if not (callable(has_fn) and has_fn() and scanner_cls is not None):
+            raise SourceUnavailable("MacosBleScanner is unavailable in unihome_core")
+        return scanner_cls
+
+    def _ingest_drained(self, batch: Iterable[tuple[Any, ...]]) -> int:
+        now = time.monotonic()
+        ingested = 0
+        for item in batch:
+            address, mac_u64, rssi, local_name, service_uuids, service_data, mfr_data, synth_beacons = item
+            if isinstance(mac_u64, int) and not isinstance(mac_u64, bool) and mac_u64 != 0:
+                mac = mac_from_int(mac_u64)
+            else:
+                mac = try_normalize_mac(str(address)) if address else ""
+
+            sdata: dict[int, bytes] = {}
+            for u16, raw in service_data or ():
+                if isinstance(u16, int) and not isinstance(u16, bool):
+                    sdata[u16] = raw if type(raw) is bytes else bytes(raw)
+                else:
+                    parsed_u16 = _service_uuid16(u16)
+                    if parsed_u16 is not None:
+                        sdata[parsed_u16] = raw if type(raw) is bytes else bytes(raw)
+
+            for su in service_uuids or ():
+                parsed_su = su if (isinstance(su, int) and not isinstance(su, bool)) else _service_uuid16(su)
+                if parsed_su in (0x1828, 0x1827) and parsed_su not in sdata:
+                    sdata[parsed_su] = b""
+
+            mdata: dict[int, bytes] = {}
+            for cid, raw in mfr_data or ():
+                if isinstance(cid, int) and not isinstance(cid, bool):
+                    mdata[cid] = raw if type(raw) is bytes else bytes(raw)
+
+            beacons = [raw if type(raw) is bytes else bytes(raw) for raw in (synth_beacons or ()) if raw]
+            if not sdata and not mdata and not beacons:
+                continue
+
+            rssi_val = rssi if (isinstance(rssi, int) and not isinstance(rssi, bool) and rssi != 127) else -75
+            mac_int = (
+                mac_u64
+                if isinstance(mac_u64, int) and not isinstance(mac_u64, bool) and mac_u64 != 0
+                else 0
+            )
+            if mac_int:
+                with contextlib.suppress(Exception):
+                    from unihome.net.io_hub import get_io_hub
+
+                    hub = get_io_hub()
+                    if hub is not None and callable(getattr(hub, "ingest_external_ble", None)):
+                        parts = bytearray()
+                        for u16, raw_val in sdata.items():
+                            item = bytes((len(raw_val) + 3, 0x16, u16 & 0xFF, (u16 >> 8) & 0xFF)) + raw_val
+                            if len(item) <= 255:
+                                parts.extend(item)
+                        for cid, raw_val in mdata.items():
+                            item = bytes((len(raw_val) + 3, 0xFF, cid & 0xFF, (cid >> 8) & 0xFF)) + raw_val
+                            if len(item) <= 255:
+                                parts.extend(item)
+                        for bcn in beacons:
+                            if len(bcn) + 1 <= 255:
+                                parts.extend(bytes((len(bcn) + 1, 0x2B)) + bcn)
+                        if parts:
+                            hub.ingest_external_ble(1, mac_int, int(rssi_val), bytes(parts))
+            adv = Advertisement(
+                mac=mac,
+                rssi=rssi_val,
+                name=str(local_name or ""),
+                service_data=sdata,
+                manufacturer_data=mdata,
+                mesh_beacons=beacons,
+                source_node="local",
+                rx_mono=now,
+            )
+            self.adapter.ingest_advertisement(adv, source_node="local")
+            ingested += 1
+        return ingested
+
+    def _drain(self) -> int:
+        scanner = self._scanner
+        if scanner is None:
+            return 0
+        try:
+            batch = scanner.drain()
+            if not batch:
+                return 0
+            return self._ingest_drained(batch)
+        except Exception:
+            now = time.monotonic()
+            if (now - self._last_err_ts) >= 60.0:
+                self._last_err_ts = now
+                _LOG.exception("native macOS BLE drain failed")
+            return 0
+
+    def replay_mesh_proxies(self) -> int:
+        """Drain any buffered native CoreBluetooth advertisements (including 0x1827/0x1828)."""
+        return self._drain()
+
+    def stats(self) -> dict[str, Any]:
+        scanner = self._scanner
+        if scanner is None or not hasattr(scanner, "stats"):
+            return {}
+        try:
+            return dict(scanner.stats())
+        except Exception:
+            return {}
+
+    async def start(self) -> None:
+        async with self._start_lock:
+            if self.running or self._scanner is not None:
+                return
+            factory = self._resolve_factory()
+            init_task = asyncio.create_task(asyncio.to_thread(factory, timeout_ms=self._timeout_ms))
+            try:
+                scanner = await init_task
+            except BaseException:
+                def _stop_abandoned(t: asyncio.Task[Any]) -> None:
+                    if t.cancelled():
+                        return
+                    with contextlib.suppress(Exception):
+                        abandoned = t.result()
+                        if abandoned is not None:
+                            abandoned.stop()
+
+                init_task.add_done_callback(_stop_abandoned)
+                raise
+            try:
+                fd = int(scanner.wakeup_fd())
+                if fd < 0:
+                    raise SourceUnavailable("MacosBleScanner returned invalid wakeup_fd")
+                loop = asyncio.get_running_loop()
+                loop.add_reader(fd, self._drain)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await finish_cleanup(asyncio.to_thread(scanner.stop))
+                raise
+            self._scanner = scanner
+            self._loop = loop
+            self._fd = fd
+            self.running = True
+            self._drain()
+
+    async def stop(self) -> None:
+        async with self._start_lock:
+            scanner, self._scanner = self._scanner, None
+            loop, self._loop = self._loop, None
+            fd, self._fd = self._fd, -1
+            self.running = False
+            if loop is not None and fd >= 0:
+                with contextlib.suppress(Exception):
+                    loop.remove_reader(fd)
+            if scanner is not None:
+                try:
+                    stop_fn = scanner.stop
+                    if inspect.iscoroutinefunction(stop_fn):
+                        await finish_cleanup(stop_fn())
+                    else:
+                        res = await finish_cleanup(asyncio.to_thread(stop_fn))
+                        if asyncio.iscoroutine(res):
+                            await finish_cleanup(res)
+                except Exception:
+                    _LOG.debug("native macOS BLE scanner stop failed", exc_info=True)
+
+
 class BleakSource:
     """Passive scanner. ``scanner_factory`` lets tests inject a fake instead of ``bleak``."""
 
-    __slots__ = ("_detect_count", "_factory", "_last_err_ts", "_scanner", "_uuid_mac", "_uuid_meta", "adapter", "running")
+    __slots__ = (
+        "_detect_count",
+        "_factory",
+        "_last_err_ts",
+        "_scanner",
+        "_start_lock",
+        "_uuid_mac",
+        "_uuid_meta",
+        "adapter",
+        "running",
+    )
 
     def __init__(self, adapter: BleAdapter, *, scanner_factory: Callable[..., Any] | None = None) -> None:
         self.adapter = adapter
         self._factory = scanner_factory
         self._scanner: Any = None
+        self._start_lock = asyncio.Lock()
         self._uuid_mac: dict[str, str] = {}
         self._uuid_meta: dict[str, tuple[str, int, float]] = {}
         self.running = False
@@ -391,45 +629,56 @@ class BleakSource:
                     _clear_seen_devices(self._scanner)
 
     async def start(self) -> None:
-        if self._factory is None:
+        async with self._start_lock:
+            if self.running or self._scanner is not None:
+                return
+            if self._factory is None:
+                try:
+                    from bleak import BleakScanner
+                except Exception as exc:
+                    raise SourceUnavailable("bleak is not installed") from exc
+                self._factory = BleakScanner
+            def _is_passive_scan_error(exc: Exception) -> bool:
+                if isinstance(exc, TypeError):
+                    return True
+                msg = str(exc).lower()
+                return "passive" in msg or "or_pattern" in msg or "bluez" in msg
+
+            used_passive = False
             try:
-                from bleak import BleakScanner
+                scanner = self._factory(detection_callback=self._on_detect, scanning_mode="passive")
+                used_passive = True
             except Exception as exc:
-                raise SourceUnavailable("bleak is not installed") from exc
-            self._factory = BleakScanner
-        used_passive = False
-        try:
-            scanner = self._factory(detection_callback=self._on_detect, scanning_mode="passive")
-            used_passive = True
-        except Exception as exc:
-            if isinstance(exc, TypeError) or (sys.platform == "darwin" and "passive" in str(exc).lower()):
-                scanner = self._factory(detection_callback=self._on_detect)
-            else:
-                raise
-        self._scanner = scanner
-        try:
-            _install_macos_autorelease_loop(asyncio.get_running_loop())
-            try:
-                await scanner.start()
-            except Exception as exc:
-                if used_passive and sys.platform == "darwin" and "passive" in str(exc).lower():
-                    with contextlib.suppress(BaseException):
-                        await finish_cleanup(scanner.stop())
-                    _clear_seen_devices(scanner)
+                if _is_passive_scan_error(exc):
                     scanner = self._factory(detection_callback=self._on_detect)
-                    self._scanner = scanner
-                    await scanner.start()
                 else:
                     raise
-            _install_cb_service_data_filter(scanner)
-        except BaseException:
-            self._scanner = None
+            self._scanner = scanner
             try:
-                await finish_cleanup(scanner.stop())
-            finally:
-                _clear_seen_devices(scanner)
-            raise
-        self.running = True
+                _install_macos_autorelease_loop(asyncio.get_running_loop())
+                try:
+                    async with asyncio.timeout(10.0):
+                        await scanner.start()
+                except Exception as exc:
+                    if used_passive and _is_passive_scan_error(exc):
+                        with contextlib.suppress(BaseException):
+                            await finish_cleanup(scanner.stop())
+                        _clear_seen_devices(scanner)
+                        scanner = self._factory(detection_callback=self._on_detect)
+                        self._scanner = scanner
+                        async with asyncio.timeout(10.0):
+                            await scanner.start()
+                    else:
+                        raise
+                _install_cb_service_data_filter(scanner)
+            except BaseException:
+                self._scanner = None
+                try:
+                    await finish_cleanup(scanner.stop())
+                finally:
+                    _clear_seen_devices(scanner)
+                raise
+            self.running = True
 
     async def stop(self) -> None:
         scanner, self._scanner = self._scanner, None
@@ -487,17 +736,92 @@ def _extract_relevant_ad(
     return name
 
 
+def _extract_ha_address_type(service_info: Any) -> int:
+    raw = getattr(service_info, "address_type", None)
+    if raw is None:
+        dev = getattr(service_info, "device", None)
+        details = getattr(dev, "details", None)
+        if isinstance(details, dict):
+            raw = details.get("address_type")
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw if raw in (0, 1) else 0
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("random", "1"):
+            return 1
+        if s in ("public", "0"):
+            return 0
+    return 0
+
+
+def _ha_info_has_mesh_proxy(service_info: Any) -> bool:
+    svc = getattr(service_info, "service_data", None) or {}
+    for k in svc:
+        if _service_uuid16(k) in (0x1828, 0x1827):
+            return True
+    suuids = getattr(service_info, "service_uuids", None) or ()
+    for u in suuids:
+        if _service_uuid16(u) in (0x1828, 0x1827):
+            return True
+    return False
+
+
+def _ha_bluetooth_available(hass: Any) -> bool:
+    comps = getattr(getattr(hass, "config", None), "components", None)
+    if comps:
+        return "bluetooth" in comps or "homeassistant.components.bluetooth" in sys.modules
+    return True
+
+
 class HaBluetoothSource:
     """Subscribe passive BLE advertisements from Home Assistant's Bluetooth stack."""
 
-    __slots__ = ("_last_err_ts", "_recent_fps", "_unsub", "adapter", "hass")
+    __slots__ = ("_addr_unsubs", "_last_err_ts", "_nodes_unsub", "_recent_fps", "_unsub", "adapter", "hass")
 
     def __init__(self, adapter: BleAdapter, hass: Any) -> None:
         self.adapter = adapter
         self.hass = hass
         self._unsub: Callable[[], None] | None = None
+        self._nodes_unsub: Callable[[], None] | None = None
+        self._addr_unsubs: dict[str, Callable[[], None]] = {}
         self._recent_fps: dict[tuple[str, str], tuple[Any, float]] = {}
         self._last_err_ts = -60.0
+
+    def _sync_mesh_addresses(self, macs: Iterable[str] | None = None) -> None:
+        """Subscribe per-MAC HA advertisement callbacks so raw ``0x2A`` Mesh frames bypass UUID filters."""
+        if self.hass is None or self._unsub is None or not _ha_bluetooth_available(self.hass):
+            return
+        try:
+            from homeassistant.components import bluetooth  # type: ignore[import-not-found]
+        except Exception:
+            return
+        reg_adv = getattr(bluetooth, "async_register_advertisement_callback", None)
+        if not callable(reg_adv):
+            return
+        if macs is None:
+            mesh_macs_fn = getattr(self.adapter, "mesh_macs", None)
+            raw_macs = mesh_macs_fn() if callable(mesh_macs_fn) else ()
+        else:
+            raw_macs = macs
+        target: set[str] = set()
+        for raw in raw_macs:
+            nmac = try_normalize_mac(raw) if raw else ""
+            if nmac:
+                target.add(nmac.upper())
+        for old_mac in [m for m in self._addr_unsubs if m not in target]:
+            unsub = self._addr_unsubs.pop(old_mac, None)
+            if callable(unsub):
+                with contextlib.suppress(Exception):
+                    unsub()
+        for mac in sorted(target):
+            if mac in self._addr_unsubs:
+                continue
+            try:
+                self._addr_unsubs[mac] = reg_adv(self.hass, self._on_service_info, mac)
+            except Exception as err:
+                _LOG.debug("HA bluetooth address register %s skipped: %s", mac, err)
 
     @property
     def active(self) -> bool:
@@ -518,7 +842,13 @@ class HaBluetoothSource:
                 return False
         return False
 
-    def _on_service_info(self, service_info: Any, _change: Any = None) -> None:
+    def _on_service_info(
+        self,
+        service_info: Any,
+        _change: Any = None,
+        *,
+        bypass_dedup: bool = False,
+    ) -> None:
         try:
             svc = getattr(service_info, "service_data", None) or {}
             sdata: dict[int, bytes] = {}
@@ -572,7 +902,12 @@ class HaBluetoothSource:
 
             fp_key = (norm_mac, source_node)
             prev_hit = self._recent_fps.get(fp_key)
-            if prev_hit is not None and prev_hit[0] == fp and (rx_mono - prev_hit[1]) < 0.1:
+            if (
+                not bypass_dedup
+                and prev_hit is not None
+                and prev_hit[0] == fp
+                and (rx_mono - prev_hit[1]) < 0.1
+            ):
                 return
             if fp_key in self._recent_fps:
                 del self._recent_fps[fp_key]
@@ -580,9 +915,11 @@ class HaBluetoothSource:
                 self._recent_fps.pop(next(iter(self._recent_fps)))
             self._recent_fps[fp_key] = (fp, rx_mono)
 
+            addr_type = _extract_ha_address_type(service_info)
             adv = Advertisement(
                 mac=norm_mac,
                 rssi=rssi_val,
+                address_type=addr_type,
                 name=name,
                 service_data=sdata,
                 manufacturer_data=mdata,
@@ -602,6 +939,8 @@ class HaBluetoothSource:
         """Register passive callback for MiBeacon + BTHome + Mesh frames; returns True if active."""
         if self._unsub is not None or self.hass is None:
             return self._unsub is not None
+        if not _ha_bluetooth_available(self.hass):
+            return False
         try:
             from homeassistant.components import bluetooth  # type: ignore[import-not-found]
         except Exception:
@@ -641,11 +980,18 @@ class HaBluetoothSource:
                     u()
 
         self._unsub = _stop_all
+        add_nodes_l = getattr(self.adapter, "add_mesh_nodes_listener", None)
+        if callable(add_nodes_l):
+            self._nodes_unsub = add_nodes_l(self._sync_mesh_addresses)
+        self._sync_mesh_addresses()
 
+        self.replay_mesh_proxies()
         discovered_fn = getattr(bluetooth, "async_discovered_service_info", None)
         if callable(discovered_fn):
             try:
                 for info in discovered_fn(self.hass, connectable=False) or ():
+                    if _ha_info_has_mesh_proxy(info):
+                        continue
                     svc = getattr(info, "service_data", None) or {}
                     mfr = getattr(info, "manufacturer_data", None) or {}
                     if MFR_SWITCHBOT in mfr or any(_service_uuid16(k) is not None for k in svc):
@@ -654,7 +1000,37 @@ class HaBluetoothSource:
                 _LOG.debug("HA bluetooth initial replay skipped: %s", err)
         return True
 
+    def replay_mesh_proxies(self) -> int:
+        """Re-ingest currently cached 0x1828/0x1827 advertisements from HA Bluetooth."""
+        if self.hass is None or not _ha_bluetooth_available(self.hass):
+            return 0
+        try:
+            from homeassistant.components import bluetooth
+        except Exception:
+            return 0
+        discovered_fn = getattr(bluetooth, "async_discovered_service_info", None)
+        if not callable(discovered_fn):
+            return 0
+        replayed = 0
+        try:
+            for info in discovered_fn(self.hass, connectable=False) or ():
+                if _ha_info_has_mesh_proxy(info):
+                    self._on_service_info(info, None, bypass_dedup=True)
+                    replayed += 1
+        except Exception as err:
+            _LOG.debug("HA bluetooth mesh proxy replay skipped: %s", err)
+        return replayed
+
     def stop(self) -> None:
+        nodes_unsub, self._nodes_unsub = self._nodes_unsub, None
+        if callable(nodes_unsub):
+            with contextlib.suppress(Exception):
+                nodes_unsub()
+        for mac in list(self._addr_unsubs):
+            u = self._addr_unsubs.pop(mac, None)
+            if callable(u):
+                with contextlib.suppress(Exception):
+                    u()
         unsub, self._unsub = self._unsub, None
         if unsub is not None:
             unsub()

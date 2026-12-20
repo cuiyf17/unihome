@@ -22,18 +22,47 @@ the API key, a prompt or a model reply beyond the validated plan's short ``reply
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
 
+from ..core.redact import scrub
 from .common import MAX_DID, _answer, _fail as _common_fail, _need_ident, _need_rt as _need_rt, make_ws_cmd
 
 _LOG = logging.getLogger(__name__)
 MAX_TEXT = 500
 MAX_ID = MAX_DID
 _AI_SCHEMA_CACHE: tuple[Any, list[dict[str, Any]]] | None = None
+
+
+def _spawn_ensure_ai_agent(hass: HomeAssistant, rt: Any, ai: Any) -> None:
+    """Serialize and deduplicate deferred AI platform setup calls on *ai*."""
+    if getattr(ai, "_stopped", False) or getattr(ai, "_agent_ensure_pending", False):
+        return
+    lock = getattr(ai, "_agent_ensure_lock", None)
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        ai._agent_ensure_lock = lock
+    ai._agent_ensure_pending = True
+
+    async def _run() -> None:
+        try:
+            async with lock:
+                ai._agent_ensure_pending = False
+                from .. import _ensure_ai_agent
+
+                await _ensure_ai_agent(hass, rt.entry, rt)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOG.debug("Deferred AI platform ensure failed", exc_info=True)
+        finally:
+            ai._agent_ensure_pending = False
+
+    ai._spawn(_run())
 
 
 def _text(connection: Any, msg: dict) -> str | None:
@@ -60,7 +89,7 @@ def _lang(ai: Any, msg: dict) -> str:
 def _fail(connection: Any, msg: dict, e: Exception) -> None:
     code = getattr(e, "code", None)
     if isinstance(code, str) and code.startswith("ai_"):
-        connection.send_error(msg["id"], code, str(e)[:200])
+        connection.send_error(msg["id"], code, scrub(str(e))[:200])
         return
     # Surface errors to the panel without emitting noisy HA log entries.
     _common_fail(connection, msg, e, logger=_LOG, level=logging.DEBUG)
@@ -121,7 +150,7 @@ def ws_ai_settings_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
     try:
         new = apply_flat(opts, cur_opts)
     except SettingsError as e:
-        connection.send_error(msg["id"], "invalid_settings", str(e))
+        connection.send_error(msg["id"], "invalid_settings", scrub(str(e))[:200])
         return
     compact = compact_stored_options(new, cur_opts)
     if compact != cur_opts:
@@ -135,9 +164,7 @@ def ws_ai_settings_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any)
             or (ai.tts_cfg.enabled and not ai.tts_loaded)
             or (ai.task_cfg.enabled and not ai.task_loaded)
         ):
-            from .. import _ensure_ai_agent
-
-            ai._spawn(_ensure_ai_agent(hass, rt.entry, rt))
+            _spawn_ensure_ai_agent(hass, rt, ai)
     connection.send_result(msg["id"], _ai_settings(ai))
 
 
@@ -314,7 +341,7 @@ def _rule_cmd(name: str, fn_name: str) -> Any:
             connection.send_error(msg["id"], "not_found", "unknown rule")
             return
         except RuleError as e:
-            connection.send_error(msg["id"], "invalid_rule", str(e)[:200])
+            connection.send_error(msg["id"], "invalid_rule", scrub(str(e))[:200])
             return
         connection.send_result(msg["id"], {"rule": res, "rules": ai.rule_rows()})
 
@@ -372,7 +399,7 @@ def ws_ai_voice_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) ->
             )
             updates["task"] = k_cfg.to_store()
     except (VoiceError, SpeechError) as e:
-        connection.send_error(msg["id"], "invalid_voice", str(e)[:200])
+        connection.send_error(msg["id"], "invalid_voice", scrub(str(e))[:200])
         return
     except Exception as e:
         _fail(connection, msg, e)
@@ -402,9 +429,7 @@ def ws_ai_voice_set(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) ->
             or (ai.task_cfg.enabled and not ai.task_loaded)
         )
     ):
-        from .. import _ensure_ai_agent
-
-        ai._spawn(_ensure_ai_agent(hass, rt.entry, rt))
+        _spawn_ensure_ai_agent(hass, rt, ai)
     connection.send_result(msg["id"], ai.voice.payload())
 
 
@@ -469,7 +494,7 @@ def ws_ai_voice_fix(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) ->
             res = apply_voice_alias_fixes(hass, rt, items)
             res["audit"] = audit_voice_readiness(rt, include_entities=True)
     except ValueError as e:
-        connection.send_error(msg["id"], "invalid_format", str(e)[:200])
+        connection.send_error(msg["id"], "invalid_format", scrub(str(e))[:200])
         return
     except Exception as e:
         _fail(connection, msg, e)

@@ -17,7 +17,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
 
-from unihome.core.customizes.importer import _split as _as_list
+from unihome.core.customizes._normalize import _split as _as_list
 from unihome.core.customizes.names import (
     _ref,
     first_prop,
@@ -70,13 +70,17 @@ _PRIMARY_PASSTHROUGH: dict[Platform, tuple[str, ...]] = {
     Platform.CLIMATE: ("turn_on_hvac", "target2current_temp"),
     Platform.FAN: ("ignore_fan_switch",),
     Platform.LIGHT: ("brightness_for_on", "brightness_for_off"),
-    Platform.HUMIDIFIER: ("target_humidity_ratio",),
+    Platform.HUMIDIFIER: ("target_humidity_ratio", "without_mode_off"),
+    Platform.VACUUM: (
+        "vacuum_map_type", "vacuum_map_name", "vacuum_map_template", "vacuum_map_interval",
+    ),
     Platform.SWITCH: ("descriptions_for_on", "descriptions_for_off"),
 }
 
 # model option -> (platform, role it re-points)
 _REPOINT: dict[str, tuple[Platform, str]] = {
     "current_temp_property": (Platform.CLIMATE, "current_temperature"),
+    "swing_property": (Platform.CLIMATE, "swing"),
     "speed_property": (Platform.FAN, "speed"),
     "percentage_property": (Platform.FAN, "speed"),
     "brightness_property": (Platform.LIGHT, "brightness"),
@@ -87,7 +91,7 @@ _REPOINT: dict[str, tuple[Platform, str]] = {
 
 # entity level option -> where it lands on the EntityDesc
 _ENTITY_OPTION_FIELDS = {"device_class", "unit_of_measurement", "state_class", "icon", "value_ratio",
-                         "reverse_state", "entity_category"}
+                         "reverse_state", "entity_category", "action_params"}
 
 
 @dataclass(slots=True)
@@ -107,6 +111,7 @@ class Report:
 class _Plan:
     core: dict[str, Any] = field(default_factory=dict)
     entity_opts: list[tuple[set[tuple[int, int]], dict[str, Any]]] = field(default_factory=list)
+    action_opts: list[tuple[set[tuple[int, int]], dict[str, Any]]] = field(default_factory=list)
     categories: dict[tuple[int, int], str] = field(default_factory=dict)
     service_categories: dict[int, str] = field(default_factory=dict)
     repoints: list[tuple[Platform, str, tuple[int, int]]] = field(default_factory=list)
@@ -269,8 +274,6 @@ def _plan_model(spec: DeviceSpec, model: str, cz: Customizes, plan: _Plan, rep: 
     # entity level options
     for pattern, eopts in cz.entity_options(model).items():
         hits = match_props(spec, [pattern])
-        if not hits:
-            rep.unmatched.append(f"entity:{pattern}")
         keep = {k: v for k, v in eopts.items() if v is not None}
         if hits and keep:
             refs = {_ref(p) for p in hits}
@@ -281,6 +284,11 @@ def _plan_model(spec: DeviceSpec, model: str, cz: Customizes, plan: _Plan, rep: 
             hit2 = match_props(spec, extra)
             if hit2:
                 plan.entity_opts.append(({_ref(p) for p in hits}, {"with_properties": [list(_ref(p)) for p in hit2]}))
+        act_hits = match_actions(spec, [pattern]) if (not hits or "action_params" in keep) else []
+        if act_hits and keep:
+            plan.action_opts.append(({(a.siid, a.aiid) for a in act_hits}, keep))
+        if not hits and not act_hits:
+            rep.unmatched.append(f"entity:{pattern}")
 
     ba_names = _as_list(opts.get("button_actions"))
     if ba_names:
@@ -319,6 +327,7 @@ def _clone_plan(p: _Plan) -> _Plan:
     return _Plan(
         core=_clone(p.core),
         entity_opts=[(set(refs), _clone(o)) for refs, o in p.entity_opts],
+        action_opts=[(set(refs), _clone(o)) for refs, o in p.action_opts],
         categories=dict(p.categories),
         service_categories=dict(p.service_categories),
         repoints=list(p.repoints),
@@ -407,9 +416,12 @@ def _apply_entity_options(
 
 def _post(spec: DeviceSpec, plan: _Plan, ents: list[EntityDesc]) -> list[EntityDesc]:
     # re-point roles; drop generic entities that now duplicate the new property
+    moved: set[tuple[int, int]] = set()
     for platform, role, ref in plan.repoints:
+        adopted = False
         for ent in ents:
             if ent.primary and ent.platform is platform:
+                adopted = True
                 ent.props[role] = PropRef(*ref)
                 prop = spec.prop(*ref)
                 if prop and prop.value_range:
@@ -422,8 +434,9 @@ def _post(spec: DeviceSpec, plan: _Plan, ents: list[EntityDesc]) -> list[EntityD
                         ent.options["brightness_range"] = rng
                     elif role == "target_humidity":
                         ent.options["humidity_range"] = rng
-    if plan.repoints:
-        moved = {ref for _, _, ref in plan.repoints}
+        if adopted:
+            moved.add(ref)
+    if moved:
         ents = [e for e in ents if e.primary or _entity_refs(e).isdisjoint(moved)]
     for platform, role in plan.drop_roles:
         for ent in ents:
@@ -471,7 +484,25 @@ def _post(spec: DeviceSpec, plan: _Plan, ents: list[EntityDesc]) -> list[EntityD
                 if not er.isdisjoint(refs):
                     _apply_entity_options(ent, eopts, spec, ent_refs=er)
 
-    return _add_button_actions(plan, ents)
+    ents = _add_button_actions(plan, ents)
+    if plan.action_opts:
+        for ent in ents:
+            if not ent.actions:
+                continue
+            arefs = {(a.siid, a.aiid) for a in ent.actions.values()}
+            for refs, aopts in plan.action_opts:
+                if arefs.isdisjoint(refs):
+                    continue
+                for k, v in aopts.items():
+                    if k == "action_params":
+                        ent.options["action_params"] = v
+                        if ent.platform is Platform.BUTTON and v is not None:
+                            ent.options["params"] = v
+                    elif k == "icon":
+                        ent.options["icon"] = v
+                    elif k == "entity_category":
+                        ent.options["entity_category"] = v
+    return ents
 
 
 def _add_button_actions(plan: _Plan, ents: list[EntityDesc]) -> list[EntityDesc]:

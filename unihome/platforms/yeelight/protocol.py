@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
+from unihome.net import jsonwire as _jsonwire
+
 from unihome.platforms._lan_common import (
     SimpleDatagramProtocol,
     build_discovery_targets,
     norm_mac_compact,
+    opt_int,
 )
 
 DEFAULT_PORT = 55443
@@ -65,15 +67,7 @@ class YeelightDiscoveryInfo:
 
 
 def _opt_int(raw: str | None) -> int | None:
-    if raw is None:
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    try:
-        return int(text)
-    except ValueError:
-        return None
+    return opt_int(raw.strip() if isinstance(raw, str) else raw, allow_bool=False, round_float=False)
 
 
 def _parse_location(location: str) -> tuple[str, int | None]:
@@ -188,7 +182,7 @@ async def async_discover_yeelight(
 def encode_command(cmd_id: int, method: str, params: Sequence[Any] = ()) -> bytes:
     """Serialize one Yeelight TCP JSON-RPC request terminated by CRLF."""
     payload = {"id": int(cmd_id), "method": method, "params": list(params)}
-    return json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\r\n"
+    return _jsonwire.dumps_bytes(payload) + b"\r\n"
 
 
 def parse_json_line(line: bytes | str) -> dict[str, Any]:
@@ -201,8 +195,8 @@ def parse_json_line(line: bytes | str) -> dict[str, Any]:
     if not text:
         raise YeelightProtocolError("empty Yeelight JSON line")
     try:
-        obj = json.loads(text)
-    except json.JSONDecodeError as exc:
+        obj = _jsonwire.loads(text)
+    except ValueError as exc:
         raise YeelightProtocolError(f"invalid Yeelight JSON frame: {exc}") from exc
     if not isinstance(obj, dict):
         raise YeelightProtocolError("Yeelight JSON frame must be an object")

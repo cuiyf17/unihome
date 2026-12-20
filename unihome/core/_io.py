@@ -59,9 +59,6 @@ def _matches_existing_nofollow(
         if (st.st_mode & 0o777) != (mode & 0o777):
             with contextlib.suppress(OSError, AttributeError):
                 os.fchmod(fd, mode)
-        if fsync:
-            with contextlib.suppress(OSError):
-                os.fsync(fd)
         return True
     except OSError:
         return False
@@ -69,19 +66,14 @@ def _matches_existing_nofollow(
         _close_quietly(fd)
 
 
-def atomic_write_json(
+def atomic_write_bytes(
     path: str | os.PathLike[str],
-    data: Any,
+    raw: bytes,
     *,
     mode: int = 0o600,
-    indent: int | None = 2,
-    ensure_ascii: bool = False,
-    sort_keys: bool = False,
-    trailing_newline: bool = True,
     fsync: bool = True,
-    separators: tuple[str, str] | None = None,
 ) -> Path:
-    """Atomically serialize *data* as UTF-8 JSON and replace *path*, cleaning temp files on error."""
+    """Atomically write *raw* bytes to *path* (no-follow, temp file + replace), skipping unchanged files."""
     target = Path(path)
     try:
         st = os.lstat(target)
@@ -89,16 +81,6 @@ def atomic_write_json(
         st = None
     if st is not None and stat.S_ISLNK(st.st_mode):
         raise OSError(f"refusing to overwrite symlink: {target}")
-    text = json.dumps(
-        data,
-        indent=indent,
-        ensure_ascii=ensure_ascii,
-        sort_keys=sort_keys,
-        separators=separators,
-    )
-    if trailing_newline:
-        text += "\n"
-    raw = text.encode("utf-8")
     if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(raw):
         if _matches_existing_nofollow(target, raw, mode=mode, fsync=fsync):
             return target
@@ -148,3 +130,35 @@ def atomic_write_json(
             os.unlink(tmp)
         raise
     return target
+
+
+def atomic_write_json(
+    path: str | os.PathLike[str],
+    data: Any,
+    *,
+    mode: int = 0o600,
+    indent: int | None = 2,
+    ensure_ascii: bool = False,
+    sort_keys: bool = False,
+    trailing_newline: bool = True,
+    fsync: bool = True,
+    separators: tuple[str, str] | None = None,
+) -> Path:
+    """Atomically serialize *data* as UTF-8 JSON and replace *path*, cleaning temp files on error."""
+    target = Path(path)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise OSError(f"refusing to overwrite symlink: {target}")
+    text = json.dumps(
+        data,
+        indent=indent,
+        ensure_ascii=ensure_ascii,
+        sort_keys=sort_keys,
+        separators=separators,
+    )
+    if trailing_newline:
+        text += "\n"
+    return atomic_write_bytes(target, text.encode("utf-8"), mode=mode, fsync=fsync)

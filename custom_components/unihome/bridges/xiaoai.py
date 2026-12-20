@@ -37,10 +37,22 @@ STORE_VERSION = 1
 _MANAGERS = "xiaoai_managers"
 ANSWER_NOT_READY = "UniHome AI 还没有准备好。"
 TTS_DEDUP_WINDOW_S = 5.0
+MINA_TTS_PREFERRED_MODELS: frozenset[str] = frozenset({
+    "xiaomi.wifispeaker.oh2p",
+    "xiaomi.wifispeaker.oh2",
+})
+MINA_TTS_PREFERRED_HARDWARE: frozenset[str] = frozenset({"OH2P", "OH2"})
 _SESSION_CACHE_TTL_S = 30.0
 _MAX_RECORD_DEVICES = 32
 _MAX_RECORDS_PER_DEV = 8
 _ALLOWED_SETTINGS = frozenset({"enabled", "triggers", "interval_s", "stop_xiaoai"})
+
+
+def prefers_mina_tts(model: str | None = None, hardware: str | None = None) -> bool:
+    """Return True when the speaker model/hardware reliably needs MiNA TTS instead of MIoT play-text."""
+    m = str(model or "").strip().lower()
+    hw = str(hardware or "").strip().upper()
+    return (bool(m) and m in MINA_TTS_PREFERRED_MODELS) or (bool(hw) and hw in MINA_TTS_PREFERRED_HARDWARE)
 
 
 def _make_bridge_mina_client_cls() -> type[Any]:
@@ -373,6 +385,37 @@ class XiaoAiManager:
             st["session_ok"] = False
         return st
 
+    # -------------------------------------------------------- direct MiNA TTS
+    async def async_find_speaker(self, did: str, *, refresh: bool = True) -> MinaDevice | None:
+        """Find a speaker in the MiNA account by its MIoT ``did``."""
+        target = str(did or "").strip()
+        if not target:
+            return None
+        for dev in await self.bridge.speakers():
+            if dev.miot_did == target:
+                return dev
+        if refresh:
+            devs = await self.client.device_list()
+            if hasattr(self.bridge, "_devices") and hasattr(self.bridge, "_devices_at"):
+                by_did = {d.miot_did: d for d in devs if getattr(d, "miot_did", "")}
+                self.bridge._devices = by_did
+                clock_fn = getattr(self.bridge, "_clock", self._clock)
+                self.bridge._devices_at = float(clock_fn())
+            for dev in devs:
+                if dev.miot_did == target:
+                    return dev
+        return None
+
+    async def async_speak_mina(self, did: str, text: str) -> MinaDevice:
+        """Speak ``text`` directly via MiNA ``text_to_speech`` without unmuting the speaker."""
+        await self.async_load()
+        dev = await self.async_find_speaker(did)
+        if dev is None:
+            raise RuntimeError(f"speaker {did} not found in MiNA account")
+        if not await self.client.tts(dev, text):
+            raise RuntimeError("speaker refused MiNA text-to-speech")
+        return dev
+
     # -------------------------------------------------------- bridge callbacks
     async def _ask(self, text: str, did: str) -> str:
         ai = getattr(self.rt, "ai", None)
@@ -382,7 +425,7 @@ class XiaoAiManager:
         return str((out or {}).get("answer") or "")
 
     async def _speak(self, did: str, dev: MinaDevice, text: str) -> None:
-        """MIoT play-text on the speaker through the hub; Mina text-to-speech if that fails."""
+        """MIoT play-text on the speaker through the hub (or MiNA TTS first when preferred)."""
         speaker_key = did or getattr(dev, "miot_did", "") or getattr(dev, "device_id", "")
         norm_text = text.strip()
         tts_sig = hash(norm_text) if norm_text else 0
@@ -404,7 +447,14 @@ class XiaoAiManager:
                 ]:
                     self._last_tts.pop(expired_k, None)
         hub = getattr(self.rt, "hub", None)
-        if hub is not None and did in (getattr(hub, "devices", None) or {}):
+        dev_fn = getattr(hub, "device", None) if hub is not None else None
+        if callable(dev_fn) and did:
+            info = dev_fn(did)
+        else:
+            devs = getattr(hub, "devices", None) if hub is not None else None
+            info = devs.get(did) if isinstance(devs, Mapping) and did else None
+        model = getattr(info, "model", "") if info is not None else ""
+        if not prefers_mina_tts(model, getattr(dev, "hardware", "")) and hub is not None and did in (getattr(hub, "devices", None) or {}):
             try:
                 from ..services import speaker_call
 
@@ -512,5 +562,44 @@ async def async_detach(hass: Any, rt: Any) -> None:
     await mgr.async_stop()
 
 
-__all__ = ["STORE_KEY", "XiaoAiManager", "XiaoAiSettingsError", "account_session_source",
-           "async_attach", "async_detach", "get_manager"]
+async def async_speak_via_mina(hass: Any, rt: Any, did: str, text: str) -> MinaDevice:
+    """Speak ``text`` on speaker ``did`` via the active MiNA account session."""
+    mgr = get_manager(hass, rt)
+    return await mgr.async_speak_mina(did, text)
+
+
+async def async_try_mina_tts(hass: Any, rt: Any, did: str, text: str) -> MinaDevice | None:
+    """Best-effort MiNA TTS helper that returns ``None`` if unavailable or unsuccessful."""
+    if hass is None or rt is None:
+        return None
+    data = getattr(hass, "data", None)
+    u_data = data.get(DOMAIN) if isinstance(data, Mapping) else None
+    managers = u_data.get(_MANAGERS) if isinstance(u_data, Mapping) else None
+    key = _entry_id(rt)
+    existing = managers.get(key) if isinstance(managers, Mapping) else None
+    has_existing = existing is not None and existing.rt is rt and not existing._closed
+    if not has_existing and not (isinstance(u_data, Mapping) and u_data.get("xiaoai_session") is not None):
+        acc = await account_session_source(rt)()
+        if acc is None:
+            return None
+    try:
+        return await async_speak_via_mina(hass, rt, did, text)
+    except Exception as e:
+        _LOG.debug("xiaoai: MiNA tts failed on %s (%s)", did, type(e).__name__)
+        return None
+
+
+__all__ = [
+    "MINA_TTS_PREFERRED_HARDWARE",
+    "MINA_TTS_PREFERRED_MODELS",
+    "STORE_KEY",
+    "XiaoAiManager",
+    "XiaoAiSettingsError",
+    "account_session_source",
+    "async_attach",
+    "async_detach",
+    "async_speak_via_mina",
+    "async_try_mina_tts",
+    "get_manager",
+    "prefers_mina_tts",
+]

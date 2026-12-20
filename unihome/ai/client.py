@@ -124,6 +124,29 @@ def strip_emoji(text: Any) -> str:
     return " ".join(cleaned.split())
 
 
+def _is_non_public_host(host: str) -> bool:
+    h = host.strip().rstrip(".").lower()
+    if not h:
+        return True
+    ip_part = h.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(ip_part)
+    except ValueError:
+        return "." not in h or h.endswith((".localhost", ".local", ".internal", ".arpa", ".lan", ".home"))
+    eff = getattr(addr, "ipv4_mapped", None) or addr
+    return not eff.is_global
+
+
+def _effective_port(parts: Any) -> int | None:
+    if parts.port is not None:
+        return int(parts.port)
+    if parts.scheme == "http":
+        return 80
+    if parts.scheme == "https":
+        return 443
+    return None
+
+
 def is_loopback_url(url: str) -> bool:
     try:
         host = urlsplit(url).hostname or ""
@@ -660,9 +683,18 @@ class ChatClient:
             return raw, "image/png", revised
         img_url = first.get("url")
         if isinstance(img_url, str) and img_url:
-            parts = urlsplit(img_url)
+            try:
+                parts = urlsplit(img_url)
+                img_port = _effective_port(parts)
+            except ValueError:
+                raise AiReplyError("invalid generated image URL") from None
             if parts.scheme not in ("http", "https") or not parts.hostname:
                 raise AiReplyError("invalid generated image URL")
+            img_host = parts.hostname.strip().rstrip(".").lower()
+            base_parts = urlsplit(self.base_url)
+            base_host = (base_parts.hostname or "").strip().rstrip(".").lower()
+            if _is_non_public_host(img_host) and (img_host, img_port) != (base_host, _effective_port(base_parts)):
+                raise AiReplyError("generated image URL targets a non-public host")
             raw, ctype = await self._once_bytes(
                 "GET", img_url, None, timeout or self.timeout, MAX_IMAGE_BYTES, headers={}
             )

@@ -5,6 +5,383 @@ All notable changes are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The release workflow publishes the section
 that matches the tag as the GitHub release notes.
 
+## [Unreleased]
+
+## [0.6.15] - 2026-12-20
+
+### Fixed
+
+- **Sleepy Wi-Fi & Multi-Source False-Offline Prevention (`7b0d232`)**: Added `is_sleepy_device_info()` / `is_sleepy_wifi_device_info()` classification in `unihome/core/device_classify.py`; excluded sleepy devices from `miio_lan` candidates and suppressed `AvailEvent(False)` broadcasts on never-seen LAN devices (`last_seen == 0.0`); added `datasource=2` cloud cache fallback for sleepy devices on `DEVICE_OFFLINE_CODES` / `DeviceOffline` and stopped `CloudHttpTransport.get_props()` from marking sleepy devices offline; added offline authoritativeness checks in `CentralMipsTransport` and `CloudMqttTransport` (tracking explicit vs disconnect offline and live traffic); and ignored non-authoritative/disconnected offline votes in `Hub._set_avail()` when another source reports online.
+- **Dual-Mode Wi-Fi/BLE Lamps & `EspHomeMeshTransport` Unreachable Pollution**: Added `is_device_offline_authoritative()` to `EspHomeMeshTransport` (authoritative only with an active proxy/TX path, `can_reach(did)`, and confirmed unreachable/reset state); filtered `d.pri_address > 0` in `_device_infos()`, `_on_gatt_disconnected()`, and `stop()`; stopped `_ingest_key_provider()` from registering `pri_address == 0` / no-`dev_key` devices solely by MAC; checked `pid in ("0", "8")` with `ip` before `:0000C8xx` URN matching in `infer_device_protocol()` and expanded `WIFI_OVERRIDE_MODELS` with `jdjz.light.grf2` and `xiaomi.light.lamp34`; and added `is_device_offline_authoritative()` to `XiaomiHubTransport`, `LinkedXiaomiHubTransport`, and `MiioLanTransport`.
+- **Video Clip Archive `authSig` IP-Ban Prevention**: Aligned `UniHomeVideoClipView` (`custom_components/unihome/video/archive.py`) with Home Assistant Core's `CameraView`/`ImageView` pattern (`requires_auth = False` with explicit `KEY_AUTHENTICATED` check returning `403 Forbidden` for expired/missing `?authSig=` without an `Authorization` header while preserving `401 Unauthorized` for invalid Bearer headers so expired browser thumbnails/reloads never trigger HA `ip_ban`); and added JWT `exp` freshness helpers (`clipAuthSigExpMs`, `isClipUrlFresh`, `areClipUrlsFresh`) across `frontend/view-utils.js`, `device-view.js`, and `ecosystems-view.js` to silently refresh stale/expired clip links instead of rendering expired URLs into `<img>`/`<video>` elements.
+
+## [0.6.14] - 2026-12-19
+
+### Added & Fixed
+
+- **Offline Detection & Cloud-Only BLE Initial Read**: Removed the forced `blt.*` online exemption in `custom_components/unihome/runtime.py` so dead-battery BLE sensors properly show `unavailable`; generalized `Hub._set_avail()` `is_device_confirmed_online(did)` checks across all registered origins and added live-traffic confirmation (`PROPS`/`EVENT`/`AVAIL`/read/write `code == 0`) to `LinkedXiaomiHubTransport` so stale `devInfo.db` snapshots cannot override `cloud_http`/`central_mips` offline states; stopped `central_mips` seed from fabricating `online=True`; added `DEVICE_OFFLINE_CODES` availability sync and a 15-minute periodic `list_devices()` refresh to `CloudHttpTransport`; and allowed cloud-only `blt.*` thermometers to fall through `cloud_mqtt` wide-push into `sleepy_pollable` 600 s cloud cache reads on fresh installs (without waking battery devices).
+- **Vacuum Cloud Map Snapshots (`#3101`)**: Added `CloudApi.get_interim_file_url` (`/v2/home/get_interim_file_url_pro`), `custom_components/unihome/core/vacuum_map.py` (strict FDS HTTPS URL/expiry validation, cookie-free bounded download, zlib/base64 JSON decode, 401/403 re-sign once, backoff & `Retry-After` handling), and `UniHomeVacuum` `interim_file` snapshot polling (active only during `cleaning`/`returning`; `map_data` added to `_unrecorded_attributes`).
+- **Customizes Schema Expansion & Upstream Sync (`#119`)**: Added native support in `unihome/core/customizes/apply.py` and HA platforms for `swing_property` (`Platform.CLIMATE`), `without_mode_off` (`Platform.HUMIDIFIER`), `vacuum_map_*` (`Platform.VACUUM`), and `action_params` (`Platform.BUTTON`, supporting scalars, lists, explicit `""`, and Jinja templates). Added `zhimi.humidifier.ca6` (with `without_mode_off: true`), `xiaomi.vacuum.ov42gl` (`button_actions` & `last_clean_time` timestamp), and `zhimi.heater.nb1` (`swing_property: "heater.mode"`) to `miot_customizes.json`, and bumped `third_party/UPSTREAMS.json` `miot.synced_sha` to `b7cdd69`.
+- **Hardcoding Cleanup & Hygiene Guards**: Consolidated cross-module model/prefix classification into pure-stdlib `unihome/core/device_classify.py`, derived `_BRAND_TRANSPORT_PREFIXES` directly from `DRIVER_REGISTRY`, deduplicated 16 core and HA integration modules (retaining private compatibility aliases), and added `tests/core/test_hardcoding_hygiene.py`.
+
+### Fixed
+
+- **Cloud & BLE Availability / Lifecycle Stability**: Fixed `CloudHttpTransport.stop()` leaking `_refresh_task` when cancelled mid-stop; published `DevicesEvent` with `origin=self` from `list_devices()`, marked missing DIDs offline, and ignored `None` `device_list` results; restored `blt.*` availability when `BleAdapter` decodes live advertisements; published offline `AvailEvent` on `CloudMqttTransport` disconnect and `stop()`; restricted OAuth `AuthError` mapping to real auth/grant rejections so transient `CloudError`s remain retryable; and fixed `TransportRouter.start()` to clear `_stopped` and re-subscribe after `stop()`.
+- **Runtime Setup, Reload & Event-Loop Hygiene**: Re-raised `asyncio.CancelledError` / non-`Exception` errors in `_async_ensure_seeds()`; serialized `async_unload_entry` with `_reload_lock` and guarded `_apply_live_options` against stopped/replaced runtimes; stopped/closed partially built stacks on setup failure before `UniHomeRuntime` construction; pre-imported `homeassistant.components.assist_pipeline` during setup via `async_import_module`; subscribed `runtime.start()` to `hub.on_spec` to add entities after delayed spec resolution; avoided marking sleepy devices `_refreshed` when skipped due to unavailable cloud HTTP; and pruned `_last_write_seq`/`_last_device_ts` in `Hub.forget_device()`.
+- **Video Supervisor & Archive Cancellation Safety**: Held `_start_lock` across the entire `Go2RtcSupervisor.ensure_started()` check/start path and acquired stream refs before `ensure_started()` in `async_get_snapshot()`; removed synchronous `shutil.rmtree` fallback on the event loop in `VideoClipArchive` clip cleanup, propagated `asyncio.CancelledError` in `_async_bg_sync`, and offloaded `resolve_archive_dir()` in `_async_initial_sync`.
+- **Packaging, Addon Version & Lint**: Removed top-level `unihome` imports from `ecosystems/aqara.py` so source copies without `_lib` import `config_flow` cleanly; aligned `addon/config.yaml` version to `0.6.14`; and fixed lint issues in `tests/core/test_vacuum_map.py` and `tests/link/test_transport.py`.
+- **Thermometer Battery UI & BLE→MIoT Sensor Property Bridging**: Kept `batEnt` visible in the thermometer entity grid below the chart and rendered a clickable `more_info` battery pill (with `–` fallback when offline/unavailable) in `device-view.js`; added missing `ATTR_KEYS` aliases (`battery_level`, `co_two`, `no_motion_duration`, `no-one-duration`, `has-someone-duration`) in `unihome/ble/catalog.py`; and expanded `Hub`'s BLE-virtual→MIoT spec bridging (`battery` fallback + `soil_moisture`, `conductivity`, `formaldehyde`, `co2`, `pressure`, `pm25`, `pm10`, `voltage`, `battery_low`, `gas`, `consumable`, `occupancy_distance_m`).
+- **Offline Confirmation TTL & `DevicesEvent` Origin Consistency**: Passed `origin=self` on `DEVICES` events in `miio_lan/transport.py` and `xiaomihub/transport.py` (preventing un-clearable bare-source `online=True` entries in `Hub._set_avail`), added 30-minute TTL live-traffic confirmation (`is_device_confirmed_online()`) to `BleAdapter`, `LinkedXiaomiHubTransport`, and `CentralMipsTransport` (re-evaluating expired TTLs on repeated offline reports in `Hub._set_avail`), stopped cached `get_props` reads (`cloud_http`, `xiaomihub`, `central_mips`) from restoring offline devices back online, preserved MIoT `code=1` (async accepted) in `CloudApi.prop_set()`, revoked hub online confirmations immediately on `set_props` timeout/offline codes, and marked devices offline immediately in `Hub.set_props()` on `DeviceOffline` or 2 consecutive `TransportError` write failures.
+
+## [0.6.13] - 2026-12-19
+
+### Added & Fixed
+
+- **Panel & Video UI (`c5bd1d2`)**: Honored HA entity registry disabled state across 5 device-view/backend sites, added a direct G2H IR LED toggle (`g2h_ir_toggle`) without requiring disabled-entity folds, and fixed dual-axis temperature/humidity chart units, summary metrics, and single-point rendering.
+- **SmartCoreIoHub, MQTT & Video Audit Fixes (`1b64a8e`, `smarthome-core@8acc0ca`)**: Isolated the reliable `io_hub` event queue from ESPHome control eviction, merged coalesced `OmniSwitchboard` parameters safely, hardened MQTT `ping_limit` wakeups and `DISCONNECT` flushing, fixed `OmniBridge` stop/rebind lifecycle and `pinned_mtls` TLS 1.3 cert-refusal attribution, fixed `CloudMqttTransport.watch` race, and isolated `g2h.py` suppress blocks.
+- **Round 5 P3, Codex Recheck & Round 7 Fixes (`bf84864`, `ba8d986`, `smarthome-core@052c122ec460`)**: Fixed `PropDiffCache` stats, cloud MQTT root error handling, BLE discovery UUIDs, `tls-psk` zeroize/Lucky13/unconditional `dummy.finalize()`/strict-ECDHE & clippy `.get()`, HAP config bump timing, overlapping write cache ordering (`SUPERSEDED_WRITE_ORIGIN` + `_last_device_ts`/`write_seq`), cloud MQTT intent-versioned watch/unwatch & reconnect refusal catch-up, IR learning retry persistence (`_rev`/`_persisted_rev`), Mesh metadata semantic validation, `OmniBridge` empty-`did` fast-path resolution, `LightGroupManager` `st is None` backoff & direct `filter_supported_color_modes`, `runtime.py` VRF precheck/poll `_heavy_read_at` stamping, `video/archive.py` directory switch/evicted incomplete/late backfill + bounded/empty segment guards + `_io_lock` + `_ClipDeletedError` + cancel-safe cleanup, `esphome_mesh` bare `TimeoutError` message, `sig_lightness_to_miot` `pct_scale` floor (`max(1, ...)`), `ws/*` `scrub` redaction, HomeConnect TLS-PSK fallback narrowing, stripped local paths from native `.so` (`--remap-path-prefix` order), normalized `.json.gz` gzip OS header byte (`0xFF`), removed remaining pre-2026.9 CC shims, fixed `_native_close_exc("io_hub closed")`, defaulted the temperature/humidity chart to dual-axis (`both`) when both sensors exist, and aligned `tests/rev5/` + stubs with top-level HA imports.
+- **Video Archive Candidate Discovery & HomeConnect TLS-PSK Fallback (`e7cf6f3`)**: Fixed `is_xiaomi_archive_candidate()` to inspect `SpecService.name` and `SpecService.urn.raw` (including `p2p-stream`) instead of the nonexistent `.type` attribute, allowed Xiaomi cloud-backed `blt.` DIDs (e.g., BLE+Wi-Fi video smart locks like `loock.lock.fcl201`) when backed by `cloud_http`/`cloud_mqtt`, added Debug logging to `VideoClipArchive.async_sync()`, and fell back to `aiohttp` on HomeConnect TLS-PSK handshake EOF under Python 3.13 / OpenSSL 3 while keeping fast-fail on PSK auth errors.
+
+## [0.6.12] - 2026-12-19
+
+### Fixed
+
+- **VRF Pilot Polling, Scheduler & Cancellation (`55cc766`, `a0ef851`)**: Added per-property backoff (`-4004` `300s..3600s`, exponential for other errors), generation-tracked `forget(did)` cancellation, and per-key monotonic write-confirm merge in `VrfPilotTracker`; independent monotonic deadlines (`full_due`/`occ_due`/`vrf_due`) and `poll_only_if_no_local` filtering in `runtime.py`; isolated per-device VRF read child tasks with 15 s timeout preserving outer unload cancellation; and `ReadScheduler.forget()` queue purging + generation checks in `core/supervisor.py`.
+- **Cloud MQTT SUBACK Restore & Unwatch Cleanup (`55cc766`)**: Populated `MqttClient.last_restore_results` across reconnects/failed restores, tracked `_confirmed_topics`, `_refused_retry_at` (`60s`), and bounded `_unwatched_dids` (`4096`) in `CloudMqttTransport`, released partial-watch topics cleanly on `unwatch`/`set_excluded`, invalidated `PropDiffCache` / native prop diff state, and blocked in-flight messages for unwatched DIDs without breaking parent→child forwarding.
+- **Client-Filled Write ACK Origin & Race/Persistence Hardening (`55cc766`, `a0ef851`)**: Tagged client-filled write ACKs with `CLIENT_FILLED_ORIGIN` across `router.py`, `miio_lan/transport.py`, and `cloud/api.py` so `Hub.set_props` preserves concurrent mid-write pushes (`cur.ts >= t0`); added `expected_version` / `_STALE_SNAPSHOT` guards in `core/cloud.py`; raised ESPHome Mesh metadata cap to 4 MiB with fail-closed corrupt/oversize write protection (`state.py`) and cleared `_heard_dids`/`_heard_prop_dids` on `stop()`; waited for all dispatched light-group branches before clearing `_group_cmd_inflight` (`core/light_groups.py`); verified post-save signature retry in `core/mesh_self_heal.py`; preserved `_account_data_changed` across failed saves in `ecosystems/sgcc_hub.py`; staged `IrCodeStore` mutations with `copy.deepcopy` until `async_save` succeeds (`remote.py`); and scoped video archive `_seen`/`_deleted_fids` by `(sanitize_did(did), fid)` with on-disk presence checks, pending follow-up syncs, and pruned `_last_clip_by_did` refresh (`video/archive.py`).
+- **3-Tuple Device Registry & Test Hygiene**: Added `xm_qr_start` 3-tuple `identifiers`/`connections` regression test (`tests/video/test_video_audit_regressions.py`), wrapped the 6 remaining CLI-only unpack sites in `unihome/cli/migrate_match.py` and `unihome/cli/migrate_model.py` with `str_pairs` (with regression test), and warmed up the lazy `SmartCoreIoHub` Tokio runtime once before `cancel_sweep` in `tests/events1/test_cloud_lifecycle.py` to avoid one-time cold-start FD baseline deltas.
+- **Temperature/Humidity Chart Polish & Lock Hero Guard (`device-view.js`)**: Added `.ht-svg [hidden]{display:none !important}` and cleared `dot1`/`dot2` visibility when scrub series values are `null` (fixing the stray top-left `(0, 0)` blue dot and persistent crosshair on `pointerleave`), rendered a single centered X-axis tick with a dashed guide line and single-point caption when only one history sample exists, and excluded `isLockDev` devices without a bound camera from rendering a thermometer hero/chart card when unused MiBeacon temperature/humidity entities are present. Also updated `tests/xb/test_filters.py` `AsyncMock` SUBACK stubs to `return_value=None`.
+
+## [0.6.11] - 2026-12-19
+
+### Added & Changed
+
+- **SmartCoreIoHub Native Transport Offload (Part I.2)**: Routed `cloud_mqtt`, `central_mips` (plain and leaf-pinned mTLS, keeping CA-chain verification on OpenSSL), `zhonghong` UDP/TCP (with Rust-side idle poll deduplication), and `homeconnect` LAN WebSocket (plain and TLS-PSK with ECDHE-PSK and bounded aiohttp fallback) through the lazy Rust `SmartCoreIoHub` (`smarthome-core@d706d0b7654e`), with zero new external crates and per-transport escape hatches via `UNIHOME_DISABLE_IO_HUB_TRANSPORTS`.
+- **SmartCoreIoHub BLE/RTT/Stagger & Bridge-Only Filtering**: Wired Rust-hosted ESPHome/HCI-tap BLE fan-in, RTT/stagger optimizations, optional `bridge_only` entity filtering (`Switchboard`), and System Optimizer live transport counters (`mqtt_conns`, `tcp_conns`, `udp_conns`, `ws_conns`) into the panel (`frontend/migration-view.js`, `frontend/root-view.js`).
+
+### Fixed
+
+- **Cloud-Only `blt.*` Sensor Periodic Polling (#120)**: Extended `_sleepy_wifi_cloud_pollable()` so `blt.*` devices whose sole source is `cloud_http` (`srcs == {"cloud_http"}`), with a loaded spec, no mains actuator service (`_MAINS_ACTUATOR_SERVICES` such as `yeelink.light.nl1`), no `unreadable` hint, and at least one readable property outside `device-information`, participate in the 600s batched sleepy cloud poll in both startup `_initial_refresh` and periodic `async_poll_once`, while keeping local-source `blt.*` devices and active verified `cloud_mqtt` push devices skipped.
+- **SmartCoreIoHub MQTT & Event-Loop Hardening**: Added disjoint Rust/Python QoS 2 packet-ID ownership tracking to prevent `DUP=1` retransmission split-brain, preserved `CONNACK` frames coalesced with trailing oversized packets and same-batch early closes, forwarded pre-`CONNACK` non-`CONNACK` packets directly, flushed queued `DISCONNECT` frames on graceful cancel, aligned `central_mips` prop-diff topic prefixes (`appMsg/notify/iot/`), preserved terminal `TapClosed`/`Disconnected` BLE event ordering, normalized bracketed IPv6 hosts across TCP/UDP/WS/MQTT, mapped native `send_mqtt` `RuntimeError` disconnects cleanly to `ConnectionResetError`, and tightened `pinned_mtls` fallback to TLS incompatibilities (with TLS 1.3 pre-`CONNACK` `InvalidData` tagging).
+- **Codex Stability & UI Audit Fixes**: Fixed removed-device command purge, Hub control timeout state revert and mismatch confirmation loop, monotonic state timestamps, bounded command queue backpressure, rerouted stagger transport updates, atomic video cleanup / lazy clip listing, and light-group UI navigation.
+- **Sleepy `blt.*` Fallback & `esphome_mesh` Push-Only Reconciliation**: Added `is_push_only_read` / `has_push` / `has_verified_push` tracking on `xiaomihub` transports with `_sleepy_blt_effective_srcs` filtering in `runtime.py`, and added passive/conflicted `is_push_only_read` plus 300s per-key expiry reconciliation (`_heard_prop_key_ts`) on `EspHomeMeshTransport` so Linptech occupancy (`(2, 1)`) is not silenced by unrelated `3:24`/`2:4` broadcasts.
+- **3-Tuple Device Identifier Unpack (`iter_pairs`)**: Updated 9 device registry `identifiers`/`connections` iteration sites (including camera/P2P scan) to safely handle 3-tuples such as HA's HomeKit bridge entry.
+- **Event Enum Labels (`loock.lock.t1pro` & MIoT Events)**: Enriched `event_attributes` with `list_description` enum labels from the device spec (`arg_1_label` / `operation_method` / `method`).
+- **Pilot `090615.aircondition.ktp` VRF Per-Property Local Polling & Write Confirm**: Added `custom_components/unihome/core/vrf_poll.py` and `runtime.py` pilot support for `proxy.*` `090615.aircondition.ktp` subdevices (11s core group keeping `(2, 1)` power and `(2, 2)` mode together, slow-group retention for remaining readable properties including `(2, 3)` fault and `(4, 2)` roomtemp with same-cycle merge, per-parent stagger and single-inflight ordering, exponential backoff, direct local reads without `cloud_http` fallback, changed-only HA notifications, and 3s/8s read-only post-write confirmation with cleanup on match/new write/unload), plus bounded `has_pushed_key` tracking in `MiioLanTransport`.
+- **Cloud MQTT `state/#` Skip for `proxy.` / `blt.`**: Omitted `device/{did}/state/#` subscriptions for `proxy.` and `blt.` DIDs, tracked `>= 0x80` SUBACK refusals in bounded memory without marking partially refused devices watched, and exposed read-only `cloud_mqtt` / `vrf_pilot_poll` counters in diagnostics.
+- **OmniBridge Fast-Path & Video Archive Summary Fixes**: Validated `Hub.set_props` results with `PropKey` + `is_write_ok` in `_try_hub_fast_path`, fixed `_readback_prop_bg` to call `Hub.get_props([PropKey(...)])` with `DEBUG` logging, hardened `_resolve_ent_desc` against same-length in-place replacement/rename/reload/removal, and pushed `did_filter` down into `_scan_clips_sync` inside `_storage_probe_sync`.
+- **CI Stability**: Added `UNIHOME_DISABLE_IO_HUB=1` in `test_homeconnect_lan.py`, broadened transient disconnect handling in `test_mqtt_fuzz.py`, and set `timeout-minutes: 30` in `tests.yml` and `release.yml`.
+
+## [0.6.10] - 2026-12-18
+
+### Added
+
+- **Optional Xiaomi Cloud Event Clip Local Archive & Media Source**: Added opt-in local archiving (`enabled: false` by default) for Xiaomi SmartCamera / doorbell / cateye cloud event clips (`custom_components/unihome/video/archive.py`, `video/xiaomi.py`, `video/manager.py`, `video/go2rtc.py`, `const.py`, `runtime.py`). Fetches `/common/app/get/eventlist` and `/common/app/m3u8`, decrypts AES-128-CBC HLS segments (ephemeral key + PKCS7 unpad), remuxes losslessly via `ffmpeg -c copy -movflags +faststart`, and stores `<did>/<YYYYMMDD_HHMMSS>_<fileId>.mp4` with optional paired `.jpg` thumbnails and `.json` metadata. Exposes authenticated HTTP `Range` playback (`/api/unihome/video/clip/...` via signed URLs, without exposing cloud tokens), a lazy-loaded HA `2026.9+` `media_source` (`custom_components/unihome/media_source.py`), `last_clip_time` / `last_clip_type` / `last_clip_media_source_id` camera attributes (`camera.py`), and the `unihome_video_clip_saved` event. Includes customizable `storage_dir` (blank defaults to HA `media/unihome_clips`; rejects system, home, config root, `.storage`, and symlink paths), explicit `selection_mode` (`all` / `selected`), per-device retention `device_overrides` (`max_mb`, `max_days`, `max_files`) with multi-pass oldest-first pruning, startup `last_clip_*` hydration and `EntityManager` entity lookup, WS actions (`archive_save`, `archive_device_save`, `archive_sync`, `archive_list`, `archive_delete` with `filter_did`), a 2-tab archive management drawer + per-camera archive cards (`frontend/ecosystems-view.js`), and inline per-camera/cateye/doorbell event clip cards + conditional `Local Archive` controls (`frontend/device-view.js`, `view-utils.js`), with unit and UI contract tests (`tests/video/test_video_archive.py`, `tests/panel/test_panel.py`).
+
+### Fixed
+
+- **Debug Logging Visibility**: Declared `"loggers": ["unihome"]` in `manifest.json` so Home Assistant's UI "Enable debug logging" enables `DEBUG` on the bundled `unihome` core package alongside `custom_components.unihome`, preserved already-verbose debug loggers across setup reloads (`preserve_more_verbose=True`), and added guarded `DEBUG` traces for `hub` (`_on_prop` / `get_props` / `set_props`), `cloud_mqtt`, `esphome_mesh`, and `runtime` property updates.
+- **ESPHome Mesh Occupancy Sync & Proxy Conflict Failover**: Added per-key `has_pushed_key(did, siid, piid)` tracking and `has_unconflicted_proxy` detection on `EspHomeMeshTransport` / `EspHomeProxyPool` so unpushed occupancy properties (e.g. `linp.sensor_occupy.*`) are not masked by unrelated illuminance pushes or polled replies, sleepy cache entries older than `60s` expire, and all-conflicted ESPHome proxies fail over to `cloud_http` instead of hanging or freezing stale state. *(Note: standalone `esphome-xiaomi-mesh` and UniHome's built-in `ESPHome Mesh` must not share the same ESP32 BLE proxy simultaneously due to ESPHome's single BLE advertisement subscriber slot.)*
+- **Cloud & Haier RTT Latency Spike Dampening**: Added `clamp_rtt_spike` (`unihome/net/engine.py`) and filtered `path_statistics` calls, non-zero responses, `DeviceOffline` errors, and `DEVICE_OFFLINE_CODES` rows out of cloud EWMA RTT updates while clamping isolated spikes (`unihome/transports/cloud/api.py`, `http_transport.py`). Guarded `HaierUssSession.probe_heartbeat` against recording RTT after failed `4D01` probes or idle Wi-Fi PSM wakeup heartbeats and clamped spikes in `HaierLanTransport._on_session_rtt` (`unihome/platforms/haier/uss.py`, `transport.py`), preventing artificial link-health latency inflation.
+- **KPI Tile Overflow & Camera Archive Discoverability**: Prevented text overflow on `.tile` KPI cards (`custom_components/unihome/frontend/unihome-panel.js`, `migration-view.js`) by adding flex-shrink bounds (`flex: 1 1 0; min-inline-size: 0`), container-query fluid `clamp(...cqi...)` typography, `white-space: normal; overflow-wrap: break-word` (overriding `.num`'s `nowrap`), symmetric `4 → 2 → 1` `@container` breakpoints (`760px` / `390px`) via `.mig-page .opt-kpis`, and dedicated non-`.num` `.opt-n-sm` sizing for the allocator card (`malloc / darwin`, `pymalloc / jemalloc`). Added one-click camera/archive shortcuts (`openCameraArchive` in `view-utils.js`) from `Settings → General & Panel`, `Settings → AI & Advanced → Common Management Shortcuts` (`root-view.js`), and camera/cateye/doorbell device modals (`device-view.js`), highlighted the active `Local Archive` toggle (`ecosystems-view.js`), and added regression coverage (`tests/panel/test_panel.py`).
+
+## [0.6.9] - 2026-12-18
+
+### Changed
+
+- **Bundled MIoT Catalog Sync (`miot-catalog@996ec56`)**: Updated `unihome/core/customizes/data/miot_models.json.gz` from `15,185` to `15,309` released models (`+124` added, `34` updated) and added missing entries (`lumi.curtain.v1` ZH/EN, `yeelink.light.ceiling22` EN) to `product_names.json.gz` (`1,009` ZH / `538` EN).
+
+### Fixed
+
+- **SIG Mesh `0..100` Percentage-Scale Lightness Compatibility**: Added `0..100` `0x824C`/`0x824D`/`0x824E`/`0x825F`/`0x8260` encoding and decoding for the 4 confirmed `wy0*` OEM models (`lemesh.light.wy0c09`, `lemesh.light.wy0c15`, `lemesh.light.wy0d02`, `trzn.light.wy0a01`) across `unihome/ble/mesh.py`, `unihome/ble/adapter.py`, and `unihome/transports/esphome_mesh/transport.py` (preventing brightness from clamping to `1%` after ~6 s on 16-bit writes), while keeping `light_hsl` (`0x8277`/`0x8278`) and `uint16` `1..65535` bulbs unchanged and using safe `getattr(dev, "model", "")` lookups for duck-typed specs.
+
+## [0.6.8] - 2026-12-18
+
+### Changed
+
+- **Zero-Alloc Rust HCI Tap & Stack `AdFlags` (`smarthome-core@e8d8b65a`)**: Added `RawHciAdv` and `HciTapDecoder::for_each_adv_report` in `mesh-core` to walk `UH` frames and `0x02`/`0x0D` advertising reports in place without per-frame `Vec<u8>` clones; switched `AdFlags.mesh_hashes` in `smartcore-omni` `io_hub` to inline stack `[u64; 4]` storage; coalesced periodic Secure Network Beacons (`0x2B` type `0x01`) while keeping unprovisioned beacons (`0x00`) immediate; expanded the HCI tap read buffer from 4 KiB to 16 KiB.
+- **Router BLE Stream Batching & Deduplication**: Updated `_ROUTER_STREAM_LUA` (strict Lua 5.1) with monotonic `clock_gettime`/`gettimeofday` fallback, 80 ms / 1,360-byte write coalescing via `table.concat` (urgent Mesh/PB-ADV/unprovisioned frames still flush immediately), and bounded RSSI-excluding deduplication (`1200 ms` regular, `1000 ms` urgent), cutting live router `:18890` RX traffic by ~65%.
+- **On-Demand Router WAN UPnP SOAP Polling**: Skipped the 3 `WANCommonInterfaceConfig` SOAP calls (`GetCommonLinkProperties`, `GetTotalBytesReceived`, `GetTotalBytesSent`) in `RouterWanCoordinator` when both byte-counter sensors exist and are disabled (re-enabling automatically resumes them), and honored `options.router_wan.location` alongside `location_url`.
+- **Docs & Optimizer Guidance**: Reordered `README.md` with the English section first for international users, and updated `system_optimizer.py` `voice_pipeline_slim` guidance to reflect HA `2026.12+` `helpers/service.py` `_base_components()` eager loading (and note that `camera/img_util.py` pulls `numpy` via `turbojpeg`).
+
+### Fixed
+
+- **Router `lan_direct` Daemon PID Tracking & Orphan Cleanup**: Fixed a BusyBox `ash` subshell bug in `_build_ensure_direct_sh` where `echo $$ > "$DPIDF"` recorded the parent shell PID instead of the background `lua --tcp` daemon PID (causing `bind: Address in use` and silent fallback to `ssh_tunnel` on restart/upgrade). Now records `$!` from the parent shell and sweeps orphaned `--tcp` listeners verified via `/proc/<pid>/cmdline` during both startup and `_ROUTER_RESTORE_SH`.
+
+## [0.6.7] - 2026-12-18
+
+### Added
+
+- **HomeKit Opt-In Per-Room Sub-Bridges**: Added toggleable per-room HAP sub-bridge mode (`set_room_bridges`, `sync_room_bridges`, `remove_bridge`) and UI controls in `smartcore-view.js` (default OFF so existing single-bridge setups stay intact, with non-destructive primary pause and lossless switch-back).
+- **Router BLE `lan_direct` TCP Stream Mode**: Added optional token-authenticated TCP stream transport (`mode="lan_direct"`, default `lan_port=18890`) to `unihome/ble/router_ssh_proxy.py` and WS schemas with automatic fallback to `ssh_tunnel` when unavailable, eliminating persistent host `ssh` child processes.
+
+### Fixed
+
+- **HomeKit Takeover AID/IID Preservation & Live Config Sync (`smarthome-core@bbeae9db`)**:
+  - Resolved HA `<platform>.<domain>.<unique_id>` (plus `expose_as_light` `unihome.switch.<uid>` aliases) to `entity_id -> aid` during `async_takeover` (`custom_components/unihome/bridges/hap_storage.py`), pinned `AccessoryInformation (3E)` to `iid=1` when unassigned without clobbering imported `3E_` allocations, and applied `entity_config` (`type: outlet` / custom `name`) in `smartcore-hap`.
+  - Synced HomeKit Curator `async_apply_homekit` / `async_rollback_homekit` updates directly into live `SmartCoreHapManager` (`filter` & `entity_config`), stopped `async_create_bridge` from overwriting an active primary bridge, and loaded newer `.storage/unihome.smartcore_hap_state.*.json` before stale `import_state` on restarts.
+- **Voice Platform Optimization Guidance**: Updated `system_optimizer.py` `voice_pipeline_slim` guidance to note HA `2026.12+` `bootstrap.py` `DEFAULT_INTEGRATIONS` exclusion.
+
+## [0.6.6] - 2026-12-18
+
+### Fixed
+
+- **Router SSH BLE Proxy Dropbear Compatibility (`855bb2c`)**: Upload the router stream Lua script via `sh -s` stdin on `STREAM_NOT_READY` and push initial tracked MACs over live stdin (`M <csv>\n`), shrinking the SSH `exec` command line from `8,054` to `659` bytes under Dropbear `v2017.75`'s `9000`-byte `MAX_CMD_LEN`; increased the Lua `in_buf` cap to `262144` and added a separator in `ecosystems-view.js`.
+- **Single Shared `smartcore-omni-rt` Tokio Thread**: Eagerly bind `SmartCoreOmniManager.switchboard` before `rt.start()` / `stack.start()` when HAP, Matter, or Gemini is enabled so `SmartCoreIoHub` shares its Tokio runtime instead of spawning a duplicate `smartcore-omni-rt` thread (`custom_components/unihome/__init__.py`).
+- **`bridge_only` Original `entity_id` & Metadata Preservation**: Resolve existing `entity_registry` `entity_id` (plus `name`, `area_id`, `aliases`, `labels`, and disabled/hidden/category filtering) for `bridge_only` devices before falling back to `unihome_bo_*`, preserving HomeKit/Matter `include_entities` allowlists and `aid` stability (`custom_components/unihome/bridges/omni_bridge.py`).
+
+## [0.6.5] - 2026-12-17
+
+### Added
+
+- **SmartCore Tokio `io-hub`, `bridge_only` Mode & UI Rework**: Added Rust/Python Tokio `io-hub` (`rust/unihome_core/src/io_hub.rs`, `unihome/net/io_hub.py`), `bridge_only` entity offload mode, universal auto-takeover, reorganized settings tabs, and the device dialog race fix (`4b5d93a`).
+- **Xiaomi Body Composition Scale S400 (`11.1022`, `#116`)**: Added `unihome/core/scale_s400.py` decoder and wired it into `unihome/core/entities.py` and `unihome/core/hub.py`.
+- **Real HA Import Smoke & Packaging Manifest**: Added `tests/ha/test_real_ha_import_smoke.py` (verifying full-module imports and 0 `@final` overrides against Home Assistant `2026.12`), `MANIFEST.in`, and regression tests covering all three audit rounds.
+
+### Fixed & Improved
+
+- **Rust Kernel (`smarthome-core@a3050f35b5e3`)**: Bumped `smarthome-core` dependencies to `a3050f35b5e39bc8053a0b194f1159c482675e47` (Round 3 & Round 4 fixes across `mesh-core`, `mesh-proto`, `media-core`, `protocols-core`, `smartcore-gemini`, `smartcore-omni`, `smartcore-hap`, and `smartcore-matter`) and wired case-insensitive Gemini filtering, BLE discovery-ad policy (`set_allow_discovery_ads`), and `HapBridgeServer` `0o600` state persistence / mDNS `sf` dirty re-advertisement in `rust/unihome_core` and HA bridges.
+- **Four-Round Audit Remediation (Round 1–3: 402 Findings; Round 4: 32 Findings) & `jsonwire` `orjson` Fix**:
+  - Resolved security, stability, concurrency, protocol, CI/Docker, frontend XSS/scheme hardening (`customizes-view.js`, `energy-view.js`, `ws/common.py`, `ws/ecosystems.py`), bounded backoff retry in `core/light_groups.py`, OAuth `reauth_oauth` step split (`core/reauth.py`, all 13 locales), S400 `options['precision']` (`scale_s400.py` / `entities.py`), Haier primary `:on:` switch & `BOOLEAN` model mapping (`haier/profiles.py`), `siid == 0` snapshot replay guard, `varint` 64-bit overflow check, and `jsonwire` stdlib fallback when `allow_nan` is enabled under `orjson`.
+  - Round 1 (`230/231` fixed; only `R1[212]` frontend large-file split remains deferred), Round 2 (`63/63` fixed), Round 3 (`103` fixed, `5` already fixed), and Round 4 (`30` code/UI/Rust/test items + `2` release metadata/deploy steps).
+- **Sleepy Wi-Fi Cat-Eye Lock Polling (`#117`)**: Adjusted `cloud_http` polling for sleepy Wi-Fi devices such as `loock.cateye.v01` to `600` seconds in `custom_components/unihome/runtime.py`.
+- **Haier Dishwasher Toggle & Translations**: Updated frontend primary toggle selection (`unihome-panel.js`, `device-view.js`) and `unihome/platforms/haier/profiles.py` to prefer the controllable power `switch` over a read-only status `sensor`; updated `strings.json` and translations (including `reauth_confirm.data.code_or_url`).
+- **Home Assistant `2026.12` Compatibility**: Aligned `EntityRegistry` `aliases` to `list`, sync `@callback` `ConfigFlow.async_remove()`, `ConversationInput` required fields, `CameraWebRTCProvider` inheritance, and `hass is None` guards in `custom_components/unihome/sensor.py` (`UniHomeSensor` / `UniHomeLinkStat`).
+
+## [0.6.4] - 2026-12-17
+
+### Fixed
+
+- **HA `2026.9–2026.10` Climate & Water Heater Compatibility**:
+  - Restored `set_temperature_unit` and `alias_legacy_temperature_props` in [custom_components/unihome/_platform_helpers.py](custom_components/unihome/_platform_helpers.py) and wired them back into [entity.py](custom_components/unihome/entity.py), [climate.py](custom_components/unihome/climate.py), [water_heater.py](custom_components/unihome/water_heater.py), and [bridges/esphome.py](custom_components/unihome/bridges/esphome.py). Because `native_*` temperature APIs on `ClimateEntity` and `WaterHeaterEntity` were introduced in Home Assistant `2026.11`, removing these helpers in `v0.6.2` caused climate and water heater entities to fail registration on HA `2026.9–2026.10` (while staying strictly on `native_*` with zero deprecation warnings on HA `2026.11+`).
+  - Restored dual-version (`<2026.11` and `2026.11+`) regression coverage in [tests/rev5/test_r41_hassbian_140_esphome_fixes.py](tests/rev5/test_r41_hassbian_140_esphome_fixes.py).
+- **Always Build Offline Universal `unihome.zip` in Release Workflow**:
+  - Removed the unconfigured `publish-pypi` job and `--slim-universal` / `PYPI_PUBLISHED` branching from [.github/workflows/release.yml](.github/workflows/release.yml) so `unihome.zip` always bundles all 6 `_native/*.abi3.so` binaries without referencing an unpublished `unihome-core` PyPI wheel (per-arch offline zips and wheel assets remain attached).
+
+## [0.6.3] - 2026-12-17
+
+### Fixed
+
+- **SIG Mesh `1..65535` Lightness Scaling (`yeelink.light.mbulb3`)**:
+  - Added unified `sig_lightness_scale` / `sig_lightness_to_miot` / `miot_to_sig_lightness` helpers in [unihome/ble/mesh.py](unihome/ble/mesh.py) and propagated `prop_ranges` through [unihome/stack.py](unihome/stack.py), [unihome/ble/adapter.py](unihome/ble/adapter.py), [unihome/transports/esphome_mesh/state.py](unihome/transports/esphome_mesh/state.py), and [unihome/transports/esphome_mesh/transport.py](unihome/transports/esphome_mesh/transport.py).
+  - Prevented SIG `0x824E`/`0x8260`/`0x8278` lightness RX/TX paths from forcing `0..100` percentage scaling or downgrading learned `(2, 2)` rules to `uint8` on `1..65535` `uint16` bulbs, fixing brightness dropping to `1%` and low-brightness writes (`1..100`) being mis-scaled, while self-healing previously persisted `uint8` `824E` rules on spec sync.
+- **Restored Useful Sensor `device_class` & `state_class`**:
+  - Restored `device_class="battery"` + `state_class="measurement"` for `ble-battery-level`, `state_class="measurement"` for water purifier TDS (`tds-in`, `tds-out`, `tds`) and `filter-life-level`, and `temperature` / `volume_storage` + `state_class="measurement"` for Haier heat-pump water heater sensors (`ambient-temp`, `tank-temp`, `coil-temp`, `odd-hot-water`), while continuing to exclude internal chip/MCU temperatures and fault/status/duration sensors from long-term statistics.
+
+## [0.6.2] - 2026-12-16
+
+### Added
+
+- **Universal HAOS / Container / Native System Optimizer**:
+  - Added lazy-loaded [ecosystems/system_optimizer.py](custom_components/unihome/ecosystems/system_optimizer.py), [ws/optimizer.py](custom_components/unihome/ws/optimizer.py), `unihome.optimize_memory` service, and a System Diagnostics & HAOS Slimming console tab inside the Migration view.
+  - Auto-detects runtime environment & OS memory allocator (`libjemalloc.so.2` `mallctl arena.4096.purge/decay` on HAOS Alpine, `malloc_trim(0)` on glibc, `malloc_zone_pressure_relief` on macOS) and runs periodic trims via zero-coroutine `asyncio.TimerHandle`.
+  - Audits redundant/idle/protected integrations (preserving anything referenced in YAML, Lovelace `/hacsfiles/`, or Assist pipelines), detects ignored `esphome` mDNS `aioesphomeapi` drag, and safely purges orphaned `deleted_entities` / `deleted_devices` registry entries.
+- **SGCC / CSG Yesterday Electricity Cost (`#111`)**: Added `last_day_cost` sensor (`sgcc_last_day_cost`) and energy view chip using CSG daily actual `charge` when present or calibrated ladder tariff estimates (`last_day_cost_estimated`).
+
+### Fixed & Improved
+
+- **Xiaomi Gateway Virtual-Service Entities (`#115`)**: Allowed `virtual-service` events and actions on gateway devices (`xiaomi.gateway.*` / `urn=gateway`, e.g., `xiaomi.gateway.hub1`) while keeping `generic_prop` and router noise filtered.
+- **Rust Convergence (`smarthome-core@0479a34`) & PyO3 Efficiency**:
+  - Wired 4-level `RouteLatencyTable`, raw-byte `PropDiffCache`, `TuyaStreamCodec`, SM4-ECB (`energy-core`), `MeshRuntimeCore` persistent MAC tracking, zero-JSON `OmniSwitchboard` with non-blocking Unix `wakeup_fd`, and full-roster `sync_from_switchboard` across SmartCore HAP & Matter bridges.
+  - Kept Matter CASE session resumption tickets purely in memory and offloaded `FabricTable::save` via `spawn_blocking` to eliminate flash wear.
+- **Memory, Flash Wear & Stability**:
+  - Full `__slots__`, shared `_EMPTY_REFS` / `_unrecorded_attributes` union, numeric `MEASUREMENT` coalescing, skipped in-memory retention of disabled `EntityDesc`s, lazy-loaded WebSocket commands, `_io.py` & `.storage` dirty-write guards, and disabled vendor aux auto-promotion.
+  - Fixed `CloudHttpTransport` / `OAuthClient.close_session()` shielded teardown (preventing `aiohttp 3.14` resolver FD leaks on mid-stop cancellation), `ZhongHongClient` concurrent `cancel_tasks`, `SharedProxyAdapter` GATT notify wiring & reconnect generation guards, `_HubStateView` tuple-key compatibility, `StillImageCache` dynamic budget, `EspHomeHaBridge.build_device_info` metadata invalidation, and frontend Logs/QR/WebRTC/Energy lifecycle bugs.
+
+## [0.6.1] - 2026-12-16
+
+### Added
+
+- **P0/P1 Rust Convergence (`smarthome-core@af1695470b53`)**:
+  - **macOS Native BLE Scanner (`mesh-core/macos-ble`)**: Moved BLE CoreBluetooth frame correlation and parsing into Rust (`NativeMacosBleSource`), removing the runtime dependency on HA `bluetooth` / `habluetooth` / `bleak` / PyObjC.
+  - **Pure-Rust ESPHome API Client (`protocols-core/esphome-api`)**: Added `EspHomeNativeClient` over `EsphomeStreamCodec`, removing runtime imports of `aioesphomeapi`, `bleak_esphome`, and `google.protobuf`.
+  - **Bosch Home Connect Dishwasher Parity**: Added `IntensivZone`, `ExtraDry`, `HygienePlus`, `StartInRelative`, `program-finish-time`, active program, and remote-control/connectivity sensors alongside dynamic `start_program` options.
+  - **Native `switch` Display as `light` & `switch_as_x` Migrator**: Added per-switch `expose_as_light` rendering on `UniHomeLight` and `unihome/migrate_switch_as_x` in-place migration preserving entity IDs and light groups.
+  - **MiWiFi / UPnP IGD WAN Monitor (`protocols-core/upnp-igd`)**: Added `RouterWanCoordinator` (`router_wan`) and `unihome/router_wan_adopt` entity adoption to replace HA `upnp` / `ssdp` for router WAN status and external IP.
+  - **Media-Core Video Convergence (`media-core`)**: Moved RTSP request/response auth, Aqara G2H patch verification, WebRTC ICE/SDP filtering, and camera X25519 key agreement into Rust.
+
+### Fixed & Improved
+
+- **`090615.aircondition.*` HVAC Mode Switch `AttributeError` (`UniHomeEntity.info`, Hassbian `#345`)**: Exposed zero-slot `@property def info` on `UniHomeEntity` so `UniHomeClimate._needs_mode_commit_temp` resolves model metadata cleanly.
+- **Linptech `linp.sensor_occupy` Local Push Freeze & `-93` Duration Collision (Hassbian `#345`)**: Added cross-transport `PropDiffCache` invalidation across gateway MQTT, BLE Mesh, and cloud HTTP, bypassed push dedup for presence entities, and relocated BLE virtual property `siid=90` IDs from `10..14` to `20..24` so gateway RSSI no longer collides with `no-one-duration`.
+- **ESPHome BLE Mesh RTT Accuracy**: Stopped recording asynchronous unconfirmed `set_props` / `call_action` `ack_timeout_s` waits (`3005 ms`) into `health.rtt_ms_ewma`, added `best_proxy_rtt_ms()` on `EspHomeProxyPool` delegating live proxy TCP ping RTT from `SharedProxyAdapter`, and used it as fallback in `health_rows`.
+- **Cloud HTTP Concurrent Batch Polling & Per-Request RTT**: Parallelized multi-chunk `CloudApi.prop_get()` batches (concurrency 4), moved `CloudHttpTransport._timed()` measurement inside the semaphore lock, and reported per-HTTP-request RTT from `CloudApi._call_with_refresh` instead of multi-chunk wall-clock totals.
+- **Router WAN Platform Setup Arguments**: Fixed `RouterWanSensor` and `RouterWanBinarySensor` instantiation arguments in `sensor.py` and `binary_sensor.py` when `router_wan.enabled` is `True`.
+- **Home Connect `DoorState` Polarity**: Corrected `DOOR_OPEN` state mapping for Home Connect dishwashers.
+
+## [0.6.0] - 2026-12-16
+
+### Added
+
+- **SmartCore Omni-Gateway (`smartcore-omni`, `smartcore-hap`, `smartcore-matter`, `smartcore-gemini` via `elvin-li/smarthome-core@8a2c5ad`)**:
+  - **Native Rust HomeKit Bridge (`smartcore-hap`)**: Pure-Rust HAP R2 accessory server (`SRP-6a`, `Ed25519`, `X25519`, ChaCha20-Poly1305 AEAD, TLV8, `EVENT/1.0` 20ms batching) with deterministic `aid`/`iid` persistence and one-click zero-re-pairing takeover/rollback from Home Assistant `homekit` or Homebridge `persist/` storage using dynamic `hass.config.path(".storage", ...)` resolution.
+  - **Native Rust Matter 1.3 Dynamic Bridge (`smartcore-matter`)**: Pure-Rust Matter Aggregator (`0x000E`) + Bridged Node (`0x0013`) engine on dual-stack UDP `:5540` with SPAKE2+ `PASE` / Sigma `CASE` / AES-128-CCM / Multi-Admin (up to 5 Fabrics) / QR SVG + 11-digit manual code / `MT:` Base38 setup payload, Matter 1.3 `_matterc._udp.local.` subtypes (`_L<disc>._sub`, `_S<short>._sub`, `_CM._sub`, `DT=14`, `PH=33`), and built-in **`home-assistant-matter-hub` (HAMH) storage scanner & migrator** + UDP `:5540` conflict guard.
+  - **Native Rust Gemini Home Semantic Hub (`smartcore-gemini`)**: Zero-GIL compact home state graph (`88.34%` context compression in benchmark), `< 1ms` local deterministic fast-intent bypass (`216.6 µs` avg), native `rustls` Gemini tool-calling client, and `SmartCore Gemini Home` Home Assistant `conversation` entity across all 13 locales.
+  - **Unified `OmniSwitchboard` & Modular Cargo Feature Pruning**: Cross-ecosystem loop suppression (`origin_source_tag`), `SO_REUSEPORT` mDNS coexistence, per-module Cargo feature gating in `rust/unihome_core` (shrinking `darwin_arm64.abi3.so` by `9%` to `3.89 MiB`), and SmartCore Console management tab (`smartcore-view.js`).
+- **Zero-Tokio `smarthome-core` Wave 4 Accelerators**:
+  - `parse_ble_ad_ltv`, `parse_hci_le_adv_reports`, and `HciTapDecoder` (`mesh-core/hci-tap`) wired into `unihome/ble/ad.py` and `unihome/ble/router_ssh_proxy.py`.
+  - `MeshPduCodec` (`mesh-core/mesh-pdu`) with pre-expanded hardware AES ciphers wired into `MeshDecoder`, `encrypt_network_pdu`, `decrypt_network_pdu`, `encrypt_access`, and `decrypt_access`.
+  - `link_encode_frame` and `LinkFrameDecoder` (`protocols-core/wire-link`) wired into `unihome/transports/xiaomihub/link/codec.py`.
+  - Single-buffer `MqttStreamDecoder::feed_bytes_with_opts` (zero `raw_remaining` copy on PUBLISH) and `PropDiffCache.check_and_update_py` FNV-1a 64-bit scalar hash wired across `central_mips`, `gateway_root`, and `cloud_mqtt`.
+  - Indexed `xg3_devices.json.gz` and `miot_customizes` into UHCB compile-time `.rodata` with bounded LRU lookups and zero-clone `_LayeredCustomizes`.
+
+### Fixed & Improved
+
+- **`090615.aircondition.*` VRF Sequential Mode Switch & Commit Flush (Hassbian `#342`)**: Write `on` and `mode` in separate single-property writes for `090615.aircondition.*` (or `mode_commit_temp` customizes) and perform a best-effort follow-up `target_temperature` commit write when switching modes cleanly without duplicating writes inside `async_set_temperature`.
+- **P0 Shutdown, Frontend & BLE Mesh Lifecycle**:
+  - Registered `EVENT_HOMEASSISTANT_STOP` runtime shutdown in `__init__.py` and serialized idempotent `UniHomeRuntime.async_stop()` cancelling background tasks immediately after `supervisor.stop()`.
+  - Cancelled in-flight cloud `inflight_inc` & `_bindkey` tasks on close/cancellation and bounded `Router.stop()` pending flush wait with guaranteed transport stops.
+  - Constructed `stack.ble` before `stack._build_all()` and added `set_adapter()` on `EspHomeMeshTransport` & `EspHomeProxyPool` cleanly unsubscribing prior adapter listeners.
+  - Fixed `unihome-panel.js` entity cache/diff/hass guards, `smartcore-view.js` SVG `<img src="data:image/svg+xml...">` rendering, ShadowRoot `<dialog>` handling, WAI-ARIA `tablist` navigation, `view-utils.js` `RTCPeerConnection` error handling, and `customizes-view.js` JSON object validation.
+- **P1 Event-Loop Hygiene, Trigger Gating & Protocol Throughput**:
+  - Offloaded peer CA checks, storage file I/O (`bridges/_common.py`), platform import materialization, and `integration_version()` off the event loop; eliminated sync `lexists`/`exists` checks in `esphome_mesh` flush & `go2rtc`; set `_loaded = True` on missing mesh sequence file; checked entry match in `panasonic_manager()` and cleaned manager buckets on unload.
+  - Gated `async_dispatcher_send` push signals on active device triggers (`_trigger_dids`), bounded `mesh_self_heal._last_beacon_ts` & `last_seen`, added `hub.forget_device()`, redacted SmartCore pairing QR/setup codes & local paths in `diagnostics.py`, and switched Tuya/TP-Link/Haier/Yeelight/Aqara/Hue codecs to `unihome.net.jsonwire`.
+
+## [0.5.2] - 2026-12-16
+
+### Added
+
+- **XiaoAI `unihome.xiaoai_speak` Service & MiNA `text_to_speech` Fallback (`#113`)**: Added `unihome.xiaoai_speak` service plus automatic MiNA `text_to_speech` priority/fallback for `xiaomi.wifispeaker.oh2p` / `oh2` across `notify` (`play-text`), `intelligent_speaker`, XiaoAI bridge, and voice assistant output without unmuting.
+- **Synchronous Zero-Tokio Rust Stream Kernels (`unihome_core` Stages 1–3)**: Added `EsphomeStreamCodec` (Noise `NNpsk0`/varint), `MqttStreamDecoder` (3.1.1/5.0), `mips_pack`/`mips_unpack`, `PropDiffCache` dirty-checked heartbeat filter, and `RouteLatencyTable` zero-GC quantile ring buffer.
+
+### Fixed & Improved
+
+- **Bath-Heater `climate` Classification & Light-Group Protection (`#113`)**: Classified bath-heater devices (`raile.bhf_light.sdjyby`, `bath-heater`, `bhf_light`) as `climate` across backend & UI and protected them from light-group member hiding.
+- **`smarthome-core@d78bd7a` Audit Hardening**: Added idempotent `BleMeshEngine.register_mibeacon_key`, incremental `BleAdapter` key sync/unregister, unified `CatalogEngine` entry+block memory budget & lock-free scan, and O(N) runtime routing.
+
+## [0.5.1] - 2026-12-15
+
+### Added
+
+- **Panasonic Multi-Region Integration (`unihome/platforms/panasonic/`)**: Added Mainland China SmartApp Cloud (`app.psmartcloud.com`) and Overseas local LAN control (ECHONET Lite UDP `3610` + TaiSEIA 101 TCP `57223`) with matching Ecosystems UI configuration.
+- **SGCC Native Android App 3.2.5 SMS Channel (`unihome/platforms/sgcc/app_client.py`)**: Added native `csc-service.sgcc.com.cn:28630` protocol with SM2/SM4 transport, 6-digit user SMS OTP login (`c1/f01` -> `c2/f02`), 15-day token lifecycle, full account/balance/monthly/daily TOU data, `unihome/sgcc_sms_send` & `unihome/sgcc_sms_login` WebSocket APIs, and Energy panel controls.
+- **Per-Architecture PyPI `abi3` Wheels & Slim Marketplace Bundle Mode**: Added `scripts/build_native_wheel.py` (`unihome-core`), `--slim-universal` / `--wheel-req` modes in `scripts/build_release_zip.py`, and PyPI OIDC Trusted Publishing with automatic universal fallback in `release.yml`.
+
+### Fixed & Improved
+
+- **SGCC Web Login Resilience**: Classified `RK1003` / `RK007` / `RK008` human-intervention states cleanly, extended token reuse window to 14 days, and added browser session cookie import.
+- **Modular `smarthome-core@c42dd0e` Feature-Gating & Midea V3 Fix**: Trimmed unused Rust dependencies (`Cargo.lock` `82 -> 69` crates, Darwin `.abi3.so` `-24%`, zero Tokio/mio/rand), and fixed Midea V3 `0x8370` handshake (`ptype == 0x1`) declared payload-length slicing in `protocols-core`.
+- **Test & Fuzz Hardening**: Updated Hypothesis `test_spec_fuzz.py` for contracted `KeyError` on missing value-list descriptions and updated `test_r32_v0138_no_blocking_product_names.py` to verify both `.rodata` zero-I/O lookup and executor-offloaded `gzip.open` fallback.
+
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- **All-in Rust Native Core (`unihome_core` `abi3-py312` + `elvin-li/smarthome-core@f04b78029ab3`)**: Unified Rust microkernel across BLE / MiBeacon / SIG Mesh (`BleMeshEngine` with O(1) dedup, RSSI EMA + 5 dB hysteresis, device pinning, single-pass AES-CCM/CMAC/ECB/KDF, zero-copy MiBeacon), multi-brand LAN protocol cryptography (`MiioCrypto`, Cloud RC4, Tuya, Midea, Gree, Broadlink, ZhongHong, Haier uSS, Aqara, TP-Link), media/video framing (`AnnexBFramer`, SIMD H.264/H.265 NALU splitting, RTP packetization, Xiaomi smart camera decryption), and SGCC/CSG SM3/SM4 + tiered billing, with ARMv8 hardware AES/SHA2 acceleration (**4.96x** `miio` crypto / **2.76x** BLE storm / **4.12x** Annex-B speedup, **-46.6%** Darwin `.abi3.so` size to `1.45 MB`). Prebuilt stripped multi-arch `.abi3.so` binaries (`linux_x86_64_musl`, `linux_aarch64_musl`, `linux_armv7l_musl`, `linux_x86_64_gnu`, `linux_aarch64_gnu`, `darwin_arm64`) are bundled inside `unihome.zip` with zero added PyPI requirements.
+- **Compile-Time `.rodata` Catalog Engine (`UHCB v2 Block-64`) & `elvin-li/miot-catalog` Remote Shards**: Embedded 17,261 catalog entries (`325 KB` UHCB v2 `zlib-rs` compressed archive in `.rodata`, `5.69x` smaller than `1.85 MB` v1) via `CatalogEngine` + bounded LRU `SpecStore` (reducing 50-device steady-state spec heap by **98.2%**, `4874.08 KB -> 87.60 KB`), O(1) runtime property lookup indexing, plus non-blocking Compact v2 256-way remote shard fallback (`unihome/core/customizes/remote_catalog.py`).
+- **Lazy Drivers, Recorder Diet & Performance Diagnostics**: Added on-demand `driver_registry.py` (18 drivers), lazy `sgcc`/`video` runtime subsystems, debounced post-setup cache trim, `UniHomeEntity._unrecorded_attributes`, `unihome/device_extended_detail` WebSocket API + panel integration, and live `performance` telemetry in Home Assistant Diagnostics.
+- **Pin Existing HA Entities on Devices Page & Honest Cover Controls (#112)**: Added a「+ 添加实体」picker and `unihome/ha_entity_card_save` / `unihome/ha_entity_card_delete` WebSocket APIs to pin existing Home Assistant entities (including YAML/MQTT `cover` entities without a `device_id`) directly onto the UniHome Devices page without creating duplicate HA entities or HomeKit bridge entries; cover cards and detail dialogs now filter actions by `supported_features` and display `未确认` / `估算` honestly when feedback is unavailable or `assumed_state=true`.
+
+### Fixed & Hardened
+
+- **Mains Radar (`linp.sensor_occupy.hb01`) Local-First Read & LAN HTTP Clipboard Copy (Hassbian #330)**: Prioritized local transports (`esphome_mesh` and `gateway_root` active Mesh reads) before `cloud_http` fallback on `-4001` cache misses, preserved partially succeeded keys during multi-property `esphome_mesh` batch reads, mounted the `copyText` fallback `<textarea>` inside open `<dialog>` modals (with `window.prompt` last resort) so LAN HTTP「复制诊断摘要」never copies empty text, and enriched summary metadata with URN, firmware version, protocol, and route latencies.
+- **Haier SmartHome Cloud Login Timeout & Token Source Hardening (Hassbian #331)**: Added bounded TCP/TLS connect timeouts and automatic retry (`Connection: close` on retry) with host-specific proxy/bypass hints in `HaierCloudClient`, decoupled `ws_haier_probe(action="login")` token login from post-login device/key sync timeouts (adding a 15s enrichment cap in `async_sync_devices`), added optional `client_id` input and proper `app`/`wxapp`/`oauth` selector options in the Ecosystems panel, and auto-fell back across `wxapp`/`app` when refreshing `refresh_token`.
+- **Native Core Hardening & Multi-Arch CI Pipeline**: Switched `unihome_core` release builds to `panic = "unwind"`, enforced `ensure_ascii=True` parity in `jsonwire` when `orjson` is present, verified P0/P1 cross-repo audit gates across Python 3.12 & 3.14, and added automated 6-target CI builds (`cargo-zigbuild`) with Alpine 3.20 musl + GNU smoke verification.
+
+## [0.4.11] - 2026-12-15
+
+### Added
+
+- **Model-Aware MiBeacon Lock, Linptech & Battery Decoders**: Added model-aware `decode_object(..., model=...)` dispatch supporting MIoT locks (`0x4A14`/`0x4E14`, `0x4A07`/`0x4E07`, `0x4C15`/`0x5015`, `0x5606`/`0x5A06`/`0x5E06`), Linptech `0x4835` / `0x484F`–`0x4852` / `0x4A1C` / `0x5661`, extended battery & low-battery EIDs, `battery_low`/`lock_position`/`lock_error` in `default_ble_lock_entities()`, and enhanced `gateway_root` `BLELockAction`/`BLELockError` converters.
+
+### Fixed
+
+- **Cloud BLE Mesh Key Sync & QR / STS / Reauth Flow**:
+  - Classified BLE Mesh 2.0 (`pid=21`) devices alongside `pid=16`, unwrapped nested `primary_netkey`/`ctl_appkey`/`dev_key`/`net_keys`/`app_keys`, hex key IDs, `iv_index`, and family-only `__family__` keys with self-healing for pre-existing dict-wrapped records, and surfaced actionable UI status (`oauth_requires_qr` / `no_mesh_keys`) without falsely revoking OAuth sessions.
+  - Hardened `make_qr_fetcher` with standard `User-Agent` and bounded Xiaomi HTTPS 3xx follow (preserving `allow_redirects=False` and rejecting off-domain targets); validated `lp`/STS redirect hosts in `LegacyAuth`, handled `serviceToken`/`yetAnotherServiceToken` across STS hops (skipping `EXPIRED`/`deleted` and preferring `.api.io.mi.com`), sent `cUserId` in `LegacyApi._post_to`, surfaced `notificationUrl` 2FA / terminal QR error codes / HTTP 4xx immediately while retrying `ServerDisconnectedError` & `502`/`503`/`504`, and aborted remaining concurrent `ble_bindkey` calls upon `401`/`403`/`404`.
+- **Shenzhen CSG Tariff & Live Daily-Charge Alignment (#111)**: Separated `csg_09` (Shenzhen) from `csg_03`, added Shenzhen resident summer/winter presets (`0.6628` / `0.7128` / `0.9628` CNY/kWh), anchored live `current_ladder` & daily charges from `charge/queryDayElectricChargeByMPoint`, gated `fit_base_offset()` to non-TOU tariffs, and updated Energy panel selector presets.
+- **ESPHome Native API & Proxy Pool Stability**: Fixed `ExecuteServiceArgument` protobuf field numbers (`bool=1`, `legacy_int=2` + `int_=5` zigzag `sint32`, `float=3` fixed32, `string=4`), matched short `2902`/`0x2902` CCCD UUIDs in `GattCharacteristic.cccd_handle`, converted `_pending_one` to FIFO queues while failing superseded connect/GATT Futures, and avoided proxy disconnects in `EspHomeProxyPool.set_proxies` when only metadata (`room`/`mac`) changes.
+
+## [0.4.10] - 2026-12-15
+
+### Fixed
+
+- **Mesh SEQ Fail-Closed Reservation & Corruption Protection (`MeshStateStore` & `EspHomeMeshTransport`)**: Enforced durable block persistence (`reserve_seq` / `ensure_seq_reserved`) prior to issuing any sequence numbers in that range, kept in-memory issuance inside pre-reserved segments with background refill at low watermark (`SEQ_REFILL_WATERMARK`) to avoid per-frame fsync wear, paused allocation with explicit `seq_unavailable_reason` when exhausted & persistence fails, and ensured corrupted critical SEQ files fail closed without being masked or overwritten to `65` by readable `.meta.json` while preserving first-time init and legacy v1 single-file migration.
+- **ESPHome Proxy Runner Generation Guard (`EspHomeProxyPool`)**: Assigned monotonic generation tokens across proxy configs, runner tasks, clients, and `ActiveGattSession` records so delayed cleanup of a retired runner can never pop a replacement client or tear down a newer session, while equivalent configs continue reusing the active runner task.
+- **Light Group Member DID Binding, Capability Reset & Partial-Update Semantics (`GroupMemberStore`, `LightGroupManager`, `ws/panel.py`)**: Bound `member_did_map` explicitly per `entity_id` (checking runtime manager and HA registries instead of guessing from compressed `member_dids`), preserved learned capabilities across transient unavailability for the same DID while clearing stale capabilities, effects, and pending commands immediately upon device DID replacement, and preserved existing `all_mode=true` when omitted during partial `unihome/light_group_save` updates.
+
+## [0.4.9] - 2026-12-15
+
+### Added
+
+- **Shared Protocol Core & Golden Vectors (`unihome/ble/protocol_core.py`)**: Extracted byte-identical SIG Mesh KDF/SAR/address/MIoT/HSL and MiBeacon primitives shared across UniHome, ESPHome Xiaomi Mesh, and XiaomiHub with cross-repo `xiaomi_protocol_vectors.json` parity tests.
+- **Four-Plane Device & Light-Group State Architecture**: Added `unihome/core/device_state.py` (`DeviceIdentity`, `DeviceCapabilities`, `DeviceAvailability`, `DeviceControlAuthority`) and `custom_components/unihome/core/light_group_state.py` (`GroupMemberStore`) so mesh joins, group config edits while offline, and primary/backup transport failovers never overwrite identity, downgrade capabilities, or revoke control authority.
+
+### Changed
+
+- **Flash-Wear Reduction (`MeshStateStore` & `LatencyStore`)**: Split critical SEQ/IV journal writes (`mesh.json`) from 60s-coalesced non-fsynced proxy health seeds, RSSI/RTT stats, learned rules, and runtime telemetry (`mesh.meta.json`); added optional `min_interval_s` write throttling to `LatencyStore.async_save_seeds`.
+- **Local MIPS Catch-Up Polling (`Hub.select_catchup_keys`)**: Devices backed by local XiaomiHub Link / Central MIPS property pushes now skip redundant full-device catch-up polls and selectively poll only stale, post-offline recovery, or write-unconfirmed properties.
+
+### Fixed
+
+- **Mesh SEQ Persistence Write-Barrier**: Fixed `MeshStateStore` advancing `_reserved_seq` / `_persisted_seq` / `_persisted_iv` in memory when an atomic `fsync=True` disk write failed, and ensured `flush()` / `next_seq()` reliably retries unpersisted watermarks on recovery.
+
+## [0.4.8] - 2026-12-15
+
+### Added
+
+- **Post-Boot `ESPHOME_MESH` Dynamic Activation & Readiness Status (Hassbian #319)**: Added `UniHomeRuntime.async_ensure_esphome_mesh_ready()`, `Stack.rescan()` format backfill and BT proxy replay (`HaBluetoothSource.replay_mesh_proxies()`), and ESPHome Mesh readiness indicators (`keys_ready`, `channel`, `0x1828` candidates) with actionable `mesh_sync_keys` feedback in the Ecosystems panel.
+- **Post-Login BLE Mesh Key Auto-Sync**: Best-effort sync of `/v2/blemesh/*` device keys during QR / legacy login finalization (`CloudAccountManager._finalize_login`) before config entry setup so newly logged-in accounts start with Mesh keys ready.
+
+### Fixed
+
+- **ESPHome BLE Mesh Proxy Alias Resolution & On-Demand GATT (Hassbian #319)**: Preserved `address_type` in `HaBluetoothSource` and proxy BT/Wi-Fi (`+2`) MAC aliases across `EspHomeProxyPool`, `stack_adapter`, and HA `esphome` entries; allowed `subscription_conflict` proxies with free GATT slots or `supports_adv_tx` to stay eligible for cluster election; added on-demand GATT session connect in `send_mesh_pdus_detailed()`, passive `iv_index` recovery (including initial recovery above 42), `DEVICES`/`AVAILABILITY` event publishing on `sync_keys()`, and `google_assistant` in `manifest.json` `after_dependencies` for `hassfest`.
+
+## [0.4.7] - 2026-12-14
+
+### Added
+
+- **Fast Occupancy Polling Lane (`FAST_OCCUPANCY_POLL_S = 5.0`)**: Added a dedicated 5-second fast sync lane in `UniHomeRuntime` exclusively for unpushed mains-powered occupancy sensors (e.g., `linp.sensor_occupy.hb01`), polling only the primary occupancy property (`(2, 1)`), strictly excluding battery/sleepy sensors, and automatically yielding back to normal cadence as soon as any push transport (`cloud_mqtt`, `gateway_root`, or `esphome_mesh`) delivers live updates.
+
+### Fixed
+
+- **Rooted Gateway Active Mesh Read & Top-Level `did` Decoding (Hassbian #315)**: Enabled bounded active MIoT `get_properties` queries over `miio/command` on `gateway_root` for mains-powered BLE Mesh devices (when pinned, sole-path, or on cloud fallback) with a 1.0s polled cache TTL, 120s silent-gateway cooldown without RTT poisoning, and top-level `data["did"]` fallback across `mgl03.py` decoders.
+- **Multi-Ecosystem Smart Curator UI Polish**: Refined `ecosystems-view.js` with a compact 2-column unassigned room grid, corrected `名称/区域错位` backend key bindings (`assigned_area_name` / `name_mentions_area_name` / `name_mentions_area_id`), uniform HA room card heights, bounded Step 1 Setup Sheet list, and fixed-layout Step 2 entity table eliminating horizontal overflow.
+
+## [0.4.6] - 2026-12-14
+
+### Added
+
+- **Refactored Multi-Ecosystem Smart Curator UI & Independent Room Systems (`HomeKit` / `Google · Gemini Home` / `Matter`)**: Redesigned the Curator card into 4 top-level tabs (`HA 房间底座`, `Apple HomeKit`, `Google · Gemini Home`, `Matter Bridge`) with independent per-ecosystem room mapping fields (`homekit_room_lang`, `matter_room_lang`, `google_room_lang`), scoped room-mapping saves (`scope`) so editing one ecosystem never overwrites another, one-click batch HA area assignment (`batch_assign`), Apple Home Setup Sheet preview & clipboard copy, and expanded cross-ecosystem device mapping rules (`mapping_rules.py`), HA room management (`room_manage`), and ESPHome `cmpower` outlet classification.
+
+### Fixed
+
+- **Curator Panel Stepper Overlap & CSS Bleed**: Scoped top-level navigation sticky rules in `unihome-panel.js` to `.uh-shell>nav` and replaced the inner `<nav>` stepper inside `ecosystems-view.js` with a clean `role="tablist"` tab bar and 3-column workflow substeps, eliminating sticky overlap/clipping over KPI badges and excess whitespace.
+- **BLE Mesh Occupancy Real-Time Sync (`linp.sensor_occupy.hb01` / Hassbian #311)**: Added per-key push tracking (`has_pushed_key` / `is_push_only_read`) on `gateway_root` and `cloud_mqtt`, bypassed `_cloud_miss` throttling on unpushed keys in `TransportRouter`, polled unpushed keys in `async_poll_once`, and ensured `_get_property` notifies HA entities when live state updates arrive.
+- **Post-v0.3.6 Login / Reload Freeze Hardening (Hassbian #313)**: Offloaded `miot-spec` index JSON decode/compaction via `asyncio.to_thread`, enforced a bounded `bindkey_budget_s` in `CloudAccount.sync_account`, added Linux/BlueZ passive BLE fallback with a 10s start timeout, bounded `UniHomeRuntime.async_stop`, guarded `_on_auth_ok` against re-entrant reloads, used `async_locked_reload` in `_renew_devices`, added a fast HA `DeviceRegistry` lookup path in `_util.get_device_by_did`, and switched `_snapshot_sig` to `orjson`.
+
+## [0.4.5] - 2026-12-14
+
+### Added
+
+- **Multi-Ecosystem Smart Curator & Room Mapping (`HomeKit` / `Google · Gemini Home` / `Matter`)**: Added Layer 1 entity classification & `device_class` normalization (including safe `outlet` mapping for appliance power switches), Layer 2 device clustering with dry-run preview and non-destructive apply, unified bilingual room mapping table, and selectable light-group retention toggle.
+- **One-Click ESPHome BLE Mesh Proxy Enable**: Added the `enable_proxy` WebSocket action and UI button in the ESPHome BLE Mesh Proxy Pool, automatically inheriting `noise_psk`/`password` secrets from Home Assistant's official ESPHome config entries and activating the pool without manual credential re-entry.
+
+### Fixed
+
+- **`yeelink.bhf_light.v13` spec resolution & Wi-Fi state sync**: Honored `miot_customizes` `miot_type` overrides (`yeelink-v13:1`) in `SpecLoader`, waited briefly at boot for local `miio_lan` initialization before stale cloud fallback, kept polling fallback active until a verified live push (`has_verified_push`) arrives on `miio_lan` or `cloud_mqtt`, and decoded top-level JSON list/scalar payloads on `cloud_mqtt` `properties_changed` / `event_occured` topics.
+- **BLE Mesh occupancy (`linp.sensor_occupy`) & model-less MiBeacon v5 decoding**: Stopped UniHome's own `miio/command_ack` and RPC-result `miio/report` replies in `gateway_root/mqtt_bridge.py` from prematurely shutting down polling fallback, and added fallback MiBeacon v5 object decoding in `gateway_root/converters/ble.py` when model metadata is missing.
+- **Panel Logs tab empty display**: Emitted uppercase severity levels in `LogBuffer`, added case-insensitive level filtering in the panel frontend, and synced both `unihome` and `custom_components.unihome` logger levels during setup and live option updates.
+- **ESPHome BLE Mesh Proxy Pool status & coexistence**: Fixed dict-row proxy serialization in `_collect_proxies`, derived pool connected badge from live proxy connections, and preserved user-enabled proxies in `stack_adapter` when Home Assistant's official ESPHome integration is active.
+
+## [0.4.4] - 2026-12-14
+
+### Fixed
+- **BLE Mesh Occupancy Sensor Real-Time Sync & Cloud Fallback (`linp.sensor_occupy.hb01` / ES1ZB, `gateway_root`, `router`, `runtime`, `esphome_mesh`)**:
+  - Implement per-device `has_push(did)` on `GatewayRootTransport` backed by live `prop_pushed` state (keepalive/unheard BLE Mesh frames no longer suppress periodic `cloud_http` polling), guard `async_poll_once()` and `TransportRouter.has_recent_push()` when a device is pinned to cloud or `gateway_root` is demoted/breaker-open, stop serving stale expired BLE Mesh cache values on `gateway_root.get_props()` so reads fall through cleanly, and skip the 5-minute `_cloud_miss` throttle when an active per-device push source has not pushed yet.
+  - Accept single-dict `params` on `properties_changed`, accept non-`lumi.*` result rows on `miio/command_ack` (while continuing to drop foreign Zigbee `lumi.*` default polls), coerce integer `did` in `_async.ble_event`, tag `_decode_virtual` updates with `origin="ble_virtual"` compatible with `TransportRouter._seen_push`, avoid false offline flips for unheard unparented BLE Mesh devices in `MqttBridge._on_lost()`, and restore gateway-owned BLE Mesh devices on `_reconnect()`.
+  - Exempt mains-powered USB BLE Mesh radar models (`linp.sensor_occupy.hb01`, `yeelink.sensor_occupy.a`, `ainice.sensor_occupy.rd`) from the sleepy-sensor read block in `EspHomeMeshTransport` (keeping battery sensors sleepy), decode 7-byte `OP_MIOT_STATUS`/`OP_MIOT_INDICATION` frames, infer float/bool/string types from `miot_type` when `fmt` is absent, cache passive `miot_status` updates, and fix `Stack._format_map_from_spec` so `DeviceSpec` formats backfill onto `ESPHOME_MESH` devices and `BleAdapter` nodes.
+  - Tolerate scalar topic-scoped `params` in `CloudMqttTransport._prop()`, and recognize cloud-synced `ble_mesh_keys` in `CloudAccountManager.bindkey_source()` so BLE Mesh devices no longer show `蓝牙密钥: 缺失`.
+
+## [0.4.3] - 2026-12-14
+
+### Added
+- **Device Card Status & Activity Log (`custom_components/unihome/frontend/device-view.js`)**: Show live actual switch/operating states (on/off, brightness/color temp, climate/water-heater modes, cover position, lock state, light-group member states, and `<time>` last-changed timestamps) at the top of the `Status & Logs` (`状态与日志`) tab, add last-changed timestamps to `binary_sensor` tiles, and add a lazy-loaded HA Recorder activity log timeline (`logbook/get_events` with `history/history_during_period` fallback, `24h`/`7d` range switch, manual refresh, trigger source attribution, and expandable list).
+
+### Fixed
+- **Linptech ES2/ES3 & MiBeacon v5 Occupancy Real-Time Sync (`unihome/ble/objects.py`, `catalog.py`, `adapter.py`, `core/hub.py`, `transports/xiaomihub/link/transport.py`)**: Add MiBeacon v5 occupancy object decoders (`0x101B` motion-off, `0x484F`/`0x4852` no-one duration with occupancy self-heal, `0x4850`/`0x4851` has-someone duration with occupancy self-heal, `0x5412` close-range presence bool + bitmask) and `no_one_minutes`/`has_someone_minutes`/`occupancy_close_range_mask` virtual properties; tag passive BLE virtual updates with `origin="ble_virtual"` and normalize ESPHome proxy passive BLE source to `TransportKind.BLE` so `UniHomeHub` bridges virtual BLE updates without cross-origin dedup poisoning; auto-refresh stale/missing bindkeys and `ble_*` DIDs in `BleAdapter`; decode raw `siid == 0` MiBeacon EID hex payloads in `xiaomihub` link transport; convert seconds↔minutes on duration bridging, sort virtual replays so bitmask values win over collapsed booleans, and gate `customized-property-1` bridging to occupancy specs.
+- **Duplicate BLE Catalog Entity Cleanup (`custom_components/unihome/entity.py`)**: Deduplicate BLE catalog overlay entity descriptions in `_raw_descriptions` when their `(siid, piid)` already exists in the MIoT spec (either already claimed by a MIoT description or having empty `access`, such as GATT-only `3.1 led`).
+
 ## [0.4.2] - 2026-12-13
 
 ### Added

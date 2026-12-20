@@ -20,14 +20,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
+import os
+import secrets
 import shlex
+import socket
+import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from unihome.ble.ad import Advertisement, has_relevant_ble_ad, mac_from_int, parse_ad_structures
+from unihome.ble.ad import Advertisement
+from unihome.core.native import get_native_core
 from unihome.net.engine import finish_cleanup, kill_process, validate_host
 from unihome.transports.central_mips.ssh_bridge import (
     CentralSshConfig,
@@ -46,12 +52,22 @@ TAP_MAGIC = b"UH"
 _MAX_TAP_PAYLOAD = 1024
 _HEARTBEAT_TIMEOUT_S = 75.0
 _BACKOFF_STEPS = (2.0, 5.0, 15.0, 30.0, 60.0)
+_DEFAULT_DIRECT_PORT = 18890
+_VALID_MODES = ("ssh_tunnel", "lan_direct")
+
+
+class _LanDirectFallbackError(ConnectionError):
+    """Raised when lan_direct fails prior to initial handshake so SSH tunnel can take over."""
 
 _HCI_SUBEVT_LE_ADV_REPORT = 0x02
 _HCI_SUBEVT_LE_EXT_ADV_REPORT = 0x0D
 
 _LEGACY_REPORT_FIXED = 10   # event_type(1)+addr_type(1)+addr(6)+data_len(1)+rssi(1)
 _EXT_REPORT_FIXED = 24      # ...+rssi(1) at +13, data_len(1) at +23
+
+_CORE = get_native_core()
+_PARSE_HCI_LE_ADV_REPORTS = _CORE.parse_hci_le_adv_reports
+_HCI_TAP_DECODER = _CORE.HciTapDecoder
 
 
 def parse_hci_le_adv_reports(
@@ -62,77 +78,26 @@ def parse_hci_le_adv_reports(
     filter_relevant: bool = True,
 ) -> list[Advertisement]:
     """Decode one HCI LE Meta Event payload (starting at ``subevent``) into Advertisements."""
-    mv = payload if isinstance(payload, memoryview) else memoryview(payload)
-    n = len(mv)
-    if n < 2:
+    raw = payload if type(payload) is bytes else bytes(payload)
+    if len(raw) < 2:
         return []
-    subevent = mv[0]
-    num_reports = mv[1]
-    if num_reports == 0:
-        return []
-    out: list[Advertisement] = []
-
-    if subevent == _HCI_SUBEVT_LE_ADV_REPORT:
-        off = 2
-        for _ in range(num_reports):
-            if off + _LEGACY_REPORT_FIXED > n:
-                break
-            addr_type = mv[off + 1]
-            data_len = mv[off + 8]
-            end = off + _LEGACY_REPORT_FIXED + data_len
-            if end > n:
-                break
-            rssi_byte = mv[off + 9 + data_len]
-            rssi = rssi_byte - 256 if rssi_byte >= 128 else rssi_byte
-            if data_len > 0 and rssi != 127:
-                ad_mv = mv[off + 9 : off + 9 + data_len]
-                if not filter_relevant or has_relevant_ble_ad(ad_mv):
-                    raw_data = bytes(ad_mv)
-                    mac = mac_from_int(int.from_bytes(mv[off + 2 : off + 8], "little"))
-                    out.append(
-                        parse_ad_structures(
-                            mac,
-                            rssi,
-                            raw_data,
-                            address_type=addr_type & 1,
-                            source_node=source_node,
-                            rx_mono=rx_mono,
-                        )
-                    )
-            off = end
-        return out
-
-    if subevent == _HCI_SUBEVT_LE_EXT_ADV_REPORT:
-        off = 2
-        for _ in range(num_reports):
-            if off + _EXT_REPORT_FIXED > n:
-                break
-            addr_type = mv[off + 2]
-            rssi_byte = mv[off + 13]
-            rssi = rssi_byte - 256 if rssi_byte >= 128 else rssi_byte
-            data_len = mv[off + 23]
-            end = off + _EXT_REPORT_FIXED + data_len
-            if end > n:
-                break
-            if data_len > 0 and rssi != 127:
-                ad_mv = mv[off + 24 : off + 24 + data_len]
-                if not filter_relevant or has_relevant_ble_ad(ad_mv):
-                    raw_data = bytes(ad_mv)
-                    mac = mac_from_int(int.from_bytes(mv[off + 3 : off + 9], "little"))
-                    out.append(
-                        parse_ad_structures(
-                            mac,
-                            rssi,
-                            raw_data,
-                            address_type=addr_type & 1,
-                            source_node=source_node,
-                            rx_mono=rx_mono,
-                        )
-                    )
-            off = end
-        return out
-
-    return out
+    return [
+        Advertisement(
+            mac=mac,
+            rssi=rssi,
+            address_type=atype,
+            name=name,
+            service_data=svc,
+            manufacturer_data=mfr,
+            mesh_messages=mesh_msgs,
+            mesh_beacons=mesh_bcns,
+            source_node=source_node,
+            rx_mono=rx_mono,
+        )
+        for mac, rssi, atype, name, svc, mfr, mesh_msgs, mesh_bcns in _PARSE_HCI_LE_ADV_REPORTS(
+            raw, filter_relevant
+        )
+    ]
 
 
 class TapFrameReader:
@@ -187,10 +152,16 @@ echo "ARCH=$(uname -m)"
 PID=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
 echo "MIIO_BT_PID=${PID:-0}"
 TTY=""
-if [ -n "$PID" ]; then
-  TTY=$(ls -l /proc/$PID/fd 2>/dev/null | awk '/\/dev\/tty/{print $NF; exit}')
+if [ -f /tmp/unihome_bt_tap.tty ]; then
+  SAVED_TTY=$(cat /tmp/unihome_bt_tap.tty 2>/dev/null)
+  if [ -n "$SAVED_TTY" ] && [ -L "$SAVED_TTY" ] && [ -e "${SAVED_TTY}.real" ]; then
+    TTY="$SAVED_TTY"
+  fi
 fi
-if [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
+if [ -z "$TTY" ] && [ -n "$PID" ]; then
+  TTY=$(ls -l /proc/$PID/fd 2>/dev/null | awk '$(NF-1)=="->" && $(NF-2)!~/^[012]$/ && $NF ~ /^\/dev\/tty/ && $NF !~ /^\/dev\/(tty|ttyS0)$/{print $NF; exit}')
+fi
+if [ -z "$TTY" ] && [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
   TTY=/dev/ttyMSM1
 elif [ -z "$TTY" ] && [ -e /dev/ttyMSM1 ]; then
   TTY=/dev/ttyMSM1
@@ -310,7 +281,7 @@ local function ad_is_relevant(buf, pos, ad_len)
     pos = pos + 1
     if not ln or ln == 0 or pos + ln - 1 > stop then break end
     local ad_type = buf:byte(pos)
-    if ad_type == 0x2A or ad_type == 0x2B then
+    if ad_type == 0x29 or ad_type == 0x2A or ad_type == 0x2B then
       if ln >= 2 then return true end
     elseif ad_type == 0x16 then
       if ln >= 3 then
@@ -492,12 +463,18 @@ while running do
   local n = p.poll(fds, 250)
   if n and n > 0 then
     local ur = fds[uart].revents
+    if ur and (ur.HUP or ur.NVAL) then running = false end
     if ur and ur.ERR then last_termios_at = 0 end
-    if ur and ur.IN then
+    if running and ur and ur.IN then
       local h4_chunks = {}
       while to_pty.len < 65536 do
         local chunk, _e, eno = p.read(uart, 4096)
-        if not chunk or #chunk == 0 then break end
+        if not chunk or #chunk == 0 then
+          if chunk == "" or (chunk == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then
+            running = false
+          end
+          break
+        end
         q_push(to_pty, chunk)
         h4_chunks[#h4_chunks + 1] = chunk
       end
@@ -508,23 +485,29 @@ while running do
         if not q_drain(m, to_pty) then running = false end
       end
     end
-    if ur and ur.OUT and to_uart.len > 0 then
+    if running and ur and ur.OUT and to_uart.len > 0 then
       if not q_drain(uart, to_uart) then running = false end
     end
 
     local mr = fds[m].revents
+    if mr and (mr.HUP or mr.NVAL) then running = false end
     if mr and mr.ERR then last_termios_at = 0 end
-    if mr and mr.IN then
+    if running and mr and mr.IN then
       while to_uart.len < 65536 do
-        local chunk = p.read(m, 4096)
-        if not chunk or #chunk == 0 then break end
+        local chunk, _e, eno = p.read(m, 4096)
+        if not chunk or #chunk == 0 then
+          if chunk == "" or (chunk == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then
+            running = false
+          end
+          break
+        end
         q_push(to_uart, chunk)
       end
       if to_uart.len > 0 then
         if not q_drain(uart, to_uart) then running = false end
       end
     end
-    if mr and mr.OUT and to_pty.len > 0 then
+    if running and mr and mr.OUT and to_pty.len > 0 then
       if not q_drain(m, to_pty) then running = false end
     end
 
@@ -578,127 +561,509 @@ pcall(p.close, uart)
 
 _ROUTER_STREAM_LUA = r'''
 local p = require("posix")
-local sp = arg[1]
-local cli = assert(p.socket(p.AF_UNIX, p.SOCK_STREAM, 0))
-assert(p.connect(cli, {family = p.AF_UNIX, path = sp}))
-p.write(1, arg[2] and ("TAP_READY " .. arg[2] .. "\n") or "TAP_READY_STREAM\n")
-p.fcntl(cli, p.F_SETFL, p.O_NONBLOCK)
-p.fcntl(0, p.F_SETFL, p.O_NONBLOCK)
-p.fcntl(1, p.F_SETFL, p.O_NONBLOCK)
-local rx = ""
-local active = ""
-local out = {parts = {}, head = 1, tail = 0, len = 0}
 local OUT_CAP = 65536
-local fds = {
-  [cli] = {events = {IN = true}},
-  [0]   = {events = {IN = true}},
-  [1]   = {events = {OUT = false}},
-}
+local COALESCE_MS = 80
+local BATCH_BYTES = 1360
+local DEDUP_TTL_MS = 1200
+local DEDUP_URGENT_MS = 1000
+local DEDUP_MAX = 512
+local allow_macs = {}
+local filter_on = false
+local dedup = {}
+local dedup_n = 0
 
-local function parse_frames(chunk)
-  rx = rx .. chunk
-  while #rx >= 4 do
-    if rx:byte(1) ~= 0x55 or rx:byte(2) ~= 0x48 then
-      local idx = rx:find("UH", 1, true)
-      if not idx then
-        if rx:byte(#rx) == 0x55 then rx = "U" else rx = "" end
-        break
+local has_subsec = false
+local now_ms
+do
+  local ok_cg, s1 = pcall(p.clock_gettime, p.CLOCK_MONOTONIC)
+  if ok_cg and s1 ~= nil then
+    has_subsec = true
+    now_ms = function()
+      local a, b = p.clock_gettime(p.CLOCK_MONOTONIC)
+      if type(a) == "table" then
+        return (a.tv_sec or a.sec or 0) * 1000 + math.floor((a.tv_nsec or a.nsec or 0) / 1000000)
       end
-      rx = rx:sub(idx)
-      if #rx < 4 then break end
+      return (a or 0) * 1000 + math.floor((b or 0) / 1000000)
     end
-    local lo, hi = rx:byte(3, 4)
-    local plen = lo + hi * 256
-    if plen > 1024 then
-      rx = rx:sub(2)
+  else
+    local ok_gt, g1 = pcall(p.gettimeofday)
+    if ok_gt and g1 ~= nil then
+      has_subsec = true
+      now_ms = function()
+        local a, b = p.gettimeofday()
+        if type(a) == "table" then
+          return (a.tv_sec or a.sec or 0) * 1000 + math.floor((a.tv_usec or a.usec or 0) / 1000)
+        end
+        return (a or 0) * 1000 + math.floor((b or 0) / 1000)
+      end
     else
-      local total = 4 + plen
-      if #rx < total then break end
-      local frame = rx:sub(1, total)
-      rx = rx:sub(total + 1)
-      out.tail = out.tail + 1
-      out.parts[out.tail] = frame
-      out.len = out.len + total
-      while (#active + out.len) > OUT_CAP and out.head <= out.tail do
-        local dropped = out.parts[out.head]
-        out.parts[out.head] = nil
-        out.head = out.head + 1
-        out.len = out.len - #dropped
-      end
-      if out.head > out.tail then
-        out.head = 1
-        out.tail = 0
-        out.len = 0
+      now_ms = function()
+        return os.time() * 1000
       end
     end
-  end
-  if #rx > 4096 then
-    rx = rx:sub(-2048)
   end
 end
 
-while true do
-  fds[1].events.OUT = (#active + out.len > 0)
-  local n = p.poll(fds, 1000)
-  if n and n > 0 then
-    local r0 = fds[0].revents
-    if r0 and (r0.HUP or r0.ERR) then break end
-    if r0 and r0.IN then
-      local d, _e, eno = p.read(0, 64)
-      if d == "" or (d == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then break end
+local function dedup_seen(key, ts, ttl)
+  if not key then return false end
+  local exp = dedup[key]
+  if exp and exp > ts and (exp - ts) <= 5000 then
+    return true
+  end
+  if exp == nil then
+    if dedup_n >= DEDUP_MAX then
+      local fresh = {}
+      local n = 0
+      for k, v in pairs(dedup) do
+        if v > ts and (v - ts) <= 5000 then
+          fresh[k] = v
+          n = n + 1
+        end
+      end
+      dedup = fresh
+      dedup_n = n
+      if dedup_n >= DEDUP_MAX then
+        dedup = {}
+        dedup_n = 0
+      end
     end
-    local rc = fds[cli].revents
-    if rc and rc.IN then
-      local rx_chunks = {}
-      local eof = false
-      while true do
-        local chunk, _e, eno = p.read(cli, 4096)
-        if not chunk or #chunk == 0 then
-          if chunk == "" or (chunk == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then
-            eof = true
-          end
+    dedup_n = dedup_n + 1
+  end
+  dedup[key] = ts + ttl
+  return false
+end
+
+local function eq_const(a, b)
+  local la, lb = #a, #b
+  local diff = (la == lb) and 0 or 1
+  local n = (la < lb) and la or lb
+  for i = 1, n do
+    if a:byte(i) ~= b:byte(i) then
+      diff = diff + 1
+    end
+  end
+  return diff == 0 and la == lb
+end
+
+local function set_mac_filter(csv)
+  allow_macs = {}
+  dedup = {}
+  dedup_n = 0
+  local count = 0
+  if csv and #csv > 0 then
+    for hex in csv:gmatch("([0-9A-Fa-f]+)") do
+      if #hex == 12 then
+        local b1 = tonumber(hex:sub(1, 2), 16)
+        local b2 = tonumber(hex:sub(3, 4), 16)
+        local b3 = tonumber(hex:sub(5, 6), 16)
+        local b4 = tonumber(hex:sub(7, 8), 16)
+        local b5 = tonumber(hex:sub(9, 10), 16)
+        local b6 = tonumber(hex:sub(11, 12), 16)
+        if b1 and b2 and b3 and b4 and b5 and b6 then
+          allow_macs[string.char(b6, b5, b4, b3, b2, b1)] = true
+          count = count + 1
+        end
+      end
+    end
+  end
+  filter_on = (count > 0)
+end
+
+local function ad_has_mesh(buf, pos, ad_len)
+  local stop = pos + ad_len - 1
+  if stop >= pos + 2 and buf:byte(pos) == 2 and buf:byte(pos + 1) == 0x01 then
+    pos = pos + 3
+  end
+  local mesh = false
+  local urgent = false
+  while pos <= stop do
+    local ln = buf:byte(pos)
+    pos = pos + 1
+    if not ln or ln == 0 or pos + ln - 1 > stop then break end
+    local ad_type = buf:byte(pos)
+    if (ad_type == 0x29 or ad_type == 0x2A) and ln >= 2 then
+      return true, true
+    elseif ad_type == 0x2B and ln >= 2 then
+      mesh = true
+      if buf:byte(pos + 1) == 0x00 then
+        urgent = true
+      end
+    elseif ad_type == 0x16 and ln >= 3 then
+      local lo, hi = buf:byte(pos + 1, pos + 2)
+      local u16 = lo + hi * 256
+      if u16 == 0x1827 or u16 == 0x1828 then
+        mesh = true
+      end
+    elseif (ad_type == 0x02 or ad_type == 0x03) and ln >= 3 then
+      local end_pos = pos + ln - 1
+      local idx = pos + 1
+      while idx + 1 <= end_pos do
+        local lo, hi = buf:byte(idx, idx + 1)
+        local u16 = lo + hi * 256
+        if u16 == 0x1827 or u16 == 0x1828 then
+          mesh = true
           break
         end
-        rx_chunks[#rx_chunks + 1] = chunk
-      end
-      if #rx_chunks > 0 then
-        parse_frames(table.concat(rx_chunks))
-      end
-      if eof then
-        pcall(p.close, cli)
-        os.exit(0)
+        idx = idx + 2
       end
     end
-    if rc and (rc.HUP or rc.ERR) and (#active + out.len) == 0 then break end
-    while #active > 0 or out.head <= out.tail do
-      if #active == 0 then
-        active = out.parts[out.head]
-        out.parts[out.head] = nil
-        out.head = out.head + 1
-        out.len = out.len - #active
+    pos = pos + ln
+  end
+  return mesh, urgent
+end
+
+local function frame_matches_filter(frame, plen)
+  if plen == 0 then return true, true, nil end
+  if plen < 2 then return (not filter_on), false, nil end
+  local end_f = 4 + plen
+  local sub = frame:byte(5)
+  local num = frame:byte(6)
+  if num == 0 then return false, false, nil end
+  local matched = not filter_on
+  local urgent = false
+  local dkey = nil
+  if sub == 0x02 then
+    local off = 7
+    for _ = 1, num do
+      if off + 9 > end_f then break end
+      local dlen = frame:byte(off + 8)
+      local nxt = off + 10 + dlen
+      if nxt - 1 > end_f then break end
+      local mac6 = frame:sub(off + 2, off + 7)
+      local m, u = false, false
+      if dlen > 0 then
+        m, u = ad_has_mesh(frame, off + 9, dlen)
+      end
+      if (not filter_on) or allow_macs[mac6] or m then
+        matched = true
+        if u then urgent = true end
+        if num == 1 then
+          dkey = frame:sub(off + 1, off + 8 + dlen)
+        end
+      end
+      off = nxt
+    end
+    return matched, urgent, dkey
+  elseif sub == 0x0D then
+    local off = 7
+    for _ = 1, num do
+      if off + 23 > end_f then break end
+      local dlen = frame:byte(off + 23)
+      local nxt = off + 24 + dlen
+      if nxt - 1 > end_f then break end
+      local mac6 = frame:sub(off + 3, off + 8)
+      local m, u = false, false
+      if dlen > 0 then
+        m, u = ad_has_mesh(frame, off + 24, dlen)
+      end
+      if (not filter_on) or allow_macs[mac6] or m then
+        matched = true
+        if u then urgent = true end
+        if num == 1 then
+          dkey = frame:sub(off + 2, off + 8) .. frame:sub(off + 23, off + 23 + dlen)
+        end
+      end
+      off = nxt
+    end
+    return matched, urgent, dkey
+  end
+  return false, false, nil
+end
+
+local function parse_frames(st, chunk, ts)
+  st.rx = st.rx .. chunk
+  local out = st.out
+  while #st.rx >= 4 do
+    if st.rx:byte(1) ~= 0x55 or st.rx:byte(2) ~= 0x48 then
+      local idx = st.rx:find("UH", 1, true)
+      if not idx then
+        if st.rx:byte(#st.rx) == 0x55 then st.rx = "U" else st.rx = "" end
+        break
+      end
+      st.rx = st.rx:sub(idx)
+      if #st.rx < 4 then break end
+    end
+    local lo, hi = st.rx:byte(3, 4)
+    local plen = lo + hi * 256
+    if plen > 1024 then
+      st.rx = st.rx:sub(2)
+    else
+      local total = 4 + plen
+      if #st.rx < total then break end
+      local frame = st.rx:sub(1, total)
+      st.rx = st.rx:sub(total + 1)
+      local ok_f, urgent, dkey = frame_matches_filter(frame, plen)
+      if ok_f and not dedup_seen(dkey, ts, urgent and DEDUP_URGENT_MS or DEDUP_TTL_MS) then
+        if #st.active == 0 and out.len == 0 then
+          st.flush_at = ts + COALESCE_MS
+        end
+        if urgent then
+          st.urgent = true
+        end
+        out.tail = out.tail + 1
+        out.parts[out.tail] = frame
+        out.len = out.len + total
+        while (#st.active + out.len) > OUT_CAP and out.head <= out.tail do
+          local dropped = out.parts[out.head]
+          out.parts[out.head] = nil
+          out.head = out.head + 1
+          out.len = out.len - #dropped
+        end
         if out.head > out.tail then
           out.head = 1
           out.tail = 0
           out.len = 0
         end
       end
-      local w, _e, eno = p.write(1, active)
-      if w and w > 0 then
-        if w >= #active then
-          active = ""
-        else
-          active = active:sub(w + 1)
+    end
+  end
+  if #st.rx > 4096 then
+    st.rx = st.rx:sub(-2048)
+  end
+end
+
+local function consume_cmd_lines(in_buf)
+  while true do
+    local nl = in_buf:find("\n", 1, true)
+    if not nl then break end
+    local line = in_buf:sub(1, nl - 1):gsub("\r$", "")
+    in_buf = in_buf:sub(nl + 1)
+    if line:sub(1, 2) == "M " then
+      set_mac_filter(line:sub(3))
+    end
+  end
+  return in_buf
+end
+
+local function serve_stream(in_fd, out_fd, cli, initial_in_buf)
+  p.fcntl(cli, p.F_SETFL, p.O_NONBLOCK)
+  p.fcntl(in_fd, p.F_SETFL, p.O_NONBLOCK)
+  if out_fd ~= in_fd then
+    p.fcntl(out_fd, p.F_SETFL, p.O_NONBLOCK)
+  end
+  dedup = {}
+  dedup_n = 0
+  local st = {
+    rx = "",
+    active = "",
+    urgent = false,
+    flush_at = 0,
+    out = {parts = {}, head = 1, tail = 0, len = 0},
+  }
+  local in_buf = consume_cmd_lines(initial_in_buf or "")
+  local fds
+  if in_fd == out_fd then
+    fds = {
+      [cli] = {events = {IN = true}},
+      [in_fd] = {events = {IN = true, OUT = false}},
+    }
+  else
+    fds = {
+      [cli] = {events = {IN = true}},
+      [in_fd] = {events = {IN = true}},
+      [out_fd] = {events = {OUT = false}},
+    }
+  end
+
+  local cli_closed = false
+  while true do
+    local out = st.out
+    local pending = #st.active + out.len
+    local ts = now_ms()
+    local due = pending > 0 and (
+      #st.active > 0 or st.urgent or cli_closed or (not has_subsec)
+      or out.len >= BATCH_BYTES or ts >= st.flush_at or (st.flush_at - ts) > COALESCE_MS
+    )
+    fds[out_fd].events.OUT = due
+    local wait_ms = 1000
+    if pending > 0 and not due then
+      local rem = st.flush_at - ts
+      if rem < 1 then rem = 1 end
+      if rem < wait_ms then wait_ms = rem end
+    end
+    local n = p.poll(fds, wait_ms)
+    if n and n > 0 then
+      if out_fd ~= in_fd then
+        local r1 = fds[out_fd].revents
+        if r1 and (r1.ERR or r1.HUP or r1.NVAL) then break end
+      end
+      local rin = fds[in_fd].revents
+      if rin and (rin.HUP or rin.ERR or rin.NVAL) then break end
+      if rin and rin.IN then
+        local eof_in = false
+        while true do
+          local d, _e, eno = p.read(in_fd, 4096)
+          if not d or #d == 0 then
+            if d == "" or (d == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then
+              eof_in = true
+            end
+            break
+          end
+          in_buf = in_buf .. d
+          if #in_buf > 262144 then
+            in_buf = in_buf:sub(-8192)
+          end
         end
-      elseif eno == p.EAGAIN or eno == p.EINTR then
-        break
+        in_buf = consume_cmd_lines(in_buf)
+        if eof_in then break end
+      end
+      local rc = (not cli_closed) and fds[cli] and fds[cli].revents
+      if rc and rc.IN then
+        local rx_chunks = {}
+        local eof = false
+        while true do
+          local chunk, _e, eno = p.read(cli, 4096)
+          if not chunk or #chunk == 0 then
+            if chunk == "" or (chunk == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then
+              eof = true
+            end
+            break
+          end
+          rx_chunks[#rx_chunks + 1] = chunk
+        end
+        if #rx_chunks > 0 then
+          parse_frames(st, table.concat(rx_chunks), now_ms())
+        end
+        if eof then
+          cli_closed = true
+          fds[cli] = nil
+          pcall(p.close, cli)
+          if (#st.active + out.len) == 0 then break end
+        end
+      end
+      if not cli_closed and rc and (rc.HUP or rc.ERR or rc.NVAL) then
+        cli_closed = true
+        fds[cli] = nil
+        pcall(p.close, cli)
+        if (#st.active + out.len) == 0 then break end
+      end
+    end
+    local pending_now = #st.active + out.len
+    if pending_now > 0 then
+      local ts2 = now_ms()
+      local flush_now = (
+        #st.active > 0 or st.urgent or cli_closed or (not has_subsec)
+        or out.len >= BATCH_BYTES or ts2 >= st.flush_at or (st.flush_at - ts2) > COALESCE_MS
+      )
+      if flush_now then
+        st.urgent = false
+        local write_err = false
+        while #st.active > 0 or out.head <= out.tail do
+          if #st.active == 0 then
+            if out.head == out.tail then
+              st.active = out.parts[out.head]
+            else
+              st.active = table.concat(out.parts, "", out.head, out.tail)
+            end
+            out.parts = {}
+            out.head = 1
+            out.tail = 0
+            out.len = 0
+          end
+          local w, _e, eno = p.write(out_fd, st.active)
+          if w and w > 0 then
+            if w >= #st.active then
+              st.active = ""
+            else
+              st.active = st.active:sub(w + 1)
+            end
+          elseif eno == p.EAGAIN or eno == p.EINTR then
+            break
+          else
+            write_err = true
+            break
+          end
+        end
+        if write_err or (cli_closed and (#st.active + out.len) == 0) then break end
+      end
+    elseif cli_closed then
+      break
+    end
+  end
+  if not cli_closed then
+    pcall(p.close, cli)
+  end
+end
+
+if arg[1] == "--tcp" then
+  local port = assert(tonumber(arg[2]))
+  local tok_path = assert(arg[3])
+  local sp = assert(arg[4])
+  local banner = arg[5]
+  local tf = assert(io.open(tok_path, "rb"))
+  local expected_tok = (tf:read("*a") or ""):gsub("[\r\n%s]+$", "")
+  tf:close()
+  assert(#expected_tok > 0)
+
+  local srv = assert(p.socket(p.AF_INET, p.SOCK_STREAM, 0))
+  pcall(p.setsockopt, srv, p.SOL_SOCKET, p.SO_REUSEADDR, 1)
+  assert(p.bind(srv, {family = p.AF_INET, addr = "0.0.0.0", port = port}))
+  assert(p.listen(srv, 4))
+  while true do
+    local peer = p.accept(srv)
+    if peer then
+      p.fcntl(peer, p.F_SETFL, p.O_NONBLOCK)
+      local deadline_s = os.time() + 4
+      local abuf = ""
+      local rest = ""
+      local authed = false
+      local pfds = {[peer] = {events = {IN = true}}}
+      while os.time() <= deadline_s do
+        local pn = p.poll(pfds, 500)
+        if pn and pn > 0 then
+          local pr = pfds[peer].revents
+          if pr and (pr.ERR or pr.HUP or pr.NVAL) then break end
+          if pr and pr.IN then
+            local d, _e, eno = p.read(peer, 512)
+            if not d or #d == 0 then
+              if d == "" or (d == nil and eno ~= p.EAGAIN and eno ~= p.EINTR) then break end
+            else
+              abuf = abuf .. d
+              if #abuf > 512 then break end
+              local nl = abuf:find("\n", 1, true)
+              if nl then
+                local line = abuf:sub(1, nl - 1):gsub("\r$", "")
+                rest = abuf:sub(nl + 1)
+                if line:sub(1, 5) == "AUTH " and eq_const(line:sub(6), expected_tok) then
+                  authed = true
+                end
+                break
+              end
+            end
+          end
+        end
+      end
+      if not authed then
+        pcall(p.write, peer, "ERR AUTH\n")
+        pcall(p.close, peer)
       else
-        os.exit(0)
+        local cli = p.socket(p.AF_UNIX, p.SOCK_STREAM, 0)
+        if not cli or not p.connect(cli, {family = p.AF_UNIX, path = sp}) then
+          if cli then pcall(p.close, cli) end
+          pcall(p.write, peer, "TAP_NOT_READY\n")
+          pcall(p.close, peer)
+        else
+          set_mac_filter("")
+          pcall(p.write, peer, banner and ("TAP_READY " .. banner .. "\n") or "TAP_READY_STREAM\n")
+          serve_stream(peer, peer, cli, rest)
+          pcall(p.close, peer)
+        end
       end
     end
   end
+else
+  local sp = arg[1]
+  local cli = assert(p.socket(p.AF_UNIX, p.SOCK_STREAM, 0))
+  assert(p.connect(cli, {family = p.AF_UNIX, path = sp}))
+  p.write(1, arg[2] and ("TAP_READY " .. arg[2] .. "\n") or "TAP_READY_STREAM\n")
+  if arg[3] and #arg[3] > 0 then
+    set_mac_filter(arg[3])
+  end
+  serve_stream(0, 1, cli, "")
 end
-pcall(p.close, cli)
 '''.strip()
+
+STREAM_VERSION = hashlib.sha256(_ROUTER_STREAM_LUA.encode("utf-8")).hexdigest()[:12]
 
 
 def _build_ensure_tap_sh() -> str:
@@ -707,6 +1072,7 @@ def _build_ensure_tap_sh() -> str:
         r'''
 SOCK=/tmp/unihome_bt_tap.sock
 PIDF=/tmp/unihome_bt_tap.pid
+SHPIDF=/tmp/unihome_bt_tap.sh.pid
 VERF=/tmp/unihome_bt_tap.ver
 LUAF=/tmp/unihome_bt_tap.lua
 RUNF=/tmp/unihome_bt_tap_run.sh
@@ -722,10 +1088,16 @@ fi
 
 MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
 TTY=""
-if [ -n "$MP" ]; then
-  TTY=$(ls -l /proc/$MP/fd 2>/dev/null | awk '/\/dev\/tty/{print $NF; exit}')
+if [ -f /tmp/unihome_bt_tap.tty ]; then
+  SAVED_TTY=$(cat /tmp/unihome_bt_tap.tty 2>/dev/null)
+  if [ -n "$SAVED_TTY" ] && [ -L "$SAVED_TTY" ] && [ -e "${SAVED_TTY}.real" ]; then
+    TTY="$SAVED_TTY"
+  fi
 fi
-if [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
+if [ -z "$TTY" ] && [ -n "$MP" ]; then
+  TTY=$(ls -l /proc/$MP/fd 2>/dev/null | awk '$(NF-1)=="->" && $(NF-2)!~/^[012]$/ && $NF ~ /^\/dev\/tty/ && $NF !~ /^\/dev\/(tty|ttyS0)$/{print $NF; exit}')
+fi
+if [ -z "$TTY" ] && [ -L /dev/ttyMSM1 ] && [ -e /dev/ttyMSM1.real ]; then
   TTY=/dev/ttyMSM1
 elif [ -z "$TTY" ] && [ -e /dev/ttyMSM1 ]; then
   TTY=/dev/ttyMSM1
@@ -746,16 +1118,18 @@ cat > "$LUAF" <<'__UH_TAP_LUA__'
         + r'''
 {
   echo '#!/bin/sh'
-  printf "TTY='%s'\nSOCK='%s'\nPIDF='%s'\nVERF='%s'\nLUAF='%s'\nINIT_CFLAG='%s'\nTAP_VER='%s'\n" \
-    "$TTY" "$SOCK" "$PIDF" "$VERF" "$LUAF" "$INIT_CFLAG" "$TAP_VER"
+  printf "TTY='%s'\nSOCK='%s'\nPIDF='%s'\nSHPIDF='%s'\nVERF='%s'\nLUAF='%s'\nINIT_CFLAG='%s'\nTAP_VER='%s'\n" \
+    "$TTY" "$SOCK" "$PIDF" "$SHPIDF" "$VERF" "$LUAF" "$INIT_CFLAG" "$TAP_VER"
   cat <<'__UH_TAP_RUN__'
 trap '' PIPE
+echo "$$" > "$SHPIDF"
 restore_tty() {
+  [ "$(cat "$SHPIDF" 2>/dev/null)" = "$$" ] || return 0
   if [ -e "${TTY}.real" ]; then
     [ -L "$TTY" ] && rm -f "$TTY"
     [ ! -e "$TTY" ] && mv "${TTY}.real" "$TTY"
   fi
-  rm -f "$SOCK" "$PIDF"
+  rm -f "$SOCK" "$PIDF" "$SHPIDF"
   /etc/init.d/miio_bt start >/dev/null 2>&1 || true
 }
 trap restore_tty EXIT INT TERM
@@ -790,6 +1164,7 @@ __UH_TAP_RUN__
 } > "$RUNF"
 chmod 700 "$RUNF"
 
+OLDSHP=$(cat "$SHPIDF" 2>/dev/null)
 if [ -f "$PIDF" ]; then
   OLDP=$(cat "$PIDF" 2>/dev/null)
   if [ -n "$OLDP" ]; then
@@ -802,7 +1177,21 @@ if [ -f "$PIDF" ]; then
     kill -9 "$OLDP" 2>/dev/null || true
   fi
 fi
-rm -f "$SOCK"
+if [ -n "$OLDSHP" ]; then
+  w=0
+  while [ $w -lt 30 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill "$OLDSHP" 2>/dev/null || true
+  w=0
+  while [ $w -lt 10 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill -9 "$OLDSHP" 2>/dev/null || true
+fi
+rm -f "$SOCK" "$PIDF" "$SHPIDF"
 ( trap '' HUP PIPE; exec sh "$RUNF" </dev/null >/tmp/unihome_bt_tap.log 2>&1 ) &
 
 k=0
@@ -823,19 +1212,105 @@ exit 3
     )
 
 
-def _build_stream_sh() -> str:
+def _normalize_mac_filter(macs: Iterable[str] | None) -> tuple[str, ...]:
+    """Normalize MAC strings to sorted unique uppercase 12-hex-char tokens."""
+    if not macs:
+        return ()
+    out: set[str] = set()
+    for raw in macs:
+        cleaned = str(raw or "").strip().replace(":", "").replace("-", "").upper()
+        if len(cleaned) == 12 and all(ch in "0123456789ABCDEF" for ch in cleaned):
+            out.add(cleaned)
+    return tuple(sorted(out))
+
+
+def _build_upload_stream_sh() -> str:
+    return (
+        f"SVER={shlex.quote(STREAM_VERSION)}\n"
+        "umask 077\n"
+        "cat > /tmp/unihome_bt_stream.lua.tmp <<'__UH_STREAM_LUA__'\n"
+        + _ROUTER_STREAM_LUA
+        + "\n__UH_STREAM_LUA__\n"
+        "mv -f /tmp/unihome_bt_stream.lua.tmp /tmp/unihome_bt_stream.lua\n"
+        'printf "%s" "$SVER" > /tmp/unihome_bt_stream.ver\n'
+        "echo STREAM_UPLOADED\n"
+    )
+
+
+def _build_stream_sh(tracked_macs: Sequence[str] = ()) -> str:
+    macs = _normalize_mac_filter(tracked_macs)
+    mac_arg = f" {shlex.quote(','.join(macs))}" if macs else ""
+    if len(mac_arg) > 1024:
+        mac_arg = ""
     return (
         f"TAP_VER={shlex.quote(TAP_VERSION)}\n"
+        f"SVER={shlex.quote(STREAM_VERSION)}\n"
         "SOCK=/tmp/unihome_bt_tap.sock\n"
         "PIDF=/tmp/unihome_bt_tap.pid\n"
         "VERF=/tmp/unihome_bt_tap.ver\n"
+        "SLUA=/tmp/unihome_bt_stream.lua\n"
+        "SVERF=/tmp/unihome_bt_stream.ver\n"
         'if [ ! -S "$SOCK" ] || [ ! -f "$PIDF" ] || [ "$(cat "$VERF" 2>/dev/null)" != "$TAP_VER" ]; then echo TAP_NOT_READY; exit 2; fi\n'
         'TP=$(cat "$PIDF" 2>/dev/null)\n'
         '[ -n "$TP" ] && kill -0 "$TP" 2>/dev/null || { echo TAP_NOT_READY; exit 2; }\n'
+        '[ -f "$SLUA" ] && [ "$(cat "$SVERF" 2>/dev/null)" = "$SVER" ] || { echo STREAM_NOT_READY; exit 4; }\n'
         'MP=$(pidof miio_bt 2>/dev/null | awk \'{print $1}\')\n'
-        "umask 077\ncat > /tmp/unihome_bt_stream.lua <<'__UH_STREAM_LUA__'\n"
-        + _ROUTER_STREAM_LUA
-        + '\n__UH_STREAM_LUA__\ntrap \'\' PIPE\nexec lua /tmp/unihome_bt_stream.lua "$SOCK" "reused=1 pid=$TP miio_bt=${MP:-0}"\n'
+        "trap '' PIPE\n"
+        f'exec lua /tmp/unihome_bt_stream.lua "$SOCK" "reused=1 pid=$TP miio_bt=${{MP:-0}}"{mac_arg}\n'
+    )
+
+
+def _build_ensure_direct_sh(lan_port: int, token: str) -> str:
+    """Build shell command (fed via ``sh -s`` stdin so token never hits argv) to launch LAN TCP bridge."""
+    port_i = validate_port(lan_port)
+    return (
+        "umask 077\n"
+        f"TAP_VER={shlex.quote(TAP_VERSION)}\n"
+        f"SVER={shlex.quote(STREAM_VERSION)}\n"
+        f"PORT={port_i}\n"
+        f"TOK={shlex.quote(token)}\n"
+        "SOCK=/tmp/unihome_bt_tap.sock\n"
+        "PIDF=/tmp/unihome_bt_tap.pid\n"
+        "VERF=/tmp/unihome_bt_tap.ver\n"
+        "SLUA=/tmp/unihome_bt_stream.lua\n"
+        "SVERF=/tmp/unihome_bt_stream.ver\n"
+        "DPIDF=/tmp/unihome_bt_direct.pid\n"
+        "TOKF=/tmp/unihome_bt_direct.tok\n"
+        "DLOG=/tmp/unihome_bt_direct.log\n"
+        'if [ ! -S "$SOCK" ] || [ ! -f "$PIDF" ] || [ "$(cat "$VERF" 2>/dev/null)" != "$TAP_VER" ]; then echo TAP_NOT_READY; exit 2; fi\n'
+        'TP=$(cat "$PIDF" 2>/dev/null)\n'
+        '[ -n "$TP" ] && kill -0 "$TP" 2>/dev/null || { echo TAP_NOT_READY; exit 2; }\n'
+        '[ -f "$SLUA" ] && [ "$(cat "$SVERF" 2>/dev/null)" = "$SVER" ] || { echo STREAM_NOT_READY; exit 4; }\n'
+        'DIRECT_PIDS=""\n'
+        'if [ -f "$DPIDF" ]; then\n'
+        '  OLDD=$(cat "$DPIDF" 2>/dev/null)\n'
+        '  [ -n "$OLDD" ] && DIRECT_PIDS="$OLDD "\n'
+        "fi\n"
+        'PS_PIDS=$(ps w 2>/dev/null | awk -v p="--tcp $PORT " \'index($0, "lua /tmp/unihome_bt_stream.lua") > 0 && index($0, p) > 0 {print $1}\')\n'
+        'for OP in $DIRECT_PIDS$PS_PIDS; do\n'
+        '  case "$OP" in ""|*[!0-9]*) continue ;; esac\n'
+        '  [ "$OP" = "$$" ] || [ "$OP" = "${PPID:-0}" ] && continue\n'
+        '  if [ -r "/proc/$OP/cmdline" ] && ! tr \'\\0\' \' \' < "/proc/$OP/cmdline" 2>/dev/null | grep -q unihome_bt_stream; then continue; fi\n'
+        '  kill "$OP" 2>/dev/null || true\n'
+        "  w=0\n"
+        '  while [ $w -lt 10 ] && kill -0 "$OP" 2>/dev/null; do usleep 100000 2>/dev/null || sleep 1; w=$((w+1)); done\n'
+        '  kill -9 "$OP" 2>/dev/null || true\n'
+        "done\n"
+        'rm -f "$DPIDF"\n'
+        'printf "%s\\n" "$TOK" > "$TOKF"\n'
+        'chmod 600 "$TOKF" 2>/dev/null || true\n'
+        'MP=$(pidof miio_bt 2>/dev/null | awk \'{print $1}\')\n'
+        '( trap \'\' HUP PIPE; exec lua "$SLUA" --tcp "$PORT" "$TOKF" "$SOCK" "reused=1 pid=$TP miio_bt=${MP:-0}" </dev/null >"$DLOG" 2>&1 ) &\n'
+        'echo "$!" > "$DPIDF"\n'
+        "usleep 300000 2>/dev/null || sleep 1\n"
+        'DP=$(cat "$DPIDF" 2>/dev/null)\n'
+        'if [ -n "$DP" ] && kill -0 "$DP" 2>/dev/null; then\n'
+        '  echo "DIRECT_READY port=$PORT"\n'
+        "else\n"
+        '  echo DIRECT_START_FAILED\n'
+        '  tail -n 10 "$DLOG" 2>/dev/null || true\n'
+        "  exit 5\n"
+        "fi\n"
     )
 
 
@@ -847,6 +1322,8 @@ while [ $i -lt 30 ] && pidof miio_bt >/dev/null 2>&1; do
   i=$((i+1))
 done
 killall -9 miio_bt >/dev/null 2>&1 || true
+OLDSHP=$(cat /tmp/unihome_bt_tap.sh.pid 2>/dev/null)
+rm -f /tmp/unihome_bt_tap.sh.pid
 if [ -f /tmp/unihome_bt_tap.pid ]; then
   TP=$(cat /tmp/unihome_bt_tap.pid 2>/dev/null)
   if [ -n "$TP" ]; then
@@ -856,7 +1333,22 @@ if [ -f /tmp/unihome_bt_tap.pid ]; then
       usleep 100000 2>/dev/null || sleep 1
       w=$((w+1))
     done
+    kill -9 "$TP" 2>/dev/null || true
   fi
+fi
+if [ -n "$OLDSHP" ]; then
+  w=0
+  while [ $w -lt 30 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill "$OLDSHP" 2>/dev/null || true
+  w=0
+  while [ $w -lt 10 ] && kill -0 "$OLDSHP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill -9 "$OLDSHP" 2>/dev/null || true
 fi
 RESTORE_TTYS=""
 if [ -f /tmp/unihome_bt_tap.tty ]; then
@@ -869,7 +1361,25 @@ for dev in $RESTORE_TTYS/dev/ttyMSM1 /dev/ttyMSM0; do
     [ ! -e "$dev" ] && mv "${dev}.real" "$dev"
   fi
 done
-rm -f /tmp/unihome_bt_tap.sock /tmp/unihome_bt_tap.pid /tmp/unihome_bt_tap.ver /tmp/unihome_bt_tap.tty /tmp/unihome_bt_tap.lua /tmp/unihome_bt_tap_run.sh /tmp/unihome_bt_stream.lua /tmp/unihome_bt_tap.log
+DIRECT_PIDS=""
+if [ -f /tmp/unihome_bt_direct.pid ]; then
+  DP=$(cat /tmp/unihome_bt_direct.pid 2>/dev/null)
+  [ -n "$DP" ] && DIRECT_PIDS="$DP "
+fi
+PS_DPIDS=$(ps w 2>/dev/null | awk 'index($0, "lua /tmp/unihome_bt_stream.lua --tcp ") > 0 {print $1}')
+for DP in $DIRECT_PIDS$PS_DPIDS; do
+  case "$DP" in ""|*[!0-9]*) continue ;; esac
+  [ "$DP" = "$$" ] || [ "$DP" = "${PPID:-0}" ] && continue
+  if [ -r "/proc/$DP/cmdline" ] && ! tr '\0' ' ' < "/proc/$DP/cmdline" 2>/dev/null | grep -q unihome_bt_stream; then continue; fi
+  kill "$DP" 2>/dev/null || true
+  w=0
+  while [ $w -lt 10 ] && kill -0 "$DP" 2>/dev/null; do
+    usleep 100000 2>/dev/null || sleep 1
+    w=$((w+1))
+  done
+  kill -9 "$DP" 2>/dev/null || true
+done
+rm -f /tmp/unihome_bt_tap.sock /tmp/unihome_bt_tap.pid /tmp/unihome_bt_tap.sh.pid /tmp/unihome_bt_tap.ver /tmp/unihome_bt_tap.tty /tmp/unihome_bt_tap.lua /tmp/unihome_bt_tap_run.sh /tmp/unihome_bt_stream.lua /tmp/unihome_bt_stream.ver /tmp/unihome_bt_stream.lua.tmp /tmp/unihome_bt_tap.log /tmp/unihome_bt_direct.pid /tmp/unihome_bt_direct.tok /tmp/unihome_bt_direct.log
 /etc/init.d/miio_bt start >/dev/null 2>&1 || true
 sleep 1
 MP=$(pidof miio_bt 2>/dev/null | awk '{print $1}')
@@ -898,9 +1408,11 @@ class RouterBleProxyConfig:
     control_enabled: bool = True
     connect_timeout: float = 10.0
     known_hosts: str = ""
+    mode: str = "ssh_tunnel"
+    lan_port: int = _DEFAULT_DIRECT_PORT
 
     def listen_key(self) -> tuple[Any, ...]:
-        """Return fields that affect the active SSH BLE-listening stream."""
+        """Return fields that affect the active BLE-listening stream."""
         return (
             self.host,
             self.port,
@@ -910,6 +1422,8 @@ class RouterBleProxyConfig:
             self.known_hosts,
             self.enabled,
             self.connect_timeout,
+            self.mode,
+            self.lan_port,
         )
 
     @property
@@ -926,6 +1440,12 @@ class RouterBleProxyConfig:
             port = int(port_raw) if port_raw not in (None, "") else 22
         except (TypeError, ValueError):
             port = 22
+        lan_port_raw = raw.get("lan_port", _DEFAULT_DIRECT_PORT)
+        try:
+            lan_port = int(lan_port_raw) if lan_port_raw not in (None, "") else _DEFAULT_DIRECT_PORT
+        except (TypeError, ValueError):
+            lan_port = _DEFAULT_DIRECT_PORT
+        raw_mode = str(raw.get("mode") or "ssh_tunnel").strip().lower() or "ssh_tunnel"
         pid = str(raw.get("proxy_id") or raw.get("id") or "").strip()
         if not pid and host:
             pid = f"router_ble:{host}"
@@ -942,12 +1462,18 @@ class RouterBleProxyConfig:
             control_enabled=bool(raw.get("control_enabled", True)),
             connect_timeout=float(raw.get("connect_timeout") or 10.0),
             known_hosts=str(raw.get("known_hosts") or known_hosts or "").strip(),
+            mode=raw_mode,
+            lan_port=lan_port,
         )
 
     def validated(self) -> RouterBleProxyConfig:
         host = validate_host(self.host)
         user = validate_user(self.user)
         port = validate_port(self.port)
+        lan_port = validate_port(self.lan_port)
+        mode = str(self.mode or "ssh_tunnel").strip().lower() or "ssh_tunnel"
+        if mode not in _VALID_MODES:
+            raise ValueError(f"invalid router BLE mode: {mode!r}")
         kp = str(self.key_path or "").strip()
         if kp.startswith("-"):
             raise ValueError("invalid key_path")
@@ -968,6 +1494,8 @@ class RouterBleProxyConfig:
             control_enabled=bool(self.control_enabled),
             connect_timeout=max(2.0, min(float(self.connect_timeout), 30.0)),
             known_hosts=kh,
+            mode=mode,
+            lan_port=lan_port,
         )
 
     def to_ssh_config(self) -> CentralSshConfig:
@@ -994,6 +1522,8 @@ class RouterBleProxyConfig:
             "control_enabled": self.control_enabled,
             "has_password": bool(self.password),
             "key_path": self.key_path,
+            "mode": self.mode,
+            "lan_port": self.lan_port,
             "kind": "router_ssh",
         }
 
@@ -1196,18 +1726,26 @@ class RouterBleProxyClient:
         *,
         spawn_fn: Callable[..., Awaitable[Any]] | None = None,
         restore_fn: Callable[[RouterBleProxyConfig], Awaitable[dict[str, Any]]] | None = None,
+        tracked_macs: Callable[[], Iterable[str]] | Iterable[str] | None = None,
     ) -> None:
         self.config = config.validated()
         self._on_adv = on_adv
         self._spawn_fn = spawn_fn
         self._restore_fn = restore_fn or restore_router_ble_ssh
+        self._tracked_macs = tracked_macs
+        self._last_pushed_macs: tuple[str, ...] = ()
         self._task: asyncio.Task[None] | None = None
         self._proc: Any = None
+        self._direct_writer: Any = None
+        self._direct_token: str = ""
+        self._io_hub: Any = None
+        self._native_tap_id: int = 0
         self._askpass: str | None = None
         self._stop_ev = asyncio.Event()
         self._legacy_rsa = False
         self._err_tail = ""
         self.connected = False
+        self.active_mode = ""
         self.adv_count = 0
         self.last_adv_ts = 0.0
         self.last_heartbeat_ts = 0.0
@@ -1215,6 +1753,69 @@ class RouterBleProxyClient:
         self.miio_bt_pid = 0
         self.reused_tap = False
         self.last_error = ""
+
+    def set_tracked_macs(self, tracked_macs: Callable[[], Iterable[str]] | Iterable[str] | None) -> None:
+        self._tracked_macs = tracked_macs
+        self.push_tracked_macs()
+        if self._native_tap_id and self._io_hub is not None:
+            self._io_hub.refresh_tracked_macs()
+
+    def _resolve_tracked_macs(self) -> tuple[str, ...]:
+        src = self._tracked_macs
+        if src is None:
+            return ()
+        try:
+            raw = src() if callable(src) else src
+            return _normalize_mac_filter(raw)
+        except Exception:
+            return ()
+
+    def _resolve_tracked_macs_or_none(self) -> tuple[str, ...] | None:
+        src = self._tracked_macs
+        if src is None:
+            return None
+        try:
+            raw = src() if callable(src) else src
+            if raw is None:
+                return None
+            return _normalize_mac_filter(raw)
+        except Exception:
+            return None
+
+    def push_tracked_macs(self, *, force: bool = False) -> bool:
+        """Push updated tracked-MAC allowlist over live stream stdin/socket when changed."""
+        if self._native_tap_id and self._io_hub is not None:
+            self._io_hub.refresh_tracked_macs()
+        macs = self._resolve_tracked_macs()
+        if not force and macs == self._last_pushed_macs:
+            return False
+        if not self.connected:
+            return False
+        if self.active_mode == "lan_direct" and self._direct_writer is None and self._native_tap_id and self._io_hub is not None:
+            send_fn = getattr(self._io_hub, "send_hci_tap", None)
+            if callable(send_fn):
+                try:
+                    send_fn(self._native_tap_id, f"M {','.join(macs)}\n".encode("ascii"))
+                    self._last_pushed_macs = macs
+                    return True
+                except Exception:
+                    return False
+        target = (
+            self._direct_writer
+            if self.active_mode == "lan_direct" and self._direct_writer is not None
+            else getattr(self._proc, "stdin", None) if self._proc is not None else None
+        )
+        if target is None or not callable(getattr(target, "write", None)):
+            return False
+        is_closing = getattr(target, "is_closing", None)
+        if callable(is_closing) and is_closing():
+            return False
+        try:
+            target.write(f"M {','.join(macs)}\n".encode("ascii"))
+            self._last_pushed_macs = macs
+            return True
+        except Exception:
+            return False
 
     @property
     def proxy_id(self) -> str:
@@ -1231,23 +1832,45 @@ class RouterBleProxyClient:
     async def stop(self, *, restore_router: bool = False) -> None:
         self._stop_ev.set()
         task, self._task = self._task, None
-        await self._kill_proc()
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
-        self.connected = False
         ap, self._askpass = self._askpass, None
         if ap:
-            await asyncio.to_thread(_remove_askpass, ap)
-        if restore_router:
-            with contextlib.suppress(Exception):
-                await self._restore_fn(self.config)
+            _remove_askpass(ap)
+        try:
+            w, self._direct_writer = self._direct_writer, None
+            if w is not None:
+                with contextlib.suppress(Exception):
+                    w.close()
+                    await finish_cleanup(w.wait_closed(), grace=1.5)
+            await self._kill_proc()
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await finish_cleanup(task, grace=2.5)
+            self.connected = False
+            self.active_mode = ""
+            if restore_router:
+                with contextlib.suppress(Exception):
+                    await self._restore_fn(self.config)
 
     async def _kill_proc(self) -> None:
         proc, self._proc = self._proc, None
         if proc is not None:
             await finish_cleanup(kill_process(proc))
+
+    @staticmethod
+    async def _reap_proc_and_err(proc: Any, err_task: asyncio.Task[None] | None) -> None:
+        try:
+            if proc is not None:
+                await kill_process(proc)
+        finally:
+            if err_task is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(err_task, timeout=0.5)
+                if not err_task.done():
+                    err_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await err_task
 
     async def _drain_stderr(self, stream: Any) -> None:
         with contextlib.suppress(Exception):
@@ -1284,16 +1907,389 @@ class RouterBleProxyClient:
         msg = (err or out or f"tap setup exited {rc}").strip().splitlines()[-1][:240]
         raise ConnectionError(msg)
 
+    async def _upload_stream_oneshot(self) -> None:
+        rc, out, err, legacy = await _run_ssh_oneshot(
+            self.config,
+            "sh -s",
+            stdin_bytes=_build_upload_stream_sh().encode("utf-8"),
+            timeout=self.config.connect_timeout + 10.0,
+            legacy_rsa=self._legacy_rsa,
+        )
+        if legacy:
+            self._legacy_rsa = True
+        for line in (out or "").splitlines():
+            if line.strip() == "STREAM_UPLOADED":
+                return
+        msg = (err or out or f"stream upload exited {rc}").strip().splitlines()[-1][:240]
+        raise ConnectionError(msg)
+
+    async def _ensure_direct_oneshot(self, token: str) -> None:
+        for _step in range(3):
+            rc, out, err, legacy = await _run_ssh_oneshot(
+                self.config,
+                "sh -s",
+                stdin_bytes=_build_ensure_direct_sh(self.config.lan_port, token).encode("utf-8"),
+                timeout=self.config.connect_timeout + 15.0,
+                legacy_rsa=self._legacy_rsa,
+            )
+            if legacy:
+                self._legacy_rsa = True
+            lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+            if any(ln.startswith("DIRECT_READY") for ln in lines):
+                return
+            if "TAP_NOT_READY" in lines:
+                await self._ensure_tap_oneshot()
+                continue
+            if "STREAM_NOT_READY" in lines:
+                await self._upload_stream_oneshot()
+                continue
+            msg = (err or out or f"direct setup exited {rc}").strip().splitlines()[-1][:240]
+            raise ConnectionError(msg)
+        raise ConnectionError("router BLE direct setup retries exhausted")
+
+    async def _stream_hci(
+        self,
+        reader: Any,
+        *,
+        pause_transport: Any = None,
+        raw_fd: int = -1,
+        eof_label: str = "ssh stream EOF",
+        use_native: bool = True,
+    ) -> None:
+        from unihome.net.io_hub import get_io_hub
+
+        hub = get_io_hub() if use_native else None
+        attached_native = False
+        if hub is not None and pause_transport is not None and raw_fd >= 0:
+            dup_fd = os.dup(raw_fd)
+            pause_transport.pause_reading()
+            buf = getattr(reader, "_buffer", None)
+            leftover = bytes(buf) if buf else b""
+            if buf is not None:
+                buf.clear()
+            closed_fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+            def _on_native_adv(adv_tuple: tuple[Any, ...]) -> None:
+                now = time.monotonic()
+                mac, rssi, atype, name, svc, mfr, mesh_msgs, mesh_bcns = adv_tuple
+                self.last_heartbeat_ts = now
+                adv = Advertisement(
+                    mac=mac,
+                    rssi=rssi,
+                    address_type=atype,
+                    name=name,
+                    service_data=svc,
+                    manufacturer_data=mfr,
+                    mesh_messages=mesh_msgs,
+                    mesh_beacons=mesh_bcns,
+                    source_node=self.proxy_id,
+                    rx_mono=now,
+                )
+                self.adv_count += 1
+                self.last_adv_ts = now
+                self.last_rssi = rssi
+                self._on_adv(adv, self.proxy_id)
+
+            def _on_native_hb() -> None:
+                self.last_heartbeat_ts = time.monotonic()
+
+            def _on_native_closed(reason: str) -> None:
+                if not closed_fut.done():
+                    closed_fut.set_result(reason)
+
+            try:
+                tap_id = hub.attach_hci_tap_fd(
+                    dup_fd,
+                    leftover,
+                    int(_HEARTBEAT_TIMEOUT_S * 1000),
+                    on_adv=_on_native_adv,
+                    on_hb=_on_native_hb,
+                    on_closed=_on_native_closed,
+                    tracked_provider=self._resolve_tracked_macs_or_none,
+                )
+            except Exception:
+                with contextlib.suppress(Exception):
+                    pause_transport.resume_reading()
+                raise
+            self._io_hub = hub
+            self._native_tap_id = tap_id
+            attached_native = True
+            stop_task = asyncio.create_task(self._stop_ev.wait())
+            try:
+                await asyncio.wait(
+                    {closed_fut, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not stop_task.done():
+                    stop_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stop_task
+                hub.close_hci_tap(tap_id)
+                self._native_tap_id = 0
+                self._io_hub = None
+            if closed_fut.done() and not self._stop_ev.is_set():
+                reason = closed_fut.result() or eof_label
+                if "timeout" in reason.lower():
+                    raise TimeoutError(reason)
+                raise ConnectionError(self._err_tail.strip() or reason or eof_label)
+
+        if not attached_native:
+            decoder = _HCI_TAP_DECODER()
+            hb_tail = b""
+            while not self._stop_ev.is_set():
+                try:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=_HEARTBEAT_TIMEOUT_S)
+                except TimeoutError:
+                    raise TimeoutError("router BLE tap heartbeat timeout") from None
+                if not chunk:
+                    raise ConnectionError(self._err_tail.strip() or eof_label)
+                now = time.monotonic()
+                adv_tuples = decoder.feed_adv_reports(chunk, True)
+                hb_window = hb_tail + chunk if hb_tail else chunk
+                hb_tail = hb_window[-3:]
+                if adv_tuples or b"UH\x00\x00" in hb_window:
+                    self.last_heartbeat_ts = now
+                for mac, rssi, atype, name, svc, mfr, mesh_msgs, mesh_bcns in adv_tuples:
+                    adv = Advertisement(
+                        mac=mac,
+                        rssi=rssi,
+                        address_type=atype,
+                        name=name,
+                        service_data=svc,
+                        manufacturer_data=mfr,
+                        mesh_messages=mesh_msgs,
+                        mesh_beacons=mesh_bcns,
+                        source_node=self.proxy_id,
+                        rx_mono=now,
+                    )
+                    self.adv_count += 1
+                    self.last_adv_ts = now
+                    self.last_rssi = rssi
+                    self._on_adv(adv, self.proxy_id)
+
+    async def _run_once_lan_direct(self) -> None:
+        cfg = self.config
+        reached_connected = False
+
+        async def _try_connect(token: str) -> tuple[Any, Any]:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(cfg.host, cfg.lan_port),
+                timeout=cfg.connect_timeout,
+            )
+            try:
+                transport = getattr(writer, "transport", None)
+                sock = transport.get_extra_info("socket") if transport is not None else None
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                writer.write(f"AUTH {token}\n".encode("ascii"))
+                drain = getattr(writer, "drain", None)
+                if callable(drain):
+                    await asyncio.wait_for(drain(), timeout=cfg.connect_timeout)
+                banner_deadline = time.monotonic() + cfg.connect_timeout + 5.0
+                while not self._stop_ev.is_set():
+                    rem = banner_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("router BLE direct handshake timeout")
+                    raw_line = await asyncio.wait_for(reader.readline(), timeout=rem)
+                    if not raw_line:
+                        raise ConnectionError("router BLE direct closed before TAP_READY")
+                    text = raw_line.decode("utf-8", "replace").strip()
+                    if self._parse_ready_line(text):
+                        return reader, writer
+                    if text.startswith("ERR") or text == "TAP_NOT_READY":
+                        raise ConnectionError(text)
+                raise asyncio.CancelledError()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    writer.close()
+                    wc: Any = getattr(writer, "wait_closed", None)
+                    if callable(wc):
+                        await asyncio.wait_for(wc(), timeout=1.0)
+                raise
+
+        reader: Any = None
+        writer: Any = None
+        try:
+            use_native_tcp = self._spawn_fn is None and sys.platform != "win32"
+            hub: Any = None
+            if use_native_tcp:
+                with contextlib.suppress(Exception):
+                    from unihome.net.io_hub import get_io_hub
+
+                    hub = get_io_hub()
+            if hub is not None and callable(getattr(hub, "open_hci_tap_tcp", None)):
+                async def _run_native_direct(token: str) -> None:
+                    nonlocal reached_connected
+                    closed_fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+                    def _on_native_adv(adv_tuple: tuple[Any, ...]) -> None:
+                        now = time.monotonic()
+                        mac, rssi, atype, name, svc, mfr, mesh_msgs, mesh_bcns = adv_tuple
+                        self.last_heartbeat_ts = now
+                        adv = Advertisement(
+                            mac=mac,
+                            rssi=rssi,
+                            address_type=atype,
+                            name=name,
+                            service_data=svc,
+                            manufacturer_data=mfr,
+                            mesh_messages=mesh_msgs,
+                            mesh_beacons=mesh_bcns,
+                            source_node=self.proxy_id,
+                            rx_mono=now,
+                        )
+                        self.adv_count += 1
+                        self.last_adv_ts = now
+                        self.last_rssi = rssi
+                        self._on_adv(adv, self.proxy_id)
+
+                    def _on_native_hb() -> None:
+                        nonlocal reached_connected
+                        self.last_heartbeat_ts = time.monotonic()
+                        if not reached_connected:
+                            reached_connected = True
+                            self.active_mode = "lan_direct"
+                            self.connected = True
+                            self._last_pushed_macs = ()
+                            self.last_error = ""
+                            self.push_tracked_macs()
+
+                    def _on_native_closed(reason: str) -> None:
+                        if not closed_fut.done():
+                            closed_fut.set_result(reason)
+
+                    tap_id = hub.open_hci_tap_tcp(
+                        cfg.host,
+                        cfg.lan_port,
+                        auth_token=token,
+                        heartbeat_timeout_ms=int(_HEARTBEAT_TIMEOUT_S * 1000),
+                        on_adv=_on_native_adv,
+                        on_hb=_on_native_hb,
+                        on_closed=_on_native_closed,
+                        tracked_provider=self._resolve_tracked_macs_or_none,
+                    )
+                    self._io_hub = hub
+                    self._native_tap_id = tap_id
+                    stop_task = asyncio.create_task(self._stop_ev.wait())
+                    try:
+                        await asyncio.wait(
+                            {closed_fut, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not stop_task.done():
+                            stop_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await stop_task
+                        hub.close_hci_tap(tap_id)
+                        self._native_tap_id = 0
+                        self._io_hub = None
+                    if closed_fut.done() and not self._stop_ev.is_set():
+                        reason = closed_fut.result() or "lan_direct stream EOF"
+                        if "timeout" in reason.lower():
+                            raise TimeoutError(reason)
+                        raise ConnectionError(self._err_tail.strip() or reason or "lan_direct stream EOF")
+
+                native_ok = True
+                try:
+                    if self._direct_token:
+                        try:
+                            await _run_native_direct(self._direct_token)
+                        except NotImplementedError:
+                            raise
+                        except Exception:
+                            if reached_connected:
+                                raise
+                    if not reached_connected and not self._stop_ev.is_set():
+                        if not self._direct_token:
+                            self._direct_token = secrets.token_hex(24)
+                        try:
+                            await self._ensure_direct_oneshot(self._direct_token)
+                            await _run_native_direct(self._direct_token)
+                        except Exception:
+                            self._direct_token = secrets.token_hex(24)
+                            raise
+                except NotImplementedError:
+                    native_ok = False
+                if native_ok:
+                    return
+
+            if self._direct_token:
+                with contextlib.suppress(Exception):
+                    reader, writer = await _try_connect(self._direct_token)
+            if writer is None:
+                if not self._direct_token:
+                    self._direct_token = secrets.token_hex(24)
+                try:
+                    await self._ensure_direct_oneshot(self._direct_token)
+                    reader, writer = await _try_connect(self._direct_token)
+                except Exception:
+                    self._direct_token = secrets.token_hex(24)
+                    raise
+            assert reader is not None and writer is not None
+            self._direct_writer = writer
+            self.active_mode = "lan_direct"
+            self.connected = True
+            reached_connected = True
+            self._last_pushed_macs = ()
+            self.last_error = ""
+            self.last_heartbeat_ts = time.monotonic()
+            self.push_tracked_macs()
+
+            transport = getattr(writer, "transport", None)
+            sock = transport.get_extra_info("socket") if transport is not None else None
+            raw_fd = -1
+            if sock is not None:
+                with contextlib.suppress(Exception):
+                    raw_fd = int(sock.fileno())
+            await self._stream_hci(
+                reader,
+                pause_transport=transport,
+                raw_fd=raw_fd,
+                eof_label="lan_direct stream EOF",
+                use_native=self._spawn_fn is None and sys.platform != "win32",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not reached_connected and not self._stop_ev.is_set():
+                raise _LanDirectFallbackError(str(exc)) from exc
+            raise
+        finally:
+            self.connected = False
+            self.active_mode = ""
+            self._last_pushed_macs = ()
+            w, self._direct_writer = self._direct_writer, None
+            if w is not None:
+                with contextlib.suppress(Exception):
+                    w.close()
+                    wc: Any = getattr(w, "wait_closed", None)
+                    if callable(wc):
+                        await finish_cleanup(wc(), grace=1.5)
+
     async def _run_once(self) -> None:
         cfg = self.config
+        if cfg.mode == "lan_direct":
+            try:
+                await self._run_once_lan_direct()
+                return
+            except _LanDirectFallbackError as exc:
+                _LOG.debug(
+                    "Router BLE proxy %s lan_direct unavailable (%s); falling back to ssh_tunnel",
+                    self.proxy_id,
+                    exc,
+                )
         ssh_cfg = cfg.to_ssh_config()
         askpass_holder: list[str] = []
         env: dict[str, str] | None = None
         stream_cmd = _build_stream_sh()
         err_task: asyncio.Task[None] | None = None
         ensured_tap = False
+        uploaded_stream = False
         try:
-            for _phase in range(3):
+            for _phase in range(4):
                 if self._stop_ev.is_set():
                     return
                 if (cfg.password or cfg.known_hosts) and not askpass_holder:
@@ -1325,6 +2321,7 @@ class RouterBleProxyClient:
                 ready = False
                 need_retry_rsa = False
                 need_ensure_tap = False
+                need_upload_stream = False
                 banner_deadline = time.monotonic() + cfg.connect_timeout + 10.0
                 while not self._stop_ev.is_set():
                     rem = banner_deadline - time.monotonic()
@@ -1346,12 +2343,17 @@ class RouterBleProxyClient:
                             need_ensure_tap = True
                             break
                         raise RuntimeError(text)
+                    if text == "STREAM_NOT_READY":
+                        if not uploaded_stream:
+                            need_upload_stream = True
+                            break
+                        raise RuntimeError(text)
                     if self._parse_ready_line(text):
                         ready = True
                         break
                     if text in ("NO_TTY", "TAP_START_TIMEOUT") or text.startswith("ERR"):
                         raise RuntimeError(text)
-                if need_retry_rsa or need_ensure_tap:
+                if need_retry_rsa or need_ensure_tap or need_upload_stream:
                     await self._kill_proc()
                     if err_task is not None:
                         if not err_task.done():
@@ -1362,6 +2364,9 @@ class RouterBleProxyClient:
                     if need_ensure_tap:
                         await self._ensure_tap_oneshot()
                         ensured_tap = True
+                    if need_upload_stream:
+                        await self._upload_stream_oneshot()
+                        uploaded_stream = True
                     continue
                 if not ready:
                     return
@@ -1376,43 +2381,37 @@ class RouterBleProxyClient:
             if askpass_holder:
                 askpass_holder.clear()
 
+            self.active_mode = "ssh_tunnel"
             self.connected = True
+            self._last_pushed_macs = ()
             self.last_error = ""
             self.last_heartbeat_ts = time.monotonic()
-            reader = TapFrameReader()
-            while not self._stop_ev.is_set():
-                try:
-                    chunk = await asyncio.wait_for(stdout.read(4096), timeout=_HEARTBEAT_TIMEOUT_S)
-                except TimeoutError:
-                    raise TimeoutError("router BLE tap heartbeat timeout") from None
-                if not chunk:
-                    raise ConnectionError(self._err_tail.strip() or "ssh stream EOF")
-                now = time.monotonic()
-                prev_hb = reader.heartbeats
-                frames = reader.feed(chunk)
-                if frames or reader.heartbeats != prev_hb:
-                    self.last_heartbeat_ts = now
-                for payload in frames:
-                    advs = parse_hci_le_adv_reports(payload, source_node=self.proxy_id, rx_mono=now)
-                    for adv in advs:
-                        self.adv_count += 1
-                        self.last_adv_ts = now
-                        self.last_rssi = adv.rssi
-                        self._on_adv(adv, self.proxy_id)
+            self.push_tracked_macs()
+
+            sub_t = getattr(self._proc, "_transport", None)
+            pipe_t = sub_t.get_pipe_transport(1) if sub_t is not None else None
+            pipe = pipe_t.get_extra_info("pipe") if pipe_t is not None else None
+            fd = -1
+            if pipe is not None:
+                with contextlib.suppress(Exception):
+                    fd = int(pipe.fileno())
+            await self._stream_hci(
+                stdout,
+                pause_transport=pipe_t,
+                raw_fd=fd,
+                eof_label="ssh stream EOF",
+                use_native=self._spawn_fn is None and sys.platform != "win32",
+            )
         finally:
             self.connected = False
-            await self._kill_proc()
-            if err_task is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(err_task, timeout=0.5)
-                if not err_task.done():
-                    err_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await err_task
+            self.active_mode = ""
+            self._last_pushed_macs = ()
             ap = self._askpass or (askpass_holder[0] if askpass_holder else None)
             self._askpass = None
             if ap:
-                await asyncio.to_thread(_remove_askpass, ap)
+                _remove_askpass(ap)
+            proc, self._proc = self._proc, None
+            await finish_cleanup(self._reap_proc_and_err(proc, err_task), grace=2.5)
 
     async def _run_loop(self) -> None:
         attempt = 0
@@ -1442,6 +2441,7 @@ class RouterBleProxyClient:
         return {
             **self.config.redacted_dict(),
             "connected": self.connected,
+            "active_mode": self.active_mode,
             "adv_count": self.adv_count,
             "last_adv_ts": self.last_adv_ts,
             "last_heartbeat_ts": self.last_heartbeat_ts,
@@ -1462,15 +2462,30 @@ class RouterBleProxyManager:
         known_hosts: str = "",
         spawn_fn: Callable[..., Awaitable[Any]] | None = None,
         restore_fn: Callable[[RouterBleProxyConfig], Awaitable[dict[str, Any]]] | None = None,
+        tracked_macs: Callable[[], Iterable[str]] | Iterable[str] | None = None,
     ) -> None:
         self._on_adv = on_adv
         self._known_hosts = known_hosts
         self._spawn_fn = spawn_fn
         self._restore_fn = restore_fn
+        self._tracked_macs = tracked_macs
         self._configs: dict[str, RouterBleProxyConfig] = {}
         self._clients: dict[str, RouterBleProxyClient] = {}
         self._stop_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_stop_by_pid: dict[str, asyncio.Task[Any]] = {}
         self._running = False
+
+    def set_tracked_macs(self, tracked_macs: Callable[[], Iterable[str]] | Iterable[str] | None) -> None:
+        self._tracked_macs = tracked_macs
+        for cli in self._clients.values():
+            cli.set_tracked_macs(tracked_macs)
+
+    def push_tracked_macs(self, *, force: bool = False) -> int:
+        pushed = 0
+        for cli in tuple(self._clients.values()):
+            if cli.push_tracked_macs(force=force):
+                pushed += 1
+        return pushed
 
     def set_proxies(self, rows: Sequence[RouterBleProxyConfig | Mapping[str, Any]]) -> None:
         parsed: dict[str, RouterBleProxyConfig] = {}
@@ -1494,8 +2509,20 @@ class RouterBleProxyManager:
         if self._running:
             self._reconcile_sync_hint()
 
+    def _track_pid_task(self, pid: str, task: asyncio.Task[Any]) -> None:
+        self._stop_tasks.add(task)
+        self._pending_stop_by_pid[pid] = task
+
+        def _done(done_task: asyncio.Task[Any]) -> None:
+            self._stop_tasks.discard(done_task)
+            if self._pending_stop_by_pid.get(pid) is done_task:
+                self._pending_stop_by_pid.pop(pid, None)
+
+        task.add_done_callback(_done)
+
     def _reconcile_sync_hint(self) -> None:
         # Remove/stop any proxy removed or disabled while running, then start newly enabled ones.
+        to_stop: list[tuple[str, RouterBleProxyClient, bool]] = []
         to_restart: list[tuple[str, RouterBleProxyConfig, RouterBleProxyClient, bool]] = []
         for pid in list(self._clients):
             cfg = self._configs.get(pid)
@@ -1505,40 +2532,69 @@ class RouterBleProxyManager:
                 if cfg is not None and cfg.enabled:
                     to_restart.append((pid, cfg, old, do_restore))
                 else:
-                    t = asyncio.create_task(old.stop(restore_router=do_restore))
-                    self._stop_tasks.add(t)
-                    t.add_done_callback(self._stop_tasks.discard)
+                    to_stop.append((pid, old, do_restore))
             else:
                 self._clients[pid].config = cfg
 
-        async def _swap_and_start(
-            pid: str, cfg: RouterBleProxyConfig, old: RouterBleProxyClient, do_restore: bool
+        async def _stop_after_prev(
+            prev: asyncio.Task[Any] | None,
+            old: RouterBleProxyClient,
+            do_restore: bool,
         ) -> None:
+            if prev is not None and not prev.done():
+                with contextlib.suppress(Exception):
+                    await prev
             await old.stop(restore_router=do_restore)
+
+        async def _swap_and_start(
+            pid: str,
+            cfg: RouterBleProxyConfig,
+            prev: asyncio.Task[Any] | None,
+            old: RouterBleProxyClient | None,
+            do_restore: bool,
+        ) -> None:
+            if prev is not None and not prev.done():
+                with contextlib.suppress(Exception):
+                    await prev
+            if old is not None:
+                await old.stop(restore_router=do_restore)
             if self._running and pid not in self._clients and self._configs.get(pid) == cfg:
                 cli = RouterBleProxyClient(
                     cfg,
                     self._on_adv,
                     spawn_fn=self._spawn_fn,
                     restore_fn=self._restore_fn,
+                    tracked_macs=self._tracked_macs,
                 )
                 self._clients[pid] = cli
                 cli.start()
 
+        for pid, old, do_restore in to_stop:
+            prev = self._pending_stop_by_pid.get(pid)
+            t = asyncio.create_task(_stop_after_prev(prev, old, do_restore))
+            self._track_pid_task(pid, t)
+
         for pid, cfg, old, do_restore in to_restart:
-            t = asyncio.create_task(_swap_and_start(pid, cfg, old, do_restore))
-            self._stop_tasks.add(t)
-            t.add_done_callback(self._stop_tasks.discard)
+            prev = self._pending_stop_by_pid.get(pid)
+            t = asyncio.create_task(_swap_and_start(pid, cfg, prev, old, do_restore))
+            self._track_pid_task(pid, t)
+
         for pid, cfg in self._configs.items():
             if cfg.enabled and pid not in self._clients and not any(p == pid for p, *_ in to_restart):
-                cli = RouterBleProxyClient(
-                    cfg,
-                    self._on_adv,
-                    spawn_fn=self._spawn_fn,
-                    restore_fn=self._restore_fn,
-                )
-                self._clients[pid] = cli
-                cli.start()
+                prev = self._pending_stop_by_pid.get(pid)
+                if prev is not None and not prev.done():
+                    t = asyncio.create_task(_swap_and_start(pid, cfg, prev, None, False))
+                    self._track_pid_task(pid, t)
+                else:
+                    cli = RouterBleProxyClient(
+                        cfg,
+                        self._on_adv,
+                        spawn_fn=self._spawn_fn,
+                        restore_fn=self._restore_fn,
+                        tracked_macs=self._tracked_macs,
+                    )
+                    self._clients[pid] = cli
+                    cli.start()
 
     async def async_apply(
         self,
@@ -1584,6 +2640,7 @@ class RouterBleProxyManager:
                         self._on_adv,
                         spawn_fn=self._spawn_fn,
                         restore_fn=self._restore_fn,
+                        tracked_macs=self._tracked_macs,
                     )
                     self._clients[pid] = cli
                     cli.start()
@@ -1597,6 +2654,7 @@ class RouterBleProxyManager:
                     self._on_adv,
                     spawn_fn=self._spawn_fn,
                     restore_fn=self._restore_fn,
+                    tracked_macs=self._tracked_macs,
                 )
                 self._clients[pid] = cli
                 cli.start()

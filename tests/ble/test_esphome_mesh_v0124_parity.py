@@ -524,7 +524,7 @@ def test_v0126_audit_nearby_topo_cache_sar_seq_iv_io_and_proximity(tmp_path, mon
     st2.update_iv_index(10, iv_update=True, persist=False)
     assert st2.iv_update_in_progress is False and st2.tx_iv_index == 10
 
-    # 4. atomic_write_json calls fsync on byte-identical short-circuit when fsync=True
+    # 4. atomic_write_json skips redundant fsync on byte-identical short-circuit
     target = tmp_path / "same.json"
     atomic_write_json(target, {"a": 1}, fsync=False)
     fsync_calls: list[int] = []
@@ -532,7 +532,7 @@ def test_v0126_audit_nearby_topo_cache_sar_seq_iv_io_and_proximity(tmp_path, mon
     monkeypatch.setattr(os, "fsync", lambda fd: fsync_calls.append(fd))
     try:
         atomic_write_json(target, {"a": 1}, fsync=True)
-        assert len(fsync_calls) == 1
+        assert len(fsync_calls) == 0
     finally:
         monkeypatch.setattr(os, "fsync", orig_fsync)
 

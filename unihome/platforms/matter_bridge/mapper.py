@@ -5,10 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 import json
+import re
 from typing import Any
 
 
 _COLOR_MODES = frozenset({"hs", "rgb", "rgbw", "rgbww", "xy"})
+_SWITCH_VALVE_RE = re.compile(
+    r"水阀|电磁阀|阀门|\bvalve\b|sprinkler|喷淋|灌溉|faucet|水龙头|shower|花洒|淋浴",
+    re.I,
+)
+_SWITCH_PUMP_RE = re.compile(r"\bpump\b|循环泵|水泵", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +54,12 @@ DOMAIN_TO_MATTER: dict[str, MatterClusterSpec] = {
         "Thermostat",
         ("Thermostat", "TemperatureMeasurement"),
         "TemperatureSetting",
+    ),
+    "water_heater": MatterClusterSpec(
+        0x050F,
+        "WaterHeater",
+        ("OnOff", "Thermostat", "WaterHeaterMode"),
+        "TemperatureControl/OnOff/Modes",
     ),
     "cover": MatterClusterSpec(
         0x0202,
@@ -150,13 +162,18 @@ _SENSOR_DEVICE_CLASSES: dict[str, tuple[int, str, tuple[str, ...], str]] = {
     "pm25": (0x002C, "AirQualitySensor", ("AirQuality", "Pm25ConcentrationMeasurement"), "SensorState"),
     "pm10": (0x002C, "AirQualitySensor", ("AirQuality", "Pm10ConcentrationMeasurement"), "SensorState"),
     "carbon_dioxide": (0x002C, "AirQualitySensor", ("AirQuality", "CarbonDioxideConcentrationMeasurement"), "SensorState"),
+    "carbon_monoxide": (0x002C, "AirQualitySensor", ("AirQuality", "CarbonMonoxideConcentrationMeasurement"), "SensorState"),
     "volatile_organic_compounds": (0x002C, "AirQualitySensor", ("AirQuality", "TvocMeasurement"), "SensorState"),
+    "volatile_organic_compounds_parts": (0x002C, "AirQualitySensor", ("AirQuality", "TvocMeasurement"), "SensorState"),
+    "nitrogen_dioxide": (0x002C, "AirQualitySensor", ("AirQuality", "NitrogenDioxideConcentrationMeasurement"), "SensorState"),
+    "ozone": (0x002C, "AirQualitySensor", ("AirQuality", "OzoneConcentrationMeasurement"), "SensorState"),
+    "sulphur_dioxide": (0x002C, "AirQualitySensor", ("AirQuality", "SulphurDioxideConcentrationMeasurement"), "SensorState"),
     "aqi": (0x002C, "AirQualitySensor", ("AirQuality",), "SensorState"),
     "power": (0x0510, "ElectricalSensor", ("ElectricalPowerMeasurement",), "EnergyStorage"),
     "energy": (0x0510, "ElectricalSensor", ("ElectricalEnergyMeasurement",), "EnergyStorage"),
     "voltage": (0x0510, "ElectricalSensor", ("ElectricalPowerMeasurement",), "SensorState"),
     "current": (0x0510, "ElectricalSensor", ("ElectricalPowerMeasurement",), "SensorState"),
-    "battery": (0x0012, "PowerSource", ("PowerSource",), "SensorState"),
+    "battery": (0x0011, "PowerSource", ("PowerSource",), "SensorState"),
     "volume_flow_rate": (0x0306, "FlowSensor", ("FlowMeasurement",), "SensorState"),
 }
 
@@ -172,6 +189,9 @@ _BINARY_DEVICE_CLASSES: dict[str, tuple[int, str, tuple[str, ...], str]] = {
     "smoke": (0x0076, "SmokeCOAlarm", ("SmokeCoAlarm",), "SensorState"),
     "carbon_monoxide": (0x0076, "SmokeCOAlarm", ("SmokeCoAlarm",), "SensorState"),
     "gas": (0x0076, "SmokeCOAlarm", ("SmokeCoAlarm",), "SensorState"),
+    "rain": (0x0044, "RainSensor", ("BooleanState",), "SensorState"),
+    "cold": (0x0041, "WaterFreezeDetector", ("BooleanState",), "SensorState"),
+    "doorbell": (0x0148, "Doorbell", ("BooleanState",), "ObjectDetection"),
 }
 
 _COMPANION_SENSOR_CLUSTERS: dict[str, tuple[str, ...]] = {
@@ -187,6 +207,7 @@ _COMPANION_SENSOR_CLUSTERS: dict[str, tuple[str, ...]] = {
 _PRIMARY_MERGE_PRIORITY: dict[str, int] = {
     "climate": 100,
     "light": 95,
+    "water_heater": 92,
     "cover": 90,
     "lock": 85,
     "fan": 80,
@@ -336,33 +357,7 @@ class BridgeFilter:
         }
 
     def matches(self, entity: EntitySnapshot) -> bool:
-        eid = entity.entity_id.lower()
-        dom = entity.domain.lower()
-        if not eid or dom not in DOMAIN_TO_MATTER:
-            return False
-        if not self.expose_unavailable and entity.state.lower() == "unavailable":
-            return False
-        if eid in self.exclude_entities:
-            return False
-        if eid in self.include_entities:
-            return True
-
-        has_scope = bool(self.domains or self.areas or self.labels)
-        in_scope = True
-        if self.domains and dom not in self.domains:
-            in_scope = False
-        if in_scope and self.areas:
-            in_scope = entity.area_id.lower() in self.areas
-        if in_scope and self.labels:
-            ent_labels = {lbl.lower() for lbl in entity.labels}
-            in_scope = bool(ent_labels.intersection(self.labels))
-
-        if self.mode == "all":
-            return in_scope if has_scope else True
-        if self.mode == "exclude":
-            return not in_scope if has_scope else True
-        # "include": when scope selectors exist, require matching one (or explicit include_entities).
-        return in_scope if has_scope else False
+        return self._matcher()(entity)
 
     def _matcher(self) -> Callable[[EntitySnapshot], bool]:
         exclude = frozenset(self.exclude_entities)
@@ -377,7 +372,10 @@ class BridgeFilter:
         def _match(entity: EntitySnapshot) -> bool:
             eid = entity.entity_id.lower()
             dom = entity.domain.lower()
-            if not eid or dom not in DOMAIN_TO_MATTER:
+            if not eid or (
+                dom not in DOMAIN_TO_MATTER
+                and not (dom == "event" and entity.device_class.lower() == "doorbell")
+            ):
                 return False
             if not expose_unavail and entity.state.lower() == "unavailable":
                 return False
@@ -396,6 +394,7 @@ class BridgeFilter:
                 return in_scope if has_scope else True
             if mode == "exclude":
                 return not in_scope if has_scope else True
+            # "include": when scope selectors exist, require matching one (or explicit include_entities).
             return in_scope if has_scope else False
 
         return _match
@@ -449,9 +448,42 @@ def map_entity_to_matter(entity: EntitySnapshot) -> MatterClusterSpec | None:
         info = _BINARY_DEVICE_CLASSES.get(dclass)
         if info is not None:
             return MatterClusterSpec(*info)
-        return DOMAIN_TO_MATTER["binary_sensor"]
+        if not dclass:
+            return DOMAIN_TO_MATTER["binary_sensor"]
+        return None
 
-    if dom == "media_player" and dclass == "tv":
+    if dom == "switch":
+        if dclass == "outlet":
+            return DOMAIN_TO_MATTER["switch"]
+        txt = f"{entity.entity_id} {entity.name}"
+        if _SWITCH_VALVE_RE.search(txt):
+            return MatterClusterSpec(
+                0x0042,
+                "WaterValve",
+                ("ValveConfigurationAndControl", "OnOff"),
+                "OpenClose",
+            )
+        if _SWITCH_PUMP_RE.search(txt):
+            return MatterClusterSpec(
+                0x0303,
+                "Pump",
+                ("OnOff", "PumpConfigurationAndControl"),
+                "OnOff",
+            )
+        if dclass == "switch":
+            return MatterClusterSpec(0x010F, "MountedOnOffControl", ("OnOff",), "OnOff")
+        return DOMAIN_TO_MATTER["switch"]
+
+    if dom == "event" and dclass == "doorbell":
+        return MatterClusterSpec(0x0148, "Doorbell", ("Switch",), "ObjectDetection")
+
+    if dom == "fan":
+        txt = f"{entity.entity_id} {entity.name}".lower()
+        if any(k in txt for k in ("air_purifier", "purifier", "airfresh", "净化器", "空净")):
+            return MatterClusterSpec(0x002D, "AirPurifier", ("OnOff", "FanControl", "AirQuality"), "FanSpeed/OnOff")
+        return DOMAIN_TO_MATTER["fan"]
+
+    if dom == "media_player" and dclass in ("tv", "projector"):
         return MatterClusterSpec(
             0x0028,
             "BasicVideoPlayer",
@@ -711,7 +743,7 @@ def export_google_assistant_yaml(
 
     lines = [
         "google_assistant:",
-        f"  project_id: {project_id or '<your-gcp-project-id>'}",
+        f"  project_id: {_yaml_scalar(project_id or '<your-gcp-project-id>')}",
         f"  report_state: {'true' if report_state else 'false'}",
     ]
     if report_state:
@@ -723,7 +755,7 @@ def export_google_assistant_yaml(
         ])
     lines.append(f"  expose_by_default: {'true' if bf.mode != 'include' else 'false'}")
     lines.append("  exposed_domains:")
-    lines.extend(f"    - {dom}" for dom in domains)
+    lines.extend(f"    - {_yaml_scalar(dom)}" for dom in domains)
     if lock_explicit:
         lines.append('  # secure_devices_pin: "1234"  # required by Google Assistant to unlock locks')
 
@@ -744,19 +776,23 @@ def export_google_assistant_yaml(
     if bf.include_entities or bf.exclude_entities or exposed_eps:
         lines.append("  entity_config:")
         seen_eids: set[str] = set()
-        for eid in bf.include_entities:
+        for eid in bf.exclude_entities:
+            if eid in seen_eids:
+                continue
             seen_eids.add(eid)
-            lines.append(f"    {eid}:")
+            lines.append(f"    {_yaml_scalar(eid)}:")
+            lines.append("      expose: false")
+        for eid in bf.include_entities:
+            if eid in seen_eids:
+                continue
+            seen_eids.add(eid)
+            lines.append(f"    {_yaml_scalar(eid)}:")
             lines.append("      expose: true")
             _append_entity_meta(ep_by_eid.get(eid))
-        for eid in bf.exclude_entities:
-            seen_eids.add(eid)
-            lines.append(f"    {eid}:")
-            lines.append("      expose: false")
         for ep in exposed_eps:
             if ep.entity_id not in seen_eids:
                 seen_eids.add(ep.entity_id)
-                lines.append(f"    {ep.entity_id}:")
+                lines.append(f"    {_yaml_scalar(ep.entity_id)}:")
                 if bf.mode == "include":
                     lines.append("      expose: true")
                 _append_entity_meta(ep)

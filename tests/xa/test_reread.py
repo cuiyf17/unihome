@@ -39,7 +39,7 @@ async def test_reconnect_reads_every_device_once_within_2s(hass, harness):
     assert not rt.supervisor.reads._pending
     t.health.connected = True
     sup._tick()
-    await asyncio.sleep(0.6)
+    await _until(lambda: t.reads == {"1001": 2, "1002": 2})
     await hass.async_block_till_done()
     assert t.reads == {"1001": 2, "1002": 2}
     assert rt.value("1001", 2, 1) is False         # the missed change is picked up
@@ -50,7 +50,7 @@ async def test_reconnect_reads_every_device_once_within_2s(hass, harness):
     sup._tick()
     t.health.connected = True
     sup._tick()
-    await asyncio.sleep(0.6)
+    await _until(lambda: sup.reads.skipped >= 2)
     await hass.async_block_till_done()
     assert t.reads == {"1001": 2, "1002": 2}
     assert sup.reads.skipped == 2

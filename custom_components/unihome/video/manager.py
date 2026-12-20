@@ -18,12 +18,21 @@ from .._util import (
     get_device_by_did,
     iter_device_entries,
     iter_entity_entries,
+    iter_pairs,
     norm_host as _norm_host,
     norm_mac_colon as _norm_mac_colon,
+    run_blocking,
     update_entry_options,
 )
 from ..const import DOMAIN
 from ..core.redact import MASK
+from ._still_cache import StillImageCache
+from .archive import (
+    DEFAULT_ARCHIVE_OPTIONS,
+    VideoClipArchive,
+    normalize_archive_options,
+    resolve_archive_dir,
+)
 from .g2h import (
     _RAW_G2H_NAME_RE,
     async_enable_g2h_ram_rtsp,
@@ -52,6 +61,7 @@ DEFAULT_VIDEO_OPTIONS: dict[str, Any] = {
     "idle_ttl_s": 45,
     "sources": {},
     "lock_cameras": {},
+    "archive": dict(DEFAULT_ARCHIVE_OPTIONS),
 }
 
 _ALLOWED_KINDS = ("g2h_ram", "aqara_rtsp", "rtsp")
@@ -231,6 +241,7 @@ def normalize_video_options(raw: Any) -> dict[str, Any]:
         "idle_ttl_s": ttl,
         "sources": sources,
         "lock_cameras": lock_cams,
+        "archive": normalize_archive_options(src_map.get("archive")),
     }
 
 
@@ -251,6 +262,7 @@ class VideoManager:
         cfg = self.config()
         self.supervisor = Go2RtcSupervisor(hass, idle_ttl_s=float(cfg["idle_ttl_s"]))
         self.xiaomi = XiaomiVideoAuth(hass, runtime, token_store=token_store)
+        self.archive = VideoClipArchive(hass, self, runtime)
         self.provider: UniHomeWebRTCProvider | None = None
         self._provider_unsub: Callable[[], None] | None = None
         self._camera_adder: Callable[[list[Any]], None] | None = None
@@ -267,10 +279,15 @@ class VideoManager:
         self._g2h_rtsp_ready_until: dict[str, float] = {}
         self._g2h_activate_locks: dict[str, asyncio.Lock] = {}
         self._aqara_pro_urls_cache: OrderedDict[tuple[str, str], tuple[float, list[str]]] = OrderedDict()
-        self._direct_still_cache: OrderedDict[str, tuple[bytes | None, float]] = OrderedDict()
-        self._direct_still_cache_bytes: int = 0
-        self._direct_still_inflight: dict[str, asyncio.Task[bytes | None]] = {}
-        self._direct_still_gen: dict[str, int] = {}
+        self._direct_still = StillImageCache(
+            ttl_s=_DIRECT_STILL_TTL_S,
+            neg_ttl_s=_DIRECT_STILL_NEG_TTL_S,
+            max_entries=_DIRECT_STILL_MAX_ENTRIES,
+            max_bytes=lambda: _DIRECT_STILL_MAX_BYTES,
+        )
+        self._direct_still_cache = self._direct_still.cache
+        self._direct_still_inflight = self._direct_still.inflight
+        self._direct_still_gen = self._direct_still.gen
         self._direct_still_source_sigs: dict[str, tuple[Any, ...]] = {
             sid: self._direct_source_still_sig(row) for sid, row in cfg["sources"].items()
         }
@@ -294,6 +311,14 @@ class VideoManager:
         self._initial_scan_handle: asyncio.TimerHandle | None = None
         self._initial_scan_task: asyncio.Task[None] | None = None
         self._preload_task: asyncio.Task[None] | None = None
+
+    @property
+    def _direct_still_cache_bytes(self) -> int:
+        return self._direct_still.total_bytes
+
+    @_direct_still_cache_bytes.setter
+    def _direct_still_cache_bytes(self, value: int) -> None:
+        self._direct_still.total_bytes = max(0, int(value))
 
     @staticmethod
     def _direct_source_still_sig(row: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -341,6 +366,7 @@ class VideoManager:
                             self._initial_scan_task = asyncio.create_task(self._async_initial_scan())
 
                     self._initial_scan_handle = loop.call_later(0.05, _kick)
+        self.archive.start()
 
     async def _async_initial_scan(self) -> None:
         with contextlib.suppress(Exception):
@@ -387,8 +413,8 @@ class VideoManager:
                 if not task.done():
                     task.cancel()
                 tasks_to_await.append(task)
+        tasks_to_await.extend(self._direct_still.drain_tasks())
         for task in (
-            *self._direct_still_inflight.values(),
             *self._port_recheck_tasks.values(),
             *self._host_probe_inflight.values(),
             *self._g2h_auto_heal_tasks.values(),
@@ -396,7 +422,6 @@ class VideoManager:
             if not task.done():
                 task.cancel()
             tasks_to_await.append(task)
-        self._direct_still_inflight.clear()
         self._port_recheck_tasks.clear()
         self._port_recheck_inflight.clear()
         self._host_probe_inflight.clear()
@@ -410,6 +435,7 @@ class VideoManager:
         if self.provider is not None:
             await self.provider.async_close_all_sessions()
         await self.supervisor.async_stop()
+        await self.archive.async_stop()
         await self.xiaomi.async_close()
         self._direct_entities.clear()
         self._camera_adder = None
@@ -1068,6 +1094,14 @@ class VideoManager:
                 if not ir_eid and ereg is not None:
                     with contextlib.suppress(Exception):
                         ir_eid = ereg.async_get_entity_id("switch", DOMAIN, f"unihome_video_ir_{sid}") or ""
+            def _is_reg_disabled(entity_id: str) -> bool:
+                if not entity_id or ereg is None:
+                    return False
+                with contextlib.suppress(Exception):
+                    entry_obj = ereg.async_get(entity_id)
+                    return entry_obj is not None and getattr(entry_obj, "disabled_by", None) is not None
+                return False
+
             ent_list = [{
                 "key": "camera",
                 "entity_id": eid,
@@ -1075,7 +1109,7 @@ class VideoManager:
                 "platform": "camera",
                 "domain": "camera",
                 "primary": True,
-                "disabled": False,
+                "disabled": _is_reg_disabled(eid),
                 "cur_val": state_val,
                 "state": state_val,
             }] if eid else []
@@ -1085,17 +1119,20 @@ class VideoManager:
                 if ir_val is None and sid in self._ir_state_by_sid:
                     ir_val = "on" if self._ir_state_by_sid[sid] else "off"
                 ir_val = str(ir_val or "unknown")
-                ent_list.append({
+                ir_row: dict[str, Any] = {
                     "key": "ir_led",
                     "entity_id": ir_eid,
                     "name": "红外夜视补光",
                     "platform": "switch",
                     "domain": "switch",
                     "primary": False,
-                    "disabled": False,
+                    "disabled": _is_reg_disabled(ir_eid),
                     "cur_val": ir_val,
                     "state": ir_val,
-                })
+                }
+                if kind == "g2h_ram":
+                    ir_row["video_sid"] = sid
+                ent_list.append(ir_row)
             did = f"video_{sid}"
             rows.append({
                 "did": did,
@@ -1193,7 +1230,12 @@ class VideoManager:
         self._direct_still_source_sigs = new_sigs
         self.supervisor.idle_ttl_s = float(cfg["idle_ttl_s"])
         self.sync_direct_cameras()
+        self.archive.apply_options()
         self._last_applied_cfg = cfg
+
+    def note_device_event(self, did: str) -> None:
+        """Notify the event clip archive when a camera/doorbell event arrives."""
+        self.archive.note_device_event(did)
 
     def apply_options_if_needed(self) -> None:
         """Apply live video options only when normalized config has changed since last application."""
@@ -1602,46 +1644,21 @@ class VideoManager:
         return await self.xiaomi.async_get_cloud_event_still(did, model)
 
     def _drop_direct_still(self, source_id: str) -> None:
-        popped = self._direct_still_cache.pop(source_id, None)
-        if popped is not None and popped[0] is not None:
-            self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(popped[0]))
+        self._direct_still.drop(source_id)
 
     def _clear_direct_still_cache(self) -> None:
-        self._direct_still_cache.clear()
-        self._direct_still_cache_bytes = 0
+        self._direct_still.clear_entries()
 
     def _invalidate_direct_still(self, source_id: str, *, cancel_inflight: bool = True) -> None:
         if not source_id:
             return
-        self._direct_still_gen[source_id] = self._direct_still_gen.get(source_id, 0) + 1
-        self._drop_direct_still(source_id)
-        task = self._direct_still_inflight.pop(source_id, None)
-        if cancel_inflight and task is not None and not task.done():
-            task.cancel()
+        self._direct_still.invalidate(source_id, cancel_inflight=cancel_inflight)
 
     def _prune_direct_still_cache(self, now: float) -> None:
-        for k, (data, ts) in list(self._direct_still_cache.items()):
-            ttl = _DIRECT_STILL_TTL_S if data is not None else _DIRECT_STILL_NEG_TTL_S
-            if (now - ts) >= ttl:
-                self._direct_still_cache.pop(k, None)
-                if data is not None:
-                    self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(data))
+        self._direct_still.prune(now)
 
     def _cache_direct_still(self, source_id: str, data: bytes | None, now: float) -> None:
-        self._prune_direct_still_cache(now)
-        self._drop_direct_still(source_id)
-        if data is not None and (len(data) <= 0 or len(data) > _DIRECT_STILL_MAX_BYTES):
-            return
-        data_len = len(data) if data is not None else 0
-        while self._direct_still_cache and (
-            len(self._direct_still_cache) >= _DIRECT_STILL_MAX_ENTRIES
-            or (data_len > 0 and self._direct_still_cache_bytes + data_len > _DIRECT_STILL_MAX_BYTES)
-        ):
-            _, (evicted, _) = self._direct_still_cache.popitem(last=False)
-            if evicted is not None:
-                self._direct_still_cache_bytes = max(0, self._direct_still_cache_bytes - len(evicted))
-        self._direct_still_cache[source_id] = (data, now)
-        self._direct_still_cache_bytes += data_len
+        self._direct_still.put(source_id, data, now, reject_empty=True)
 
     def _direct_still_result_valid(
         self,
@@ -1652,7 +1669,7 @@ class VideoManager:
     ) -> bool:
         if self._is_stopped(stop_epoch):
             return False
-        if gen is not None and self._direct_still_gen.get(source_id, 0) != gen:
+        if not self._direct_still.is_gen_current(source_id, gen):
             return False
         return source_id in self.enabled_direct_sources()
 
@@ -1723,6 +1740,22 @@ class VideoManager:
                 timeout=1.2,
                 method="DESCRIBE",
             )
+            eff_row: Mapping[str, Any] = row
+            if not probe.get("ok") and probe.get("status") == 404 and (fb_path := ezviz_fallback_path(chan)):
+                fb_probe = await async_probe_rtsp(
+                    build_rtsp_url(
+                        host=host,
+                        port=cfg_port,
+                        path=fb_path,
+                        username=str(row.get("username") or ""),
+                        password=str(row.get("password") or ""),
+                    ),
+                    timeout=1.2,
+                    method="DESCRIBE",
+                )
+                if fb_probe.get("ok"):
+                    probe = fb_probe
+                    eff_row = {**row, "path": fb_path, "sub_path": infer_rtsp_sub_path(fb_path)}
             if host and not self._is_stopped(stop_epoch):
                 if probe.get("ok") or probe.get("status"):
                     self._record_host_ports(host, {cfg_port}, invalidate_still=False)
@@ -1732,7 +1765,7 @@ class VideoManager:
                 if self._direct_still_result_valid(source_id, stop_epoch=stop_epoch, gen=gen):
                     self._cache_direct_still(source_id, None, time.monotonic())
                 return None
-            urls = self.build_source_stream_urls(row)
+            urls = self.build_source_stream_urls(eff_row)
         if not urls or self._is_stopped(stop_epoch):
             if self._direct_still_result_valid(source_id, stop_epoch=stop_epoch, gen=gen):
                 self._cache_direct_still(source_id, None, time.monotonic())
@@ -1748,29 +1781,18 @@ class VideoManager:
         row = self.enabled_direct_sources().get(source_id)
         if not row:
             return None
-        now = time.monotonic()
-        self._prune_direct_still_cache(now)
-        cached = self._direct_still_cache.get(source_id)
-        if cached is not None:
-            self._direct_still_cache.move_to_end(source_id)
-            return cached[0]
+        hit, cached_val = self._direct_still.get(source_id, time.monotonic())
+        if hit:
+            return cached_val
         inflight = self._direct_still_inflight.get(source_id)
         if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
         stop_epoch = self._stop_epoch
-        gen = self._direct_still_gen.get(source_id, 0)
+        gen = self._direct_still.current_gen(source_id)
         task = asyncio.create_task(
             self._async_fetch_direct_still(source_id, row, stop_epoch=stop_epoch, gen=gen)
         )
-        self._direct_still_inflight[source_id] = task
-
-        def _cleanup_inflight(done_task: asyncio.Task[bytes | None]) -> None:
-            if self._direct_still_inflight.get(source_id) is done_task:
-                self._direct_still_inflight.pop(source_id, None)
-            if not done_task.cancelled():
-                done_task.exception()
-
-        task.add_done_callback(_cleanup_inflight)
+        self._direct_still.track_task(source_id, task)
         return await asyncio.shield(task)
 
     def _iter_camera_states(self) -> list[Any]:
@@ -1961,6 +1983,7 @@ class VideoManager:
                     item["entity_id"] = ent.entity_id
 
         xm_status = await self.xiaomi.async_status()
+        arc_status = await self.archive.async_status()
         return {
             "enabled": cfg["enabled"],
             "engine": self.supervisor.status_dict(),
@@ -1968,6 +1991,7 @@ class VideoManager:
             "sources": sorted(merged.values(), key=lambda r: (str(r.get("kind") or ""), str(r.get("name") or "").lower())),
             "lock_cameras": dict(cfg["lock_cameras"]),
             "camera_choices": self.list_camera_choices(),
+            "archive": arc_status,
         }
 
     def _save_config(self, cfg: dict[str, Any]) -> None:
@@ -2017,8 +2041,8 @@ class VideoManager:
                     dev_id = getattr(reg_e, "device_id", None) if reg_e is not None else None
                     if dev_id:
                         dev = dr.async_get(self.hass).async_get(dev_id)
-                        for ns, ident in (getattr(dev, "identifiers", ()) or ()):
-                            if ns == DOMAIN and isinstance(ident, str) and not ident.startswith("video_"):
+                        for ns, ident in iter_pairs(getattr(dev, "identifiers", ())):
+                            if ns == DOMAIN and ident and not ident.startswith("video_"):
                                 self.xiaomi.invalidate_still(ident)
                                 inval_did = True
             if not inval_did and not inval_direct and not is_third_party:
@@ -2032,7 +2056,7 @@ class VideoManager:
                 has_img = bool(getattr(img, "content", None))
                 return {"ok": has_img, "entity_id": cam_eid, "has_image": has_img}
             except Exception as err:
-                return {"ok": False, "entity_id": cam_eid, "has_image": False, "error": str(err)}
+                return {"ok": False, "entity_id": cam_eid, "has_image": False, "error": scrub_media_url(str(err))}
 
         if action == "scan":
             await self.async_scan(timeout=1.8)
@@ -2170,7 +2194,12 @@ class VideoManager:
             path = str(raw_cfg.get("path") or base_src.get("path") or _default_path(kind))
             user = str(raw_cfg.get("username") if "username" in raw_cfg else base_src.get("username") or "")
             raw_pw = str(raw_cfg.get("password") or "")
-            pw = str(existing.get("password") or base_src.get("password") or "") if (not raw_pw or raw_pw == MASK) else raw_pw
+            saved_host = _norm_host(str(base_src.get("host") or ""))
+            same_host = not saved_host or host == saved_host
+            if same_host and (raw_pw == MASK or (not raw_pw and bool(raw_cfg.get("keep_password", True)))):
+                pw = str(existing.get("password") or base_src.get("password") or "")
+            else:
+                pw = "" if raw_pw == MASK else raw_pw
             url = build_rtsp_url(host=host, port=port, path=path, username=user, password=pw)
             res = await async_probe_rtsp(url, timeout=3.0, method="DESCRIBE")
             if res.get("status") == 404 and (fb_path := ezviz_fallback_path(path)):
@@ -2250,5 +2279,146 @@ class VideoManager:
                 raise ValueError("source id is required")
             res = await self.async_set_source_ir_led(sid, bool(raw_cfg.get("enabled", True)))
             return {**res, "video": await self.async_build_panel_summary()}
+
+        if action == "archive_save":
+            next_arc = normalize_archive_options(raw_cfg)
+            await run_blocking(
+                self.hass,
+                resolve_archive_dir,
+                self.hass,
+                next_arc["storage_dir"],
+                validate_writable=bool(next_arc["enabled"]),
+            )
+            self._save_config({**cfg, "archive": next_arc})
+            if next_arc["enabled"]:
+                await self.archive.async_prune()
+            return {"ok": True, "video": await self.async_build_panel_summary()}
+
+        if action == "archive_device_save":
+            did_s = str(raw_cfg.get("did") or "").strip()[:64]
+            if not did_s:
+                raise ValueError("did is required")
+            cur_arc = normalize_archive_options(cfg.get("archive"))
+            eligible_dids = [e["did"] for e in self.archive.eligible_devices()]
+            mode = str(cur_arc.get("selection_mode") or "all")
+            devs = list(cur_arc.get("devices") or [])
+            ov_map = {k: dict(v) for k, v in (cur_arc.get("device_overrides") or {}).items()}
+            next_enabled = bool(cur_arc.get("enabled", False))
+
+            has_toggle = "selected" in raw_cfg or "enabled" in raw_cfg
+            if has_toggle:
+                want = bool(raw_cfg.get("selected") if "selected" in raw_cfg else raw_cfg.get("enabled"))
+                if want:
+                    if did_s not in eligible_dids:
+                        raise ValueError("device is not eligible for Xiaomi event clip archiving")
+                    if not next_enabled and not devs and mode == "all":
+                        # Turning on a specific camera when global archive was off selects just this camera.
+                        next_enabled = True
+                        mode = "selected"
+                        devs = [did_s]
+                    else:
+                        next_enabled = True
+                        if mode == "selected" and did_s not in devs:
+                            devs.append(did_s)
+                else:
+                    if mode == "all":
+                        mode = "selected"
+                        devs = [d for d in eligible_dids if d != did_s]
+                    else:
+                        devs = [d for d in devs if d != did_s]
+
+            if "override" in raw_cfg:
+                raw_ov = raw_cfg.get("override")
+                if isinstance(raw_ov, Mapping):
+                    ov_map[did_s] = dict(raw_ov)
+                else:
+                    ov_map.pop(did_s, None)
+            elif any(k in raw_cfg for k in ("max_mb", "max_days", "max_files")):
+                dev_ov = dict(ov_map.get(did_s) or {})
+                for k in ("max_mb", "max_days", "max_files"):
+                    if k in raw_cfg:
+                        val = raw_cfg.get(k)
+                        if val in (None, "") or (k == "max_mb" and val in (0, "0")):
+                            dev_ov.pop(k, None)
+                        else:
+                            dev_ov[k] = val
+                if dev_ov:
+                    ov_map[did_s] = dev_ov
+                else:
+                    ov_map.pop(did_s, None)
+
+            next_arc = normalize_archive_options({
+                **cur_arc,
+                "enabled": next_enabled,
+                "selection_mode": mode,
+                "devices": devs,
+                "device_overrides": ov_map,
+            })
+            await run_blocking(
+                self.hass,
+                resolve_archive_dir,
+                self.hass,
+                next_arc["storage_dir"],
+                validate_writable=bool(next_arc["enabled"]),
+            )
+            self._save_config({**cfg, "archive": next_arc})
+            if next_arc["enabled"]:
+                await self.archive.async_prune()
+            return {
+                "ok": True,
+                "video": await self.async_build_panel_summary(),
+                "device": await self.archive.async_device_summary(did_s),
+            }
+
+        if action == "archive_sync":
+            did_s = str(raw_cfg.get("did") or "").strip() or None
+            filter_did = str(raw_cfg.get("filter_did") or "").strip() or None
+            try:
+                lim = min(200, max(1, int(raw_cfg.get("limit") or 60)))
+            except (TypeError, ValueError):
+                lim = 60
+            res = await self.archive.async_sync(did=did_s)
+            out: dict[str, Any] = {
+                **res,
+                "video": await self.async_build_panel_summary(),
+                "clips": await self.archive.async_list_clips(did=filter_did, limit=lim),
+            }
+            if did_s:
+                out["device"] = await self.archive.async_device_summary(did_s)
+            elif filter_did:
+                out["device"] = await self.archive.async_device_summary(filter_did)
+            return out
+
+        if action == "archive_list":
+            did_s = str(raw_cfg.get("filter_did") or raw_cfg.get("did") or "").strip() or None
+            try:
+                lim = min(200, max(1, int(raw_cfg.get("limit") or 60)))
+            except (TypeError, ValueError):
+                lim = 60
+            out_list: dict[str, Any] = {
+                "ok": True,
+                "clips": await self.archive.async_list_clips(did=did_s, limit=lim),
+            }
+            if did_s:
+                out_list["device"] = await self.archive.async_device_summary(did_s)
+            return out_list
+
+        if action == "archive_delete":
+            did_s = str(raw_cfg.get("did") or "").strip()
+            fn_s = str(raw_cfg.get("filename") or "").strip()
+            filter_did = str(raw_cfg.get("filter_did") or "").strip() or None
+            if not did_s or not fn_s:
+                raise ValueError("did and filename are required")
+            try:
+                lim = min(200, max(1, int(raw_cfg.get("limit") or 60)))
+            except (TypeError, ValueError):
+                lim = 60
+            deleted = await self.archive.async_delete_clip(did_s, fn_s)
+            return {
+                "ok": deleted,
+                "video": await self.async_build_panel_summary(),
+                "clips": await self.archive.async_list_clips(did=filter_did, limit=lim),
+                "device": await self.archive.async_device_summary(filter_did or did_s),
+            }
 
         raise ValueError(f"unsupported video action: {action}")

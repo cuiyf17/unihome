@@ -52,56 +52,53 @@ def _check_finite(obj: Any) -> None:
                     stack.append(item)
 
 
-def dumps_compact(obj: Any, **kw: Any) -> str:
-    if not kw:
-        if _orjson is not None:
-            try:
-                return _orjson.dumps(obj).decode("utf-8")
-            except TypeError:
-                pass
-        return _COMPACT_ENC.encode(obj)
-    if kw.get("ensure_ascii") is True:
-        return json.dumps(obj, separators=_SEP, **kw)
-    if len(kw) == 1 and kw.get("allow_nan") is False:
-        if _orjson is not None:
+_ORJSON_SUPPORTED_KWS = frozenset({"ensure_ascii", "allow_nan", "sort_keys", "default"})
+
+
+def _orjson_bytes(obj: Any, kw: dict[str, Any]) -> bytes | None:
+    """Return orjson bytes when options preserve stdlib ``json.dumps`` semantics."""
+    if _orjson is None:
+        return None
+    if kw:
+        for key in kw:
+            if key not in _ORJSON_SUPPORTED_KWS:
+                return None
+    opt = _orjson.OPT_SORT_KEYS if kw.get("sort_keys") is True else 0
+    require_ascii = kw.get("ensure_ascii", True) is not False
+    if "allow_nan" in kw:
+        if kw["allow_nan"] is False:
             _check_finite(obj)
-            try:
-                return _orjson.dumps(obj).decode("utf-8")
-            except TypeError:
-                pass
+        else:
+            return None
+    default_fn = kw.get("default")
+    if default_fn is not None and not callable(default_fn):
+        return None
+    try:
+        if default_fn is not None:
+            raw = _orjson.dumps(obj, default=default_fn, option=opt) if opt else _orjson.dumps(obj, default=default_fn)
+        else:
+            raw = _orjson.dumps(obj, option=opt) if opt else _orjson.dumps(obj)
+    except TypeError:
+        return None
+    if require_ascii and not raw.isascii():
+        return None
+    return raw
+
+
+def dumps_compact(obj: Any, **kw: Any) -> str:
+    if (fast := _orjson_bytes(obj, kw)) is not None:
+        return fast.decode("utf-8")
+    if not kw:
+        return _COMPACT_ENC.encode(obj)
+    if len(kw) == 1 and kw.get("allow_nan") is False:
         return _COMPACT_ENC_NO_NAN.encode(obj)
-    if _orjson is not None and len(kw) == 1 and kw.get("sort_keys") is True:
-        try:
-            return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS).decode("utf-8")
-        except TypeError:
-            pass
     return json.dumps(obj, separators=_SEP, **kw)
 
 
 def dumps_bytes(obj: Any, **kw: Any) -> bytes:
-    if not kw:
-        if _orjson is not None:
-            try:
-                return _orjson.dumps(obj)
-            except TypeError:
-                pass
-        return _COMPACT_ENC.encode(obj).encode("utf-8")
-    if kw.get("ensure_ascii") is True:
-        return json.dumps(obj, separators=_SEP, **kw).encode("utf-8")
-    if len(kw) == 1 and kw.get("allow_nan") is False:
-        if _orjson is not None:
-            _check_finite(obj)
-            try:
-                return _orjson.dumps(obj)
-            except TypeError:
-                pass
-        return _COMPACT_ENC_NO_NAN.encode(obj).encode("utf-8")
-    if _orjson is not None and len(kw) == 1 and kw.get("sort_keys") is True:
-        try:
-            return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
-        except TypeError:
-            pass
-    return json.dumps(obj, separators=_SEP, **kw).encode("utf-8")
+    if (fast := _orjson_bytes(obj, kw)) is not None:
+        return fast
+    return dumps_compact(obj, **kw).encode("utf-8")
 
 
 def _stdlib_loads(text: str) -> Any:

@@ -1072,6 +1072,7 @@ try {
   assert.match(lightSensTab, /灯已工作时间[\s\S]*开灯次数[\s\S]*遥控器列表/);
 
   // Offloaded root-view handleRootAction: key_save, set_default/set_discard, flt_discard, cloud_cancel
+  await new Promise((r) => setTimeout(r, 0));
   sent.length = 0; sentMsgs.length = 0;
   el._s.keyDraft["11:22:33:44:55:66"] = "00112233445566778899aabbccddeeff";
   el._s.devices.push({ did: "ble_key_1", name: "钥匙测试", model: "a.sensor_ht.b", mac: "11:22:33:44:55:66", bindkey: "missing", entities: [] });
@@ -1459,6 +1460,75 @@ try {
     assert.match(htHtml, /data-fn="ht_range" data-val="30d"/);
     assert.match(htHtml, /<svg[^>]+ht-svg[^>]*>[\s\S]*<path d="M /);
     assert.doesNotMatch(htHtml, /undefined|NaN|\[object /);
+
+    // HT CSS hides SVG [hidden] scrub overlay; single-point renders 1 X-axis tick, guide line, and note; lock device skips HT hero
+    assert.match(readFileSync(`${dir}/device-view.js`, "utf8"), /\.ht-svg \[hidden\]\{display:none !important\}/);
+    const htSingleDev = {
+      did: "ht_single_1", name: "厨房温湿度", model: "linp.sensor_ht.ks2bb", room: "厨房",
+      protocol: "ble", online: true, path: "ble_mesh",
+      entities: [
+        { key: "temp", platform: "sensor", name: "温度", device_class: "temperature", unit: "°C", entity_id: "sensor.ht_s_temp" },
+        { key: "hum", platform: "sensor", name: "湿度", device_class: "humidity", unit: "%", entity_id: "sensor.ht_s_hum" },
+      ],
+    };
+    hass.states["sensor.ht_s_temp"] = { state: "21.8", attributes: { unit_of_measurement: "°C" }, last_updated: new Date().toISOString() };
+    hass.states["sensor.ht_s_hum"] = { state: "75", attributes: { unit_of_measurement: "%" }, last_updated: new Date().toISOString() };
+    hass.connection.sendMessagePromise = async (m) => m.type === "history/history_during_period"
+      ? { "sensor.ht_s_temp": [{ s: "21.8", lu: nowSec }], "sensor.ht_s_hum": [{ s: "75", lu: nowSec }] }
+      : origSend(m);
+    Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: { ht_metric: "temp" }, busy: new Set() });
+    await new Promise((r) => setTimeout(r, 20));
+    const htSingleHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: { ht_metric: "temp" }, busy: new Set() });
+    assert.match(htSingleHtml, /ht-note/);
+    assert.match(htSingleHtml, /stroke-dasharray="4 4"/);
+    const svgMatch = htSingleHtml.match(/<svg[^>]+ht-svg[^>]*>[\s\S]*?<\/svg>/);
+    assert.ok(svgMatch);
+    assert.equal((svgMatch[0].match(/y="163"/g) || []).length, 1);
+
+    // Default (empty draft) picks dual-axis ("both") when both temp and humidity exist
+    const htDefaultHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    assert.match(htDefaultHtml, /aria-pressed="true"[^>]*data-fn="ht_metric"[^>]*data-val="both"/);
+    assert.match(htDefaultHtml, /ht-stat-pair/);
+
+    const lockNoCamDev = {
+      did: "lock_no_cam_1", name: "入户门锁", model: "lumi.lock.bmcn04", room: "客厅",
+      protocol: "ble", online: true, path: "xiaomihub", lock_camera_eid: "",
+      entities: htSens,
+    };
+    const lockHtml = Dev.renderDeviceDialog({ dev: lockNoCamDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: {}, busy: new Set() });
+    assert.doesNotMatch(lockHtml, /ht-stage|ht-chart-card/);
+
+    // Dual-axis mode renders both temp and humidity stats, dual Y-axis units/headers, and offsets overlapping single dots
+    const htBothHtml = Dev.renderDeviceDialog({ dev: htSingleDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: { ht_metric: "both", ht_range: "24h" }, busy: new Set() });
+    assert.match(htBothHtml, /ht-stat-pair/);
+    const htStatsMatch = htBothHtml.match(/<div class="ht-stats">[\s\S]*?<\/div>\s*<div class="ht-svg-wrap"/);
+    assert.ok(htStatsMatch);
+    assert.match(htStatsMatch[0], /°C/);
+    assert.match(htStatsMatch[0], /%/);
+    const htBothSvg = htBothHtml.match(/<svg[^>]+ht-svg[^>]*>[\s\S]*?<\/svg>/);
+    assert.ok(htBothSvg);
+    assert.match(htBothSvg[0], /ht-ax-t/);
+    assert.match(htBothSvg[0], /ht-ax-h/);
+    assert.match(htBothSvg[0], /class="ht-ax-h"[^>]*>\d+%/);
+    assert.match(htBothSvg[0], /stroke="#fff" stroke-width="1\.4"/);
+    assert.doesNotMatch(htBothHtml, /undefined|NaN|\[object /);
+
+    // G2H camera with disabled HA IR switch renders direct g2h_ir_toggle instead of broken switch.turn_on
+    const g2hDev = {
+      did: "video_g2h_120", name: "客厅摄像头", model: "G2H", room: "客厅",
+      protocol: "webrtc_direct", category: "camera", online: true, path: "G2H 内存直通",
+      entities: [
+        { key: "camera", entity_id: "camera.ke_ting_g2h", name: "客厅摄像头", platform: "camera", domain: "camera", primary: true, disabled: false, cur_val: "idle", state: "idle" },
+        { key: "ir_led", entity_id: "switch.ke_ting_ir", name: "红外夜视补光", platform: "switch", domain: "switch", primary: false, disabled: true, video_sid: "g2h_120", cur_val: "off", state: "off" },
+      ],
+    };
+    hass.states["camera.ke_ting_g2h"] = { state: "idle", attributes: {} };
+    const g2hHtml = Dev.renderDeviceDialog({ dev: g2hDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "control", draft: {}, busy: new Set() });
+    assert.match(g2hHtml, /data-fn="g2h_ir_toggle"/);
+    assert.match(g2hHtml, /data-sid="g2h_120"/);
+    assert.match(g2hHtml, /data-fn="enable_ent"/);
+    assert.doesNotMatch(g2hHtml, /data-svc="turn_on"[^>]*data-eid="switch\.ke_ting_ir"/);
+    assert.doesNotMatch(g2hHtml, /data-eid="switch\.ke_ting_ir"[^>]*data-svc="turn_on"/);
   } finally {
     hass.connection.sendMessagePromise = origSend;
   }
@@ -2134,6 +2204,321 @@ try {
     globalThis.requestAnimationFrame = origRaf;
     dlgPanel.disconnectedCallback();
   }
+}
+
+// Device card Status & Logs tab: live control/switch state section + binary_sensor last_changed + Recorder activity log
+{
+  const origSend = hass.connection.sendMessagePromise;
+  const nowMs = Date.now();
+  const isoNow = new Date(nowMs - 120_000).toISOString();
+  const isoEarlier = new Date(nowMs - 3600_000).toISOString();
+  const swCtlDev = {
+    did: "status_log_sw_1", name: "客厅主灯与插座", model: "yeelink.light.ceiling4", room: "客厅",
+    protocol: "wifi", online: true, path: "miio_lan", kind: "miio_lan",
+    entities: [
+      { key: "light", platform: "light", name: "客厅主灯", primary: true, entity_id: "light.lr_main_st" },
+      { key: "switch_aux", platform: "switch", name: "伴侣插座", entity_id: "switch.lr_aux_st" },
+    ],
+  };
+  hass.states["light.lr_main_st"] = {
+    state: "on",
+    attributes: { brightness: 204, color_temp_kelvin: 4000 },
+    last_changed: isoNow,
+  };
+  hass.states["switch.lr_aux_st"] = {
+    state: "off",
+    attributes: {},
+    last_changed: isoEarlier,
+  };
+  hass.states["automation.lr_motion"] = {
+    state: "on",
+    attributes: { friendly_name: "客厅人体感应开灯" },
+  };
+  const logEvents = Array.from({ length: 12 }, (_, idx) => ({
+    when: (nowMs - (idx + 1) * 60_000) / 1000,
+    entity_id: idx % 2 === 0 ? "light.lr_main_st" : "switch.lr_aux_st",
+    state: idx % 2 === 0 ? "on" : "off",
+    context_entity_id: idx === 0 ? "automation.lr_motion" : undefined,
+    context_name: idx === 1 ? "小爱语音助手" : undefined,
+  }));
+  hass.connection.sendMessagePromise = async (m) => {
+    if (m.type === "logbook/get_events") return logEvents;
+    return origSend(m);
+  };
+  try {
+    const draftCtl = (el._s.lazyDraft.device = {});
+    Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftCtl, busy: new Set() });
+    await new Promise((r) => setTimeout(r, 25));
+    const swSensZh = Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftCtl, busy: new Set() });
+    assert.match(swSensZh, /当前开关与运行状态/);
+    assert.match(swSensZh, /已开启/);
+    assert.match(swSensZh, /80%/);
+    assert.match(swSensZh, /4000K/);
+    assert.match(swSensZh, /已关闭/);
+    assert.match(swSensZh, /<time datetime=/);
+    assert.match(swSensZh, /状态变更日志/);
+    assert.match(swSensZh, /客厅人体感应开灯/);
+    assert.match(swSensZh, /小爱语音助手/);
+    assert.match(swSensZh, /展开更多 \(2\)/);
+    assert.doesNotMatch(swSensZh, /undefined|NaN|\[object /);
+
+    await Dev.handleAction({ fn: "dev_log_more", ds: {}, panel: el });
+    const swExpanded = Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftCtl, busy: new Set() });
+    assert.match(swExpanded, /收起/);
+    assert.equal((swExpanded.match(/class="dev-log-item"/g) || []).length, 12);
+
+    await Dev.handleAction({ fn: "dev_log_range", ds: { val: "7d" }, panel: el });
+    await new Promise((r) => setTimeout(r, 25));
+    await Dev.handleAction({ fn: "dev_log_refresh", ds: { did: swCtlDev.did }, panel: el });
+    await new Promise((r) => setTimeout(r, 25));
+    const swSensEn = Dev.renderDeviceDialog({ dev: swCtlDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "en", tab: "sensors", draft: draftCtl, busy: new Set() });
+    assert.match(swSensEn, /Current Switch &amp; Operating State/);
+    assert.match(swSensEn, /Activity Log/);
+    assert.doesNotMatch(swSensEn, /undefined|NaN|\[object /);
+
+    // Presence sensor binary_sensor last_changed sub-line + history fallback when logbook throws
+    const occDev = {
+      did: "occ_linp_es2", name: "客厅存在传感器", model: "linp.sensor_occupy.es2", room: "客厅",
+      protocol: "mesh", online: true, path: "esphome_mesh",
+      entities: [
+        { key: "occupancy_status", platform: "binary_sensor", name: "存在状态", device_class: "occupancy", entity_id: "binary_sensor.lr_occ_st" },
+      ],
+    };
+    hass.states["binary_sensor.lr_occ_st"] = { state: "on", attributes: { device_class: "occupancy" }, last_changed: isoNow };
+    hass.connection.sendMessagePromise = async (m) => {
+      if (m.type === "logbook/get_events") throw new Error("logbook disabled");
+      if (m.type === "history/history_during_period") {
+        return {
+          "binary_sensor.lr_occ_st": [
+            { s: "off", lu: (nowMs - 600_000) / 1000 },
+            { s: "on", lu: (nowMs - 120_000) / 1000 },
+          ],
+        };
+      }
+      return origSend(m);
+    };
+    const draftOcc = {};
+    Dev.renderDeviceDialog({ dev: occDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftOcc, busy: new Set() });
+    await new Promise((r) => setTimeout(r, 25));
+    const occZh = Dev.renderDeviceDialog({ dev: occDev, panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf, deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS, lang: "zh", tab: "sensors", draft: draftOcc, busy: new Set() });
+    assert.match(occZh, /class="bento-sub"><time datetime=/);
+    assert.match(occZh, /dev-log-list/);
+    assert.match(occZh, /有人/);
+    assert.match(occZh, /无人/);
+    assert.doesNotMatch(occZh, /undefined|NaN|\[object /);
+  } finally {
+    hass.connection.sendMessagePromise = origSend;
+    delete hass.states["light.lr_main_st"];
+    delete hass.states["switch.lr_aux_st"];
+    delete hass.states["automation.lr_motion"];
+    delete hass.states["binary_sensor.lr_occ_st"];
+  }
+}
+
+// Multi-Ecosystem Curator & Independent Room Systems card smoke tests
+{
+  const EcoCur = await import(pathToFileURL(`${dir}/ecosystems-view.js`));
+  const curDraft = {
+    cur_view: "rooms",
+    cur_tab: "homekit",
+    cur_substep: 1,
+    curator_rm: {
+      google_room_lang: "detected",
+      homekit_room_lang: "zh",
+      matter_room_lang: "ha",
+      audit: {
+        counts: { areas: 2, unassigned: 1, redundant_areas: 1, area_mismatches: 0, name_mismatches: 1 },
+        unassigned_entities: [{ entity_id: "media_player.nest1", name: "餐厅音箱", suggested_area_id: "can_ting", suggested_area_name: "餐厅" }],
+        name_area_mismatches: [{ entity_id: "light.study_lamp", name: "客厅阳台灯", assigned_area_name: "阳台", name_mentions_area_id: "can_ting", name_mentions_area_name: "客厅" }],
+      },
+      rooms: [
+        { area_id: "can_ting", ha_name: "餐厅", homekit_room: "餐厅", google_room: "Dining Room", matter_room: "餐厅", recommended_google_en: "Dining Room", en_candidates: ["Dining Room", "Dining Area"], entity_count: 4, flags: ["bilingual_detected_in_google_devices"] },
+        { area_id: "wo_shi", ha_name: "<b>x</b>", homekit_room: "卧室", google_room: "卧室", matter_room: "卧室", recommended_google_en: "", en_candidates: [], entity_count: 0, flags: ["empty_area", "ambiguous_with_specific_bedrooms"] },
+      ],
+    },
+    curator_plan: {
+      ok: true,
+      target: "homekit",
+      before_count: 112,
+      after_count: 48,
+      diff: { kept: ["light.a"], added: ["water_heater.re_shui"], removed: ["switch.dup"] },
+      setup_sheet: [{ room: "餐厅", area_id: "can_ting", kept_count: 1, new_or_reset_count: 1, entities: [{ entity_id: "light.a", clean_name: "吊灯", status: "kept_in_place" }] }],
+      critical_power_items: [{ entity_id: "switch.fridge", name: "冰箱总电源" }],
+      device_class_warnings: [{ entity_id: "switch.plug1", name: "插座1" }],
+      switch_as_x_warnings: [{ entity_id: "switch.strip1", name: "客厅灯带" }],
+      three_way_overlaps: [],
+      items: [
+        { entity_id: "light.a", clean_name: "<b>x</b>灯", ha_area_name: "餐厅", target_room: "Dining Room", decision: "include", reason: "primary_control", flags: [], mapping: { display_label: "Light (Lightbulb)", linked_sensors: { linked_battery_sensor: "sensor.bat" } } },
+        { entity_id: "switch.fridge", clean_name: "冰箱总电源", ha_area_name: "厨房", target_room: "Kitchen", decision: "exclude", reason: "critical_power_guard", flags: ["critical_power"], mapping: { display_label: "Outlet" } },
+      ],
+      yaml_preview: "homekit:\n  - name: HASS Bridge\n",
+      snapshots: [{ snapshot_id: "homekit_123", target: "homekit" }],
+    },
+  };
+  for (const lang of ["zh", "en"]) {
+    curDraft.cur_view = "rooms";
+    curDraft.cur_rm_mode = "cards";
+    const sRooms = EcoCur.renderEcosystems({
+      data: { esphome: { nodes: [] }, counts: {}, matter_bridge: { config: {}, pairing: {}, native_ha: {} } },
+      busy: new Set(), esc: P.esc, icon: P.icon, lang, espDraft: null, draft: curDraft, ecoTab: "bridge",
+    });
+    assert.doesNotMatch(sRooms, /<nav\b/i, "renderCuratorCard must never nest a <nav> element");
+    assert.match(sRooms, /cur-ha-card/);
+    assert.match(sRooms, /cur-assign-grid/);
+    assert.match(sRooms, /cur-eco-row/);
+    assert.match(sRooms, /cur-create-row/);
+    assert.match(sRooms, /阳台 → 客厅/);
+    assert.doesNotMatch(sRooms, /\?\s*→\s*\?/);
+    assert.match(sRooms, /data-fn="cur_area_create"/);
+    assert.match(sRooms, /data-fn="cur_area_assign_all"/);
+    assert.match(sRooms, /data-fn="cur_area_rename_open"/);
+    assert.match(sRooms, /data-fn="cur_area_delete"/);
+    assert.match(sRooms, /data-fn="cur_area_assign"/);
+    assert.match(sRooms, /data-fn="cur_mismatch_fix"/);
+    assert.match(sRooms, /data-fn="cur_inspect_room"/);
+    assert.doesNotMatch(sRooms, /bilingual_detected_in_google_devices/);
+    assert.doesNotMatch(sRooms, /\bempty_area\b/);
+    assert.doesNotMatch(sRooms, /<b>x<\/b>/);
+
+    curDraft.cur_rm_mode = "all";
+    const sRoomsAll = EcoCur.renderEcosystems({
+      data: { esphome: { nodes: [] }, counts: {}, matter_bridge: { config: {}, pairing: {}, native_ha: {} } },
+      busy: new Set(), esc: P.esc, icon: P.icon, lang, espDraft: null, draft: curDraft, ecoTab: "bridge",
+    });
+    assert.match(sRoomsAll, /cur-table/);
+
+    // Apple HomeKit independent room system & setup sheet
+    curDraft.cur_view = "homekit";
+    curDraft.cur_tab = "homekit";
+    curDraft.cur_substep = 1;
+    const sHk1 = EcoCur.renderEcosystems({
+      data: { esphome: { nodes: [] }, counts: {}, matter_bridge: { config: {}, pairing: {}, native_ha: {} } },
+      busy: new Set(), esc: P.esc, icon: P.icon, lang, espDraft: null, draft: curDraft, ecoTab: "bridge",
+    });
+    assert.doesNotMatch(sHk1, /<nav\b/i);
+    assert.match(sHk1, /cur-substeps/);
+    assert.match(sHk1, /data-fn="cur_hk_lang"/);
+    assert.match(sHk1, /data-fn="cur_hk_prefix"/);
+    assert.match(sHk1, /cur-sheet-row/);
+    assert.match(sHk1, /data-fn="cur_copy_hk_sheet"/);
+
+    // Google independent room system
+    curDraft.cur_view = "google_assistant";
+    curDraft.cur_tab = "google_assistant";
+    curDraft.cur_substep = 1;
+    const sGg1 = EcoCur.renderEcosystems({
+      data: { esphome: { nodes: [] }, counts: {}, matter_bridge: { config: {}, pairing: {}, native_ha: {} } },
+      busy: new Set(), esc: P.esc, icon: P.icon, lang, espDraft: null, draft: curDraft, ecoTab: "bridge",
+    });
+    assert.match(sGg1, /餐厅 → Dining Room/);
+    assert.match(sGg1, /data-fn="cur_gg_lang"/);
+
+    // Sub-step 2 (Curate & Filter) under HomeKit
+    curDraft.cur_view = "homekit";
+    curDraft.cur_tab = "homekit";
+    curDraft.cur_substep = 2;
+    curDraft.cur_pol_open = true;
+    const s2 = EcoCur.renderEcosystems({
+      data: { esphome: { nodes: [] }, counts: {}, matter_bridge: { config: {}, pairing: {}, native_ha: {} } },
+      busy: new Set(), esc: P.esc, icon: P.icon, lang, espDraft: null, draft: curDraft, ecoTab: "bridge",
+    });
+    assert.match(s2, /role="tablist"/);
+    assert.match(s2, /focusgroup="tablist nomemory"/);
+    assert.match(s2, /focusgroupstart/);
+    assert.match(s2, /role="tab"/);
+    assert.match(s2, /aria-selected="true"/);
+    assert.match(s2, /<search class="cur-toolbar">/);
+    assert.match(s2, /cur-table-ents/);
+    assert.match(s2, /cur-table/);
+    assert.match(s2, /cur-crit/);
+    assert.match(s2, /Light \(Lightbulb\)/);
+    assert.match(s2, /\+1 /);
+    assert.match(s2, /prefer_group/);
+    assert.match(s2, /112 → 48 \/ 149/);
+    assert.doesNotMatch(s2, /primary_control/);
+    assert.doesNotMatch(s2, /critical_power_guard/);
+    assert.doesNotMatch(s2, /<b>x<\/b>/);
+
+    // Sub-step 3 (Diff & Apply) under HomeKit
+    curDraft.cur_substep = 3;
+    curDraft.cur_yaml_open = true;
+    const s3 = EcoCur.renderEcosystems({
+      data: { esphome: { nodes: [] }, counts: {}, matter_bridge: { config: {}, pairing: {}, native_ha: {} } },
+      busy: new Set(), esc: P.esc, icon: P.icon, lang, espDraft: null, draft: curDraft, ecoTab: "bridge",
+    });
+    assert.match(s3, /cur-kpi-grid/);
+    assert.match(s3, /112 → 48 \/ 149/);
+    assert.match(s3, /data-fn="cur_dry_run"/);
+    assert.match(s3, /data-fn="cur_apply"/);
+    assert.match(s3, /data-fn="cur_rollback"/);
+    assert.match(s3, /homekit:/);
+    assert.doesNotMatch(s3, /undefined|NaN|\[object /);
+  }
+  const fakePanel = { _s: { eco: {}, lazyDraft: { ecosystems: curDraft } }, _render() {} };
+  await EcoCur.handleAction({ fn: "cur_gg_lang", el: { value: "en" }, ds: {}, panel: fakePanel, WS: {} });
+  assert.equal(curDraft.cur_gg_lang, "en");
+  assert.equal(curDraft["cur_rm_can_ting_google_room"], "Dining Room");
+  await EcoCur.handleAction({ fn: "cur_gg_lang", el: { value: "zh" }, ds: {}, panel: fakePanel, WS: {} });
+  assert.equal(curDraft["cur_rm_can_ting_google_room"], "餐厅");
+  await EcoCur.handleAction({ fn: "cur_hk_lang", el: { value: "en" }, ds: {}, panel: fakePanel, WS: {} });
+  assert.equal(curDraft["cur_rm_can_ting_homekit_room"], "Dining Room");
+  await EcoCur.handleAction({ fn: "cur_mt_lang", el: { value: "en" }, ds: {}, panel: fakePanel, WS: {} });
+  assert.equal(curDraft["cur_rm_can_ting_matter_room"], "Dining Room");
+  await EcoCur.handleAction({ fn: "cur_view", el: {}, ds: { view: "google_assistant", step: "1" }, panel: fakePanel, WS: {} });
+  assert.equal(curDraft.cur_view, "google_assistant");
+  assert.equal(curDraft.cur_substep, 1);
+  await EcoCur.handleAction({ fn: "cur_inspect_room", el: {}, ds: { room: "餐厅" }, panel: fakePanel, WS: {} });
+  assert.equal(curDraft.cur_substep, 2);
+  assert.equal(curDraft.cur_room_filter, "餐厅");
+
+  // Mesh pool disconnected official HA proxy shows one-click Enable button (mp_enable) + conflict warning
+  const poolDiscHtml = EcoCur.renderEcosystems({
+    data: {
+      counts: { esphome: 1, esphome_connected: 0, appliances: 0, ble: 0, cameras: 0 },
+      esphome: { nodes: [] },
+      mesh_pool: {
+        connected: false,
+        heard_devices: 2,
+        proxies: [
+          { proxy_id: "bt-proxy", name: "Bluetooth Proxy", host: "10.0.0.189", port: 6053, connected: false },
+          { proxy_id: "bookroom", name: "bookroom", host: "10.0.0.141", port: 6053, connected: true, connections_free: 0, subscription_conflict: true },
+        ],
+      },
+    },
+    busy: new Set(), esc: P.esc, icon: P.icon, lang: "zh", espDraft: null, draft: {}, ecoTab: "bridge",
+  });
+  assert.match(poolDiscHtml, /data-fn="mp_enable"/);
+  assert.match(poolDiscHtml, /启用代理/);
+  assert.match(poolDiscHtml, /BLE 广告槽冲突/);
+  assert.match(poolDiscHtml, /无空闲 GATT 槽/);
+
+  // Log filter handles both uppercase and lowercase levels cleanly + shows DEBUG capture prompt when backend is WARNING
+  el._s.logLevel = "DEBUG";
+  el._s.logBackendLevel = "WARNING";
+  el._s.logConfiguredLevel = "WARNING";
+  el._s.logBleStats = { available: true, frames: 12, published: 8, mesh_messages: 3, heard_devices: 1, no_key: 0, conflicts: 1 };
+  el._s.logQ = "";
+  el._s.logs = [
+    { ts: 1, level: "DEBUG", logger: "u", msg: "drop" },
+    { ts: 2, level: "INFO", logger: "u", msg: "keep_upper" },
+    { ts: 3, level: "warning", logger: "u", msg: "keep_lower" },
+  ];
+  const RootMod = await import(pathToFileURL(`${dir}/root-view.js`));
+  const logHtml = RootMod.renderLogs({
+    t: STR.zh,
+    s: el._s,
+    ls: el._fl(),
+    LEVELS: ["DEBUG", "INFO", "WARNING", "ERROR"],
+    opt: (v, l, sel) => `<option value="${v}"${sel ? " selected" : ""}>${l}</option>`,
+    esc: P.esc,
+    icon: P.icon,
+    panel: el,
+  });
+  assert.match(logHtml, /data-a="log_set_level"/);
+  assert.match(logHtml, /开启 DEBUG 采集/);
+  assert.match(logHtml, /代理槽冲突 1/);
+  el._s.logLevel = "INFO";
+  assert.deepEqual(el._fl().map((x) => x.msg), ["keep_upper", "keep_lower"]);
 }
 
 console.log("panel smoke ok");

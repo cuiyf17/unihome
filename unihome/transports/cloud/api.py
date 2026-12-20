@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import contextlib
 import logging
 import math
 import re
@@ -14,7 +15,15 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
-from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
+from unihome.core.device_classify import (
+    LUMI_MOTION_MODEL_PREFIXES,
+    LUMI_PRESENCE_MODELS,
+    MESH_MODEL_PREFIXES,
+    WIFI_OVERRIDE_MODELS,
+    is_lumi_motion_model,
+    is_sleepy_device_info,
+)
+from unihome.core.types import ActionCall, CLIENT_FILLED_ORIGIN, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.transports._common import coerce_int, is_strict_int
 from unihome.transports.base import DEVICE_OFFLINE_CODES, DeviceOffline, TransportError
 
@@ -23,11 +32,12 @@ _LOG = logging.getLogger(__name__)
 # MIoT code used when the cloud answers but leaves a requested prop out.
 CODE_NO_RESULT = -1
 _PERMANENT_PROP_ERRORS = frozenset({-4004, -4005})
+_PROP_GET_CHUNK_CONCURRENCY = 4
 # MIoT spec profile suffix for BLE Mesh devices (e.g. :0000C801, :0000C802).
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
-_WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
-_SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
-_PID_PROTOCOLS = {"6": "ble", "16": "mesh", "3": "zigbee", "0": "wifi"}
+_WIFI_OVERRIDE_MODELS = WIFI_OVERRIDE_MODELS
+_SPLIT_DID_RE = re.compile(r"^(.+)\.s([0-9]{1,6})$")
+_PID_PROTOCOLS = {"6": "ble", "16": "mesh", "21": "mesh", "3": "zigbee", "0": "wifi"}
 _KEEP_CLOUD_EXTRA_KEYS = frozenset({
     "pid", "pdid", "uid", "owner", "fw_version", "split_names", "extra",
     "subclass_id", "members", "group_members", "child_dids", "member_dids",
@@ -126,8 +136,8 @@ def _str_list(v: Any) -> list[str]:
 
 def device_rows(res: Any, what: str) -> list[dict[str, Any]]:
     """Device entries of a device-list result (``{"list": [...]}``)."""
-    if not res:   # null / empty result: no devices
-        return []
+    if res is None:
+        raise CloudError(f"{what}: empty result (null)")
     if not isinstance(res, dict):
         raise CloudError(f"{what}: unexpected result type {type(res).__name__}")
     return _rows(res.get("list"))
@@ -163,11 +173,13 @@ def infer_device_protocol(
     did_s = str(did or "")
     if did_s.startswith("blt."):
         return "ble"
+    pid_s = str(pid).strip() if pid is not None else ""
+    if pid_s in ("0", "8") and ip:
+        return "wifi"
     urn_s = str(urn or "")
     if urn_s and _MESH_URN_RE.search(urn_s):
         return "mesh"
-    if pid is not None:
-        pid_s = str(pid).strip()
+    if pid_s:
         if pid_s == "8":
             return "wifi" if ip else "mesh"
         if pid_s == "17":
@@ -182,7 +194,7 @@ def infer_device_protocol(
         kind = _catalog_model_kind(model_s)
         if kind in ("mesh", "ble", "zigbee"):
             return kind
-        if model_low.startswith(("linp.sensor_occupy.", "lemesh.", "yeelink.light.mbulb")):
+        if model_low.startswith(MESH_MODEL_PREFIXES):
             return "mesh"
     if ip:
         return "wifi"
@@ -252,7 +264,12 @@ def fold_split_devices(devs: list[DeviceInfo]) -> list[DeviceInfo]:
             continue
         m = _SPLIT_DID_RE.match(d.did)
         if m:
-            parent_did, siid = m.group(1), int(m.group(2))
+            try:
+                siid = int(m.group(2))
+            except ValueError:
+                keep.append(d)
+                continue
+            parent_did = m.group(1)
             splits.setdefault(parent_did, {})[siid] = d.name
             continue
         keep.append(d)
@@ -285,16 +302,8 @@ def fold_split_devices(devs: list[DeviceInfo]) -> list[DeviceInfo]:
     return out
 
 
-_LUMI_MOTION_MODEL_PREFIXES: tuple[str, ...] = ("lumi.sensor_motion", "lumi.motion.")
-_LUMI_PRESENCE_MODELS: frozenset[str] = frozenset({"lumi.motion.ac01"})
-
-
-def is_lumi_motion_model(model: str | None) -> bool:
-    """True for Xiaomi/Aqara Zigbee PIR motion sensors affected by stuck-True MIoT 2.1 (ha_xiaomi_home #1167)."""
-    m = (model or "").strip().lower()
-    if not m or m in _LUMI_PRESENCE_MODELS:
-        return False
-    return m.startswith(_LUMI_MOTION_MODEL_PREFIXES)
+_LUMI_MOTION_MODEL_PREFIXES: tuple[str, ...] = LUMI_MOTION_MODEL_PREFIXES
+_LUMI_PRESENCE_MODELS: frozenset[str] = LUMI_PRESENCE_MODELS
 
 
 class CloudApi(abc.ABC):
@@ -305,18 +314,52 @@ class CloudApi(abc.ABC):
     path_prop_set: str
     path_action: str
     max_batch: int = 100
+    on_http_rtt: Callable[[float], None] | None = None
+    _http_rtt_observed: int = 0
+
+    def _should_record_http_rtt(self, path: str, body: Any) -> bool:
+        if path == getattr(self, "path_statistics", ""):
+            return False
+        if not isinstance(body, dict):
+            return True
+        if body.get("code", 0) not in (0, None):
+            return False
+        if path in (getattr(self, "path_prop_get", ""), getattr(self, "path_prop_set", "")):
+            res = body.get("result")
+            if isinstance(res, list):
+                for row in res:
+                    if not isinstance(row, dict):
+                        continue
+                    code = row.get("code")
+                    if is_strict_int(code) and code in DEVICE_OFFLINE_CODES:
+                        return False
+        return True
 
     def register_device_models(self, devices: Iterable[DeviceInfo]) -> None:
-        """Cache ``did -> model`` so ``prop_get`` scopes model-specific workarounds cleanly."""
+        """Cache ``did -> model`` and sleepy DIDs so ``prop_get`` scopes workarounds cleanly."""
         models: dict[str, str] | None = getattr(self, "_did_models", None)
         if models is None:
             models = {}
             self._did_models = models
+        sleepy: set[str] | None = getattr(self, "_sleepy_dids", None)
+        if sleepy is None:
+            sleepy = set()
+            self._sleepy_dids = sleepy
         for d in devices:
             did = getattr(d, "did", None)
+            if not did:
+                continue
+            did_s = str(did)
             model = getattr(d, "model", None)
-            if did and model:
-                models[str(did)] = str(model)
+            if model:
+                models[did_s] = str(model)
+            if is_sleepy_device_info(d):
+                sleepy.add(did_s)
+            else:
+                sleepy.discard(did_s)
+
+    def _is_sleepy_did(self, did: str) -> bool:
+        return did.startswith("blt.") or did in (getattr(self, "_sleepy_dids", None) or ())
 
     @abc.abstractmethod
     async def _call(self, path: str, payload: dict[str, Any]) -> Any: ...
@@ -335,12 +378,19 @@ class CloudApi(abc.ABC):
 
         try:
             tok = await get_token()
+            t0 = time.monotonic()
             status, body = await post(tok)
             if status != 200:
                 next_tok = await refresh_token(tok)
+                t0 = time.monotonic()
                 status, body = await post(next_tok)
                 if status != 200:
                     raise AuthError(f"{path}: {rejected_msg}", status=status)
+            self._http_rtt_observed = int(getattr(self, "_http_rtt_observed", 0)) + 1
+            cb = getattr(self, "on_http_rtt", None)
+            if callable(cb) and self._should_record_http_rtt(path, body):
+                with contextlib.suppress(Exception):
+                    cb((time.monotonic() - t0) * 1000.0)
         except asyncio.CancelledError:
             raise
         except aiohttp.ClientError as e:
@@ -355,8 +405,24 @@ class CloudApi(abc.ABC):
     async def close(self) -> None:  # pragma: no cover - default no-op
         return None
 
+    @staticmethod
+    async def _gather_cancel_siblings(coros: Iterable[Awaitable[Any]]) -> list[Any]:
+        tasks = [asyncio.create_task(c) for c in coros]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
     @abc.abstractmethod
     async def device_list(self) -> list[DeviceInfo]: ...
+
+    async def get_interim_file_url(self, obj_name: str) -> Any:
+        """Sign a temporary Xiaomi FDS download URL for a vacuum map object."""
+        return await self._call("/v2/home/get_interim_file_url_pro", {"obj_name": obj_name})
 
     @staticmethod
     def _row_key_code(r: dict[str, Any]) -> tuple[tuple[str, int, int], int]:
@@ -400,9 +466,12 @@ class CloudApi(abc.ABC):
                 query_keys.append(k)
         by_key: dict[tuple[str, int, int], tuple[Any, int, float | None]] = {}
         offline_by_key: dict[tuple[str, int, int], int] = {}
-        for i in range(0, len(query_keys), self.max_batch):
-            chunk = query_keys[i:i + self.max_batch]
+
+        async def _fetch_chunk(
+            chunk: list[PropKey],
+        ) -> tuple[dict[tuple[str, int, int], tuple[Any, int, float | None]], dict[tuple[str, int, int], int]]:
             params = [{"did": k.did, "siid": k.siid, "piid": k.piid} for k in chunk]
+            local_offline: dict[tuple[str, int, int], int] = {}
             try:
                 res = _result(
                     await self._call(self.path_prop_get, {"datasource": datasource, "params": params}),
@@ -412,9 +481,32 @@ class CloudApi(abc.ABC):
                 raise
             except DeviceOffline as e:
                 # the cloud reached us and says the device is offline: a per-prop answer
+                sleepy_chunk = [k for k in chunk if self._is_sleepy_did(k.did)] if datasource != 2 else []
+                offline_code = e.code or CODE_NO_RESULT
                 for k in chunk:
-                    offline_by_key[(k.did, k.siid, k.piid)] = e.code or CODE_NO_RESULT
-                continue
+                    if not sleepy_chunk or not self._is_sleepy_did(k.did):
+                        local_offline[(k.did, k.siid, k.piid)] = offline_code
+                chunk_by_key_fb: dict[tuple[str, int, int], tuple[Any, int, float | None]] = {}
+                if sleepy_chunk:
+                    retry_params = [{"did": k.did, "siid": k.siid, "piid": k.piid} for k in sleepy_chunk]
+                    try:
+                        res2 = _result(
+                            await self._call(self.path_prop_get, {"datasource": 2, "params": retry_params}),
+                            "prop/get",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except (DeviceOffline, CloudError, TransportError) as exc:
+                        _LOG.debug("cloud prop/get sleepy datasource=2 fallback failed: %s", type(exc).__name__)
+                    else:
+                        chunk_by_key_fb = self._parse_prop_rows(res2)
+                    for k in sleepy_chunk:
+                        kt = (k.did, k.siid, k.piid)
+                        got2 = chunk_by_key_fb.get(kt)
+                        if got2 is None or got2[1] != 0:
+                            local_offline[kt] = got2[1] if got2 is not None else offline_code
+                            chunk_by_key_fb.pop(kt, None)
+                return chunk_by_key_fb, local_offline
             chunk_by_key = self._parse_prop_rows(res)
             retry_keys = (
                 []
@@ -428,7 +520,7 @@ class CloudApi(abc.ABC):
                         if (got := chunk_by_key.get((k.did, k.siid, k.piid))) is None
                         or (
                             got[1] != 0
-                            and got[1] not in DEVICE_OFFLINE_CODES
+                            and (got[1] not in DEVICE_OFFLINE_CODES or self._is_sleepy_did(k.did))
                             and got[1] not in _PERMANENT_PROP_ERRORS
                         )
                     ]
@@ -453,6 +545,26 @@ class CloudApi(abc.ABC):
                         prev = chunk_by_key.get(key_tuple)
                         if got2 is not None and (prev is None or (prev[1] != 0 and got2[1] == 0)):
                             chunk_by_key[key_tuple] = got2
+            return chunk_by_key, local_offline
+
+        chunks = [query_keys[i:i + self.max_batch] for i in range(0, len(query_keys), self.max_batch)]
+        if len(chunks) == 1:
+            chunk_results = [await _fetch_chunk(chunks[0])]
+        elif chunks:
+            sem = asyncio.Semaphore(_PROP_GET_CHUNK_CONCURRENCY)
+
+            async def _run_chunk(
+                ch: list[PropKey],
+            ) -> tuple[dict[tuple[str, int, int], tuple[Any, int, float | None]], dict[tuple[str, int, int], int]]:
+                async with sem:
+                    return await _fetch_chunk(ch)
+
+            chunk_results = await self._gather_cancel_siblings(_run_chunk(ch) for ch in chunks)
+        else:
+            chunk_results = []
+
+        for chunk_by_key, local_offline in chunk_results:
+            offline_by_key.update(local_offline)
             for kt, got in chunk_by_key.items():
                 if got[1] in _PERMANENT_PROP_ERRORS and len(non_readable) < 4096:
                     non_readable[kt] = got[1]
@@ -521,10 +633,15 @@ class CloudApi(abc.ABC):
                     continue
             for v in chunk:
                 code = codes.get((v.key.did, v.key.siid, v.key.piid), CODE_NO_RESULT)
-                # MIoT code 1 means "accepted, executing asynchronously" (standard for BLE Mesh).
-                if code == 1:
-                    code = 0
-                out.append(PropValue(v.key, v.value, code=code, source=source))
+                out.append(
+                    PropValue(
+                        v.key,
+                        v.value,
+                        code=code,
+                        source=source,
+                        origin=CLIENT_FILLED_ORIGIN,
+                    )
+                )
         return out
 
     # ---- account-level reads used by sync_account ----
@@ -720,7 +837,7 @@ class CloudApi(abc.ABC):
                 return [dict(res)] if res else []
             return []
 
-        parts = await asyncio.gather(*(_query_one(d) for d in did_list))
+        parts = await self._gather_cancel_siblings(_query_one(d) for d in did_list)
         return [row for part in parts for row in part]
 
     async def blemesh_query_model(self, pdid_or_model: int | str) -> Any:

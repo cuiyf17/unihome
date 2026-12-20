@@ -12,7 +12,17 @@
       },
       "reauth_confirm": {
         "title": "Entrar na Xiaomi novamente",
-        "description": "A nuvem da Xiaomi recusou o login salvo. Escaneie este código com o app Mi Home, confirme no app e clique em Enviar. Enquanto isso, os dispositivos locais continuam funcionando.\n\n![Código QR]({qr})\n\nSem câmera por perto? Abra {url} no celular que tem o Mi Home."
+        "description": "A nuvem da Xiaomi recusou o login salvo. Escaneie este código com o app Mi Home, confirme no app e clique em Enviar. Enquanto isso, os dispositivos locais continuam funcionando.\n\n![Código QR]({qr})\n\nSem câmera por perto? Abra {url} no celular que tem o Mi Home.",
+        "data": {
+          "code_or_url": "Código de verificação ou URL de redirecionamento"
+        }
+      },
+      "reauth_oauth": {
+        "title": "Entrar na Xiaomi novamente",
+        "description": "A nuvem da Xiaomi recusou o login salvo. Abra {url} para entrar na Xiaomi, cole abaixo o código de verificação ou a URL de redirecionamento e clique em Enviar. Enquanto isso, os dispositivos locais continuam funcionando.",
+        "data": {
+          "code_or_url": "Código de verificação ou URL de redirecionamento"
+        }
       },
       "cloud_qr": {
         "title": "Entrar com o Mi Home",
@@ -23,18 +33,18 @@
         }
       },
       "cloud_xh_pick": {
-        "title": "Choose Mi Home account",
-        "description": "Found {count} existing xiaomi_home account(s). Pick which account to import, or scan a QR code for a separate Mi Home session.\n\nIf xiaomi_home stays active alongside UniHome, scanning a separate QR code isolates OAuth refresh_token rotation so neither integration invalidates the other.",
+        "title": "Escolher conta Mi Home",
+        "description": "Foram encontradas {count} conta(s) xiaomi_home existente(s). Escolha qual conta importar ou escaneie um código QR para uma sessão Mi Home separada.\n\nSe o xiaomi_home continuar ativo junto ao UniHome, escanear um código QR separado isola a rotação do OAuth refresh_token para que nenhuma integração invalide a outra.",
         "data": {
-          "xh_account": "Mi Home account"
+          "xh_account": "Conta Mi Home"
         }
       },
       "cloud_homes": {
-        "title": "Choose homes & devices",
-        "description": "Synced {count} devices across homes ({homes}). Select which homes UniHome should load now (you can change filters anytime in the UniHome panel).",
+        "title": "Escolher casas e dispositivos",
+        "description": "Foram sincronizados {count} dispositivos nas casas ({homes}). Selecione quais casas o UniHome deve carregar agora (você pode alterar os filtros a qualquer momento no painel UniHome).",
         "data": {
-          "homes": "Homes to load",
-          "defer_entities": "Defer entity creation (choose devices manually in the UniHome panel)"
+          "homes": "Casas para carregar",
+          "defer_entities": "Adiar criação de entidades (escolher dispositivos manualmente no painel UniHome)"
         }
       }
     },
@@ -59,8 +69,45 @@
     "step": {
       "init": {
         "title": "UniHome",
-        "description": "Todas as configurações (hubs, caminhos de conexão, login na nuvem, chaves BLE, logs) ficam no painel UniHome na barra lateral: {panel}. Enviar fecha esta janela sem alterar nada."
+        "description": "Escolha uma seção SmartCore para configurar aqui ou feche sem alterações. Todas as demais configurações (hubs, caminhos de conexão, login na nuvem, chaves BLE, logs) ficam no painel UniHome na barra lateral: {panel}.",
+        "data": {
+          "section": "Ação"
+        }
+      },
+      "smartcore_hap": {
+        "title": "Ponte HomeKit Nativa SmartCore",
+        "description": "Configurar a ponte nativa Rust HAP R2 (use o painel UniHome para migração sem perdas).",
+        "data": {
+          "enabled": "Ativar Ponte HomeKit SmartCore",
+          "bridge_name": "Nome da ponte",
+          "port": "Porta TCP HAP"
+        }
+      },
+      "smartcore_matter": {
+        "title": "Ponte Matter Nativa SmartCore",
+        "description": "Configurar a ponte nativa Rust Matter 1.3 para Google Home (Gemini Home) e Apple Home.",
+        "data": {
+          "enabled": "Ativar Ponte Matter SmartCore",
+          "node_label": "Rótulo da ponte",
+          "listen_port": "Porta UDP Matter",
+          "strip_global_ipv6": "Remover endereços IPv6 globais (preferir link-local no macOS)"
+        }
+      },
+      "smartcore_gemini": {
+        "title": "Motor SmartCore Gemini Home",
+        "description": "Configurar o grafo semântico nativo em Rust e Fast-Intent local.",
+        "data": {
+          "enabled": "Ativar agente de conversação SmartCore Gemini Home",
+          "protocol": "Protocolo (auto / gemini / openai)",
+          "base_url": "URL base da API",
+          "model": "Nome do modelo",
+          "local_fast_intent": "Ativar atalho local Fast-Intent <0,5 ms"
+        }
       }
+    },
+    "error": {
+      "invalid_port": "Informe um número de porta válido entre 1 e 65535.",
+      "invalid_protocol": "Escolha auto, gemini ou openai."
     }
   },
   "selector": {
@@ -78,6 +125,14 @@
         "us": "Estados Unidos",
         "ru": "Rússia",
         "i2": "Índia"
+      }
+    },
+    "smartcore_section": {
+      "options": {
+        "close": "Fechar sem alterações (gerenciar tudo no painel UniHome)",
+        "smartcore_hap": "Ponte HomeKit Nativa SmartCore",
+        "smartcore_matter": "Ponte Matter Nativa SmartCore (Google Home)",
+        "smartcore_gemini": "Motor de conversação SmartCore Gemini Home"
       }
     }
   },
@@ -240,6 +295,20 @@
         }
       }
     },
+    "xiaoai_speak": {
+      "name": "Caixa de som: falar via MiNA TTS",
+      "description": "Fala texto diretamente via Xiaomi MiNA text_to_speech (funciona em modelos como oh2p sem desativar o mudo).",
+      "fields": {
+        "did": {
+          "name": "DID",
+          "description": "ID MIoT da caixa de som"
+        },
+        "text": {
+          "name": "Texto",
+          "description": "Texto para falar (1..500 caracteres)"
+        }
+      }
+    },
     "gateway_control": {
       "name": "Gateway: parear, remover, reiniciar",
       "description": "Controle de gateway Xiaomi/Aqara com root. Executa em simulação por padrão e mostra o que seria enviado; para enviar de verdade, desative a simulação e digite o nome da ação em confirmar (reiniciar também exige a palavra de confirmação root).",
@@ -249,7 +318,7 @@
           "description": "pair = abrir pareamento Zigbee, pair_stop = fechar, remove = remover um subdispositivo Zigbee, reboot = reiniciar o gateway"
         },
         "gateway": {
-          "name": "Gateway",
+          "name": "Dispositivo gateway",
           "description": "Host ou did do gateway com root (opcional com apenas um gateway)"
         },
         "device": {
@@ -279,36 +348,36 @@
       "description": "Escaneia integrações Xiaomi/Aqara compatíveis e transfere entity_id e metadados para o UniHome (simulação por padrão).",
       "fields": {
         "sources": {
-          "name": "Sources",
-          "description": "Optional source domain list"
+          "name": "Origens",
+          "description": "Lista opcional de domínios de origem"
         },
         "backup": {
-          "name": "Create backup",
-          "description": "Create SHA-256 backup before applying"
+          "name": "Criar backup",
+          "description": "Criar backup SHA-256 antes de aplicar"
         },
         "rename_entity_ids": {
-          "name": "Preserve entity IDs",
-          "description": "Rename UniHome entities to original entity_ids"
+          "name": "Preservar IDs de entidade",
+          "description": "Renomear entidades do UniHome para os entity_ids originais"
         },
         "copy_metadata": {
-          "name": "Copy metadata",
-          "description": "Copy areas, labels, aliases, names, icons, and options"
+          "name": "Copiar metadados",
+          "description": "Copiar áreas, etiquetas, apelidos, nomes, ícones e opções"
         },
         "disable_source_entities": {
-          "name": "Disable source entities",
-          "description": "Disable migrated source entities"
+          "name": "Desativar entidades de origem",
+          "description": "Desativar entidades de origem migradas"
         },
         "disable_source_entries": {
-          "name": "Disable source config entries",
-          "description": "Disable source integration config entries"
+          "name": "Desativar entradas de configuração de origem",
+          "description": "Desativar entradas de configuração da integração de origem"
         },
         "dry_run": {
-          "name": "Dry run",
-          "description": "Preview only (default)"
+          "name": "Simulação",
+          "description": "Apenas pré-visualização (padrão)"
         },
         "tag": {
-          "name": "Backup tag",
-          "description": "Optional label for the backup snapshot"
+          "name": "Etiqueta do backup",
+          "description": "Rótulo opcional para o snapshot de backup"
         }
       }
     },
@@ -317,8 +386,8 @@
       "description": "Verifica o SHA-256 e restaura sem perdas um snapshot de migração.",
       "fields": {
         "backup_id": {
-          "name": "Backup ID",
-          "description": "Identifier of the stored migration snapshot"
+          "name": "ID do backup",
+          "description": "Identificador do snapshot de migração armazenado"
         }
       }
     },
@@ -351,6 +420,16 @@
           "description": "Reproduzir a resposta no alto-falante indicado ou mais próximo"
         }
       }
+    },
+    "optimize_memory": {
+      "name": "Otimizar memória do sistema",
+      "description": "Somente administradores: limpa caches transitórios do UniHome, solicita ao alocador do SO (jemalloc/glibc/darwin) a liberação de páginas livres e opcionalmente remove registros órfãos excluídos de entidades/dispositivos.",
+      "fields": {
+        "purge_deleted_registry": {
+          "name": "Purgar registros excluídos órfãos",
+          "description": "Remover registros órfãos deleted_entities e deleted_devices mantendo o histórico ativo da integração."
+        }
+      }
     }
   },
   "exceptions": {
@@ -378,8 +457,8 @@
       "description": "O UniHome não conseguiu renovar o certificado cliente do hub central Xiaomi ({error}). O hub recusará a conexão quando o certificado atual vencer. Confira se o login Xiaomi é válido; este aviso some sozinho após renovar."
     },
     "esphome_ble_conflict": {
-      "title": "ESPHome Bluetooth proxy subscription conflict",
-      "description": "ESPHome proxy node(s) ({proxies}) did not confirm BLE advertisement subscription. ESPHome bluetooth_proxy allows only one active advertisement subscriber per node. Disconnect overlapping integrations or rely on UniHome's shared ESPHome bridge, then reload."
+      "title": "Conflito de assinatura do proxy Bluetooth ESPHome",
+      "description": "Os nós proxy ESPHome ({proxies}) não confirmaram a assinatura de anúncios BLE. O bluetooth_proxy do ESPHome permite apenas um assinante ativo por nó. Desconecte integrações conflitantes ou use a ponte ESPHome compartilhada do UniHome e recarregue."
     }
   },
   "system_health": {
@@ -394,12 +473,37 @@
     }
   },
   "entity": {
+    "binary_sensor": {
+      "router_wan_status": {
+        "name": "Status WAN do roteador"
+      }
+    },
+    "conversation": {
+      "smartcore_gemini": {
+        "name": "SmartCore Gemini Home"
+      }
+    },
     "sensor": {
+      "router_wan_external_ip": {
+        "name": "IP externo do roteador"
+      },
+      "router_wan_uptime": {
+        "name": "Tempo ativo WAN do roteador"
+      },
+      "router_wan_bytes_received": {
+        "name": "Download WAN do roteador"
+      },
+      "router_wan_bytes_sent": {
+        "name": "Upload WAN do roteador"
+      },
       "sgcc_balance": {
         "name": "Saldo de energia"
       },
       "sgcc_last_day_usage": {
         "name": "Consumo do último dia"
+      },
+      "sgcc_last_day_cost": {
+        "name": "Custo de energia do último dia"
       },
       "sgcc_month_usage": {
         "name": "Consumo mensal"

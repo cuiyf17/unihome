@@ -67,6 +67,15 @@ def test_token_validation():
         token_bytes("zz" * 16)
     with pytest.raises(ValueError):
         token_bytes("00" * 8)
+    raw = bytes.fromhex(FAKE_TOKEN)
+    assert token_bytes(memoryview(raw)) == raw
+    assert token_bytes(bytearray(raw)) == raw
+    with pytest.raises(ValueError):
+        token_bytes(memoryview(b"0" * 15))
+    with pytest.raises(ValueError):
+        token_bytes(None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        token_bytes(12345)  # type: ignore[arg-type]
 
 
 def test_decode_json_quirks():

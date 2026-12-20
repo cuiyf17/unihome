@@ -17,10 +17,11 @@ from collections.abc import Mapping, Sequence, Set as AbstractSet
 from datetime import UTC, datetime
 from typing import Any
 
-from homeassistant.components.event import EventEntity
+from homeassistant.components.event import EventDeviceClass, EventEntity
 
 from ._platform_helpers import make_platform_setup
-from .entity import UniHomeEntity
+from .entity import UniHomeEntity, coerce_device_class
+
 
 
 def event_refs(desc: Any) -> set[tuple[int, int]]:
@@ -171,7 +172,29 @@ def event_attributes(ev: Any, spec: Any = None) -> dict[str, Any]:
             continue
         if "piid" in a:   # flatten {piid, value} pairs for automations
             piid = a["piid"]
-            _set_preserving(attrs, f"arg_{piid}", a.get("value"), piid=piid)
+            val = a.get("value")
+            _set_preserving(attrs, f"arg_{piid}", val, piid=piid)
+            if spec is not None and callable(getattr(spec, "prop", None)):
+                prop = spec.prop(ev.siid, piid)
+                if prop is not None:
+                    list_desc_fn = getattr(prop, "list_description", None)
+                    label = (
+                        list_desc_fn(val)
+                        if (
+                            callable(list_desc_fn)
+                            and val is not None
+                            and (not isinstance(val, bool) or getattr(prop, "format", "") == "bool")
+                        )
+                        else None
+                    )
+                    if isinstance(label, str) and label.strip():
+                        lbl = label.strip()
+                        _set_preserving(attrs, f"arg_{piid}_label", lbl, piid=piid)
+                        raw_name = str(getattr(prop, "name", "") or "").strip().lower()
+                        if raw_name:
+                            _set_preserving(attrs, raw_name.replace("-", "_"), lbl, piid=piid)
+                        if raw_name == "operation-method" and "method" not in attrs:
+                            _set_preserving(attrs, "method", lbl, piid=piid)
             for k, v in a.items():
                 if k not in ("action", "piid", "value") and isinstance(k, str):
                     _set_preserving(attrs, k, v, piid=piid)
@@ -185,7 +208,7 @@ def event_attributes(ev: Any, spec: Any = None) -> dict[str, Any]:
 class UniHomeEvent(UniHomeEntity, EventEntity):
     __slots__ = ("_event_refs",)
 
-    _unrecorded_attributes = frozenset({
+    _unrecorded_attributes = UniHomeEntity._unrecorded_attributes | frozenset({
         "received_at",
         "arguments",
         "source",
@@ -199,13 +222,18 @@ class UniHomeEvent(UniHomeEntity, EventEntity):
         "timestamp",
         "key_id",
         "method",
+        "operation_method",
+        "abnormal_condition",
         *(f"arg_{i}" for i in range(1, 33)),
+        *(f"arg_{i}_label" for i in range(1, 33)),
     })
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
         self._attr_event_types = event_types(desc)
         self._event_refs = frozenset(event_refs(desc))
+        raw_dc = getattr(desc, "device_class", None) or self.desc_opts.get("device_class")
+        self._attr_device_class = coerce_device_class(EventDeviceClass, raw_dc)
 
     def _handle_event(self, ev: Any) -> bool:
         etype = resolve_event_type(

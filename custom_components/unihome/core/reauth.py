@@ -39,7 +39,7 @@ class ReauthSteps:
         return entry, getattr(rt, "account", None)
 
     async def async_step_reauth(self, entry_data: Any = None) -> Any:
-        return await self.async_step_reauth_confirm()
+        return await self._handle_reauth_step(None)
 
     async def _reauth_new_qr(self, entry: Any, account: Any) -> dict[str, str] | None:
         data = account.data or {}
@@ -68,16 +68,22 @@ class ReauthSteps:
         return self._reauth_qr
 
     def _reauth_form(self, errors: dict[str, str] | None = None) -> Any:
-        qr = self._reauth_qr or {"qr": "", "url": ""}
-        schema = (
-            vol.Schema({vol.Optional("code_or_url", default=""): str})
-            if self._reauth_method == "oauth"
-            else vol.Schema({})
+        qr = dict(self._reauth_qr or {"qr": "", "url": ""})
+        if self._reauth_method == "oauth":
+            return self.async_show_form(
+                step_id="reauth_oauth",
+                data_schema=vol.Schema({vol.Optional("code_or_url", default=""): str}),
+                errors=errors or {},
+                description_placeholders={"url": qr.get("url") or ""},
+            )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({}),
+            errors=errors or {},
+            description_placeholders=qr,
         )
-        return self.async_show_form(step_id="reauth_confirm", data_schema=schema,
-                                    errors=errors or {}, description_placeholders=dict(qr))
 
-    async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None) -> Any:
+    async def _handle_reauth_step(self, user_input: dict[str, Any] | None = None) -> Any:
         entry, account = self._reauth_account()
         if entry is None or account is None:
             self._reauth_login = None
@@ -102,7 +108,6 @@ class ReauthSteps:
         if state == "pending":
             return self._reauth_form({"base": "scan_pending"})
         if state != "done":
-            self._reauth_login = None
             if await self._reauth_new_qr(entry, account) is None:
                 self._reauth_qr = None
                 return self.async_abort(reason="cannot_connect")
@@ -110,3 +115,9 @@ class ReauthSteps:
         self._reauth_login = None
         self._reauth_qr = None
         return self.async_abort(reason="reauth_successful")
+
+    async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None) -> Any:
+        return await self._handle_reauth_step(user_input)
+
+    async def async_step_reauth_oauth(self, user_input: dict[str, Any] | None = None) -> Any:
+        return await self._handle_reauth_step(user_input)

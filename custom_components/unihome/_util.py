@@ -6,6 +6,7 @@ import contextlib
 import datetime as dt
 import functools
 import inspect
+from pathlib import Path
 import re
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
@@ -30,6 +31,46 @@ def norm_mac_hex(raw: Any) -> str:
     """Return 12-char lowercase hex MAC if valid, else ``""``."""
     h = _HEX_RE.sub("", str(raw or "").lower())
     return h if len(h) == 12 else ""
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    """Parse *val* as int, returning *default* for booleans, None, or invalid inputs."""
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def ha_config_dir(hass_or_dir: Any) -> Path | None:
+    """Resolve the Home Assistant config directory ``Path`` from *hass* or a path, or ``None``."""
+    if isinstance(hass_or_dir, (str, Path)):
+        return Path(hass_or_dir)
+    cfg = getattr(hass_or_dir, "config", None)
+    if cfg is not None:
+        path_fn = getattr(cfg, "path", None)
+        if callable(path_fn):
+            with contextlib.suppress(Exception):
+                raw = path_fn()
+                if raw:
+                    return Path(raw)
+        cfg_dir = getattr(cfg, "config_dir", None)
+        if isinstance(cfg_dir, (str, Path)) and str(cfg_dir).strip():
+            return Path(cfg_dir)
+    return None
+
+
+def attached_sub(obj: Any, private_attr: str, public_attr: str | None = None) -> Any | None:
+    """Return an already-instantiated subsystem without triggering a lazy ``@property``."""
+    if obj is None:
+        return None
+    sub = getattr(obj, private_attr, None)
+    if sub is not None:
+        return sub
+    if public_attr and not isinstance(getattr(type(obj), public_attr, None), property):
+        return getattr(obj, public_attr, None)
+    return None
 
 
 def valid_port(val: Any, default: int) -> int:
@@ -161,10 +202,11 @@ def _iter_registry_entries(reg: Any, attr: str) -> Iterator[Any]:
     if type(collection) is dict:
         yield from collection.values()
         return
-    data = getattr(collection, "data", None)
-    if isinstance(data, dict):
-        yield from data.values()
-        return
+    if isinstance(collection, Mapping):
+        data = collection.__dict__.get("data")
+        if isinstance(data, dict):
+            yield from data.values()
+            return
     getter = getattr(reg, "async_get", None)
     for item in collection:
         if isinstance(item, str):
@@ -239,9 +281,6 @@ def entries_for_config_entry(reg: Any, entry_id: str) -> list[Any]:
         return [e for e in iter_entity_entries(reg) if getattr(e, "config_entry_id", None) == entry_id]
     devices_obj = getattr(reg, "devices", None)
     if devices_obj is not None:
-        get_for_ce = getattr(devices_obj, "get_entries_for_config_entry_id", None)
-        if callable(get_for_ce):
-            return list(get_for_ce(entry_id) or ())
         try:
             from homeassistant.helpers import device_registry as dr
 
@@ -250,40 +289,12 @@ def entries_for_config_entry(reg: Any, entry_id: str) -> list[Any]:
                 return list(fn(reg, entry_id) or ())
         except Exception:
             pass
+        if isinstance(devices_obj, Mapping):
+            get_for_ce = getattr(devices_obj, "get_entries_for_config_entry_id", None)
+            if callable(get_for_ce):
+                return list(get_for_ce(entry_id) or ())
         return [d for d in iter_device_entries(reg) if entry_id in device_config_entry_ids(d)]
     return []
-
-
-def entries_for_device(ent_reg: Any, dev_id: str, *, include_disabled: bool = True) -> list[Any]:
-    """Return EntityRegistry entries belonging to ``dev_id``."""
-    if ent_reg is None or not dev_id:
-        return []
-    entities_obj = getattr(ent_reg, "entities", None)
-    get_for_dev = getattr(entities_obj, "get_entries_for_device_id", None) if entities_obj is not None else None
-    if callable(get_for_dev):
-        try:
-            return list(get_for_dev(dev_id, include_disabled) or ())
-        except TypeError:
-            return list(get_for_dev(dev_id) or ())
-    try:
-        from homeassistant.helpers import entity_registry as er
-
-        fn = getattr(er, "async_entries_for_device", None)
-        if callable(fn):
-            try:
-                return list(fn(ent_reg, dev_id, include_disabled_entities=include_disabled) or ())
-            except TypeError:
-                return list(fn(ent_reg, dev_id) or ())
-    except Exception:
-        pass
-    out = []
-    for e in iter_entity_entries(ent_reg):
-        if getattr(e, "device_id", None) != dev_id:
-            continue
-        if not include_disabled and getattr(e, "disabled_by", None) is not None:
-            continue
-        out.append(e)
-    return out
 
 
 def area_name_map(areg: Any) -> dict[str, str]:
@@ -299,6 +310,51 @@ def area_name_map(areg: Any) -> dict[str, str]:
     return out
 
 
+def get_device(
+    dev_reg: Any,
+    *,
+    identifiers: set[tuple[str, str]] | None = None,
+    connections: set[tuple[str, str]] | None = None,
+    config_entry_id: str | None = None,
+) -> Any:
+    """Resolve a HA DeviceEntry without invoking deprecated ``async_get_device`` when modern APIs exist."""
+    if dev_reg is None or (not identifiers and not connections):
+        return None
+    if config_entry_id and identifiers and len(identifiers) == 1:
+        by_ident = getattr(dev_reg, "async_get_device_by_identifier", None)
+        if callable(by_ident):
+            hit = by_ident(next(iter(identifiers)), config_entry_id)
+            if hit is not None:
+                return hit
+    get_devs = getattr(dev_reg, "async_get_devices", None)
+    if callable(get_devs):
+        rows = get_devs(identifiers=identifiers, connections=connections) or ()
+        fallback = None
+        for d in rows:
+            ceids = device_config_entry_ids(d)
+            if not config_entry_id or config_entry_id in ceids:
+                return d
+            if fallback is None:
+                fallback = d
+        if fallback is not None:
+            return fallback
+        return None
+    fn = getattr(dev_reg, "async_get_device", None)
+    if callable(fn):
+        hit = fn(identifiers=identifiers, connections=connections)
+        if hit is not None:
+            return hit
+    if getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
+        id_set = set(identifiers or ())
+        conn_set = set(connections or ())
+        for d in iter_device_entries(dev_reg):
+            if id_set and (id_set & set(getattr(d, "identifiers", ()) or ())):
+                return d
+            if conn_set and (conn_set & set(getattr(d, "connections", ()) or ())):
+                return d
+    return None
+
+
 def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None) -> Any:
     """Resolve a HA DeviceEntry for ``(DOMAIN, did)`` by identifier."""
     if dev_reg is None or not did:
@@ -308,15 +364,9 @@ def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None
         hit = by_ident((DOMAIN, did), config_entry_id)
         if hit is not None:
             return hit
-    if getattr(type(dev_reg), "_bench_indexed", False):
-        return dev_reg.async_get_device(identifiers={(DOMAIN, did)})
     get_devs = getattr(dev_reg, "async_get_devices", None)
-    rows: Any = None
     if callable(get_devs):
         rows = get_devs(identifiers={(DOMAIN, did)}) or ()
-    elif getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
-        rows = (d for d in iter_device_entries(dev_reg) if (DOMAIN, did) in (getattr(d, "identifiers", None) or ()))
-    if rows is not None:
         fallback = None
         for d in rows:
             ceids = device_config_entry_ids(d)
@@ -325,5 +375,29 @@ def get_device_by_did(dev_reg: Any, did: str, config_entry_id: str | None = None
             if fallback is None:
                 fallback = d
         return fallback
+    fallback_hit = None
     fn = getattr(dev_reg, "async_get_device", None)
-    return fn(identifiers={(DOMAIN, did)}) if callable(fn) else None
+    if callable(fn):
+        is_indexed = getattr(type(dev_reg), "_bench_indexed", False) or getattr(
+            type(dev_reg), "__module__", ""
+        ).startswith("homeassistant.")
+        hit = fn(identifiers={(DOMAIN, did)})
+        if hit is not None:
+            if not config_entry_id or config_entry_id in device_config_entry_ids(hit):
+                return hit
+            if is_indexed:
+                return hit
+            fallback_hit = hit
+        elif is_indexed:
+            return None
+    if getattr(dev_reg, "devices", None) is not None and "async_get_device" not in getattr(dev_reg, "__dict__", {}):
+        rows = (d for d in iter_device_entries(dev_reg) if (DOMAIN, did) in (getattr(d, "identifiers", None) or ()))
+        fallback = None
+        for d in rows:
+            ceids = device_config_entry_ids(d)
+            if not config_entry_id or config_entry_id in ceids:
+                return d
+            if fallback is None:
+                fallback = d
+        return fallback or fallback_hit
+    return fallback_hit

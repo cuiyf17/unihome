@@ -7,7 +7,9 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
+import logging
 import secrets
 import time
 from typing import Any
@@ -23,6 +25,7 @@ from unihome.platforms.haier.protocol import HaierProtocolError
 from unihome.platforms.haier.uss import CHINA_GW_HOST, CHINA_GW_PORT, fetch_china_local_key
 
 HAIER_ZJ_HOST = "https://zj.haier.net"
+_LOG = logging.getLogger(__name__)
 HAIER_OAUTH_HOST = "https://ha.haier.net"
 HAIER_UWS_HOST = "https://uws.haier.net"
 
@@ -249,6 +252,7 @@ class HaierCloudClient:
         "gw_host",
         "gw_port",
         "oauth_host",
+        "retries",
         "timeout",
         "uws_host",
     )
@@ -264,6 +268,7 @@ class HaierCloudClient:
         gw_port: int = CHINA_GW_PORT,
         app_id: str = DEFAULT_APP_ID,
         timeout: float = 15.0,
+        retries: int = 2,
     ) -> None:
         self._session = session
         self.account_host = account_host.rstrip("/")
@@ -273,6 +278,7 @@ class HaierCloudClient:
         self.gw_port = int(gw_port)
         self.app_id = app_id
         self.timeout = max(2.0, float(timeout))
+        self.retries = max(1, int(retries))
         self._refresh_cooldown_until: dict[str, float] = {}
 
     async def _req_json(
@@ -285,22 +291,46 @@ class HaierCloudClient:
     ) -> Any:
         import aiohttp
 
-        try:
-            async with asyncio.timeout(self.timeout):
-                async with self._session.request(
-                    method,
-                    url,
-                    json=json_body,
-                    headers=dict(headers or {}),
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
-                ) as resp:
-                    raw = await read_bounded_response(resp, _MAX_BODY_BYTES) or b""
-                    status = resp.status
-        except TimeoutError:
-            raise HaierCloudError("haier_timeout", "Haier cloud request timed out") from None
-        except aiohttp.ClientError as err:
-            raise HaierCloudError("haier_http", f"Haier cloud unreachable: {type(err).__name__}") from None
+        host = urlsplit(url).netloc or "haier cloud"
+        connect_to = min(8.0, self.timeout)
+        client_timeout = aiohttp.ClientTimeout(
+            total=self.timeout,
+            connect=connect_to,
+            sock_connect=connect_to,
+            sock_read=self.timeout,
+        )
+        raw = b""
+        status = 0
+        for attempt in range(self.retries):
+            req_headers = dict(headers or {})
+            if attempt > 0:
+                await asyncio.sleep(0.25)
+                req_headers["Connection"] = "close"
+            try:
+                async with asyncio.timeout(self.timeout):
+                    async with self._session.request(
+                        method,
+                        url,
+                        json=json_body,
+                        headers=req_headers,
+                        allow_redirects=False,
+                        timeout=client_timeout,
+                    ) as resp:
+                        raw = await read_bounded_response(resp, _MAX_BODY_BYTES) or b""
+                        status = resp.status
+                        break
+            except TimeoutError:
+                if attempt + 1 >= self.retries:
+                    raise HaierCloudError(
+                        "haier_timeout",
+                        f"Haier cloud request timed out ({host}; check network or proxy bypass for *.haier.net)",
+                    ) from None
+            except aiohttp.ClientError as err:
+                if attempt + 1 >= self.retries:
+                    raise HaierCloudError(
+                        "haier_http",
+                        f"Haier cloud unreachable ({host}): {type(err).__name__}",
+                    ) from None
         if status in (401, 403):
             raise HaierCloudError("haier_auth", f"Haier auth rejected (HTTP {status})")
         if status >= 400:
@@ -335,6 +365,7 @@ class HaierCloudClient:
             "sign": _sign_request(app_id, app_key, ts, url, body_text),
             "timezone": "+8",
             "language": "zh-CN",
+            "User-Agent": "okhttp/4.9.3",
         }
         if access_token:
             hdr["accessToken"] = access_token
@@ -354,7 +385,8 @@ class HaierCloudClient:
         if not user or not pw:
             raise HaierCloudError("haier_config", "username and password are required")
         cid = client_id.strip() or f"unihome-{secrets.token_hex(8)}"
-        src = app_source or APP_SOURCE_APP
+        raw_src = str(app_source or "").strip().lower()
+        src = APP_SOURCE_APP if raw_src in ("", "haier") else raw_src
         url = f"{self.account_host}/api-gw/oauthserver/account/v1/login"
         body = {"username": user, "password": pw}
         raw = await self._req_json(
@@ -617,6 +649,7 @@ class HaierCloudWsSession:
         "_last_cloud_attrs",
         "_last_fallback_fetch_at",
         "_on_attrs",
+        "_on_creds_updated",
         "_on_online",
         "_on_schema",
         "_schema_synced",
@@ -634,6 +667,7 @@ class HaierCloudWsSession:
         on_attrs: Callable[[str, dict[str, Any]], None] | None = None,
         on_schema: Callable[[str, list[dict[str, Any]]], None] | None = None,
         on_online: Callable[[str, bool], None] | None = None,
+        on_creds_updated: Callable[[HaierCredentials], Any] | None = None,
         heartbeat_s: float = 60.0,
     ) -> None:
         self._get_creds = get_creds
@@ -647,6 +681,7 @@ class HaierCloudWsSession:
         self._on_attrs = on_attrs
         self._on_schema = on_schema
         self._on_online = on_online
+        self._on_creds_updated = on_creds_updated
         self._heartbeat_s = max(5.0, float(heartbeat_s))
         self._stopped = False
         self._connected = False
@@ -816,12 +851,17 @@ class HaierCloudWsSession:
         client, creds = ctx
         if not creds.has_auth:
             return False
-        token, upd, _chg = await client.ensure_access_token(creds)
+        token, upd, chg = await client.ensure_access_token(creds)
+        if chg and self._on_creds_updated is not None:
+            with contextlib.suppress(Exception):
+                res = self._on_creds_updated(upd)
+                if inspect.isawaitable(res):
+                    await res
         cid = upd.client_id or f"unihome-{secrets.token_hex(8)}"
         self._client_id = cid
         dm_fetched = False
 
-        async def _sync_digital_models() -> None:
+        async def _sync_digital_models(*, mark_online: bool = True) -> None:
             nonlocal dm_fetched
             dm_fetched = True
             for did in self._device_ids:
@@ -834,8 +874,9 @@ class HaierCloudWsSession:
                                 with contextlib.suppress(Exception):
                                     self._on_schema(did, raw_attrs)
                         self._emit_raw_attrs(did, raw_attrs)
-                        if self._on_online is not None:
-                            self._on_online(did, True)
+                        if mark_online and self._on_online is not None:
+                            with contextlib.suppress(Exception):
+                                self._on_online(did, True)
 
         try:
             gw = await client.fetch_wss_gateway(upd)
@@ -874,7 +915,7 @@ class HaierCloudWsSession:
                 now_m = time.monotonic()
                 if now_m - self._last_fallback_fetch_at >= 60.0:
                     self._last_fallback_fetch_at = now_m
-                    await _sync_digital_models()
+                    await _sync_digital_models(mark_online=False)
             raise
         return True
 
@@ -890,8 +931,13 @@ class HaierCloudWsSession:
                         backoff = 5.0
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    pass
+                except HaierCloudError as err:
+                    if err.code == "haier_auth":
+                        _LOG.warning("Haier cloud WS auth failed; stopping reconnect loop: %s", err)
+                        break
+                    _LOG.debug("Haier cloud WS error (%s); retrying", err.code)
+                except Exception as err:
+                    _LOG.debug("Haier cloud WS connect error (%s); retrying", type(err).__name__)
                 finally:
                     self._connected = False
                     self._ws = None

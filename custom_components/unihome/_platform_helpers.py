@@ -46,7 +46,7 @@ def make_esphome_platform_setup(
 
 
 def set_temperature_unit(entity: Any, base_cls: type[Any], unit: Any) -> None:
-    """Assign HA temperature unit attribute matching the installed HA entity base class."""
+    """Assign temperature unit matching *base_cls* (``native_temperature_unit`` landed in HA 2026.11)."""
     if hasattr(base_cls, "_attr_native_temperature_unit") or hasattr(base_cls, "native_temperature_unit"):
         entity._attr_native_temperature_unit = unit
     else:
@@ -54,7 +54,7 @@ def set_temperature_unit(entity: Any, base_cls: type[Any], unit: Any) -> None:
 
 
 def alias_legacy_temperature_props(entity_cls: type[Any], base_cls: type[Any]) -> None:
-    """Alias ``*temperature`` properties to ``native_*`` when *base_cls* omits ``native_current_temperature``."""
+    """Alias ``*temperature`` properties to ``native_*`` on HA <2026.11 base classes."""
     if not hasattr(base_cls, "native_current_temperature"):
         entity_cls.target_temperature = entity_cls.native_target_temperature  # type: ignore[attr-defined]
         entity_cls.current_temperature = entity_cls.native_current_temperature  # type: ignore[attr-defined]

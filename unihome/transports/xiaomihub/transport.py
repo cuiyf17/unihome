@@ -135,6 +135,7 @@ class XiaomiHubTransport(Transport):
         self._devices_handle: asyncio.TimerHandle | None = None
         self._inflight: dict[tuple[str, int, int], list[_PendingWrite]] = {}
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._pushed_event_dids: set[str] = set()
         self._ssl_ctx_cache: dict[tuple[str, bool], ssl.SSLContext] = {}
         self._unsub: Any = None
 
@@ -150,6 +151,62 @@ class XiaomiHubTransport(Transport):
     # ---- lifecycle ----------------------------------------------------
     @property
     def supports_push(self) -> bool:
+        return True
+
+    def is_local_mips_push(self, did: str) -> bool:
+        return False
+
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return False when disconnected or the xiaomihub bridge itself is offline."""
+        del did
+        return bool(self.health.connected) and self._bridge_online is not False
+
+    def is_push_only_read(self, did: str) -> bool:
+        """True when reads for *did* only consult local push cache."""
+        node = self._nodes.get(P.nid_for_did(did))
+        real = node.did if node is not None else did
+        return real.startswith("blt.") or (node is not None and not node.mesh)
+
+    def has_push(self, did: str) -> bool:
+        """True when push updates can deliver state for *did*."""
+        if not self.can_reach(did):
+            return False
+        node = self._nodes.get(P.nid_for_did(did))
+        if node is None:
+            return False
+        if self.is_push_only_read(did):
+            return bool(node.online is True or node.last or node.did in self._pushed_event_dids)
+        return True
+
+    def has_verified_push(self, did: str) -> bool:
+        """True when live online push state or events have been received for *did*."""
+        if not self.can_reach(did):
+            return False
+        node = self._nodes.get(P.nid_for_did(did))
+        if node is None:
+            return False
+        if self.is_push_only_read(did):
+            return bool(node.online is not False and (bool(node.last) or node.did in self._pushed_event_dids))
+        return True
+
+    def has_pushed_key(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        max_age_s: float | None = None,
+    ) -> bool:
+        if not self.can_reach(did):
+            return False
+        node = self._nodes.get(P.nid_for_did(did))
+        if node is None:
+            return False
+        hit = node.last.get((siid, piid))
+        if hit is None:
+            return False
+        if max_age_s is not None and (time.monotonic() - float(hit[1])) > float(max_age_s):
+            return False
         return True
 
     async def start(self) -> None:
@@ -470,6 +527,7 @@ class XiaomiHubTransport(Transport):
                     w.fut.cancel()
         self._inflight.clear()
         self._last_op_rtt_ms.clear()
+        self._pushed_event_dids.clear()
         if self._state == "connected":
             self._state = "searching"
         self.health.state = self._state
@@ -545,6 +603,10 @@ class XiaomiHubTransport(Transport):
         """Skip excluded DIDs in reachability checks and push decoding."""
         self._excluded = normalize_excluded(excluded)
         self._excluded_nids = {P.nid_for_did(d) for d in self._excluded}
+        if self._pushed_event_dids:
+            self._pushed_event_dids = {
+                dk for dk in self._pushed_event_dids if not self._is_excluded(dk)
+            }
 
     def _is_excluded(self, did: str, nid: str | None = None) -> bool:
         if not self._excluded:
@@ -650,6 +712,8 @@ class XiaomiHubTransport(Transport):
             self._resolve_inflight(nid, siid, piid, val, now)
         for siid, eiid in upd.events:
             args = upd.event_args.get((siid, eiid), [])
+            if len(self._pushed_event_dids) < 8192:
+                self._pushed_event_dids.add(node.did)
             self.bus.publish(busmod.EVENT, Event(node.did, siid, eiid, args, now, self.kind))
         self.health.last_ok = now
 
@@ -698,7 +762,7 @@ class XiaomiHubTransport(Transport):
 
     def _emit_devices(self) -> None:
         self._devices_handle = None
-        self.bus.publish(busmod.DEVICES, (self.kind, self._device_infos()))
+        self.bus.publish(busmod.DEVICES, busmod.DevicesEvent(self.kind, self._device_infos(), origin=self))
 
     def _device_infos(self) -> list[DeviceInfo]:
         out = []
@@ -789,6 +853,12 @@ class XiaomiHubTransport(Transport):
         else:
             self._inflight.pop(ikey, None)
 
+    def _cancel_waits(self, waits: list[tuple[int, tuple[str, int, int], _PendingWrite]]) -> None:
+        for _, ikey, w in waits:
+            self._remove_inflight(ikey, w)
+            if not w.fut.done():
+                w.fut.cancel()
+
     async def set_props(self, values: Iterable[PropValue]) -> list[PropValue]:
         vals = list(values)
         client = self._require_connected()
@@ -832,6 +902,7 @@ class XiaomiHubTransport(Transport):
                 self._remove_inflight(ikey, pw)
                 if not fut.done():
                     fut.cancel()
+                self._cancel_waits(waits)
                 raise TransportError(str(exc)) from exc
             out.append(PropValue(k, v.value, WRITE_ACCEPTED, source=self.kind))
             waits.append((len(out) - 1, ikey, pw))
@@ -839,10 +910,7 @@ class XiaomiHubTransport(Transport):
             try:
                 done, _ = await asyncio.wait([w.fut for _, _, w in waits], timeout=self.cfg.confirm_timeout_s)
             except BaseException:
-                for _, ikey, w in waits:
-                    self._remove_inflight(ikey, w)
-                    if not w.fut.done():
-                        w.fut.cancel()
+                self._cancel_waits(waits)
                 raise
             for i, ikey, w in waits:
                 if w.fut in done and not w.fut.cancelled():

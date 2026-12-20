@@ -103,7 +103,7 @@ async def _populate_full_ha_scenario(hass):
         name="Custom Study Lamp",
         icon="mdi:desk-lamp",
         area_id=study_area.id,
-        aliases={"Reading Light", "Desk Light"},
+        aliases=[er.COMPUTED_NAME, "Reading Light", "Desk Light"],
         labels={"fav", "study"},
     )
     ent_reg.async_update_entity_options(e_xh_light.entity_id, "recorder", {"include": True})
@@ -152,7 +152,7 @@ async def _populate_full_ha_scenario(hass):
         name="Kettle Plug",
         model="chuangmi.plug.v3",
     )
-    dev_reg.async_update_device(d_uh_1002.id, connections={("mac", "aa:bb:cc:dd:ee:ff")})
+    dev_reg.async_update_device(d_uh_1002.id, new_connections={("mac", "aa:bb:cc:dd:ee:ff")})
 
     ent_reg.async_get_or_create(
         "switch", "xiaomi_miot", "1002-2",
@@ -204,7 +204,7 @@ async def _populate_full_ha_scenario(hass):
         name="BLE Thermo",
         model="miaomiaoce.sensor_ht.t2",
     )
-    dev_reg.async_update_device(d_uh_ble.id, connections={("bluetooth", "a4:c1:38:11:22:33")})
+    dev_reg.async_update_device(d_uh_ble.id, new_connections={("bluetooth", "a4:c1:38:11:22:33")})
     ent_reg.async_get_or_create(
         "sensor", "xiaomi_ble", "A4:C1:38:11:22:33_temperature",
         config_entry=ble_entry, suggested_object_id="ble_temp", device_id=d_ble.id,
@@ -391,7 +391,8 @@ async def test_dry_run_apply_and_lossless_one_click_rollback(hass):
     assert new_lamp.name == "Custom Study Lamp"
     assert new_lamp.icon == "mdi:desk-lamp"
     assert new_lamp.area_id == ctx["d_xh"].area_id
-    assert new_lamp.aliases == {"Reading Light", "Desk Light"}
+    assert isinstance(new_lamp.aliases, list)
+    assert new_lamp.aliases == [er.COMPUTED_NAME, "Reading Light", "Desk Light"]
     assert new_lamp.labels == {"fav", "study"}
     assert new_lamp.options == {"recorder": {"include": True}, "homekit": {"name": "Desk Lamp"}}
 
@@ -426,7 +427,8 @@ async def test_dry_run_apply_and_lossless_one_click_rollback(hass):
     assert restored_xh.unique_id == "xiaomi_home.light_1001_s_2"
     assert restored_xh.disabled_by is None
     assert restored_xh.name == "Custom Study Lamp"
-    assert restored_xh.aliases == {"Reading Light", "Desk Light"}
+    assert isinstance(restored_xh.aliases, list)
+    assert sorted(restored_xh.aliases) == ["Desk Light", "Reading Light"]
     assert restored_xh.labels == {"fav", "study"}
     assert restored_xh.options == {"recorder": {"include": True}, "homekit": {"name": "Desk Lamp"}}
 
@@ -434,7 +436,8 @@ async def test_dry_run_apply_and_lossless_one_click_rollback(hass):
     assert restored_uh is not None
     assert restored_uh.platform == "unihome"
     assert restored_uh.name is None
-    assert restored_uh.aliases == set()
+    assert isinstance(restored_uh.aliases, list)
+    assert restored_uh.aliases == []
     assert restored_uh.labels == set()
     assert restored_uh.options == {}
 
@@ -765,7 +768,7 @@ async def _setup_single_lamp_for_regression(hass, *, with_reg_ids: bool = False)
     ent_reg.async_update_entity(
         e_xh.entity_id,
         name="Custom Study Lamp",
-        aliases={"Desk"},
+        aliases=[er.COMPUTED_NAME, "Desk"],
         labels={"fav"},
     )
     ent_reg.async_update_entity_options(e_xh.entity_id, "recorder", {"include": True})
@@ -877,7 +880,7 @@ async def test_apply_conflict_leaves_third_party_entity_untouched(hass):
         "light", "hue", "hue_lamp_1", config_entry=hue_entry, suggested_object_id="study_lamp",
     )
     ent_reg.async_update_entity(
-        hue_ent.entity_id, name="Hue Study", aliases={"Hue Alias"}, labels={"hue_lbl"},
+        hue_ent.entity_id, name="Hue Study", aliases=["Hue Alias"], labels={"hue_lbl"},
     )
     ent_reg.async_update_entity_options(hue_ent.entity_id, "hue", {"keep": True})
 
@@ -895,7 +898,7 @@ async def test_apply_conflict_leaves_third_party_entity_untouched(hass):
     assert hue_after.platform == "hue"
     assert hue_after.name == "Hue Study"
     assert hue_after.disabled_by is None
-    assert hue_after.aliases == {"Hue Alias"}
+    assert hue_after.aliases == ["Hue Alias"]
     assert hue_after.labels == {"hue_lbl"}
     assert hue_after.options == {"hue": {"keep": True}}
 
@@ -916,7 +919,7 @@ async def test_restore_conflict_leaves_third_party_entity_untouched(hass, tmp_pa
         "light", "hue", "hue_lamp_99", config_entry=hue_entry, suggested_object_id="study_lamp",
     )
     ent_reg.async_update_entity(
-        hue_ent.entity_id, name="Hue Untouched", aliases={"KeepMe"}, labels={"hue"},
+        hue_ent.entity_id, name="Hue Untouched", aliases=["KeepMe"], labels={"hue"},
     )
     ent_reg.async_update_entity_options(hue_ent.entity_id, "hue", {"scene": "warm"})
 
@@ -934,7 +937,7 @@ async def test_restore_conflict_leaves_third_party_entity_untouched(hass, tmp_pa
     assert hue_after.unique_id == "hue_lamp_99"
     assert hue_after.name == "Hue Untouched"
     assert hue_after.disabled_by is None
-    assert hue_after.aliases == {"KeepMe"}
+    assert hue_after.aliases == ["KeepMe"]
     assert hue_after.labels == {"hue"}
     assert hue_after.options == {"hue": {"scene": "warm"}}
 

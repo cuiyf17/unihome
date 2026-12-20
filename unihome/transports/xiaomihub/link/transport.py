@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import Iterable
 from typing import Any
@@ -35,7 +36,13 @@ from unihome.transports._common import (
     normalize_excluded,
     parse_devices_bus_payload,
 )
-from unihome.transports.base import AmbiguousTransportError, NotSupported, Transport, TransportError
+from unihome.transports.base import (
+    DEVICE_OFFLINE_CODES,
+    AmbiguousTransportError,
+    NotSupported,
+    Transport,
+    TransportError,
+)
 
 from .. import protocol as P
 from ..config import XhubConfig
@@ -46,6 +53,7 @@ from .config import LinkConfig
 
 _LOG = logging.getLogger(__name__)
 _MAX_DEVICES = 4096
+_CONFIRMED_ONLINE_TTL_S = 1800.0
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = 1 << 63
 _NONETYPE = type(None)
@@ -78,6 +86,7 @@ class LinkedXiaomiHubTransport(Transport):
         self._excluded: set[str] = set()
         self._excluded_nids: set[str] = set()
         self._cache: dict[tuple[str, int, int], tuple[Any, float]] = {}
+        self._virtual_cache_keys: set[tuple[str, int, int]] = set()
         self._bridge_online: bool | None = None
         self._online: dict[str, bool] = {}   # availability as last published on the outer bus
         self._grace: asyncio.TimerHandle | None = None
@@ -90,6 +99,34 @@ class LinkedXiaomiHubTransport(Transport):
         self._last_error = ""
         self._switches = 0
         self._last_op_rtt_ms: dict[str, float] = {}
+        self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
+        self._pushed_event_dids: set[str] = set()
+        self._confirmed_online_dids: dict[str, float] = {}
+
+    def is_device_confirmed_online(self, did: str) -> bool:
+        """Return True once *did* has live push/read/write/avail confirmation within TTL."""
+        ts = self._confirmed_online_dids.get(did)
+        return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
+
+    def is_device_offline_authoritative(self, did: str) -> bool:
+        """Return False when disconnected or the underlying xiaomihub bridge is offline."""
+        if self._active == "mqtt" and self._fallback is not None:
+            return self._fallback.is_device_offline_authoritative(did)
+        return bool(self.health.connected) and self._active == "link" and self._bridge_online is not False
+
+    def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
+        now = time.monotonic()
+        was_confirmed = self.is_device_confirmed_online(did)
+        if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
+            self._confirmed_online_dids.clear()
+        self._confirmed_online_dids[did] = now
+        if was_confirmed:
+            return False
+        if emit and not self._is_excluded(did):
+            dev = self._devs.get(did)
+            if dev is not None and self._link_online(dev):
+                self._publish_avail(did, True, force=True)
+        return True
 
     def pop_op_rtt_ms(self, did: str) -> float | None:
         """Return and clear the latest wire RTT (ms) measured for *did*."""
@@ -105,8 +142,96 @@ class LinkedXiaomiHubTransport(Transport):
     def supports_push(self) -> bool:
         return True
 
+    def is_local_mips_push(self, did: str) -> bool:
+        """True when the local link (or MQTT bridge fallback) is actively pushing for *did*."""
+        if not self.can_reach(did):
+            return False
+        if self._link() is not None:
+            real = self._resolve(did)
+            dev = self._devs.get(real) if real is not None else None
+            return dev is not None and dev.extra.get("writable") is not False
+        fb = self._fb_connected()
+        return bool(fb and fb.is_local_mips_push(did))
+
+    def _is_link_ble(self, real: str, dev: DeviceInfo | None) -> bool:
+        return real.startswith("blt.") or (
+            dev is not None and str(getattr(dev, "protocol", "") or "").strip().lower() in ("ble", "bt")
+        )
+
+    def is_push_only_read(self, did: str) -> bool:
+        """True when reads for *did* only consult local push cache."""
+        if self._link() is not None:
+            real = self._resolve(did)
+            if real is None:
+                return did.startswith("blt.")
+            return self._is_link_ble(real, self._devs.get(real))
+        fb = self._fb_connected()
+        if fb is not None:
+            return fb.is_push_only_read(did)
+        return did.startswith("blt.")
+
+    def has_push(self, did: str) -> bool:
+        """True when push updates can deliver state for *did*."""
+        if not self.can_reach(did):
+            return False
+        if self._link() is not None:
+            real = self._resolve(did) or did
+            dev = self._devs.get(real)
+            if self._is_link_ble(real, dev):
+                return bool(
+                    (dev is not None and self._link_online(dev))
+                    or self._pushed_keys.get(real)
+                    or real in self._pushed_event_dids
+                )
+            return True
+        fb = self._fb_connected()
+        return bool(fb and fb.has_push(did))
+
+    def has_verified_push(self, did: str) -> bool:
+        """True when live online push state or events have been received for *did*."""
+        if not self.can_reach(did):
+            return False
+        if self._link() is not None:
+            real = self._resolve(did) or did
+            dev = self._devs.get(real)
+            if self._is_link_ble(real, dev):
+                return bool(
+                    dev is not None
+                    and self._link_online(dev)
+                    and (bool(self._pushed_keys.get(real)) or real in self._pushed_event_dids)
+                )
+            return True
+        fb = self._fb_connected()
+        return bool(fb and fb.has_verified_push(did))
+
+    def has_pushed_key(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        max_age_s: float | None = None,
+    ) -> bool:
+        """True when a local link push or snapshot recently populated ``(did, siid, piid)``."""
+        if not self.can_reach(did):
+            return False
+        real = self._resolve(did) or did
+        kmap = self._pushed_keys.get(real)
+        if kmap:
+            ts = kmap.get((siid, piid))
+            if ts is not None and (max_age_s is None or (time.monotonic() - ts) <= float(max_age_s)):
+                return True
+        fb = self._fb_connected()
+        return bool(fb and fb.has_pushed_key(did, siid, piid, max_age_s=max_age_s))
+
     async def start(self) -> None:
-        if self._tasks or not self.cfg.enabled:
+        if (
+            self._tasks
+            or self._unsub is not None
+            or self._fb_task is not None
+            or self._fallback is not None
+            or not self.cfg.enabled
+        ):
             return
         self._stopping = False
         self._state = "searching"
@@ -120,10 +245,10 @@ class LinkedXiaomiHubTransport(Transport):
                         await self._link_ready.wait()
             if not self._link_ready.is_set():
                 # MQTT first sweep is bounded by the fallback; a link that comes up meanwhile wins
-                self._spawn_fallback()
+                fb_task = self._spawn_fallback()
                 waiter = asyncio.ensure_future(self._link_ready.wait())
                 try:
-                    await asyncio.wait({self._fb_task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait({fb_task, waiter}, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     waiter.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -155,6 +280,8 @@ class LinkedXiaomiHubTransport(Transport):
         self._online.clear()
         self._known_dids.clear()
         self._did_by_nid.clear()
+        self._pushed_keys.clear()
+        self._pushed_event_dids.clear()
         self._active = None
         self._last_op_rtt_ms.clear()
         self.health.connected = False
@@ -203,15 +330,20 @@ class LinkedXiaomiHubTransport(Transport):
     # ---- link session loop ---------------------------------------------
     def _endpoints(self) -> list[Endpoint]:
         lc = self.link_cfg
-        out = [Endpoint("unix", p) for p in lc.socket_paths if unix_socket_present(p)]
+        out = [
+            Endpoint("unix", p)
+            for p in lc.socket_paths
+            if len(p.encode("utf-8")) <= 103 and unix_socket_present(p)
+        ]
         hosts: list[str] = []
         if lc.tcp_port:
             if lc.tcp_loopback:
                 hosts.append("127.0.0.1")
-            if lc.host or self.cfg.host:
-                hosts.append(lc.host or self.cfg.host)
+            host_hint = (lc.host or self.cfg.host).strip("[]")
+            if host_hint:
+                hosts.append(host_hint)
             if lc.follow_mqtt_host and self._fallback is not None:
-                broker = (self._fallback.status().get("broker") or "").rpartition(":")[0]
+                broker = (self._fallback.status().get("broker") or "").rpartition(":")[0].strip("[]")
                 if broker:
                     hosts.append(broker)
         seen: set[str] = set()
@@ -296,8 +428,10 @@ class LinkedXiaomiHubTransport(Transport):
             if not self._is_excluded(did):
                 self._publish_avail(did, self._link_online(info))
         for (did, siid, piid), (val, ts) in list(self._cache.items()):
+            if siid == 0:
+                continue
             if not self._is_excluded(did):
-                self.bus.publish(busmod.PROP, PropValue(PropKey(did, siid, piid), val, 0, ts, self.kind))
+                self._publish_link_prop(did, siid, piid, val, ts)
         self._retire_missing()
         self._buffering_pushes = False
         if self._early_pushes:
@@ -335,9 +469,12 @@ class LinkedXiaomiHubTransport(Transport):
                 self._publish_avail(did, False)
 
     # ---- fallback management ------------------------------------------
-    def _spawn_fallback(self) -> None:
-        if self._fb_task is None or self._fb_task.done():
-            self._fb_task = asyncio.create_task(self._ensure_fallback(), name="xhub-fallback")
+    def _spawn_fallback(self) -> asyncio.Task[None]:
+        task = self._fb_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._ensure_fallback(), name="xhub-fallback")
+            self._fb_task = task
+        return task
 
     async def _ensure_fallback(self) -> None:
         async with self._fb_lock:
@@ -375,6 +512,11 @@ class LinkedXiaomiHubTransport(Transport):
         """Skip excluded DIDs in reachability checks and push decoding, including fallback."""
         self._excluded = normalize_excluded(excluded)
         self._excluded_nids = {P.nid_for_did(d) for d in self._excluded}
+        if self._pushed_keys:
+            for dk in [dk for dk in self._pushed_keys if self._is_excluded(dk)]:
+                del self._pushed_keys[dk]
+        if self._pushed_event_dids:
+            self._pushed_event_dids = {dk for dk in self._pushed_event_dids if not self._is_excluded(dk)}
         if self._fallback is not None:
             self._fallback.set_excluded(self._excluded)
 
@@ -424,8 +566,8 @@ class LinkedXiaomiHubTransport(Transport):
                     self._known_dids.add(str(did))
             self._ibus.publish(busmod.DEVICES, payload)
 
-    def _publish_avail(self, did: str, online: bool) -> None:
-        if self._online.get(did) is online:
+    def _publish_avail(self, did: str, online: bool, *, force: bool = False) -> None:
+        if not force and self._online.get(did) is online:
             return
         self._online[did] = online
         self.bus.publish(busmod.AVAILABILITY, busmod.AvailEvent(did, online, self.kind, origin=self))
@@ -462,27 +604,52 @@ class LinkedXiaomiHubTransport(Transport):
         if self._cache:
             for k in [k for k in self._cache if k[0] not in devs]:
                 del self._cache[k]
+        if self._pushed_keys:
+            for dk in [dk for dk in self._pushed_keys if dk not in devs]:
+                del self._pushed_keys[dk]
+        if self._pushed_event_dids:
+            self._pushed_event_dids &= devs.keys()
+        if self._confirmed_online_dids:
+            self._confirmed_online_dids = {k: v for k, v in self._confirmed_online_dids.items() if k in devs}
 
     def _cache_set(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
         self._cache[(did, siid, piid)] = (val, now)
+        kmap = self._pushed_keys.setdefault(did, {})
+        if len(kmap) >= 128 and (siid, piid) not in kmap:
+            kmap.pop(next(iter(kmap)), None)
+        kmap[(siid, piid)] = now
         if len(self._cache) > 65536:
             for old_k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][1])[:32768]:
                 self._cache.pop(old_k, None)
+                self._virtual_cache_keys.discard(old_k)
 
     def _apply_snapshot(self, snap: Any) -> None:
         if not isinstance(snap, dict):
             raise LinkError("bad snapshot")
-        b = snap.get("bridge_online")
-        self._bridge_online = b if isinstance(b, bool) else None
-        self._set_devices(snap.get("devices") or [])
         props = snap.get("props")
         if props is not None and not isinstance(props, (list, tuple)):
             raise LinkError("bad snapshot")
+        b = snap.get("bridge_online")
+        self._bridge_online = b if isinstance(b, bool) else None
+        self._pushed_keys.clear()
+        self._pushed_event_dids.clear()
+        self._confirmed_online_dids.clear()
+        self._set_devices(snap.get("devices") or [])
         now = time.monotonic()
         for rec in props or ():
             if isinstance(rec, (list, tuple)) and len(rec) >= 4:
                 did = self._did_by_ref.get(rec[0]) if isinstance(rec[0], int) else None
                 if did and isinstance(rec[1], int) and isinstance(rec[2], int):
+                    if rec[1] == 0:
+                        if 0 < rec[2] <= 0xFFFF:
+                            readings = self._decode_siid0(did, rec[2], rec[3])
+                            if readings:
+                                for r in readings:
+                                    if r.kind == "prop":
+                                        ps, pp = r.spec_id
+                                        self._virtual_cache_keys.add((did, ps, pp))
+                                        self._cache_set(did, ps, pp, r.value, now)
+                        continue
                     self._cache_set(did, rec[1], rec[2], rec[3], now)
 
     def _on_push(self, ftype: int, body: Any) -> None:
@@ -505,8 +672,10 @@ class LinkedXiaomiHubTransport(Transport):
                 did = self._did(rec[0])
                 if did is None or self._is_excluded(did):
                     continue
-                self._cache_set(did, rec[1], rec[2], rec[3], now)
-                self.bus.publish(busmod.PROP, PropValue(PropKey(did, rec[1], rec[2]), rec[3], 0, now, self.kind))
+                if rec[1] != 0:
+                    self._cache_set(did, rec[1], rec[2], rec[3], now)
+                self._mark_confirmed_online(did)
+                self._publish_link_prop(did, rec[1], rec[2], rec[3], now)
             self.health.last_ok = now
         elif ftype == C.EVENT and isinstance(body, list) and len(body) >= 3:
             did = self._did(body[0])
@@ -517,6 +686,9 @@ class LinkedXiaomiHubTransport(Transport):
                 and isinstance(body[2], int)
             ):
                 args = P.clean_event_args(body[3] if len(body) > 3 else None)
+                if len(self._pushed_event_dids) < 8192:
+                    self._pushed_event_dids.add(did)
+                self._mark_confirmed_online(did)
                 self.bus.publish(busmod.EVENT, Event(did, body[1], body[2], args, now, self.kind))
         elif ftype == C.AVAIL and isinstance(body, list):
             for rec in body:
@@ -525,8 +697,14 @@ class LinkedXiaomiHubTransport(Transport):
                     dev = self._devs.get(did) if did is not None else None
                     if dev is not None:
                         dev.online = rec[1]
-                        if not self._is_excluded(did):  # type: ignore[arg-type]
-                            self._publish_avail(did, self._link_online(dev))  # type: ignore[arg-type]
+                        if rec[1]:
+                            newly = self._mark_confirmed_online(did, emit=False)  # type: ignore[arg-type]
+                            if not self._is_excluded(did):  # type: ignore[arg-type]
+                                self._publish_avail(did, self._link_online(dev), force=newly)  # type: ignore[arg-type]
+                        else:
+                            self._confirmed_online_dids.pop(did, None)  # type: ignore[arg-type]
+                            if not self._is_excluded(did):  # type: ignore[arg-type]
+                                self._publish_avail(did, False)  # type: ignore[arg-type]
         elif ftype == C.BRIDGE and isinstance(body, list) and body and isinstance(body[0], bool):
             self._bridge_online = body[0]
             self._state = "connected" if body[0] else "hub_offline"
@@ -540,6 +718,85 @@ class LinkedXiaomiHubTransport(Transport):
                 if not self._is_excluded(did):
                     self._publish_avail(did, self._link_online(info))
             self._retire_missing()
+
+    def _decode_siid0(self, did: str, piid: int, val: Any) -> list[Any] | None:
+        raw: bytes | None = None
+        if isinstance(val, (bytes, bytearray)):
+            raw = bytes(val)
+        elif isinstance(val, str):
+            s = val.strip()
+            if len(s) >= 2 and len(s) % 2 == 0:
+                try:
+                    raw = bytes.fromhex(s)
+                except ValueError:
+                    raw = None
+        if not raw:
+            return None
+        try:
+            from unihome.ble.catalog import decode_convs, resolve_ble_convs
+            from unihome.ble.objects import decode_object
+
+            dev = self._devs.get(did)
+            model = dev.model if dev is not None else ""
+            extra = dev.extra if (dev is not None and isinstance(dev.extra, dict)) else None
+            raw_pdid = extra.get("pdid") if extra is not None else None
+            pdid = (
+                int(raw_pdid)
+                if isinstance(raw_pdid, int) and not isinstance(raw_pdid, bool) and raw_pdid > 0
+                else None
+            )
+            convs = resolve_ble_convs(model, pdid, piid) if (model or pdid) else ()
+            readings = decode_convs(convs, raw) if convs else []
+            if not readings:
+                readings = decode_object(piid, raw, model=model)
+            return readings or None
+        except Exception:
+            _LOG.debug("link siid=0 EID decode failed for %s eid=0x%04x", did, piid, exc_info=True)
+            return None
+
+    def _publish_link_prop(self, did: str, siid: int, piid: int, val: Any, now: float) -> None:
+        if siid == 0 and 0 < piid <= 0xFFFF:
+            readings = self._decode_siid0(did, piid, val)
+            if readings:
+                try:
+                    from unihome.ble.adapter import BLE_VIRTUAL_ORIGIN
+                    from unihome.ble.objects import event_args
+
+                    for r in readings:
+                        if r.kind == "prop":
+                            ps, pp = r.spec_id
+                            self._cache_set(did, ps, pp, r.value, now)
+                            self.bus.publish(
+                                busmod.PROP,
+                                PropValue(
+                                    PropKey(did, ps, pp),
+                                    r.value,
+                                    0,
+                                    now,
+                                    self.kind,
+                                    origin=BLE_VIRTUAL_ORIGIN,
+                                ),
+                            )
+                        else:
+                            es, ee = r.spec_id
+                            if len(self._pushed_event_dids) < 8192:
+                                self._pushed_event_dids.add(did)
+                            self.bus.publish(
+                                busmod.EVENT,
+                                Event(did, es, ee, event_args(r.value, r.key), now, self.kind),
+                            )
+                    return
+                except Exception:
+                    _LOG.debug("link siid=0 EID decode failed for %s eid=0x%04x", did, piid, exc_info=True)
+        if (did, siid, piid) in self._virtual_cache_keys:
+            from unihome.ble.adapter import BLE_VIRTUAL_ORIGIN
+
+            self.bus.publish(
+                busmod.PROP,
+                PropValue(PropKey(did, siid, piid), val, 0, now, self.kind, origin=BLE_VIRTUAL_ORIGIN),
+            )
+        else:
+            self.bus.publish(busmod.PROP, PropValue(PropKey(did, siid, piid), val, 0, now, self.kind))
 
     def _did(self, ref: Any) -> str | None:
         if is_strict_int(ref):
@@ -661,6 +918,9 @@ class LinkedXiaomiHubTransport(Transport):
         for i, (v, r) in enumerate(zip(vals, reals, strict=True)):
             val = v.value
             tv = type(val)
+            if tv is float and not math.isfinite(val):
+                out[i] = PropValue(v.key, val, P.ERR_INVALID, source=self.kind)
+                continue
             if not (
                 tv is bool
                 or tv is float
@@ -699,11 +959,18 @@ class LinkedXiaomiHubTransport(Transport):
                     if isinstance(codes, list) and j < len(codes) and is_strict_int(codes[j])
                     else P.ERR_TIMEOUT
                 )
+                if code == 0:
+                    self._mark_confirmed_online(vals[i].key.did)
                 out[i] = PropValue(vals[i].key, vals[i].value, code, source=self.kind)
             sent_codes = [out[i].code for i in idx if out[i] is not None]
             if sent_codes and all(c in (-4003, -4004) for c in sent_codes):
                 raise NotSupported("xiaomihub: device not writable")
             if sent_codes and all(c < 0 for c in sent_codes):
+                all_offline_codes = all(c in DEVICE_OFFLINE_CODES for c in sent_codes)
+                for did in {vals[i].key.did for i in idx}:
+                    self._confirmed_online_dids.pop(did, None)
+                    if all_offline_codes and not self._is_excluded(did):
+                        self._publish_avail(did, False)
                 raise TransportError(f"xiaomihub: write failed ({sent_codes[0]})")
         return [o for o in out if o is not None]
 

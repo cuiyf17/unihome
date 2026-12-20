@@ -1,8 +1,10 @@
+import time
+
 import aiohttp
 import pytest
 
 from unihome.daemon.app import Daemon
-from unihome.daemon.config import parse_config
+from unihome.daemon.config import ConfigError, parse_config
 from unihome.daemon.demo import demo_stack_factory
 from unihome.daemon.integration import StackUnavailable, default_stack_factory
 
@@ -47,8 +49,16 @@ async def test_mqtt_unreachable_does_not_block_startup():
     cfg = parse_config({"mqtt": {"host": "127.0.0.1", "port": 9}, "http": {"enabled": False}}, env={})
     d = Daemon(cfg, stack_factory=demo_stack_factory)
     d.mqtt_start_timeout = 0.2
+    t0 = time.monotonic()
     await d.start()      # returns once the first connect attempt window passes
-    await d.stop()
+    try:
+        elapsed = time.monotonic() - t0
+        assert d.hub is not None and d.hub.started is True
+        assert d.mqtt is not None and d.mqtt.connected is False
+        assert elapsed < 2.0
+    finally:
+        await d.stop()
+    assert d.hub is None and d.mqtt is None
 
 
 async def test_failed_start_cleans_up():
@@ -62,7 +72,7 @@ async def test_failed_start_cleans_up():
         hubs.append(hub)
         return bus, hub
     d._stack_factory = spy
-    with pytest.raises(Exception):  # noqa: B017
+    with pytest.raises(ConfigError, match="not loopback"):
         await d.start()
     assert hubs and hubs[0].started is False
 

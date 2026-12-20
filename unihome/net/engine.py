@@ -8,16 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib
 import inspect
 import ipaddress
 import os
 import re
 import socket
 import stat
-import sys
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from typing import Any, TypeVar
 
 from .backoff import Backoff
@@ -110,6 +108,23 @@ def record_rtt(
         health.connected = True
         health.state = "connected"
     return ms
+
+
+def clamp_rtt_spike(
+    cur: float | None,
+    rtt_ms: float,
+    spike_pending: bool,
+    *,
+    trigger_mult: float = 5.0,
+    trigger_floor_ms: float = 50.0,
+    cap_mult: float = 2.5,
+    cap_floor_ms: float = 25.0,
+) -> tuple[float, bool]:
+    """Dampen a single isolated RTT spike while letting sustained latency shifts through."""
+    ms = max(0.0, float(rtt_ms))
+    if cur is not None and ms > max(cur * trigger_mult, trigger_floor_ms) and not spike_pending:
+        return min(ms, max(cur * cap_mult, cap_floor_ms)), True
+    return ms, False
 
 
 _TYPE_NAME = re.compile(r"\b[A-Z][A-Za-z0-9]*(?:Error|Exception|Refused|Reset|Timeout)\b")
@@ -222,12 +237,50 @@ async def tcp_probe(host: str, port: int, *, timeout: float = 0.5) -> float | No
 
 async def cancel_task(task: asyncio.Task[Any] | None) -> None:
     """Cancel *task* if active and await its clean termination."""
-    if task is None:
+    if task is None or task is asyncio.current_task():
         return
     if not task.done():
         task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    try:
         await task
+    except asyncio.CancelledError:
+        cur = asyncio.current_task()
+        if cur is not None and cur.cancelling():
+            raise
+    except Exception:
+        pass
+
+
+def spawn_bg_task(
+    tasks: set[asyncio.Task[Any]],
+    coro: Any,
+    *,
+    name: str = "",
+    log: Any = None,
+    label: str = "",
+) -> asyncio.Task[Any] | None:
+    """Schedule *coro* on the running loop, track it in *tasks*, and retrieve any exception."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return None
+    task = loop.create_task(coro, name=name or None)
+    tasks.add(task)
+
+    def _done(t: asyncio.Task[Any]) -> None:
+        tasks.discard(t)
+        if not t.cancelled():
+            try:
+                exc = t.exception()
+            except BaseException:
+                return
+            if exc is not None and log is not None:
+                log.debug("%s failed: %s", label or name or "bg_task", exc)
+
+    task.add_done_callback(_done)
+    return task
 
 
 async def cancel_tasks(
@@ -323,6 +376,17 @@ def unix_socket_present(path: str) -> bool:
         return False
 
 
+_ZONE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _parse_ip_literal(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    addr = ipaddress.ip_address(value)
+    scope = getattr(addr, "scope_id", None)
+    if scope is not None and not _ZONE_ID_RE.fullmatch(scope):
+        raise ValueError("bad IPv6 zone ID")
+    return addr
+
+
 def validate_host(host: str) -> str:
     """Accept an IPv4/IPv6 literal (with optional brackets) or plain hostname; reject option injection."""
     if not isinstance(host, str):
@@ -333,42 +397,19 @@ def validate_host(host: str) -> str:
     if raw.startswith("[") and raw.endswith("]"):
         inner = raw[1:-1]
         try:
-            addr = ipaddress.ip_address(inner)
+            addr = _parse_ip_literal(inner)
         except ValueError as exc:
             raise ValueError("bad bracketed IPv6 host") from exc
         if addr.version != 6:
             raise ValueError("bracketed host must be IPv6")
         return str(addr)
     try:
-        return str(ipaddress.ip_address(raw))
+        return str(_parse_ip_literal(raw))
     except ValueError:
         pass
     if not _HOSTNAME_RE.fullmatch(raw):
         raise ValueError("bad host: expected an IP literal or hostname")
     return raw
-
-
-def make_lazy_getattr(
-    pkg_name: str,
-    pkg_globals: dict[str, Any],
-    exports: Mapping[str, tuple[str, str]],
-) -> Callable[[str], Any]:
-    """Create a package ``__getattr__`` that lazily imports and caches *exports*."""
-
-    def _getattr(name: str) -> Any:
-        spec = exports.get(name)
-        if spec is None:
-            raise AttributeError(f"module {pkg_name!r} has no attribute {name!r}")
-        mod_name, attr_name = spec
-        full_name = f"{pkg_name}{mod_name}" if mod_name.startswith(".") else mod_name
-        mod = sys.modules.get(full_name)
-        if mod is None:
-            mod = importlib.import_module(mod_name, pkg_name)
-        val = getattr(mod, attr_name)
-        pkg_globals[name] = val
-        return val
-
-    return _getattr
 
 
 class ReconnectingRunner:
@@ -421,9 +462,8 @@ class ReconnectingRunner:
                 raise
             except Exception as exc:
                 if self._on_error is not None:
-                    res = self._on_error(exc)
-                    if asyncio.iscoroutine(res):
-                        await res
+                    with contextlib.suppress(Exception):
+                        await maybe_await(self._on_error(exc))
             if self._stopped:
                 break
             await asyncio.sleep(self._backoff.next())

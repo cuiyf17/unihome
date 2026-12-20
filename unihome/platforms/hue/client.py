@@ -7,12 +7,13 @@ from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass, field
 import inspect
-import json
 import ssl
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+
+from unihome.net import jsonwire as _jsonwire
 
 from unihome.platforms._lan_common import (
     cached_insecure_ssl_context,
@@ -80,6 +81,7 @@ class HueBridgeClient:
         "_on_events",
         "_session",
         "_sse_stop",
+        "_sse_supported",
         "_sse_task",
         "_ssl_context",
         "_timeout",
@@ -106,10 +108,15 @@ class HueBridgeClient:
         self._api_version: str | None = None
         self._sse_task: asyncio.Task[Any] | None = None
         self._sse_stop = False
+        self._sse_supported: bool | None = None
 
     @property
     def api_version(self) -> str | None:
         return self._api_version
+
+    @property
+    def sse_supported(self) -> bool | None:
+        return self._sse_supported
 
     @property
     def listening(self) -> bool:
@@ -177,8 +184,8 @@ class HueBridgeClient:
             if not raw:
                 return resp.status, None
             try:
-                return resp.status, json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return resp.status, _jsonwire.loads(raw)
+            except ValueError as exc:
                 if allow_404:
                     return resp.status, None
                 raise P.HueProtocolError(f"invalid JSON from Hue Bridge: {exc}") from exc
@@ -254,6 +261,12 @@ class HueBridgeClient:
             raise P.HueAuthError("Hue application key is required")
         lid_q = quote(str(light_id), safe="")
         body = dict(state)
+        if self._api_version is None:
+            status, data = await self._request_json("GET", "/clip/v2/resource/light", allow_404=True)
+            if status == 200 and isinstance(data, Mapping) and isinstance(data.get("data"), list):
+                self._api_version = "v2"
+            elif status in (404, 405, 501):
+                self._api_version = "v1"
         if self._api_version != "v1":
             status, data = await self._request_json(
                 "PUT",
@@ -264,6 +277,14 @@ class HueBridgeClient:
             if status not in (404, 405, 501):
                 self._api_version = "v2"
                 return data
+            self._api_version = "v1"
+        if (
+            isinstance(body.get("on"), Mapping)
+            or "dimming" in body
+            or "color_temperature" in body
+            or isinstance(body.get("color"), Mapping)
+        ):
+            raise P.HueProtocolError("CLIP v2 payload cannot be sent to CLIP v1 bridge")
         key_q = quote(self.config.key, safe="")
         _, v1_data = await self._request_json(
             "PUT",
@@ -296,9 +317,11 @@ class HueBridgeClient:
             if resp.status in (401, 403):
                 raise P.HueAuthError(f"Hue EventStream rejected key (HTTP {resp.status})")
             if resp.status in (404, 405, 501):
+                self._sse_supported = False
                 raise P.HueProtocolError(f"Hue EventStream unsupported (HTTP {resp.status})")
             if resp.status >= 400:
                 raise P.HueProtocolError(f"Hue EventStream HTTP {resp.status}")
+            self._sse_supported = True
 
             data_lines: list[str] = []
 
@@ -310,8 +333,8 @@ class HueBridgeClient:
                 if not raw_json:
                     return
                 try:
-                    parsed = json.loads(raw_json)
-                except json.JSONDecodeError:
+                    parsed = _jsonwire.loads(raw_json)
+                except ValueError:
                     return
                 events = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else None)
                 if events and cb is not None:
@@ -374,6 +397,8 @@ class HueBridgeClient:
         cb = callback or self._on_events
 
         async def _runner() -> None:
+            if self._sse_supported is False:
+                return
             backoff = 1.0
             while not self._sse_stop:
                 try:

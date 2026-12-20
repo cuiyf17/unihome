@@ -13,9 +13,9 @@ from unihome.platforms._lan_common import (
     cached_spec_doc,
     coerce_bool,
     make_lazy_spec_getattr,
+    make_mac_or_raw_did,
     norm_mac_colon,
     norm_mac_compact,
-    parse_prefixed_did,
     plug_spec_doc,
 )
 
@@ -104,16 +104,7 @@ def spec_for_model(model: str | None) -> tuple[str, dict[str, Any]]:
 
 def make_did(identifier: str) -> str:
     """Build a canonical ``tplink:<id>`` device identifier."""
-    existing = parse_prefixed_did(DID_PREFIX, str(identifier or ""))
-    if existing is not None:
-        return f"{DID_PREFIX}{existing}"
-    raw = str(identifier or "").strip()
-    if "." in raw or (":" in raw and len(norm_mac_compact(raw)) != 12):
-        return f"{DID_PREFIX}{raw}"
-    compact = norm_mac_compact(raw)
-    if len(compact) == 12 and all(c in "0123456789ABCDEF" for c in compact):
-        return f"{DID_PREFIX}{compact}"
-    return f"{DID_PREFIX}{raw}"
+    return make_mac_or_raw_did(DID_PREFIX, identifier)
 
 
 def device_info(

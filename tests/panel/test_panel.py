@@ -17,23 +17,26 @@ BRAND = CC / "brand"
 HERE = Path(__file__).resolve().parent
 
 PANEL_FILES = ["unihome-panel.js", "i18n.js", "mdi-icons.js"]
-LAZY_FILES = ["view-utils.js", "device-view.js", "ecosystems-view.js", "energy-view.js", "customizes-view.js", "migration-view.js",
+LAZY_FILES = ["view-utils.js", "device-view.js", "ecosystems-view.js", "smartcore-view.js", "energy-view.js", "customizes-view.js", "migration-view.js",
               "root-view.js", "ai-view.js", "ai-i18n.js"]
 # zh and en are inside i18n.js / ai-i18n.js; every other UI language is fetched when it is chosen (perf4)
 LANG_FILES = [f"i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
 AI_LANG_FILES = [f"ai-i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
 WS_COMMANDS = {
-    "unihome/devices", "unihome/status", "unihome/cloud_login_start", "unihome/cloud_login_poll", "unihome/cloud_oauth_submit",
+    "unihome/devices", "unihome/device_extended_detail", "unihome/status", "unihome/cloud_login_start", "unihome/cloud_login_poll", "unihome/cloud_oauth_submit",
     "unihome/cloud_xh_accounts", "unihome/cloud_logout", "unihome/cloud_import_xh",
     "unihome/root_detect", "unihome/root_attach", "unihome/root_plan", "unihome/root_execute", "unihome/settings_get",
-    "unihome/settings_set", "unihome/logs", "unihome/subscribe", "unihome/path_set", "unihome/device_home_set",
+    "unihome/settings_set", "unihome/logs", "unihome/log_level_set", "unihome/subscribe", "unihome/path_set", "unihome/device_home_set",
+    "unihome/ha_entity_card_save", "unihome/ha_entity_card_delete",
     "unihome/light_group_save", "unihome/light_group_delete",
     "unihome/filters_get", "unihome/filters_preview", "unihome/filters_set", "unihome/spec_refresh", "unihome/display_set",
     "unihome/gateway_control", "unihome/central_ssh_probe", "unihome/central_ssh_save", "unihome/central_ssh_clear",
     "unihome/central_host_save", "unihome/central_host_clear",
     "unihome/ecosystems", "unihome/ecosystem_action", "unihome/esphome_action",
     "unihome/bridge_overview", "unihome/homekit_action", "unihome/expose_apply",
-    "unihome/sgcc_status", "unihome/sgcc_save", "unihome/sgcc_sync",
+    "unihome/room_mapping_get", "unihome/room_mapping_set", "unihome/room_manage", "unihome/ecosystem_curate_plan",
+    "unihome/ecosystem_curate_apply", "unihome/ecosystem_curate_rollback",
+    "unihome/sgcc_status", "unihome/sgcc_save", "unihome/sgcc_sync", "unihome/sgcc_sms_send", "unihome/sgcc_sms_login",
     "unihome/csg_qr_start", "unihome/csg_qr_poll", "unihome/csg_sms_send", "unihome/csg_sms_login",
     "unihome/haier_probe", "unihome/haier_save",
     "unihome/customizes_get", "unihome/customizes_search", "unihome/customizes_set",
@@ -48,6 +51,9 @@ WS_COMMANDS = {
     "unihome/ai_voice_get", "unihome/ai_voice_set", "unihome/ai_voice_test", "unihome/ai_pipeline_create",  # R12 voice2
     "unihome/ai_voice_audit", "unihome/ai_voice_fix", "unihome/ai_shortcut_recipes",
     "unihome/xiaoai_status", "unihome/xiaoai_speakers", "unihome/xiaoai_settings_set", "unihome/xiaoai_speaker_set",
+    "unihome/smartcore_status", "unihome/smartcore_hap_action", "unihome/smartcore_matter_action", "unihome/smartcore_gemini_action",
+    "unihome/migrate_switch_as_x", "unihome/router_wan_status", "unihome/router_wan_adopt",
+    "unihome/system_optimizer_scan", "unihome/system_optimizer_apply", "unihome/system_optimizer_config",
 }
 
 
@@ -165,7 +171,118 @@ def test_central_ssh_card_redesign():
     assert 'data-bind="cssh.lan_port"' in card_src
     assert "undefined" not in card_src
     assert "lan_port: Number(c.lan_port || 18889)" in src
-    # panel.py serves versioned path + unihome-panel.js keeps lazy fallback
+    # panel.py serves versioned path + unihome-panel.js keeps versioned fallback
     panel_py = (CC / "panel.py").read_text()
     assert "{PANEL_STATIC_URL}/{ver}/{PANEL_FILE}" in panel_py
-    assert "/unihome_static/${name}-view.js" in src
+    assert "/unihome_static/version.json" in src
+    assert "/unihome_static/${nv}/${name}-view.js" in src
+    assert "`/unihome_static/${name}-view.js" not in src
+
+
+
+def test_kpi_tiles_and_camera_archive_shortcuts():
+    panel_src = (FE / "unihome-panel.js").read_text(encoding="utf-8")
+    mig_src = (FE / "migration-view.js").read_text(encoding="utf-8")
+    root_src = (FE / "root-view.js").read_text(encoding="utf-8")
+    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    utils_src = (FE / "view-utils.js").read_text(encoding="utf-8")
+    assert ".tile>:not(.ic){flex:1 1 0;min-inline-size:0}" in panel_src
+    assert "white-space:normal;overflow-wrap:break-word" in panel_src
+    assert ".mig-page .opt-kpis{grid-template-columns:repeat(4,minmax(0,1fr))" in mig_src
+    assert "@container(max-width:760px){.mig-page .opt-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}" in mig_src
+    assert ".mig-page .opt-kpis .tile .n.opt-n-sm{" in mig_src
+    assert 's.opt_alloc, esc, "opt-n-sm"' in mig_src
+    assert "export function openCameraArchive(" in utils_src
+    assert 'data-fn="set_open_cameras"' in root_src
+    assert 'data-fn="go_cam_archive"' in dev_src
+
+
+def test_per_camera_archive_ui_contracts():
+    utils_src = (FE / "view-utils.js").read_text(encoding="utf-8")
+    eco_src = (FE / "ecosystems-view.js").read_text(encoding="utf-8")
+    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    for fn_name in (
+        "safeClipUrl",
+        "clipAuthSigExpMs",
+        "isClipUrlFresh",
+        "areClipUrlsFresh",
+        "fmtClipBytes",
+        "fmtClipTime",
+        "fmtClipDuration",
+        "fmtClipEventType",
+        "arcDraftKey",
+        "getClipCacheVersion",
+        "bumpClipCacheVersion",
+    ):
+        assert f"export function {fn_name}(" in utils_src
+    assert 's.startsWith("https://")' not in utils_src.split("export function safeClipUrl", 1)[1].split("}", 1)[0]
+    assert "areClipUrlsFresh(" in utils_src and "isClipUrlFresh(" in utils_src
+    assert "areClipUrlsFresh(" in dev_src and "isClipUrlFresh(" in dev_src
+    assert "areClipUrlsFresh(" in eco_src and "isClipUrlFresh(" in eco_src
+    assert ".cam-arc-row{" in eco_src
+    assert 'role="tablist"' in eco_src
+    assert 'eb("vid_arc_del_arm"' in eco_src
+    assert 'data-fn="vid_open_cam_arc"' in eco_src
+    assert "d.eco_rtc_eid" in eco_src and "panel._s.ecosystems" not in eco_src and "ecoRtcEid" not in eco_src
+    assert "vid_arc_loaded_ver" in eco_src
+    assert "_resolveArchiveCam" in dev_src and "_renderDeviceClipsCard" in dev_src
+    assert 'data-fn="dev_clip_play"' in dev_src and 'data-mode="dev_arc_toggle"' in dev_src
+    assert "archiveDid ?" in dev_src
+    assert "xiaomi_p2p_webrtc" in dev_src
+    assert "panel._s?.ecosystems" not in dev_src and "panel?._s?.ecosystems" not in dev_src
+
+
+def test_thermometer_battery_tile_preserved_and_clickable():
+    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    sec = dev_src.split("function renderTempHumiditySection(", 1)[1].split("const _STATELESS_CTL_PLATFORMS", 1)[0]
+    assert "const usedEnts = new Set([tempEnt, humEnt].filter(Boolean));" in sec
+    assert "new Set([tempEnt, humEnt, batEnt]" not in sec
+    assert 'data-fn="more_info"' in sec
+    assert 'data-eid="${esc(batEnt.entity_id)}"' in sec
+    assert ': "–"' in sec
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_clip_auth_sig_freshness_helpers():
+    script = f"""
+import assert from "node:assert/strict";
+import {{ clipAuthSigExpMs, isClipUrlFresh, areClipUrlsFresh }} from {json.dumps((FE / "view-utils.js").as_uri())};
+
+const b64url = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+const mkUrl = (exp, ext = "jpg") =>
+  `/api/unihome/video/clip/397000173/20261218_181309_abc123.${{ext}}?authSig=hdr.${{b64url({{ exp }})}}.sig`;
+const nowSec = Math.floor(Date.now() / 1000);
+
+const freshUrl = mkUrl(nowSec + 3600);
+const nearExpUrl = mkUrl(nowSec + 30);
+const expiredUrl = mkUrl(nowSec - 60);
+const malformedUrl = "/api/unihome/video/clip/397000173/20261218_181309_abc123.jpg?authSig=not-a-jwt";
+const unsignedUrl = "/api/unihome/video/clip/397000173/20261218_181309_abc123.jpg";
+
+assert.equal(clipAuthSigExpMs(freshUrl), (nowSec + 3600) * 1000);
+assert.equal(clipAuthSigExpMs(unsignedUrl), null);
+assert.equal(clipAuthSigExpMs(malformedUrl), 0);
+
+assert.equal(isClipUrlFresh(freshUrl), true);
+assert.equal(isClipUrlFresh(nearExpUrl), false);
+assert.equal(isClipUrlFresh(expiredUrl), false);
+assert.equal(isClipUrlFresh(malformedUrl), false);
+assert.equal(isClipUrlFresh(unsignedUrl), true);
+assert.equal(isClipUrlFresh("javascript:alert(1)"), false);
+
+assert.equal(areClipUrlsFresh(null), false);
+assert.equal(areClipUrlsFresh([]), true);
+assert.equal(areClipUrlsFresh([{{ url: mkUrl(nowSec + 3600, "mp4"), thumb_url: freshUrl }}]), true);
+assert.equal(areClipUrlsFresh([
+  {{ url: mkUrl(nowSec + 3600, "mp4"), thumb_url: freshUrl }},
+  {{ url: mkUrl(nowSec + 3600, "mp4"), thumb_url: expiredUrl }},
+]), false);
+assert.equal(areClipUrlsFresh([{{ url: mkUrl(nowSec - 10, "mp4"), thumb_url: "" }}]), false);
+console.log("freshness ok");
+"""
+    r = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "freshness ok" in r.stdout

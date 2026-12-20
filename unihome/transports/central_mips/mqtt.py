@@ -111,11 +111,17 @@ class MqttClient:
     async def connect(self, host: str, port: int, *, ssl_ctx: ssl.SSLContext | None,
                       timeout: float = 5.0, username: str | None = None,
                       password: str | None = None,
-                      expected_peer_sha256: Any = None) -> None:
+                      expected_peer_sha256: Any = None,
+                      native_tls: str | None = None,
+                      native_cert_pem: bytes | None = None,
+                      native_key_pem: bytes | None = None) -> None:
         try:
             await self._s.open(host, port, ssl=ssl_ctx, server_hostname=host, timeout=timeout,
                                username=username, password=password,
-                               expected_peer_sha256=expected_peer_sha256)
+                               expected_peer_sha256=expected_peer_sha256,
+                               native_tls=native_tls,
+                               native_cert_pem=native_cert_pem,
+                               native_key_pem=native_key_pem)
         except _n.ConnectRefused as exc:
             raise MqttError(f"CONNACK refused rc={exc.rc}", auth=exc.auth, code=exc.rc) from None
         except MqttError:
@@ -123,7 +129,9 @@ class MqttClient:
         except (*LINK_ERRORS, RuntimeError) as exc:
             # TLS 1.3 servers check the client cert after the handshake: a refused cert then
             # shows up as an alert on the first read or as the link closing before CONNACK.
-            tls_up = ssl_ctx is not None and (self._s.peer_cert is not None or self._s.peer_cert_der is not None)
+            tls_up = (
+                ssl_ctx is not None or native_tls in ("system", "pinned_mtls")
+            ) and (self._s.peer_cert is not None or self._s.peer_cert_der is not None)
             # the hub may close with a TCP reset instead of a clean EOF after its alert
             closed = isinstance(exc, (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError))
             auth = is_auth_tls_error(exc) or (tls_up and closed)

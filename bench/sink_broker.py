@@ -116,10 +116,10 @@ def _report() -> dict:
     s = sorted(STATS.lat)
     n = len(s)
 
-    def q(p: float) -> float:
-        return round(s[min(n - 1, int(p * (n - 1) + 0.5))], 4) if n else float("nan")
+    def q(p: float) -> float | None:
+        return round(s[min(n - 1, int(p * (n - 1) + 0.5))], 4) if n else None
 
-    lat = {"n": n, "p50": q(0.5), "p90": q(0.9), "p99": q(0.99), "max": round(s[-1], 4) if n else float("nan")}
+    lat = {"n": n, "p50": q(0.5), "p90": q(0.9), "p99": q(0.99), "max": round(s[-1], 4) if n else None}
     ru = resource.getrusage(resource.RUSAGE_SELF)
     return {"n": STATS.n, "n_state": STATS.n_state, "lat_ms": lat, "bytes": STATS.bytes,
             "cpu_s": round(ru.ru_utime + ru.ru_stime, 3), "rss_mb": _rss_mb()}

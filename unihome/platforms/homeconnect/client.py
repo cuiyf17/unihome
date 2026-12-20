@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict, deque
 import contextlib
 import logging
 import os
@@ -10,11 +11,13 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
 
-from unihome.net.engine import tcp_probe as _engine_tcp_probe
+from unihome.net.engine import finish_cleanup, tcp_probe as _engine_tcp_probe
+from unihome.net.io_hub import get_io_hub, io_hub_enabled
 
 from .protocol import (
     DEFAULT_AES_PORT,
@@ -30,6 +33,112 @@ from .protocol import (
 
 _LOG = logging.getLogger(__name__)
 _SSL_REPR_RE = re.compile(r"\s*ssl:<ssl\.SSLContext[^>]*>")
+_NATIVE_WS_FALLBACK_MAX = 64
+_NATIVE_WS_FALLBACK: OrderedDict[tuple[str, int], None] = OrderedDict()
+
+
+def _ws_fallback_has(key: tuple[str, int]) -> bool:
+    if key in _NATIVE_WS_FALLBACK:
+        _NATIVE_WS_FALLBACK.move_to_end(key)
+        return True
+    return False
+
+
+def _ws_fallback_put(key: tuple[str, int]) -> None:
+    _NATIVE_WS_FALLBACK[key] = None
+    _NATIVE_WS_FALLBACK.move_to_end(key)
+    while len(_NATIVE_WS_FALLBACK) > _NATIVE_WS_FALLBACK_MAX:
+        _NATIVE_WS_FALLBACK.popitem(last=False)
+
+
+class _NativeWsAdapter:
+    """Minimal aiohttp.ClientWebSocketResponse adapter backed by SmartCoreIoHub."""
+
+    __slots__ = ("_cid", "_closed", "_ev", "_hub", "_q")
+
+    def __init__(self) -> None:
+        self._hub: Any = None
+        self._cid: int | None = None
+        self._closed = False
+        self._q: deque[SimpleNamespace] = deque()
+        self._ev = asyncio.Event()
+
+    def attach(self, hub: Any, cid: int) -> None:
+        self._hub = hub
+        self._cid = cid
+        if self._closed:
+            with contextlib.suppress(Exception):
+                hub.close_ws(cid)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def on_msg(self, is_binary: bool, data: bytes) -> None:
+        if is_binary:
+            self._q.append(SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=data))
+        else:
+            text = data.decode("utf-8", "replace")
+            self._q.append(SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=text))
+        self._ev.set()
+
+    def on_pong(self, _rtt_ms: float) -> None:
+        self._q.append(SimpleNamespace(type=aiohttp.WSMsgType.PONG, data=b""))
+        self._ev.set()
+
+    def on_closed(self, reason: str) -> None:
+        if not self._closed:
+            self._closed = True
+            self._q.append(SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=reason))
+            self._ev.set()
+
+    def _send(self, kind: str, payload: bytes) -> None:
+        if self._closed or self._hub is None or self._cid is None:
+            raise ConnectionError("Home Connect WebSocket closed")
+        try:
+            self._hub.send_ws(self._cid, kind, payload)
+        except RuntimeError as exc:
+            raise ConnectionResetError(f"Home Connect WebSocket send failed: {exc}") from exc
+
+    async def send_str(self, data: str) -> None:
+        self._send("text", data.encode("utf-8"))
+
+    async def send_bytes(self, data: bytes) -> None:
+        self._send("binary", data)
+
+    async def ping(self, message: bytes = b"") -> None:
+        self._send("ping", message)
+
+    async def pong(self, message: bytes = b"") -> None:
+        self._send("pong", message)
+
+    async def receive(self, timeout: float | None = None) -> SimpleNamespace:
+        async def _next() -> SimpleNamespace:
+            while not self._q:
+                if self._closed:
+                    return SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data="closed")
+                self._ev.clear()
+                await self._ev.wait()
+            return self._q.popleft()
+
+        if timeout is None:
+            return await _next()
+        return await asyncio.wait_for(_next(), timeout=timeout)
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        hub, cid = self._hub, self._cid
+        self._hub = None
+        self._cid = None
+        if hub is not None and cid is not None:
+            with contextlib.suppress(Exception):
+                hub.send_ws(cid, "close")
+            with contextlib.suppress(Exception):
+                hub.close_ws(cid)
+        self._q.append(SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data="closed"))
+        self._ev.set()
 
 
 def _clean_conn_exc(exc: BaseException) -> str:
@@ -64,6 +173,7 @@ class HomeConnectLanClient:
 
     __slots__ = (
         "_aes",
+        "_closing",
         "_connect_lock",
         "_last_msg_id",
         "_last_rx_mono",
@@ -108,6 +218,7 @@ class HomeConnectLanClient:
         self._send_lock = asyncio.Lock()
         self._ping_lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
+        self._closing = False
         self._ready = False
         self._last_rx_mono: float = 0.0
         self._pong_waiter: asyncio.Future[float] | None = None
@@ -202,44 +313,114 @@ class HomeConnectLanClient:
             if not force and self.connected:
                 return []
             await self.close()
+            self._closing = False
             if not self.config.psk:
                 raise HomeConnectAuthError("Home Connect PSK/key is required for LAN connection")
 
             psk_bytes = decode_b64_key(self.config.psk)
-            ssl_ctx = None
+            use_tls = bool(self.config.tls and not self.config.iv)
             if self.config.iv:
                 self._aes = HCAesCipher(self.config.psk, self.config.iv)
-            elif self.config.tls:
-                self._aes = None
-                if self._ws_connect is None:
-                    ssl_ctx = build_psk_ssl_context(psk_bytes)
             else:
                 self._aes = None
 
             url = self._ws_url()
             if self._ws_connect is not None:
-                self._ws = await self._ws_connect(url, ssl=ssl_ctx, autoping=False)
-            else:
-                self._session = aiohttp.ClientSession(
-                    connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver()),
-                    timeout=aiohttp.ClientTimeout(total=None, sock_connect=self.config.timeout, sock_read=None),
-                )
                 try:
-                    self._ws = await asyncio.wait_for(
-                        self._session.ws_connect(url, ssl=ssl_ctx, autoping=False),
-                        timeout=self.config.timeout,
+                    self._ws = await self._ws_connect(url, ssl=None, autoping=False)
+                except BaseException:
+                    await finish_cleanup(self.close())
+                    raise
+            else:
+                port_int = int(self.config.port)
+                ep_key = (self.config.host, port_int)
+                opened_native = False
+                tried_native = False
+                if io_hub_enabled("ws") and not _ws_fallback_has(ep_key):
+                    hub = get_io_hub()
+                    if hub is not None:
+                        tried_native = True
+                        adapter = _NativeWsAdapter()
+                        try:
+                            cid = await hub.open_ws(
+                                self.config.host,
+                                port_int,
+                                path="/homeconnect",
+                                psk_identity="" if use_tls else None,
+                                psk_bytes=psk_bytes if use_tls else None,
+                                sni_host=self.config.host if use_tls else None,
+                                connect_timeout=self.config.timeout,
+                                on_msg=adapter.on_msg,
+                                on_pong=adapter.on_pong,
+                                on_closed=adapter.on_closed,
+                            )
+                        except asyncio.CancelledError:
+                            await finish_cleanup(self.close())
+                            raise
+                        except Exception as exc:
+                            low = str(exc).lower()
+                            with contextlib.suppress(Exception):
+                                await adapter.close()
+                            is_psk_auth_err = "tls_psk:" in low and any(
+                                m in low
+                                for m in (
+                                    "authentication failed",
+                                    "bad_record_mac",
+                                    "bad record mac",
+                                    "decrypt_error",
+                                    "decrypt failed",
+                                    "verify_data",
+                                    "unknown_psk_identity",
+                                    "unknown psk",
+                                )
+                            )
+                            if (
+                                not isinstance(exc, NotImplementedError)
+                                and ("tls_psk:" not in low or is_psk_auth_err)
+                                and "ws_handshake:" not in low
+                            ):
+                                await finish_cleanup(self.close())
+                                raise ConnectionError(
+                                    f"connect failed to {url}: {_clean_conn_exc(exc)}"
+                                ) from exc
+                            _LOG.debug(
+                                "native ws %s:%d fallback to aiohttp: %s",
+                                self.config.host,
+                                port_int,
+                                _clean_conn_exc(exc),
+                            )
+                        else:
+                            adapter.attach(hub, cid)
+                            self._ws = adapter
+                            opened_native = True
+                if not opened_native:
+                    ssl_ctx = build_psk_ssl_context(psk_bytes) if use_tls else None
+                    self._session = aiohttp.ClientSession(
+                        connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver()),
+                        timeout=aiohttp.ClientTimeout(total=None, sock_connect=self.config.timeout, sock_read=None),
                     )
-                except aiohttp.ClientConnectorSSLError as exc:
-                    await self.close()
-                    raise HomeConnectAuthError(f"TLS-PSK auth failed on {self.config.host}: {_clean_conn_exc(exc)}") from exc
-                except Exception as exc:
-                    await self.close()
-                    raise ConnectionError(f"connect failed to {url}: {_clean_conn_exc(exc)}") from exc
-                with contextlib.suppress(Exception):
-                    sock = self._ws._response.connection.transport.get_extra_info("socket")
-                    if sock is not None:
-                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    try:
+                        self._ws = await asyncio.wait_for(
+                            self._session.ws_connect(url, ssl=ssl_ctx, autoping=False),
+                            timeout=self.config.timeout,
+                        )
+                    except aiohttp.ClientConnectorSSLError as exc:
+                        await finish_cleanup(self.close())
+                        raise HomeConnectAuthError(f"TLS-PSK auth failed on {self.config.host}: {_clean_conn_exc(exc)}") from exc
+                    except Exception as exc:
+                        await finish_cleanup(self.close())
+                        raise ConnectionError(f"connect failed to {url}: {_clean_conn_exc(exc)}") from exc
+                    except BaseException:
+                        await finish_cleanup(self.close())
+                        raise
+                    else:
+                        if tried_native:
+                            _ws_fallback_put(ep_key)
+                    with contextlib.suppress(Exception):
+                        sock = self._ws._response.connection.transport.get_extra_info("socket")
+                        if sock is not None:
+                            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
             try:
                 init_msg = await self._recv_raw_msg(timeout=self.config.timeout)
@@ -299,11 +480,12 @@ class HomeConnectLanClient:
                 self._ready = True
                 return all_vals
             except BaseException:
-                await self.close()
+                await finish_cleanup(self.close())
                 raise
 
     async def _recv_loop(self) -> None:
         ws = self._ws
+        cancelled = False
         try:
             while self._ws is ws and self._socket_open:
                 msg = await self._recv_raw_msg(timeout=None)
@@ -336,6 +518,7 @@ class HomeConnectLanClient:
                         if asyncio.iscoroutine(res):
                             await res
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception as exc:
             _LOG.debug("Home Connect receive loop ended (%s): %s", self.config.host, _clean_conn_exc(exc))
@@ -349,14 +532,18 @@ class HomeConnectLanClient:
                     fut.set_exception(ConnectionError("Home Connect WebSocket disconnected"))
             if self._ws is ws or self._ws is None:
                 self._ready = False
-                if self._on_disconnect is not None:
+                if not cancelled and not self._closing and self._on_disconnect is not None:
                     res = self._on_disconnect()
                     if asyncio.iscoroutine(res):
                         with contextlib.suppress(Exception):
                             await res
 
     async def _ping_once(
-        self, ping_fn: Callable[[bytes], Awaitable[Any]], timeout: float
+        self,
+        ping_fn: Callable[[bytes], Awaitable[Any]],
+        timeout: float,
+        *,
+        close_on_timeout: bool = True,
     ) -> float:
         fut = asyncio.get_running_loop().create_future()
         self._pong_waiter = fut
@@ -367,7 +554,8 @@ class HomeConnectLanClient:
             t1 = await asyncio.wait_for(fut, timeout=timeout)
             return max(0.0, (t1 - t0) * 1000.0)
         except (TimeoutError, OSError) as exc:
-            await self.close()
+            if close_on_timeout:
+                await finish_cleanup(self.close())
             raise ConnectionError("Home Connect WebSocket ping timeout") from exc
         finally:
             if self._pong_waiter is fut:
@@ -388,11 +576,11 @@ class HomeConnectLanClient:
             return max(0.0, (time.perf_counter() - t0) * 1000.0)
         async with self._ping_lock:
             idle_s = (time.monotonic() - self._last_rx_mono) if self._last_rx_mono > 0.0 else 999.0
-            rtt1 = await self._ping_once(ping_fn, timeout)
+            rtt1 = await self._ping_once(ping_fn, timeout, close_on_timeout=True)
             if warm_probe and self.connected and (idle_s >= 0.8 or rtt1 >= 40.0):
                 rem = max(0.4, timeout - rtt1 / 1000.0)
                 with contextlib.suppress(Exception):
-                    rtt2 = await self._ping_once(ping_fn, rem)
+                    rtt2 = await self._ping_once(ping_fn, rem, close_on_timeout=False)
                     return min(rtt1, rtt2)
             return rtt1
 
@@ -423,6 +611,7 @@ class HomeConnectLanClient:
         await self.set_value(uid, value)
 
     async def close(self) -> None:
+        self._closing = True
         self._ready = False
         self._last_rx_mono = 0.0
         self._sid = None

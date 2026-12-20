@@ -1,15 +1,9 @@
 // Lazy-loaded root wizard, logs, import filters, keys, settings, and cloud views.
-import { bannerHtml, copyText, ensureStyle, esc as _esc, isZhLang, NO_AUTO } from "./view-utils.js";
+import { bannerHtml, copyText, esc as _esc, handleRouterBleAction, isZhLang, NO_AUTO, openCameraArchive, safeHrefUrl, safeImgSrc, useCss } from "./view-utils.js";
 
 const ROOT_CSS = `.steps{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:16px}.steps span{font-size:13px;color:var(--uh-sec);border-radius:999px;padding:6px 12px;background:var(--um)}.steps span.on{background:var(--uh-pri);color:#fff}.steps span.done{background:var(--us);color:var(--uh-pri)}ol.plan{display:grid;margin:0;padding-left:22px;gap:10px}ol.plan li{padding-left:4px}.subcard{background:color-mix(in oklab,var(--uh-s2) 36%,var(--uh-s1))}`;
-const LOGS_CSS = `.logs{font-family:var(--code-font-family,monospace);font-size:12.5px;scrollbar-width:thin;scrollbar-color:color-mix(in oklab,var(--uh-sec) 40%,transparent) transparent;line-height:1.55;max-height:calc(100dvh - 260px);min-height:300px;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;overscroll-behavior:contain;padding:8px 0}.logs div{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:1px 12px;white-space:pre-wrap;word-break:break-word}.logs div:hover{background:var(--um)}.logs .lv{font-weight:600;width:58px}.lv.INFO{color:var(--uh-pri)}.lv.DEBUG{color:var(--uh-sec)}.lv.WARNING{color:var(--uh-warn)}.lv.ERROR{color:var(--uh-err)}`;
-const SUB_CSS = `.qr{display:flex;align-items:center;flex-wrap:wrap;gap:20px}.qr img,.qr .ph{width:200px;height:200px;border-radius:12px;background:#fff;padding:8px;border:1px solid var(--uh-div);display:inline-flex;align-items:center;justify-content:center;color:var(--uh-sec)}.sticky-foot{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:2;padding:12px 18px;border-radius:14px;background:color-mix(in oklab,var(--uh-s1) 94%,transparent);border:1px solid var(--upb);backdrop-filter:blur(12px)}.dirty{color:var(--uh-warn);font-size:13px}.kin{width:250px;font-family:var(--code-font-family,monospace);font-size:12.5px}.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,210px) 36px;gap:8px 12px;align-items:center;padding:11px 0;border-top:1px solid var(--uh-div)}.set:first-of-type{border-top:0}.set input[type=checkbox]{justify-self:end;display:block;margin-inline-start:auto;flex:none;appearance:none;position:relative;width:40px;height:22px;min-width:40px;min-height:0;padding:0;border-radius:999px;border:1.5px solid var(--uh-bdr);background:var(--um);cursor:pointer;transition:background .15s,border-color .15s}.set input[type=checkbox]::before{content:"";position:absolute;top:50%;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;border:1px solid var(--uh-div);transform:translateY(-50%);transition:transform .15s}.set input[type=checkbox]:checked{background:var(--uh-pri);border-color:var(--uh-pri)}.set input[type=checkbox]:checked::before{transform:translate(18px,-50%);border-color:transparent}.set input[type=checkbox]:focus-visible{outline:2px solid var(--uh-pri);outline-offset:2px}.set b{font-weight:500;font-size:14px}.set small{display:block;font-size:12px;margin-top:2px;color:var(--uh-sec)}.set input:not([type=checkbox]),.set select{width:100%}.flt-sec{padding:14px 0;border-top:1px solid var(--uh-div)}.flt-sec:first-of-type{border-top:0;padding-top:4px}.flt-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.flt-hd select{width:auto;min-height:32px;padding:4px 12px;font-size:12.5px;border-radius:999px;background:var(--uh-s2);border-color:var(--uh-div);font-weight:500}.chips label{position:relative;display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:500;padding:6px 13px;min-height:34px;border-radius:999px;background:var(--uh-s2);border:1.5px solid var(--uh-div);color:var(--uh-pt);max-width:100%;overflow-wrap:anywhere;cursor:pointer;transition:background .15s,border-color .15s}.chips label:hover{border-color:var(--upb)}.chips label:is(.on,:has(:checked)){background:var(--us);border-color:var(--uh-pri);color:var(--uh-pri);font-weight:600}.chips label:is(.on,:has(:checked))::before{content:"✓";font-size:11.5px;font-weight:700}.chips label:has(:focus-visible){outline:2px solid var(--uh-pri);outline-offset:2px}.chips input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}.btn{white-space:nowrap}.set.nav{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 16px}.set.nav>:first-child{flex:1 1 240px;min-inline-size:0}.rb-sec{margin-top:12px;padding-top:12px;border-top:1px solid var(--uh-div)}.rb-hdr{display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px}.rb-rows{display:grid;gap:8px;margin-top:8px}.rb-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}.rb-row .name{flex:1 1 240px;min-inline-size:0}.rb-row .name small{display:block;font-size:12px;color:var(--uh-sec);margin-top:3px}.rb-pills{display:inline-flex;flex-wrap:wrap;gap:5px;margin-inline-start:6px;vertical-align:middle}.rb-togs{display:grid;gap:6px;margin-top:10px}.rb-acts{display:flex;flex-wrap:wrap;gap:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}@container(max-width:480px){.set{grid-template-columns:1fr auto}.set>:nth-child(2){grid-column:1/-1;grid-row:2}}@media(max-width:640px){.kform{flex-wrap:nowrap}.kin{flex:1;min-width:0;width:auto}}`;
-
-const useCss = (panel, attr, css) => {
-  const sr = panel?.shadowRoot;
-  ensureStyle(sr, attr, css);
-  return sr ? "" : `<style>${css}</style>`;
-};
+const LOGS_CSS = `.logs{font-family:var(--code-font-family,monospace);font-size:12.5px;scrollbar-width:thin;scrollbar-color:color-mix(in oklab,var(--uh-sec) 40%,transparent) transparent;line-height:1.55;max-height:calc(100dvh - 300px);min-height:300px;overflow:auto;overflow-anchor:none;scrollbar-gutter:stable;overscroll-behavior:contain;padding:8px 0}.logs div{display:grid;grid-template-columns:auto auto 1fr;gap:10px;padding:1px 12px;white-space:pre-wrap;word-break:break-word}.logs div:hover{background:var(--um)}.logs .lv{font-weight:600;width:58px}.lv.INFO{color:var(--uh-pri)}.lv.DEBUG{color:var(--uh-sec)}.lv.WARNING{color:var(--uh-warn)}.lv.ERROR{color:var(--uh-err)}.log-diag{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px;font-size:12px}.log-diag .pill{font-size:11.5px}`;
+const SUB_CSS = `.qr{display:flex;align-items:center;flex-wrap:wrap;gap:20px}.qr img,.qr .ph{width:200px;height:200px;border-radius:12px;background:#fff;padding:8px;border:1px solid var(--uh-div);display:inline-flex;align-items:center;justify-content:center;color:var(--uh-sec)}.sticky-foot{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom,0px));z-index:2;padding:12px 18px;border-radius:14px;background:color-mix(in oklab,var(--uh-s1) 94%,transparent);border:1px solid var(--upb);backdrop-filter:blur(12px)}.dirty{color:var(--uh-warn);font-size:13px}.kin{width:250px;font-family:var(--code-font-family,monospace);font-size:12.5px}.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(150px,210px) 36px;gap:8px 12px;align-items:center;padding:11px 0;border-top:1px solid var(--uh-div)}.set:first-of-type{border-top:0}.set input[type=checkbox]{justify-self:end;display:block;margin-inline-start:auto;flex:none;appearance:none;position:relative;width:40px;height:22px;min-width:40px;min-height:0;padding:0;border-radius:999px;border:1.5px solid var(--uh-bdr);background:var(--um);cursor:pointer;transition:background .15s,border-color .15s}.set input[type=checkbox]::before{content:"";position:absolute;top:50%;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;border:1px solid var(--uh-div);transform:translateY(-50%);transition:transform .15s}.set input[type=checkbox]:checked{background:var(--uh-pri);border-color:var(--uh-pri)}.set input[type=checkbox]:checked::before{transform:translate(18px,-50%);border-color:transparent}.set input[type=checkbox]:focus-visible{outline:2px solid var(--uh-pri);outline-offset:2px}.set b{font-weight:500;font-size:14px}.set small{display:block;font-size:12px;margin-top:2px;color:var(--uh-sec)}.set input:not([type=checkbox]),.set select{width:100%}.flt-sec{padding:14px 0;border-top:1px solid var(--uh-div)}.flt-sec:first-of-type{border-top:0;padding-top:4px}.flt-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.flt-hd select{width:auto;min-height:32px;padding:4px 12px;font-size:12.5px;border-radius:999px;background:var(--uh-s2);border-color:var(--uh-div);font-weight:500}.chips label{position:relative;display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:500;padding:6px 13px;min-height:34px;border-radius:999px;background:var(--uh-s2);border:1.5px solid var(--uh-div);color:var(--uh-pt);max-width:100%;overflow-wrap:anywhere;cursor:pointer;transition:background .15s,border-color .15s}.chips label:hover{border-color:var(--upb)}.chips label:is(.on,:has(:checked)){background:var(--us);border-color:var(--uh-pri);color:var(--uh-pri);font-weight:600}.chips label:is(.on,:has(:checked))::before{content:"✓";font-size:11.5px;font-weight:700}.chips label:has(:focus-visible){outline:2px solid var(--uh-pri);outline-offset:2px}.chips input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}.btn{white-space:nowrap}.set.nav{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 16px}.set.nav>:first-child{flex:1 1 240px;min-inline-size:0}.rb-sec{margin-top:12px;padding-top:12px;border-top:1px solid var(--uh-div)}.rb-hdr{display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px}.rb-rows{display:grid;gap:8px;margin-top:8px}.rb-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}.rb-row .name{flex:1 1 240px;min-inline-size:0}.rb-row .name small{display:block;font-size:12px;color:var(--uh-sec);margin-top:3px}.rb-pills{display:inline-flex;flex-wrap:wrap;gap:5px;margin-inline-start:6px;vertical-align:middle}.rb-togs{display:grid;gap:6px;margin-top:10px}.rb-acts{display:flex;flex-wrap:wrap;gap:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.set-tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}.set-pane[hidden]{display:none !important}.set-pane[data-pane="general"]{order:-1}.set-shortcuts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.set-opt-pills{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}@container(max-width:480px){.set{grid-template-columns:1fr auto}.set>:nth-child(2){grid-column:1/-1;grid-row:2}}@media(max-width:640px){.kform{flex-wrap:nowrap}.kin{flex:1;min-width:0;width:auto}}`;
 
 export function render({ data: w, busy, esc = _esc, icon, t, panel }) {
   const stepCls = (n) => (w.step === n ? "on" : w.step > n ? "done" : "");
@@ -50,7 +44,38 @@ export function renderLogs({ t, s, ls, LEVELS, opt, esc = _esc, icon, panel }) {
     const d = new Date(ts * 1000);
     return isNaN(d) ? esc(ts) : d.toTimeString().slice(0, 8);
   };
-  return `${useCss(panel, "data-uh-logs-css", LOGS_CSS)}<div class="toolbar"><select data-bind="logLevel" title="${t.logs_level}">${LEVELS.map((l) => opt(l, l, s.logLevel === l)).join("")}</select><div class="search">${icon("magnify")}<input type="search" data-bind="logQ" placeholder="${t.logs_filter}" value="${esc(s.logQ)}"></div><button class="btn sm ${s.follow ? "pri" : ""}" data-a="log_follow">${icon("chevron-right", 16)}${t.logs_follow}</button><button class="btn sm" data-a="log_copy">${t.logs_copy}</button><button class="btn sm" data-a="log_reload">${icon("refresh", 16)}</button></div><div class="card p0"><div class="logs">${ls.length ? ls.map((l) => `<div><span class="muted">${fmtT(l.ts)}</span><span class="lv ${esc(l.level)}">${esc(l.level)}</span><span><span class="muted">${esc(l.logger || "")}</span> ${esc(l.msg)}</span></div>`).join("") : `<p class="empty">${t.logs_empty}</p>`}</div></div>`;
+  const isZh = isZhLang(panel?._effLang?.() || "");
+  const bkLv = String(s.logBackendLevel || "").toUpperCase();
+  const cfgLv = String(s.logConfiguredLevel || "WARNING").toUpperCase();
+  const selIdx = LEVELS.indexOf(String(s.logLevel || "").toUpperCase());
+  const bkIdx = LEVELS.indexOf(bkLv);
+  const captureBlocked = !!(bkLv && selIdx >= 0 && bkIdx > selIdx);
+  const captureBtn = bkLv === "DEBUG"
+    ? `<button class="btn sm" data-a="log_set_level" data-level="RESET">${esc(isZh ? `恢复默认 (${cfgLv})` : `Reset (${cfgLv})`)}</button>`
+    : `<button class="btn sm pri" data-a="log_set_level" data-level="DEBUG">${esc(isZh ? "开启 DEBUG 采集" : "Capture DEBUG")}</button>`;
+  const warnBanner = captureBlocked
+    ? bannerHtml(
+      icon,
+      "warn",
+      `<span>${esc(isZh
+        ? `当前后端日志采集级别为 ${bkLv}，因此低于 ${bkLv} 的日志（含 DEBUG）不会被记录，下拉框仅作前端筛选。`
+        : `Backend log capture is currently ${bkLv}; records below ${bkLv} (including DEBUG) are not emitted yet.`)}</span> <button class="btn sm pri" data-a="log_set_level" data-level="${esc(s.logLevel)}">${esc(isZh ? `一键开启后端 ${s.logLevel} 采集` : `Enable ${s.logLevel} Capture`)}</button>`,
+      { style: "margin:0 0 10px" },
+    )
+    : "";
+  const st = s.logBleStats && s.logBleStats.available ? s.logBleStats : null;
+  const diagRow = `<div class="log-diag">
+    <span class="pill ${bkLv === "DEBUG" ? "ok" : ""}">${esc(isZh ? "后端采集" : "Backend")}: <b>${esc(bkLv || "–")}</b></span>
+    ${st ? `
+      <span class="pill num">BLE ${esc(st.frames ?? 0)}</span>
+      <span class="pill num">${esc(isZh ? "已发布" : "Pub")} ${esc(st.published ?? 0)}</span>
+      <span class="pill num">Mesh ${esc(st.mesh_messages ?? 0)}</span>
+      <span class="pill ${st.heard_devices > 0 ? "ok" : ""} num">${esc(isZh ? "已收推" : "Heard")} ${esc(st.heard_devices ?? 0)}</span>
+      ${st.no_key > 0 ? `<span class="pill warn num">${esc(isZh ? "缺密钥" : "No key")} ${esc(st.no_key)}</span>` : ""}
+      ${st.conflicts > 0 ? `<span class="pill warn num">${esc(isZh ? "代理槽冲突" : "Slot conflict")} ${esc(st.conflicts)}</span>` : ""}
+    ` : ""}
+  </div>`;
+  return `${useCss(panel, "data-uh-logs-css", LOGS_CSS)}<div class="toolbar"><select data-bind="logLevel" title="${t.logs_level}">${LEVELS.map((l) => opt(l, l, s.logLevel === l)).join("")}</select>${captureBtn}<div class="search">${icon("magnify")}<input type="search" data-bind="logQ" placeholder="${t.logs_filter}" value="${esc(s.logQ)}"></div><button class="btn sm ${s.follow ? "pri" : ""}" data-a="log_follow">${icon("chevron-right", 16)}${t.logs_follow}</button><button class="btn sm" data-a="log_copy">${t.logs_copy}</button><button class="btn sm" data-a="log_reload">${icon("refresh", 16)}</button></div>${diagRow}${warnBanner}<div class="card p0"><div class="logs">${ls.length ? ls.map((l) => `<div><span class="muted">${fmtT(l.ts)}</span><span class="lv ${esc(l.level)}">${esc(l.level)}</span><span><span class="muted">${esc(l.logger || "")}</span> ${esc(l.msg)}</span></div>`).join("") : `<p class="empty">${t.logs_empty}</p>`}</div></div>`;
 }
 
 const FCATS = ["rooms", "connection", "models", "devices"];
@@ -74,18 +99,21 @@ export function renderImport({ t, s, eq, opt, icon, esc = _esc, bn, panel }) {
     for (const x of scoped) if (x[key]) m.set(x[key], (m.get(x[key]) || 0) + 1);
     return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([value, count]) => ({ value, count }));
   };
+  const devOpts = (selSet) => {
+    const devs = useHome ? allDevs.filter((x) => !x.home || selHomes.has(x.home) || selSet.has(x.did)) : allDevs;
+    const seen = new Set(devs.map((x) => x.did));
+    return devs
+      .map((x) => ({
+        value: x.did,
+        label: `${x.name}${x.room ? " · " + x.room : ""}${homes.length > 1 && x.home ? ` [${x.home}]` : ""}`,
+      }))
+      .concat([...selSet].filter((id) => !seen.has(id)).map((id) => ({ value: id, label: id })));
+  };
   const cat = (c) => {
     const sel = new Set(d[c].items || []);
     let opts;
     if (c === "devices") {
-      const devs = useHome ? allDevs.filter((x) => !x.home || selHomes.has(x.home) || sel.has(x.did)) : allDevs;
-      const seen = new Set(devs.map((x) => x.did));
-      opts = devs
-        .map((x) => ({
-          value: x.did,
-          label: `${x.name}${x.room ? " · " + x.room : ""}${homes.length > 1 && x.home ? ` [${x.home}]` : ""}`,
-        }))
-        .concat([...sel].filter((id) => !seen.has(id)).map((id) => ({ value: id, label: id })));
+      opts = devOpts(sel);
     } else {
       const base = useHome ? countMap(c === "rooms" ? "room" : c === "models" ? "model" : "connection") : ch[c] || [];
       const seen = new Set(base.map((x) => x.value));
@@ -98,10 +126,15 @@ export function renderImport({ t, s, eq, opt, icon, esc = _esc, bn, panel }) {
     }
     return `<div class="flt-sec"><div class="flt-hd"><b>${t["flt_" + c]}</b><select data-bind="flt.${c}.mode">${opt("exclude", t.flt_exclude, d[c].mode === "exclude")}${opt("include", t.flt_include, d[c].mode === "include")}</select></div><div class="chips">${opts.length ? opts.map((o) => chip(`flt.${c}.item`, o.value, o.label, sel.has(o.value))).join("") : `<span class="muted">–</span>`}</div></div>`;
   };
+  const boSel = new Set(d.bridge_only || []);
+  const boOpts = devOpts(boSel);
+  const boChips = boOpts.length
+    ? boOpts.map((o) => chip("flt.bridge_only", o.value, o.label, boSel.has(o.value))).join("")
+    : `<span class="muted">–</span>`;
   return (
     useCss(panel, "data-uh-root-sub-css", SUB_CSS) +
     bn(t.flt_hint) +
-    `<div class="card"><h2>${icon("home-automation")}${t.flt_homes}</h2><div class="chips">${homes.length ? homes.map((h) => chip("flt.home", h.value, `${h.value} (${h.count})`, (d.homes || []).includes(h.value))).join("") : `<span class="muted">${t.flt_no_homes}</span>`}</div><small class="muted">${t.flt_homes_hint}</small></div><div class="card mt"><h2>${icon("tune")}${t.flt_title}<span class="sp"></span><label class="muted">${t.flt_logic} <select data-bind="flt.logic">${opt("or", t.flt_or, d.logic === "or")}${opt("and", t.flt_and, d.logic === "and")}</select></label></h2>${FCATS.map(cat).join("")}</div><div class="card mt acts sticky-foot"><span class="num"><b>${pv.included ?? "–"}</b> / ${pv.total ?? "–"} ${t.flt_match}</span><span class="sp"></span>${dirty ? `<span class="dirty">● ${t.changed}</span><button class="btn" data-a="flt_discard">${t.cancel}</button>` : ""}<button class="btn pri" data-a="flt_save" ${dirty ? "" : "disabled"}>${t.save}</button></div>`
+    `<div class="card"><h2>${icon("home-automation")}${t.flt_homes}</h2><div class="chips">${homes.length ? homes.map((h) => chip("flt.home", h.value, `${h.value} (${h.count})`, (d.homes || []).includes(h.value))).join("") : `<span class="muted">${t.flt_no_homes}</span>`}</div><small class="muted">${t.flt_homes_hint}</small></div><div class="card mt"><h2>${icon("tune")}${t.flt_title}<span class="sp"></span><label class="muted">${t.flt_logic} <select data-bind="flt.logic">${opt("or", t.flt_or, d.logic === "or")}${opt("and", t.flt_and, d.logic === "and")}</select></label></h2>${FCATS.map(cat).join("")}</div><div class="card mt"><h2>${icon("lan-connect")}${esc(panel?._zh ? "仅桥接（不建 HA 实体）" : "Bridge Only (Skip HA Entities)")}</h2><small class="muted" style="display:block;margin-bottom:10px">${esc(panel?._zh ? "勾选后的设备不在 Home Assistant 创建 Python 实体与历史记录，但仍保留在 SmartCore 内核供 HomeKit / Matter / Gemini 毫秒级直控（大幅减少 HA 内存与数据库磨损）。" : "Checked devices skip Home Assistant Python entity & recorder creation while remaining available to HomeKit, Matter, and Gemini via SmartCore.")}</small><div class="chips">${boChips}</div></div><div class="card mt acts sticky-foot"><span class="num"><b>${pv.included ?? "–"}</b> / ${pv.total ?? "–"} ${t.flt_match}</span><span class="sp"></span>${dirty ? `<span class="dirty">● ${t.changed}</span><button class="btn" data-a="flt_discard">${t.cancel}</button>` : ""}<button class="btn pri" data-a="flt_save" ${dirty ? "" : "disabled"}>${t.save}</button></div>`
   );
 }
 
@@ -275,12 +308,59 @@ export function renderSettings({ t, s, panel, lang, LANGS, eq, opt, icon, esc = 
   const hlpCard = pick3("Registered in the HA Card Picker — search 'UniHome' in a Panel or Sections dashboard view, or copy the YAML snippet.", "已自动注册到 HA 卡片选择器，新建「面板（单张卡片）」或「分区」视图仪表盘时可直接搜索 UniHome 选用，或复制右侧配置。", "已自動註冊到 HA 卡片選擇器，新建「面板（單張卡片）」或「分區」儀表板時可直接搜尋 UniHome 選用，或複製右側配置。");
   const homeSw = (lbl, hlp, scope, on) => `<div class="set"><div><b>${esc(lbl)}</b><small>${esc(hlp)}</small></div><div><input type="checkbox" role="switch" aria-label="${esc(lbl)}" data-ch="set_home" data-scope="${scope}" ${on ? "checked" : ""} ${busyHome ? "disabled" : ""}></div><span></span></div>`;
   const secEntries = Object.entries(sections);
-  const stdSecs = secEntries.filter(([k]) => !(k in redirSecs));
-  const redirList = secEntries.filter(([k]) => k in redirSecs);
-  const redirGrid = redirList.length
-    ? `<div class="grid g2" style="align-items:start">${redirList.map(([k, fs]) => renderSection(k, fs)).join("")}</div>`
-    : "";
-  return `${useCss(panel, "data-uh-root-sub-css", SUB_CSS)}${bn(t.settings_hint)}<div class="grid g1">${stdSecs.map(([k, fs]) => renderSection(k, fs)).join("")}${redirGrid}<div class="card"><h2>${icon("translate")}${t.settings_panel}</h2><div class="set"><div><b>${t.language}</b></div><div><select data-bind="lang">${opt("auto", t.lang_auto, s.langPref === "auto")}${LANGS.map(([code, name]) => opt(code, name, s.langPref === code)).join("")}</select></div><span></span></div>${homeSw(lblUser, hlpUser, "user", userOn)}${isAdmin ? homeSw(lblSys, hlpSys, "system", sysOn) : ""}<div class="set nav"><div><b>${esc(lblCard)}</b><small>${esc(hlpCard)}</small></div><div class="acts" style="justify-content:flex-end"><code style="font-size:12px">custom:unihome-panel</code><button type="button" class="btn sm" data-a="set_card_copy">${t.logs_copy}</button></div></div></div></div>${dirty ? `<div class="card mt acts sticky-foot"><span class="dirty">● ${t.changed} (${dirty})</span><span class="sp"></span><button class="btn" data-a="set_discard">${t.cancel}</button><button class="btn pri" data-a="set_save">${t.save}</button></div>` : ""}`;
+  const paneMap = {
+    panel: "general",
+    general: "general",
+    entities: "general",
+    paths: "network",
+    routing: "network",
+    cloud: "network",
+    ble: "ble",
+    hubs: "ble",
+    zhonghong: "ble",
+    ai: "advanced",
+  };
+  const paneGroups = { general: [], network: [], ble: [], advanced: [] };
+  for (const pair of secEntries) {
+    const pid = paneMap[pair[0]] || "general";
+    paneGroups[pid].push(pair);
+  }
+  const sd = (s.lazyDraft ||= {}).settings ||= {};
+  const activeTab = ["general", "network", "ble", "optimizer", "advanced", "all"].includes(sd.set_tab) ? sd.set_tab : "general";
+  const tabDefs = [
+    ["general", pick3("General & Panel", "常规与界面", "常規與介面")],
+    ["network", pick3("Network & Routing", "连接与路由", "連線與路由")],
+    ["ble", pick3("Bluetooth & Hubs", "蓝牙与网关", "藍牙與閘道")],
+    ["optimizer", pick3("System Optimize & Takeover", "系统优化与接管", "系統最佳化與接管")],
+    ["advanced", pick3("AI & Advanced", "AI 与高级", "AI 與進階")],
+    ["all", pick3("All Settings", "全部", "全部")],
+  ];
+  const tabBar = `<div class="set-tabs" role="tablist" aria-label="${esc(t.nav_settings || "Settings")}">${tabDefs.map(([id, lbl]) => `<button type="button" role="tab" aria-selected="${activeTab === id}" class="chip ${activeTab === id ? "on" : ""}" data-a="lazy" data-mod="root" data-fn="set_tab" data-tab="${id}">${esc(lbl)}</button>`).join("")}</div>`;
+  const paneHidden = (pid) => (activeTab !== "all" && activeTab !== pid ? " hidden" : "");
+
+  const optData = s.setOpt || s.migration?.optimizer || null;
+  const optBusy = !!(panel?._busy?.has?.("set_opt_scan") || panel?._busy?.has?.("set_opt_apply"));
+  const optMem = optData?.memory || {};
+  const optIo = optData?.rust_io_hub || {};
+  const optPlan = Array.isArray(optData?.takeover_plan) ? optData.takeover_plan : [];
+  const optStubs = Array.isArray(optData?.override_stubs) ? optData.override_stubs : [];
+  const optUnusedCc = Array.isArray(optData?.unused_custom_components) ? optData.unused_custom_components : [];
+  const optSafeCount = Number(optData?.recommended_safe_count || 0);
+  const optEstMb = Number(optData?.estimated_savings_mb || 0);
+  const optRes = s.setOptRes || null;
+  const optimizerCard = `<article class="card"><h2>${icon("flash")}${esc(pick3("Auto-Detect, Optimize & Takeover (Universal HA)", "全系统自动检测 · 瘦身优化与生态接管", "全系統自動偵測 · 瘦身最佳化與生態接管"))}<span class="sp"></span><span class="acts"><button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_scan" ${optBusy ? "disabled" : ""}>${icon("refresh", 14, panel?._busy?.has?.("set_opt_scan") ? "spin" : "")}${esc(pick3("Detect Now", "立即扫描检测", "立即掃描偵測"))}</button><button type="button" class="btn sm pri" data-a="lazy" data-mod="root" data-fn="set_opt_apply_safe" ${optBusy ? "disabled" : ""}>${icon("flash", 14)}${esc(pick3("One-Click Safe Optimize & Takeover", "一键安全优化与接管", "一鍵安全最佳化與接管"))}${optSafeCount ? ` (${optSafeCount})` : ""}</button></span></h2><p class="muted">${esc(pick3("Automatically inspects installed integrations, redundant hubs, switch_as_x/UPnP helpers, ignored mDNS heavy stacks, and Rust IoHub status on any HA install.", "适用于任意一台全新或存量 HA：自动识别已安装集成、可由 UniHome 接管的助手与协议栈、零引用冗余条目、未使用目录及 Rust IoHub 吞吐状态。", "適用於任意一台全新或存量 HA：自動識別已安裝整合、可由 UniHome 接管的助手與協定堆疊、零引用冗餘項目及 Rust IoHub 狀態。"))}</p>${optRes?.restart_required ? bannerHtml(icon, "warn", esc(pick3("Override stub changed — restart Home Assistant to unload legacy Python extensions.", "已更新空覆盖桩，请重启 Home Assistant 以彻底卸载旧 Python 扩展依赖。", "已更新空覆蓋樁，請重啟 Home Assistant 以卸載舊 Python 擴充。")), { style: "margin-bottom:10px" }) : ""}${!optData ? `<div class="empty" style="padding:16px"><p>${esc(pick3("Click Detect Now to inspect this Home Assistant system and generate tailored one-click optimizations.", "点击右上角「立即扫描检测」开始体检当前系统并生成专属接管与瘦身方案。", "點擊右上角「立即掃描偵測」開始體檢目前系統。"))}</p></div>` : `<div class="set-opt-pills"><span class="pill pri">RSS ${esc(optMem.rss_mb != null ? `${Number(optMem.rss_mb).toFixed(1)} MB` : "–")}</span><span class="pill">${esc(String(optMem.runtime_kind || "native").toUpperCase())} · ${esc(optMem.python_alloc || "pymalloc")} / ${esc(optMem.c_allocator || "unknown")}</span><span class="pill ${optIo.active ? "ok" : ""}">Rust IoHub ${optIo.active ? esc(`ESP ${optIo.esphome_conns || 0} · Tap ${optIo.hci_taps || 0}${optIo.mqtt_conns ? ` · MQTT ${optIo.mqtt_conns}` : ""}${optIo.tcp_conns ? ` · TCP ${optIo.tcp_conns}` : ""}${optIo.udp_conns ? ` · UDP ${optIo.udp_conns}` : ""}${optIo.ws_conns ? ` · WS ${optIo.ws_conns}` : ""} · BLE丢弃 ${(optIo.ble_dropped_filter || 0) + (optIo.ble_dropped_dedup || 0)}`) : esc(pick3("Idle", "待命", "待命"))}</span>${optIo.bridge_only_count ? `<span class="pill pri">${esc(pick3(`Bridge-only ${optIo.bridge_only_count}`, `仅桥接设备 ${optIo.bridge_only_count}`, `僅橋接設備 ${optIo.bridge_only_count}`))}</span>` : ""}${optEstMb > 0 ? `<span class="pill ok">${esc(pick3(`Est. safe savings ~${optEstMb} MB`, `安全可释放约 ${optEstMb} MB`, `安全可釋放約 ${optEstMb} MB`))}</span>` : ""}</div><div class="mt10">${optPlan.length ? optPlan.map((it) => `<div class="row"><div class="name"><b>${esc(isZh ? (it.title_zh || it.title) : it.title)}</b><small>${esc(isZh ? (it.description_zh || it.description) : it.description)}</small></div><div class="acts">${it.estimated_mb ? `<span class="pill">${esc(`~${it.estimated_mb} MB`)}</span>` : ""}<span class="pill ${it.safe ? "ok" : "warn"}">${esc(it.safe ? pick3("Safe", "安全自动", "安全自動") : pick3("Guided", "按需操作", "按需操作"))}</span>${it.action_kind === "apply" ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify(it.apply_payload || {}))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Apply", "立即执行", "立即執行"))}</button>` : `<button type="button" class="btn sm" data-a="nav" data-p="${esc(it.target_view || "migrate")}">${esc(pick3("Open", "前往处理", "前往處理"))}</button>`}</div></div>`).join("") : `<div class="banner ok" style="margin-top:8px">${icon("check", 16)}<span>${esc(pick3("No pending redundant integrations or safe takeovers detected.", "当前系统已高度精简，未发现待清理冗余项。", "目前系統已精簡，無待清理項目。"))}</span></div>`}</div>${optStubs.length ? `<div class="mt10"><small class="muted">${esc(pick3("Zero-Dependency Override Stubs (prevents mDNS loading legacy stacks):", "零依赖空覆盖桩（阻止 HA 发现时预加载重型依赖）：", "零依賴空覆蓋樁："))}</small><div class="set-opt-pills">${optStubs.map((sb) => `<span class="pill ${sb.installed ? "ok" : (sb.conflict_custom ? "warn" : "")}"><code>${esc(sb.domain)}</code> · ${esc(sb.installed ? pick3("Installed", "已安装", "已安裝") : (sb.conflict_custom ? pick3("Custom Dir Exists", "存在自定义目录", "存在自訂目錄") : pick3("Not Installed", "未安装", "未安裝")))}</span>${!sb.conflict_custom ? (sb.installed ? `<button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify({ remove_stub_domains: [sb.domain] }))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Remove", "移除", "移除"))}</button>` : `<button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify({ install_stub_domains: [sb.domain] }))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Install Stub", "安装空桩", "安裝空樁"))}</button>`) : ""}`).join("")}</div></div>` : ""}${optUnusedCc.length ? `<div class="mt10"><small class="muted">${esc(pick3("Unused custom_components directories:", "未使用的 custom_components 目录：", "未使用的目錄："))}</small><div class="acts mt8">${optUnusedCc.map((c) => `<code>${esc(c.domain)}</code>`).join(" ") }<button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_apply" data-payload="${esc(JSON.stringify({ archive_custom_components: optUnusedCc.map((c) => c.domain) }))}" ${optBusy ? "disabled" : ""}>${esc(pick3("Archive Unused Dirs", "一键归档未使用目录", "一鍵歸檔"))}</button></div></div>` : ""}`}<div class="acts mt10"><button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_opt_full">${icon("swap-horizontal", 14)}${esc(pick3("Open Full System Optimizer & Guides", "打开完整 HAOS 体检、依赖清单与配置指南", "開啟完整系統體檢與指南"))}</button></div></article>`;
+
+  const quickNavCard = `<article class="card"><h2>${icon("tune")}${esc(pick3("Common Management Shortcuts", "常用管理入口", "常用管理入口"))}</h2><div class="set-shortcuts"><button type="button" class="btn sm" data-a="nav" data-p="import">${icon("view-dashboard-outline", 14)}${esc(t.nav_import || "Import & Bridge-Only Filters")}</button><button type="button" class="btn sm" data-a="nav" data-p="ecosystems">${icon("home-import-outline", 14)}${esc(t.nav_ecosystems || "Ecosystems & SmartCore")}</button><button type="button" class="btn sm" data-a="lazy" data-mod="root" data-fn="set_open_cameras">${icon("camera-outline", 14)}${esc(pick3("Cameras & Local Archive", "安防摄像与本地录像", "安防攝影與本地錄影"))}</button><button type="button" class="btn sm" data-a="nav" data-p="migrate">${icon("swap-horizontal", 14)}${esc(t.nav_migrate || "Migration & Rollback")}</button><button type="button" class="btn sm" data-a="nav" data-p="customizes">${icon("tune", 14)}${esc(t.nav_customizes || "Model Customizes")}</button><button type="button" class="btn sm" data-a="nav" data-p="logs">${icon("text-box-outline", 14)}${esc(t.nav_logs || "Logs")}</button></div></article>`;
+
+  const panelCard = `<div class="card"><h2>${icon("translate")}${t.settings_panel}</h2><div class="set"><div><b>${t.language}</b></div><div><select data-bind="lang">${opt("auto", t.lang_auto, s.langPref === "auto")}${LANGS.map(([code, name]) => opt(code, name, s.langPref === code)).join("")}</select></div><span></span></div>${homeSw(lblUser, hlpUser, "user", userOn)}${isAdmin ? homeSw(lblSys, hlpSys, "system", sysOn) : ""}<div class="set nav"><div><b>${esc(lblCard)}</b><small>${esc(hlpCard)}</small></div><div class="acts" style="justify-content:flex-end"><code style="font-size:12px">custom:unihome-panel</code><button type="button" class="btn sm" data-a="set_card_copy">${t.logs_copy}</button></div></div></div>`;
+  const videoCard = `<article class="card"><h2>${icon("camera-outline")}${esc(pick3("Cameras & Local Clip Archive", "安防摄像与本地录像归档", "安防攝影與本地錄影歸檔"))}</h2><div class="set nav"><div><b>${esc(pick3("Manage cameras, Mi P2P auth, RTSP, and Xiaomi event clip storage", "管理摄像机、米家 P2P 授权、RTSP 与小米事件录像本地存储", "管理攝影機、米家 P2P 授權、RTSP 與小米事件錄影本地儲存"))}</b><small>${esc(pick3("Configure storage directory (local / SD card / NAS), capacity cap, and playback; also accessible from Ecosystems → Cameras or Media → UniHome.", "可自定义保存目录（本机 / SD 卡 / NAS）、容量上限与回放；也可从顶部「多生态 → 安防摄像」或 HA 左侧「媒体 → UniHome」进入。", "可自訂儲存目錄、容量上限與回放；亦可從頂部「多生態 → 安防攝影」進入。"))}</small></div><button type="button" class="btn sm pri" data-a="lazy" data-mod="root" data-fn="set_open_cameras">${icon("camera-outline", 14)}${esc(pick3("Open Camera Settings", "前往摄像机设置", "前往攝影機設定"))}</button></div></article>`;
+
+  const renderGroupSecs = (pairs) => pairs.map(([k, fs]) => renderSection(k, fs)).join("");
+  const bleList = paneGroups.ble.filter(([k]) => !(k in redirSecs));
+  const bleRedir = paneGroups.ble.filter(([k]) => k in redirSecs);
+  const bleRedirGrid = bleRedir.length ? `<div class="grid g2" style="align-items:start">${renderGroupSecs(bleRedir)}</div>` : "";
+
+  return `${useCss(panel, "data-uh-root-sub-css", SUB_CSS)}${bn(t.settings_hint)}${tabBar}<div class="grid g1"><div class="set-pane grid g1" data-pane="network"${paneHidden("network")}>${renderGroupSecs(paneGroups.network)}</div><div class="set-pane grid g1" data-pane="ble"${paneHidden("ble")}>${renderGroupSecs(bleList)}${bleRedirGrid}</div><div class="set-pane grid g1" data-pane="general"${paneHidden("general")}>${panelCard}${videoCard}${renderGroupSecs(paneGroups.general)}</div><div class="set-pane grid g1" data-pane="optimizer"${paneHidden("optimizer")}>${optimizerCard}</div><div class="set-pane grid g1" data-pane="advanced"${paneHidden("advanced")}>${renderGroupSecs(paneGroups.advanced)}${quickNavCard}</div></div>${dirty ? `<div class="card mt acts sticky-foot"><span class="dirty">● ${t.changed} (${dirty})</span><span class="sp"></span><button class="btn" data-a="set_discard">${t.cancel}</button><button class="btn pri" data-a="set_save">${t.save}</button></div>` : ""}`;
 }
 
 const REG_ZH = {
@@ -307,9 +387,11 @@ export function renderCloud({ t, s, busy, opt, icon, esc = _esc, bn, zh, panel }
   let flow = "";
   if (f) {
     const left = Math.max(0, Math.round((f.expires_in || 0) - (Date.now() - f.t0) / 1000));
-    const lnk = f.url ? `<p><a href="${esc(f.url)}" target="_blank" rel="noopener noreferrer">${t.cloud_open_link}</a></p>` : "";
+    const safeUrl = safeHrefUrl(f.url);
+    const safeQr = safeImgSrc(f.qr_image_url);
+    const lnk = safeUrl ? `<p><a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${t.cloud_open_link}</a></p>` : "";
     if (f.state === "pending" && f.method !== "oauth") {
-      flow = `<div class="qr">${f.qr_image_url ? `<img src="${esc(f.qr_image_url)}" alt="QR" referrerpolicy="no-referrer">` : `<div class="ph">${icon("qrcode", 80)}</div>`}<div><p><b>${t.cloud_scan}</b></p><p class="muted">${icon("refresh", 16, "spin")} ${t.cloud_waiting}${left ? ` <span class="num">${left}s</span>` : ""}</p>${lnk}<button class="btn sm" data-a="cloud_cancel">${t.cancel}</button></div></div>`;
+      flow = `<div class="qr">${safeQr ? `<img src="${esc(safeQr)}" alt="QR" referrerpolicy="no-referrer">` : `<div class="ph">${icon("qrcode", 80)}</div>`}<div><p><b>${t.cloud_scan}</b></p><p class="muted">${icon("refresh", 16, "spin")} ${t.cloud_waiting}${left ? ` <span class="num">${left}s</span>` : ""}</p>${lnk}<button class="btn sm" data-a="cloud_cancel">${t.cancel}</button></div></div>`;
     } else if (f.state === "pending") {
       flow = `<p class="muted">${icon("refresh", 16, "spin")} ${t.cloud_oauth_hint}</p>${lnk}<div class="form"><input data-bind="oauthCode" value="${esc(s.oauthCode || "")}" placeholder="${esc(t.cloud_oauth_paste)}" autocomplete="off" spellcheck="false"><div class="acts"><button class="btn pri sm" data-a="cloud_oauth_submit" ${busy ? "disabled" : ""}>${esc(t.cloud_oauth_submit)}</button><button class="btn sm" data-a="cloud_cancel">${t.cancel}</button></div></div>`;
     } else if (f.state === "done") {
@@ -389,7 +471,8 @@ export async function handleRootAction({ a, el, ds, panel, WS, eq, clone, csshAr
       const r = await bws("cloud", WS.CLOUD_START, { method, region: s.cloudRegion || s.status?.cloud?.region || "cn" });
       s.cloud = { ...r, state: "pending", t0: Date.now() };
       s.oauthCode = "";
-      if (method === "oauth" && r.url) window.open(r.url, "_blank", "noopener");
+      const safeOpenUrl = safeHrefUrl(r.url);
+      if (method === "oauth" && safeOpenUrl) window.open(safeOpenUrl, "_blank", "noopener");
       panel._render();
       panel._pc();
       return false;
@@ -526,6 +609,24 @@ export async function handleRootAction({ a, el, ds, panel, WS, eq, clone, csshAr
     case "log_reload":
       await panel._lp("logs");
       return false;
+    case "log_set_level": {
+      const target = String((ds && ds.level) || "DEBUG").toUpperCase();
+      const r = await w(WS.LOG_LEVEL_SET, { level: target });
+      if (r) {
+        if (Array.isArray(r.lines)) s.logs = r.lines;
+        if (r.backend_level) s.logBackendLevel = r.backend_level;
+        if (r.configured_level) s.logConfiguredLevel = r.configured_level;
+        if (r.ble_stats !== undefined) s.logBleStats = r.ble_stats;
+        if (["DEBUG", "INFO", "WARNING", "ERROR"].includes(target)) s.logLevel = target;
+      }
+      const isZh = isZhLang(panel?._effLang?.() || "");
+      panel._toast(
+        target === "RESET"
+          ? (isZh ? `已恢复默认日志级别 (${r?.backend_level || ""})` : `Restored log level (${r?.backend_level || ""})`)
+          : (isZh ? `已开启后端 ${r?.backend_level || target} 实时采集` : `Backend ${r?.backend_level || target} capture enabled`),
+      );
+      return true;
+    }
     case "gw_ctl": {
       const r = await w(WS.GATEWAY_CONTROL, { gateway: ds.host, action: ds.act, dry_run: true });
       s.gwCtl = { host: ds.host, action: ds.act, plan: r.plan };
@@ -636,116 +737,57 @@ export async function handleRootAction({ a, el, ds, panel, WS, eq, clone, csshAr
 export async function handleAction({ fn, ds = {}, panel, WS }) {
   const s = panel._s;
   const isZh = panel._zh;
-  const rd = (s.lazyDraft ||= {}).root ||= {};
-  const clearRbDraft = () => {
-    for (const key of ["rb_edit_pid", "rb_host", "rb_port", "rb_user", "rb_pass", "rb_has_pass", "rb_key_path", "rb_name", "rb_room", "rb_enabled", "rb_control", "rb_show_pwd"]) {
-      delete rd[key];
-    }
-    s.rbProbe = null;
-  };
-  const applyRbRows = (r) => {
-    if (r && Array.isArray(r.router_ble_proxies)) {
-      s.routerBleProxies = r.router_ble_proxies;
-      (s.status ||= {}).router_ble_proxies = r.router_ble_proxies;
-      if (s.eco?.mesh_pool) s.eco.mesh_pool.router_ble_proxies = r.router_ble_proxies;
-    }
-  };
-  if (fn.startsWith("rb_")) {
-    if (fn === "rb_pwd_vis") {
-      rd.rb_show_pwd = !rd.rb_show_pwd;
-      panel._render(1);
-      return;
-    }
-    if (fn === "rb_cancel_edit") {
-      clearRbDraft();
-      panel._render(1);
-      return;
-    }
-    if (fn === "rb_edit") {
-      const list = Array.isArray(s.routerBleProxies) ? s.routerBleProxies : (Array.isArray(s.status?.router_ble_proxies) ? s.status.router_ble_proxies : []);
-      const row = list.find((x) => String(x.proxy_id || x.host || "") === String(ds.pid || "")) || {};
-      rd.rb_edit_pid = String(ds.pid || row.proxy_id || "");
-      rd.rb_host = String(row.host || ds.host || "");
-      rd.rb_port = row.port ?? ds.port ?? 22;
-      rd.rb_user = String(row.user || ds.user || "root");
-      rd.rb_pass = "";
-      rd.rb_has_pass = !!row.has_password;
-      rd.rb_key_path = String(row.key_path || "");
-      rd.rb_name = String(row.name || "");
-      rd.rb_room = String(row.room || "");
-      rd.rb_enabled = row.enabled !== false;
-      rd.rb_control = row.control_enabled !== false;
-      rd.rb_show_pwd = false;
-      s.rbProbe = null;
-      panel._render(1);
-      return;
-    }
-    try {
-      await panel._withBusy("router_ble", async () => {
-        if (fn === "rb_probe" || fn === "rb_test") {
-          const host = fn === "rb_test" ? String(ds.host || "") : String(rd.rb_host || "").trim();
-          if (!host) return;
-          const port = parseInt(fn === "rb_test" ? (ds.port || 22) : (rd.rb_port ?? 22), 10) || 22;
-          const payload = {
-            action: "probe_router_ble",
-            host,
-            port,
-            user: fn === "rb_test" ? String(ds.user || "root") : (String(rd.rb_user || "root").trim() || "root"),
-          };
-          if (fn === "rb_test" && ds.pid) payload.proxy_id = ds.pid;
-          if (fn === "rb_probe") {
-            if (rd.rb_edit_pid) payload.proxy_id = String(rd.rb_edit_pid);
-            if (rd.rb_pass) payload.password = String(rd.rb_pass);
-            if (String(rd.rb_key_path || "").trim()) payload.key_path = String(rd.rb_key_path).trim();
-          }
-          s.rbProbe = await panel._ws(WS.ESPHOME_ACTION, payload);
-        } else if (fn === "rb_save") {
-          const host = String(rd.rb_host || "").trim();
-          if (!host) return;
-          const port = parseInt(rd.rb_port !== undefined ? rd.rb_port : 22, 10) || 22;
-          const payload = {
-            action: "save_router_ble",
-            host,
-            port,
-            user: String(rd.rb_user || "root").trim() || "root",
-            enabled: rd.rb_enabled !== undefined ? !!rd.rb_enabled : true,
-            control_enabled: rd.rb_control !== undefined ? !!rd.rb_control : true,
-          };
-          if (rd.rb_edit_pid) payload.proxy_id = String(rd.rb_edit_pid);
-          if (rd.rb_pass) payload.password = String(rd.rb_pass);
-          if (String(rd.rb_key_path || "").trim()) payload.key_path = String(rd.rb_key_path).trim();
-          if (String(rd.rb_name || "").trim()) payload.name = String(rd.rb_name).trim();
-          if (String(rd.rb_room || "").trim()) payload.room = String(rd.rb_room).trim();
-          const r = await panel._ws(WS.ESPHOME_ACTION, payload);
-          applyRbRows(r);
-          clearRbDraft();
-          panel._toast(panel.t.saved);
-        } else if (fn === "rb_toggle_listen" || fn === "rb_toggle_control") {
-          const payload = {
-            action: "save_router_ble",
-            proxy_id: String(ds.pid || ""),
-            host: String(ds.host || ""),
-          };
-          if (fn === "rb_toggle_listen") payload.enabled = ds.next === "1";
-          else payload.control_enabled = ds.next === "1";
-          const r = await panel._ws(WS.ESPHOME_ACTION, payload);
-          applyRbRows(r);
-          panel._toast(panel.t.saved);
-        } else if (fn === "rb_restore") {
-          const r = await panel._ws(WS.ESPHOME_ACTION, { action: "restore_router_ble", proxy_id: ds.pid || "", host: ds.host || "" });
-          applyRbRows(r);
-          panel._toast(isZh ? (r?.ok ? "已恢复路由器原厂 miio_bt" : (r?.error || panel.t.error)) : (r?.ok ? "Restored stock miio_bt" : (r?.error || panel.t.error)));
-        } else if (fn === "rb_remove") {
-          const r = await panel._ws(WS.ESPHOME_ACTION, { action: "remove_router_ble", proxy_id: ds.pid || "", host: ds.host || "" });
-          applyRbRows(r);
-          if (rd.rb_edit_pid && String(rd.rb_edit_pid) === String(ds.pid || "")) clearRbDraft();
-          panel._toast(panel.t.saved);
-        }
+  const scanCmd = WS?.SYSTEM_OPTIMIZER_SCAN || "unihome/system_optimizer_scan";
+  const applyCmd = WS?.SYSTEM_OPTIMIZER_APPLY || "unihome/system_optimizer_apply";
+  if (fn === "set_tab") {
+    const tab = ds.tab || "general";
+    ((s.lazyDraft ||= {}).settings ||= {}).set_tab = tab;
+    if (tab === "optimizer" && !s.setOpt && !s.migration?.optimizer) {
+      await panel._withBusy("set_opt_scan", async () => {
+        const res = await panel._ws(scanCmd, {});
+        s.setOpt = res;
+        (s.migration ||= {}).optimizer = res;
       });
-    } finally {
-      panel._render(1);
     }
+    panel._render(1);
     return;
+  }
+  if (fn === "set_opt_scan") {
+    await panel._withBusy("set_opt_scan", async () => {
+      const res = await panel._ws(scanCmd, {});
+      s.setOpt = res;
+      (s.migration ||= {}).optimizer = res;
+    });
+    panel._render(1);
+    return;
+  }
+  if (fn === "set_opt_apply_safe" || fn === "set_opt_apply") {
+    let payload = { apply_recommended_safe: true };
+    if (fn === "set_opt_apply" && ds.payload) {
+      try { payload = JSON.parse(ds.payload); } catch { payload = {}; }
+    }
+    await panel._withBusy("set_opt_apply", async () => {
+      const applyRes = await panel._ws(applyCmd, payload);
+      s.setOptRes = applyRes || null;
+      const scanRes = await panel._ws(scanCmd, {});
+      s.setOpt = scanRes;
+      (s.migration ||= {}).optimizer = scanRes;
+      panel._toast(applyRes?.restart_required ? (isZh ? "已应用；请重启 Home Assistant 使空覆盖桩生效" : "Applied; restart Home Assistant to activate override stubs") : (panel.t?.saved || "Saved"));
+    });
+    panel._render(1);
+    return;
+  }
+  if (fn === "set_opt_full") {
+    ((s.lazyDraft ||= {}).migration ||= {}).mig_tab = "optimizer";
+    panel._go("migrate");
+    return;
+  }
+  if (fn === "set_open_cameras") {
+    openCameraArchive(panel, WS);
+    return;
+  }
+  if (fn.startsWith("rb_")) {
+    return handleRouterBleAction({ fn, ds, panel, WS, mod: "root", busyKey: "router_ble" });
   }
   const spec = {
     ble_self_heal: { k: "ble_heal", prop: "bleHealRes", cnt: "healed_count", fb: { ok: true, scanned_unprovisioned: 0, healed_count: 0, healed: [], history: [] }, msg: (r) => (isZh ? `已巡检重置设备：恢复 ${r?.healed_count ?? 0} 台` : `Self-heal scan finished: ${r?.healed_count ?? 0} restored`) },

@@ -249,10 +249,41 @@ def _ble_lock(conv: Conv, value: Any) -> dict[str, Any]:
 
 def _ble_lock_action(conv: Conv, value: Any) -> dict[str, Any]:
     b = _hexbytes(value)
-    if not b or len(b) != 9 or b[2] not in LOCK_ACTIONS2:
+    if not b or len(b) < 9:
         return {}
-    return {"action": LOCK_ACTIONS2[b[2]], "method_id": b[1],
-            "key_id": int.from_bytes(b[3:5], "little"), "timestamp": int.from_bytes(b[5:9], "little")}
+    if len(b) == 9 and b[2] in LOCK_ACTIONS2:
+        return {"action": LOCK_ACTIONS2[b[2]], "method_id": b[1],
+                "key_id": int.from_bytes(b[3:5], "little"), "timestamp": int.from_bytes(b[5:9], "little")}
+    from unihome.ble.objects import _dec_miot_lock_event
+
+    for r in _dec_miot_lock_event(0x4A14, b, len(b)):
+        if r.kind == "event" and r.key == "lock" and isinstance(r.value, dict):
+            args = r.value
+            return {
+                "action": args.get("action", UNKNOWN),
+                "method": args.get("method", UNKNOWN),
+                "key_id": args.get("key_id"),
+                "timestamp": args.get("device_time"),
+            }
+    return {}
+
+
+def _ble_lock_error(_conv: Conv, value: Any) -> dict[str, Any]:
+    b = _hexbytes(value)
+    if b and len(b) >= 5:
+        from unihome.ble.objects import _MIOT_TS_MAX, _MIOT_TS_MIN, _dec_miot_lock_exception
+
+        for r in _dec_miot_lock_exception(0x4A07, b, len(b)):
+            if r.kind == "prop" and r.key == "lock_error":
+                out: dict[str, Any] = {"action": "error", "error": r.value}
+                ts_after = int.from_bytes(b[1:5], "little")
+                ts_before = int.from_bytes(b[0:4], "little")
+                if _MIOT_TS_MIN <= ts_after <= _MIOT_TS_MAX:
+                    out["timestamp"] = ts_after
+                elif _MIOT_TS_MIN <= ts_before <= _MIOT_TS_MAX:
+                    out["timestamp"] = ts_before
+                return out
+    return {"action": "error"}
 
 
 def _lock_action(conv: Conv, value: Any) -> dict[str, Any]:
@@ -334,7 +365,7 @@ _DECODERS: dict[str, Callable[[Conv, Any], dict[str, Any]]] = {
     "BLEFinger": _ble_finger,
     "BLELock": _ble_lock,
     "BLELockAction": _ble_lock_action,
-    "BLELockError": lambda c, v: {"action": "error"},
+    "BLELockError": _ble_lock_error,
     "BLELockDoorbell": lambda c, v: {"action": "doorbell"},
     "ZIASZoneConv": _z_ias_zone,
     "ZLumiMagnetTamperConv": lambda c, v: {c.attr: bool(v)},
@@ -367,8 +398,13 @@ def encode(conv: Conv, value: Any) -> Any:
             if v == value:
                 return k
         return value
-    if conv.conv == "MathConv" and p.get("multiply", 1.0) not in (0, 0.0, 1.0):
-        return value / p["multiply"]
+    if conv.conv == "MathConv":
+        mul = p.get("multiply", 1.0)
+        if isinstance(mul, (int, float)) and not isinstance(mul, bool) and math.isfinite(mul) and mul not in (0, 0.0, 1.0):
+            fv = _num(value)
+            if fv is not None and not isinstance(value, bool) and math.isfinite(float(fv)):
+                return fv / mul
+        return value
     if conv.conv == "BrightnessConv":
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             return round(value / 255.0 * float(p.get("max", 100.0)))

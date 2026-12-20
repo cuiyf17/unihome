@@ -12,7 +12,6 @@ from unihome.platforms._lan_common import (
     coerce_strict_port,
     expand_exports,
     extract_spec_loader,
-    make_platform_getattr,
     norm_mac_colon,
     normalize_lan_device_entry,
     normalize_lan_platform_options,
@@ -221,7 +220,28 @@ def entry_platform_options(options: Mapping[str, Any]) -> dict[str, Any] | None:
     return normalize_lan_platform_options(options, "hue", _normalize_bridge_entry)
 
 
-__getattr__ = make_platform_getattr(__name__, globals(), _EXPORTS, lambda: HuePlatform)
+def __getattr__(name: str) -> Any:
+    if name == "platform":
+        val = HuePlatform()
+        globals()["platform"] = val
+        return val
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    sub, attr = target
+    if sub == ".client":
+        from . import client as mod
+    elif sub == ".converter":
+        from . import converter as mod
+    elif sub == ".protocol":
+        from . import protocol as mod
+    elif sub == ".transport":
+        from . import transport as mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    val = getattr(mod, attr)
+    globals()[name] = val
+    return val
 
 
 def __dir__() -> list[str]:

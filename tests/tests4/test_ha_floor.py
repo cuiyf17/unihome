@@ -86,6 +86,7 @@ def _make_fan(monkeypatch: pytest.MonkeyPatch, feature_cls: Any) -> Any:
     monkeypatch.setattr(fan_mod, "FanEntityFeature", feature_cls)
     monkeypatch.setattr(fan_mod.UniHomeEntity, "__init__", lambda self, *a, **k: None)
     monkeypatch.setattr(fan_mod.UniHomeFan, "has", lambda self, role: role == "speed")
+    monkeypatch.setattr(fan_mod.UniHomeFan, "prange", lambda self, role: None)
     monkeypatch.setattr(fan_mod.UniHomeFan, "vlist", lambda self, role: [])
     monkeypatch.setattr(fan_mod.UniHomeFan, "desc_opts", {"speed_range": [1, 3]})
     ent = fan_mod.UniHomeFan.__new__(fan_mod.UniHomeFan)

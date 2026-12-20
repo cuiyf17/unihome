@@ -5,7 +5,6 @@ import fnmatch
 import gzip
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -14,12 +13,10 @@ from unihome.core.customizes.names import has_glob, pattern_specificity
 from unihome.net.jsonwire import loads as _json_loads
 
 
-def _norm_opts(opts: dict[str, Any]) -> dict[str, Any]:
-    from unihome.core.customizes.importer import _norm_opts as _impl
-
-    return _impl(opts)
+from unihome.core.customizes._normalize import _norm_opts  # noqa: F401
 
 DATA_FILE = Path(__file__).with_name("data") / "miot_customizes.json"
+_DEFAULT_DATA_FILE = DATA_FILE
 _SHIPPED_LOCK = threading.RLock()
 _PLAN_CACHE_MAX = 256       # distinct (model, spec shape) plans kept per Customizes object
 
@@ -76,25 +73,55 @@ def _compile_glob(pat: str) -> tuple[str, int, int, str, str]:
     return (pat, spec_score, 0, pat_low, pat_low)
 
 
-@dataclass(slots=True)
 class Customizes:
     """Model wide and per entity options, keyed by model name or glob."""
 
-    models: dict[str, dict[str, Any]] = field(default_factory=dict)
-    entities: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
-    global_converters: list[dict[str, Any]] = field(default_factory=list)
-    meta: dict[str, Any] = field(default_factory=dict)
+    __slots__ = (
+        "_entities_data",
+        "_ents",
+        "_globs",
+        "_hits",
+        "_known_models",
+        "_lock",
+        "_models_data",
+        "_plans",
+        "global_converters",
+        "meta",
+    )
 
-    # lookup caches; the tables are read only once built (with_user() makes a new object)
-    _globs: dict[int, tuple[Mapping[str, Any], int, list[tuple[str, int, int, str, str]], dict[str, list[str]]]] = field(
-        default_factory=dict, init=False, repr=False, compare=False)
-    _hits: dict[tuple[int, str], list[str]] = field(default_factory=dict, init=False, repr=False, compare=False)
-    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
-    # per (model, spec shape) plans built by customizes.apply; bounded, dropped with this object
-    _plans: dict[Any, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
-    # finished entity lists per (spec object, model); same bound, dropped with this object
-    _ents: dict[Any, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
-    _known_models: list[str] | None = field(default=None, init=False, repr=False, compare=False)
+    def __init__(
+        self,
+        models: dict[str, dict[str, Any]] | None = None,
+        entities: dict[str, dict[str, dict[str, Any]]] | None = None,
+        global_converters: list[dict[str, Any]] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        self._models_data: dict[str, dict[str, Any]] = models if models is not None else {}
+        self._entities_data: dict[str, dict[str, dict[str, Any]]] = entities if entities is not None else {}
+        self.global_converters: list[dict[str, Any]] = global_converters if global_converters is not None else []
+        self.meta: dict[str, Any] = meta if meta is not None else {}
+        self._globs: dict[int, tuple[Mapping[str, Any], int, list[tuple[str, int, int, str, str]], dict[str, list[str]]]] = {}
+        self._hits: dict[tuple[int, str], list[str]] = {}
+        self._lock: threading.RLock = threading.RLock()
+        self._plans: dict[Any, Any] = {}
+        self._ents: dict[Any, Any] = {}
+        self._known_models: list[str] | None = None
+
+    @property
+    def models(self) -> dict[str, dict[str, Any]]:
+        return self._models_data
+
+    @models.setter
+    def models(self, value: dict[str, dict[str, Any]]) -> None:
+        self._models_data = value
+
+    @property
+    def entities(self) -> dict[str, dict[str, dict[str, Any]]]:
+        return self._entities_data
+
+    @entities.setter
+    def entities(self, value: dict[str, dict[str, dict[str, Any]]]) -> None:
+        self._entities_data = value
 
     # -- lookup
 
@@ -149,17 +176,45 @@ class Customizes:
                 self._hits[key] = pats
             return [table[p] for p in pats]
 
+    def _ordered_pairs(self, model: str, table: Mapping[str, Any]) -> tuple[list[tuple[str, int, Any]], list[tuple[str, Any]]]:
+        """Return ``(glob_hits_with_spec, exact_hits)`` for *model* against *table*."""
+        with self._lock:
+            idx, lower_map = self._table_index(table)
+            model_low = model.lower()
+            globs: list[tuple[str, int, Any]] = []
+            for pat, s, kind, arg_low, pat_low in idx:
+                if pat_low == model_low:
+                    continue
+                if kind == 1:
+                    matched = model_low.startswith(arg_low)
+                elif kind == 2:
+                    matched = model_low.endswith(arg_low)
+                elif kind == 3:
+                    matched = arg_low in model_low
+                else:
+                    matched = fnmatch.fnmatchcase(model_low, pat_low)
+                if matched:
+                    globs.append((pat, s, table[pat]))
+            globs.sort(key=lambda t: t[1])
+            exacts: list[tuple[str, Any]] = []
+            for pat in lower_map.get(model_low, ()):
+                if pat != model:
+                    exacts.append((pat, table[pat]))
+            if model in table:
+                exacts.append((model, table[model]))
+            return globs, exacts
+
     def model_options(self, model: str) -> dict[str, Any]:
         """Merged model wide options; more specific patterns win, lists are unioned."""
         out: dict[str, Any] = {}
-        for opts in self._ordered(model, self.models):
+        for opts in self._ordered(model, self._models_data):
             _merge_opts(out, opts)
         return out
 
     def entity_options(self, model: str) -> dict[str, dict[str, Any]]:
         """``{property name pattern: options}`` merged over all matching model patterns."""
         out: dict[str, dict[str, Any]] = {}
-        for table in self._ordered(model, self.entities):
+        for table in self._ordered(model, self._entities_data):
             for prop, opts in table.items():
                 _merge_opts(out.setdefault(prop, {}), opts)
         return out
@@ -194,67 +249,345 @@ class Customizes:
             self._known_models = None
 
     def has_model(self, model: str) -> bool:
-        return bool(self._ordered(model, self.models) or self._ordered(model, self.entities))
+        return bool(self._ordered(model, self._models_data) or self._ordered(model, self._entities_data))
 
     def known_models(self) -> list[str]:
         """Exact model names (no globs) that have any customization."""
         with self._lock:
             cached = self._known_models
             if cached is None:
-                names = {m for m in (*self.models, *self.entities) if not has_glob(m)}
+                names = {m for m in (*self._models_data, *self._entities_data) if not has_glob(m)}
                 cached = self._known_models = sorted(names)
             return list(cached)
 
     # -- layering
 
     def with_user(self, user: Mapping[str, Mapping[str, Any]] | None) -> Customizes:
-        """Copy with user overrides merged on top (most specific wins last).
-
-        ``user`` has the same shape as upstream ``device_customizes``: ``{model: {key: value}}``,
-        where list values may be comma separated strings and a ``model:prop`` key holds
-        per-entity options.
-        """
+        """Thin zero-clone overlay with user overrides layered on top."""
         if not user:
             return self
-        models = {k: dict(v) for k, v in self.models.items()}
-        model_lower: dict[str, list[str]] = {}
-        for k in models:
-            if not has_glob(k):
-                model_lower.setdefault(k.lower(), []).append(k)
-        entities = {m: {p: dict(o) for p, o in e.items()} for m, e in self.entities.items()}
-        entity_lower: dict[str, list[str]] = {}
-        for m in entities:
-            if not has_glob(m):
-                entity_lower.setdefault(m.lower(), []).append(m)
+        u_models: dict[str, dict[str, Any]] = {}
+        u_entities: dict[str, dict[str, dict[str, Any]]] = {}
         for key, opts in user.items():
             if not isinstance(opts, Mapping):
                 continue
             model, sep, prop = str(key).partition(":")
-            clean = _norm_opts(dict(opts))
+            clean = _norm_opts(_clone(opts))
             if sep:
-                if not has_glob(model):
-                    matches = entity_lower.get(model.lower(), [])
-                    if matches and (len(matches) > 1 or matches[0] != model):
-                        merged_e: dict[str, dict[str, Any]] = {}
-                        for old_m in matches:
-                            for ep, eo in entities.pop(old_m, {}).items():
-                                _merge_opts(merged_e.setdefault(ep, {}), eo)
-                        entities[model] = merged_e
-                    entity_lower[model.lower()] = [model]
-                _merge_opts(entities.setdefault(model, {}).setdefault(prop, {}), clean)
+                _merge_opts(u_entities.setdefault(model, {}).setdefault(prop, {}), clean)
             else:
-                if not has_glob(model):
-                    matches = model_lower.get(model.lower(), [])
-                    if matches and (len(matches) > 1 or matches[0] != model):
-                        merged_m: dict[str, Any] = {}
-                        for old_k in matches:
-                            merged_m.update(models.pop(old_k, {}))
-                        models[model] = merged_m
-                    model_lower[model.lower()] = [model]
-                # user values replace shipped lists of the same key (explicit intent)
-                cur = models.setdefault(model, {})
-                cur.update(_clone(clean))
+                _merge_opts(u_models.setdefault(model, {}), clean)
+        if not u_models and not u_entities:
+            return self
+        return _LayeredCustomizes(self, u_models, u_entities)
+
+
+class _RodataCustomizes(Customizes):
+    """Zero-heap ``Customizes`` backed by Rust ``SpecStore`` ``.rodata`` + small glob tables."""
+
+    __slots__ = (
+        "_ent_exact_cache",
+        "_entity_pattern_count",
+        "_glob_entities",
+        "_glob_models",
+        "_hydrated",
+        "_model_exact_cache",
+        "_model_pattern_count",
+        "_store",
+    )
+
+    def __init__(self, store: Any) -> None:
+        bundle = store.customizes_globs() or {}
+        glob_models = bundle.get("models")
+        glob_entities = bundle.get("entities")
+        gc = bundle.get("global_converters")
+        meta = bundle.get("meta")
+        super().__init__(
+            models={},
+            entities={},
+            global_converters=gc if isinstance(gc, list) else [],
+            meta=meta if isinstance(meta, dict) else {},
+        )
+        self._store = store
+        self._glob_models: dict[str, dict[str, Any]] = glob_models if isinstance(glob_models, dict) else {}
+        self._glob_entities: dict[str, dict[str, dict[str, Any]]] = (
+            glob_entities if isinstance(glob_entities, dict) else {}
+        )
+        self._model_pattern_count = int(bundle.get("model_pattern_count", len(self._glob_models)))
+        self._entity_pattern_count = int(bundle.get("entity_pattern_count", len(self._glob_entities)))
+        self._model_exact_cache: dict[str, list[tuple[str, Any]]] = {}
+        self._ent_exact_cache: dict[str, list[tuple[str, Any]]] = {}
+        self._hydrated: Customizes | None = None
+
+    def _hydrate(self) -> Customizes:
+        with self._lock:
+            if self._hydrated is None:
+                models = _clone(self._glob_models)
+                entities = _clone(self._glob_entities)
+                for m in self.known_models():
+                    low = m.lower()
+                    mb = self._store.customizes_model(low)
+                    if isinstance(mb, dict):
+                        for pat, opts in mb.items():
+                            if isinstance(opts, dict):
+                                models[pat] = opts
+                    eb = self._store.customizes_entities(low)
+                    if isinstance(eb, dict):
+                        for pat, tbl in eb.items():
+                            if isinstance(tbl, dict):
+                                entities[pat] = tbl
+                self._hydrated = Customizes(
+                    models=models,
+                    entities=entities,
+                    global_converters=_clone(self.global_converters),
+                    meta=_clone(self.meta),
+                )
+            return self._hydrated
+
+    @property
+    def models(self) -> dict[str, dict[str, Any]]:
+        return self._hydrate().models
+
+    @property
+    def entities(self) -> dict[str, dict[str, dict[str, Any]]]:
+        return self._hydrate().entities
+
+    def _exact_model_hits(self, model: str) -> list[tuple[str, Any]]:
+        low = model.lower()
+        with self._lock:
+            cached = self._model_exact_cache.get(model)
+            if cached is not None:
+                return cached
+        raw_bucket = self._store.customizes_model(low)
+        hits: list[tuple[str, Any]] = []
+        if isinstance(raw_bucket, dict):
+            for pat, opts in raw_bucket.items():
+                if pat != model and isinstance(opts, dict):
+                    hits.append((pat, opts))
+            if model in raw_bucket and isinstance(raw_bucket[model], dict):
+                hits.append((model, raw_bucket[model]))
+        with self._lock:
+            if len(self._model_exact_cache) >= _PLAN_CACHE_MAX:
+                self._model_exact_cache.clear()
+            self._model_exact_cache[model] = hits
+        return hits
+
+    def _exact_entity_hits(self, model: str) -> list[tuple[str, Any]]:
+        low = model.lower()
+        with self._lock:
+            cached = self._ent_exact_cache.get(model)
+            if cached is not None:
+                return cached
+        raw_bucket = self._store.customizes_entities(low)
+        hits: list[tuple[str, Any]] = []
+        if isinstance(raw_bucket, dict):
+            for pat, table in raw_bucket.items():
+                if pat != model and isinstance(table, dict):
+                    hits.append((pat, table))
+            if model in raw_bucket and isinstance(raw_bucket[model], dict):
+                hits.append((model, raw_bucket[model]))
+        with self._lock:
+            if len(self._ent_exact_cache) >= _PLAN_CACHE_MAX:
+                self._ent_exact_cache.clear()
+            self._ent_exact_cache[model] = hits
+        return hits
+
+    def _ordered_pairs(
+        self, model: str, table: Mapping[str, Any]
+    ) -> tuple[list[tuple[str, int, Any]], list[tuple[str, Any]]]:
+        if table is self._glob_models:
+            globs, _ = super()._ordered_pairs(model, self._glob_models)
+            return globs, self._exact_model_hits(model)
+        if table is self._glob_entities:
+            globs, _ = super()._ordered_pairs(model, self._glob_entities)
+            return globs, self._exact_entity_hits(model)
+        return super()._ordered_pairs(model, table)
+
+    def model_options(self, model: str) -> dict[str, Any]:
+        globs, exacts = self._ordered_pairs(model, self._glob_models)
+        out: dict[str, Any] = {}
+        for _, _, opts in globs:
+            _merge_opts(out, opts)
+        for _, opts in exacts:
+            _merge_opts(out, opts)
+        return out
+
+    def entity_options(self, model: str) -> dict[str, dict[str, Any]]:
+        globs, exacts = self._ordered_pairs(model, self._glob_entities)
+        out: dict[str, dict[str, Any]] = {}
+        for _, _, table in globs:
+            for prop, opts in table.items():
+                _merge_opts(out.setdefault(prop, {}), opts)
+        for _, table in exacts:
+            for prop, opts in table.items():
+                _merge_opts(out.setdefault(prop, {}), opts)
+        return out
+
+    def has_model(self, model: str) -> bool:
+        globs_m, exacts_m = self._ordered_pairs(model, self._glob_models)
+        if globs_m or exacts_m:
+            return True
+        globs_e, exacts_e = self._ordered_pairs(model, self._glob_entities)
+        return bool(globs_e or exacts_e)
+
+    def known_models(self) -> list[str]:
+        with self._lock:
+            cached = self._known_models
+            if cached is None:
+                cached = self._known_models = self._store.customizes_known_models()
+            return list(cached)
+
+    def clear_caches(self) -> None:
+        super().clear_caches()
+        with self._lock:
+            self._model_exact_cache.clear()
+            self._ent_exact_cache.clear()
+            self._hydrated = None
+
+
+class _LayeredCustomizes(Customizes):
+    """Zero-clone user overlay delegating shipped lookups to *base*."""
+
+    __slots__ = ("_base", "_u_entities", "_u_models")
+
+    def __init__(
+        self,
+        base: Customizes,
+        u_models: dict[str, dict[str, Any]],
+        u_entities: dict[str, dict[str, dict[str, Any]]],
+    ) -> None:
+        super().__init__(
+            models={},
+            entities={},
+            global_converters=base.global_converters,
+            meta=base.meta,
+        )
+        self._base = base
+        self._u_models = u_models
+        self._u_entities = u_entities
+
+    @property
+    def models(self) -> dict[str, dict[str, Any]]:
+        return self._materialize_legacy().models
+
+    @property
+    def entities(self) -> dict[str, dict[str, dict[str, Any]]]:
+        return self._materialize_legacy().entities
+
+    def _materialize_legacy(self) -> Customizes:
+        models = {k: dict(v) for k, v in self._base.models.items()}
+        entities = {m: {p: dict(o) for p, o in e.items()} for m, e in self._base.entities.items()}
+        for m, opts in self._u_models.items():
+            models.setdefault(m, {}).update(_clone(opts))
+        for m, props in self._u_entities.items():
+            for p, opts in props.items():
+                _merge_opts(entities.setdefault(m, {}).setdefault(p, {}), opts)
         return Customizes(models, entities, self.global_converters, self.meta)
+
+    def _base_pairs_models(self, model: str) -> tuple[list[tuple[str, int, Any]], list[tuple[str, Any]]]:
+        if isinstance(self._base, _RodataCustomizes):
+            return self._base._ordered_pairs(model, self._base._glob_models)
+        if isinstance(self._base, _LayeredCustomizes):
+            # Fallback if chained with_user()
+            opts = self._base.model_options(model)
+            return ([], [(model, opts)] if opts else [])
+        return self._base._ordered_pairs(model, self._base._models_data)
+
+    def _base_pairs_entities(self, model: str) -> tuple[list[tuple[str, int, Any]], list[tuple[str, Any]]]:
+        if isinstance(self._base, _RodataCustomizes):
+            return self._base._ordered_pairs(model, self._base._glob_entities)
+        if isinstance(self._base, _LayeredCustomizes):
+            eopts = self._base.entity_options(model)
+            return ([], [(model, eopts)] if eopts else [])
+        return self._base._ordered_pairs(model, self._base._entities_data)
+
+    def model_options(self, model: str) -> dict[str, Any]:
+        b_globs, b_exacts = self._base_pairs_models(model)
+        u_globs, u_exacts = self._ordered_pairs(model, self._u_models)
+        u_glob_map = {pat: opts for pat, _, opts in u_globs}
+        merged_globs: list[tuple[int, Any]] = []
+        seen_globs: set[str] = set()
+        for pat, spec_s, opts in b_globs:
+            if pat in u_glob_map:
+                merged_globs.append((spec_s, {**opts, **_clone(u_glob_map[pat])}))
+                seen_globs.add(pat)
+            else:
+                merged_globs.append((spec_s, opts))
+        for pat, spec_s, opts in u_globs:
+            if pat not in seen_globs:
+                merged_globs.append((spec_s, opts))
+        merged_globs.sort(key=lambda t: t[0])
+
+        out: dict[str, Any] = {}
+        for _, opts in merged_globs:
+            _merge_opts(out, opts)
+        if b_exacts or u_exacts:
+            exact_acc: dict[str, Any] = {}
+            for _, opts in b_exacts:
+                exact_acc.update(opts)
+            for _, opts in u_exacts:
+                exact_acc.update(_clone(opts))
+            _merge_opts(out, exact_acc)
+        return out
+
+    def entity_options(self, model: str) -> dict[str, dict[str, Any]]:
+        b_globs, b_exacts = self._base_pairs_entities(model)
+        u_globs, u_exacts = self._ordered_pairs(model, self._u_entities)
+        u_glob_map = {pat: table for pat, _, table in u_globs}
+        merged_globs: list[tuple[int, dict[str, Any]]] = []
+        seen_globs: set[str] = set()
+        for pat, spec_s, table in b_globs:
+            if pat in u_glob_map:
+                combined = {p: dict(o) for p, o in table.items()}
+                for p, o in u_glob_map[pat].items():
+                    _merge_opts(combined.setdefault(p, {}), o)
+                merged_globs.append((spec_s, combined))
+                seen_globs.add(pat)
+            else:
+                merged_globs.append((spec_s, table))
+        for pat, spec_s, table in u_globs:
+            if pat not in seen_globs:
+                merged_globs.append((spec_s, table))
+        merged_globs.sort(key=lambda t: t[0])
+
+        out: dict[str, dict[str, Any]] = {}
+        for _, table in merged_globs:
+            for prop, opts in table.items():
+                _merge_opts(out.setdefault(prop, {}), opts)
+        for _, table in b_exacts:
+            for prop, opts in table.items():
+                _merge_opts(out.setdefault(prop, {}), opts)
+        for _, table in u_exacts:
+            for prop, opts in table.items():
+                _merge_opts(out.setdefault(prop, {}), opts)
+        return out
+
+    def has_model(self, model: str) -> bool:
+        if self._base.has_model(model):
+            return True
+        ug_m, ue_m = self._ordered_pairs(model, self._u_models)
+        if ug_m or ue_m:
+            return True
+        ug_e, ue_e = self._ordered_pairs(model, self._u_entities)
+        return bool(ug_e or ue_e)
+
+    def known_models(self) -> list[str]:
+        names = set(self._base.known_models())
+        names.update(m for m in (*self._u_models, *self._u_entities) if not has_glob(m))
+        return sorted(names)
+
+    def with_user(self, user: Mapping[str, Mapping[str, Any]] | None) -> Customizes:
+        if not user:
+            return self
+        merged_user: dict[str, dict[str, Any]] = {k: _clone(v) for k, v in self._u_models.items()}
+        for m, props in self._u_entities.items():
+            for p, opts in props.items():
+                merged_user[f"{m}:{p}"] = _clone(opts)
+        for k, v in user.items():
+            if isinstance(v, Mapping):
+                clean = _norm_opts(_clone(v))
+                _merge_opts(merged_user.setdefault(str(k), {}), clean)
+        return self._base.with_user(merged_user)
 
 
 def parse(doc: Mapping[str, Any]) -> Customizes:
@@ -281,6 +614,25 @@ def parse(doc: Mapping[str, Any]) -> Customizes:
 _USER_OVERRIDES: dict[str, dict[str, Any]] = {}
 _USER_GEN = 0                       # bumped by set_user_customizes
 _LAYERED: tuple[Customizes, int, Customizes] | None = None   # (base, generation, base + user)
+_RODATA_SHIPPED: _RodataCustomizes | None = None
+
+
+def _use_rodata() -> bool:
+    if DATA_FILE != _DEFAULT_DATA_FILE or _shipped_cached.cache_info().currsize > 0:
+        return False
+    from unihome.core.spec_store import is_rodata_available
+
+    return is_rodata_available()
+
+
+def _rodata_shipped() -> _RodataCustomizes:
+    global _RODATA_SHIPPED
+    with _SHIPPED_LOCK:
+        if _RODATA_SHIPPED is None:
+            from unihome.core.spec_store import get_spec_store
+
+            _RODATA_SHIPPED = _RodataCustomizes(get_spec_store())
+        return _RODATA_SHIPPED
 
 
 def set_user_customizes(user: Mapping[str, Mapping[str, Any]] | None) -> dict[str, dict[str, Any]]:
@@ -293,20 +645,28 @@ def set_user_customizes(user: Mapping[str, Mapping[str, Any]] | None) -> dict[st
         if isinstance(user, Mapping):
             for k, v in user.items():
                 if isinstance(v, Mapping):
-                    _USER_OVERRIDES[str(k)] = dict(v)
-        return {k: dict(v) for k, v in _USER_OVERRIDES.items()}
+                    _USER_OVERRIDES[str(k)] = _clone(v)
+        return _clone(_USER_OVERRIDES)
 
 
 def get_user_customizes() -> dict[str, dict[str, Any]]:
-    """Return a shallow copy of current user customization overrides."""
+    """Return a deep copy of current user customization overrides."""
     with _SHIPPED_LOCK:
-        return {k: dict(v) for k, v in _USER_OVERRIDES.items()}
+        return _clone(_USER_OVERRIDES)
 
 
 def shipped_summary() -> dict[str, Any]:
     """Return metadata & known shipped model list without cloning full tables."""
     base = _shipped()
     known = base.known_models()
+    if isinstance(base, _RodataCustomizes):
+        return {
+            "model_count": len(known),
+            "pattern_count": base._model_pattern_count,
+            "entity_pattern_count": base._entity_pattern_count,
+            "meta": dict(base.meta),
+            "models": known,
+        }
     return {
         "model_count": len(known),
         "pattern_count": len(base.models),
@@ -347,6 +707,8 @@ def _shipped_cached() -> Customizes:
 
 def _shipped() -> Customizes:
     with _SHIPPED_LOCK:
+        if _use_rodata():
+            return _rodata_shipped()
         return _shipped_cached()
 
 
@@ -375,6 +737,8 @@ def load_customizes(user: Mapping[str, Mapping[str, Any]] | None = None) -> Cust
 def clear_caches() -> None:
     """Release pinned spec/entity/glob caches on cached Customizes without dropping shipped data."""
     with _SHIPPED_LOCK:
+        if _RODATA_SHIPPED is not None:
+            _RODATA_SHIPPED.clear_caches()
         if _shipped_cached.cache_info().currsize > 0:
             _shipped_cached().clear_caches()
         if _LAYERED is not None:
@@ -383,8 +747,11 @@ def clear_caches() -> None:
 
 def clear_shipped_cache() -> None:
     """Release the cached shipped customization table to reclaim RAM when idle."""
-    global _LAYERED
+    global _LAYERED, _RODATA_SHIPPED
     with _SHIPPED_LOCK:
+        if _RODATA_SHIPPED is not None:
+            _RODATA_SHIPPED.clear_caches()
+            _RODATA_SHIPPED = None
         if _shipped_cached.cache_info().currsize > 0:
             _shipped_cached().clear_caches()
         if _LAYERED is not None:

@@ -7,8 +7,9 @@ from free text and recent log lines.
 """
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
+import re
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
@@ -22,12 +23,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
     from . import UniHomeConfigEntry
 
-try:  # pragma: no cover - real HA
-    from homeassistant.components.diagnostics import (
-        async_redact_data as _ha_async_redact_data,
-    )
-except ImportError:  # offline stubs
-    _ha_async_redact_data = None
+from homeassistant.components.diagnostics import (
+    async_redact_data as _ha_async_redact_data,
+)
 
 SECRET_KEYS = frozenset({
     "token", "password", "bindkey", "bindkeys", "ble_bindkeys", "beaconkey", "key", "secret",
@@ -37,14 +35,20 @@ SECRET_KEYS = frozenset({
     "stok", "oauth", "oauth_state", "oauth_token", "oauth_code", "key_path", "ssh_key", "passphrase",
     "client_secret", "local_key", "localkey", "authorization", "lan_password", "pincode", "passcode",
     "api_key", "apikey", "ai_api_key", "noise_psk", "encryption_key",
+    "paired_clients", "setup_payload", "noc", "icac", "rcac", "ipk",
+    "signsk", "signpk", "resumption_key", "password_sha1",
+    "setup_uri", "setup_qr_svg", "qr_code", "qr_svg", "manual_code", "manual_code_21",
+    "manual_pairing_code", "qr_pairing_code", "client_uuid_to_bytes",
+    "storage_path", "plist_path", "backup_dir", "persist_dir",
+    "username", "iv", "aes_iv", "iv64", "code_verifier",
 })
 TO_REDACT: frozenset[str] = SECRET_KEYS
 
 _SECRET_RE = re.compile(
-    r"(?i)(token|secret|passw|passphrase|bindkey|beaconkey|cookie|ssecurity|_pem$|private|(?:^|_)certs?\b"
-    r"|psk|encryption[_-]?key|api[_-]?key|local[_-]?key)"
+    r"(?i)(token|secret|passw|passcode|pincode|passphrase|bindkey|beaconkey|cookie|ssecurity|_pem$|private|(?:^|_)certs?\b"
+    r"|psk|encryption[_-]?key|api[_-]?key|local[_-]?key|paired_clients|setup_payload|sign[sp]k|resumption_key|(?:^|_)(?:noc|icac|rcac|ipk)$)"
 )
-_IP_KEYS = frozenset({"ip", "host", "localip", "local_ip", "mqtt_host"})
+_IP_KEYS = frozenset({"ip", "host", "localip", "local_ip", "mqtt_host", "external_ip", "wan_ip", "public_ip"})
 _IP_LIST_KEYS = frozenset({"hosts", "ips"})
 _ENDPOINT_KEYS = frozenset({
     "instance_id", "broker", "endpoint", "base_url", "hub_http", "otbr_url", "z2m_url", "server_url",
@@ -57,14 +61,8 @@ def async_redact_data(
     data: Mapping[Any, Any],
     to_redact: Iterable[Any] = TO_REDACT,
 ) -> dict[Any, Any]:
-    """Redact ``to_redact`` keys via HA's diagnostics helper (or offline fallback)."""
-    if _ha_async_redact_data is not None:
-        return dict(_ha_async_redact_data(data, to_redact))
-    redact_set = {str(k).lower() for k in to_redact}
-    return {
-        k: (REDACTED if str(k).lower() in redact_set else v)
-        for k, v in data.items()
-    }
+    """Redact ``to_redact`` keys via HA's diagnostics helper."""
+    return dict(_ha_async_redact_data(data, to_redact))
 
 
 def _has_nonempty(v: Any) -> bool:
@@ -138,7 +136,7 @@ def redact(obj: Any) -> Any:
                     to_redact_keys.add(out_k)
                 else:
                     out[out_k] = REDACTED
-            elif lk in _IP_KEYS and isinstance(v, str):
+            elif (lk in _IP_KEYS or lk.endswith("_ip")) and isinstance(v, str):
                 out[out_k] = _mask_ip(v)
             elif lk in _ENDPOINT_KEYS and isinstance(v, str):
                 out[out_k] = _MAC_RE.sub(REDACTED, _mask_endpoint(scrub(v)))
@@ -176,9 +174,9 @@ def _customizes(spec: Any, model: str) -> dict[str, Any] | None:
 async def _async_customizes(hass: Any, spec: Any, model: str) -> dict[str, Any] | None:
     if spec is None or not model:
         return None
-    from unihome.core.customizes.store import _shipped
+    from unihome.core.customizes.store import _shipped, _use_rodata
 
-    if _shipped.cache_info().currsize == 0:
+    if not _use_rodata() and _shipped.cache_info().currsize == 0:
         return await _util.run_blocking(hass, _customizes, spec, model)
     return _customizes(spec, model)
 
@@ -294,20 +292,16 @@ async def async_get_config_entry_diagnostics(
         patch_summary = _spec_patch_summary(rt)
         if patch_summary is not None:
             out["spec_patches"] = patch_summary
-        sgcc = getattr(rt, "sgcc", None)
+        sgcc = rt.attached_sgcc if hasattr(rt, "attached_sgcc") else getattr(rt, "sgcc", None)
         if sgcc is not None:
             out["sgcc"] = {
                 "last_sync_at": getattr(sgcc, "last_sync_at", 0.0),
                 "last_error": getattr(sgcc, "last_error", ""),
                 "cooldown_until": getattr(sgcc, "cooldown_until", 0.0),
             }
-        if isinstance(getattr(type(rt), "attached_ai", None), property):
-            ai = rt.attached_ai
-        elif isinstance(getattr(type(rt), "ai", None), property):
-            raw_ai = getattr(rt, "_ai", None)
-            ai = None if type(raw_ai) is object else raw_ai
-        else:
-            ai = getattr(rt, "ai", None)
+        from . import _attached_ai
+
+        ai = _attached_ai(rt)
         if ai is not None:
             # status and audit only: prompts and replies are never kept, the key never shown
             try:
@@ -341,7 +335,104 @@ async def async_get_config_entry_diagnostics(
         routes = batch_fn(dids) if callable(batch_fn) else {}
         out["devices"] = [_device_row(rt, d, _route=routes.get(d)) for d in dids]
         out["recent_logs"] = list(rt.logs.records)[-50:]
+        sc = getattr(rt, "attached_smartcore", None)
+        if sc is not None:
+            try:
+                if _util.accepts_kw(sc.status, "include_qr"):
+                    out["smartcore"] = sc.status(include_qr=False)
+                else:
+                    out["smartcore"] = sc.status()
+            except Exception as e:
+                out["smartcore"] = {"error": type(e).__name__}
+        opts = getattr(entry, "options", None) or {}
+        rw = getattr(rt, "attached_router_wan", None)
+        rw_opt = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
+        out["router_wan"] = {
+            "enabled": bool(rw_opt.get("enabled", False)),
+            "running": rw is not None,
+            "last_update_success": bool(getattr(rw, "last_update_success", False)) if rw is not None else False,
+            "host": getattr(rw, "host", None) or rw_opt.get("host", ""),
+            "data": dict(rw.data) if (rw is not None and isinstance(getattr(rw, "data", None), Mapping)) else None,
+        }
+    out["performance"] = _performance_telemetry(rt)
     return redact(out)
+
+
+def _performance_telemetry(rt: Any) -> dict[str, Any]:
+    """Collect zero-overhead runtime telemetry for native kernel, drivers, CatalogEngine, and BLE engine."""
+    perf: dict[str, Any] = {}
+    try:
+        from .native import native_diagnostics
+
+        perf["native"] = native_diagnostics()
+    except Exception as e:
+        perf["native"] = {"error": type(e).__name__}
+    try:
+        from .driver_registry import dormant_driver_keys, loaded_driver_keys
+
+        loaded = list(loaded_driver_keys())
+        dormant = list(dormant_driver_keys())
+        perf["drivers"] = {
+            "loaded": loaded,
+            "loaded_count": len(loaded),
+            "dormant": dormant,
+            "dormant_count": len(dormant),
+        }
+    except Exception as e:
+        perf["drivers"] = {"error": type(e).__name__}
+    try:
+        from .core.spec_store import get_spec_store
+
+        perf["catalog_engine"] = get_spec_store().stats()
+    except Exception as e:
+        perf["catalog_engine"] = {"error": type(e).__name__}
+
+    ble_stats: dict[str, Any] = {}
+    cloud_mqtt_stats: dict[str, Any] | None = None
+    stack = getattr(rt, "stack", None) if rt is not None else None
+    if stack is not None and hasattr(stack, "transports"):
+        trs = stack.transports() if callable(stack.transports) else stack.transports
+        for item in trs:
+            if isinstance(item, tuple) and len(item) == 2:
+                kind_key, tr = item
+            else:
+                tr = item
+                kind_key = getattr(tr, "kind", None)
+            diag_fn: Any = getattr(tr, "diagnostic_stats", None)
+            if sa.kind_str(kind_key) == "cloud_mqtt" and callable(diag_fn):
+                with suppress(Exception):
+                    raw_stats = diag_fn()
+                    if isinstance(raw_stats, Mapping):
+                        cloud_mqtt_stats = dict(raw_stats)
+            stats_fn = getattr(tr, "rust_engine_stats", None)
+            if (kind_key == "ble" or callable(stats_fn)) and not ble_stats:
+                if callable(stats_fn):
+                    ble_stats = dict(stats_fn())
+                eng = getattr(tr, "_rust_engine", None)
+                if eng is not None and hasattr(eng, "all_nearest_proxies"):
+                    ble_stats["nearest_proxy_count"] = len(eng.all_nearest_proxies(5))
+    perf["ble_mesh_engine"] = ble_stats
+    if cloud_mqtt_stats is not None:
+        perf["cloud_mqtt"] = cloud_mqtt_stats
+    vrf_diag_fn = getattr(rt, "vrf_pilot_diagnostics", None) if rt is not None else None
+    if callable(vrf_diag_fn):
+        with suppress(Exception):
+            vrf_diag = vrf_diag_fn()
+            if vrf_diag is not None:
+                perf["vrf_pilot_poll"] = vrf_diag
+    try:
+        from unihome.ble.sources import has_native_macos_ble
+
+        ble_src = getattr(stack, "ble_source", None) if stack is not None else None
+        src_stats = ble_src.stats() if (ble_src is not None and callable(getattr(ble_src, "stats", None))) else None
+        perf["macos_ble"] = {
+            "available": bool(has_native_macos_ble()),
+            "active_source": type(ble_src).__name__ if ble_src is not None else None,
+            "stats": dict(src_stats) if isinstance(src_stats, Mapping) else None,
+        }
+    except Exception as e:
+        perf["macos_ble"] = {"error": type(e).__name__}
+    return perf
 
 
 async def async_get_device_diagnostics(
@@ -355,8 +446,8 @@ async def async_get_device_diagnostics(
         return {}
     from .const import DOMAIN
 
-    for dom, did in getattr(device, "identifiers", set()):
-        if dom == DOMAIN and (info := rt.hub.device(did)) is not None:
+    for dom, did in _util.iter_pairs(getattr(device, "identifiers", set())):
+        if dom == DOMAIN and did and (info := rt.hub.device(did)) is not None:
             customizes_data = await _async_customizes(
                 hass, rt.hub.spec_for(did), info.model
             )

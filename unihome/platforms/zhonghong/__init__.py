@@ -135,8 +135,10 @@ class ZhongHongPlatform(SimpleLanPlatformMixin, Platform):
         from .client import ZhongHongConfig
         from .transport import ZhongHongTransport
 
-        port = int(opts.get("port") or default_port)
-        gw = int(opts.get("gateway_addr", default_gw))
+        raw_port = opts.get("port")
+        port = default_port if raw_port in (None, "") else int(raw_port)
+        raw_gw = opts.get("gateway_addr")
+        gw = default_gw if raw_gw in (None, "") else int(raw_gw)
         if not 1 <= port <= 65535 or not 0 <= gw <= 255:
             raise ValueError("zhonghong port or gateway address out of range")
         cfg = ZhongHongConfig(
@@ -217,10 +219,9 @@ def _import_sub(sub: str) -> Any:
 
 def __getattr__(name: str) -> Any:
     if name == "protocol":
-        import unihome.platforms.zhonghong.protocol as mod
+        from .protocol import DEFAULT_PORT as _  # noqa: F401
 
-        globals()["protocol"] = mod
-        return mod
+        return globals()["protocol"]
     return resolve_lazy_export(
         __name__, globals(), name, _EXPORTS, lambda: ZhongHongPlatform, _import_sub
     )

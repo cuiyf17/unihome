@@ -2,6 +2,7 @@ import asyncio
 import os
 import statistics
 import time
+from typing import Any
 
 import pytest
 
@@ -192,7 +193,7 @@ async def test_no_link_uses_mqtt_then_upgrades_without_flap(world):
 async def test_link_drop_fails_over_to_mqtt_and_back(world):
     broker, hub, rig, make, serve_unix, _ = world
     srv = await serve_unix()
-    t = await make()
+    t = await make(link_kw={"failover_grace_s": 0.1})
     assert t.channel == "link-unix"
     await srv.stop()
     assert await until(lambda: t.channel == "mqtt")
@@ -204,7 +205,7 @@ async def test_link_drop_fails_over_to_mqtt_and_back(world):
     assert await until(lambda: any(p.key == PropKey("5001", 2, 1) for p in rig.props))
     res = await t.set_props([PropValue(PropKey("5001", 2, 1), False)])
     assert res[0].code == 0 and hub.commands[-1]["did"] == "5001"
-    await asyncio.sleep(0.6)                                   # past the grace window
+    await asyncio.sleep(0.15)                                  # past the grace window
     assert not [a for a in rig.avail if a[1] is False]
     srv2 = await serve_unix()
     assert await until(lambda: t.channel == "link-unix")
@@ -387,3 +388,213 @@ async def test_graceful_bye_failover_does_not_increment_errors(world):
         await sess.w.drain()
     assert await until(lambda: t.channel == "mqtt")
     assert t.health.errors == err_before
+
+
+async def test_link_siid0_eid_updates_has_pushed_key(world):
+    _, _, rig, make, serve_unix, _ = world
+    srv = await serve_unix()
+    t = await make()
+    srv.add("blt.3.temp1", "miaomiaoce.sensor_ht.t2", name="Temp", protocol="ble", writable=False)
+    srv.inject_devices()
+    assert await until(lambda: t.can_reach("blt.3.temp1"))
+    # EID 0x1004 = temperature 22.8 C (little-endian int16 228 -> e400) -> decoded (2, 1)
+    srv.inject_props("blt.3.temp1", {(0, 0x1004): "e400"})
+    assert await until(lambda: any(p.key == PropKey("blt.3.temp1", 2, 1) and p.value == 22.8 for p in rig.props))
+    assert t.has_pushed_key("blt.3.temp1", 2, 1) is True
+
+
+async def test_start_idempotent_when_link_disabled(world):
+    _, _, _, make, _, _ = world
+    t = await make(link_kw={"enabled": False})
+    unsub_first = t._unsub
+    fb_first = t._fb_task
+    assert unsub_first is not None
+    assert await until(lambda: t.channel == "mqtt")
+    await t.start()
+    assert t._unsub is unsub_first
+    assert t._fb_task is fb_first
+
+
+async def test_link_skips_stateless_siid0_snapshot_replay_but_processes_live_pushes(world):
+    _, _, rig, make, serve_unix, _ = world
+    srv = await serve_unix()
+    srv.add("blt.3.btn1", "lumi.remote.b186acn01", name="Button", protocol="ble", writable=False)
+    # Seed a stateless siid=0 MiBeacon event (0x4A0C button press) in the SUB snapshot
+    srv.devices["blt.3.btn1"].props[(0, 0x4A0C)] = "01"
+    t = await make()
+    assert t.channel == "link-unix"
+    assert ("blt.3.btn1", 0, 0x4A0C) not in t._cache
+    assert not [e for e in rig.events if e.did == "blt.3.btn1"]
+
+    # Live siid=0 push frame still emits the button event normally
+    srv.inject_props("blt.3.btn1", {(0, 0x4A0C): "01"})
+    assert await until(lambda: any(e.did == "blt.3.btn1" for e in rig.events))
+    assert ("blt.3.btn1", 0, 0x4A0C) not in t._cache
+
+    # Reconnect must not replay the live event either
+    before_events = len(rig.events)
+    t._activate_link()
+    assert len(rig.events) == before_events
+
+
+async def test_link_push_capabilities_for_ble_vs_mesh_and_reconnect_reset(world):
+    _, _, rig, make, serve_unix, _ = world
+    srv = await serve_unix()
+    t = await make()
+
+    # 1. Offline blt.* with no props/events -> push-only, reachable while bridge online, not verified
+    srv.add("blt.3.sleep_off", "miaomiaoce.sensor_ht.t2", name="SleepOff", protocol="ble", writable=False).online = False
+    srv.add("blt.3.sleep_on", "miaomiaoce.sensor_ht.t2", name="SleepOn", protocol="ble", writable=False).online = True
+    srv.inject_devices()
+    assert await until(lambda: t.can_reach("blt.3.sleep_off") and t.can_reach("blt.3.sleep_on"))
+
+    assert t.can_reach("blt.3.sleep_off") is True
+    assert t.is_push_only_read("blt.3.sleep_off") is True
+    assert t.has_push("blt.3.sleep_off") is False
+    assert t.has_verified_push("blt.3.sleep_off") is False
+
+    # 2. Online blt.* with no props/events yet -> has_push=True, has_verified_push=False
+    assert t.is_push_only_read("blt.3.sleep_on") is True
+    assert t.has_push("blt.3.sleep_on") is True
+    assert t.has_verified_push("blt.3.sleep_on") is False
+
+    # 3. Prop arrives on online blt.* -> has_verified_push=True; C.AVAIL False drops verified while can_reach stays True
+    srv.inject_props("blt.3.sleep_on", {(90, 1): 23.4})
+    assert await until(lambda: t.has_verified_push("blt.3.sleep_on"))
+    srv.inject_avail("blt.3.sleep_on", False)
+    assert await until(lambda: t._devs["blt.3.sleep_on"].online is False)
+    assert t.can_reach("blt.3.sleep_on") is True
+    assert t.has_verified_push("blt.3.sleep_on") is False
+
+    # 4. Event-only push also verifies an online blt.* device
+    srv.add("blt.3.btn_ev", "lumi.remote.b186acn01", name="BtnEv", protocol="ble", writable=False).online = True
+    srv.inject_devices()
+    assert await until(lambda: "blt.3.btn_ev" in t._devs)
+    assert t.has_verified_push("blt.3.btn_ev") is False
+    srv.inject_event("blt.3.btn_ev", 6, 1, [{"action": "single"}])
+    assert await until(lambda: t.has_verified_push("blt.3.btn_ev"))
+
+    # 5. Mains mesh device -> is_push_only_read=False, has_push=True, has_verified_push=True
+    assert t.is_push_only_read("5001") is False
+    assert t.has_push("5001") is True
+    assert t.has_verified_push("5001") is True
+
+    # 6. set_excluded prunes _pushed_keys and _pushed_event_dids
+    srv.inject_avail("blt.3.sleep_on", True)
+    assert await until(lambda: t.has_verified_push("blt.3.sleep_on"))
+    t.set_excluded(["blt.3.sleep_on", "blt.3.btn_ev"])
+    assert "blt.3.sleep_on" not in t._pushed_keys
+    assert "blt.3.btn_ev" not in t._pushed_event_dids
+    t.set_excluded([])
+
+    # 7. Fresh C.SUB snapshot clears stale pushed event/key state
+    srv.inject_event("blt.3.btn_ev", 6, 1, [{"action": "double"}])
+    assert await until(lambda: "blt.3.btn_ev" in t._pushed_event_dids)
+    t._apply_snapshot({
+        "bridge_online": True,
+        "devices": [
+            [1, "5001", "xiaomi.switch.t1", "lamp", "mesh", True],
+            [2, "blt.3.btn_ev", "lumi.remote.b186acn01", "BtnEv", "ble", True],
+        ],
+        "props": [],
+    })
+    assert "blt.3.btn_ev" not in t._pushed_event_dids
+    assert t.has_verified_push("blt.3.btn_ev") is False
+    del rig
+
+
+async def test_xiaomihub_unconfirmed_snapshot_does_not_override_cloud_offline():
+    import time
+    from unihome.core.hub import Hub
+    from unihome.router.router import TransportRouter
+    from unihome.transports.xiaomihub.link import codec as C
+
+    bus = EventBus()
+    router = TransportRouter([], bus)
+    hub = Hub(bus, router)
+    hub.start()
+    t = LinkedXiaomiHubTransport(bus)
+    t._active = "link"
+    t._apply_snapshot({
+        "bridge_online": True,
+        "devices": [
+            [1, "1089505014", "giot.plug.v6shsm", "Plug", "mesh", True],
+        ],
+        "props": [],
+    })
+    assert t.is_device_confirmed_online("1089505014") is False
+    t._emit_devices()
+    bus.publish(busmod.AVAILABILITY, busmod.AvailEvent("1089505014", True, TransportKind.XIAOMIHUB, origin=t))
+
+    # Cloud reports offline -> unconfirmed xiaomihub snapshot True must NOT override it
+    cloud_origin = object()
+    bus.publish(busmod.AVAILABILITY, busmod.AvailEvent("1089505014", False, TransportKind.CLOUD_HTTP, origin=cloud_origin))
+    assert hub.device("1089505014").online is False
+
+    # Live prop push from xiaomihub confirms online and flips Hub back to True
+    t._dispatch_push(C.PROPS, [[1, 2, 1, False]], time.monotonic())
+    assert t.is_device_confirmed_online("1089505014") is True
+    assert hub.device("1089505014").online is True
+
+    # Live C.AVAIL False drops confirmation and Hub marks offline again
+    t._dispatch_push(C.AVAIL, [[1, False]], time.monotonic())
+    assert t.is_device_confirmed_online("1089505014") is False
+    assert hub.device("1089505014").online is False
+
+    # Live C.AVAIL True re-confirms online
+    t._dispatch_push(C.AVAIL, [[1, True]], time.monotonic())
+    assert t.is_device_confirmed_online("1089505014") is True
+    assert hub.device("1089505014").online is True
+    hub.stop()
+
+
+async def test_cloud_http_syncs_avail_from_offline_codes_and_recovery():
+    from unihome.core.types import DeviceInfo, PropKey, PropValue
+    from unihome.transports.base import DEVICE_OFFLINE_CODES
+    from unihome.transports.cloud.http_transport import CloudHttpTransport
+
+    bus = EventBus()
+    events: list[Any] = []
+    bus.subscribe(busmod.AVAILABILITY, events.append)
+    off_code = next(iter(DEVICE_OFFLINE_CODES))
+
+    class _Api:
+        max_batch = 10
+
+        def __init__(self) -> None:
+            self.code = off_code
+
+        async def open(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def device_list(self):
+            return [DeviceInfo(did="1089505014", model="giot.plug.v6shsm", online=True)]
+
+        async def prop_get(self, keys, source):
+            return [PropValue(k, None if self.code else True, self.code, source=source) for k in keys]
+
+        async def prop_set(self, values, source):
+            return [PropValue(v.key, v.value, self.code, source=source) for v in values]
+
+    api = _Api()
+    tr = CloudHttpTransport(bus, api, list_on_start=False, initial_devices=await api.device_list(), refresh_interval_s=0)
+    await tr.get_props([PropKey("1089505014", 2, 1)])
+    assert tr.devices["1089505014"].online is False
+    assert events[-1] == ("1089505014", False, TransportKind.CLOUD_HTTP)
+
+    # Cached cloud get_props returning code=0 must NOT flip an offline device back online.
+    api.code = 0
+    await tr.get_props([PropKey("1089505014", 2, 1)])
+    assert tr.devices["1089505014"].online is False
+    assert len(events) == 1
+
+    # Active write ACK (set_props code=0) DOES prove reachability and restores online.
+    await tr.set_props([PropValue(PropKey("1089505014", 2, 1), True)])
+    assert tr.devices["1089505014"].online is True
+    assert events[-1] == ("1089505014", True, TransportKind.CLOUD_HTTP)
+    await tr.stop()
+
+

@@ -17,8 +17,10 @@ Lookup accepts the product id (``1371``, ``"1371"``) or the MIoT model
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from dataclasses import replace
+from functools import lru_cache
 from typing import Any
 
 from unihome.core.codes import LOCK_ACTIONS
@@ -57,6 +59,7 @@ ATTR_KEYS: dict[str, str] = {
     "pm25": "pm25",
     "pm10": "pm10",
     "voltage": "voltage",
+    "battery_low": "battery_low",
     "occupancy_close_range": "occupancy_close_range",
     "door_left_open": "door_left_open",
     "tamper": "tamper",
@@ -65,13 +68,22 @@ ATTR_KEYS: dict[str, str] = {
     "lock_action": "lock_action",
     "lock_method": "lock_method",
     "lock_key_id": "lock_key_id",
+    "lock_position": "lock_position",
+    "lock_error": "lock_error",
+    "no_one_duration": "no_one_minutes",
+    "has_someone_duration": "has_someone_minutes",
+    "battery_level": "battery",
+    "co_two": "co2",
+    "no_motion_duration": "no_motion_seconds",
+    "no-one-duration": "no_one_minutes",
+    "has-someone-duration": "has_someone_minutes",
 }
 # upstream convention is "on = unlocked"; the virtual spec says "locked"
 INVERTED = {"lock"}
-BINARY_KEYS = {"moisture_leak", "smoke", "gas", "bright", "door_open", "locked", "motion",
+BINARY_KEYS = {"battery_low", "moisture_leak", "smoke", "gas", "bright", "door_open", "locked", "motion",
                "switch", "sleep", "armed", "occupancy_close_range", "door_left_open",
                "tamper", "door_stuck", "knock"}
-BINARY_CLASS = {"moisture_leak": "moisture", "smoke": "smoke", "gas": "gas", "bright": "light",
+BINARY_CLASS = {"battery_low": "battery", "moisture_leak": "moisture", "smoke": "smoke", "gas": "gas", "bright": "light",
                 "door_open": "door", "locked": "lock", "motion": "motion", "switch": "power",
                 "sleep": None, "occupancy_close_range": "occupancy", "door_left_open": "problem",
                 "tamper": "tamper", "door_stuck": "problem", "knock": "vibration"}
@@ -79,7 +91,7 @@ SENSOR_ATTR = {"soil_moisture": "moisture", "consumable": "supply", "no_motion_s
 
 
 def lookup(model: str | int | None, *kinds: str) -> _cat.Profile | None:
-    hit = _cat.load().lookup(model)
+    hit = _cat.lookup(model)
     if hit is None:
         return None
     prof, info = hit
@@ -95,7 +107,7 @@ def ble_profile(model: str | int | None) -> _cat.Profile | None:
 def mesh_profile(model: str | int | None, *, default: bool = True) -> _cat.Profile | None:
     prof = lookup(model, "mesh", "mesh_group")
     if prof is None and default:
-        prof = _cat.load().default("mesh")
+        prof = _cat.default("mesh")
     return prof
 
 
@@ -104,13 +116,13 @@ def is_mesh_group(model: str | int | None) -> bool:
 
 
 def ble_models() -> Iterator[_cat.ModelInfo]:
-    return _cat.load().models("ble")
+    return _cat.models("ble")
 
 
 def mesh_models(*, groups: bool = True) -> Iterator[_cat.ModelInfo]:
-    yield from _cat.load().models("mesh")
+    yield from _cat.models("mesh")
     if groups:
-        yield from _cat.load().models("mesh_group")
+        yield from _cat.models("mesh_group")
 
 
 # ------------------------------------------------------------------ decoding
@@ -160,9 +172,35 @@ def _ble_eid_table() -> dict[str | int, dict[int, tuple[_cat.Conv, ...]]]:
     return table
 
 
+@lru_cache(maxsize=256, typed=True)
+def _rodata_ble_convs_map(model_key: str | int) -> dict[int, tuple[_cat.Conv, ...]] | None:
+    prof = ble_profile(model_key)
+    if prof is None:
+        return None
+    idx: dict[int, list[_cat.Conv]] = {}
+    for c in prof.spec:
+        if isinstance(c.mi, int) and not isinstance(c.mi, bool):
+            idx.setdefault(c.mi, []).append(c)
+    return {eid_k: tuple(v) for eid_k, v in idx.items()}
+
+
+def is_ble_catalog_ready() -> bool:
+    """Return True when BLE catalog lookups will not trigger synchronous gzip decompression."""
+    return _BLE_EID_TABLE is not None or _cat.is_loaded()
+
+
 def _ble_convs_map(model: str | int | None) -> dict[int, tuple[_cat.Conv, ...]] | None:
     if model is None or model == "":
         return None
+    if _BLE_EID_TABLE is None and _cat._use_rodata():
+        return _rodata_ble_convs_map(model)
+    if _BLE_EID_TABLE is None and not _cat.is_loaded():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            return None
     table = _ble_eid_table()
     hit = table.get(model)
     if hit is None and isinstance(model, str):
@@ -234,6 +272,14 @@ def decode_convs(convs: tuple[_cat.Conv, ...], data: bytes) -> list[Reading]:
                     and "motion" not in seen:
                 seen.add("motion")
                 out.append(Reading("motion", False, "prop"))
+            elif key == "no_one_minutes" and isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and value > 0 and "motion" not in seen:
+                seen.add("motion")
+                out.append(Reading("motion", False, "prop"))
+            elif key == "has_someone_minutes" and isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and value > 0 and "motion" not in seen:
+                seen.add("motion")
+                out.append(Reading("motion", True, "prop"))
     return out
 
 
@@ -560,6 +606,29 @@ def default_ble_lock_entities() -> list[EntityDesc]:
             props={"value": _ref("lock_key_id")},
         ),
         EntityDesc(
+            Platform.SENSOR,
+            "lock_position",
+            "Lock position",
+            PROPS["lock_position"][0],
+            props={"value": _ref("lock_position")},
+        ),
+        EntityDesc(
+            Platform.SENSOR,
+            "lock_error",
+            "Lock error",
+            PROPS["lock_error"][0],
+            props={"value": _ref("lock_error")},
+        ),
+        EntityDesc(
+            Platform.BINARY_SENSOR,
+            "battery_low",
+            "Low battery",
+            PROPS["battery_low"][0],
+            props={"value": _ref("battery_low")},
+            device_class="battery",
+            options={"invert": False},
+        ),
+        EntityDesc(
             Platform.EVENT,
             "action",
             "Action",
@@ -584,7 +653,7 @@ def entities_for(model: str | int | None, protocol: str = "") -> list[EntityDesc
         return ble_entities(model)
     if protocol == "mesh":
         return mesh_entities(model)
-    hit = _cat.load().lookup(model)
+    hit = _cat.lookup(model)
     if hit is None:
         return []
     kind = hit[1].kind

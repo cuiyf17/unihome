@@ -135,8 +135,12 @@ async def test_anthropic_ollama_and_image_protocols(session, caplog) -> None:  #
     assert "safe-val" not in caplog.text
 
 
-async def test_memory_context_and_assist_conversation(harness, session, fake_ai) -> None:  # noqa: F811
+async def test_memory_context_and_assist_conversation(
+    harness, session, fake_ai, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: F811
+    import homeassistant.helpers as ha_helpers
     from homeassistant.components.conversation import ConversationInput
+    from homeassistant.core import Context
     from homeassistant.helpers import area_registry as ar, device_registry as dr
 
     entry, rt = await setup_home(
@@ -151,34 +155,44 @@ async def test_memory_context_and_assist_conversation(harness, session, fake_ai)
     room.floor_id = "f1"
     sat = devs.async_get_or_create(config_entry_id=entry.entry_id, identifiers={(DOMAIN, "sat1")}, name="Sat")
     sat.area_id = room.id
-    # Provide floor_registry in stubs dynamically then restore.
+    # Provide floor_registry on both sys.modules and parent package attribute.
     floor_mod = types.ModuleType("homeassistant.helpers.floor_registry")
     floor_mod.async_get = lambda _h: types.SimpleNamespace(
         async_get_floor=lambda fid: types.SimpleNamespace(name="二楼") if fid == "f1" else None
     )
-    sys.modules["homeassistant.helpers.floor_registry"] = floor_mod
-    try:
-        agent = next(e for e in harness.hass.config_entries.entities[entry.entry_id]
-                     if type(e).__name__ == "UniHomeConversationAgent")
-        fake_ai.reply({"actions": [], "reply": "你好💡"})
-        r1 = await agent.async_process(ConversationInput(
-            text="你好", language="zh-Hans", conversation_id="conv-1", device_id=sat.id
-        ))
-        assert r1.response.speech["plain"]["speech"] == "你好"
-        sys_msg = fake_ai.requests[0]["messages"][0]["content"]
-        assert "CONTEXT:" in sys_msg and "Area: 客厅" in sys_msg and "Floor: 二楼" in sys_msg
-        # DEVICES must stay intact as the tail of system prompt.
-        assert json.loads(sys_msg.split("DEVICES: ", 1)[1])[0]["name"] == "Desk Lamp"
+    monkeypatch.setitem(sys.modules, "homeassistant.helpers.floor_registry", floor_mod)
+    monkeypatch.setattr(ha_helpers, "floor_registry", floor_mod, raising=False)
+    agent = next(e for e in harness.hass.config_entries.entities[entry.entry_id]
+                 if type(e).__name__ == "UniHomeConversationAgent")
+    fake_ai.reply({"actions": [], "reply": "你好💡"})
+    r1 = await agent.async_process(ConversationInput(
+        text="你好",
+        context=Context(),
+        conversation_id="conv-1",
+        device_id=sat.id,
+        satellite_id=None,
+        language="zh-Hans",
+        agent_id="conversation.unihome_ai",
+    ))
+    assert r1.response.speech["plain"]["speech"] == "你好"
+    sys_msg = fake_ai.requests[0]["messages"][0]["content"]
+    assert "CONTEXT:" in sys_msg and "Area: 客厅" in sys_msg and "Floor: 二楼" in sys_msg
+    # DEVICES must stay intact as the tail of system prompt.
+    assert json.loads(sys_msg.split("DEVICES: ", 1)[1])[0]["name"] == "Desk Lamp"
 
-        fake_ai.reply({"actions": [], "reply": "明白"})
-        await agent.async_process(ConversationInput(
-            text="那现在呢", language="zh-Hans", conversation_id="conv-1", device_id=sat.id
-        ))
-        msgs = fake_ai.requests[1]["messages"]
-        assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
-        assert msgs[1]["content"] == "你好" and msgs[2]["content"] == "你好"
-    finally:
-        sys.modules.pop("homeassistant.helpers.floor_registry", None)
+    fake_ai.reply({"actions": [], "reply": "明白"})
+    await agent.async_process(ConversationInput(
+        text="那现在呢",
+        context=Context(),
+        conversation_id="conv-1",
+        device_id=sat.id,
+        satellite_id=None,
+        language="zh-Hans",
+        agent_id="conversation.unihome_ai",
+    ))
+    msgs = fake_ai.requests[1]["messages"]
+    assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+    assert msgs[1]["content"] == "你好" and msgs[2]["content"] == "你好"
 
     # Dry run and steward stay stateless; TTL expires history cleanly.
     clk = Clock()

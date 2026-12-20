@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import math
 from typing import Any
 
 from unihome.core.types import ActionCall, DeviceInfo, Event, PropKey, PropValue, TransportKind
@@ -12,7 +13,6 @@ from unihome.platforms._lan_common import (
     make_lazy_spec_getattr,
     norm_mac_colon,
     norm_mac_compact,
-    opt_int,
     parse_prefixed_did,
     spec_prop,
 )
@@ -165,16 +165,28 @@ def make_device_info(
     )
 
 
-_as_int = opt_int
+def _as_int(raw: Any, default: int | None = None) -> int | None:
+    if isinstance(raw, bool):
+        return int(raw)
+    if raw is None or raw == "":
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return round(val)
 
 
 def _as_float(value: Any) -> float | None:
     if value is None or value == "" or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        val = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return val if math.isfinite(val) else None
 
 
 _as_bool = coerce_bool
@@ -290,7 +302,7 @@ def encode_commands(
             continue
 
         if prop == PROP_MODE:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"property {prop[0]}.{prop[1]} needs a numeric mode")
             m = int(value)
             if m != value or m not in _MODE_MAP:
@@ -299,7 +311,7 @@ def encode_commands(
             continue
 
         if prop == PROP_FAN:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"property {prop[0]}.{prop[1]} needs a numeric fan level")
             f = int(value)
             if f != value or f not in _FAN_MAP:
@@ -308,7 +320,7 @@ def encode_commands(
             continue
 
         if prop == PROP_TARGET_TEMP:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError("target temperature must be numeric")
             temp_c = max(TEMP_MIN, min(TEMP_MAX, float(value)))
             if "SetDeciTem" in active_set:

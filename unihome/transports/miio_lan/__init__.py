@@ -1,9 +1,7 @@
 """miio LAN transport (UDP 54321)."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from unihome.net.engine import make_lazy_getattr
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .discovery import Found, discover
@@ -23,7 +21,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "discover": (".discovery", "discover"),
 }
 
-__getattr__ = make_lazy_getattr(__name__, globals(), _LAZY_EXPORTS)
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    if mod_name == ".transport":
+        from . import transport as mod
+    elif mod_name == ".polling":
+        from . import polling as mod
+    elif mod_name == ".protocol":
+        from . import protocol as mod
+    else:
+        from . import discovery as mod
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
 
 
 def __dir__() -> list[str]:

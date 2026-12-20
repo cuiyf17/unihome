@@ -107,19 +107,28 @@ class DiscoveryEntry:
 
 
 def _extract_pdid(dev: dict[str, Any], model: str) -> int:
-    m = _PDID_RE.search(model)
-    if m:
-        return int(m.group(1))
-    hw = str(dev.get("hw_version") or "")
-    m = _PDID_RE.search(hw)
-    if m:
-        return int(m.group(1))
+    for raw in (model, str(dev.get("hw_version") or "")):
+        m = _PDID_RE.search(raw)
+        if m:
+            s = m.group(1)
+            if len(s) <= 18:
+                try:
+                    return int(s)
+                except (ValueError, OverflowError):
+                    pass
     for k in ("pdid", "model_id"):
         val = dev.get(k)
         if is_strict_int(val) and val > 0:
             return val
-        if isinstance(val, str) and val.strip().isdigit():
-            return int(val.strip())
+        if isinstance(val, str):
+            s = val.strip()
+            if s.isascii() and s.isdigit() and len(s) <= 18:
+                try:
+                    v = int(s)
+                except (ValueError, OverflowError):
+                    continue
+                if v > 0:
+                    return v
     return 0
 
 

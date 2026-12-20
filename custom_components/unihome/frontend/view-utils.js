@@ -103,12 +103,12 @@ export function haFormatState(panel, eid, raw) {
 export async function busyCall(panel, key, fn) {
   if (panel._busy?.has(key)) return undefined;
   panel._busy?.add(key);
-  panel._render?.();
+  if (!panel?._dc && panel?.isConnected !== false) panel._render?.();
   try {
     return await fn();
   } finally {
     panel._busy?.delete(key);
-    panel._render?.();
+    if (!panel?._dc && panel?.isConnected !== false) panel._render?.();
   }
 }
 
@@ -275,8 +275,37 @@ export const sliderStyle = (pct) => {
   return `--p:${(p / 100).toFixed(4)};--pct:${p.toFixed(1)}%`;
 };
 
+export function safeNum(v, fallback = 0) {
+  if (v === "" || v === null || v === undefined || typeof v === "boolean") return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+const _CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function safeHrefUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || _CTRL_CHAR_RE.test(s)) return "";
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
+export function safeImgSrc(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || _CTRL_CHAR_RE.test(s)) return "";
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|svg\+xml)(?:;charset=[a-z0-9_-]+)?;base64,[a-z0-9+/=\s]+$/i.test(s)) return s;
+  if (/^data:image\/svg\+xml(?:;charset=[a-z0-9_-]+)?,[^<>#]*$/i.test(s)) return s;
+  return "";
+}
+
 export function rangeSlider({ min, max, step, value, pct, unit = "", mode, cls = "uh-slider", dis = "", attrs = "", escFn = esc }) {
-  return `<input class="${cls}" type="range" min="${min}" max="${max}"${step != null ? ` step="${step}"` : ""} value="${escFn(value)}" style="${sliderStyle(pct)}"${dis ? ` ${dis}` : ""} data-preview="1" data-unit="${escFn(unit)}" data-ch="dev_ctl" data-mode="${escFn(mode)}"${attrs ? ` ${attrs}` : ""}>`;
+  const sMin = safeNum(min, 0);
+  const sMax = safeNum(max, sMin + 100);
+  const sStep = step != null && step !== "" ? (step === "any" ? "any" : safeNum(step, 1)) : null;
+  const sVal = safeNum(value, sMin);
+  const sCls = String(cls || "uh-slider").replace(/[^a-zA-Z0-9 _-]/g, "").trim() || "uh-slider";
+  return `<input class="${escFn(sCls)}" type="range" min="${sMin}" max="${sMax}"${sStep != null ? ` step="${sStep}"` : ""} value="${sVal}" style="${sliderStyle(pct)}"${dis ? ` ${dis}` : ""} data-preview="1" data-unit="${escFn(unit)}" data-ch="dev_ctl" data-mode="${escFn(mode)}"${attrs ? ` ${attrs}` : ""}>`;
 }
 
 export async function copyText(text, panel, toastMsg) {
@@ -290,13 +319,21 @@ export async function copyText(text, panel, toastMsg) {
   } catch {
     ok = false;
   }
-  if (!ok && typeof document !== "undefined" && document.body?.appendChild) {
+  const openDlg =
+    panel?._dlg?.open ? panel._dlg
+    : panel?.shadowRoot?.querySelector?.("dialog[open]")
+    || (typeof document !== "undefined" ? document.querySelector?.("dialog[open]") : null);
+  const host = (openDlg && typeof openDlg.appendChild === "function" ? openDlg : null)
+    || (typeof document !== "undefined" ? document.body : null);
+  if (!ok && host && typeof document !== "undefined" && typeof document.createElement === "function") {
     const ta = document.createElement("textarea");
     ta.value = s;
     ta.setAttribute("readonly", "");
-    ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
-    document.body.appendChild(ta);
+    ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none";
+    host.appendChild(ta);
+    ta.focus?.({ preventScroll: true });
     ta.select?.();
+    ta.setSelectionRange?.(0, s.length);
     try {
       ok = !!document.execCommand?.("copy");
     } catch {
@@ -304,7 +341,16 @@ export async function copyText(text, panel, toastMsg) {
     }
     ta.remove?.();
   }
+  if (!ok && s && typeof window !== "undefined" && typeof window.prompt === "function") {
+    const isZh = isZhLang(panel?._effLang?.() ?? panel?.lang ?? panel?._hass?.language);
+    window.prompt(
+      isZh ? "当前浏览器限制自动复制，请手动复制以下内容：" : "Browser blocked automatic copy; copy manually:",
+      s,
+    );
+    return false;
+  }
   if (ok) panel?._toast?.(toastMsg ?? panel?.t?.copied ?? "");
+  return ok;
 }
 
 export function openMoreInfo(panel, eid) {
@@ -322,6 +368,166 @@ export function loadingMarkup(icon, label, escFn = esc) {
   return `<div class="empty">${icon("refresh", 40, "spin")}<p>${escFn(label)}</p></div>`;
 }
 
+export function useCss(panel, attr, css) {
+  const sr = panel?.shadowRoot;
+  ensureStyle(sr, attr, css);
+  return sr ? "" : `<style>${css}</style>`;
+}
+
+export function safeSvgImg(rawSvg, alt = "", escFn = esc, cls = "sc-qr-img") {
+  let s = typeof rawSvg === "string" ? rawSvg.trim() : "";
+  if (s.startsWith("<?xml")) {
+    const end = s.indexOf("?>");
+    if (end < 0) return "";
+    s = s.slice(end + 2).trimStart();
+  }
+  if (!s.startsWith("<svg")) return "";
+  return `<img src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(s)}" alt="${escFn(alt)}"${cls ? ` class="${escFn(cls)}"` : ""}>`;
+}
+export { safeSvgImg as _safeSvgImg };
+
+export function fmtRelTime(tsMs, isZh, justNowZh = "刚刚") {
+  if (!tsMs || !Number.isFinite(tsMs)) return "";
+  const sec = Math.max(0, Math.round((Date.now() - tsMs) / 1000));
+  if (sec < 60) return isZh ? justNowZh : "Just now";
+  const mins = Math.round(sec / 60);
+  if (mins < 60) return isZh ? `${mins} 分钟前` : `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return isZh ? `${hrs} 小时前` : `${hrs}h ago`;
+  const days = Math.round(hrs / 24);
+  return isZh ? `${days} 天前` : `${days}d ago`;
+}
+
+export function applyRouterBleRows(panel, r, draft = null) {
+  const s = panel?._s;
+  if (!r || !Array.isArray(r.router_ble_proxies) || !s) return;
+  const rows = r.router_ble_proxies;
+  s.routerBleProxies = rows;
+  (s.status ||= {}).router_ble_proxies = rows;
+  if (s.eco?.mesh_pool) s.eco.mesh_pool.router_ble_proxies = rows;
+  if (draft) draft.router_ble_proxies = rows;
+}
+
+export async function handleRouterBleAction({ fn, ds = {}, panel, WS, draft, mod = "root", busyKey = "router_ble", onRestoreToast = null }) {
+  const s = panel._s;
+  const isZh = !!panel._zh;
+  const d = draft || lazyDraft(panel, mod);
+  const clearDraft = () => {
+    for (const k of ["rb_edit_pid", "rb_host", "rb_port", "rb_user", "rb_pass", "rb_has_pass", "rb_key_path", "rb_name", "rb_room", "rb_enabled", "rb_control", "rb_show_pwd", "rb_probe_res"]) {
+      delete d[k];
+    }
+    if (mod === "root") s.rbProbe = null;
+  };
+  if (fn === "rb_pwd_vis") {
+    d.rb_show_pwd = !d.rb_show_pwd;
+    panel._render?.(1);
+    return;
+  }
+  if (fn === "rb_cancel_edit") {
+    clearDraft();
+    panel._render?.(1);
+    return;
+  }
+  if (fn === "rb_edit") {
+    const list = Array.isArray(d.router_ble_proxies)
+      ? d.router_ble_proxies
+      : (Array.isArray(s.routerBleProxies) ? s.routerBleProxies : (Array.isArray(s.status?.router_ble_proxies) ? s.status.router_ble_proxies : []));
+    const row = list.find((x) => String(x.proxy_id || x.host || "") === String(ds.pid || "")) || {};
+    d.rb_edit_pid = String(ds.pid || row.proxy_id || "");
+    d.rb_host = String(row.host || ds.host || "");
+    d.rb_port = row.port ?? ds.port ?? 22;
+    d.rb_user = String(row.user || ds.user || "root");
+    d.rb_pass = "";
+    d.rb_has_pass = !!row.has_password;
+    d.rb_key_path = String(row.key_path || "");
+    d.rb_name = String(row.name || "");
+    d.rb_room = String(row.room || "");
+    d.rb_enabled = row.enabled !== false;
+    d.rb_control = row.control_enabled !== false;
+    d.rb_show_pwd = false;
+    if (mod === "root") s.rbProbe = null;
+    else d.rb_probe_res = null;
+    panel._render?.(1);
+    return;
+  }
+  const esphomeCmd = (WS && WS.ESPHOME_ACTION) || "unihome/esphome_action";
+  const work = async () => {
+    if (fn === "rb_probe" || fn === "rb_test") {
+      const host = fn === "rb_test" ? String(ds.host || "") : String(d.rb_host || "").trim();
+      if (!host) return;
+      const port = parseInt(fn === "rb_test" ? (ds.port || 22) : (d.rb_port ?? 22), 10) || 22;
+      const payload = {
+        action: "probe_router_ble",
+        host,
+        port,
+        user: fn === "rb_test" ? String(ds.user || "root") : (String(d.rb_user || "root").trim() || "root"),
+      };
+      if (fn === "rb_test" && ds.pid) payload.proxy_id = ds.pid;
+      if (fn === "rb_probe") {
+        if (d.rb_edit_pid) payload.proxy_id = String(d.rb_edit_pid);
+        if (d.rb_pass) payload.password = String(d.rb_pass);
+        if (String(d.rb_key_path || "").trim()) payload.key_path = String(d.rb_key_path).trim();
+      }
+      const res = await panel._ws(esphomeCmd, payload);
+      if (mod === "root") s.rbProbe = res;
+      else d.rb_probe_res = res;
+    } else if (fn === "rb_save") {
+      const host = String(d.rb_host || "").trim();
+      if (!host) return;
+      const port = parseInt(d.rb_port !== undefined ? d.rb_port : 22, 10) || 22;
+      const payload = {
+        action: "save_router_ble",
+        host,
+        port,
+        user: String(d.rb_user || "root").trim() || "root",
+        enabled: d.rb_enabled !== undefined ? !!d.rb_enabled : true,
+        control_enabled: d.rb_control !== undefined ? !!d.rb_control : true,
+      };
+      if (d.rb_edit_pid) payload.proxy_id = String(d.rb_edit_pid);
+      if (d.rb_pass) payload.password = String(d.rb_pass);
+      if (String(d.rb_key_path || "").trim()) payload.key_path = String(d.rb_key_path).trim();
+      if (String(d.rb_name || "").trim()) payload.name = String(d.rb_name).trim();
+      if (String(d.rb_room || "").trim()) payload.room = String(d.rb_room).trim();
+      const r = await panel._ws(esphomeCmd, payload);
+      applyRouterBleRows(panel, r, mod === "ecosystems" ? d : null);
+      clearDraft();
+      panel._toast?.(panel.t?.saved);
+    } else if (fn === "rb_toggle_listen" || fn === "rb_toggle_control") {
+      const payload = {
+        action: "save_router_ble",
+        proxy_id: String(ds.pid || ""),
+        host: String(ds.host || ""),
+      };
+      if (fn === "rb_toggle_listen") payload.enabled = ds.next === "1";
+      else payload.control_enabled = ds.next === "1";
+      const r = await panel._ws(esphomeCmd, payload);
+      applyRouterBleRows(panel, r, mod === "ecosystems" ? d : null);
+      panel._toast?.(panel.t?.saved);
+    } else if (fn === "rb_restore") {
+      const r = await panel._ws(esphomeCmd, { action: "restore_router_ble", proxy_id: ds.pid || "", host: ds.host || "" });
+      applyRouterBleRows(panel, r, mod === "ecosystems" ? d : null);
+      const msg = onRestoreToast
+        ? onRestoreToast(r)
+        : (isZh ? (r?.ok ? "已恢复路由器原厂 miio_bt" : (r?.error || panel.t?.error)) : (r?.ok ? "Restored stock miio_bt" : (r?.error || panel.t?.error)));
+      panel._toast?.(msg);
+    } else if (fn === "rb_remove") {
+      const r = await panel._ws(esphomeCmd, { action: "remove_router_ble", proxy_id: ds.pid || "", host: ds.host || "" });
+      applyRouterBleRows(panel, r, mod === "ecosystems" ? d : null);
+      if (d.rb_edit_pid && String(d.rb_edit_pid) === String(ds.pid || "")) clearDraft();
+      panel._toast?.(panel.t?.saved);
+    }
+  };
+  if (typeof panel._withBusy === "function" && busyKey === "router_ble") {
+    try {
+      await panel._withBusy(busyKey, work);
+    } finally {
+      panel._render?.(1);
+    }
+    return;
+  }
+  return busyCall(panel, busyKey, work);
+}
+
 export function ensureStyle(root, attr, css) {
   if (typeof document === "undefined" || !root || !root.querySelector || typeof root.appendChild !== "function") return;
   if (root.querySelector(`style[${attr}]`)) return;
@@ -332,9 +538,39 @@ export function ensureStyle(root, attr, css) {
 }
 
 const _ACTIVE_RTC = new Map();
+const _PANEL_IDS = new WeakMap();
+let _PANEL_SEQ = 0;
 const _RTC_CFG_CACHE = new Map();
 const _RTC_CFG_TTL_MS = 300_000;
 const _RTC_CFG_MAX = 32;
+
+function _panelScope(panel) {
+  if (!panel || typeof panel !== "object") return "";
+  if (typeof panel._uhRtcScope === "string" && panel._uhRtcScope) return panel._uhRtcScope;
+  let pfx = _PANEL_IDS.get(panel);
+  if (!pfx) {
+    pfx = `p${++_PANEL_SEQ}:`;
+    _PANEL_IDS.set(panel, pfx);
+    try { panel._uhRtcScope = pfx; } catch { /* ignore non-extensible panel */ }
+  }
+  return pfx;
+}
+
+function _rtcKey(key, panel = null) {
+  return panel && typeof panel === "object" ? `${_panelScope(panel)}${key}` : key;
+}
+
+function _findRtc(key, panel = null) {
+  if (panel && typeof panel === "object") {
+    return _ACTIVE_RTC.get(`${_panelScope(panel)}${key}`) || null;
+  }
+  const direct = _ACTIVE_RTC.get(key);
+  if (direct) return direct;
+  for (const rec of _ACTIVE_RTC.values()) {
+    if (rec && rec.rawKey === key) return rec;
+  }
+  return null;
+}
 
 function _stopStreamTracks(stream) {
   if (!stream || typeof stream.getTracks !== "function") return;
@@ -356,29 +592,32 @@ function _attachRtcVideo(rec) {
   vid.onloadeddata = () => rec.markLive?.();
   vid.onplaying = () => rec.markLive?.();
   if (rec.stream && typeof rec.stream.getTracks === "function" && rec.stream.getTracks().length > 0) {
-    if (vid.srcObject !== rec.stream) {
+    const attachedNew = vid.srcObject !== rec.stream;
+    if (attachedNew) {
       vid.srcObject = rec.stream;
       if (vid._uhPrevStream && vid._uhPrevStream !== rec.stream) {
         _stopStreamTracks(vid._uhPrevStream);
         vid._uhPrevStream = null;
       }
     }
-    const p = vid.play?.();
-    if (p && typeof p.catch === "function") {
-      p.catch(() => {
-        if (!rec.muted) {
-          rec.muted = true;
-          vid.muted = true;
-          vid.play?.()?.catch?.(() => {});
-        }
-      });
+    if (attachedNew || vid.paused !== false) {
+      const p = vid.play?.();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {
+          if (!rec.muted) {
+            rec.muted = true;
+            vid.muted = true;
+            vid.play?.()?.catch?.(() => {});
+          }
+        });
+      }
     }
   }
   return vid;
 }
 
-export function syncHaWebRtcVideo(key, muted) {
-  const rec = _ACTIVE_RTC.get(key);
+export function syncHaWebRtcVideo(key, muted, panel = null) {
+  const rec = _findRtc(key, panel);
   if (!rec || rec.closed) return;
   if (typeof muted === "boolean") rec.muted = muted;
   if (rec.syncQueued) return;
@@ -392,18 +631,25 @@ export function syncHaWebRtcVideo(key, muted) {
   });
 }
 
-export function setHaWebRtcMuted(key, muted) {
-  const rec = _ACTIVE_RTC.get(key);
+export function setHaWebRtcMuted(key, muted, panel = null) {
+  const rec = _findRtc(key, panel);
   if (!rec || rec.closed) return;
   const nextMuted = !!muted;
   if (nextMuted === !!rec.hasAudio && rec.panel && rec.entityId) {
-    const { panel, entityId, getVideoEl, onState } = rec;
+    const { panel: recPanel, entityId, getVideoEl, onState, rawKey } = rec;
     if (nextMuted) {
       const cur = (typeof getVideoEl === "function" ? getVideoEl() : null) || rec.videoEl;
-      if (cur) cur.muted = true;
+      if (cur) {
+        cur.muted = true;
+        if (typeof cur.srcObject?.getTracks === "function") {
+          for (const tr of cur.srcObject.getTracks()) {
+            if (tr && tr.kind === "audio") tr.stop();
+          }
+        }
+      }
     }
-    stopHaWebRtc(key, { keepVideoSrc: true });
-    startHaWebRtc(panel, entityId, getVideoEl, onState, key, { muted: nextMuted, audio: !nextMuted });
+    stopHaWebRtc(rec.key, { keepVideoSrc: true });
+    startHaWebRtc(recPanel, entityId, getVideoEl, onState, rawKey || key, { muted: nextMuted, audio: !nextMuted });
     return;
   }
   rec.muted = nextMuted;
@@ -414,9 +660,9 @@ export function setHaWebRtcMuted(key, muted) {
   }
 }
 
-export function stopHaWebRtc(keyOrEl, opts = {}) {
+export function stopHaWebRtc(keyOrEl, opts = {}, panel = null) {
   if (!keyOrEl) return;
-  const rec = typeof keyOrEl === "string" ? _ACTIVE_RTC.get(keyOrEl) : keyOrEl._uhRtc;
+  const rec = typeof keyOrEl === "string" ? _findRtc(keyOrEl, panel) : keyOrEl._uhRtc;
   if (!rec) return;
   const keepVideoSrc = !!(opts && opts.keepVideoSrc);
   _ACTIVE_RTC.delete(rec.key);
@@ -433,12 +679,32 @@ export function stopHaWebRtc(keyOrEl, opts = {}) {
     try { Promise.resolve(rec.unsub()).catch(() => {}); } catch { /* ignore teardown error */ }
   }
   if (rec.pc) {
-    try { rec.pc.close(); } catch { /* ignore close error */ }
+    try {
+      rec.pc.ontrack = null;
+      rec.pc.onicecandidate = null;
+      rec.pc.oniceconnectionstatechange = null;
+      rec.pc.onconnectionstatechange = null;
+      rec.pc.close();
+    } catch { /* ignore close error */ }
   }
+  rec.markLive = null;
+  rec.onState = null;
   const curEl = typeof rec.getVideoEl === "function" ? rec.getVideoEl() : null;
   if (keepVideoSrc) {
     const vid = curEl || rec.videoEl;
-    if (vid) vid._uhPrevStream = vid._uhPrevStream || rec.stream;
+    if (vid) {
+      if (rec.stream && typeof rec.stream.getTracks === "function" && rec.stream.getTracks().length > 0 && vid.srcObject === rec.stream) {
+        if (vid._uhPrevStream && vid._uhPrevStream !== rec.stream) _stopStreamTracks(vid._uhPrevStream);
+        vid._uhPrevStream = rec.stream;
+      } else {
+        vid._uhPrevStream = vid._uhPrevStream || rec.stream;
+        if (rec.stream && rec.stream !== vid._uhPrevStream) _stopStreamTracks(rec.stream);
+      }
+      vid.onloadeddata = null;
+      vid.onplaying = null;
+    } else {
+      _stopStreamTracks(rec.stream);
+    }
     return;
   }
   _stopStreamTracks(rec.stream);
@@ -459,14 +725,20 @@ export function stopHaWebRtc(keyOrEl, opts = {}) {
   }
 }
 
-export function stopAllHaWebRtc(prefix = "") {
-  for (const key of [..._ACTIVE_RTC.keys()]) {
-    if (!prefix || key.startsWith(prefix)) stopHaWebRtc(key);
+export function stopAllHaWebRtc(prefix = "", panel = null) {
+  const scope = panel && typeof panel === "object" ? _panelScope(panel) : "";
+  for (const [scopedKey, rec] of [..._ACTIVE_RTC.entries()]) {
+    if (scope && rec?.scope !== scope) continue;
+    const raw = rec?.rawKey ?? scopedKey;
+    if (!prefix || raw.startsWith(prefix) || scopedKey.startsWith(prefix)) stopHaWebRtc(scopedKey);
   }
 }
 
 export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, key = entityId, opts = {}) {
-  stopHaWebRtc(key);
+  const rawKey = key;
+  const scope = _panelScope(panel);
+  const scopedKey = _rtcKey(rawKey, panel);
+  stopHaWebRtc(scopedKey);
   if (!videoElOrGetter || !entityId || !panel || !panel._hass?.connection?.subscribeMessage) {
     onState?.("error", "WebRTC unsupported");
     return;
@@ -475,10 +747,10 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     onState?.("error", "RTCPeerConnection unavailable");
     return;
   }
-  panel._stopRtc = stopAllHaWebRtc;
+  panel._stopRtc = (prefix = "") => stopAllHaWebRtc(prefix, panel);
   const getVideoEl = typeof videoElOrGetter === "function" ? videoElOrGetter : () => videoElOrGetter;
-  const pre = { key, closed: false };
-  _ACTIVE_RTC.set(key, pre);
+  const pre = { key: scopedKey, rawKey, scope, panel, closed: false };
+  _ACTIVE_RTC.set(scopedKey, pre);
   const stream = typeof MediaStream !== "undefined"
     ? new MediaStream()
     : { _tracks: [], getTracks() { return this._tracks; }, addTrack(t) { this._tracks.push(t); } };
@@ -506,20 +778,30 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
       _RTC_CFG_CACHE.set(entityId, { at: Date.now(), cfg: rtcCfg });
     } catch { /* proceed with default ICE configuration */ }
   }
-  if (pre.closed || _ACTIVE_RTC.get(key) !== pre) return;
+  if (pre.closed || _ACTIVE_RTC.get(scopedKey) !== pre) return;
   const curStartEl = getVideoEl();
   if (curStartEl && curStartEl.isConnected === false) {
-    if (_ACTIVE_RTC.get(key) === pre) _ACTIVE_RTC.delete(key);
+    if (curStartEl._uhPrevStream) {
+      _stopStreamTracks(curStartEl._uhPrevStream);
+      curStartEl._uhPrevStream = null;
+    }
+    if (_ACTIVE_RTC.get(scopedKey) === pre) _ACTIVE_RTC.delete(scopedKey);
     return;
   }
 
   const muted = opts.muted !== false;
   const wantAudio = opts.audio === true || muted === false;
   const retryCount = Number(opts._retryCount || 0);
+  const isZh = isZhLang(panel?._effLang?.());
   const timeoutMs = retryCount > 0 ? 20000 : 25000;
+  let rec = null;
+  const emit = (state, msg = "") => { if (rec ? !rec.closed : !pre.closed) onState?.(state, msg); };
+  try {
   const pc = new RTCPeerConnection(rtcCfg);
-  const rec = {
-    key,
+  rec = {
+    key: scopedKey,
+    rawKey,
+    scope,
     panel,
     entityId,
     onState,
@@ -542,16 +824,18 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     sigChain: Promise.resolve(),
     markLive: null,
   };
-  _ACTIVE_RTC.set(key, rec);
-  const emit = (state, msg = "") => { if (!rec.closed) onState?.(state, msg); };
+  _ACTIVE_RTC.set(scopedKey, rec);
   const tryAutoRetry = () => {
     if (retryCount >= 1 || rec.closed || rec.isLive) return false;
     const curEl = getVideoEl();
     if (!curEl || curEl.isConnected === false) return false;
-    emit("connecting", "正在重连…");
-    stopHaWebRtc(key);
+    emit("connecting", isZh ? "正在重连…" : "Reconnecting…");
+    stopHaWebRtc(scopedKey);
     const pendingEntry = {
-      key,
+      key: scopedKey,
+      rawKey,
+      scope,
+      panel,
       closed: false,
       retryTimer: 0,
       connectTimer: 0,
@@ -559,11 +843,11 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
       unsub: null,
     };
     pendingEntry.retryTimer = setTimeout(() => {
-      if (pendingEntry.closed || _ACTIVE_RTC.get(key) !== pendingEntry) return;
-      _ACTIVE_RTC.delete(key);
-      startHaWebRtc(panel, entityId, videoElOrGetter, onState, key, { ...opts, _retryCount: retryCount + 1 });
+      if (pendingEntry.closed || _ACTIVE_RTC.get(scopedKey) !== pendingEntry) return;
+      _ACTIVE_RTC.delete(scopedKey);
+      startHaWebRtc(panel, entityId, videoElOrGetter, onState, rawKey, { ...opts, _retryCount: retryCount + 1 });
     }, 250);
-    _ACTIVE_RTC.set(key, pendingEntry);
+    _ACTIVE_RTC.set(scopedKey, pendingEntry);
     return true;
   };
   const markLive = () => {
@@ -578,12 +862,12 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
   rec.markLive = markLive;
   rec.connectTimer = setTimeout(() => {
     if (!rec.closed && !rec.isLive && !tryAutoRetry()) {
-      emit("error", "WebRTC 连接超时");
-      stopHaWebRtc(key);
+      emit("error", isZh ? "WebRTC 连接超时" : "WebRTC connection timed out");
+      stopHaWebRtc(scopedKey);
     }
   }, timeoutMs);
   _attachRtcVideo(rec);
-  syncHaWebRtcVideo(key, rec.muted);
+  syncHaWebRtcVideo(scopedKey, rec.muted);
 
   const sendCand = (cand) => {
     if (!rec.sessionId || rec.closed || !cand) return;
@@ -614,7 +898,7 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     for (const tr of incoming) {
       if (tr && !rec.stream.getTracks().includes(tr)) rec.stream.addTrack(tr);
     }
-    if (!_attachRtcVideo(rec)) syncHaWebRtcVideo(key, rec.muted);
+    if (!_attachRtcVideo(rec)) syncHaWebRtcVideo(scopedKey, rec.muted);
   };
   pc.onicecandidate = (ev) => {
     if (!ev.candidate) return;
@@ -625,8 +909,8 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     const st = pc.iceConnectionState;
     if (st === "connected" || st === "completed") markLive();
     else if (st === "failed" && !tryAutoRetry()) {
-      emit("error", "ICE 连接失败");
-      stopHaWebRtc(key);
+      emit("error", isZh ? "ICE 连接失败" : "ICE connection failed");
+      stopHaWebRtc(scopedKey);
     }
   };
   pc.onconnectionstatechange = () => {
@@ -635,17 +919,16 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     else if (st === "failed") {
       if (!tryAutoRetry()) {
         emit("error", st);
-        stopHaWebRtc(key);
+        stopHaWebRtc(scopedKey);
       }
     } else if (st === "closed") {
       emit("error", st);
-      stopHaWebRtc(key);
+      stopHaWebRtc(scopedKey);
     }
   };
 
-  try {
-    emit("connecting");
-    const offer = await pc.createOffer();
+  emit("connecting");
+  const offer = await pc.createOffer();
     if (rec.closed) return;
     await pc.setLocalDescription(offer);
     if (rec.closed) return;
@@ -674,11 +957,11 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
             }
           } else if (msg.type === "error") {
             emit("error", msg.message || msg.code || "WebRTC failed");
-            stopHaWebRtc(key);
+            stopHaWebRtc(scopedKey);
           }
         }).catch((err) => {
           emit("error", (err && err.message) || "WebRTC signaling failed");
-          stopHaWebRtc(key);
+          stopHaWebRtc(scopedKey);
         });
       },
       { type: "camera/webrtc/offer", entity_id: entityId, offer: offer.sdp },
@@ -687,7 +970,7 @@ export async function startHaWebRtc(panel, entityId, videoElOrGetter, onState, k
     rec.unsub = unsub;
   } catch (err) {
     emit("error", (err && err.message) || "WebRTC offer failed");
-    stopHaWebRtc(key);
+    stopHaWebRtc(scopedKey);
   }
 }
 
@@ -720,4 +1003,173 @@ export function detailsBox(cls, bind, open, summaryHtml, bodyHtml, style = "") {
 
 export function detailsCss(cls, extra = "") {
   return `.${cls}{margin-top:12px;border:1px solid var(--uh-div);border-radius:12px;background:color-mix(in oklab,var(--uh-s2) 28%,var(--uh-s1))${extra}}.${cls}>summary{list-style:none;display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:pointer;font-size:13.5px;font-weight:600}.${cls}>summary::-webkit-details-marker{display:none}.${cls}>summary .chev{transition:rotate .2s}.${cls}[open]>summary .chev{rotate:180deg}.${cls}-body{padding:0 12px 12px;border-top:1px solid var(--uh-div)}details.${cls}::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout}details.${cls}:not([open])::details-content{block-size:0}@media(prefers-reduced-motion:no-preference){details.${cls}::details-content{transition:block-size,content-visibility,display;transition-duration:.25s;transition-timing-function:ease-in-out;transition-behavior:allow-discrete}}`;
+}
+
+
+let _CLIP_CACHE_VER = 1;
+
+export function getClipCacheVersion() {
+  return _CLIP_CACHE_VER;
+}
+
+export function bumpClipCacheVersion() {
+  _CLIP_CACHE_VER += 1;
+  return _CLIP_CACHE_VER;
+}
+
+export function safeClipUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.includes("..")) return "";
+  return /^\/api\/unihome\/video\/clip\/[A-Za-z0-9._-]+\/\d{8}_\d{6}_[A-Za-z0-9_-]+\.(?:mp4|jpg)(?:\?authSig=[^\s"'<>]+)?$/.test(s) ? s : "";
+}
+
+export function clipAuthSigExpMs(url) {
+  const s = String(url ?? "").trim();
+  const m = /[?&]authSig=([^&#]+)/.exec(s);
+  if (!m) return null;
+  try {
+    const token = decodeURIComponent(m[1]);
+    const parts = token.split(".");
+    if (parts.length < 2 || !parts[1]) return 0;
+    let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    while (b64.length % 4) b64 += "=";
+    const payload = JSON.parse(atob(b64));
+    const exp = Number(payload?.exp);
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function isClipUrlFresh(url, skewMs = 60_000) {
+  if (!safeClipUrl(url)) return false;
+  const expMs = clipAuthSigExpMs(url);
+  if (expMs === null) return true;
+  if (expMs <= 0) return false;
+  return (expMs - Date.now()) > skewMs;
+}
+
+export function areClipUrlsFresh(clips, skewMs = 60_000) {
+  if (!Array.isArray(clips)) return false;
+  for (const c of clips) {
+    if (!c) continue;
+    if (c.thumb_url && !isClipUrlFresh(c.thumb_url, skewMs)) return false;
+    if (c.url && !isClipUrlFresh(c.url, skewMs)) return false;
+  }
+  return true;
+}
+
+export function fmtClipBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 MB";
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+export function fmtClipTime(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return "–";
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return "–";
+  const p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+export function fmtClipDuration(sec, isZh = false) {
+  const v = Number(sec || 0);
+  if (!Number.isFinite(v) || v <= 0) return "";
+  const s = Math.round(v * 10) / 10;
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = Math.round(s % 60);
+    return isZh ? `${m}分${rem ? `${rem}秒` : ""}` : `${m}m${rem ? ` ${rem}s` : ""}`;
+  }
+  return isZh ? `${s}秒` : `${s}s`;
+}
+
+const _CLIP_EV_ZH = {
+  "pass:stay": "经过/停留",
+  pass: "有人经过",
+  stay: "门前逗留",
+  motion: "移动侦测",
+  doorbell: "按铃",
+  bell: "按铃",
+  ring: "按铃",
+  face: "人脸识别",
+  pet: "宠物",
+  package: "包裹",
+  babycry: "婴儿啼哭",
+  event: "事件录像",
+};
+
+const _CLIP_EV_EN = {
+  "pass:stay": "Pass & Stay",
+  pass: "Passerby",
+  stay: "Loitering",
+  motion: "Motion",
+  doorbell: "Doorbell",
+  bell: "Doorbell",
+  ring: "Doorbell",
+  face: "Face",
+  pet: "Pet",
+  package: "Package",
+  babycry: "Baby Cry",
+  event: "Event",
+};
+
+export function fmtClipEventType(evType, isZh = false) {
+  const raw = String(evType || "").trim();
+  const dict = isZh ? _CLIP_EV_ZH : _CLIP_EV_EN;
+  if (!raw) return dict.event;
+  const low = raw.toLowerCase();
+  if (dict[low]) return dict[low];
+  if (raw.includes(":")) {
+    const parts = raw.split(":").map((p) => dict[p.trim().toLowerCase()] || p.trim()).filter(Boolean);
+    if (parts.length) return parts.join(isZh ? "/" : " & ");
+  }
+  return raw;
+}
+
+export function arcDraftKey(did) {
+  return String(did || "").replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16)}_`);
+}
+
+export function openCameraArchive(panel, WS, opts = {}) {
+  const s = (panel._s ||= {});
+  const ecoD = lazyDraft(panel, "ecosystems");
+  const activeDid = (opts && typeof opts === "object" && opts.did) ? String(opts.did).trim() : "";
+  const wantTab = opts && typeof opts === "object" && opts.tab ? String(opts.tab) : (activeDid ? "clips" : (ecoD.vid_arc_tab || "clips"));
+  s.ecoTab = "cameras";
+  ecoD.vid_archive_open = true;
+  ecoD.vid_arc_tab = wantTab === "settings" ? "settings" : "clips";
+  ecoD.vid_arc_filter_did = activeDid;
+  delete ecoD.vid_arc_err;
+  panel._go("ecosystems");
+  if (ecoD.vid_arc_playing && !isClipUrlFresh(ecoD.vid_arc_playing)) {
+    delete ecoD.vid_arc_playing; delete ecoD.vid_arc_poster; delete ecoD.vid_arc_play_title;
+  }
+  const curVer = getClipCacheVersion();
+  const clipsFresh = areClipUrlsFresh(ecoD.vid_arc_clips);
+  const needRefresh = !Array.isArray(ecoD.vid_arc_clips) || !clipsFresh || ecoD.vid_arc_loaded_did !== activeDid || ecoD.vid_arc_loaded_ver !== curVer;
+  if (needRefresh && typeof panel._ws === "function") {
+    if (!clipsFresh || ecoD.vid_arc_loaded_did !== activeDid) ecoD.vid_arc_clips = null;
+    const cmd = WS?.ECOSYSTEM_ACTION || "unihome/ecosystem_action";
+    const load = async () => {
+      try {
+        const cfg = { limit: 60 };
+        if (activeDid) cfg.filter_did = activeDid;
+        const r = await panel._ws(cmd, { protocol: "video", action: "archive_list", config: cfg });
+        ecoD.vid_arc_clips = r && Array.isArray(r.clips) ? r.clips : [];
+        ecoD.vid_arc_loaded_did = activeDid;
+        ecoD.vid_arc_loaded_ver = getClipCacheVersion();
+      } catch (err) {
+        ecoD.vid_arc_clips = [];
+        ecoD.vid_arc_err = String(err?.message || err || "");
+      }
+      panel._render?.();
+    };
+    if (typeof panel._withBusy === "function") panel._withBusy("vid:vid_arc_list", load);
+    else load();
+  }
 }

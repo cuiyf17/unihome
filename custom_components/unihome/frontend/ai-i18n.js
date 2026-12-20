@@ -37,7 +37,17 @@ export async function ensureAiLang(lang) {
       try {
         mod = await import(`./ai-i18n-${code}.js${_qs}`);
       } catch {
-        mod = await import(`/unihome_static/ai-i18n-${code}.js?t=${Date.now()}`);
+        let ver = "";
+        try {
+          if (typeof fetch === "function") {
+            const r = await fetch(`/unihome_static/version.json?t=${Date.now()}`, { cache: "no-store" });
+            if (r?.ok) {
+              const v = String((await r.json())?.version || "");
+              if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v) && !v.includes("..")) ver = v;
+            }
+          }
+        } catch {}
+        mod = await import(ver ? `/unihome_static/${ver}/ai-i18n-${code}.js` : `/unihome_static/ai-i18n-${code}.js?t=${Date.now()}`);
       }
       AI_STR[code] = _U(mod.default);
       return AI_STR[code];

@@ -67,9 +67,11 @@ call_action:
           max: 999
           mode: box
     params:
-      example: "[]"
+      default: []
+      example: []
       selector:
         object:
+          multiple: true
 
 send_command:
   fields:
@@ -128,6 +130,7 @@ refresh_spec:
       example: "123456789"
       selector:
         text:
+          multiple: true
 
 intelligent_speaker:
   fields:
@@ -154,6 +157,18 @@ intelligent_speaker:
       default: false
       selector:
         boolean:
+
+xiaoai_speak:
+  fields:
+    did:
+      required: true
+      selector:
+        text:
+    text:
+      required: true
+      example: "欢迎回家"
+      selector:
+        text:
 
 gateway_control:
   fields:
@@ -204,7 +219,15 @@ migrate_takeover:
     sources:
       required: false
       selector:
-        object:
+        select:
+          multiple: true
+          options:
+            - xiaomi_home
+            - xiaomi_miot
+            - xiaomi_miio
+            - xiaomi_ble
+            - aqara_gateway
+            - xiaomi_gateway3
     backup:
       required: false
       default: true
@@ -274,5 +297,13 @@ ai_command:
         text:
     speak:
       required: false
+      selector:
+        boolean:
+
+optimize_memory:
+  fields:
+    purge_deleted_registry:
+      required: false
+      default: false
       selector:
         boolean:

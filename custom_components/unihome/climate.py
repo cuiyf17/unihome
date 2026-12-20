@@ -1,15 +1,17 @@
 """Climate platform: air conditioners, heaters, thermostats."""
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Callable
 from typing import Any, ClassVar
 
-from homeassistant.components import climate as ha_climate
-from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACMode
+from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature, HVACAction, HVACMode
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import callback
 
+from unihome.core.device_classify import VRF_SLOW_SYNC_MODEL_PREFIXES
 from unihome.core.values import safe_bool, safe_float
 
 from ._platform_helpers import alias_legacy_temperature_props, make_platform_setup
@@ -27,6 +29,7 @@ _KEYWORDS: tuple[tuple[tuple[str, ...], HVACMode], ...] = (
 )
 SWING_ON, SWING_OFF = "on", "off"
 _OFF_RE = re.compile(r"^(?:off|idle|stop|power ?off|shut ?down|关闭|关机|关|待机|空闲|停止)$")
+_LOG = logging.getLogger(__name__)
 
 
 def hvac_for(description: str) -> HVACMode | None:
@@ -126,9 +129,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
             )
         self._swing_h_vlist = bool(self.vlist("swing_horizontal"))
         if self.has("swing_horizontal"):
-            sh_flag = getattr(ClimateEntityFeature, "SWING_HORIZONTAL_MODE", ClimateEntityFeature(0))
-            if sh_flag:
-                f |= sh_flag
+            f |= ClimateEntityFeature.SWING_HORIZONTAL_MODE
             self._attr_swing_horizontal_modes = (
                 self.vlist_descriptions("swing_horizontal") if self._swing_h_vlist else [SWING_ON, SWING_OFF]
             )
@@ -170,13 +171,12 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
 
     @property
     def hvac_action(self) -> Any:
-        act_cls = getattr(ha_climate, "HVACAction", None)
         mode = self.hvac_mode
         if mode is None:
             return None
 
         def _wrap(name: str) -> Any:
-            return act_cls(name) if act_cls is not None else name
+            return HVACAction(name)
 
         if mode == HVACMode.OFF:
             return _wrap("off")
@@ -253,10 +253,6 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
             self._temp_sensor_id = bound
             return
         try:
-            from homeassistant.helpers.event import async_track_state_change_event
-        except (ImportError, AttributeError):
-            return
-        try:
             self._unsub_temp_sensor = async_track_state_change_event(hass, [bound], self._on_bound_temp_change)
             self._temp_sensor_id = bound
             self._last_bound_temp = self.native_current_temperature
@@ -270,7 +266,7 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
         if cur == self._last_bound_temp:
             return
         self._last_bound_temp = cur
-        self.async_write_ha_state()
+        self._safe_write_ha_state()
 
     @property
     def hvac_mode(self) -> HVACMode | None:
@@ -371,22 +367,49 @@ class UniHomeClimate(UniHomeEntity, ClimateEntity):
     async def async_turn_off(self) -> None:
         await self.async_set_hvac_mode(HVACMode.OFF)
 
-    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+    def _needs_mode_commit_temp(self) -> bool:
+        if bool(self.desc_opts.get("mode_commit_temp")):
+            return True
+        model = str(getattr(self.info, "model", "") or "").strip().lower()
+        return model.startswith(VRF_SLOW_SYNC_MODEL_PREFIXES)
+
+    async def _async_set_hvac_mode(self, hvac_mode: HVACMode, *, commit_temp: bool = True) -> None:
         if hvac_mode == HVACMode.OFF:
             if self.has("on"):
                 await self.async_set_roles({"on": False})
             elif HVACMode.OFF in self._mode_map:
                 await self.async_set_roles({"mode": self._mode_map[HVACMode.OFF]})
             return
+        if self._needs_mode_commit_temp():
+            if self.has("on") and safe_bool(self.pv("on")) is not True:
+                await self.async_set_roles({"on": True})
+            if hvac_mode in self._mode_map:
+                await self.async_set_roles({"mode": self._mode_map[hvac_mode]})
+            if commit_temp and self.has("target_temperature"):
+                cur_temp = self.native_target_temperature
+                if cur_temp is not None:
+                    try:
+                        await self.async_set_roles({"target_temperature": cur_temp})
+                    except Exception as err:
+                        _LOG.debug(
+                            "%s follow-up target_temperature commit after mode=%s failed: %s",
+                            self.did,
+                            hvac_mode,
+                            err,
+                        )
+            return
         values: dict[str, Any] = {"on": True} if self.has("on") else {}
         if hvac_mode in self._mode_map:
             values["mode"] = self._mode_map[hvac_mode]
         await self.async_set_roles(values)
 
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        await self._async_set_hvac_mode(hvac_mode, commit_temp=True)
+
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if ATTR_TEMPERATURE in kwargs:
             if kwargs.get("hvac_mode"):
-                await self.async_set_hvac_mode(kwargs["hvac_mode"])
+                await self._async_set_hvac_mode(kwargs["hvac_mode"], commit_temp=False)
             await self.async_set_roles({"target_temperature": kwargs[ATTR_TEMPERATURE]})
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:

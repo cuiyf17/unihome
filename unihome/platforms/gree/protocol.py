@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from unihome.net.jsonwire import dumps_bytes, loads_object
@@ -299,7 +300,12 @@ def decode_temsen(
     """
     if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None, learned_offset
-    val = float(raw)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None, learned_offset
+    if not math.isfinite(val):
+        return None, learned_offset
     if val > 45.0:
         return round(val - 40.0, 1), 40
     if learned_offset == 40:

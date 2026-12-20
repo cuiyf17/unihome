@@ -107,3 +107,68 @@ async def test_s4_ssh_revalidates_mutated_host(tmp_path):
     shell.host = "-oProxyCommand=id"
     with pytest.raises(ValueError):
         await shell.run("id")
+
+
+async def test_telnet_run_with_pty_echo_enabled():
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"login:")
+        await writer.drain()
+        await reader.readline()
+        writer.write(b"Password:")
+        await writer.drain()
+        await reader.readline()
+        writer.write(b"# ")
+        await writer.drain()
+        line1 = await reader.readline()
+        writer.write(line1)  # PTY echo of command line
+        writer.write(b"hello world\r\n__uh_done__ 7\r\n# ")
+        await writer.drain()
+        line2 = await reader.readline()
+        writer.write(line2)  # PTY echo of second command line
+        writer.write(b"second ok\r\n__uh_done__ 0\r\n# ")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        shell = TelnetShell("127.0.0.1", port=port, password="secret")
+        await shell.connect()
+        res1 = await shell.run("echo hello world")
+        res2 = await shell.run("echo second ok")
+        await shell.close()
+    assert res1.stdout == "hello world" and res1.exit_code == 7 and not res1.ok
+    assert res2.stdout == "second ok" and res2.exit_code == 0 and res2.ok
+
+
+async def test_telnet_handle_negotiation_skips_iac_iac_and_subneg():
+    sent: list[bytes] = []
+
+    class _FakeWriter:
+        def write(self, data: bytes) -> None:
+            sent.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+    shell = TelnetShell("127.0.0.1")
+    shell._writer = _FakeWriter()  # type: ignore[assignment]
+    raw = (
+        bytes((_IAC, _IAC, _DO, 1))
+        + bytes((_IAC, _SB, 24, _IAC, _DO, 3, _IAC, _SE))
+        + bytes((_IAC, _WILL, 3))
+    )
+    await shell._handle_negotiation(raw)
+    assert sent == [bytes((_IAC, 254, 3))]
+
+
+async def test_telnet_connect_revalidates_mutated_credentials():
+    shell = TelnetShell("10.0.0.9")
+    shell.username = "root\r\nid"
+    with pytest.raises(ValueError):
+        await shell.connect()
+
+    shell2 = TelnetShell("10.0.0.9")
+    shell2._password = "pw\nid"
+    with pytest.raises(ValueError):
+        await shell2.connect()

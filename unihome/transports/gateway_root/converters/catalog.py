@@ -27,9 +27,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from unihome.core.spec_store import is_rodata_available
 from unihome.net.jsonwire import loads as _json_loads
 
 DATA = Path(__file__).resolve().parent / "data" / "xg3_devices.json.gz"
+_DEFAULT_DATA = DATA
 _EMPTY_MAP: Mapping[str, Any] = MappingProxyType({})
 
 
@@ -565,9 +567,119 @@ _LOAD_LOCK = threading.RLock()
 _CATALOG: Catalog | None = None
 
 
+def _use_rodata() -> bool:
+    if DATA != _DEFAULT_DATA or _CATALOG is not None:
+        return False
+    return is_rodata_available()
+
+
+def _freeze_rodata_map(v: Any) -> Mapping[str, Any]:
+    if not v:
+        return _EMPTY_MAP
+    p_map = _plain(v)
+    if not p_map:
+        return _EMPTY_MAP
+    return MappingProxyType(p_map)
+
+
+def _decode_rodata_profile(raw: list[Any]) -> Profile:
+    section = str(raw[0] if len(raw) > 0 and raw[0] is not None else "")
+    raw_models = raw[1] if len(raw) > 1 else ()
+    raw_convs = raw[2] if len(raw) > 2 else ()
+    ext = raw[3] if len(raw) > 3 and isinstance(raw[3], dict) else {}
+    models_t = tuple(
+        ModelInfo(
+            m[0],
+            m[1] if len(m) > 1 and m[1] is not None else "",
+            m[2] if len(m) > 2 else None,
+            m[3] if len(m) > 3 else None,
+            m[4] if len(m) > 4 else None,
+            tuple(m[5]) if len(m) > 5 and m[5] else (),
+        )
+        for m in raw_models
+    )
+    spec_t = tuple(
+        Conv(
+            row[0],
+            row[1] if len(row) > 1 and row[1] is not None else "",
+            row[2] if len(row) > 2 else None,
+            _plain(row[3]) if len(row) > 3 else None,
+            _freeze_rodata_map(row[4]) if len(row) > 4 else _EMPTY_MAP,
+            _freeze_rodata_map(row[5]) if len(row) > 5 else _EMPTY_MAP,
+        )
+        for row in raw_convs
+    )
+    return Profile(
+        section,
+        models_t,
+        spec_t,
+        ext.get("ttl"),
+        ext.get("support"),
+        ext.get("default"),
+    )
+
+
+@lru_cache(maxsize=256)
+def _rodata_profile(prof_idx: int) -> Profile | None:
+    from unihome.core.spec_store import get_spec_store
+
+    raw = get_spec_store().xg3_profile(prof_idx)
+    if raw is None:
+        return None
+    return _decode_rodata_profile(raw)
+
+
+@lru_cache(maxsize=256, typed=True)
+def _rodata_lookup_cached(key: str | int) -> tuple[Profile, ModelInfo] | None:
+    from unihome.core.spec_store import get_spec_store
+
+    store = get_spec_store()
+    if isinstance(key, int):
+        hit = store.xg3_lookup(str(key), is_int=True)
+    else:
+        if key.isdigit():
+            hit = store.xg3_lookup(key, is_int=True)
+        else:
+            hit = store.xg3_lookup(key, is_int=False)
+        if hit is None:
+            low = key.lower()
+            if low.startswith(("lumi.", "aqara.")):
+                base = _V_SUFFIX_RE.sub("", low)
+                if base != low:
+                    hit = store.xg3_lookup(base, is_int=False)
+                if hit is None and low.endswith(".v1"):
+                    hit = store.xg3_lookup(low[:-3] + ".aq1", is_int=False)
+                elif hit is None and low.endswith(".aq1"):
+                    hit = (
+                        store.xg3_lookup(low[:-4] + ".v1", is_int=False)
+                        or store.xg3_lookup(low[:-4], is_int=False)
+                    )
+    if hit is None:
+        return None
+    pidx, midx, raw_prof = hit
+    prof = _rodata_profile(pidx)
+    if prof is None:
+        prof = _decode_rodata_profile(raw_prof)
+    if not (0 <= midx < len(prof.models)):
+        return None
+    return (prof, prof.models[midx])
+
+
+@lru_cache(maxsize=16)
+def _rodata_default_cached(kind: str) -> Profile | None:
+    from unihome.core.spec_store import get_spec_store
+
+    hit = get_spec_store().xg3_default(kind)
+    if hit is None:
+        return None
+    pidx, raw_prof = hit
+    prof = _rodata_profile(pidx)
+    return prof if prof is not None else _decode_rodata_profile(raw_prof)
+
+
 def is_loaded() -> bool:
-    """Return whether the XG3 device catalog is currently cached in memory."""
-    return _CATALOG is not None
+    """Return whether the XG3 device catalog is currently cached in memory or backed by .rodata."""
+    return _CATALOG is not None or _use_rodata()
 
 
 def load() -> Catalog:
@@ -588,6 +700,9 @@ def clear_cache() -> None:
     with _LOAD_LOCK:
         _CATALOG = None
     model_kind.cache_clear()
+    _rodata_lookup_cached.cache_clear()
+    _rodata_profile.cache_clear()
+    _rodata_default_cached.cache_clear()
 
 
 def _load_cache_info() -> Any:
@@ -598,8 +713,48 @@ load.cache_info = _load_cache_info  # type: ignore[attr-defined]
 load.cache_clear = clear_cache  # type: ignore[attr-defined]
 
 
+def lookup(model: str | int | None) -> tuple[Profile, ModelInfo] | None:
+    """Resolve ``(Profile, ModelInfo)`` lazily from ``.rodata`` when active, else full ``load()``."""
+    if model is None or model == "" or isinstance(model, bool):
+        return None
+    if _use_rodata():
+        return _rodata_lookup_cached(model)
+    return load().lookup(model)
+
+
+def default(kind: str) -> Profile | None:
+    """Return fallback profile for *kind* without hydrating full catalog when ``.rodata`` is active."""
+    if _use_rodata():
+        return _rodata_default_cached(kind)
+    return load().default(kind)
+
+
+def models(kind: str | None = None) -> Iterator[ModelInfo]:
+    """Iterate ``ModelInfo`` entries (lazily from ``.rodata`` when active)."""
+    if _use_rodata():
+        from unihome.core.spec_store import get_spec_store
+
+        for row in get_spec_store().xg3_models(kind):
+            if not isinstance(row, list) or len(row) < 3:
+                continue
+            m = row[2]
+            if not isinstance(m, list) or len(m) < 2:
+                continue
+            yield ModelInfo(
+                m[0],
+                m[1] if m[1] is not None else "",
+                m[2] if len(m) > 2 else None,
+                m[3] if len(m) > 3 else None,
+                m[4] if len(m) > 4 else None,
+                tuple(m[5]) if len(m) > 5 and m[5] else (),
+            )
+        return
+    yield from load().models(kind)
+
+
 def profile(model: str | int | None) -> Profile | None:
-    return load().profile(model)
+    hit = lookup(model)
+    return hit[0] if hit else None
 
 
 @lru_cache(maxsize=512)
@@ -609,7 +764,7 @@ def model_kind(model: str | int | None) -> str:
     if not key:
         return ""
     try:
-        hit = load().lookup(key)
+        hit = lookup(key)
         return hit[1].kind if hit is not None else ""
     except Exception:
         return ""
