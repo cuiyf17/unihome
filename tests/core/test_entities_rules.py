@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from unihome.core import entities as E
-from unihome.core.entities import Platform, build_entities, sensor_class
+from unihome.core.entities import ActionRef, Platform, PropRef, build_entities, sensor_class
 from unihome.core.spec import parse_spec
 
 NS = "miot-spec-v2"
@@ -80,6 +80,56 @@ def test_water_heater_primary():
     assert set(wh.props) == {"on", "target_temperature", "current_temperature", "mode"}
     assert wh.options["temp_range"] == (30, 75, 1) and wh.options["modes"] == ["Normal", "Eco"]
     assert wh.unit == "°C"
+
+
+def test_kettle_service_maps_to_water_heater():
+    s = dev(
+        svc(
+            2,
+            "kettle",
+            [
+                prop(1, "temperature", "uint8", ("read", "notify"), "celsius", (0, 100, 1)),
+                prop(2, "keep-warm-temperature", "uint8", ("read", "write"), "celsius", (40, 99, 1)),
+                prop(3, "target-temperature", "uint8", ("read", "write"), "celsius", (40, 99, 1)),
+                prop(4, "auto-keep-warm", "bool", ("read", "write")),
+                prop(5, "keep-warm-time", "uint16", ("read", "write"), "minutes", (60, 1440, 1)),
+                prop(6, "status", "uint8", ("read", "notify")),
+                prop(7, "target-mode", "uint8", ("read", "write")),
+                prop(8, "heat-mode", "string", ("read", "write")),
+                prop(9, "boil-mode", "string", ("read", "write")),
+            ],
+            actions=[
+                {
+                    "iid": 1,
+                    "type": f"urn:{NS}:action:stop-work:00000001:fake:1",
+                    "description": "Stop Work",
+                    "in": [],
+                    "out": [],
+                }
+            ],
+        ),
+        kind="kettle",
+    )
+    ents = keyed(build_entities(s))
+    wh = ents["water_heater_2"]
+    assert wh.platform is Platform.WATER_HEATER and wh.primary
+    assert wh.props == {
+        "current_temperature": PropRef(2, 1),
+        "target_temperature": PropRef(2, 2),
+        "heat_temperature": PropRef(2, 3),
+        "auto_keep_warm": PropRef(2, 4),
+        "keep_warm_time": PropRef(2, 5),
+        "status": PropRef(2, 6),
+        "target_mode": PropRef(2, 7),
+        "heat_mode": PropRef(2, 8),
+        "boil_mode": PropRef(2, 9),
+    }
+    assert wh.actions["stop"] == ActionRef(2, 1)
+    assert wh.options["temp_range"] == (40, 99, 1)
+    assert wh.options["kettle"] is True and wh.unit == "°C"
+    # These references are not claimed, so the generic entities remain available.
+    assert ents["sensor_2_1"].platform is Platform.SENSOR
+    assert ents["switch_2_4"].platform is Platform.SWITCH
 
 
 def test_alarm_control_panel_from_arming_mode():

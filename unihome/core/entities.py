@@ -150,6 +150,8 @@ _PRIMARY_SERVICES: dict[str, Platform] = {
     "television": Platform.MEDIA_PLAYER,
     "play-control": Platform.MEDIA_PLAYER,
     "water-heater": Platform.WATER_HEATER,
+    # 米家恒温电水壶（yunmi.kettle.v19）：固件要求 6 条属性原子下发才进入定温状态机
+    "kettle": Platform.WATER_HEATER,
     "arming": Platform.ALARM_CONTROL_PANEL,
 }
 
@@ -1192,6 +1194,8 @@ class _Builder:
         return True
 
     def _p_water_heater(self, svc: SpecService, ent: EntityDesc) -> bool:
+        if svc.name == "kettle":
+            return self._p_kettle(svc, ent)
         self.take(svc, ent, "on", "on")
         tt = self.take(svc, ent, "target_temperature", "target-temperature")
         if not (tt or "on" in ent.props):
@@ -1203,6 +1207,66 @@ class _Builder:
         m = self.take(svc, ent, "mode", "mode")
         if m and m.value_list:
             ent.options["modes"] = [i.description for i in m.value_list]
+        return True
+
+    def _find_prop(self, name: str) -> SpecProperty | None:
+        """First property named ``name`` in any service that is not excluded."""
+        for s in self.spec.services.values():
+            if self.excluded_service(s):
+                continue
+            p = s.prop(name)
+            if p is not None:
+                return p
+        return None
+
+    def _find_action(self, name: str) -> SpecAction | None:
+        for s in self.spec.services.values():
+            if self.excluded_service(s):
+                continue
+            a = s.action(name)
+            if a is not None:
+                return a
+        return None
+
+    def _p_kettle(self, svc: SpecService, ent: EntityDesc) -> bool:
+        """Thermostatic kettle (``yunmi.kettle.v19`` and siblings).
+
+        The firmware stays in ``Idle`` unless the whole keep-warm set arrives in one
+        ``set_properties`` frame, so the entity (``water_heater.UniHomeKettleWaterHeater``)
+        writes ``target-temperature``/``auto-keep-warm``/``keep-warm-temperature`` together
+        with ``keep-warm-time``/``target-mode``/``heat-mode`` (or ``boil-mode``).
+
+        The refs are added without claiming them, so the generic temperature sensor and
+        the configuration numbers stay around for history and cards.
+        """
+
+        def ref(p: SpecProperty) -> PropRef:
+            return PropRef(p.siid, p.piid)
+
+        cur = svc.prop("temperature")
+        keep = svc.prop("keep-warm-temperature")
+        if cur is None or keep is None:
+            return False
+        ent.props["current_temperature"] = ref(cur)
+        ent.props["target_temperature"] = ref(keep)
+        for role, name in (
+            ("status", "status"),
+            ("heat_temperature", "target-temperature"),
+            ("auto_keep_warm", "auto-keep-warm"),
+            ("keep_warm_time", "keep-warm-time"),
+            ("target_mode", "target-mode"),
+            ("heat_mode", "heat-mode"),
+            ("boil_mode", "boil-mode"),
+        ):
+            p = self._find_prop(name)
+            if p is not None:
+                ent.props[role] = ref(p)
+        stop = self._find_action("stop-work")
+        if stop is not None:
+            ent.actions["stop"] = ActionRef(stop.siid, stop.aiid)
+        ent.options["temp_range"] = (40, 99, 1)
+        ent.options["kettle"] = True
+        ent.unit = "°C"
         return True
 
     def _p_alarm_control_panel(self, svc: SpecService, ent: EntityDesc) -> bool:

@@ -143,7 +143,12 @@ async def test_refactored_platform_exports_and_setup(
     mgr = SimpleNamespace(register=lambda p, _add, f: registered.update(platform=p, factory=f))
     entry = SimpleNamespace(runtime_data=SimpleNamespace(manager=mgr))
     await mod.async_setup_entry(None, entry, lambda _ents: None)
-    assert registered == {"platform": mod_name, "factory": cls}
+    if mod_name == "water_heater":
+        # the platform needs a factory to pick the kettle-specific driver
+        assert registered["platform"] == mod_name
+        assert callable(registered["factory"])
+    else:
+        assert registered == {"platform": mod_name, "factory": cls}
     assert esphome_calls == (
         [mod_name]
         if mod_name in {"climate", "cover", "fan", "light", "lock", "number", "select", "text", "water_heater"}
