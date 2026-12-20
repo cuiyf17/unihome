@@ -1,5 +1,7 @@
 # UniHome architecture (contract for all lanes)
 
+![UniHome Architecture Overview](architecture.svg)
+
 UniHome is one local-first control stack for MIoT devices. It merges the best
 ideas of three upstream projects and our own xiaomihub / esphome-xiaomi-mesh work:
 

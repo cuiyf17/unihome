@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" role="img" aria-label="UniHome Local Multi-Ecosystem Smart Home Architecture (v0.6.15)">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .header { fill: #0f172a; }
+      .title { fill: #ffffff; font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .subtitle { fill: #94a3b8; font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .panel { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 14; }
+      .panel-blue { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1.5; rx: 14; }
+      .panel-green { fill: #f0fdf4; stroke: #86efac; stroke-width: 1.5; rx: 14; }
+      .panel-amber { fill: #fffbeb; stroke: #fcd34d; stroke-width: 1.5; rx: 14; }
+      .sec-title { fill: #0f172a; font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .box { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.2; rx: 10; }
+      .box-accent { fill: #1d4ed8; stroke: #1e40af; stroke-width: 1.2; rx: 10; }
+      .box-title { fill: #0f172a; font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .box-title-w { fill: #ffffff; font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .mono { fill: #475569; font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .mono-w { fill: #dbeafe; font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .badge-bg { fill: #064e3b; stroke: #10b981; stroke-width: 1.2; rx: 10; }
+      .badge-top { fill: #ecfdf5; font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .badge-sub { fill: #a7f3d0; font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .arrow { stroke: #64748b; stroke-width: 1.8; fill: none; marker-end: url(#arrowHead); }
+      .arrow-blue { stroke: #2563eb; stroke-width: 1.8; fill: none; marker-end: url(#arrowBlue); }
+    </style>
+    <marker id="arrowHead" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,1 L7,4 L0,7 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="680" class="bg"/>
+
+  <!-- Header -->
+  <rect x="24" y="20" width="1072" height="72" rx="14" class="header"/>
+  <text x="46" y="51" class="title">UniHome — Local Multi-Ecosystem Smart Home (v0.6.15)</text>
+  <text x="46" y="74" class="subtitle">HA 2026.9+ · Pure-Rust unihome_core microkernel · Zero 3rd-party Python deps · 16+ Native Brands</text>
+  <rect x="838" y="32" width="236" height="48" class="badge-bg"/>
+  <text x="956" y="53" text-anchor="middle" class="badge-top">Sub-5 ms Local Control</text>
+  <text x="956" y="70" text-anchor="middle" class="badge-sub">6-Arch .abi3.so · ~6 MiB</text>
+
+  <!-- Core Microkernel Band -->
+  <rect x="24" y="108" width="1072" height="92" class="panel-blue"/>
+  <text x="44" y="133" class="sec-title">unihome_core Rust Microkernel &amp; SmartCoreIoHub</text>
+  <rect x="44" y="144" width="240" height="44" class="box-accent"/>
+  <text x="62" y="164" class="box-title-w">SmartCoreIoHub (Tokio)</text>
+  <text x="62" y="180" class="mono-w">ESPHome · HCI · MQTT · UDP · WS</text>
+
+  <rect x="304" y="144" width="260" height="44" class="box"/>
+  <text x="322" y="164" class="box-title">Adaptive Multi-Path Router</text>
+  <text x="322" y="180" class="mono">p50 RTT · breaker · sleepy gate</text>
+
+  <rect x="584" y="144" width="236" height="44" class="box"/>
+  <text x="602" y="164" class="box-title">Unified MIoT Spec &amp; State</text>
+  <text x="602" y="180" class="mono">EventBus · diff · local groups</text>
+
+  <rect x="840" y="144" width="236" height="44" class="box"/>
+  <text x="858" y="164" class="box-title">Lifeguard 3-State Health</text>
+  <text x="858" y="180" class="mono">Online/Suspect/Offline · EMA/p90</text>
+
+  <!-- Left Column: Transports & Native Brands -->
+  <rect x="24" y="218" width="526" height="248" class="panel"/>
+  <text x="44" y="244" class="sec-title">1. Xiaomi / MIoT Transports &amp; 16+ Native LAN Brands</text>
+
+  <rect x="44" y="258" width="232" height="58" class="box"/>
+  <text x="58" y="279" class="box-title">Central Hub &amp; XiaomiHub Link</text>
+  <text x="58" y="296" class="mono">mTLS / SSH ~1–2 ms direct</text>
+  <text x="58" y="310" class="mono">Link v1 :18089 &amp; link.sock</text>
+
+  <rect x="296" y="258" width="234" height="58" class="box"/>
+  <text x="310" y="279" class="box-title">LAN miIO &amp; Rooted Gateways</text>
+  <text x="310" y="296" class="mono">UDP :54321 · local_standby</text>
+  <text x="310" y="310" class="mono">dual-gw failover · push diff</text>
+
+  <rect x="44" y="330" width="232" height="58" class="box"/>
+  <text x="58" y="351" class="box-title">16+ Native Brand Adapters</text>
+  <text x="58" y="368" class="mono">Gree · Midea · Daikin · Pana</text>
+  <text x="58" y="382" class="mono">Tuya · Haier · Bosch · Hue</text>
+
+  <rect x="296" y="330" width="234" height="58" class="box"/>
+  <text x="310" y="351" class="box-title">Cloud &amp; Auto Room Sync</text>
+  <text x="310" y="368" class="mono">HTTP / MQTT · scenes · OAuth</text>
+  <text x="310" y="382" class="mono">15m Mi Home room sync + guard</text>
+
+  <rect x="44" y="402" width="486" height="48" class="panel-amber"/>
+  <text x="60" y="423" class="box-title">Self-Healing, Anti-Flap &amp; Migration</text>
+  <text x="60" y="439" class="mono">Mesh reset self-heal · SHA-256 rollback · HAOS slim optimizer</text>
+
+  <!-- Right Column: BLE / Mesh, Video & Energy -->
+  <rect x="570" y="218" width="526" height="248" class="panel-green"/>
+  <text x="590" y="244" class="sec-title">2. BLE Mesh 1.0/2.0, ESP32 Proxies, Video &amp; Energy</text>
+
+  <rect x="590" y="258" width="234" height="58" class="box"/>
+  <text x="604" y="279" class="box-title">ESPHome Proxy Pool (:6053)</text>
+  <text x="604" y="296" class="mono">Noise NNpsk0 · co-TX stagger</text>
+  <text x="604" y="310" class="mono">GATT 0x1828 · dynamic runner</text>
+
+  <rect x="842" y="258" width="234" height="58" class="box"/>
+  <text x="856" y="279" class="box-title">BLE Mesh 1.0/2.0 &amp; MiBeacon</text>
+  <text x="856" y="296" class="mono">0x038F · SIG HSL · 0xFE95</text>
+  <text x="856" y="310" class="mono">BTHome v1/v2 · 256-SEQ WAL</text>
+
+  <rect x="590" y="330" width="234" height="58" class="box"/>
+  <text x="604" y="351" class="box-title">Lossless WebRTC Video</text>
+  <text x="604" y="368" class="mono">go2rtc 60s sleep · G2H :8554</text>
+  <text x="604" y="382" class="mono">P2P locks · RTSP · ONVIF</text>
+
+  <rect x="842" y="330" width="234" height="58" class="box"/>
+  <text x="856" y="351" class="box-title">SGCC / CSG Grid &amp; AI Steward</text>
+  <text x="856" y="368" class="mono">tiered tariff · daily cost</text>
+  <text x="856" y="382" class="mono">XiaoAI voice · LLM rules</text>
+
+  <rect x="590" y="402" width="486" height="48" class="box"/>
+  <text x="606" y="423" class="box-title">Zero-Idle Overhead &amp; Local-First Isolation</text>
+  <text x="606" y="439" class="mono">60s video sleep · Fake-IP immune · nearest-room auto-assign</text>
+
+  <!-- Bottom Row: SmartCore Bridges & HA UI -->
+  <rect x="24" y="484" width="1072" height="176" class="panel"/>
+  <text x="44" y="510" class="sec-title">3. SmartCore Rust Bridges &amp; Native Home Assistant UI</text>
+
+  <rect x="44" y="524" width="246" height="116" class="box"/>
+  <text x="60" y="546" class="box-title">SmartCore HomeKit Bridge</text>
+  <text x="60" y="564" class="mono">smartcore-hap · lossless</text>
+  <text x="60" y="582" class="mono">keep pairings &amp; rooms</text>
+  <text x="60" y="598" class="mono">OmniSwitchboard loop guard</text>
+  <text x="60" y="614" class="mono">in-process zero-hop sync</text>
+
+  <rect x="306" y="524" width="246" height="116" class="box"/>
+  <text x="322" y="546" class="box-title">SmartCore Matter 1.3 Bridge</text>
+  <text x="322" y="564" class="mono">smartcore-matter · pure Rust</text>
+  <text x="322" y="582" class="mono">no Node.js / matter-server</text>
+  <text x="322" y="598" class="mono">multi-fabric Apple + Google</text>
+  <text x="322" y="614" class="mono">HAMH one-click migration</text>
+
+  <rect x="568" y="524" width="246" height="116" class="box"/>
+  <text x="584" y="546" class="box-title">SmartCore Gemini Home</text>
+  <text x="584" y="564" class="mono">smartcore-gemini · local</text>
+  <text x="584" y="582" class="mono">entity curation &amp; area map</text>
+  <text x="584" y="598" class="mono">voice audit &amp; room aliases</text>
+  <text x="584" y="614" class="mono">sub-ms local dispatch</text>
+
+  <rect x="830" y="524" width="246" height="116" class="box"/>
+  <text x="846" y="546" class="box-title">Shadow-DOM HA Panel</text>
+  <text x="846" y="564" class="mono">4-tab Mi Home device modal</text>
+  <text x="846" y="582" class="mono">light groups &amp; flex-switch</text>
+  <text x="846" y="598" class="mono">energy dual-axis charts</text>
+  <text x="846" y="614" class="mono">dark mode &amp; mobile UX</text>
+
+  <!-- Vertical Connectors -->
+  <line x1="287" y1="200" x2="287" y2="218" class="arrow-blue"/>
+  <line x1="833" y1="200" x2="833" y2="218" class="arrow-blue"/>
+  <line x1="287" y1="466" x2="287" y2="484" class="arrow"/>
+  <line x1="833" y1="466" x2="833" y2="484" class="arrow"/>
+</svg>

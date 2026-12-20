@@ -23,6 +23,7 @@ A **local-first, sub-5ms, zero third-party library** multi-ecosystem Home Assist
 
 ### Table of Contents
 
+* [Architecture Overview](#architecture-overview)
 * [Companion Ecosystem Projects](#companion-ecosystem-projects)
 * [Key Features](#key-features)
 * [Installation and One-QR Setup](#installation-and-one-qr-setup)
@@ -33,6 +34,10 @@ A **local-first, sub-5ms, zero third-party library** multi-ecosystem Home Assist
 * [Dark Mode, Mobile & Verified Performance](#dark-mode-mobile--verified-performance)
 * [Quick FAQ (English)](#quick-faq-english)
 * [Safety, Documentation, and License](#safety-documentation-and-license)
+
+### Architecture Overview
+
+![UniHome Architecture Overview](docs/architecture.svg)
 
 ### Companion Ecosystem Projects
 
@@ -217,6 +222,7 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 
 ### 目录
 
+* [架构总览](#架构总览)
 * [关联项目与生态选型](#关联项目与生态选型)
 * [核心能力一览](#核心能力一览)
 * [快速安装与一次扫码](#快速安装与一次扫码)
@@ -230,6 +236,10 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 * [实测性能与体积指标](#实测性能与体积指标)
 * [高频问答精选（FAQ）](#高频问答精选faq)
 * [安全、文档与许可](#安全文档与许可)
+
+### 架构总览
+
+![UniHome 系统架构总览](docs/architecture_zh.svg)
 
 ### 关联项目与生态选型
 
