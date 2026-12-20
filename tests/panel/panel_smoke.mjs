@@ -84,6 +84,7 @@ for (const m of `${src}\n${rootSrc}`.matchAll(/\bt\.([a-z_0-9]+)/g)) assert.ok(m
 assert.equal(P.deviceType({ model: "lumi.gateway.mgl03", entities: [] }), "gateway");
 assert.equal(P.deviceType({ model: "cuco.plug.v3", entities: [{ platform: "switch", primary: true }] }), "plug");
 assert.equal(P.deviceType({ model: "x.y.z", entities: [{ platform: "cover", primary: true }] }), "cover");
+assert.equal(P.deviceType({ model: "yunmi.kettle.v19", entities: [{ platform: "water_heater", primary: true }] }), "water_heater");
 assert.equal(P.deviceIcon({ model: "a.sensor_ht.b", entities: [{ platform: "sensor", device_class: "humidity", primary: true }] }), "water-percent");
 assert.match(P.sparkline([1, 2, 3]), /polyline/);
 assert.doesNotMatch(P.sparkline([1]), /polyline/);
