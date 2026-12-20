@@ -27,7 +27,7 @@ from homeassistant.core import Context, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 
 from .._util import get_device_by_did, iter_device_entries, iter_entity_entries, iter_pairs
-from ..const import DOMAIN
+from ..const import DOMAIN, feature_enabled
 from .light_group_state import GroupMemberStore
 
 _LOG = logging.getLogger(__name__)
@@ -1247,6 +1247,13 @@ class UniHomeLightGroupEntity(LightEntity):
         await super().async_added_to_hass()
         self._refresh_consensus()
         self._resubscribe()
+        if feature_enabled(self.rt, "primary_labels"):
+            try:
+                from ..primary_label import ensure_primary_label
+
+                ensure_primary_label(self.hass, self.entity_id)
+            except Exception:
+                _LOG.debug("cannot tag UniHome light group %s", self.entity_id, exc_info=True)
 
     async def async_will_remove_from_hass(self) -> None:
         self._unsub()

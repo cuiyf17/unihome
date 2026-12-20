@@ -18,7 +18,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.entity import Entity
 
 from . import _util
-from .const import DOMAIN, PLATFORMS
+from .const import DOMAIN, PLATFORMS, feature_enabled
 from .core.stack_adapter import kind_str
 from unihome.core.customizes.names import clean_spec_label
 from unihome.core.device_classify import is_lumi_motion_model, is_zigbee_or_lumi_device
@@ -517,6 +517,12 @@ class UniHomeEntity(Entity):
             if isinstance(icon, str) and icon.strip():
                 self._attr_icon = icon.strip()
             cat = opts.get("entity_category")
+            if (
+                not cat
+                and opts.get("settings_group") == "feature"
+                and feature_enabled(rt, "feature_settings_as_config")
+            ):
+                cat = "config"
             if cat == "config" and kind_str(getattr(desc, "platform", "")) in ("sensor", "binary_sensor", "event"):
                 cat = "diagnostic"
             ec = _ENTITY_CAT_MAP.get(cat) if isinstance(cat, str) else None
@@ -650,6 +656,25 @@ class UniHomeEntity(Entity):
             self.async_on_remove(sub_ent(self))
         else:
             self.async_on_remove(self.rt.subscribe(self.did, self._on_push))
+        self._maybe_tag_primary()
+
+    def _maybe_tag_primary(self) -> None:
+        """Attach the opt-in ``unihome_primary`` label to a primary entity."""
+        if not feature_enabled(self.rt, "primary_labels"):
+            return
+        if not getattr(self.desc, "primary", False):
+            return
+        if getattr(self, "_attr_entity_category", None) in (
+            EntityCategory.CONFIG,
+            EntityCategory.DIAGNOSTIC,
+        ):
+            return
+        try:
+            from .primary_label import ensure_primary_label
+
+            ensure_primary_label(self.hass, self.entity_id)
+        except Exception:
+            _LOG.debug("cannot tag UniHome primary entity %s", self.entity_id, exc_info=True)
 
     async def async_will_remove_from_hass(self) -> None:
         self._cancel_coalesce()

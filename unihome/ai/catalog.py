@@ -15,13 +15,14 @@ import math
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from unihome.core.spec import INT_FORMATS, NUMERIC_FORMATS, DeviceSpec, SpecProperty
 
 MAX_DEVICES = 60
 MAX_CHARS = 24_000
+MAX_CHARS_PER_DEVICE = 0
 MAX_PROPS_PER_DEVICE = 16
 MAX_ACTIONS_PER_DEVICE = 6
 MAX_ENUM = 24
@@ -246,6 +247,8 @@ def device_from_spec(
     *,
     room: str = "",
     state: Mapping[tuple[int, int], Any] | None = None,
+    max_props: int = MAX_PROPS_PER_DEVICE,
+    sensors_first: bool = False,
 ) -> AiDevice:
     """An :class:`AiDevice` from a MIoT spec and the hub's cached values."""
     state = state or {}
@@ -270,7 +273,13 @@ def device_from_spec(
                 continue
             ap = _ai_prop(ident(svc.name, p.name, svc.siid), p, state.get((p.siid, p.piid)))
             (writable if p.writable else readonly).append(ap)
-    props = tuple((writable + readonly)[:MAX_PROPS_PER_DEVICE])
+    if sensors_first:
+        readable_sensors = [x for x in readonly if x.unit]
+        other_readonly = [x for x in readonly if not x.unit]
+        ordered = readable_sensors + writable + other_readonly
+    else:
+        ordered = writable + readonly
+    props = tuple(ordered[: max(0, int(max_props))])
 
     risk = risk_of(kind, services, name)
     actions: list[AiAction] = []
@@ -349,6 +358,7 @@ def build_catalog(
     *,
     max_devices: int = MAX_DEVICES,
     max_chars: int = MAX_CHARS,
+    max_chars_per_device: int = MAX_CHARS_PER_DEVICE,
 ) -> Catalog:
     """Number the devices ``d1..dN`` and render them within the budget."""
     cat = Catalog()
@@ -360,6 +370,16 @@ def build_catalog(
             continue
         alias = f"d{len(cat.devices) + 1}"
         text = json.dumps(device_prompt(alias, d), ensure_ascii=False, separators=(",", ":"))
+        if max_chars_per_device > 0 and len(text) > max_chars_per_device and d.props:
+            trimmed = d.props
+            while trimmed and len(text) > max_chars_per_device:
+                trimmed = trimmed[:-1]
+                text = json.dumps(
+                    device_prompt(alias, replace(d, props=trimmed)),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            d = replace(d, props=trimmed)
         if size + len(text) + 1 > max_chars:
             cat.omitted += 1
             continue

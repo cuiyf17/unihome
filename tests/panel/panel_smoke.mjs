@@ -2521,4 +2521,40 @@ try {
   assert.deepEqual(el._fl().map((x) => x.msg), ["keep_upper", "keep_lower"]);
 }
 
+// Opt-in fridge card: the icon, sensor-pill suppression and temperature
+// subtitle only appear when the YAML/feature flag is on.
+{
+  const fhass = {
+    language: "en",
+    states: {
+      "sensor.fridge_freezer": { state: "-18", attributes: { unit_of_measurement: "°C" } },
+      "sensor.fridge_fridge": { state: "4", attributes: { unit_of_measurement: "°C" } },
+      "binary_sensor.fridge_door": { state: "on", attributes: {} },
+    },
+    connection: { sendMessagePromise: async () => ({}), subscribeMessage: async () => () => {} },
+    callService: async () => {},
+  };
+  const fdev = {
+    did: "f1", name: "Kitchen Fridge", model: "midea.fridge.test", category: "fridge",
+    online: true, path: "miio_lan", kind: "miio_lan",
+    entities: [
+      { key: "freezer_actual_temp", platform: "sensor", name: "Freezer", entity_id: "sensor.fridge_freezer", primary: true, unit: "°C" },
+      { key: "refrigerator_actual_temp", platform: "sensor", name: "Fridge", entity_id: "sensor.fridge_fridge", unit: "°C" },
+      { key: "refrigerator_door", platform: "binary_sensor", name: "Door", entity_id: "binary_sensor.fridge_door" },
+    ],
+  };
+  const fr = new P.UniHomePanel();
+  fr._hass = fhass;
+  fr._s.langPref = "en";
+  fr._ss({ features: { fridge_card: false } });
+  assert.notEqual(P.deviceIcon(fdev), "fridge-outline");
+  assert.equal(fr._ps(fdev), true);
+  assert.equal(fr._devCard(fdev).includes(" · Fridge 4°"), false);
+  fr._ss({ features: { fridge_card: true } });
+  assert.equal(P.deviceIcon(fdev), "fridge-outline");
+  assert.equal(fr._ps(fdev), false);
+  assert.equal(fr._devCard(fdev).includes(" · Fridge 4°"), true);
+  fr._ss({ features: { fridge_card: false } });
+}
+
 console.log("panel smoke ok");

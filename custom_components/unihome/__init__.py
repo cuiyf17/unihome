@@ -14,20 +14,19 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
-try:
-    from homeassistant.helpers import config_validation as cv
-except ImportError:
-    cv = None  # type: ignore[assignment]
-
 from ._bootstrap import ensure_core_importable
 from .const import (
     CONF_CENTRAL_CLIENT_ID,
     CONF_MODE,
+    DEFAULT_FEATURES,
     DOMAIN,
     MODE_CLOUD,
     MODE_LOCAL,
     PLATFORMS,
+    YAML_OPTIONS_KEY,
     merged_options,
+    normalize_yaml_options,
+    yaml_options,
 )
 from ._util import (
     accepts_kw as _accepts_kw,
@@ -49,15 +48,39 @@ def _fallback_config_schema(cfg: dict[str, Any]) -> dict[str, Any]:
     return cfg
 
 
-if cv is None or not hasattr(cv, "config_entry_only_config_schema"):
-    class _FallbackCV:
-        @staticmethod
-        def config_entry_only_config_schema(_domain: str) -> Any:
-            return _fallback_config_schema
+def _advanced_yaml_schema() -> Any:
+    """Validate the optional ``unihome:`` block in configuration.yaml."""
+    try:
+        import voluptuous as vol
+        from homeassistant.helpers import config_validation as cv
+    except ImportError:
+        return _fallback_config_schema
+    ai = vol.Schema({
+        vol.Optional("catalog_max_devices"): vol.All(vol.Coerce(int), vol.Range(min=1, max=10000)),
+        vol.Optional("catalog_max_chars"): vol.All(vol.Coerce(int), vol.Range(min=100, max=10_000_000)),
+        vol.Optional("catalog_max_chars_per_device"): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=10_000_000)
+        ),
+        vol.Optional("catalog_max_props_per_device"): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=1024)
+        ),
+        vol.Optional("catalog_sensors_first"): cv.boolean,
+    })
+    features = vol.Schema({
+        vol.Optional(key): cv.boolean for key in DEFAULT_FEATURES
+    })
+    return vol.Schema(
+        {
+            vol.Optional(DOMAIN): vol.Schema({
+                vol.Optional("ai"): ai,
+                vol.Optional("features"): features,
+            })
+        },
+        extra=vol.ALLOW_EXTRA,
+    )
 
-    cv = _FallbackCV()  # type: ignore[assignment]
 
-CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+CONFIG_SCHEMA = _advanced_yaml_schema()
 
 _LOG = logging.getLogger(__name__)
 _PRELOAD_LOCK = threading.Lock()
@@ -71,8 +94,9 @@ INJECT_PROBE = "probe"                     # TCP probe for xiaomihub detection
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    hass.data.setdefault(DOMAIN, {})
-    if not ensure_core_importable() and INJECT_STACK_FACTORY not in hass.data[DOMAIN]:
+    data = hass.data.setdefault(DOMAIN, {})
+    data[YAML_OPTIONS_KEY] = normalize_yaml_options(config.get(DOMAIN))
+    if not ensure_core_importable() and INJECT_STACK_FACTORY not in data:
         _LOG.error(
             "UniHome bundled core (_lib/unihome) is missing; install unihome.zip via HACS or GitHub Releases and restart Home Assistant"
         )
@@ -152,7 +176,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         from .ecosystems.lan_brands import sanitize_stored_lan_brands
 
         sanitize_stored_lan_brands(hass, entry)
-    options = merged_options(dict(entry.options))
+    options = merged_options(dict(entry.options), yaml_options(hass))
     options[CONF_MODE] = entry.data.get(CONF_MODE, MODE_LOCAL)
     _apply_log_level(options["log_level"], preserve_more_verbose=True)
 
