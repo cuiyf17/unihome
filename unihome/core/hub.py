@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from unihome.core import bus as topics
 from unihome.core.bus import EventBus
+from unihome.core.device_classify import is_sleepy_device_info
 from unihome.core.device_state import (
     DeviceAvailability,
     DeviceCapabilities,
@@ -47,6 +48,7 @@ from unihome.core.types import (
     DEFAULT_PRIORITY,
     ActionCall,
     DeviceInfo,
+    Event,
     PropKey,
     PropValue,
     TransportKind,
@@ -69,9 +71,37 @@ _LOG = logging.getLogger(__name__)
 
 _UNRANKED = 1000
 _LAN_VERIFY_TIMEOUT_S = 5.0
-_LAN_CENTRAL_WAKE_TIMEOUT_S = 3.0
-_LAN_WAKE_COOLDOWN_S = 120.0
 _LAN_VERIFY_REPROBE_DELAY_S = 0.25
+_MAINS_ACTUATOR_SERVICES = frozenset({
+    "switch", "light", "outlet", "curtain", "fan", "air-conditioner",
+    "thermostat", "heater", "humidifier", "dehumidifier", "air-purifier",
+    "airer", "vacuum", "water-heater", "kettle", "cooker", "washer",
+    "dishwasher", "oven", "microwave", "motor-controller", "valve",
+})
+
+
+def _is_battery_only_spec(spec: DeviceSpec | None) -> bool:
+    """Return True when *spec* exposes a battery service/prop and no mains actuator service."""
+    if spec is None:
+        return False
+    services = getattr(spec, "services", None)
+    svc_names = (
+        {str(getattr(svc, "name", "") or "").lower() for svc in services.values()}
+        if isinstance(services, Mapping)
+        else set()
+    )
+    if svc_names & _MAINS_ACTUATOR_SERVICES:
+        return False
+    if "battery" in svc_names:
+        return True
+    iter_props = getattr(spec, "iter_props", None)
+    if callable(iter_props):
+        for p in iter_props():
+            urn_name = str(getattr(getattr(p, "urn", None), "name", "") or "").lower()
+            p_name = str(getattr(p, "name", "") or "").lower()
+            if urn_name == "battery-level" or p_name == "battery-level":
+                return True
+    return False
 
 # Virtual siid=90 MiBeacon readings (xiaomihub / BLE_LOCAL) -> candidate MIoT spec prop names.
 _VIRTUAL_SENSOR_SIID = 90
@@ -85,11 +115,11 @@ _VIRTUAL_PROP_NAMES: dict[int, tuple[str, ...]] = {
     7: ("no-one-duration", "no-motion-duration"),
     8: ("submersion-state", "water-leak"),
     9: ("smoke-status", "smoke-concentration", "status"),
-    20: ("near-occupancy", "customized-property-1"),
+    20: ("near-occupancy", "customized-property-1", "customized-property-2"),
     21: ("no-one-duration",),
     22: ("has-someone-duration",),
     23: ("occupancy-status",),
-    24: ("customized-property-1",),
+    24: ("customized-property-1", "customized-property-2"),
     25: ("moisture", "soil-moisture"),
     26: ("conductivity", "soil-conductivity"),
     27: ("hcho-density", "formaldehyde"),
@@ -107,6 +137,16 @@ _VIRTUAL_PROP_NAMES: dict[int, tuple[str, ...]] = {
 # BleAdapter direct virtual readings (siid 2..5) -> semantic index in _VIRTUAL_PROP_NAMES.
 # Keys 10 (action) and 11 (rssi) are reserved by XiaomiHub's SENSOR_SIID=90 table,
 # so BLE-only virtual props use 20..24 to avoid RSSI/action collisions.
+_BLE_BUTTON_VIRTUAL_SIID = 6
+_BLE_BUTTON_VIRTUAL_EIID = 1
+_BLE_BUTTON_EVENT_NAMES: dict[str, tuple[str, ...]] = {
+    "single": ("click", "press", "single-click"),
+    "double": ("double-click", "double_click"),
+    "long": ("long-press", "long_press"),
+    "hold": ("long-press", "long_press", "hold"),
+}
+
+
 _BLE_TO_VIRTUAL_PIID: dict[tuple[int, int], int] = {
     (2, 1): 1,   # temperature
     (2, 2): 2,   # humidity
@@ -375,6 +415,7 @@ class Hub:
         self._dev_specs: dict[str, DeviceSpec] = {}
         self._virtual_index: dict[int, tuple[DeviceSpec, dict[int, tuple[int, int, Any]]]] = {}
         self._bridging: set[PropKey] = set()
+        self._bridging_events: set[tuple[str, int, int]] = set()
         self.spec_errors: dict[str, str] = {}      # did -> why its spec could not be resolved
         self.refresh_filter: Callable[[str, list[PropKey]], list[PropKey]] | None = None
         self._device_listeners: tuple[Callable[[DeviceInfo, bool], None], ...] = ()
@@ -678,9 +719,52 @@ class Hub:
                 return fallback_key
         return PropKey(did, 2, 1)
 
-    def _lan_verify_candidates(self, did: str) -> tuple[list[Any], list[Any]]:
+    def _has_connected_realtime_online(self, avail: Mapping[Any, bool]) -> bool:
+        """Return True when a connected ``CENTRAL_MIPS`` or ``CLOUD_MQTT`` path votes online."""
+        for k, v in avail.items():
+            if v is not True:
+                continue
+            k_src = k[0] if isinstance(k, tuple) else k
+            if k_src not in (TransportKind.CENTRAL_MIPS, TransportKind.CLOUD_MQTT):
+                continue
+            if isinstance(k, tuple):
+                orig = self._all_origins.get(k[1])
+                if (
+                    orig is not None
+                    and not getattr(orig, "_stopped", False)
+                    and not getattr(orig, "_stopping", False)
+                    and bool(
+                        getattr(
+                            orig,
+                            "connected",
+                            getattr(getattr(orig, "health", None), "connected", True),
+                        )
+                    )
+                ):
+                    return True
+            else:
+                trs = [
+                    t
+                    for t in (getattr(self.router, "transports", ()) or ())
+                    if getattr(t, "kind", None) is k_src
+                ]
+                if not trs or any(
+                    not getattr(t, "_stopped", False)
+                    and not getattr(t, "_stopping", False)
+                    and bool(
+                        getattr(
+                            t,
+                            "connected",
+                            getattr(getattr(t, "health", None), "connected", True),
+                        )
+                    )
+                    for t in trs
+                ):
+                    return True
+        return False
+
+    def _lan_verify_candidates(self, did: str) -> list[Any]:
         cloud_trs: list[Any] = []
-        central_trs: list[Any] = []
         for t in getattr(self.router, "transports", ()) or ():
             if getattr(t, "_stopping", False) or getattr(t, "_stopped", False):
                 continue
@@ -695,13 +779,7 @@ class Hub:
                 and can_reach(did)
             ):
                 cloud_trs.append(t)
-            elif (
-                kind is TransportKind.CENTRAL_MIPS
-                and getattr(t, "connected", getattr(getattr(t, "health", None), "connected", False))
-                and can_reach(did)
-            ):
-                central_trs.append(t)
-        return cloud_trs, central_trs
+        return cloud_trs
 
     def _sole_miio_lan_offline_origin(
         self, did: str, false_entries: list[tuple[Any, Any]]
@@ -714,34 +792,20 @@ class Hub:
             )
             if not is_miio:
                 return None
-        cloud_trs, central_trs = self._lan_verify_candidates(did)
-        if not cloud_trs and not central_trs:
-            return None
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return None
         return false_entries[0][1]
 
-    def _schedule_lan_offline_verify(
-        self, did: str, miio_origin: Any, *, wake_only: bool = False
-    ) -> bool:
+    def _schedule_lan_offline_verify(self, did: str, miio_origin: Any) -> bool:
         cur = self._lan_verify_tasks.get(did)
         if cur is not None and not cur.done():
             return True
-        now = time.monotonic()
-        if wake_only and (now - self._lan_verify_last_ts.get(did, 0.0)) < _LAN_WAKE_COOLDOWN_S:
-            return False
         if len(self._lan_verify_last_ts) >= 4096 and did not in self._lan_verify_last_ts:
             self._lan_verify_last_ts.clear()
-        self._lan_verify_last_ts[did] = now
+        self._lan_verify_last_ts[did] = time.monotonic()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return False
-        task = loop.create_task(
-            self._verify_lan_offline(did, miio_origin=miio_origin, wake_only=wake_only)
-        )
+        task = loop.create_task(self._verify_lan_offline(did, miio_origin=miio_origin))
         self._lan_verify_tasks[did] = task
 
         def _cleanup(done: asyncio.Task[None]) -> None:
@@ -773,11 +837,9 @@ class Hub:
                 topics.AvailEvent(did, False, TransportKind.MIIO_LAN, origin=miio_origin),
             )
 
-    async def _verify_lan_offline(
-        self, did: str, *, miio_origin: Any, wake_only: bool = False
-    ) -> None:
+    async def _verify_lan_offline(self, did: str, *, miio_origin: Any) -> None:
         key = self._pick_liveness_key(did)
-        cloud_trs, central_trs = self._lan_verify_candidates(did)
+        cloud_trs = self._lan_verify_candidates(did)
         for ct in cloud_trs:
             verdict: bool | None = None
             with contextlib.suppress(TimeoutError, Exception):
@@ -793,25 +855,9 @@ class Hub:
                         await reprobe(did, timeout=1.5)
                 return
             if verdict is False:
-                if not wake_only:
-                    self._finalize_lan_offline(did, miio_origin)
+                self._finalize_lan_offline(did, miio_origin)
                 return
-        for cm in central_trs:
-            with contextlib.suppress(TimeoutError, Exception):
-                await asyncio.wait_for(
-                    cm.get_props([key]),
-                    timeout=_LAN_CENTRAL_WAKE_TIMEOUT_S,
-                )
-            reprobe = getattr(miio_origin, "probe_device_now", None)
-            if callable(reprobe):
-                await asyncio.sleep(_LAN_VERIFY_REPROBE_DELAY_S)
-                reprobed = False
-                with contextlib.suppress(Exception):
-                    reprobed = bool(await reprobe(did, timeout=1.5))
-                if reprobed:
-                    return
-        if not wake_only:
-            self._finalize_lan_offline(did, miio_origin)
+        self._finalize_lan_offline(did, miio_origin)
 
     def _set_avail(
         self,
@@ -825,7 +871,6 @@ class Hub:
         key: Any = self._origin_key(source, origin)
         online = bool(online)
         avail = rec.availability
-        prev_val = avail.get(key)
         cleared = avail.pop(None, None) is not None if source is not None else False
         if self._known_origin_tokens:
             stale = [
@@ -871,17 +916,6 @@ class Hub:
                         false_entries.append((k, orig_all))
             if has_confirmed:
                 merged = True
-                if (
-                    source is TransportKind.MIIO_LAN
-                    and online is False
-                    and prev_val is not False
-                ):
-                    cloud_trs, central_trs = self._lan_verify_candidates(rec.info.did)
-                    if cloud_trs or central_trs:
-                        with contextlib.suppress(RuntimeError):
-                            self._schedule_lan_offline_verify(
-                                rec.info.did, origin, wake_only=True
-                            )
             elif has_active_false:
                 deferred = False
                 if (
@@ -890,10 +924,15 @@ class Hub:
                     and rec.info.online is not False
                 ):
                     miio_orig = self._sole_miio_lan_offline_origin(rec.info.did, false_entries)
-                    if miio_orig is not None and self._schedule_lan_offline_verify(
-                        rec.info.did, miio_orig, wake_only=False
-                    ):
-                        deferred = True
+                    if miio_orig is not None:
+                        if (
+                            self._has_connected_realtime_online(avail)
+                            or is_sleepy_device_info(rec.info)
+                            or _is_battery_only_spec(self._dev_specs.get(rec.info.did))
+                        ):
+                            deferred = True
+                        elif self._lan_verify_candidates(rec.info.did):
+                            deferred = self._schedule_lan_offline_verify(rec.info.did, miio_orig)
                 if deferred:
                     merged = True
                 else:
@@ -937,11 +976,82 @@ class Hub:
         if self._set_avail(rec, source, bool(online), origin=origin) and self._device_listeners:
             self._emit_device(rec.info, False)
 
+    def _bridge_ble_button_event(self, did: str, ev: Any) -> None:
+        ev_key = (did, _BLE_BUTTON_VIRTUAL_SIID, _BLE_BUTTON_VIRTUAL_EIID)
+        if ev_key in self._bridging_events:
+            return
+        spec = self._dev_specs.get(did)
+        if spec is None:
+            return
+        press: str | None = None
+        button: int | None = None
+        for a in getattr(ev, "args", None) or ():
+            if not isinstance(a, Mapping):
+                continue
+            if press is None:
+                raw_p = a.get("press") or a.get("action")
+                if isinstance(raw_p, str) and raw_p.strip():
+                    press = raw_p.strip().lower()
+            if button is None:
+                raw_b = a.get("button")
+                if isinstance(raw_b, int) and not isinstance(raw_b, bool):
+                    button = raw_b
+        if not press:
+            return
+        want_names = _BLE_BUTTON_EVENT_NAMES.get(press)
+        if want_names is None:
+            return
+        primary_svcs = [
+            svc for svc in spec.services.values() if svc.name in ("switch-sensor-for-ble", "switch-sensor")
+        ]
+        other_svcs = [
+            svc for svc in spec.services.values() if svc.name not in ("switch-sensor-for-ble", "switch-sensor")
+        ]
+        target = None
+        for svc in (*primary_svcs, *other_svcs):
+            for e in svc.events.values():
+                if (e.siid, e.eiid) == (_BLE_BUTTON_VIRTUAL_SIID, _BLE_BUTTON_VIRTUAL_EIID):
+                    continue
+                if e.name.lower() in want_names:
+                    target = e
+                    break
+            if target is not None:
+                break
+        if target is None:
+            return
+        bridged_args = (
+            [{"piid": target.arguments[0], "value": button}]
+            if target.arguments and button is not None
+            else []
+        )
+        ts = getattr(ev, "ts", None)
+        eff_ts = time.monotonic() if ts is None else float(ts)
+        self._bridging_events.add(ev_key)
+        try:
+            self.bus.publish(
+                topics.EVENT,
+                Event(
+                    did=did,
+                    siid=target.siid,
+                    eiid=target.eiid,
+                    args=bridged_args,
+                    ts=eff_ts,
+                    source=getattr(ev, "source", None),
+                ),
+            )
+        finally:
+            self._bridging_events.discard(ev_key)
+
     def _on_event(self, ev: Any) -> None:
         did = getattr(ev, "did", None)
         if not did:
             return
-        if getattr(ev, "siid", None) != S400_EVENT_SIID or getattr(ev, "eiid", None) != S400_EVENT_EIID:
+        ev_siid = getattr(ev, "siid", None)
+        ev_eiid = getattr(ev, "eiid", None)
+        if ev_siid == _BLE_BUTTON_VIRTUAL_SIID and ev_eiid == _BLE_BUTTON_VIRTUAL_EIID:
+            self._bridge_ble_button_event(did, ev)
+            return
+        if ev_siid != S400_EVENT_SIID or ev_eiid != S400_EVENT_EIID:
             return
         rec = self._devices.get(did)
         if rec is None or not is_s400_model(rec.info.model):
@@ -1071,7 +1181,7 @@ class Hub:
             idx: dict[int, tuple[int, int, Any]] = {}
             for k, names in _VIRTUAL_PROP_NAMES.items():
                 for want in names:
-                    if k in (20, 24) and want == "customized-property-1" and not is_occ_spec:
+                    if k in (20, 24) and want in ("customized-property-1", "customized-property-2") and not is_occ_spec:
                         continue
                     p = by_name.get(want)
                     if p is None:

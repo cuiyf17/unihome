@@ -39,6 +39,8 @@ def test_classify_power_source_variants() -> None:
     assert classify_power_source("linp.switch.s2", "switch") is PowerSource.MAINS
     assert classify_power_source("lumi.curtain.acn002", "curtain") is PowerSource.MAINS
     assert classify_power_source("cuco.plug.v3", "plug") is PowerSource.MAINS
+    assert classify_power_source("rhj.sensor_occupy.l730a", "sensor") is PowerSource.MAINS
+    assert classify_power_source("linp.sensor_occupy.es4b", "sensor") is PowerSource.MAINS
     assert classify_power_source("miaomiaoce.sensor_ht.t2", "sensor") is PowerSource.BATTERY
     assert classify_power_source("loock.lock.v5", "lock") is PowerSource.BATTERY
     assert classify_power_source("lumi.remote.b186acn01", "remote") is PowerSource.EVENT_ONLY

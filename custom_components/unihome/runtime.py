@@ -3224,7 +3224,9 @@ class UniHomeRuntime:
             if callable(can_reach):
                 with contextlib.suppress(Exception):
                     if not can_reach(did):
-                        return False
+                        has_p = getattr(t, "has_push", None)
+                        if not (callable(has_p) and bool(has_p(did))):
+                            return False
             push_only = getattr(t, "is_push_only_read", None)
             if callable(push_only):
                 is_po = False
@@ -3839,6 +3841,19 @@ class UniHomeRuntime:
                         return True
                 except Exception:
                     continue
+            h = getattr(t, "health", None)
+            if h is not None and getattr(h, "connected", True) is False:
+                continue
+            is_sb = getattr(t, "is_standby_for", None)
+            if callable(is_sb):
+                with contextlib.suppress(Exception):
+                    if is_sb(did):
+                        continue
+            has_p = getattr(t, "has_push", None)
+            if callable(has_p):
+                with contextlib.suppress(Exception):
+                    if has_p(did):
+                        return True
         return False
 
     @staticmethod
@@ -7852,11 +7867,20 @@ class UniHomeRuntime:
         metrics = None if callable(fast_summary) else self.path_metrics(did)
         paths = []
         for name, t in (_transports if _transports is not None else self._router_transports()):
+            kind_s = sa.kind_str(t.kind)
             try:
-                if not t.can_reach(did):
-                    continue
+                reachable = bool(t.can_reach(did))
             except Exception:
                 continue
+            if not reachable:
+                if kind_s not in LOCAL_KINDS:
+                    continue
+                has_p = getattr(t, "has_push", None)
+                try:
+                    if not (callable(has_p) and bool(has_p(did))):
+                        continue
+                except Exception:
+                    continue
             h = getattr(t, "health", None)
             if fast_summary is not None:
                 p50, is_open = fast_summary(t, did, name)
@@ -7868,7 +7892,7 @@ class UniHomeRuntime:
                 p50 = getattr(h, "rtt_ms_ewma", None)
             paths.append({
                 "name": name,
-                "kind": sa.kind_str(t.kind),
+                "kind": kind_s,
                 "p50_ms": p50,
                 "available": bool(getattr(h, "connected", False)) and not is_open,
             })
@@ -7883,6 +7907,17 @@ class UniHomeRuntime:
                     chosen_p50 = p_row["p50_ms"]
                     break
         fallbacks = list(route.get("fallbacks") or [p["name"] for p in paths[1:]])
+        promoted_local_push = False
+        if not pinned and (not chosen_kind or chosen_kind in bdg.CLOUD_KINDS):
+            for p_row in paths:
+                if p_row.get("available") and p_row.get("kind") in LOCAL_KINDS and p_row.get("kind") != "ble":
+                    if chosen_path and chosen_path != p_row["name"] and chosen_path not in fallbacks:
+                        fallbacks.insert(0, chosen_path)
+                    chosen_path = p_row["name"]
+                    chosen_kind = p_row["kind"]
+                    chosen_p50 = p_row.get("p50_ms")
+                    promoted_local_push = True
+                    break
         ble = getattr(getattr(self, "stack", None), "ble", None)
         can_reach_ble = getattr(ble, "can_reach", None) if ble is not None else None
         router_push = getattr(router, "push_sources", None)
@@ -7925,7 +7960,11 @@ class UniHomeRuntime:
         explain = (
             {"order": [chosen_path, *fallbacks], "reason": "ble_push"}
             if promoted_ble
-            else self._badge_explain(did, route)
+            else (
+                {"order": [chosen_path, *fallbacks], "reason": "local_push"}
+                if promoted_local_push
+                else self._badge_explain(did, route)
+            )
         )
         state_row["badge"] = bdg.route_badge(state_row, explain, lang=self.language)
         if (

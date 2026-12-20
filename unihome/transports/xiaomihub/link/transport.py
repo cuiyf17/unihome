@@ -110,22 +110,27 @@ class LinkedXiaomiHubTransport(Transport):
         return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
 
     def is_device_offline_authoritative(self, did: str) -> bool:
-        """Return False when disconnected or the underlying xiaomihub bridge is offline."""
+        """Return False for passive BLE ``blt.*``, proxy ``proxy.*``, disconnected links, or an offline bridge."""
+        if did.startswith(("blt.", "proxy.")):
+            return False
         if self._active == "mqtt" and self._fallback is not None:
             return self._fallback.is_device_offline_authoritative(did)
         return bool(self.health.connected) and self._active == "link" and self._bridge_online is not False
 
     def _mark_confirmed_online(self, did: str, *, emit: bool = True) -> bool:
         now = time.monotonic()
+        dev = self._devs.get(did)
+        was_offline = dev is not None and dev.online is False
         was_confirmed = self.is_device_confirmed_online(did)
         if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
             self._confirmed_online_dids.clear()
         self._confirmed_online_dids[did] = now
-        if was_confirmed:
+        if was_offline and dev is not None and self._bridge_online is not False:
+            dev.online = True
+        if was_confirmed and not was_offline:
             return False
         if emit and not self._is_excluded(did):
-            dev = self._devs.get(did)
-            if dev is not None and self._link_online(dev):
+            if dev is not None and self._bridge_online is not False:
                 self._publish_avail(did, True, force=True)
         return True
 

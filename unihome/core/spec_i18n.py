@@ -456,14 +456,14 @@ def _clean_label(text: str | None) -> str | None:
     s = text.strip()
     if not s or s.isascii() or not _cjk(s):
         return s
+    if "(" in s or "（" in s:
+        cleaned = _ZH_PAREN_RE.sub(_drop_noisy_paren, s).strip()
+        if cleaned:
+            s = cleaned
     if "," in s or "，" in s:
         cleaned = _ZH_TRAILING_NOTE_RE.sub("", s).strip()
         if cleaned:
             s = cleaned
-    if "(" in s or "（" in s:
-        cleaned = _ZH_PAREN_RE.sub(_drop_noisy_paren, s).strip()
-        if cleaned:
-            return cleaned
     return s
 
 

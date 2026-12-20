@@ -507,6 +507,10 @@ _SENSOR_CLASS: dict[str, str] = {
     "remaining-hot-water": "volume_storage",
     "hot-water-volume": "volume_storage",
     "program-finish-time": "timestamp",
+    "body-distance": "distance",
+    "detection-distance": "distance",
+    "target-distance": "distance",
+    "approach-distance": "distance",
 }
 
 # value units that must agree with a device class, else the class is dropped
@@ -530,6 +534,7 @@ _CLASS_UNITS: dict[str, frozenset[str]] = {
     "sound_pressure": frozenset({"dB"}),
     "volume_flow_rate": frozenset({"L/min", "m³/h"}),
     "volume_storage": frozenset({"L", "mL", "m³", "gal", "fl. oz.", "ft³", "CCF", "MCF"}),
+    "distance": frozenset({"m", "cm", "mm", "km"}),
 }
 
 # unit HA needs for a class when the spec has none (power-consumption without a unit is kWh)
@@ -615,6 +620,12 @@ _UNIT_MAP = {
     "dBm": "dBm",
     "metre": "m",
     "meter": "m",
+    "metres": "m",
+    "meters": "m",
+    "centimetre": "cm",
+    "centimeter": "cm",
+    "millimetre": "mm",
+    "millimeter": "mm",
     "cm": "cm",
     "mm": "mm",
     "km": "km",
@@ -1297,6 +1308,8 @@ class _Builder:
         if platform is Platform.SENSOR:
             if p.name in ("download-speed", "upload-speed") and not ent.unit:
                 ent.unit = "B/s"
+            elif p.name == "body-distance" and not ent.unit:
+                ent.unit = "m"
             ent.device_class = sensor_class(p.name, ent.unit)
             if p.value_list:
                 ent.device_class = "enum"

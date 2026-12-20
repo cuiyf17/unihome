@@ -26,7 +26,11 @@ from itertools import islice
 from typing import Any
 
 from unihome.core.bus import AVAILABILITY, DEVICES, EVENT, PROP, AvailEvent, DevicesEvent, EventBus
-from unihome.core.device_classify import LUMI_MOTION_MODEL_PREFIXES, MAINS_OCCUPANCY_MODELS
+from unihome.core.device_classify import (
+    LUMI_MOTION_MODEL_PREFIXES,
+    MAINS_OCCUPANCY_MODELS,
+    is_sleepy_device_info,
+)
 from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
@@ -1422,8 +1426,17 @@ class GatewayRootTransport(Transport):
             fn(self._excluded)
 
     def is_device_offline_authoritative(self, did: str) -> bool:
-        """Return True only while the rooted gateway MQTT bridge is connected."""
-        return bool(self.health.connected and self.bridge.connected)
+        """Return True only while connected and *did* is actively owned and non-sleepy."""
+        if did.startswith(("blt.", "proxy.")):
+            return False
+        if not (self.health.connected and self.bridge.connected):
+            return False
+        if self._is_foreign_unheard_mesh(did):
+            return False
+        dev = self.bridge.devices.get(did)
+        if dev is not None and is_sleepy_device_info(dev):
+            return False
+        return True
 
     # -- discovery ---------------------------------------------------------
     def add_devices(self, devices: Iterable[DeviceInfo], *, gateway_did: str | None = None) -> int:

@@ -7,6 +7,20 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.20] - 2026-12-21
+
+### Fixed
+
+- **Wi-Fi Zero-Wake Availability (Plan A)** (`unihome/core/hub.py`, `tests/core/test_sleepy_and_multi_source_availability.py`): Suppress unilateral `miio_lan` false-offline without probing/waking when `central_mips` or `cloud_mqtt` is connected & online (or the device is sleepy/battery-only), keeping strict no-cache `cloud_http` probing only for legacy QR-only mains devices.
+- **Multi-Gateway & 7-Category Offline Hardening** (`unihome/transports/central_mips/transport.py`, `unihome/transports/xiaomihub/transport.py`, `unihome/transports/xiaomihub/link/transport.py`, `unihome/transports/gateway_root/mqtt_bridge.py`, `unihome/transports/esphome_mesh/health.py`, `tests/gwroot/test_rtt_and_partial.py`, `tests/ble/test_esphome_mesh_health.py`): Prevent local hubs from vetoing `blt.*`, `proxy.*`, absent/roamed DIDs, foreign unheard Mesh subdevices, or sleepy devices; classify `MAINS_OCCUPANCY_MODELS` (e.g., `rhj.sensor_occupy.l730a`, `linp.sensor_occupy.es4b`) as `PowerSource.MAINS`.
+- **Linp & `blt.*` Local Link, Event Bridging & Recovery Fixes** (`custom_components/unihome/runtime.py`, `custom_components/unihome/event.py`, `unihome/core/hub.py`, `unihome/ble/objects.py`, `unihome/transports/cloud/http_transport.py`, `unihome/transports/cloud/mqtt_transport.py`, `unihome/transports/central_mips/transport.py`, `unihome/transports/xiaomihub/link/transport.py`):
+  - Recognize `central_mips` push-only local links (`pushAvailable=True, specV2Access=False`) in route state, panel badges, `_sleepy_blt_effective_srcs()`, and `_has_local_reach()`.
+  - Bridge local BLE / XiaomiHub virtual button events (`(6, 1)`) to MIoT Spec switch events (`click` / `double-click` / `long-press`) and add `"long"` alias handling in `event.py`.
+  - Bridge `es4b` / `es5b` `0x5413` (`(4, 12)`) virtual occupancy readings to `customized-property-2` and add `0x5C01` (temperature), `0x5C02` (humidity), and `0x561C` (device reset) MiBeacon decoders.
+  - Recover initially-offline `blt.*` / `proxy.*` devices immediately on live `cloud_mqtt`, `central_mips`, and `xiaomihub/link` traffic.
+  - Prevent Xiaomi Cloud stale `isOnline=false` false-offlines on quiet event/presence `blt.*` devices (`linp.sensor_ht.ks1bp`, `linp.sensor_occupy.*`, `rhj.sensor_occupy.l730a`, `lumi.motion.bmgl01`, etc.) while preserving dead-battery offline detection on periodic thermometers, contact, flood, smoke, and nightlight sensors.
+  - Clean parenthetical Chinese MIoT label notes before trailing comma stripping in `spec_i18n.py` (fixing unclosed `(` on `linp-es2` `有人无人(...)` labels), and add `distance` sensor class/unit mappings with `"m"` fallback for unitless `body-distance` (`linp-hb01` `prop 3.3`).
+
 ## [0.6.19] - 2026-12-21
 
 ### Fixed

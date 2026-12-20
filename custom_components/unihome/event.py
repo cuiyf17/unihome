@@ -66,6 +66,7 @@ def event_types(desc: Any) -> list[str]:
 _ACTION_ALIASES: dict[str, tuple[str, ...]] = {
     "single": ("click", "press"),
     "double": ("double-click", "double_click"),
+    "long": ("long-press", "long_press", "hold", "long_click_press"),
     "hold": ("long-press", "long_press", "long_click_press"),
 }
 

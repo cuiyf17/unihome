@@ -164,8 +164,9 @@ class XiaomiHubTransport(Transport):
         return False
 
     def is_device_offline_authoritative(self, did: str) -> bool:
-        """Return False when disconnected or the xiaomihub bridge itself is offline."""
-        del did
+        """Return False for passive BLE ``blt.*``, proxy ``proxy.*``, disconnected links, or an offline bridge."""
+        if did.startswith(("blt.", "proxy.")):
+            return False
         return bool(self.health.connected) and self._bridge_online is not False
 
     def is_push_only_read(self, did: str) -> bool:

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from unihome.core.device_classify import is_mains_occupancy_model
 from unihome.transports._common import is_sleepy_mesh_model
 
 _LOG = logging.getLogger(__name__)
@@ -234,6 +235,8 @@ def classify_power_source(
         return PowerSource.EVENT_ONLY
     if any(tok in m for tok in _EVENT_ONLY_TOKENS) and cat not in _MAINS_CATEGORIES:
         return PowerSource.EVENT_ONLY
+    if is_mains_occupancy_model(model):
+        return PowerSource.MAINS
     if is_sleepy_mesh_model(model, category):
         return PowerSource.BATTERY
     if cat in _BATTERY_CATEGORY_TOKENS:

@@ -471,10 +471,16 @@ class CloudMqttTransport(Transport):
     def _note_live_traffic(self, did: str) -> None:
         if not did or did in self._excluded:
             return
+        was_confirmed = self.is_device_confirmed_online(did)
         if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
             self._confirmed_online_dids.clear()
         self._confirmed_online_dids[did] = time.monotonic()
-        if did in self._explicit_offline_dids or did in self._disconnect_offline_dids:
+        is_stateless = did.startswith(("blt.", "proxy."))
+        if (
+            did in self._explicit_offline_dids
+            or did in self._disconnect_offline_dids
+            or (is_stateless and (not was_confirmed or did not in self._online_dids))
+        ):
             self._explicit_offline_dids.discard(did)
             self._disconnect_offline_dids.discard(did)
             self._online_dids.add(did)

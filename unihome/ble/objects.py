@@ -255,6 +255,7 @@ _FLOAT_SPECS: dict[int, tuple[str, float, float]] = {
     0x4C08: ("humidity", 0.0, 100.0),
     0x4805: ("illuminance", 0.0, 200000.0),
     0x4807: ("illuminance", 0.0, 200000.0),
+    0x5C01: ("temperature", -60.0, 125.0),
 }
 
 _BTN_PRESS_NIBBLE: dict[int, str] = {0xC: "single", 0xD: "double", 0xE: "long"}
@@ -908,6 +909,7 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x5003: _dec_battery,
     0x5403: _dec_battery,
     0x5803: _dec_battery,
+    0x5C02: _dec_humi_flex,
     0x5C03: _dec_battery,
     0x6003: _dec_battery,
     0x5201: _dec_battery_low,
@@ -921,6 +923,7 @@ _DECODERS: dict[int, Callable[[int, bytes, int], list[Reading]]] = {
     0x560C: _dec_button_nibble,
     0x560D: _dec_button_nibble,
     0x560E: _dec_button_nibble,
+    0x561C: _dec_device_reset,
     0x5661: _dec_es5b_custom_event,
     **dict.fromkeys(_BOOL_KEYS, _dec_bool),
     **dict.fromkeys(_FLOAT_SPECS, _dec_float_range),

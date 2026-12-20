@@ -28,6 +28,35 @@ _OUTAGE_WINDOW_S = 30.0
 _CONFIRMED_ONLINE_TTL_S = 1800.0
 SLOW_S = 3.0   # one cloud call slower than this is logged (once per window) with what it was
 
+_STATELESS_BLT_MODEL_TOKENS: tuple[str, ...] = (
+    ".remote.",
+    ".button.",
+    ".knob.",
+    ".sensor_occupy.",
+    ".sensor_motion.",
+    ".motion.",
+    ".lock.",
+    ".ks1bp",
+)
+_STATELESS_BLT_URN_TOKENS: tuple[str, ...] = (
+    ":occupancy-sensor:",
+    ":motion-sensor:",
+    ":remote-control:",
+    ":switch-sensor:",
+    ":lock:",
+)
+
+
+def _is_stateless_event_or_presence_blt(dev: DeviceInfo) -> bool:
+    """Return True for quiet event/presence BLE ``blt.*`` models whose cloud ``isOnline`` is unreliable."""
+    if not dev.did.startswith("blt."):
+        return False
+    m = str(dev.model or "").strip().lower()
+    if any(tok in m for tok in _STATELESS_BLT_MODEL_TOKENS):
+        return True
+    u = str(dev.urn or "").strip().lower()
+    return any(tok in u for tok in _STATELESS_BLT_URN_TOKENS)
+
 
 class CloudHttpTransport(Transport):
     kind = TransportKind.CLOUD_HTTP
@@ -247,6 +276,9 @@ class CloudHttpTransport(Transport):
             return res
 
         devs = await self._timed(_fetch_devices, "device list")
+        for d in devs:
+            if d.online is False and _is_stateless_event_or_presence_blt(d):
+                d.online = True
         prev_devices = self._devices
         new_devices = {d.did: d for d in devs}
         self._devices = new_devices

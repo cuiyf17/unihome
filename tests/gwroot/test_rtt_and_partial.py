@@ -280,11 +280,24 @@ async def test_failed_initial_ping_retries_quickly(bus, fake_mqtt):
 
 
 async def test_gateway_root_offline_authoritative_matches_connection_state(bus, fake_mqtt):
-    t = GatewayRootTransport(bus, GatewayRootConfig(get_timeout=3.0), mqtt_client=fake_mqtt)
+    devs = [
+        DeviceInfo(did="lumi.lock1", model="lumi.lock.aq1", protocol="zigbee"),
+        DeviceInfo(did="20001", model="lemesh.light.wy0c15", protocol="mesh", parent_did="gw_other"),
+    ]
+    t = GatewayRootTransport(
+        bus,
+        GatewayRootConfig(get_timeout=3.0, gateway_did="gw_self", devices=devs),
+        mqtt_client=fake_mqtt,
+    )
     assert t.is_device_offline_authoritative("lumi.switch1") is False
     await t.start()
     try:
         assert t.is_device_offline_authoritative("lumi.switch1") is True
+        assert t.is_device_offline_authoritative("blt.3.sensor") is False
+        assert t.is_device_offline_authoritative("proxy.gw1.ac1") is False
+        assert t.is_device_offline_authoritative("lumi.lock1") is False
+        assert t._is_foreign_unheard_mesh("20001") is True
+        assert t.is_device_offline_authoritative("20001") is False
     finally:
         await t.stop()
     assert t.is_device_offline_authoritative("lumi.switch1") is False

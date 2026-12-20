@@ -16,7 +16,7 @@ from typing import Any
 
 from unihome.core import bus as B
 from unihome.core.bus import EventBus
-from unihome.core.device_classify import NON_MIOT_DID_PREFIXES, is_sleepy_wifi_device_info
+from unihome.core.device_classify import NON_MIOT_DID_PREFIXES, is_sleepy_device_info
 from unihome.core.native import get_native_core
 from unihome.core.types import (
     ActionCall,
@@ -1212,15 +1212,15 @@ class CentralMipsTransport(Transport):
         return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
 
     def is_device_offline_authoritative(self, did: str) -> bool:
-        """Return False when link is down or *did* is unmanaged/sleepy-Wi-Fi on this hub."""
-        if not self.connected:
+        """Return False when link is down or *did* is passive BLE, proxy, absent, unmanaged, or sleepy."""
+        if not self.connected or did.startswith(("blt.", "proxy.")):
             return False
         dev = self._devices.get(did)
         if dev is None:
-            return True
+            return False
         if not _flag_enabled(dev.extra.get("specV2Access")) and not _flag_enabled(dev.extra.get("pushAvailable")):
             return False
-        if is_sleepy_wifi_device_info(dev):
+        if is_sleepy_device_info(dev):
             return False
         return True
 
@@ -1228,16 +1228,18 @@ class CentralMipsTransport(Transport):
         if not did:
             return False
         now = time.monotonic()
+        dev = self._devices.get(did)
+        was_offline = dev is not None and dev.online is False
         was_confirmed = self.is_device_confirmed_online(did)
         if len(self._confirmed_online_dids) >= 8192 and did not in self._confirmed_online_dids:
             self._confirmed_online_dids.clear()
         self._confirmed_online_dids[did] = now
-        if was_confirmed:
+        if was_offline and dev is not None:
+            dev.online = True
+        if was_confirmed and not was_offline:
             return False
-        if emit and did not in self._excluded:
-            dev = self._devices.get(did)
-            if dev is not None and dev.online is not False:
-                self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, True, self.kind, origin=self))
+        if emit and did not in self._excluded and dev is not None:
+            self.bus.publish(B.AVAILABILITY, B.AvailEvent(did, True, self.kind, origin=self))
         return True
 
     def _publish_devices(self, old: dict[str, DeviceInfo], new: dict[str, DeviceInfo]) -> None:
