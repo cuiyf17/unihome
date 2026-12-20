@@ -921,3 +921,130 @@ def test_clean_spec_label_and_names_wiring() -> None:
     })
     assert [p.piid for p in match_props(spec, ["fault"])] == [1]
     assert [p.piid for p in match_props(spec, ["key_left_"])] == [2]
+
+
+async def test_light_mode_labels_use_translation_fallback() -> None:
+    from unihome.core.spec_i18n import localize
+
+    spec = parse_spec({
+        "type": f"urn:{NS}:device:light:0000A001:test:1",
+        "services": [
+            _s(
+                2,
+                "light",
+                [
+                    _p(1, "on", "bool"),
+                    _p(
+                        2,
+                        "mode",
+                        "uint8",
+                        vlist=[(0, "Reading"), (1, "Night Light"), (2, "Wake Up"), (3, "CustomGlow")],
+                    ),
+                ],
+            )
+        ],
+    })
+    descs = build_entities(spec, "fake.light.v1")
+    # Spec translation overrides fallback for index 0; built-in zh-Hans fills indices 1 and 2; unknown stays raw.
+    localized = localize(
+        spec,
+        descs,
+        {"v:2:2:0": "护眼阅读"},
+        lang="zh-Hans",
+    )
+    by = _by_key(localized)
+    assert by["light_2"].options["role_value_labels"]["mode"] == {
+        0: "护眼阅读",
+        1: "夜灯",
+        2: "唤醒",
+    }
+
+    # zh-Hant fallback uses Traditional Chinese when spec translation is absent.
+    localized_hant = localize(spec, descs, {}, lang="zh-Hant")
+    by_hant = _by_key(localized_hant)
+    assert by_hant["light_2"].options["role_value_labels"]["mode"] == {
+        0: "閱讀",
+        1: "夜燈",
+        2: "喚醒",
+    }
+
+    rt = FakeRt()
+    rt.hub = SimpleNamespace(spec_for=lambda _did: spec)
+    rt.lists[(2, 2)] = [(0, "Reading"), (1, "Night Light"), (2, "Wake Up"), (3, "CustomGlow")]
+    li = UniHomeLight(rt, SimpleNamespace(did="l_mode", model="fake.light.v1", name="Light"), by["light_2"])
+
+    assert li.effect_list == ["护眼阅读", "夜灯", "唤醒", "CustomGlow"]
+    rt.values[(2, 2)] = 1
+    assert li.effect == "夜灯"
+    rt.values[(2, 2)] = 3
+    assert li.effect == "CustomGlow"
+
+    # async_turn_on(effect=...) accepts both localized display labels and raw English spec descriptions.
+    await li.async_turn_on(effect="唤醒")
+    assert rt.last[(2, 2)] == 2
+    await li.async_turn_on(effect="Reading")
+    assert rt.last[(2, 2)] == 0
+    await li.async_turn_on(effect="Night Light")
+    assert rt.last[(2, 2)] == 1
+
+
+def test_feature_settings_as_config_and_primary_label_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from homeassistant.const import EntityCategory
+
+    from custom_components.unihome.core.primary_label import PRIMARY_LABEL, apply_primary_label
+    from custom_components.unihome.entity import UniHomeEntity
+
+    desc = EntityDesc(
+        Platform.SWITCH,
+        "switch_3_1",
+        "Auto Feature",
+        3,
+        props={"on": PropRef(3, 1)},
+        options={"settings_group": "feature"},
+    )
+    rt_off = FakeRt()
+    rt_off.option = lambda _k, default=None: {} if _k == "features" else default
+    ent_off = UniHomeEntity(rt_off, SimpleNamespace(did="d1", model="m", name="N"), desc)
+    assert getattr(ent_off, "_attr_entity_category", None) is None
+
+    rt_on = FakeRt()
+    rt_on.option = lambda _k, default=None: {"feature_settings_as_config": True} if _k == "features" else default
+    ent_on = UniHomeEntity(rt_on, SimpleNamespace(did="d1", model="m", name="N"), desc)
+    assert ent_on._attr_entity_category == EntityCategory.CONFIG
+
+    # apply_primary_label tags registry entry and safely no-ops without registries
+    assert apply_primary_label(None, "light.demo") is False
+
+    updated: dict[str, set[str]] = {}
+    fake_entry = SimpleNamespace(labels={"existing"})
+
+    class _FakeER:
+        def async_get(self, eid):
+            return fake_entry if eid == "light.demo" else None
+
+        def async_update_entity(self, eid, *, labels):
+            updated[eid] = set(labels)
+            fake_entry.labels = set(labels)
+
+    class _FakeLR:
+        def __init__(self):
+            self.labels = {}
+
+        def async_get_label(self, lid):
+            return self.labels.get(lid)
+
+        def async_create(self, name, **_kw):
+            obj = SimpleNamespace(label_id=PRIMARY_LABEL, name=name)
+            self.labels[PRIMARY_LABEL] = obj
+            return obj
+
+    fake_lr = _FakeLR()
+    import homeassistant.helpers.entity_registry as er_mod
+    import homeassistant.helpers.label_registry as lr_mod
+
+    monkeypatch.setattr(er_mod, "async_get", lambda _h: _FakeER())
+    monkeypatch.setattr(lr_mod, "async_get", lambda _h: fake_lr)
+    hass_stub = SimpleNamespace(data={})
+    assert apply_primary_label(hass_stub, "light.demo") is True
+    assert updated["light.demo"] == {"existing", PRIMARY_LABEL}
+    assert apply_primary_label(hass_stub, "light.demo") is False

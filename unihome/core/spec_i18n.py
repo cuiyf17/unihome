@@ -35,6 +35,121 @@ _SPECIAL: dict[str, tuple[str, ...]] = {
 # Standard MIoT Chinese fallbacks used when a spec's /i18n document omits standard elements.
 _ZH_CN_CACHE: tuple[dict[str, str], dict[str, str]] | None = None
 _ZH_HANT_CACHE: tuple[dict[str, str], dict[str, str]] | None = None
+_MODE_SEP_RE = re.compile(r"[-_\s]+")
+
+_LIGHT_MODE_ZH_CN: dict[str, str] = {
+    "reading": "阅读",
+    "lighting": "照明",
+    "wake up": "唤醒",
+    "wakeup": "唤醒",
+    "sleep aid": "助眠",
+    "sleepaid": "助眠",
+    "sleep": "助眠",
+    "night light": "夜灯",
+    "nightlight": "夜灯",
+    "night": "夜灯",
+    "tv": "观影",
+    "computer": "电脑",
+    "warmth": "温暖",
+    "warm": "温暖",
+    "hospitality": "会客",
+    "guest": "会客",
+    "entertainment": "娱乐",
+    "day": "日光",
+    "daylight": "日光",
+    "moon": "月光",
+    "moonlight": "月光",
+    "candle": "烛光",
+    "candlelight": "烛光",
+    "sunlight": "阳光",
+    "sun": "阳光",
+    "relax": "休闲",
+    "leisure": "休闲",
+    "study": "学习",
+    "normal": "普通",
+    "default": "普通",
+    "flash": "闪烁",
+    "color": "彩光",
+    "colour": "彩光",
+    "colorful": "炫彩",
+    "rainbow": "炫彩",
+    "movie": "电影",
+    "party": "派对",
+    "romance": "浪漫",
+    "romantic": "浪漫",
+    "office": "办公",
+    "work": "办公",
+    "bedtime": "睡前",
+    "bright": "明亮",
+    "soft": "柔和",
+    "auto": "自动",
+    "none": "无",
+    "music": "音乐",
+    "gaming": "游戏",
+    "game": "游戏",
+    "dining": "用餐",
+    "home": "回家",
+    "away": "离家",
+    "sunrise": "日出",
+    "sunset": "日落",
+    "focus": "专注",
+    "temperature": "色温",
+    "color temp": "色温",
+    "color temperature": "色温",
+    "breathing": "呼吸",
+    "breath": "呼吸",
+    "diy": "自定义",
+    "custom": "自定义",
+    "scene": "场景",
+    "favorite": "收藏",
+    "favourite": "收藏",
+    "morning": "晨间",
+    "evening": "晚间",
+}
+
+_LIGHT_MODE_ZH_HANT: dict[str, str] = {
+    **_LIGHT_MODE_ZH_CN,
+    "reading": "閱讀",
+    "wake up": "喚醒",
+    "wakeup": "喚醒",
+    "night light": "夜燈",
+    "nightlight": "夜燈",
+    "night": "夜燈",
+    "tv": "觀影",
+    "computer": "電腦",
+    "warmth": "溫暖",
+    "warm": "溫暖",
+    "hospitality": "會客",
+    "guest": "會客",
+    "entertainment": "娛樂",
+    "candle": "燭光",
+    "candlelight": "燭光",
+    "sunlight": "陽光",
+    "sun": "陽光",
+    "relax": "休閒",
+    "leisure": "休閒",
+    "study": "學習",
+    "flash": "閃爍",
+    "movie": "電影",
+    "party": "派對",
+    "office": "辦公",
+    "work": "辦公",
+    "auto": "自動",
+    "none": "無",
+    "music": "音樂",
+    "gaming": "遊戲",
+    "game": "遊戲",
+    "away": "離家",
+    "focus": "專注",
+    "temperature": "色溫",
+    "color temp": "色溫",
+    "color temperature": "色溫",
+    "diy": "自訂",
+    "custom": "自訂",
+    "scene": "場景",
+    "morning": "晨間",
+    "evening": "晚間",
+}
 
 
 def _build_zh_cn_tables() -> tuple[dict[str, str], dict[str, str]]:
@@ -370,6 +485,19 @@ def _fallback_tables(lang: str) -> tuple[dict[str, str], dict[str, str]] | None:
     return None
 
 
+def _fallback_mode_labels(lang: str) -> dict[str, str] | None:
+    if not lang:
+        return None
+    keys = site_keys(lang)
+    if not keys:
+        return None
+    if keys[0] in ("zh_hk", "zh_tw"):
+        return _LIGHT_MODE_ZH_HANT
+    if keys[0] == "zh_cn" or keys[0].startswith("zh"):
+        return _LIGHT_MODE_ZH_CN
+    return None
+
+
 def _element_obj(spec: DeviceSpec, short: str) -> Any:
     kind, siid, iid = short.split(":")
     s, i = int(siid), int(iid)
@@ -398,7 +526,8 @@ def localize(spec: DeviceSpec, descs: Iterable[Any], tr: Mapping[str, str],
     does not contain it (a hand written override, keys in ``locked``) is left as it is. Keys and
     roles are untouched, so unique ids stay the same in every language."""
     fb = _fallback_tables(lang)
-    if not tr and fb is None:
+    mode_fb = _fallback_mode_labels(lang)
+    if not tr and fb is None and mode_fb is None:
         return list(descs)
     locked_set = set(locked)
     out = []
@@ -474,14 +603,53 @@ def localize(spec: DeviceSpec, descs: Iterable[Any], tr: Mapping[str, str],
                     else:
                         name = f"{prefix} {el_tr}"
         labels = _value_labels(spec, d, tr) if tr else {}
-        if name == orig_name and not labels:
+        role_labels = _role_value_labels(spec, d, tr, mode_fb)
+        if name == orig_name and not labels and not role_labels:
             out.append(d)
             continue
         nd = copy.copy(d)
         nd.name = name
-        if labels:
-            nd.options = {**(getattr(d, "options", None) or {}), "value_labels": labels}
+        if labels or role_labels:
+            opts = {**(getattr(d, "options", None) or {})}
+            if labels:
+                opts["value_labels"] = labels
+            if role_labels:
+                opts["role_value_labels"] = role_labels
+            nd.options = opts
         out.append(nd)
+    return out
+
+
+def _role_value_labels(
+    spec: DeviceSpec,
+    d: Any,
+    tr: Mapping[str, str],
+    mode_fb: Mapping[str, str] | None,
+) -> dict[str, dict[Any, str]]:
+    props = getattr(d, "props", None) or {}
+    if not props:
+        return {}
+    plat = getattr(getattr(d, "platform", None), "value", getattr(d, "platform", ""))
+    is_light = str(plat).lower() == "light"
+    out: dict[str, dict[Any, str]] = {}
+    for role, ref in props.items():
+        if role == "value" or ref is None:
+            continue
+        p = spec.prop(int(ref.siid), int(ref.piid))
+        if p is None or not p.value_list:
+            continue
+        rmap: dict[Any, str] = {}
+        use_mode_fb = mode_fb is not None and is_light and role == "mode"
+        for idx, item in enumerate(p.value_list):
+            t = tr.get(f"v:{p.siid}:{p.piid}:{idx}") if tr else None
+            if not t and use_mode_fb and mode_fb is not None:
+                desc = getattr(item, "description", "") or ""
+                norm = _MODE_SEP_RE.sub(" ", desc.strip().lower()).strip()
+                t = mode_fb.get(norm)
+            if t:
+                rmap[item.value] = t
+        if rmap:
+            out[role] = rmap
     return out
 
 

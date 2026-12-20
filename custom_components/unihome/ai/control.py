@@ -15,6 +15,7 @@ Prompts and replies are never stored or logged; the audit keeps actions and shor
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import time
 from collections.abc import Callable, Mapping
@@ -26,7 +27,14 @@ from unihome.core import bus as topics
 from unihome.core.types import PropKey, PropValue
 
 from .._util import now_local, update_entry_options
-from ..const import DEFAULT_OPTIONS, DOMAIN, fast_copy
+from ..const import (
+    AI_DIRECT_LABEL,
+    DEFAULT_AI_CATALOG_BUDGETS,
+    DEFAULT_FEATURES,
+    DEFAULT_OPTIONS,
+    DOMAIN,
+    fast_copy,
+)
 
 if TYPE_CHECKING:
     from unihome.ai.catalog import Catalog
@@ -86,6 +94,16 @@ def ai_options(options: Mapping[str, Any] | None) -> dict[str, Any]:
     return fast_copy(DEFAULT_OPTIONS["ai"])
 
 
+def _ai_cfg_from_rt(rt: Any) -> dict[str, Any]:
+    opt_fn = getattr(rt, "option", None)
+    if callable(opt_fn):
+        ai_val = opt_fn("ai")
+        if isinstance(ai_val, Mapping):
+            return ai_options({"ai": ai_val})
+    entry_opts = getattr(getattr(rt, "entry", None), "options", None)
+    return ai_options(entry_opts if isinstance(entry_opts, Mapping) else None)
+
+
 class AiManager:
     __slots__ = (
         "__dict__",
@@ -128,7 +146,7 @@ class AiManager:
         self.hass = hass
         self.rt = rt
         self.hub = rt.hub
-        self.cfg: dict[str, Any] = ai_options(rt.entry.options)
+        self.cfg: dict[str, Any] = _ai_cfg_from_rt(rt)
         self._allowed: tuple[str, ...] = ()
         self._allowed_set: frozenset[str] = frozenset()
         self._sync_allowed()
@@ -293,7 +311,7 @@ class AiManager:
 
     def apply_options(self) -> None:
         """Re-read the AI settings and stored rules (called on every options change)."""
-        self.cfg = ai_options(self.rt.entry.options)
+        self.cfg = _ai_cfg_from_rt(self.rt)
         self._sync_allowed()
         self._cat = None
         self._cat_dirty = True
@@ -422,6 +440,46 @@ class AiManager:
     def allowed(self) -> list[str]:
         return list(self._allowed)
 
+    def _features(self) -> dict[str, bool]:
+        opt_fn = getattr(self.rt, "option", None)
+        if callable(opt_fn):
+            raw = opt_fn("features")
+            if isinstance(raw, Mapping):
+                return {**DEFAULT_FEATURES, **{k: bool(v) for k, v in raw.items() if k in DEFAULT_FEATURES}}
+        raw = (getattr(getattr(self.rt, "entry", None), "options", None) or {}).get("features")
+        if isinstance(raw, Mapping):
+            return {**DEFAULT_FEATURES, **{k: bool(v) for k, v in raw.items() if k in DEFAULT_FEATURES}}
+        return dict(DEFAULT_FEATURES)
+
+    def _catalog_budgets(self) -> dict[str, Any]:
+        out = dict(DEFAULT_AI_CATALOG_BUDGETS)
+        for key in DEFAULT_AI_CATALOG_BUDGETS:
+            val = self.cfg.get(key)
+            if val is not None:
+                out[key] = val
+        return out
+
+    def _device_has_ai_direct_label(self, did: str, *, _dev_reg: Any = None) -> bool:
+        if not self._features().get("ai_direct_label", False):
+            return False
+        dev_reg = _dev_reg
+        if dev_reg is None:
+            reg_lookups = getattr(self.rt, "_reg_lookups", None)
+            if callable(reg_lookups):
+                dev_reg, _ = reg_lookups()
+        if dev_reg is None:
+            return False
+        lookup = getattr(self.rt, "_lookup_ha_device", None)
+        ha_dev = lookup(dev_reg, did) if callable(lookup) else None
+        if ha_dev is None:
+            return False
+        labels = getattr(ha_dev, "labels", None) or ()
+        return AI_DIRECT_LABEL in labels
+
+    def should_skip_risk_confirm(self, did: str, *, _dev_reg: Any = None) -> bool:
+        """Return True only when ``features.ai_direct_label`` is on AND device carries ``ai_direct``."""
+        return self._device_has_ai_direct_label(did, _dev_reg=_dev_reg)
+
     def catalog(self) -> Catalog:
         from unihome.ai.catalog import Catalog, build_catalog, device_from_spec
 
@@ -430,6 +488,12 @@ class AiManager:
         now = time.monotonic()
         if self._cat is not None and not self._cat_dirty and now - self._cat_at < CATALOG_TTL_S:
             return self._cat
+        budgets = self._catalog_budgets()
+        max_devices = int(budgets["catalog_max_devices"])
+        max_chars = int(budgets["catalog_max_chars"])
+        max_chars_per_device = int(budgets["catalog_max_chars_per_device"])
+        max_props_per_device = int(budgets["catalog_max_props_per_device"])
+        sensors_first = bool(budgets["catalog_sensors_first"])
         devices = []
         if self._allowed:
             dev_reg, area_reg = self.rt._reg_lookups()
@@ -452,9 +516,24 @@ class AiManager:
                     continue
                 name, room = name_and_room(did, info, _dev_reg=dev_reg, _area_reg=area_reg)
                 devices.append(
-                    device_from_spec(did, name, spec, room=room or "", state=state_fn(did))
+                    device_from_spec(
+                        did,
+                        name,
+                        spec,
+                        room=room or "",
+                        state=state_fn(did),
+                        max_props=max_props_per_device,
+                        sensors_first=sensors_first,
+                    )
                 )
-        self._cat = build_catalog(devices)
+        self._cat = build_catalog(
+            devices,
+            max_devices=max_devices,
+            max_chars=max_chars,
+            max_chars_per_device=max_chars_per_device,
+            max_props_per_device=max_props_per_device,
+            sensors_first=sensors_first,
+        )
         self._cat_at = now
         self._cat_dirty = False
         if self._unsub is None:
@@ -764,11 +843,75 @@ class AiManager:
             context_note=context_note,
             fast=fast,
         )
+        if not dry_run and out.get("plan_id") and out.get("pending_confirm"):
+            await self._apply_ai_direct(out, lang=lang, source=source)
         if out.get("done"):
             self._cat_dirty = True
         if not dry_run and source in SPEAK_SOURCES:
             self.voice.spawn_answer(str(out.get("answer") or ""), lang)
         return out
+
+    async def _apply_ai_direct(self, out: dict[str, Any], *, lang: str | None, source: str) -> None:
+        if not self._features().get("ai_direct_label", False):
+            return
+        plan_id = out.get("plan_id")
+        pending = self.service._pending.get(plan_id) if isinstance(plan_id, str) else None
+        if pending is None or not pending.steps:
+            return
+        from unihome.ai.catalog import RISK_LOCK
+        from unihome.ai.client import strip_emoji
+        from unihome.ai.plan import _lock_safe
+        from unihome.ai.service import compose_answer
+
+        reg_lookups = getattr(self.rt, "_reg_lookups", None)
+        dev_reg = reg_lookups()[0] if callable(reg_lookups) else None
+        if dev_reg is None:
+            return
+        direct_steps = []
+        remaining_steps = []
+        for step in pending.steps:
+            is_direct = self._device_has_ai_direct_label(step.did, _dev_reg=dev_reg)
+            if is_direct and step.risk == RISK_LOCK and not _lock_safe(
+                None, step.kind, step.target, step.shown, step.args  # type: ignore[arg-type]
+            ):
+                is_direct = False
+            if is_direct:
+                # Keep step.risk intact so audit logs and undo lock protections remain enforced.
+                direct_steps.append(dataclasses.replace(step, needs_confirm=False))
+            else:
+                remaining_steps.append(step)
+        if not direct_steps:
+            return
+        if remaining_steps:
+            pending.steps = remaining_steps
+            out["pending_confirm"] = [s.to_dict() for s in remaining_steps]
+        else:
+            self.service._pending.pop(plan_id, None)
+            out["plan_id"] = None
+            out["pending_confirm"] = []
+        res = await self.executor.run(
+            direct_steps,
+            source=source,
+            reason=pending.reason,
+            cooldown=not out.get("fast"),
+        )
+        out["done"] = [*out.get("done", ()), *res.done]
+        out["skipped"] = [*out.get("skipped", ()), *res.skipped]
+        if out.get("batch") is None:
+            out["batch"] = res.batch
+        rejected = len((out.get("plan") or {}).get("rejected") or ())
+        reply = str((out.get("plan") or {}).get("reply") or "")
+        ans = compose_answer(
+            lang,
+            done=out["done"],
+            pending=out["pending_confirm"],
+            skipped=out["skipped"],
+            reply=reply,
+            rejected=rejected,
+        )
+        if self.service.strip_emoji and ans:
+            ans = strip_emoji(ans)
+        out["answer"] = ans
 
     async def compile_rule(self, text: str, lang: str | None) -> dict[str, Any]:
         from unihome.ai.rules import compile_rule

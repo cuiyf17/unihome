@@ -1,6 +1,7 @@
 """Constants for the UniHome Home Assistant integration."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ._bootstrap import ensure_core_importable
@@ -14,6 +15,30 @@ except ImportError:
     CLOUD_REGIONS = ("cn", "de", "sg", "us", "ru", "i2")
 
 DOMAIN = "unihome"
+DATA_YAML_OPTIONS = "yaml_options"
+AI_DIRECT_LABEL = "ai_direct"
+
+DEFAULT_AI_CATALOG_BUDGETS: dict[str, Any] = {
+    "catalog_max_devices": 60,
+    "catalog_max_chars": 24000,
+    "catalog_max_chars_per_device": 0,
+    "catalog_max_props_per_device": 16,
+    "catalog_sensors_first": False,
+}
+
+DEFAULT_FEATURES: dict[str, bool] = {
+    "primary_labels": False,
+    "fridge_card": False,
+    "ai_direct_label": False,
+    "feature_settings_as_config": False,
+}
+
+YAML_AI_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "catalog_max_devices": (1, 500),
+    "catalog_max_chars": (256, 500_000),
+    "catalog_max_chars_per_device": (0, 64_000),
+    "catalog_max_props_per_device": (1, 128),
+}
 
 CONF_MODE = "mode"
 MODE_CLOUD = "cloud"
@@ -230,7 +255,9 @@ DEFAULT_OPTIONS: dict[str, Any] = {
         "actions_enabled": True,                # the one switch that stops every AI action
         "steward": False,                       # "AI 管家" mode
         "steward_interval_s": 900,
+        **DEFAULT_AI_CATALOG_BUDGETS,
     },
+    "features": dict(DEFAULT_FEATURES),         # opt-in feature flags (YAML or stored)
     "ai_rules": [],                             # approved/pending local rules, see ai/rules.py
     "panel": {"hidden_tabs": []},               # optional top nav tabs hidden in UI
     "system_optimizer": {
@@ -243,7 +270,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
 CONF_CENTRAL_CLIENT_ID = "central_client_id"   # persistent hub client id
 LIVE_KEYS = frozenset({
     "pins", "device_homes", "light_groups", "ha_entity_cards", "central_pins", "filters", "display", "esphome", "sgcc", "customizes", "ecosystems", CONF_CENTRAL_CLIENT_ID,
-    "ai", "ai_rules", "panel", "log_level", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
+    "ai", "ai_rules", "features", "panel", "log_level", "ble_ssh_proxies", "ble_auto_discover_join", "ble_mesh_reset_self_heal",
     "auto_enable_switch_flex_mode", "auto_assign_ble_mesh_room", "video", "smartcore",
     "router_wan", "auto_import_xh", "system_optimizer",
 })
@@ -268,6 +295,99 @@ def fast_copy(v: Any) -> Any:
     if isinstance(v, set):
         return set(v)
     return v
+
+
+def _coerce_yaml_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _coerce_yaml_int(val: Any, lo: int, hi: int) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, float):
+        if val != val or val in (float("inf"), float("-inf")) or not val.is_integer():
+            return None
+        n = int(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            n = int(s, 10)
+        except ValueError:
+            return None
+    else:
+        return None
+    if n < lo:
+        return lo
+    if n > hi:
+        return hi
+    return n
+
+
+def normalize_yaml_options(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return allowlisted YAML overrides for ``ai`` catalog budgets and ``features``."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    raw_ai = raw.get("ai")
+    if isinstance(raw_ai, Mapping):
+        ai_out: dict[str, Any] = {}
+        for key in DEFAULT_AI_CATALOG_BUDGETS:
+            if key not in raw_ai:
+                continue
+            val = raw_ai[key]
+            if key in YAML_AI_INT_BOUNDS:
+                lo, hi = YAML_AI_INT_BOUNDS[key]
+                coerced_int = _coerce_yaml_int(val, lo, hi)
+                if coerced_int is not None:
+                    ai_out[key] = coerced_int
+            else:
+                coerced_bool = _coerce_yaml_bool(val)
+                if coerced_bool is not None:
+                    ai_out[key] = coerced_bool
+        if ai_out:
+            out["ai"] = ai_out
+    raw_features = raw.get("features")
+    if isinstance(raw_features, Mapping):
+        feat_out: dict[str, bool] = {}
+        for key in DEFAULT_FEATURES:
+            if key not in raw_features:
+                continue
+            coerced_bool = _coerce_yaml_bool(raw_features[key])
+            if coerced_bool is not None:
+                feat_out[key] = coerced_bool
+        if feat_out:
+            out["features"] = feat_out
+    return out
+
+
+def merge_yaml_options(
+    stored: Mapping[str, Any] | None,
+    yaml_opts: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Overlay allowlisted YAML ``ai`` and ``features`` keys onto ``stored`` without mutation."""
+    out = fast_copy(dict(stored)) if isinstance(stored, Mapping) else {}
+    norm = normalize_yaml_options(yaml_opts)
+    for section in ("ai", "features"):
+        override = norm.get(section)
+        if not isinstance(override, Mapping) or not override:
+            continue
+        base = out.get(section)
+        merged_sec = fast_copy(dict(base)) if isinstance(base, Mapping) else {}
+        merged_sec.update(override)
+        out[section] = merged_sec
+    return out
 
 
 def merged_options(options: dict[str, Any] | None) -> dict[str, Any]:

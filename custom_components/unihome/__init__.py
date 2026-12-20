@@ -9,6 +9,8 @@ import threading
 from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+import voluptuous as vol
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
@@ -23,11 +25,15 @@ from ._bootstrap import ensure_core_importable
 from .const import (
     CONF_CENTRAL_CLIENT_ID,
     CONF_MODE,
+    DATA_YAML_OPTIONS,
     DOMAIN,
     MODE_CLOUD,
     MODE_LOCAL,
     PLATFORMS,
+    YAML_AI_INT_BOUNDS,
+    merge_yaml_options,
     merged_options,
+    normalize_yaml_options,
 )
 from ._util import (
     accepts_kw as _accepts_kw,
@@ -57,7 +63,58 @@ if cv is None or not hasattr(cv, "config_entry_only_config_schema"):
 
     cv = _FallbackCV()  # type: ignore[assignment]
 
-CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+def _yaml_int_validator(lo: int, hi: int) -> Any:
+    def _validate(value: Any) -> int:
+        if isinstance(value, bool):
+            raise vol.Invalid("expected an integer, got boolean")
+        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf")) or not value.is_integer()):
+            raise vol.Invalid("expected an integer")
+        try:
+            num = int(value)
+        except (TypeError, ValueError) as err:
+            raise vol.Invalid(f"expected an integer: {err}") from err
+        if num < lo or num > hi:
+            raise vol.Invalid(f"value must be between {lo} and {hi}")
+        return num
+
+    return _validate
+
+
+_YAML_BOOL = cv.boolean if cv is not None and hasattr(cv, "boolean") else bool
+
+_AI_YAML_SCHEMA = vol.Schema(
+    {
+        vol.Optional(key): _yaml_int_validator(lo, hi)
+        for key, (lo, hi) in YAML_AI_INT_BOUNDS.items()
+    }
+    | {
+        vol.Optional("catalog_sensors_first"): _YAML_BOOL,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+
+_FEATURES_YAML_SCHEMA = vol.Schema(
+    {
+        vol.Optional("primary_labels"): _YAML_BOOL,
+        vol.Optional("fridge_card"): _YAML_BOOL,
+        vol.Optional("ai_direct_label"): _YAML_BOOL,
+        vol.Optional("feature_settings_as_config"): _YAML_BOOL,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+
+_DOMAIN_YAML_SCHEMA = vol.Schema(
+    {
+        vol.Optional("ai"): _AI_YAML_SCHEMA,
+        vol.Optional("features"): _FEATURES_YAML_SCHEMA,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+
+CONFIG_SCHEMA = vol.Schema(
+    {vol.Optional(DOMAIN): vol.Any(None, _DOMAIN_YAML_SCHEMA)},
+    extra=vol.ALLOW_EXTRA,
+)
 
 _LOG = logging.getLogger(__name__)
 _PRELOAD_LOCK = threading.Lock()
@@ -71,8 +128,10 @@ INJECT_PROBE = "probe"                     # TCP probe for xiaomihub detection
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    hass.data.setdefault(DOMAIN, {})
-    if not ensure_core_importable() and INJECT_STACK_FACTORY not in hass.data[DOMAIN]:
+    data = hass.data.setdefault(DOMAIN, {})
+    raw_yaml = config.get(DOMAIN) if isinstance(config, Mapping) else None
+    data[DATA_YAML_OPTIONS] = normalize_yaml_options(raw_yaml)
+    if not ensure_core_importable() and INJECT_STACK_FACTORY not in data:
         _LOG.error(
             "UniHome bundled core (_lib/unihome) is missing; install unihome.zip via HACS or GitHub Releases and restart Home Assistant"
         )
@@ -152,7 +211,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
         from .ecosystems.lan_brands import sanitize_stored_lan_brands
 
         sanitize_stored_lan_brands(hass, entry)
-    options = merged_options(dict(entry.options))
+    options = merged_options(merge_yaml_options(entry.options, data.get(DATA_YAML_OPTIONS)))
     options[CONF_MODE] = entry.data.get(CONF_MODE, MODE_LOCAL)
     _apply_log_level(options["log_level"], preserve_more_verbose=True)
 

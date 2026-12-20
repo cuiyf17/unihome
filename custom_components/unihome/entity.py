@@ -19,6 +19,7 @@ from homeassistant.helpers.entity import Entity
 
 from . import _util
 from .const import DOMAIN, PLATFORMS
+from .core.primary_label import apply_primary_label, feature_enabled
 from .core.stack_adapter import kind_str
 from unihome.core.customizes.names import clean_spec_label
 from unihome.core.device_classify import is_lumi_motion_model, is_zigbee_or_lumi_device
@@ -517,6 +518,12 @@ class UniHomeEntity(Entity):
             if isinstance(icon, str) and icon.strip():
                 self._attr_icon = icon.strip()
             cat = opts.get("entity_category")
+            if (
+                not cat
+                and opts.get("settings_group") == "feature"
+                and feature_enabled(rt, "feature_settings_as_config")
+            ):
+                cat = "config"
             if cat == "config" and kind_str(getattr(desc, "platform", "")) in ("sensor", "binary_sensor", "event"):
                 cat = "diagnostic"
             ec = _ENTITY_CAT_MAP.get(cat) if isinstance(cat, str) else None
@@ -650,6 +657,8 @@ class UniHomeEntity(Entity):
             self.async_on_remove(sub_ent(self))
         else:
             self.async_on_remove(self.rt.subscribe(self.did, self._on_push))
+        if getattr(self.desc, "primary", False) and feature_enabled(self.rt, "primary_labels"):
+            apply_primary_label(getattr(self, "hass", None), getattr(self, "entity_id", None))
 
     async def async_will_remove_from_hass(self) -> None:
         self._cancel_coalesce()
@@ -944,7 +953,13 @@ class UniHomeEntity(Entity):
         lst = self.vlist(role)
         if not lst:
             return []
-        return _disambiguate_labels([(v, str(d)) for v, d in lst])
+        rvl = self.desc_opts.get("role_value_labels")
+        tr = rvl.get(role) if isinstance(rvl, Mapping) else None
+        if isinstance(tr, Mapping):
+            raw = [(v, str(_map_get(tr, v, d))) for v, d in lst]
+        else:
+            raw = [(v, str(d)) for v, d in lst]
+        return _disambiguate_labels(raw)
 
     def label_of(self, role: str, value: Any) -> str | None:
         if role == "value":
@@ -1434,9 +1449,17 @@ class EntityManager:
         display_row_fn = self.rt.display_row
         value_fn = self.rt.value
         reg_arg = reg if use_reg else None
+        feat_as_cfg = feature_enabled(self.rt, "feature_settings_as_config")
         for d, _uid, platform, _is_disabled_default, has_value_ref, siid, piid, static_tpl in entries:
             eid, disabled = self.resolved_entity_state(did, d, platform, reg_arg)
             row = dict(static_tpl)
+            if (
+                feat_as_cfg
+                and not row.get("entity_category")
+                and row.get("settings_group") == "feature"
+                and platform not in ("sensor", "binary_sensor", "event")
+            ):
+                row["entity_category"] = "config"
             if "choices" in static_tpl:
                 row["choices"] = list(static_tpl["choices"])
             if "vrange" in static_tpl:

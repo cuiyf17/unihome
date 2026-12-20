@@ -89,7 +89,28 @@
 
 ---
 
-### 5. 升级、备份与卸载
+### 5. 可选 `configuration.yaml` 高级覆盖（启动时读取，不写入 `.storage`）
+
+UniHome 默认通过 UI 面板完成全部配置；如需为 **AI 目录预算** 或 **实验性功能开关** 设置只读 YAML 覆盖，可在 `configuration.yaml` 顶层添加可选的 `unihome:` 段（仅接受以下白名单键，未知键会被忽略或拒绝；启动时叠加到内存视图，**绝不会**写入 `entry.options` 或 `.storage`，移除某键后重启即回退到已保存值或默认值）：
+
+```yaml
+unihome:
+  ai:
+    catalog_max_devices: 60          # 默认 60（范围 1..500）
+    catalog_max_chars: 24000         # 默认 24000（范围 256..500000）
+    catalog_max_chars_per_device: 0  # 默认 0 = 关闭（范围 0..64000）
+    catalog_max_props_per_device: 16 # 默认 16（范围 1..128）
+    catalog_sensors_first: false     # 默认 false；true = 传感器优先于控制属性
+  features:
+    primary_labels: false            # 默认 false
+    fridge_card: false               # 默认 false
+    ai_direct_label: false           # 默认 false；仅当同时给 HA 设备打上 ai_direct 标签时跳过风险确认（永不绕过门锁禁止解锁）
+    feature_settings_as_config: false # 默认 false
+```
+
+---
+
+### 6. 升级、备份与卸载
 
 - **日常升级**：在 HACS / Marketplace 点击更新后重启 HA；手动安装只需用新版 `unihome.zip` 覆盖 `custom_components/unihome/` 后重启。所有已保存的账号凭据、设备名称、房间偏好与多生态配置保存在 HA `.storage` 与 ConfigEntry 中，升级不会丢失。
 - **备份建议**：如正准备从 `xiaomi_home` / `xiaomi_miot` / `xiaomi_gateway3` 等旧集成迁移，务必先在 **UniHome → 高级 → 切换助理** 执行一次预演并保留自动生成的 **SHA-256 快照**。
@@ -127,7 +148,26 @@
 2. Select **Cloud + Local** (recommended) or **Local only**.
 3. Open **UniHome -> Advanced -> Cloud account** in the sidebar, verify your region (`cn`, `de`, `i2`, `ru`, `sg`, `us`), and scan the QR code with the **Mi Home** app (or use the built-in OAuth fallback).
 
-### 4. Upgrade & Uninstall
+### 4. Optional `configuration.yaml` Advanced Overrides (Read at Startup Only)
+
+UniHome is configured through the UI panel by default. Optionally, you may define a top-level `unihome:` block in `configuration.yaml` to override AI catalog budgets or opt-in feature flags. Only the allowlisted keys below are accepted; overrides are overlaid in memory at startup and are **never** written to `entry.options` or `.storage`. Removing a key and restarting falls back to the stored option or default value:
+
+```yaml
+unihome:
+  ai:
+    catalog_max_devices: 60           # default 60 (range 1..500)
+    catalog_max_chars: 24000          # default 24000 (range 256..500000)
+    catalog_max_chars_per_device: 0   # default 0 = disabled (range 0..64000)
+    catalog_max_props_per_device: 16  # default 16 (range 1..128)
+    catalog_sensors_first: false      # default false; true = sensors before controls
+  features:
+    primary_labels: false             # default false
+    fridge_card: false                # default false
+    ai_direct_label: false            # default false; skips risk confirm ONLY when device also has HA label "ai_direct" (never bypasses lock-unlock prohibition)
+    feature_settings_as_config: false # default false
+```
+
+### 5. Upgrade & Uninstall
 
 * **Upgrade**: Update through HACS / Marketplace (or overwrite `custom_components/unihome/` with the new `unihome.zip`) and restart Home Assistant.
 * **Uninstall**: Remove the UniHome entry under **Settings -> Devices & services**, uninstall from HACS (or remove `custom_components/unihome/`), and restart Home Assistant.

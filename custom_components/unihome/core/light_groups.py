@@ -29,6 +29,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from .._util import get_device_by_did, iter_device_entries, iter_entity_entries, iter_pairs
 from ..const import DOMAIN
 from .light_group_state import GroupMemberStore
+from .primary_label import apply_primary_label, feature_enabled
 
 _LOG = logging.getLogger(__name__)
 
@@ -1247,6 +1248,8 @@ class UniHomeLightGroupEntity(LightEntity):
         await super().async_added_to_hass()
         self._refresh_consensus()
         self._resubscribe()
+        if feature_enabled(self.rt, "primary_labels"):
+            apply_primary_label(getattr(self, "hass", None), getattr(self, "entity_id", None))
 
     async def async_will_remove_from_hass(self) -> None:
         self._unsub()

@@ -187,3 +187,76 @@ def test_not_allowed_did_is_refused_even_if_it_exists(hub):
     plan = validate_plan({"actions": [{"device": "1003", "prop": "lock.lock-state",
                                        "value": "Unlocked"}]}, cat)
     assert not plan.steps and "not allowed" in plan.rejected[0].reason
+
+
+def test_catalog_max_props_per_device():
+    from .conftest import _prop, _svc, spec_doc
+
+    many_props = [_prop(i, f"p{i}", "bool", ("read", "write")) for i in range(1, 11)]
+    spec = parse_spec(spec_doc("light", [_svc(2, "light", many_props)]))
+    d = device_from_spec("3001", "Many Props Lamp", spec, max_props=10)
+    assert len(d.props) == 10
+    cat = build_catalog([d], max_props_per_device=3)
+    rows = json.loads(cat.text)
+    assert len(rows[0]["props"]) == 3
+    assert len(cat.devices["d1"].props) == 3
+    assert len(d.props) == 10  # caller object not mutated
+
+
+def test_catalog_max_chars_per_device():
+    from .conftest import _prop, _svc, spec_doc
+
+    many_props = [_prop(i, f"brightness-channel-{i}", "uint8", range=(0, 100, 1)) for i in range(1, 12)]
+    spec = parse_spec(spec_doc("light", [_svc(2, "light", many_props)]))
+    d = device_from_spec("3002", "Long Props Lamp", spec, max_props=11)
+    full_cat = build_catalog([d], max_chars_per_device=0)
+    full_len = len(json.dumps(json.loads(full_cat.text)[0], ensure_ascii=False, separators=(",", ":")))
+    budget = 220
+    assert full_len > budget
+    trimmed_cat = build_catalog([d], max_chars_per_device=budget)
+    rows = json.loads(trimmed_cat.text)
+    assert len(rows) == 1
+    row_len = len(json.dumps(rows[0], ensure_ascii=False, separators=(",", ":")))
+    assert row_len <= budget
+    assert len(rows[0]["props"]) < len(d.props)
+    assert len(trimmed_cat.devices["d1"].props) == len(rows[0]["props"])
+
+    # Tiny budget that cannot fit even the empty shell omits the device cleanly.
+    tiny_cat = build_catalog([d], max_chars_per_device=10)
+    assert not tiny_cat.devices and tiny_cat.omitted == 1
+
+
+def test_catalog_sensors_first_devices_and_props():
+    from .conftest import _prop, _svc, spec_doc
+
+    mixed_spec = parse_spec(spec_doc("light", [_svc(2, "light", [
+        _prop(1, "on", "bool", ("read", "write")),
+        _prop(2, "temperature", "float", ("read", "notify"), unit="celsius"),
+        _prop(3, "humidity", "uint8", ("read", "notify"), unit="percentage"),
+    ])]))
+    d_default = device_from_spec("4001", "Mixed Lamp", mixed_spec, sensors_first=False)
+    d_sensor_spec = device_from_spec("4001", "Mixed Lamp", mixed_spec, sensors_first=True)
+    assert [p.id for p in d_default.props] == [
+        "light.on", "light.temperature", "light.humidity"
+    ]
+    assert [p.id for p in d_sensor_spec.props] == [
+        "light.temperature", "light.humidity", "light.on"
+    ]
+
+    # build_catalog reorders both devices (pure sensor before control) and props within devices.
+    sensor_only = device_from_spec(
+        "4002",
+        "Temp Sensor",
+        parse_spec(spec_doc("temperature-humidity-sensor", [
+            _svc(2, "sensor", [_prop(1, "temperature", "float", ("read", "notify"))]),
+        ])),
+    )
+    cat_default = build_catalog([d_default, sensor_only], sensors_first=False)
+    rows_default = json.loads(cat_default.text)
+    assert [r["name"] for r in rows_default] == ["Mixed Lamp", "Temp Sensor"]
+    assert rows_default[0]["props"][0]["id"] == "light.on"
+
+    cat_sf = build_catalog([d_default, sensor_only], sensors_first=True, max_props_per_device=2)
+    rows_sf = json.loads(cat_sf.text)
+    assert [r["name"] for r in rows_sf] == ["Temp Sensor", "Mixed Lamp"]
+    assert [p["id"] for p in rows_sf[1]["props"]] == ["light.temperature", "light.humidity"]

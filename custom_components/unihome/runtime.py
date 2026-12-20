@@ -31,7 +31,19 @@ from .core import badge as bdg
 from .core import display as disp
 from .core import filters as flt
 from .core import stack_adapter as sa
-from .const import DOMAIN, LOG_BUFFER, MESH_GATEWAY_MODEL_TOKENS, PANEL_URL_PATH, PUSH_COALESCE_S, fast_copy, hidden_tabs_from_options, merged_options
+from .const import (
+    DATA_YAML_OPTIONS,
+    DEFAULT_FEATURES,
+    DOMAIN,
+    LOG_BUFFER,
+    MESH_GATEWAY_MODEL_TOKENS,
+    PANEL_URL_PATH,
+    PUSH_COALESCE_S,
+    fast_copy,
+    hidden_tabs_from_options,
+    merge_yaml_options,
+    merged_options,
+)
 from .driver_registry import DRIVER_REGISTRY
 from .entity import EntityManager, UniHomeEntity, effective_platform
 from .core.latency_store import async_load_seeds, async_save_seeds
@@ -1162,13 +1174,32 @@ class UniHomeRuntime:
     def esphome_bridge(self, value: Any) -> None:
         self._esphome_bridge = value
 
+    def _yaml_options_ref(self) -> Any:
+        hass = getattr(self, "hass", None)
+        hass_data = getattr(hass, "data", None)
+        if not isinstance(hass_data, Mapping):
+            return None
+        dom = hass_data.get(DOMAIN)
+        if not isinstance(dom, Mapping):
+            return None
+        return dom.get(DATA_YAML_OPTIONS)
+
     @property
     def options(self) -> dict[str, Any]:
         raw = self.entry.options
-        if self._opt_merged is None or self._opt_raw is None or raw != self._opt_raw:
+        yaml_opts = self._yaml_options_ref()
+        if (
+            self._opt_merged is None
+            or self._opt_raw is None
+            or raw != self._opt_raw
+            or (yaml_opts or {}) != (self._opt_yaml or {})
+        ):
             self._opt_src = raw
             self._opt_raw = fast_copy(dict(raw))
-            self._opt_merged = merged_options(self._opt_raw)
+            self._opt_yaml_src = yaml_opts
+            self._opt_yaml = fast_copy(dict(yaml_opts)) if isinstance(yaml_opts, Mapping) else {}
+            base = merge_yaml_options(self._opt_raw, self._opt_yaml) if self._opt_yaml else self._opt_raw
+            self._opt_merged = merged_options(base)
         return fast_copy(self._opt_merged)
 
     # ``merged_options`` copies defaults; ``option()`` caches one merged view and
@@ -1176,6 +1207,8 @@ class UniHomeRuntime:
     # checking only the requested key for in-place edits and returning fast copies.
     _opt_src: Any = None
     _opt_raw: dict[str, Any] | None = None
+    _opt_yaml_src: Any = None
+    _opt_yaml: dict[str, Any] | None = None
     _opt_merged: dict[str, Any] | None = None
     _stopped: bool = False
     _dirty_state_only: set[str] | None = None
@@ -1223,6 +1256,7 @@ class UniHomeRuntime:
         """``self.options.get(key, default)`` from the cached merged view. Containers come back
         as copies, so a caller can never change the cache."""
         raw = self.entry.options
+        yaml_opts = self._yaml_options_ref()
         rebuild = self._opt_raw is None or self._opt_merged is None
         if not rebuild:
             if raw is self._opt_src:
@@ -1239,10 +1273,22 @@ class UniHomeRuntime:
                 rebuild = True
             else:
                 self._opt_src = raw
+        if not rebuild:
+            if yaml_opts is not self._opt_yaml_src:
+                if (yaml_opts or {}) != (self._opt_yaml or {}):
+                    rebuild = True
+                else:
+                    self._opt_yaml_src = yaml_opts
+            elif key in ("ai", "features") and isinstance(yaml_opts, Mapping):
+                if yaml_opts.get(key, _MISSING) != (self._opt_yaml or {}).get(key, _MISSING):
+                    rebuild = True
         if rebuild:
             self._opt_src = raw
             self._opt_raw = fast_copy(dict(raw))
-            self._opt_merged = merged_options(self._opt_raw)
+            self._opt_yaml_src = yaml_opts
+            self._opt_yaml = fast_copy(dict(yaml_opts)) if isinstance(yaml_opts, Mapping) else {}
+            base = merge_yaml_options(self._opt_raw, self._opt_yaml) if self._opt_yaml else self._opt_raw
+            self._opt_merged = merged_options(base)
         v = self._opt_merged.get(key, default)
         return fast_copy(v)
 
@@ -6906,6 +6952,10 @@ class UniHomeRuntime:
             "uptime_s": round(time.time() - self.started),
             "excluded": len(self.excluded),
             "hidden_tabs": hidden_tabs_from_options(dict(self.entry.options)),
+            "features": {
+                **DEFAULT_FEATURES,
+                **(raw_feat if isinstance((raw_feat := self.option("features")), Mapping) else {}),
+            },
             "migrate_in_advanced": self._migrate_in_advanced(),
             "ble_self_heal_history": (
                 self._mesh_self_healer.history_list()

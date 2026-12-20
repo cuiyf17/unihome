@@ -246,6 +246,8 @@ def device_from_spec(
     *,
     room: str = "",
     state: Mapping[tuple[int, int], Any] | None = None,
+    max_props: int = MAX_PROPS_PER_DEVICE,
+    sensors_first: bool = False,
 ) -> AiDevice:
     """An :class:`AiDevice` from a MIoT spec and the hub's cached values."""
     state = state or {}
@@ -270,7 +272,8 @@ def device_from_spec(
                 continue
             ap = _ai_prop(ident(svc.name, p.name, svc.siid), p, state.get((p.siid, p.piid)))
             (writable if p.writable else readonly).append(ap)
-    props = tuple((writable + readonly)[:MAX_PROPS_PER_DEVICE])
+    ordered_props = (readonly + writable) if sensors_first else (writable + readonly)
+    props = tuple(ordered_props[: max(0, int(max_props))])
 
     risk = risk_of(kind, services, name)
     actions: list[AiAction] = []
@@ -344,22 +347,90 @@ def device_prompt(alias: str, d: AiDevice) -> dict[str, Any]:
     return row
 
 
+def _is_sensor_device(d: AiDevice) -> bool:
+    return (
+        bool(d.props)
+        and not any(p.writable and p.type != "string" for p in d.props)
+        and not d.actions
+    )
+
+
+def _shape_device_for_catalog(
+    d: AiDevice,
+    *,
+    max_props_per_device: int,
+    sensors_first: bool,
+) -> AiDevice:
+    props = d.props
+    if sensors_first and props:
+        props = tuple([p for p in props if not p.writable] + [p for p in props if p.writable])
+    limit = max(0, int(max_props_per_device))
+    if len(props) > limit:
+        props = props[:limit]
+    if props is d.props:
+        return d
+    return AiDevice(
+        did=d.did,
+        name=d.name,
+        room=d.room,
+        kind=d.kind,
+        risk=d.risk,
+        props=props,
+        actions=d.actions,
+    )
+
+
 def build_catalog(
     devices: Iterable[AiDevice],
     *,
     max_devices: int = MAX_DEVICES,
     max_chars: int = MAX_CHARS,
+    max_chars_per_device: int = 0,
+    max_props_per_device: int = MAX_PROPS_PER_DEVICE,
+    sensors_first: bool = False,
 ) -> Catalog:
     """Number the devices ``d1..dN`` and render them within the budget."""
     cat = Catalog()
     rows: list[str] = []
     size = 2
-    for d in devices:
+    per_dev_chars = max(0, int(max_chars_per_device))
+    ordered = list(devices)
+    if sensors_first:
+        ordered = [d for d in ordered if _is_sensor_device(d)] + [
+            d for d in ordered if not _is_sensor_device(d)
+        ]
+    for raw_d in ordered:
         if len(cat.devices) >= max_devices:
             cat.omitted += 1
             continue
+        d = _shape_device_for_catalog(
+            raw_d,
+            max_props_per_device=max_props_per_device,
+            sensors_first=sensors_first,
+        )
         alias = f"d{len(cat.devices) + 1}"
         text = json.dumps(device_prompt(alias, d), ensure_ascii=False, separators=(",", ":"))
+        if per_dev_chars > 0 and len(text) > per_dev_chars:
+            props = list(d.props)
+            actions = list(d.actions)
+            while len(text) > per_dev_chars and (props or actions):
+                if props:
+                    props.pop()
+                elif actions:
+                    actions.pop()
+                d = AiDevice(
+                    did=d.did,
+                    name=d.name,
+                    room=d.room,
+                    kind=d.kind,
+                    risk=d.risk,
+                    props=tuple(props),
+                    actions=tuple(actions),
+                )
+                text = json.dumps(device_prompt(alias, d), ensure_ascii=False, separators=(",", ":"))
+            if len(text) > per_dev_chars:
+                cat.omitted += 1
+                continue
         if size + len(text) + 1 > max_chars:
             cat.omitted += 1
             continue

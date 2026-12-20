@@ -2521,4 +2521,93 @@ try {
   assert.deepEqual(el._fl().map((x) => x.msg), ["keep_upper", "keep_lower"]);
 }
 
+// PR #126: light card subtitle shows color temperature next to brightness when available
+{
+  const savedStates = el._hass.states;
+  try {
+    el._hass.states = {
+      ...savedStates,
+      "light.ct_sub": { state: "on", attributes: { brightness: 128, color_temp_kelvin: 4000 } },
+    };
+    const ctSubDev = {
+      did: "ct_sub_1",
+      name: "CT Lamp",
+      model: "yeelink.light.color1",
+      room: "R",
+      online: true,
+      path: "miio_lan",
+      kind: "miio_lan",
+      entities: [{ key: "light_2", platform: "light", name: "Light", primary: true, entity_id: "light.ct_sub" }],
+    };
+    const card = el._devCard(ctSubDev);
+    assert.match(card, /50% · 4000K/);
+  } finally {
+    el._hass.states = savedStates;
+  }
+}
+
+// PR #128: yunmi.kettle.v19 with water_heater primary classifies as water_heater (not other)
+{
+  const kettleDev = {
+    did: "k_19",
+    name: "Kettle",
+    model: "yunmi.kettle.v19",
+    entities: [{ key: "water_heater_2", platform: "water_heater", name: "Kettle", primary: true, entity_id: "water_heater.k19" }],
+  };
+  assert.equal(P.deviceType(kettleDev), "water_heater");
+  assert.equal(P.deviceIcon(kettleDev), "water-boiler");
+}
+
+// PR #127: fridge card rendering strictly gated on features.fridge_card === true
+{
+  const savedStatus = el._s.status;
+  const savedStates = el._hass.states;
+  const savedLang = el._s.langPref;
+  try {
+    el._s.langPref = "zh";
+    const fridgeDev = {
+      did: "fr_1",
+      name: "Mijia Fridge",
+      model: "viomi.fridge.u4",
+      category: "fridge",
+      room: "Kitchen",
+      online: true,
+      path: "miio_lan",
+      kind: "miio_lan",
+      entities: [
+        { key: "sensor_2_1", platform: "sensor", device_class: "temperature", unit: "°C", name: "Fridge Temperature", primary: true, entity_id: "sensor.fr_temp" },
+        { key: "sensor_3_1", platform: "sensor", device_class: "temperature", unit: "°C", name: "Freezer Temperature", entity_id: "sensor.fr_freezer" },
+        { key: "binary_sensor_4_1", platform: "binary_sensor", device_class: "door", name: "Door State", entity_id: "binary_sensor.fr_door" },
+      ],
+    };
+    el._hass.states = {
+      ...savedStates,
+      "sensor.fr_temp": { state: "4", attributes: { unit_of_measurement: "°C" } },
+      "sensor.fr_freezer": { state: "-18", attributes: { unit_of_measurement: "°C" } },
+      "binary_sensor.fr_door": { state: "on", attributes: {} },
+    };
+
+    // Flag absent / false -> existing behavior preserved (no fridge icon override, no temps/door subtitle, sensor-pill eligible)
+    el._ss({ ...(savedStatus || {}), features: {} });
+    assert.equal(el._ps(fridgeDev), true);
+    const offCard = el._devCard(fridgeDev);
+    assert.doesNotMatch(offCard, /冷藏 4°|冷冻 -18°|门开/);
+    assert.equal(P.deviceIcon(fridgeDev, false, false), "thermometer");
+
+    // Flag true -> fridge icon, sensor-pill suppressed, freezer/fridge temps + door state rendered
+    el._ss({ ...(savedStatus || {}), features: { fridge_card: true } });
+    assert.equal(el._ps(fridgeDev), false);
+    const onCard = el._devCard(fridgeDev);
+    assert.match(onCard, /冷藏 4°/);
+    assert.match(onCard, /冷冻 -18°/);
+    assert.match(onCard, /门开/);
+    assert.equal(P.deviceIcon(fridgeDev, false, true), "fridge-outline");
+    assert.match(onCard, new RegExp(MDI["fridge-outline"].slice(0, 24)));
+  } finally {
+    el._ss(savedStatus);
+    el._hass.states = savedStates;
+    el._s.langPref = savedLang;
+  }
+}
+
 console.log("panel smoke ok");
