@@ -133,6 +133,9 @@ def test_time_helpers():
     from custom_components.unihome.time import format_time, parse_time
 
     assert parse_time(450, "minutes") == dt.time(7, 30)
+    assert parse_time(1439, "minutes") == dt.time(23, 59)
+    assert parse_time(1440, "minutes") is None
+    assert parse_time(-1, "minutes") is None
     assert format_time(dt.time(7, 30), "minutes") == 450
     assert parse_time("bad", "hhmm") is None
     assert format_time(dt.time(7, 30, 5), "hhmm", "06:00:00") == "07:30:05"

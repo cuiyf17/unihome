@@ -150,6 +150,7 @@ _PRIMARY_SERVICES: dict[str, Platform] = {
     "television": Platform.MEDIA_PLAYER,
     "play-control": Platform.MEDIA_PLAYER,
     "water-heater": Platform.WATER_HEATER,
+    "kettle": Platform.WATER_HEATER,
     "arming": Platform.ALARM_CONTROL_PANEL,
 }
 
@@ -1191,7 +1192,54 @@ class _Builder:
                         self.take_action(s, ent, role, role)
         return True
 
+    def _ref_prop(self, svc: SpecService, ent: EntityDesc, role: str, *names: str) -> SpecProperty | None:
+        p = self._peek_prop(svc, *names)
+        if p is not None:
+            ent.props[role] = PropRef(p.siid, p.piid)
+        return p
+
+    def _ref_action(self, svc: SpecService, ent: EntityDesc, role: str, *names: str) -> SpecAction | None:
+        for n in names:
+            a = svc.action(n)
+            if a is not None and self.ok_action(a):
+                ent.actions[role] = ActionRef(a.siid, a.aiid)
+                return a
+        return None
+
+    def _p_kettle(self, svc: SpecService, ent: EntityDesc) -> bool:
+        tt = self._peek_prop(svc, "target-temperature")
+        if tt is None:
+            return False
+        if not any(
+            self._peek_prop(svc, name) is not None
+            for name in ("auto-keep-warm", "keep-warm-temperature", "heat-mode", "boil-mode")
+        ):
+            return False
+        # Reference properties/actions without claiming them so generic sensors,
+        # numbers, switches, selects, and buttons remain available.
+        ent.props["target_temperature"] = PropRef(tt.siid, tt.piid)
+        for role, names in (
+            ("current_temperature", ("temperature", "water-temperature")),
+            ("status", ("status",)),
+            ("auto_keep_warm", ("auto-keep-warm",)),
+            ("keep_warm_temperature", ("keep-warm-temperature",)),
+            ("keep_warm_time", ("keep-warm-time",)),
+            ("target_mode", ("target-mode",)),
+            ("heat_mode", ("heat-mode",)),
+            ("boil_mode", ("boil-mode",)),
+            ("stop_work", ("stop-work",)),
+        ):
+            self._ref_prop(svc, ent, role, *names)
+        self._ref_action(svc, ent, "stop_work", "stop-work")
+        if tt.value_range:
+            ent.options["temp_range"] = (tt.value_range.min, tt.value_range.max, tt.value_range.step)
+        ent.unit = ha_unit(tt.unit) or "°C"
+        ent.options["kettle"] = True
+        return True
+
     def _p_water_heater(self, svc: SpecService, ent: EntityDesc) -> bool:
+        if svc.name == "kettle":
+            return self._p_kettle(svc, ent)
         self.take(svc, ent, "on", "on")
         tt = self.take(svc, ent, "target_temperature", "target-temperature")
         if not (tt or "on" in ent.props):
@@ -1398,7 +1446,7 @@ class _Builder:
             return None
         if p.format == "string":
             return "hhmm"
-        if p.is_numeric and p.unit == "minutes" and p.value_range and p.value_range.max <= 1440:
+        if p.is_numeric and p.unit == "minutes" and p.value_range and p.value_range.max < 1440:
             return "minutes"
         return None
 

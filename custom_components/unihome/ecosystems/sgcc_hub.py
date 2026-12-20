@@ -608,7 +608,7 @@ class SgccHub:
                 [[str(r["start"]), float(r["state"]), float(r["sum"])] for r in rows],
                 separators=(",", ":"),
             )
-            digest = hashlib.blake2b(canonical.encode("utf-8"), digest_size=8).hexdigest()
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
             out.append((seg_key, digest, rows))
         return out
 

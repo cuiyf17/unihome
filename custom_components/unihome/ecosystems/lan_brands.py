@@ -246,6 +246,65 @@ def _set_if(rec: dict[str, Any], key: str, val: Any) -> None:
         rec[key] = val
 
 
+def _ha_owned_midea_identities(hass: Any) -> tuple[set[str], set[str]]:
+    """Collect lowercase hosts and 12-hex MACs owned by active HA midea config entries."""
+    owned_hosts: set[str] = set()
+    owned_macs: set[str] = set()
+    cfg_entries = getattr(hass, "config_entries", None) if hass is not None else None
+    async_entries = getattr(cfg_entries, "async_entries", None)
+    if not callable(async_entries):
+        return owned_hosts, owned_macs
+
+    for domain in ("midea_ac_lan", "midea_ac"):
+        try:
+            entries = async_entries(domain)
+        except Exception:
+            continue
+        for entry in entries or ():
+            if getattr(entry, "source", None) == "ignore":
+                continue
+            if getattr(entry, "disabled_by", None) is not None:
+                continue
+            for src in (getattr(entry, "data", None), getattr(entry, "options", None)):
+                if not isinstance(src, Mapping):
+                    continue
+                for hkey in ("host", "ip_address", "ip"):
+                    host = _opt_str(src.get(hkey)).lower()
+                    if host:
+                        owned_hosts.add(host)
+                mac = _norm_mac_hex(src.get("mac"))
+                if mac:
+                    owned_macs.add(mac)
+                raw_did = _opt_str(src.get("device_id")).lower()
+                if raw_did and (":" in raw_did or "-" in raw_did or len(raw_did) == 12):
+                    did_mac = _norm_mac_hex(raw_did)
+                    if did_mac:
+                        owned_macs.add(did_mac)
+    return owned_hosts, owned_macs
+
+
+def _is_ha_owned_midea(
+    item: Mapping[str, Any],
+    owned_hosts: set[str],
+    owned_macs: set[str],
+) -> bool:
+    if not owned_hosts and not owned_macs:
+        return False
+    for hkey in ("host", "ip_address", "ip"):
+        host = _opt_str(item.get(hkey)).lower()
+        if host and host in owned_hosts:
+            return True
+    mac = _norm_mac_hex(item.get("mac"))
+    if mac and mac in owned_macs:
+        return True
+    raw_did = _opt_str(item.get("device_id")).lower()
+    if raw_did and (":" in raw_did or "-" in raw_did or len(raw_did) == 12):
+        did_mac = _norm_mac_hex(raw_did)
+        if did_mac and did_mac in owned_macs:
+            return True
+    return False
+
+
 def _extract_ha_brand_raw(hass: Any) -> list[dict[str, Any]]:
     """Inspect in-memory HA config entries for LAN devices (server-side only)."""
     if hass is None or getattr(hass, "config_entries", None) is None:
@@ -902,6 +961,7 @@ async def async_scan_lan_brands(
 
     opts = options if isinstance(options, Mapping) else {}
     configured_keys, configured_hosts, configured_macs, any_hosts = _configured_brand_index(opts)
+    ha_midea_hosts, ha_midea_macs = _ha_owned_midea_identities(hass)
     ha_hints = extract_ha_brand_hints(hass)
     hint_by_host = _hint_by_host_map(ha_hints)
 
@@ -916,6 +976,8 @@ async def async_scan_lan_brands(
         for raw_item in res or ():
             row = _normalize_brand_discovery(brand, raw_item)
             if not row or not row.get("host"):
+                continue
+            if brand == "midea" and _is_ha_owned_midea(row, ha_midea_hosts, ha_midea_macs):
                 continue
             mkey = _device_match_key(brand, row)
             if mkey in seen:
@@ -1239,20 +1301,25 @@ def dedup_stored_brand_devices(
 
 
 def sanitize_stored_lan_brands(hass: Any, entry: Any) -> bool:
-    """Collapse duplicate stored LAN brand device records in entry.options before stack build."""
+    """Collapse duplicate LAN brand records and prune HA-owned Midea entries in entry.options."""
     opts = getattr(entry, "options", None)
     if not isinstance(opts, Mapping):
         return False
+    ha_midea_hosts, ha_midea_macs = _ha_owned_midea_identities(hass)
     updates: dict[str, Any] = {}
     for brand in LAN_BRANDS:
         bcfg = opts.get(brand)
         if not isinstance(bcfg, Mapping):
             continue
         raw_devs = bcfg.get("devices")
-        if not isinstance(raw_devs, list) or len(raw_devs) <= 1:
+        if not isinstance(raw_devs, list) or not raw_devs:
             continue
         devs = [dict(d) for d in raw_devs if isinstance(d, Mapping)]
-        deduped = dedup_stored_brand_devices(brand, devs)
+        if brand == "midea" and (ha_midea_hosts or ha_midea_macs):
+            kept = [d for d in devs if not _is_ha_owned_midea(d, ha_midea_hosts, ha_midea_macs)]
+        else:
+            kept = devs
+        deduped = dedup_stored_brand_devices(brand, kept)
         if len(deduped) != len(raw_devs) or deduped != devs:
             updates[brand] = {**bcfg, "devices": deduped}
     if updates:

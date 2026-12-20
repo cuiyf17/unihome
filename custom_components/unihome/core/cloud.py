@@ -263,7 +263,7 @@ def _snapshot_sig(data: Mapping[str, Any]) -> str:
         else:
             payload[k] = v
     raw_bytes = _json_dumps_bytes(payload, sort_keys=True, default=str)
-    return hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+    return hashlib.sha256(raw_bytes).hexdigest()[:32]
 
 
 def snapshot_to_dict(snap: Any) -> dict[str, Any]:

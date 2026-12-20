@@ -104,12 +104,77 @@ def test_text_and_time_entities():
         prop(2, "start-time", "string", ("read", "write")),
         prop(3, "end-time", "uint16", ("read", "write"), "minutes", (0, 1439, 1)),
         prop(4, "status-text", "string", ("read",)),
+        prop(5, "keep-warm-time", "uint16", ("read", "write"), "minutes", (60, 1440, 10)),
     ]))
     ents = keyed(build_entities(s))
     assert ents["text_2_1"].platform is Platform.TEXT
     assert ents["time_2_2"].options["time_format"] == "hhmm"
     assert ents["time_2_3"].options["time_format"] == "minutes"
     assert ents["sensor_2_4"].platform is Platform.SENSOR
+    assert ents["number_2_5"].platform is Platform.NUMBER
+    assert "time_2_5" not in ents
+
+
+def test_kettle_primary_water_heater_preserves_generic_entities():
+    kettle_svc = svc(
+        2,
+        "kettle",
+        props=[
+            prop(1, "status", "uint8", ("read", "notify"), vlist=[(1, "Idle"), (2, "Heating"), (3, "Keep Warm")]),
+            prop(2, "temperature", "uint8", ("read", "notify"), "celsius", (0, 100, 1)),
+            prop(3, "target-temperature", "uint8", ("read", "write", "notify"), "celsius", (40, 99, 1)),
+            prop(4, "auto-keep-warm", "bool", ("read", "write", "notify")),
+            prop(5, "keep-warm-temperature", "uint8", ("read", "write", "notify"), "celsius", (40, 90, 1)),
+            prop(6, "keep-warm-time", "uint16", ("read", "write", "notify"), "minutes", (60, 1440, 10)),
+            prop(7, "target-mode", "uint8", ("read", "write", "notify"), vlist=[(0, "Heat"), (1, "Boil")]),
+            prop(8, "heat-mode", "string", ("read", "write", "notify")),
+            prop(9, "boil-mode", "string", ("read", "write", "notify")),
+        ],
+        actions=[
+            {"iid": 1, "type": f"urn:{NS}:action:stop-work:00000001:fake:1", "description": "Stop Work",
+             "in": [], "out": []},
+        ],
+    )
+    s = dev(kettle_svc, kind="kettle")
+    for customizes in (False, True):
+        ents = keyed(build_entities(s, "yunmi.kettle.v19", customizes=customizes))
+        wh = ents["water_heater_2"]
+        assert wh.platform is Platform.WATER_HEATER
+        assert wh.primary is True
+        assert wh.options["kettle"] is True
+        assert wh.options["temp_range"] == (40, 99, 1)
+        assert wh.unit == "°C"
+        assert set(wh.props) == {
+            "target_temperature",
+            "current_temperature",
+            "status",
+            "auto_keep_warm",
+            "keep_warm_temperature",
+            "keep_warm_time",
+            "target_mode",
+            "heat_mode",
+            "boil_mode",
+        }
+        assert "stop_work" in wh.actions
+        # Generic entities remain intact (non-claiming references).
+        assert ents["sensor_2_1"].platform is Platform.SENSOR
+        assert ents["sensor_2_2"].platform is Platform.SENSOR
+        assert ents["number_2_3"].platform is Platform.NUMBER
+        assert ents["switch_2_4"].platform is Platform.SWITCH
+        assert ents["number_2_5"].platform is Platform.NUMBER
+        assert ents["number_2_6"].platform is Platform.NUMBER
+        assert ents["select_2_7"].platform is Platform.SELECT
+        assert ents["button_2_1"].platform is Platform.BUTTON
+
+    # Minimal 3-prop kettle without keep-warm/mode bundle stays generic-only.
+    bare = dev(svc(2, "kettle", [
+        prop(1, "status", "uint8", ("read", "notify"), rng=(0, 3, 1)),
+        prop(2, "temperature", "uint8", ("read", "notify"), "celsius", (0, 100, 1)),
+        prop(3, "target-temperature", "uint8", ("read", "write", "notify"), "celsius", (40, 90, 1)),
+    ]), kind="kettle")
+    bare_ents = keyed(build_entities(bare, "xa.kettle.k1", {}))
+    assert "water_heater_2" not in bare_ents
+    assert {"sensor_2_1", "sensor_2_2", "number_2_3"} <= set(bare_ents)
 
 
 def test_notify_for_string_input_actions_only():

@@ -717,7 +717,7 @@ class MqttBridge:
         self._prop_cache: dict[PropKey, Any] = {}
         self._avail_src: dict[str, dict[TransportKind | None, bool]] = {}
         self._last: dict[str, str] = {}                       # topic -> last published payload
-        self._disc: dict[str, bytes] = {}                      # discovery topic -> blake2b digest
+        self._disc: dict[str, bytes] = {}                      # discovery topic -> sha256 digest
         self._unsubs: list[Any] = []
         self._sync_task: asyncio.Task | None = None
         self._sync_lock = asyncio.Lock()
@@ -1286,7 +1286,7 @@ class MqttBridge:
                 origin=origin,
             )
             body = dumps_bytes(pl, sort_keys=True)
-            digest = hashlib.blake2b(body, digest_size=16).digest()
+            digest = hashlib.sha256(body).digest()[:16]
             if self._disc.get(topic) != digest:
                 items.append((topic, body))
                 digests.append((topic, digest))

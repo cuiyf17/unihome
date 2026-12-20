@@ -89,7 +89,7 @@ def _slug_gid(raw: str, fallback_seed: str = "") -> str:
     if slug:
         return slug
     seed = fallback_seed or str(raw or "group")
-    return f"lg_{hashlib.blake2b(seed.encode('utf-8'), digest_size=4).hexdigest()}"
+    return f"lg_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:8]}"
 
 
 def _norm_entity_list(raw: Any) -> list[str]:

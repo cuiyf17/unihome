@@ -15,7 +15,9 @@ def parse_time(v: Any, fmt: str | None) -> dt.time | None:
         return None
     try:
         if fmt == "minutes":
-            n = int(v) % 1440
+            n = int(v)
+            if n < 0 or n >= 1440:
+                return None
             return dt.time(n // 60, n % 60)
         parts = str(v).strip().split(":")
         return dt.time(int(parts[0]) % 24, int(parts[1]) if len(parts) > 1 else 0,

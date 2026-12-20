@@ -848,10 +848,9 @@ class HaierLanTransport(Transport):
             for a in raw_attrs
             if isinstance(a, Mapping)
         ]
-        dm_sig = hashlib.blake2b(
-            json.dumps(schema_attrs, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"),
-            digest_size=16,
-        ).digest()
+        dm_sig = hashlib.sha256(
+            json.dumps(schema_attrs, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).digest()[:16]
         if not healed_model and dev.info.did in self._profiles and self._last_dm_sig.get(dev.info.did) == dm_sig:
             return
         prof = profile_from_digital_model(dev.cfg.model, dev.info.name or dev.cfg.model, schema_attrs)

@@ -16,11 +16,13 @@ from unihome.ai.client import (
     AiReplyError,
     AiTimeout,
     ChatClient,
+    _is_openai_reasoning_or_new_model,
     detect_endpoint,
     extract_json,
     is_loopback_url,
     normalize_base_url,
 )
+from unihome.ai.presets import PROVIDER_PRESETS
 
 from .conftest import status
 
@@ -168,3 +170,57 @@ async def test_detect_endpoint_loopback_only(fake_ai, session):
                                           fake_ai.base_url], timeout=2)
     assert got == {"base_url": fake_ai.base_url, "models": ["claude55sonnet", "gpt-fake"]}
     assert await detect_endpoint(session, ["http://example.com/v1"], timeout=1) is None
+
+
+def test_updated_provider_presets():
+    by_id = {p["id"]: p for p in PROVIDER_PRESETS}
+    assert by_id["anthropic"]["default_model"] == "claude-sonnet-5-5"
+    assert by_id["openai"]["default_model"] == "gpt-6-luna"
+    assert by_id["openai"]["default_tts_model"] == "gpt-4o-mini-tts"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("gpt-6-luna", True),
+        ("openai/gpt-6-luna", True),
+        ("GPT-5-mini", True),
+        ("openrouter/openai/o3-mini", True),
+        ("o1-preview", True),
+        ("o4-mini", True),
+        ("gpt-4o-mini", False),
+        ("deepseek-chat", False),
+        ("claude-sonnet-5-5", False),
+        ("", False),
+    ],
+)
+def test_is_openai_reasoning_or_new_model(model, expected):
+    assert _is_openai_reasoning_or_new_model(model) is expected
+
+
+async def test_openai_new_model_params(fake_ai, session):
+    c_new = ChatClient(session, fake_ai.base_url, model="gpt-6-luna", max_tokens=256)
+    await c_new.chat([{"role": "user", "content": "hi"}])
+    req_default = fake_ai.requests[-1]
+    assert req_default["max_completion_tokens"] == 256
+    assert "max_tokens" not in req_default
+    assert "temperature" not in req_default
+
+    await c_new.chat([{"role": "user", "content": "hi"}], temperature=1.0)
+    req_temp_one = fake_ai.requests[-1]
+    assert req_temp_one["max_completion_tokens"] == 256
+    assert req_temp_one["temperature"] == 1.0
+
+    c_prefixed = ChatClient(session, fake_ai.base_url, model="openai/gpt-6-luna", temperature=0.3, max_tokens=128)
+    await c_prefixed.chat([{"role": "user", "content": "hi"}])
+    req_prefixed = fake_ai.requests[-1]
+    assert req_prefixed["max_completion_tokens"] == 128
+    assert "max_tokens" not in req_prefixed
+    assert "temperature" not in req_prefixed
+
+    c_std = ChatClient(session, fake_ai.base_url, model="gpt-4o", temperature=0.2, max_tokens=128)
+    await c_std.chat([{"role": "user", "content": "hi"}])
+    req_std = fake_ai.requests[-1]
+    assert req_std["max_tokens"] == 128
+    assert "max_completion_tokens" not in req_std
+    assert req_std["temperature"] == 0.2

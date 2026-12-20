@@ -90,6 +90,17 @@ class AiReplyError(AiError):
     code = "ai_bad_reply"
 
 
+_OPENAI_NEW_MODEL_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5", "gpt-6")
+
+
+def _is_openai_reasoning_or_new_model(model: str) -> bool:
+    """True for OpenAI reasoning / GPT-5+ models using ``max_completion_tokens`` and default temperature."""
+    name = str(model or "").strip().lower()
+    if "/" in name:
+        name = name.rsplit("/", 1)[-1]
+    return name.startswith(_OPENAI_NEW_MODEL_PREFIXES)
+
+
 def strip_thinking(text: Any) -> str:
     """Remove ``<think>`` / ``<thought>`` / ``<reasoning>`` blocks (including unclosed tails)."""
     if not isinstance(text, str):
@@ -596,14 +607,16 @@ class ChatClient:
                 raise AiReplyError("AI reply has no text")
             return content
 
+        is_new_openai = _is_openai_reasoning_or_new_model(self.model)
         body = {
             "model": self.model,
             "messages": list(messages),
             "stream": False,
-            "temperature": eff_temp,
         }
+        if not is_new_openai or eff_temp == 1.0:
+            body["temperature"] = eff_temp
         if eff_max > 0:
-            body["max_tokens"] = eff_max
+            body["max_completion_tokens" if is_new_openai else "max_tokens"] = eff_max
         if self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
         if response_format is not None:

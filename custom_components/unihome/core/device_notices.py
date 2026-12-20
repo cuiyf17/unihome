@@ -49,7 +49,7 @@ NAMES_SHOWN = 10
 
 def _known_sig(known: dict[str, dict[str, Any]]) -> str:
     raw = _json_dumps(known, sort_keys=True, ensure_ascii=False)
-    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 _ECOSYSTEM_PREFIXES = (

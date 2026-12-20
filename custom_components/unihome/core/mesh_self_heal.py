@@ -205,7 +205,7 @@ def _hash_cred(raw: str) -> str:
         return ""
     if raw.startswith(_CRED_HASH_PREFIX):
         return raw
-    digest = hashlib.blake2b(f"unihome-cred-v1:{raw}".encode(), digest_size=16).hexdigest()
+    digest = hashlib.sha256(f"unihome-cred-v1:{raw}".encode()).hexdigest()[:32]
     return f"{_CRED_HASH_PREFIX}{digest}"
 
 
@@ -216,7 +216,7 @@ def _mesh_binding_digest(mk: Any) -> str:
     if not binding:
         return ""
     canonical = json.dumps(binding, sort_keys=True, ensure_ascii=False)
-    digest = hashlib.blake2b(f"unihome-mesh-v1:{canonical}".encode(), digest_size=16).hexdigest()
+    digest = hashlib.sha256(f"unihome-mesh-v1:{canonical}".encode()).hexdigest()[:32]
     return f"{_CRED_HASH_PREFIX}{digest}"
 
 
@@ -383,7 +383,7 @@ def _find_default_power_prop(spec: Any, cur_val_fn: Callable[[int, int], Any]) -
 
 def _self_heal_payload_sig(payload: Mapping[str, Any]) -> str:
     raw = _json_dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 class MeshResetSelfHealer:

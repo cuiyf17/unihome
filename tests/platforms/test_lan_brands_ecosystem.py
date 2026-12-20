@@ -21,8 +21,24 @@ from custom_components.unihome.ecosystems.lan_brands import (
 from custom_components.unihome.runtime import manufacturer
 
 
-def _fake_entry(options: dict | None = None, *, domain: str = "unihome", data: dict | None = None, entry_id: str = "e1", title: str = "Entry"):
-    return SimpleNamespace(entry_id=entry_id, domain=domain, title=title, data=data or {}, options=options or {}, source="user")
+def _fake_entry(
+    options: dict | None = None,
+    *,
+    domain: str = "unihome",
+    data: dict | None = None,
+    entry_id: str = "e1",
+    title: str = "Entry",
+    disabled_by: str | None = None,
+):
+    return SimpleNamespace(
+        entry_id=entry_id,
+        domain=domain,
+        title=title,
+        data=data or {},
+        options=options or {},
+        source="user",
+        disabled_by=disabled_by,
+    )
 
 
 def _fake_hass(entries_by_domain: dict[str, list] | None = None):
@@ -157,8 +173,7 @@ async def test_scan_lan_brands_concurrent_tolerance_and_hints():
     assert by_brand["gree"]["configured"] is True
     assert by_brand["gree"]["ready_zero_key"] is True
     assert by_brand["broadlink"]["ready_zero_key"] is True
-    assert by_brand["midea"]["ready_zero_key"] is False
-    assert by_brand["midea"]["ha_has_credentials"] is True
+    assert "midea" not in by_brand
     assert by_brand["tuya"]["ready_zero_key"] is False
     assert by_brand["tuya"]["ha_has_credentials"] is True
 
@@ -442,3 +457,115 @@ def test_homeconnect_oauth_merges_into_existing_ip_record_and_sanitizes_duplicat
     assert deduped[0]["host"] == "192.0.2.244"
     assert deduped[0]["vib"] == "SJS4HMB99C"
     assert deduped[0]["psk"] == "bmV3cHNr"
+
+
+@pytest.mark.asyncio
+async def test_scan_lan_brands_skips_active_ha_midea_host_and_mac():
+    hass = _fake_hass({
+        "midea_ac_lan": [
+            _fake_entry(
+                domain="midea_ac_lan",
+                entry_id="m1",
+                data={"host": "10.0.0.21", "device_id": "123456"},
+            ),
+            _fake_entry(
+                domain="midea_ac_lan",
+                entry_id="m2",
+                data={"ip_address": "10.0.0.22", "mac": "aa:bb:cc:dd:ee:01"},
+            ),
+        ],
+        "midea_ac": [
+            _fake_entry(
+                domain="midea_ac",
+                entry_id="m3",
+                data={},
+                options={"ip": "10.0.0.23", "device_id": "11-22-33-44-55-66"},
+            ),
+        ],
+    })
+    discoverers = {
+        "midea": AsyncMock(
+            return_value=[
+                # matches active midea_ac_lan host
+                {"host": "10.0.0.21", "port": 6444, "device_id": "123456", "version": 3},
+                # matches active midea_ac_lan MAC despite different DHCP host
+                {"host": "10.0.0.99", "port": 6444, "mac": "AA-BB-CC-DD-EE-01", "version": 2},
+                # matches active midea_ac options MAC-shaped device_id
+                {"host": "10.0.0.98", "port": 6444, "mac": "112233445566", "version": 2},
+                # unrelated Midea device should remain
+                {"host": "10.0.0.25", "port": 6444, "mac": "fe:dc:ba:98:76:54", "version": 2},
+            ]
+        ),
+    }
+
+    scan = await async_scan_lan_brands(hass, {}, brands=("midea",), discoverers=discoverers)
+    assert [d["host"] for d in scan["discovered"]] == ["10.0.0.25"]
+
+
+@pytest.mark.asyncio
+async def test_scan_lan_brands_keeps_disabled_ha_midea_entry():
+    hass = _fake_hass({
+        "midea_ac_lan": [
+            _fake_entry(
+                domain="midea_ac_lan",
+                entry_id="m_dis",
+                data={"host": "10.0.0.21", "mac": "aa:bb:cc:dd:ee:01", "token": "t", "key": "k", "protocol": 3},
+                disabled_by="user",
+            ),
+        ],
+    })
+    discoverers = {
+        "midea": AsyncMock(
+            return_value=[
+                {"host": "10.0.0.21", "port": 6444, "mac": "aa:bb:cc:dd:ee:01", "version": 3},
+            ]
+        ),
+    }
+
+    scan = await async_scan_lan_brands(hass, {}, brands=("midea",), discoverers=discoverers)
+    assert [d["host"] for d in scan["discovered"]] == ["10.0.0.21"]
+    assert scan["discovered"][0]["ready_zero_key"] is False
+    assert scan["discovered"][0]["ha_has_credentials"] is True
+
+
+def test_sanitize_stored_lan_brands_prunes_single_ha_owned_midea_and_keeps_others():
+    hass = _fake_hass({
+        "midea_ac_lan": [
+            _fake_entry(
+                domain="midea_ac_lan",
+                entry_id="m_act",
+                data={"host": "10.0.0.21", "mac": "aa:bb:cc:dd:ee:01"},
+            ),
+            _fake_entry(
+                domain="midea_ac_lan",
+                entry_id="m_dis",
+                data={"host": "10.0.0.31", "mac": "aa:bb:cc:dd:ee:31"},
+                disabled_by="user",
+            ),
+        ],
+    })
+
+    # Single stored midea device matching active host is pruned (len == 1)
+    entry_host = _fake_entry(options={"midea": {"enabled": True, "devices": [{"host": "10.0.0.21", "port": 6444}]}})
+    assert sanitize_stored_lan_brands(hass, entry_host) is True
+    assert entry_host.options["midea"]["devices"] == []
+
+    # Single stored midea device matching active MAC is pruned (len == 1)
+    entry_mac = _fake_entry(options={"midea": {"enabled": True, "devices": [{"host": "10.0.0.99", "mac": "AA-BB-CC-DD-EE-01"}]}})
+    assert sanitize_stored_lan_brands(hass, entry_mac) is True
+    assert entry_mac.options["midea"]["devices"] == []
+
+    # Disabled HA entry and unrelated stored devices remain intact
+    entry_keep = _fake_entry(
+        options={
+            "midea": {
+                "enabled": True,
+                "devices": [
+                    {"host": "10.0.0.31", "mac": "aa:bb:cc:dd:ee:31"},
+                    {"host": "10.0.0.41", "mac": "aa:bb:cc:dd:ee:41"},
+                ],
+            }
+        }
+    )
+    assert sanitize_stored_lan_brands(hass, entry_keep) is False
+    assert [d["host"] for d in entry_keep.options["midea"]["devices"]] == ["10.0.0.31", "10.0.0.41"]
