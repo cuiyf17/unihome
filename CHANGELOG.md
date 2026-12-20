@@ -20,6 +20,12 @@ that matches the tag as the GitHub release notes.
 ### Changed
 
 - **Optional AI Catalog Character Budget Upper Bound (`#129`)** (`custom_components/unihome/const.py`, `docs/INSTALL.md`, `tests/ha/test_yaml_advanced_options.py`): Raised the optional `unihome.ai.catalog_max_chars` YAML upper bound from `500,000` to `1,000,000` (default remains `24,000`).
+- **OpenAI Realtime WebSocket TTS (`#122` follow-up, `6e294868`)** (`unihome/ai/speech.py`, `unihome/ai/presets.py`, `tests/ai1/test_client.py`, `tests/rev5/test_r38_ai_multiprotocol_and_speech.py`): Implemented Realtime WebSocket TTS (`wss://.../realtime` streaming 24 kHz PCM16 wrapped as WAV) for `gpt-realtime*` models, updated the OpenAI preset `default_tts_model` from `gpt-4o-mini-tts` to `gpt-realtime-2.1-mini` with Realtime-supported voices, and kept `POST /v1/audio/speech` for non-realtime models.
+
+### Fixed
+
+- **Switch Flex-Mode Blind-Write & Double-Write Guard (`6e294868`)** (`custom_components/unihome/runtime.py`, `tests/ha/test_platforms_r2.py`): Read the live property via `hub.get_props` before writing when cache is cold (skipping writes on read error or when already set), deduplicated concurrent calls per device via `_flex_inflight`, prevented per-device flex writes during bulk startup via `_bulk_adding`, and lowered write concurrency from `4` to `2`.
+- **Cross-Path Fresh-Online Probe Guard (`6e294868`)** (`unihome/stack.py`, `unihome/transports/esphome_mesh/transport.py`, `tests/ble/test_esphome_mesh_health.py`): Added `set_fresh_online_checker()` and wired `Stack._is_device_fresh_online_elsewhere()` (45s window across connected `CENTRAL_MIPS`, `XIAOMIHUB`, `GATEWAY_ROOT`, and `MIIO_LAN` transports) to suppress redundant active BLE Mesh probes.
 
 ## [0.6.16] - 2026-12-20
 
