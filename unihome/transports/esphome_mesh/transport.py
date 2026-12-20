@@ -456,6 +456,13 @@ class EspHomeMeshTransport(Transport):
         if not self._stopped and self._mark_device_heard(did):
             self.bus.publish(AVAILABILITY, AvailEvent(did, True, self.kind, origin=self))
 
+    def set_fresh_online_checker(self, checker: Callable[[str], bool] | None) -> None:
+        """Install or clear a cross-path fresh-online predicate used before active probing."""
+        self._fresh_online_checker = checker
+        sched = getattr(self, "_probe_scheduler", None)
+        if sched is not None:
+            sched._is_fresh_on_other_path = checker
+
     def health_diagnostics(self) -> dict[str, Any]:
         """Return bounded diagnostics for the BLE Mesh health monitor and Lifeguard observer."""
         self._lifeguard.set_proxy_state(

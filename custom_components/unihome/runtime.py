@@ -659,6 +659,8 @@ class UniHomeRuntime:
         self._refreshed: set[str] = set()
         self._refreshing: set[str] = set()
         self._flex_applied: set[str] = set()
+        self._flex_inflight: set[str] = set()
+        self._bulk_adding: bool = False
         self._refresh_failed_at: dict[str, float] = {}
         self._heavy_read_at: dict[tuple[str, int, int], float] = {}
         self._seeds_loaded = False
@@ -1381,6 +1383,8 @@ class UniHomeRuntime:
     _compiled_filters: Any = None
     _compiled_filters_src: Any = None
     _flex_applied: set[str] | None = None
+    _flex_inflight: set[str] | None = None
+    _bulk_adding: bool = False
     _cloud_deleted_dids: set[str] | None = None
 
     def option(self, key: str, default: Any = None) -> Any:
@@ -4244,7 +4248,11 @@ class UniHomeRuntime:
 
     async def _async_finish_deferred_add(self, dids: list[str]) -> None:
         try:
-            await self._async_add_dids_paced(dids, batch_size=24, concurrency=6, pause_s=0.04)
+            self._bulk_adding = True
+            try:
+                await self._async_add_dids_paced(dids, batch_size=24, concurrency=6, pause_s=0.04)
+            finally:
+                self._bulk_adding = False
             if getattr(self, "_stopped", False):
                 return
             self.apply_pins()
@@ -4287,15 +4295,25 @@ class UniHomeRuntime:
             first_count = min(48, background_threshold)
             first_batch = included_dids[:first_count]
             rest_batch = included_dids[first_count:]
-            n = await self._async_add_dids_paced(first_batch, batch_size=24, concurrency=6, pause_s=0.04)
+            self._bulk_adding = True
+            try:
+                n = await self._async_add_dids_paced(first_batch, batch_size=24, concurrency=6, pause_s=0.04)
+            finally:
+                self._bulk_adding = False
             if rest_batch and not getattr(self, "_stopped", False):
                 self._deferred_add_task = self._spawn(self._async_finish_deferred_add(rest_batch))
             else:
+                if getattr(self, "entry", None) is not None and self.option("auto_enable_switch_flex_mode", False):
+                    self.schedule_switch_flex_mode()
                 self._schedule_memory_trim()
                 self.schedule_post_setup_trim(delay_s=1.0)
             return n
         pause_s = 0.04 if len(included_dids) > 32 else 0.0
-        n = await self._async_add_dids_paced(included_dids, batch_size=24, concurrency=6, pause_s=pause_s)
+        self._bulk_adding = True
+        try:
+            n = await self._async_add_dids_paced(included_dids, batch_size=24, concurrency=6, pause_s=pause_s)
+        finally:
+            self._bulk_adding = False
         if getattr(self, "entry", None) is not None and self.option("auto_enable_switch_flex_mode", False):
             self.schedule_switch_flex_mode()
         self._schedule_memory_trim()
@@ -4304,12 +4322,20 @@ class UniHomeRuntime:
     async def async_apply_switch_flex_mode(
         self, dids: Iterable[str] | None = None, *, force: bool = False
     ) -> dict[str, int]:
-        """Enable flex-switch mode on matching relay/wall switches when enabled in options."""
+        """Enable flex-switch mode on matching relay/wall switches when enabled in options.
+
+        Never performs a blind write: when the cached value is missing, reads the live property
+        first and skips writing if the read fails or the property is already at the target value.
+        Deduplicates concurrent runs per ``did`` via ``_flex_inflight``.
+        """
         stats = {"matched": 0, "updated": 0, "skipped": 0, "failed": 0}
         if getattr(self, "entry", None) is None or not self.option("auto_enable_switch_flex_mode", False) or getattr(self, "_stopped", False):
             return stats
         if self._flex_applied is None:
             self._flex_applied = set()
+        if getattr(self, "_flex_inflight", None) is None:
+            self._flex_inflight = set()
+        inflight = self._flex_inflight
         targets = list(dids) if dids is not None else list(self.hub.devices)
         if force:
             if dids is None:
@@ -4317,48 +4343,80 @@ class UniHomeRuntime:
             else:
                 for d in targets:
                     self._flex_applied.discard(d)
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(2)
+
+        def _is_flex_target(cur: Any, target_val: Any) -> bool:
+            if cur is None:
+                return False
+            return (isinstance(target_val, bool) and cur is target_val) or (
+                not isinstance(target_val, bool)
+                and not isinstance(cur, bool)
+                and str(cur) == str(target_val)
+            )
 
         async def _apply_one(did: str) -> None:
             if getattr(self, "_stopped", False) or did in self.excluded:
                 return
             if not force and did in self._flex_applied:
                 return
-            async with sem:
-                if getattr(self, "_stopped", False) or did in self.excluded:
-                    return
-                info = self.hub.device(did)
-                if info is None:
-                    return
-                spec = self.hub.spec_for(did)
-                if spec is None and dids is None:
-                    with contextlib.suppress(Exception):
-                        spec = await self.hub.ensure_spec(did)
-                hit = find_switch_flex_prop(spec, getattr(info, "model", ""))
-                if hit is None:
-                    return
-                stats["matched"] += 1
-                siid, piid, target_val = hit
-                cur = self.value(did, siid, piid)
-                already_set = cur is not None and (
-                    (isinstance(target_val, bool) and cur is target_val)
-                    or (
-                        not isinstance(target_val, bool)
-                        and not isinstance(cur, bool)
-                        and str(cur) == str(target_val)
-                    )
-                )
-                if already_set:
-                    self._flex_applied.add(did)
-                    stats["skipped"] += 1
-                    return
-                try:
-                    await self.async_set(did, {(siid, piid): target_val})
-                    self._flex_applied.add(did)
-                    stats["updated"] += 1
-                except Exception:
-                    stats["failed"] += 1
-                    _LOG.debug("auto flex switch apply failed for %s", did, exc_info=True)
+            if did in inflight:
+                return
+            inflight.add(did)
+            try:
+                async with sem:
+                    if getattr(self, "_stopped", False) or did in self.excluded:
+                        return
+                    info = self.hub.device(did)
+                    if info is None:
+                        return
+                    spec = self.hub.spec_for(did)
+                    if spec is None and dids is None:
+                        with contextlib.suppress(Exception):
+                            spec = await self.hub.ensure_spec(did)
+                    hit = find_switch_flex_prop(spec, getattr(info, "model", ""))
+                    if hit is None:
+                        return
+                    stats["matched"] += 1
+                    siid, piid, target_val = hit
+                    cur = self.value(did, siid, piid)
+                    if cur is None:
+                        get_props = getattr(self.hub, "get_props", None)
+                        if callable(get_props):
+                            try:
+                                res = await get_props([sa.prop_key(did, siid, piid)])
+                            except Exception:
+                                stats["failed"] += 1
+                                _LOG.debug("flex-mode pre-read failed for %s", did, exc_info=True)
+                                return
+                            for pv in res or ():
+                                pkey = getattr(pv, "key", None)
+                                if (
+                                    pkey is not None
+                                    and getattr(pkey, "did", None) == did
+                                    and getattr(pkey, "siid", None) == siid
+                                    and getattr(pkey, "piid", None) == piid
+                                    and getattr(pv, "code", -1) == 0
+                                    and getattr(pv, "value", None) is not None
+                                ):
+                                    cur = pv.value
+                                    break
+                    if cur is None:
+                        stats["failed"] += 1
+                        _LOG.debug("skipping blind flex-mode write for %s (current state unknown)", did)
+                        return
+                    if _is_flex_target(cur, target_val):
+                        self._flex_applied.add(did)
+                        stats["skipped"] += 1
+                        return
+                    try:
+                        await self.async_set(did, {(siid, piid): target_val})
+                        self._flex_applied.add(did)
+                        stats["updated"] += 1
+                    except Exception:
+                        stats["failed"] += 1
+                        _LOG.debug("auto flex switch apply failed for %s", did, exc_info=True)
+            finally:
+                inflight.discard(did)
 
         await asyncio.gather(*(_apply_one(did) for did in targets))
         return stats
@@ -5837,9 +5895,11 @@ class UniHomeRuntime:
             self._spawn(self._initial_refresh(did))
         if (
             not force_retry
+            and not getattr(self, "_bulk_adding", False)
             and getattr(self, "entry", None) is not None
             and self.option("auto_enable_switch_flex_mode", False)
             and did not in (self._flex_applied or ())
+            and did not in (getattr(self, "_flex_inflight", None) or ())
         ):
             self.schedule_switch_flex_mode([did])
         if (

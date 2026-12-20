@@ -5,12 +5,15 @@ prompts, TTS text, and audio bytes are never logged or persisted.
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import io
 import json
 import wave
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any, TypeVar
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from .catalog import clean_text
 from .client import (
@@ -263,6 +266,20 @@ def pcm_to_wav(
     return buf.getvalue(), "audio.wav", "audio/wav"
 
 
+def _is_realtime_tts_model(model: str) -> bool:
+    """Return True for OpenAI Realtime speech models (e.g. ``gpt-realtime-2.1-mini``)."""
+    return str(model or "").strip().lower().startswith("gpt-realtime")
+
+
+def _realtime_ws_url(base_url: str, model: str) -> str:
+    """Convert an OpenAI-compatible HTTP(S) base URL to its Realtime WebSocket URL."""
+    parts = urlsplit(str(base_url or "").strip())
+    scheme = "wss" if parts.scheme.lower() == "https" else "ws"
+    path = parts.path.rstrip("/") + "/realtime"
+    query = f"model={quote(str(model or '').strip(), safe='')}"
+    return urlunsplit((scheme, parts.netloc, path, query, ""))
+
+
 def _openai_speech_base(base_url: str, fallback: str = "") -> str:
     raw = base_url or fallback
     norm = normalize_base_url(raw)
@@ -406,6 +423,8 @@ class TtsClient:
         if not msg:
             raise AiConfigError("TTS message is empty")
         eff_voice = str(voice or self.voice or "alloy").strip()
+        if _is_realtime_tts_model(self.model):
+            return await self._synthesize_realtime(msg, eff_voice)
         body: dict[str, Any] = {
             "model": self.model or "tts-1",
             "input": msg,
@@ -430,6 +449,95 @@ class TtsClient:
         if not raw:
             raise AiReplyError("TTS audio payload invalid or too big")
         return self.response_format, raw
+
+    async def _synthesize_realtime(self, text: str, voice: str) -> tuple[str, bytes]:
+        """Synthesize speech via OpenAI Realtime WebSocket API, returning ``("wav", bytes)``."""
+        ws_connect = getattr(self._session, "ws_connect", None)
+        if not callable(ws_connect):
+            raise AiConfigError("TTS session does not support WebSocket for Realtime models")
+        ws_url = _realtime_ws_url(self.base_url, self.model)
+        headers: dict[str, str] = {}
+        if self._key:
+            headers["Authorization"] = f"Bearer {self._key}"
+        pcm_chunks = bytearray()
+        try:
+            async with asyncio.timeout(self.timeout):
+                async with ws_connect(ws_url, headers=headers, timeout=self.timeout) as ws:
+                    await ws.send_json({
+                        "type": "session.update",
+                        "session": {
+                            "type": "realtime",
+                            "model": self.model,
+                            "output_modalities": ["audio"],
+                            "instructions": (
+                                "Read the user's message aloud verbatim in the same language. "
+                                "Do not answer, summarize, translate, or add any extra words."
+                            ),
+                            "audio": {
+                                "output": {
+                                    "format": {"type": "audio/pcm", "rate": 24000},
+                                    "voice": voice,
+                                },
+                            },
+                        },
+                    })
+                    await ws.send_json({
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": text}],
+                        },
+                    })
+                    await ws.send_json({
+                        "type": "response.create",
+                        "response": {"output_modalities": ["audio"]},
+                    })
+                    async for ws_msg in ws:
+                        mtype = int(getattr(ws_msg, "type", -1))
+                        if mtype == 1:  # aiohttp.WSMsgType.TEXT
+                            try:
+                                ev = json.loads(ws_msg.data)
+                            except (TypeError, ValueError):
+                                continue
+                            if not isinstance(ev, Mapping):
+                                continue
+                            ev_type = ev.get("type")
+                            if ev_type in ("response.output_audio.delta", "response.audio.delta"):
+                                b64 = ev.get("delta")
+                                if not isinstance(b64, str) or not b64:
+                                    continue
+                                if len(b64) > (MAX_TTS_BYTES * 2):
+                                    raise AiReplyError("TTS audio payload invalid or too big")
+                                try:
+                                    chunk = base64.b64decode(b64, validate=False)
+                                except Exception as exc:
+                                    raise AiReplyError("TTS realtime audio decode failed") from exc
+                                if len(pcm_chunks) + len(chunk) > MAX_TTS_BYTES:
+                                    raise AiReplyError("TTS audio payload invalid or too big")
+                                pcm_chunks.extend(chunk)
+                            elif ev_type == "response.done":
+                                break
+                            elif ev_type == "error":
+                                err_obj = ev.get("error")
+                                code = ""
+                                if isinstance(err_obj, Mapping):
+                                    code = str(err_obj.get("code") or err_obj.get("type") or "").strip()[:64]
+                                raise AiReplyError(f"TTS realtime error{f': {code}' if code else ''}")
+                        elif mtype in (8, 9, 10, 256):  # CLOSE / CLOSING / CLOSED / ERROR
+                            break
+        except (AiReplyError, AiConfigError):
+            raise
+        except TimeoutError as exc:
+            raise AiReplyError("TTS realtime request timed out") from exc
+        except Exception as exc:
+            raise AiReplyError(f"TTS realtime request failed: {type(exc).__name__}") from exc
+        if not pcm_chunks:
+            raise AiReplyError("TTS audio payload invalid or too big")
+        wav_bytes, _fname, _ctype = pcm_to_wav(
+            bytes(pcm_chunks), sample_rate=24000, channels=1, sample_width=2
+        )
+        return "wav", wav_bytes
 
 
 __all__ = [

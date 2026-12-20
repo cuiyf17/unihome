@@ -143,15 +143,19 @@ PROVIDER_PRESETS: tuple[dict[str, Any], ...] = (
         "supports_stt": True,
         "supports_tts": True,
         "default_stt_model": "whisper-1",
-        "default_tts_model": "gpt-4o-mini-tts",
+        "default_tts_model": "gpt-realtime-2.1-mini",
         "default_tts_voice": "alloy",
         "tts_voices": (
             ("alloy", "Alloy"),
+            ("ash", "Ash"),
+            ("ballad", "Ballad"),
+            ("cedar", "Cedar"),
+            ("coral", "Coral"),
             ("echo", "Echo"),
-            ("fable", "Fable"),
-            ("onyx", "Onyx"),
-            ("nova", "Nova"),
+            ("marin", "Marin"),
+            ("sage", "Sage"),
             ("shimmer", "Shimmer"),
+            ("verse", "Verse"),
         ),
     },
     {
@@ -234,7 +238,12 @@ def voices_for_endpoint(base_url: str, model: str = "") -> list[tuple[str, str]]
     model_low = str(model or "").lower()
     if "siliconflow" in url_low or "cosyvoice" in model_low:
         return list(_PRESET_MAP["siliconflow"]["tts_voices"])
-    if "openai.com" in url_low or "tts-1" in model_low or "gpt-4o-mini-tts" in model_low:
+    if (
+        "openai.com" in url_low
+        or "tts-1" in model_low
+        or "gpt-4o-mini-tts" in model_low
+        or "gpt-realtime" in model_low
+    ):
         return list(_PRESET_MAP["openai"]["tts_voices"])
     return list(_PRESET_MAP["openai"]["tts_voices"]) + list(_PRESET_MAP["siliconflow"]["tts_voices"])
 

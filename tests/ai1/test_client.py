@@ -176,7 +176,9 @@ def test_updated_provider_presets():
     by_id = {p["id"]: p for p in PROVIDER_PRESETS}
     assert by_id["anthropic"]["default_model"] == "claude-sonnet-5-5"
     assert by_id["openai"]["default_model"] == "gpt-6-luna"
-    assert by_id["openai"]["default_tts_model"] == "gpt-4o-mini-tts"
+    assert by_id["openai"]["default_tts_model"] == "gpt-realtime-2.1-mini"
+    assert "alloy" in {v for v, _ in by_id["openai"]["tts_voices"]}
+    assert "marin" in {v for v, _ in by_id["openai"]["tts_voices"]}
 
 
 @pytest.mark.parametrize(

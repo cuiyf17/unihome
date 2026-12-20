@@ -360,3 +360,81 @@ async def test_auto_enable_switch_flex_mode(hass, harness, spec_loader):
     assert tr.writes[0].key.did == "sw_off"
     assert (tr.writes[0].key.siid, tr.writes[0].key.piid) == (3, 5)
     assert tr.writes[0].value == 1
+
+
+async def test_flex_mode_reads_before_write_and_dedups_concurrent(hass, harness, spec_loader):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from unihome.core.types import PropKey, PropValue
+
+    spec_loader.add({
+        "type": f"urn:{NS}:device:switch:0000A003:lemesh-sw0a02:1",
+        "description": "Switch",
+        "services": [
+            s(2, "switch", [p(1, "on", "bool")]),
+            {
+                "iid": 3,
+                "type": "urn:lemesh-spec:service:func:00007801:lemesh-sw0a02:1",
+                "description": "Func",
+                "properties": [{
+                    "iid": 5,
+                    "type": "urn:lemesh-spec:property:inteligent-switch:00000005:lemesh-sw0a02:1",
+                    "description": "inteligent-switch",
+                    "format": "uint8",
+                    "access": ["read", "write", "notify"],
+                    "value-list": [{"value": 0, "description": "Off"}, {"value": 1, "description": "On"}],
+                }],
+            },
+        ],
+    })
+    harness.add(
+        TransportKind.XIAOMIHUB,
+        [
+            DeviceInfo(did="sw_cold_on", model="lemesh.switch.sw0a02", urn=f"urn:{NS}:device:switch:0000A003:lemesh-sw0a02:1"),
+            DeviceInfo(did="sw_cold_off", model="lemesh.switch.sw0a02", urn=f"urn:{NS}:device:switch:0000A003:lemesh-sw0a02:1"),
+            DeviceInfo(did="sw_cold_err", model="lemesh.switch.sw0a02", urn=f"urn:{NS}:device:switch:0000A003:lemesh-sw0a02:1"),
+        ],
+        state={("sw_cold_on", 3, 5): 1, ("sw_cold_off", 3, 5): 0, ("sw_cold_err", 3, 5): 0},
+    )
+    harness.probe_open.add(("127.0.0.1", 1883))
+
+    entry = await harness.setup(options={"auto_enable_switch_flex_mode": False})
+    rt = entry.runtime_data
+    tr = harness.transports[TransportKind.XIAOMIHUB]
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "auto_enable_switch_flex_mode": True})
+    rt.applied_options = dict(entry.options)
+    tr.writes.clear()
+
+    # 1. Cold cache: sw_cold_on already 1 -> skipped, zero writes.
+    rt._flex_applied.clear()
+    rt.value = lambda _d, _s, _p: None
+    res_on = await rt.async_apply_switch_flex_mode(["sw_cold_on"], force=True)
+    assert res_on == {"matched": 1, "updated": 0, "skipped": 1, "failed": 0}
+    assert tr.writes == []
+
+    # 2. Cold cache: sw_cold_err read fails -> zero blind writes.
+    orig_get = rt.hub.get_props
+    rt.hub.get_props = AsyncMock(return_value=[PropValue(PropKey("sw_cold_err", 3, 5), None, -4004)])
+    res_err = await rt.async_apply_switch_flex_mode(["sw_cold_err"], force=True)
+    assert res_err == {"matched": 1, "updated": 0, "skipped": 0, "failed": 1}
+    assert tr.writes == []
+
+    # 3. Cold cache: sw_cold_off returns 0 + two concurrent force=True calls -> exactly 1 write.
+    read_ev = asyncio.Event()
+
+    async def _slow_get(keys):
+        read_ev.set()
+        await asyncio.sleep(0.05)
+        return await orig_get(keys)
+
+    rt.hub.get_props = _slow_get
+    r1, r2 = await asyncio.gather(
+        rt.async_apply_switch_flex_mode(["sw_cold_off"], force=True),
+        rt.async_apply_switch_flex_mode(["sw_cold_off"], force=True),
+    )
+    assert r1["updated"] + r2["updated"] == 1
+    assert len(tr.writes) == 1
+    assert tr.writes[0].key.did == "sw_cold_off"
+    assert (tr.writes[0].key.siid, tr.writes[0].key.piid) == (3, 5)
+    assert tr.writes[0].value == 1

@@ -25,6 +25,7 @@ import importlib
 import ipaddress
 import logging
 import sys
+import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -653,6 +654,35 @@ class Stack:
                         ranges,
                     )
 
+    def _is_device_fresh_online_elsewhere(self, did: str, *, max_age_s: float = 45.0) -> bool:
+        """Return True when another connected local transport confirmed *did* within *max_age_s*."""
+        if not did:
+            return False
+        now = time.monotonic()
+        for t in self.transports:
+            if t.kind not in (
+                TransportKind.CENTRAL_MIPS,
+                TransportKind.XIAOMIHUB,
+                TransportKind.GATEWAY_ROOT,
+                TransportKind.MIIO_LAN,
+            ):
+                continue
+            if not getattr(t, "connected", False):
+                continue
+            confirmed = getattr(t, "_confirmed_online_dids", None)
+            if isinstance(confirmed, Mapping):
+                ts = confirmed.get(did)
+                if ts is not None and (now - float(ts)) < max_age_s:
+                    return True
+        return False
+
+    def _wire_esphome_mesh_fresh_checker(self, t: Any) -> None:
+        if getattr(t, "_fresh_online_checker", None) is not None:
+            return
+        setter = getattr(t, "set_fresh_online_checker", None)
+        if callable(setter):
+            setter(self._is_device_fresh_online_elsewhere)
+
     def _backfill_esphome_mesh_formats(self, t: Any) -> None:
         """Populate ``formats`` and ranges on ``ESPHOME_MESH`` state and BLE nodes from resolved hub specs."""
         spec_for = getattr(self.hub, "spec_for", None)
@@ -1032,6 +1062,7 @@ class Stack:
                     await _maybe_await(self.router.start())
                 for t in self.transports:
                     if t.kind is TransportKind.ESPHOME_MESH:
+                        self._wire_esphome_mesh_fresh_checker(t)
                         self._backfill_esphome_mesh_formats(t)
                 if self.ble_source is not None:
                     try:
@@ -1104,6 +1135,7 @@ class Stack:
         for t in new:
             self.transports.append(t)
             if t.kind is TransportKind.ESPHOME_MESH:
+                self._wire_esphome_mesh_fresh_checker(t)
                 if self.mesh_pool is None:
                     self.mesh_pool = getattr(t, "pool", None)
                 if self.ble is None:

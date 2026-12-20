@@ -708,3 +708,43 @@ async def test_14_ingest_metadata_update_marks_meta_dirty(tmp_path: Path) -> Non
     assert tr._ingest_key_provider(persist=False) is True
     assert tr.state._meta_dirty is True
     assert tr.state.devices["d1"].mac == "AA:BB:CC:DD:EE:02"
+
+
+async def test_stack_fresh_online_checker_suppresses_stale_mesh_probe(tmp_path: Path) -> None:
+    import time as _time
+    from types import SimpleNamespace
+
+    from unihome.core.bus import EventBus
+    from unihome.core.types import TransportKind
+    from unihome.stack import Stack, StackParts
+    from unihome.transports.esphome_mesh.state import MeshDeviceSpec, MeshStateStore
+    from unihome.transports.esphome_mesh.transport import EspHomeMeshTransport
+
+    bus = EventBus()
+    state = MeshStateStore(tmp_path / "mesh_state.json", net_key=bytes([1]) * 16, app_key=bytes([2]) * 16)
+    tr = EspHomeMeshTransport(bus, state)
+    tr.state.register_device(
+        MeshDeviceSpec(did="sw1", mac="AA:BB:CC:DD:EE:11", pri_address=0x0020, model="lemesh.switch.sw0a02")
+    )
+
+    now = _time.monotonic()
+    fake_central = SimpleNamespace(
+        kind=TransportKind.CENTRAL_MIPS,
+        connected=True,
+        _confirmed_online_dids={"sw1": now - 10.0},
+    )
+    stack = Stack(options={}, bus=bus, providers=SimpleNamespace(), parts=StackParts())
+    stack.transports = [fake_central, tr]
+    stack._wire_esphome_mesh_fresh_checker(tr)
+
+    assert tr._fresh_online_checker is not None
+    assert tr._probe_scheduler._is_fresh_on_other_path is tr._fresh_online_checker
+    # Fresh within 45s -> suppressed.
+    assert tr._fresh_online_checker("sw1") is True
+    # Older than 45s -> probe allowed.
+    fake_central._confirmed_online_dids["sw1"] = now - 60.0
+    assert tr._fresh_online_checker("sw1") is False
+    # Disconnected central hub -> probe allowed.
+    fake_central._confirmed_online_dids["sw1"] = now - 5.0
+    fake_central.connected = False
+    assert tr._fresh_online_checker("sw1") is False

@@ -407,6 +407,128 @@ async def test_lazy_forwarding_ws_secret_mask_pipeline_and_diag(harness, session
     assert plan["settings"]["tts_voice"] == "nova"
 
 
+async def test_tts_realtime_websocket_and_legacy_rest() -> None:
+    import base64
+    from types import SimpleNamespace
+
+    from unihome.ai.client import AiReplyError
+    from unihome.ai.presets import voices_for_endpoint
+    from unihome.ai.speech import TtsClient
+
+    assert ("marin", "Marin") in voices_for_endpoint("https://api.openai.com/v1", "gpt-realtime-2.1-mini")
+
+    sent_frames: list[dict] = []
+    captured_ws: dict = {}
+    pcm_raw = b"\x01\x00\x02\x00\x03\x00\x04\x00"
+    b64_half1 = base64.b64encode(pcm_raw[:4]).decode("ascii")
+    b64_half2 = base64.b64encode(pcm_raw[4:]).decode("ascii")
+
+    class _FakeWs:
+        def __init__(self, events: list[dict]) -> None:
+            self._events = list(events)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def send_json(self, payload: dict) -> None:
+            sent_frames.append(payload)
+
+        def __aiter__(self):
+            self._idx = 0
+            return self
+
+        async def __anext__(self):
+            if self._idx >= len(self._events):
+                raise StopAsyncIteration
+            ev = self._events[self._idx]
+            self._idx += 1
+            return SimpleNamespace(type=1, data=json.dumps(ev))
+
+    class _FakeSession:
+        def __init__(self, events: list[dict]) -> None:
+            self._events = events
+
+        def ws_connect(self, url: str, *, headers=None, timeout=None):
+            captured_ws["url"] = url
+            captured_ws["headers"] = headers
+            captured_ws["timeout"] = timeout
+            return _FakeWs(self._events)
+
+    ok_events = [
+        {"type": "session.created"},
+        {"type": "response.output_audio.delta", "delta": b64_half1},
+        {"type": "response.audio.delta", "delta": b64_half2},
+        {"type": "response.done"},
+    ]
+    client = TtsClient(
+        _FakeSession(ok_events),
+        "https://api.openai.com/v1",
+        api_key=SECRET,
+        model="gpt-realtime-2.1-mini",
+        voice="alloy",
+    )
+    fmt, wav_bytes = await client.synthesize("Hello home")
+    assert fmt == "wav"
+    assert wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE"
+    assert wav_bytes.endswith(pcm_raw)
+    assert captured_ws["url"] == "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini"
+    assert captured_ws["headers"]["Authorization"] == f"Bearer {SECRET}"
+    assert sent_frames[0]["type"] == "session.update"
+    assert sent_frames[0]["session"]["type"] == "realtime"
+    assert sent_frames[0]["session"]["output_modalities"] == ["audio"]
+    assert sent_frames[0]["session"]["audio"]["output"]["voice"] == "alloy"
+    assert sent_frames[0]["session"]["audio"]["output"]["format"] == {"type": "audio/pcm", "rate": 24000}
+    assert sent_frames[1]["type"] == "conversation.item.create"
+    assert sent_frames[2]["type"] == "response.create"
+
+    # Server error event raises AiReplyError cleanly.
+    err_client = TtsClient(
+        _FakeSession([{"type": "error", "error": {"code": "invalid_voice"}}]),
+        "https://api.openai.com/v1",
+        api_key=SECRET,
+        model="gpt-realtime-2.1-mini",
+        voice="bad",
+    )
+    with pytest.raises(AiReplyError, match="invalid_voice"):
+        await err_client.synthesize("Hello")
+
+    # Legacy model still routes to REST POST /audio/speech (not ws_connect).
+    rest_called = False
+
+    class _FakeContent:
+        async def iter_chunked(self, _n: int):
+            yield b"ID3fake"
+
+    class _FakeResp:
+        status = 200
+        headers = {"Content-Type": "audio/mpeg"}
+        content = _FakeContent()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def read(self):
+            return b"ID3fake"
+
+    class _RestOnlySession:
+        def request(self, method: str, url: str, **_kw):
+            nonlocal rest_called
+            assert method == "POST"
+            assert url == "https://api.openai.com/v1/audio/speech"
+            rest_called = True
+            return _FakeResp()
+
+    legacy = TtsClient(_RestOnlySession(), "https://api.openai.com/v1", api_key=SECRET, model="tts-1", voice="alloy")
+    l_fmt, l_raw = await legacy.synthesize("Hi")
+    assert rest_called and l_fmt == "mp3" and l_raw == b"ID3fake"
+
+
 def test_clean_room_and_no_noisy_speech_errors() -> None:
     targets = [
         ROOT / "unihome" / "ai" / "presets.py",
