@@ -139,7 +139,10 @@ async def test_scan_lan_brands_concurrent_tolerance_and_hints():
 
     discoverers = {
         "gree": AsyncMock(return_value=[SimpleNamespace(host="10.0.0.10", port=7000, mac="aabbccddeeff", name="Gree Duct", model="gree", mid="10001", cipher_version=2, sub_cnt=0)]),
-        "midea": AsyncMock(return_value=[{"host": "10.0.0.21", "port": 6444, "device_id": "123456", "version": 3, "device_type": 0xAC}]),
+        "midea": AsyncMock(return_value=[
+            {"host": "10.0.0.21", "port": 6444, "device_id": "123456", "version": 3, "device_type": 0xAC},
+            {"host": "10.0.0.22", "port": 6444, "device_id": "654321", "version": 3, "device_type": 0xAC},
+        ]),
         "daikin": _fail_daikin,
         "broadlink": AsyncMock(return_value=[SimpleNamespace(host="10.0.0.30", port=80, mac="112233445566", name="AUX AC", model="AUX", devtype=0x4E2A)]),
         "tuya": AsyncMock(return_value=[SimpleNamespace(host="10.0.0.40", port=6668, gw_id="dev1", version="3.3", product_key="pk1", name="Plug")]),
@@ -157,8 +160,11 @@ async def test_scan_lan_brands_concurrent_tolerance_and_hints():
     assert by_brand["gree"]["configured"] is True
     assert by_brand["gree"]["ready_zero_key"] is True
     assert by_brand["broadlink"]["ready_zero_key"] is True
-    assert by_brand["midea"]["ready_zero_key"] is False
-    assert by_brand["midea"]["ha_has_credentials"] is True
+    # the Midea unit at 10.0.0.21 is already managed by midea_ac_lan, so only
+    # the unowned 10.0.0.22 stays discoverable
+    midea = [d for d in scan["discovered"] if d["brand"] == "midea"]
+    assert len(midea) == 1 and midea[0]["host"] == "10.0.0.22"
+    assert midea[0]["ready_zero_key"] is False
     assert by_brand["tuya"]["ready_zero_key"] is False
     assert by_brand["tuya"]["ha_has_credentials"] is True
 
@@ -442,3 +448,64 @@ def test_homeconnect_oauth_merges_into_existing_ip_record_and_sanitizes_duplicat
     assert deduped[0]["host"] == "192.0.2.244"
     assert deduped[0]["vib"] == "SJS4HMB99C"
     assert deduped[0]["psk"] == "bmV3cHNr"
+
+
+def test_sanitize_drops_midea_owned_by_ha_active_entry():
+    hass = _fake_hass({
+        "midea_ac_lan": [
+            _fake_entry(
+                domain="midea_ac_lan",
+                data={"host": "10.0.0.21", "device_id": "123456"},
+            )
+        ]
+    })
+    entry = _fake_entry(options={
+        "midea": {
+            "enabled": True,
+            "devices": [
+                {"host": "10.0.0.21", "port": 6444, "device_id": "123456"},
+                {"host": "10.0.0.22", "port": 6444, "device_id": "654321"},
+            ],
+        }
+    })
+    assert sanitize_stored_lan_brands(hass, entry) is True
+    assert [d["host"] for d in entry.options["midea"]["devices"]] == ["10.0.0.22"]
+
+
+def test_sanitize_single_midea_device_owned_by_ha():
+    hass = _fake_hass({
+        "midea_ac_lan": [
+            _fake_entry(
+                domain="midea_ac_lan",
+                data={"host": "10.0.0.21", "device_id": "123456"},
+            )
+        ]
+    })
+    entry = _fake_entry(options={
+        "midea": {
+            "enabled": True,
+            "devices": [{"host": "10.0.0.21", "port": 6444, "device_id": "123456"}],
+        }
+    })
+    assert sanitize_stored_lan_brands(hass, entry) is True
+    assert entry.options["midea"]["devices"] == []
+
+
+def test_sanitize_keeps_midea_when_ha_entry_is_disabled():
+    hass = _fake_hass({
+        "midea_ac_lan": [
+            SimpleNamespace(
+                domain="midea_ac_lan",
+                data={"host": "10.0.0.21", "device_id": "123456"},
+                disabled_by="user",
+            )
+        ]
+    })
+    entry = _fake_entry(options={
+        "midea": {
+            "enabled": True,
+            "devices": [{"host": "10.0.0.21", "port": 6444, "device_id": "123456"}],
+        }
+    })
+    assert sanitize_stored_lan_brands(hass, entry) is False
+    assert [d["host"] for d in entry.options["midea"]["devices"]] == ["10.0.0.21"]
