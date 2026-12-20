@@ -251,3 +251,28 @@ def test_mesh_decoder_iv_update_uses_tx_iv_index_and_rx_seg_iv_index():
     dec.ingest_beacon(bcn_done)
     assert dec.iv_update is False
     assert dec.tx_iv_index == 5
+
+
+def test_decode_light_hsl_status_preserves_lightness_extremes() -> None:
+    """UH-01: lightness 0 must decode to black (0x000000) and 65535 to white (0xFFFFFF)."""
+    hue = 0x0000  # pure red at mid lightness
+    sat = 0xFFFF
+
+    assert m.hsl16_to_rgb24(hue, sat, 0) == 0x000000
+    assert m.hsl16_to_rgb24(hue, sat, 65535) == 0xFFFFFF
+    assert m.hsl16_to_rgb24(hue, sat, 32768) == 0xFF0000
+
+    for li, expected_rgb in (
+        (0, 0x000000),
+        (65535, 0xFFFFFF),
+        (32768, 0xFF0000),
+        (16384, m.hsl16_to_rgb24(hue, sat, 16384)),
+    ):
+        payload = m.OP_LIGHT_HSL_STATUS + struct.pack("<HHH", li, hue, sat)
+        msg = m.decode_access(0x0022, 0x0010, payload)
+        assert msg is not None
+        assert msg.kind == "light_hsl"
+        assert msg.data["lightness"] == li
+        assert msg.data["hue"] == hue
+        assert msg.data["saturation"] == sat
+        assert msg.data["rgb"] == expected_rgb

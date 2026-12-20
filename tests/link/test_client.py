@@ -1,11 +1,29 @@
 import asyncio
+import hashlib
+import hmac
 import os
+import struct
 
 import pytest
 
 from unihome.transports.xiaomihub.link import codec as C
 from unihome.transports.xiaomihub.link.client import (
-    Endpoint, LinkAuthError, LinkClient, LinkError, LinkRemoteError, unix_socket_present,
+    FEATURE_FRAME_AUTH,
+    MAC_DIR_C2S,
+    MAC_DIR_S2C,
+    Endpoint,
+    LinkAuthError,
+    LinkClient,
+    LinkError,
+    LinkRemoteError,
+    _RawFrameDecoder,
+    _strip_frame_length,
+    client_proof,
+    derive_session_mac_keys,
+    server_proof,
+    unix_socket_present,
+    unwrap_auth_frame,
+    wrap_auth_frame,
 )
 
 from .refserver import RefLinkServer
@@ -199,3 +217,268 @@ async def test_coalesced_frames_and_graceful_bye():
     finally:
         await c.close()
         srv.close()
+
+
+# ---- LINK-01: frame-auth negotiation & proof binding ---------------------
+
+
+def test_proofs_and_auth_frame_wire_format():
+    key = b"shared-secret"
+    cnonce = b"c" * 16
+    snonce = b"s" * 16
+
+    # features=0 matches exact legacy HMAC vectors
+    assert server_proof(key, cnonce, snonce) == hmac.new(
+        key, b"xhl1-server" + cnonce + snonce, hashlib.sha256
+    ).digest()
+    assert client_proof(key, cnonce, snonce) == hmac.new(
+        key, b"xhl1-client" + snonce + cnonce, hashlib.sha256
+    ).digest()
+    assert server_proof(key, cnonce, snonce, features=0) == server_proof(key, cnonce, snonce)
+
+    # features!=0 appends big-endian uint32 feature mask
+    s_feat = server_proof(key, cnonce, snonce, features=FEATURE_FRAME_AUTH)
+    c_feat = client_proof(key, cnonce, snonce, features=FEATURE_FRAME_AUTH)
+    assert s_feat == hmac.new(
+        key, b"xhl1-server" + cnonce + snonce + struct.pack(">I", FEATURE_FRAME_AUTH), hashlib.sha256
+    ).digest()
+    assert c_feat == hmac.new(
+        key, b"xhl1-client" + snonce + cnonce + struct.pack(">I", FEATURE_FRAME_AUTH), hashlib.sha256
+    ).digest()
+    assert s_feat != server_proof(key, cnonce, snonce)
+
+    c2s_key, s2c_key = derive_session_mac_keys(key, cnonce, snonce)
+    assert c2s_key != s2c_key
+    inner = _strip_frame_length(C.encode_frame(C.PING, 7, None))
+    wrapped = wrap_auth_frame(c2s_key, MAC_DIR_C2S, 1, inner)
+    raw_payloads = _RawFrameDecoder().feed(wrapped)
+    assert len(raw_payloads) == 1
+    payload = raw_payloads[0]
+    assert payload[0] == MAC_DIR_C2S
+    assert struct.unpack_from(">Q", payload, 1)[0] == 1
+    assert len(payload) == 9 + len(inner) + 32
+
+    seq, got_inner = unwrap_auth_frame(c2s_key, MAC_DIR_C2S, 0, payload)
+    assert seq == 1 and got_inner == inner
+
+    # Replay / out-of-order, wrong direction, tampered tag, and wrong key rejected
+    with pytest.raises(C.CodecError, match="replay"):
+        unwrap_auth_frame(c2s_key, MAC_DIR_C2S, 1, payload)
+    with pytest.raises(C.CodecError, match="direction"):
+        unwrap_auth_frame(c2s_key, MAC_DIR_S2C, 0, payload)
+    tampered = payload[:-1] + bytes([payload[-1] ^ 0xFF])
+    with pytest.raises(C.CodecError, match="tag"):
+        unwrap_auth_frame(c2s_key, MAC_DIR_C2S, 0, tampered)
+    with pytest.raises(C.CodecError, match="tag"):
+        unwrap_auth_frame(s2c_key, MAC_DIR_C2S, 0, payload)
+
+
+@pytest.mark.parametrize("include_zero_features", [False, True])
+async def test_legacy_5_elem_and_zero_feature_handshake_with_key(include_zero_features: bool):
+    hello_features_seen = []
+
+    async def legacy_srv(r, w):
+        ft, _, body = await C.read_frame(r)
+        assert ft == C.HELLO
+        hello_features_seen.append(body[3])
+        cnonce = body[2]
+        snonce = b"L" * 16
+        welcome = [C.VERSION, "legacy", snonce, True, server_proof(KEY.encode(), cnonce, snonce)]
+        if include_zero_features:
+            welcome.append(0)
+        w.write(C.encode_frame(C.WELCOME, 0, welcome))
+        await w.drain()
+        ft, _, abody = await C.read_frame(r)
+        assert ft == C.AUTH and abody == [client_proof(KEY.encode(), cnonce, snonce)]
+        w.write(C.encode_frame(C.READY, 0, [0]))
+        await w.drain()
+        ft, seq, _ = await C.read_frame(r)
+        assert ft == C.PING
+        w.write(C.encode_frame(C.PONG, seq))
+        await w.drain()
+        w.close()
+
+    srv = await asyncio.start_server(legacy_srv, "127.0.0.1", 0)
+    c = LinkClient(Endpoint("tcp", "127.0.0.1", srv.sockets[0].getsockname()[1]), key=KEY.encode(), keepalive=0.0)
+    try:
+        await c.connect()
+        assert hello_features_seen == [FEATURE_FRAME_AUTH]
+        assert c.authenticated is True
+        assert c.frame_auth is False
+        assert await c.ping(1.0) >= 0
+    finally:
+        await c.close()
+        srv.close()
+
+
+async def test_frame_auth_6_elem_handshake_and_seq_framing():
+    pushes = []
+    rx_seqs = []
+
+    async def auth_srv(r, w):
+        ft, _, body = await C.read_frame(r)
+        assert ft == C.HELLO and body[3] & FEATURE_FRAME_AUTH
+        cnonce = body[2]
+        snonce = b"F" * 16
+        k = KEY.encode()
+        sproof = server_proof(k, cnonce, snonce, features=FEATURE_FRAME_AUTH)
+        w.write(C.encode_frame(C.WELCOME, 0, [C.VERSION, "auth-hub", snonce, True, sproof, FEATURE_FRAME_AUTH]))
+        await w.drain()
+        ft, _, abody = await C.read_frame(r)
+        assert ft == C.AUTH and abody == [client_proof(k, cnonce, snonce, features=FEATURE_FRAME_AUTH)]
+        c2s_key, s2c_key = derive_session_mac_keys(k, cnonce, snonce)
+        w.write(C.encode_frame(C.READY, 0, [FEATURE_FRAME_AUTH]))
+        await w.drain()
+
+        raw_dec = _RawFrameDecoder()
+        last_rx = 0
+        tx_seq = 0
+        while True:
+            chunk = await r.read(4096)
+            if not chunk:
+                break
+            for payload in raw_dec.feed(chunk):
+                last_rx, inner = unwrap_auth_frame(c2s_key, MAC_DIR_C2S, last_rx, payload)
+                rx_seqs.append(last_rx)
+                mft, mseq, mbody = C.decode_frame_inner(inner)
+                if mft == C.SUB:
+                    tx_seq += 1
+                    w.write(wrap_auth_frame(s2c_key, MAC_DIR_S2C, tx_seq, _strip_frame_length(C.encode_frame(C.RESULT, mseq, {"ok": True}))))
+                    tx_seq += 1
+                    w.write(wrap_auth_frame(s2c_key, MAC_DIR_S2C, tx_seq, _strip_frame_length(C.encode_frame(C.PROPS, 0, [[0, 2, 1, True]]))))
+                    await w.drain()
+                elif mft == C.PING:
+                    tx_seq += 1
+                    w.write(wrap_auth_frame(s2c_key, MAC_DIR_S2C, tx_seq, _strip_frame_length(C.encode_frame(C.PONG, mseq))))
+                    await w.drain()
+                elif mft == C.BYE:
+                    w.close()
+                    return
+
+    srv = await asyncio.start_server(auth_srv, "127.0.0.1", 0)
+    c = LinkClient(
+        Endpoint("tcp", "127.0.0.1", srv.sockets[0].getsockname()[1]),
+        key=KEY.encode(),
+        keepalive=0.0,
+        on_push=lambda t, b: pushes.append((t, b)),
+    )
+    try:
+        await c.connect()
+        assert c.authenticated is True
+        assert c.frame_auth is True
+        assert await c.request(C.SUB, None, 1.0) == {"ok": True}
+        assert await c.ping(1.0) >= 0
+        for _ in range(50):
+            if pushes:
+                break
+            await asyncio.sleep(0.01)
+        assert pushes == [(C.PROPS, [[0, 2, 1, True]])]
+    finally:
+        await c.close()
+        srv.close()
+    assert rx_seqs == [1, 2, 3]  # SUB, PING, BYE
+
+
+async def test_frame_auth_tampered_mac_aborts_link():
+    async def tamper_srv(r, w):
+        ft, _, body = await C.read_frame(r)
+        cnonce = body[2]
+        snonce = b"T" * 16
+        k = KEY.encode()
+        sproof = server_proof(k, cnonce, snonce, features=FEATURE_FRAME_AUTH)
+        w.write(C.encode_frame(C.WELCOME, 0, [C.VERSION, "tamper", snonce, True, sproof, FEATURE_FRAME_AUTH]))
+        await w.drain()
+        await C.read_frame(r)
+        _, s2c_key = derive_session_mac_keys(k, cnonce, snonce)
+        w.write(C.encode_frame(C.READY, 0, [FEATURE_FRAME_AUTH]))
+        bad = bytearray(wrap_auth_frame(s2c_key, MAC_DIR_S2C, 1, _strip_frame_length(C.encode_frame(C.PROPS, 0, [[0, 2, 1, True]]))))
+        bad[-1] ^= 0x01
+        w.write(bytes(bad))
+        await w.drain()
+        await asyncio.sleep(1.0)
+        w.close()
+
+    srv = await asyncio.start_server(tamper_srv, "127.0.0.1", 0)
+    c = LinkClient(Endpoint("tcp", "127.0.0.1", srv.sockets[0].getsockname()[1]), key=KEY.encode(), keepalive=0.0)
+    try:
+        await c.connect()
+        await asyncio.wait_for(c.closed.wait(), 2.0)
+        assert isinstance(c.close_reason, C.CodecError)
+        assert "tag" in str(c.close_reason)
+    finally:
+        await c.close()
+        srv.close()
+
+
+async def test_frame_auth_proof_mismatch_and_downgrade_detection():
+    # 1. Server claims FEATURE_FRAME_AUTH in WELCOME but sends legacy proof (features=0)
+    async def bad_proof_srv(r, w):
+        _, _, body = await C.read_frame(r)
+        cnonce = body[2]
+        snonce = b"P" * 16
+        legacy_sproof = server_proof(KEY.encode(), cnonce, snonce, features=0)
+        w.write(C.encode_frame(C.WELCOME, 0, [C.VERSION, "badproof", snonce, True, legacy_sproof, FEATURE_FRAME_AUTH]))
+        await w.drain()
+        await asyncio.sleep(0.1)
+        w.close()
+
+    s1 = await asyncio.start_server(bad_proof_srv, "127.0.0.1", 0)
+    try:
+        with pytest.raises(LinkAuthError, match="prove"):
+            await LinkClient(
+                Endpoint("tcp", "127.0.0.1", s1.sockets[0].getsockname()[1]),
+                key=KEY.encode(),
+                keepalive=0.0,
+            ).connect()
+    finally:
+        s1.close()
+
+    # 2. Server negotiates FEATURE_FRAME_AUTH in WELCOME then strips it in READY
+    async def downgrade_ready_srv(r, w):
+        _, _, body = await C.read_frame(r)
+        cnonce = body[2]
+        snonce = b"D" * 16
+        sproof = server_proof(KEY.encode(), cnonce, snonce, features=FEATURE_FRAME_AUTH)
+        w.write(C.encode_frame(C.WELCOME, 0, [C.VERSION, "downgrade", snonce, True, sproof, FEATURE_FRAME_AUTH]))
+        await w.drain()
+        await C.read_frame(r)
+        w.write(C.encode_frame(C.READY, 0, [0]))
+        await w.drain()
+        await asyncio.sleep(0.1)
+        w.close()
+
+    s2 = await asyncio.start_server(downgrade_ready_srv, "127.0.0.1", 0)
+    try:
+        with pytest.raises(LinkAuthError, match="downgraded"):
+            await LinkClient(
+                Endpoint("tcp", "127.0.0.1", s2.sockets[0].getsockname()[1]),
+                key=KEY.encode(),
+                keepalive=0.0,
+            ).connect()
+    finally:
+        s2.close()
+
+    # 3. Server omits FEATURE_FRAME_AUTH in WELCOME then unexpectedly sets it in READY
+    async def unexpected_ready_srv(r, w):
+        _, _, body = await C.read_frame(r)
+        cnonce = body[2]
+        snonce = b"U" * 16
+        sproof = server_proof(KEY.encode(), cnonce, snonce, features=0)
+        w.write(C.encode_frame(C.WELCOME, 0, [C.VERSION, "unexpected", snonce, True, sproof]))
+        await w.drain()
+        await C.read_frame(r)
+        w.write(C.encode_frame(C.READY, 0, [FEATURE_FRAME_AUTH]))
+        await w.drain()
+        await asyncio.sleep(0.1)
+        w.close()
+
+    s3 = await asyncio.start_server(unexpected_ready_srv, "127.0.0.1", 0)
+    try:
+        with pytest.raises(LinkAuthError, match="unexpected frame auth"):
+            await LinkClient(
+                Endpoint("tcp", "127.0.0.1", s3.sockets[0].getsockname()[1]),
+                key=KEY.encode(),
+                keepalive=0.0,
+            ).connect()
+    finally:
+        s3.close()

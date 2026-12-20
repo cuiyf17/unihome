@@ -854,7 +854,7 @@ def decode_access(src: int, dst: int, access: bytes) -> MeshMessage | None:
             return MeshMessage(src, dst, "ctl_temp", data_ct)
         if op == OP_LIGHT_HSL_STATUS and len(p) >= 6:
             li, hue, sat = _HHH_LE.unpack_from(p, 0)
-            rgb24 = hsl16_to_rgb24(hue, sat, li if 0 < li < 65535 else 32768)
+            rgb24 = hsl16_to_rgb24(hue, sat, li)
             return MeshMessage(
                 src,
                 dst,
