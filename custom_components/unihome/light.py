@@ -22,7 +22,6 @@ from unihome.core.values import safe_bool, safe_float
 from ._platform_helpers import (
     linear_scale,
     make_platform_setup,
-    role_describe_prop,
 )
 from .entity import UniHomeEntity
 
@@ -95,7 +94,12 @@ class UniHomeLight(UniHomeEntity, RestoreEntity, LightEntity):
         "_restored",
     )
 
-    effect = role_describe_prop("mode")
+    @property
+    def effect(self) -> str | None:
+        value = self.pv("mode")
+        if value is None:
+            return None
+        return self.label_of("mode", value)
 
     def __init__(self, rt, info, desc, use_device_name=False) -> None:
         super().__init__(rt, info, desc, use_device_name)
@@ -147,7 +151,7 @@ class UniHomeLight(UniHomeEntity, RestoreEntity, LightEntity):
         self._attr_supported_color_modes = modes
         self._last_mode = ColorMode.COLOR_TEMP if ColorMode.COLOR_TEMP in modes else next(iter(modes))
         feat = LightEntityFeature(0)
-        effects = self.vlist_descriptions("mode") if self.has("mode") else []
+        effects = [label for _, label in self.labels("mode")] if self.has("mode") else []
         if effects:
             self._attr_effect_list = effects
             feat |= LightEntityFeature.EFFECT
@@ -266,7 +270,7 @@ class UniHomeLight(UniHomeEntity, RestoreEntity, LightEntity):
             values["color"] = rgb_to_int(kwargs[ATTR_RGB_COLOR])
             self._last_mode = ColorMode.RGB
         if ATTR_EFFECT in kwargs and self.has("mode"):
-            values["mode"] = self.lookup("mode", kwargs[ATTR_EFFECT])
+            values["mode"] = self.lookup_label("mode", kwargs[ATTR_EFFECT])
         if not values:
             values[self._on_role] = on_target
         await self.async_set_roles(values)

@@ -37,6 +37,7 @@ from unihome.core.customizes.names import clean_spec_label, match_props
 from unihome.core.entities import EntityDesc, Platform, PropRef, build_entities
 from unihome.core.hub import Hub
 from unihome.core.spec import parse_spec
+from unihome.core.spec_i18n import localize
 from unihome.core.types import DeviceInfo, TransportKind
 from unihome.router import TransportRouter
 
@@ -566,6 +567,48 @@ async def test_light_transition_chinese_mode_and_ct_fallback(monkeypatch: pytest
 
     await li.async_turn_on(transition=1.5)
     assert rt.last == {(2, 5): 1500.0, (2, 1): True}
+
+
+async def test_light_mode_labels_use_translation_fallback() -> None:
+    spec = parse_spec({
+        "type": f"urn:{NS}:device:light:0000A001:test:1",
+        "services": [
+            _s(
+                2,
+                "light",
+                [
+                    _p(1, "on", "bool"),
+                    _p(2, "mode", "uint8", vlist=[
+                        (0, "None"), (1, "Reading"), (2, "Lighting"), (3, "Night Light")
+                    ]),
+                ],
+            )
+        ],
+    })
+    descs = build_entities(spec, "test.light.v1")
+    localized = _by_key(localize(spec, descs, {}, lang="zh-Hans"))
+    desc = localized["light_2"]
+    assert desc.options["role_value_labels"]["mode"] == {
+        0: "自定义", 1: "阅读", 2: "明亮", 3: "夜灯"
+    }
+
+    rt = FakeRt()
+    rt.hub = SimpleNamespace(spec_for=lambda _did: spec)
+    rt.lists[(2, 2)] = [(0, "None"), (1, "Reading"), (2, "Lighting"), (3, "Night Light")]
+    rt.values[(2, 1)] = True
+    li = UniHomeLight(rt, SimpleNamespace(did="l1", model="test.light.v1", name="Light"), desc)
+    assert li.effect_list == ["自定义", "阅读", "明亮", "夜灯"]
+    rt.values[(2, 2)] = 1
+    assert li.effect == "阅读"
+    await li.async_turn_on(effect="阅读")
+    assert rt.last == {(2, 2): 1}
+
+    # Cloud i18n wins where it has an entry; the built-in table fills the rest.
+    tr_out = _by_key(localize(spec, descs, {"v:2:2:1": "云端阅读"}, lang="zh-Hans"))
+    labels = tr_out["light_2"].options["role_value_labels"]["mode"]
+    assert labels[1] == "云端阅读" and labels[0] == "自定义"
+    hant_out = _by_key(localize(spec, descs, {}, lang="zh-Hant"))
+    assert hant_out["light_2"].options["role_value_labels"]["mode"][3] == "夜燈"
 
 
 async def test_switch_humidifier_lock_and_camera_parity(monkeypatch: pytest.MonkeyPatch) -> None:
