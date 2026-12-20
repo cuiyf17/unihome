@@ -13,8 +13,12 @@ that matches the tag as the GitHub release notes.
 
 - **EN/ZH SVG Architecture Diagrams (`8021a6c7`)**: Added `docs/architecture.svg` and `docs/architecture_zh.svg` and embedded them in `README.md` and `docs/ARCHITECTURE.md`.
 - **Native Smart Kettle `water_heater` Driver (`#125`, `ed2878d6`)**: Added `UniHomeKettleWaterHeater` for MIoT `kettle` services (e.g. `yunmi.kettle.v19`) without claiming generic sensor/number/switch/select/button properties, sending atomic keep-warm/boil `set_properties` batches (capped at 8h / 480 min) and backing `turn_off` with `stop-work` (`tests/ha/test_kettle_water_heater.py`).
+- **Light Mode Translations & Color Temp Subtitle (`#126`, `8d741146`)**: Localized light `mode` effect labels via `spec_i18n` (`role_value_labels`) with built-in `zh-Hans`/`zh-Hant` fallbacks (raw English descriptions remain accepted in `async_turn_on(effect=...)`), and added color temperature (`K`) next to brightness on light card subtitles.
+- **Optional `unihome:` YAML Overrides & Opt-in Feature Flags (`#127`, `8d741146`)**: Added allowlisted top-level `unihome:` YAML `CONFIG_SCHEMA` overlaid at runtime without persisting to `.storage`, supporting configurable AI catalog budgets (`catalog_max_devices`, `catalog_max_chars`, `catalog_max_chars_per_device`, `catalog_max_props_per_device`, `catalog_sensors_first`) and opt-in `features` flags (`primary_labels`, `fridge_card`, `ai_direct_label`, `feature_settings_as_config`, all default `false`; `ai_direct` never bypasses the hard lock-unlock prohibition). Documented in `docs/INSTALL.md`.
 
 ### Fixed
+
+- **Panel `water_heater` Primary Classification (`#128`, `8d741146`)**: Kept devices whose primary entity is `water_heater` (e.g. `yunmi.kettle.v19`) classified as `water_heater` instead of falling into `other` via the appliance regex.
 
 - **1440-Minute Duration Properties (`#123`, `ed2878d6`)**: Treated `minutes` properties with `max == 1440` (such as `keep-warm-time`) as durations (`number` entities) instead of `time` entities, and returned `None` from `parse_time()` for `< 0` or `>= 1440` instead of wrapping to `00:00`.
 - **Skip HA-Owned LAN Midea Devices (`#124`, `ed2878d6`)**: Skipped discovered Midea LAN devices already owned by active (non-disabled) `midea_ac_lan` / `midea_ac` Home Assistant entries and pruned matching entries from stored `midea.devices` options (including single-device lists).
