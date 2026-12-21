@@ -6,11 +6,22 @@ import random
 import time
 from collections.abc import Callable
 
+from unihome.core.native import get_native_core
+
+_NATIVE_BREAKER_CLS = getattr(get_native_core(), "NativeCircuitBreaker", None)
+
 
 class BreakerState(enum.StrEnum):
     CLOSED = "closed"
     OPEN = "open"
     HALF_OPEN = "half_open"
+
+
+_STATE_BY_NAME: dict[str, BreakerState] = {
+    "closed": BreakerState.CLOSED,
+    "open": BreakerState.OPEN,
+    "half_open": BreakerState.HALF_OPEN,
+}
 
 
 class CircuitBreaker:
@@ -20,21 +31,7 @@ class CircuitBreaker:
     circuit; probe failure re-opens it with a doubled cooldown (capped).
     """
 
-    __slots__ = (
-        "_clock",
-        "_consecutive",
-        "_cur_cooldown",
-        "_open_wait",
-        "_opened_at",
-        "_probe_in_flight",
-        "_rng",
-        "_state",
-        "cooldown",
-        "failures",
-        "jitter",
-        "max_cooldown",
-        "trips",
-    )
+    __slots__ = ("_clock", "_core", "_rng")
 
     def __init__(
         self,
@@ -46,100 +43,145 @@ class CircuitBreaker:
         jitter: float | None = None,
         rng: Callable[[], float] = random.random,
     ) -> None:
-        self.failures = max(1, failures)
-        self.cooldown = cooldown
-        self.max_cooldown = max(cooldown, max_cooldown)
-        self.jitter = (
+        resolved_jitter = (
             (0.25 if clock is time.monotonic else 0.0)
             if jitter is None
             else max(0.0, min(0.95, float(jitter)))
         )
-        self._rng = rng
         self._clock = clock
-        self._state = BreakerState.CLOSED
-        self._consecutive = 0
-        self._opened_at = 0.0
-        self._cur_cooldown = cooldown
-        self._open_wait = float(cooldown)
-        self._probe_in_flight = False
-        self.trips = 0
+        self._rng = rng
+        self._core = _NATIVE_BREAKER_CLS(
+            max(1, int(failures)),
+            float(cooldown),
+            float(max(cooldown, max_cooldown)),
+            float(resolved_jitter),
+        )
+
+    @property
+    def failures(self) -> int:
+        return int(self._core.failures)
+
+    @failures.setter
+    def failures(self, v: int) -> None:
+        self._core.failures = max(1, int(v))
+
+    @property
+    def cooldown(self) -> float:
+        return float(self._core.cooldown)
+
+    @cooldown.setter
+    def cooldown(self, v: float) -> None:
+        self._core.cooldown = float(v)
+
+    @property
+    def max_cooldown(self) -> float:
+        return float(self._core.max_cooldown)
+
+    @max_cooldown.setter
+    def max_cooldown(self, v: float) -> None:
+        self._core.max_cooldown = float(v)
+
+    @property
+    def jitter(self) -> float:
+        return float(self._core.jitter)
+
+    @jitter.setter
+    def jitter(self, v: float) -> None:
+        self._core.jitter = float(v)
+
+    @property
+    def trips(self) -> int:
+        return int(self._core.trips)
+
+    @trips.setter
+    def trips(self, v: int) -> None:
+        self._core.trips = max(0, int(v))
+
+    @property
+    def _cur_cooldown(self) -> float:
+        return float(self._core.cur_cooldown)
+
+    @_cur_cooldown.setter
+    def _cur_cooldown(self, v: float) -> None:
+        self._core.cur_cooldown = float(v)
+
+    @property
+    def _open_wait(self) -> float:
+        return float(self._core.open_wait)
+
+    @_open_wait.setter
+    def _open_wait(self, v: float) -> None:
+        self._core.open_wait = float(v)
+
+    @property
+    def _opened_at(self) -> float:
+        return float(self._core.opened_at)
+
+    @_opened_at.setter
+    def _opened_at(self, v: float) -> None:
+        self._core.opened_at = float(v)
+
+    @property
+    def _probe_in_flight(self) -> bool:
+        return bool(self._core.probe_in_flight)
+
+    @_probe_in_flight.setter
+    def _probe_in_flight(self, v: bool) -> None:
+        self._core.probe_in_flight = bool(v)
+
+    @property
+    def _consecutive(self) -> int:
+        return int(self._core.consecutive_failures())
+
+    @_consecutive.setter
+    def _consecutive(self, v: int) -> None:
+        self._core.set_consecutive(max(0, int(v)))
+
+    @property
+    def _state(self) -> BreakerState:
+        return _STATE_BY_NAME[self._core.peek_raw_state()]
+
+    @_state.setter
+    def _state(self, v: BreakerState | str) -> None:
+        self._core.set_raw_state(str(v.value if isinstance(v, BreakerState) else v))
 
     @property
     def state(self) -> BreakerState:
-        if self._state is BreakerState.OPEN and self._clock() - self._opened_at >= self._open_wait:
-            self._state = BreakerState.HALF_OPEN
-            self._probe_in_flight = False
-        return self._state
+        return _STATE_BY_NAME[self._core.state_at(float(self._clock()))]
 
     @property
     def healthy(self) -> bool:
-        return self.state is BreakerState.CLOSED
+        return bool(self._core.healthy(float(self._clock())))
 
     def acquire(self) -> bool:
         """True if a request may use this path now. Must be paired with
         record_success / record_failure / release."""
-        return self.acquire_slot()[0]
+        return bool(self._core.acquire_slot(float(self._clock()))[0])
 
     def acquire_slot(self) -> tuple[bool, bool]:
         """Acquire a request slot, returning ``(acquired, is_probe)``."""
-        st = self.state
-        if st is BreakerState.CLOSED:
-            return True, False
-        if st is BreakerState.HALF_OPEN and not self._probe_in_flight:
-            self._probe_in_flight = True
-            return True, True
-        return False, False
+        return self._core.acquire_slot(float(self._clock()))
 
     @property
     def consecutive_failures(self) -> int:
         """Failures since the last success (0 = the last verdict was a success)."""
-        return self._consecutive
+        return int(self._core.consecutive_failures())
 
     def release(self, is_probe: bool = True) -> None:
         """Attempt ended without a verdict (cancelled, NotSupported)."""
-        if is_probe:
-            self._probe_in_flight = False
+        self._core.release(bool(is_probe))
 
     def record_success(self) -> None:
-        if (
-            self._state is BreakerState.CLOSED
-            and self._consecutive == 0
-            and not self._probe_in_flight
-        ):
-            return
-        self._state = BreakerState.CLOSED
-        self._consecutive = 0
-        self._cur_cooldown = self.cooldown
-        self._open_wait = float(self.cooldown)
-        self._probe_in_flight = False
+        self._core.record_success()
 
     def record_failure(self) -> None:
-        st = self.state
-        self._probe_in_flight = False
-        if st is BreakerState.HALF_OPEN:
-            self._cur_cooldown = min(self._cur_cooldown * 2, self.max_cooldown)
-            self._trip()
-            return
-        if st is BreakerState.OPEN:
-            return
-        self._consecutive += 1
-        if self._consecutive >= self.failures:
-            self._cur_cooldown = self.cooldown
-            self._trip()
+        now = float(self._clock())
+        r = float(self._rng()) if self._core.needs_rng_on_failure(now) else 0.5
+        self._core.record_failure(now, r)
 
     def force_open(self) -> None:
         """Push signal says the path is down (e.g. availability=False); preserves escalated cooldown."""
-        if self.state is not BreakerState.OPEN:
-            self._probe_in_flight = False
-            self._trip()
-
-    def _trip(self) -> None:
-        self._state = BreakerState.OPEN
-        self._opened_at = self._clock()
-        self._consecutive = 0
-        self.trips += 1
-        if self.jitter > 0.0:
-            factor = 1.0 + (2.0 * self._rng() - 1.0) * self.jitter
-            self._open_wait = max(0.01, self._cur_cooldown * factor)
-        else:
-            self._open_wait = float(self._cur_cooldown)
+        now = float(self._clock())
+        if self._core.state_at(now) != "open":
+            r = float(self._rng()) if self._core.jitter > 0.0 else 0.5
+            self._core.force_open(now, r)

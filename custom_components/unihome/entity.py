@@ -471,7 +471,7 @@ class UniHomeEntity(Entity):
     _attr_has_entity_name = True
     _attr_entity_registry_enabled_default = True
     _attr_entity_registry_visible_default = True
-    _unrecorded_attributes = frozenset({
+    _unrecorded_attributes = getattr(Entity, "_unrecorded_attributes", frozenset()) | frozenset({
         "rssi",
         "ble_rssi",
         "proxy_node",
@@ -484,6 +484,16 @@ class UniHomeEntity(Entity):
         "mesh_route",
         "raw_spec",
     })
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        merged: set[str] = set()
+        for base in cls.__mro__:
+            attrs = getattr(base, "_unrecorded_attributes", None)
+            if attrs:
+                merged.update(attrs)
+        if merged:
+            cls._unrecorded_attributes = frozenset(merged)
 
     def __init__(self, rt: UniHomeRuntime, info: Any, desc: Any, use_device_name: bool = False) -> None:
         self.rt = rt

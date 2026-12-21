@@ -111,6 +111,12 @@ class EchonetDiscoveryInfo:
     protocol: str = "echonet"
 
 
+_NATIVE_CORE = __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core()
+_NATIVE_ECHONET_ENC = getattr(_NATIVE_CORE, "echonet_encode_frame", None)
+_NATIVE_ECHONET_DEC = getattr(_NATIVE_CORE, "echonet_decode_frame", None)
+_NATIVE_ECHONET_INST = getattr(_NATIVE_CORE, "echonet_parse_instance_list", None)
+
+
 def encode_frame(
     tid: int,
     deoj: tuple[int, int, int],
@@ -120,6 +126,8 @@ def encode_frame(
     seoj: tuple[int, int, int] = SEOJ_CONTROLLER,
 ) -> bytes:
     """Encode an ECHONET Lite Format-1 packet."""
+    if _NATIVE_ECHONET_ENC is not None:
+        return _NATIVE_ECHONET_ENC(int(tid), seoj, deoj, int(esv), props)
     out = bytearray(
         (
             EHD1,
@@ -146,6 +154,12 @@ def encode_frame(
 
 def decode_frame(data: bytes) -> EchonetFrame | None:
     """Decode an ECHONET Lite Format-1 packet, returning ``None`` on malformed frames."""
+    if _NATIVE_ECHONET_DEC is not None:
+        parsed = _NATIVE_ECHONET_DEC(data)
+        if parsed is None:
+            return None
+        tid, seoj, deoj, esv, props = parsed
+        return EchonetFrame(tid=tid, seoj=seoj, deoj=deoj, esv=esv, props=props)
     if len(data) < 12 or data[0] != EHD1 or data[1] != EHD2_FORMAT1:
         return None
     tid = (data[2] << 8) | data[3]
@@ -170,6 +184,8 @@ def decode_frame(data: bytes) -> EchonetFrame | None:
 
 def parse_instance_list(edt: bytes) -> list[tuple[int, int, int]]:
     """Decode Node Profile EPC ``0xD6`` (Self-node instance list S)."""
+    if _NATIVE_ECHONET_INST is not None:
+        return _NATIVE_ECHONET_INST(edt)
     if len(edt) < 4:
         return []
     count = edt[0]

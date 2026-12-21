@@ -20,6 +20,7 @@ from unihome.core.native import get_native_core
 _CORE = get_native_core()
 _RUST_LINK_ENCODE = _CORE.link_encode_frame
 _RUST_LINK_DECODER = _CORE.LinkFrameDecoder
+_RUST_LINK_DECODE_INNER = getattr(_CORE, "link_decode_frame_inner", None)
 
 VERSION = 1
 MAX_FRAME = 4 << 20          # 4 MiB, body + header
@@ -363,6 +364,13 @@ def decode_frame_inner(
     inner: bytes | bytearray | memoryview, pos: int = 0, limit: int | None = None
 ) -> tuple[int, int, Any]:
     """Parse ``type | seq | body`` (the bytes after the length prefix)."""
+    if _RUST_LINK_DECODE_INNER is not None and pos == 0 and limit is None:
+        if not inner:
+            raise CodecError("empty frame")
+        try:
+            return _RUST_LINK_DECODE_INNER(inner if type(inner) is bytes else bytes(inner))
+        except ValueError as err:
+            raise CodecError(str(err)) from err
     if limit is None:
         limit = len(inner)
     if pos >= limit:

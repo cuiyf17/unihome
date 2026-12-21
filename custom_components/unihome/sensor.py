@@ -14,7 +14,13 @@ from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from unihome.core.customizes.converters import apply_value_ratio
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.core.values import safe_bool
+
+try:
+    _NATIVE_SUPPRESS_JITTER = getattr(get_native_core(), "should_suppress_jitter", None)
+except NativeKernelUnavailableError:
+    _NATIVE_SUPPRESS_JITTER = None
 
 from ._platform_helpers import make_platform_setup
 from .entity import _PUSH_KINDS, UniHomeEntity, binary_invert_flag, coerce_device_class
@@ -257,15 +263,16 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
                     return True
             raw_dc = self._dc_name or getattr(self, "_attr_device_class", None)
             dc_key = str(getattr(raw_dc, "value", raw_dc) or "")
-            jitter_db = _DC_JITTER_DEADBAND.get(dc_key)
             last_ts = getattr(self, "_last_emit_ts", 0.0)
-            if (
-                jitter_db is not None
-                and last_ts > 0.0
-                and (time.monotonic() - last_ts) < _JITTER_WINDOW_S
-                and abs(float(nv) - float(prev_v)) < jitter_db
-            ):
-                return True
+            if last_ts > 0.0 and dc_key:
+                elapsed = time.monotonic() - last_ts
+                if _NATIVE_SUPPRESS_JITTER is not None:
+                    if _NATIVE_SUPPRESS_JITTER(dc_key, float(prev_v), float(nv), elapsed, _JITTER_WINDOW_S):
+                        return True
+                else:
+                    jitter_db = _DC_JITTER_DEADBAND.get(dc_key)
+                    if jitter_db is not None and elapsed < _JITTER_WINDOW_S and abs(float(nv) - float(prev_v)) < jitter_db:
+                        return True
         return False
 
     def _write_or_coalesce(self, kind: str, prev_snap: tuple[Any, ...] | None) -> None:

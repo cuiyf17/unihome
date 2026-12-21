@@ -13,11 +13,17 @@ import re
 from functools import lru_cache
 from typing import Any
 
+from unihome.core.native import get_native_core
 from unihome.net.pathlog import common_redact_patterns
 
 REDACTED = "**REDACTED**"
 MASK = "***"
 MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}\b")
+
+_NATIVE = get_native_core()
+_NATIVE_SCRUB = getattr(_NATIVE, "scrub_log_line", None)
+_NATIVE_MASK_IP = getattr(_NATIVE, "mask_ip", None)
+_NATIVE_MASK_MIDDLE = getattr(_NATIVE, "mask_middle", None)
 
 
 @lru_cache(maxsize=1)
@@ -25,9 +31,7 @@ def _scrub_patterns() -> tuple[re.Pattern[str], ...]:
     pem, bearer = common_redact_patterns()
     return (
         pem,
-        # ``scheme://user:password@host``: keep the user name, drop the password.
         re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]*:)[^\s/]+(@)"),
-        # OAuth callback / URL query/fragment credentials.
         re.compile(
             r"(?i)([?&#](?:code|state|access_token|refresh_token|oauth_token|client_secret|token"
             r"|password|passwd|ssecurity|api[_-]?key|apikey|service[_-]?token|servicetoken"
@@ -65,6 +69,8 @@ def scrub(text: str) -> str:
     """Remove token-like strings, OAuth callback params, bearer headers and PEM private keys from a log line."""
     if not text:
         return text
+    if _NATIVE_SCRUB is not None:
+        return _NATIVE_SCRUB(text)
     pem, url_pw, url_qs, bearer, kv, hex_tok = _scrub_patterns()
     if "PRIVATE KEY-----" in text:
         text = pem.sub(REDACTED, text)
@@ -86,6 +92,8 @@ def mask_ip(v: str) -> str:
     """Mask an IPv4 address to ``a.b.c.x`` or an IPv6 address to its ``/64`` prefix."""
     if not isinstance(v, str):
         return v
+    if _NATIVE_MASK_IP is not None:
+        return _NATIVE_MASK_IP(v)
     if "." in v and ":" not in v:
         parts = v.split(".")
         if len(parts) == 4 and all(
@@ -106,6 +114,8 @@ def mask_ip(v: str) -> str:
 def mask_middle(value: str, keep: int, min_stars: int) -> str:
     """``keep`` characters at each end, at least ``min_stars`` stars between them.
     Falls back to full masking when ``keep <= 0`` or ``len(value) <= 2 * keep``."""
+    if _NATIVE_MASK_MIDDLE is not None:
+        return _NATIVE_MASK_MIDDLE(value, int(keep), max(0, int(min_stars)))
     if keep <= 0 or len(value) <= 2 * keep:
         return "*" * max(min_stars, len(value))
     return value[:keep] + "*" * max(min_stars, len(value) - 2 * keep) + value[-keep:]

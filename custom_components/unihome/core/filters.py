@@ -11,15 +11,6 @@ flow). Shape::
       "devices":    {"mode": ..., "items": ["<did>", ...]},
       "logic":      "or" | "and",
     }
-
-How a device is judged:
-
-* A device with a known home outside the picked homes is out. Devices with no home (found only
-  on the LAN, never seen in the cloud list) are never dropped by the home picker.
-* Every category with ``mode: include`` and at least one item makes one "include" set; the
-  include sets are joined with OR (any of them) or AND (all of them). No include category means
-  everything is included.
-* The ``exclude`` categories are joined the same way and taken away from the result.
 """
 from __future__ import annotations
 
@@ -27,7 +18,12 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from unihome.core.native import get_native_core
+
 from ..const import fast_copy
+
+_NATIVE = get_native_core()
+_NATIVE_FILTER_CLS = getattr(_NATIVE, "NativeCompiledFilter", None)
 
 CATEGORIES: tuple[str, ...] = ("rooms", "connection", "models", "devices")
 MODES = ("include", "exclude")
@@ -125,15 +121,26 @@ def connection_of(info: Any) -> str:
     return "wifi" if model else "unknown"
 
 
-def facts(info: Any) -> dict[str, str]:
+def _extract_facts_tuple(info: Any) -> tuple[str, str, str, str, str]:
     extra = getattr(info, "extra", None) or {}
+    return (
+        str(info.did),
+        str(extra.get("home") or extra.get("home_name") or ""),
+        str(extra.get("room") or extra.get("room_name") or ""),
+        connection_of(info),
+        str(getattr(info, "model", "") or ""),
+    )
+
+
+def facts(info: Any) -> dict[str, str]:
+    did, home, room, conn, model = _extract_facts_tuple(info)
     return {
-        "did": str(info.did),
-        "home": str(extra.get("home") or extra.get("home_name") or ""),
-        "rooms": str(extra.get("room") or extra.get("room_name") or ""),
-        "connection": connection_of(info),
-        "models": str(getattr(info, "model", "") or ""),
-        "devices": str(info.did),
+        "did": did,
+        "home": home,
+        "rooms": room,
+        "connection": conn,
+        "models": model,
+        "devices": did,
     }
 
 
@@ -195,7 +202,7 @@ def _eval_filter_rules(
 
 @dataclass(frozen=True, slots=True)
 class CompiledFilter:
-    """Pre-compiled filter using frozensets for O(1) per-device matching."""
+    """Pre-compiled filter backed by native Rust ``NativeCompiledFilter`` O(1) hash sets."""
 
     default: bool
     homes: frozenset[str]
@@ -203,10 +210,14 @@ class CompiledFilter:
     rules: tuple[tuple[str, bool, frozenset[str]], ...]
     has_include: bool
     has_exclude: bool
+    _native: Any = None
 
     def matches(self, info: Any) -> bool:
         if self.default:
             return True
+        if self._native is not None:
+            did, home, room, conn, model = _extract_facts_tuple(info)
+            return bool(self._native.match_facts(did, home, room, conn, model))
         return _eval_filter_rules(
             info,
             self.homes,
@@ -227,15 +238,18 @@ def compile_filters(f: Mapping[str, Any]) -> CompiledFilter:
             rules=(),
             has_include=False,
             has_exclude=False,
+            _native=None,
         )
-    homes = frozenset(f.get("homes") or ())
+    raw_homes = [str(x) for x in (f.get("homes") or ())]
+    homes = frozenset(raw_homes)
     is_and = f.get("logic", "or") == "and"
     rules: list[tuple[str, bool, frozenset[str]]] = []
+    native_rules: list[tuple[str, bool, list[str]]] = []
     has_inc = False
     has_exc = False
     for c in CATEGORIES:
         body = f.get(c) or {}
-        items = body.get("items") or ()
+        items = [str(x) for x in (body.get("items") or ())]
         if not items:
             continue
         is_inc = body.get("mode") == "include"
@@ -244,6 +258,12 @@ def compile_filters(f: Mapping[str, Any]) -> CompiledFilter:
         else:
             has_exc = True
         rules.append((c, is_inc, frozenset(items)))
+        native_rules.append((c, is_inc, items))
+    native_obj = (
+        _NATIVE_FILTER_CLS(raw_homes, is_and, native_rules)
+        if _NATIVE_FILTER_CLS is not None
+        else None
+    )
     return CompiledFilter(
         default=False,
         homes=homes,
@@ -251,30 +271,15 @@ def compile_filters(f: Mapping[str, Any]) -> CompiledFilter:
         rules=tuple(rules),
         has_include=has_inc,
         has_exclude=has_exc,
+        _native=native_obj,
     )
 
 
 def matches(info: Any, f: Mapping[str, Any]) -> bool:
-    """Return True when single *info* passes normalized filter *f* without dict allocations."""
+    """Return True when single *info* passes normalized filter *f*."""
     if is_default(f):
         return True
-    homes = f.get("homes") or ()
-    is_and = f.get("logic", "or") == "and"
-    rules: list[tuple[str, bool, Collection[str]]] = []
-    has_inc = False
-    has_exc = False
-    for c in CATEGORIES:
-        body = f.get(c) or {}
-        items = body.get("items") or ()
-        if not items:
-            continue
-        is_inc = body.get("mode") == "include"
-        if is_inc:
-            has_inc = True
-        else:
-            has_exc = True
-        rules.append((c, is_inc, items))
-    return _eval_filter_rules(info, homes, is_and, rules, has_inc, has_exc)
+    return compile_filters(f).matches(info)
 
 
 def included(devices: Iterable[Any], f: Mapping[str, Any]) -> set[str]:

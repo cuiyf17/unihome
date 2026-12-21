@@ -7,8 +7,14 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from unihome.core.device_classify import MAINS_OCCUPANCY_MODELS
+from unihome.core.device_classify import MAINS_OCCUPANCY_MODELS, is_mains_occupancy_model
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.net.engine import record_connected, record_error
+
+try:
+    _NATIVE_IS_SLEEPY_MESH = getattr(get_native_core(), "is_sleepy_mesh_device", None)
+except NativeKernelUnavailableError:
+    _NATIVE_IS_SLEEPY_MESH = None
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _HOST_HINT_RE = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]{1,253})$")
@@ -92,9 +98,15 @@ _SLEEPY_MESH_MODEL_TOKENS = (
 
 def is_sleepy_mesh_model(model: str | None, category: str | None = None) -> bool:
     """Return True for passive/battery BLE Mesh models that lack mains-powered actuators."""
-    m = (model or "").strip().lower()
-    if m in _MAINS_MESH_SENSOR_MODELS:
+    if is_mains_occupancy_model(model):
         return False
+    if _NATIVE_IS_SLEEPY_MESH is not None and (model or category):
+        cat_raw = str(category or "").strip().lower()
+        if cat_raw and cat_raw in _SLEEPY_MESH_CATEGORIES:
+            return True
+        if not cat_raw or cat_raw == "switch":
+            return bool(_NATIVE_IS_SLEEPY_MESH(str(model or ""), "", "", False))
+    m = (model or "").strip().lower()
     cat = (category or "").strip().lower()
     if cat and cat in _SLEEPY_MESH_CATEGORIES:
         return True

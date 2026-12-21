@@ -7,6 +7,30 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-21
+
+### Added
+
+- **Complete Shared Rust Kernel Unification (`rust/unihome_core` on `smarthome-core` `b3a97fdc88b3`)**:
+  - **Zero-Regex Native Redaction, Masking & Numeral Normalization (`custom_components/unihome/core/redact.py`, `runtime.py`, `unihome/ai/fast.py`)**: Migrated log/diagnostic credential scrubbing (`scrub_log_line`: PEM blocks, URL passwords, OAuth query/fragment tokens, Bearer headers, key-value secrets, and 24+ char hex material), IPv4 and RFC 5952 `/64` IPv6 masking (`mask_ip`), DID/UID middle masking (`mask_middle`), firmware version tuple extraction (`parse_version_key`), and Chinese numeral parsing (`parse_zh_int`, `replace_zh_numerals`) to single-pass zero-regex Rust.
+  - **Compiled O(1) Device Filter Engine & MIoT Coercion (`custom_components/unihome/core/filters.py`, `unihome/core/values.py`)**: Added `CompiledDeviceFilter` in Rust for `O(1)` hash-set evaluation across `homes`, `devices`, `rooms`, `connection`, and wildcard `models` include/exclude rules, plus zero-exception `parse_miot_bool_str` and `coerce_miot_number`.
+  - **Full Native MiBeacon Object & Smart Lock Decoder (`unihome/ble/objects.py`)**: Migrated MiBeacon `0x0003`..`0x6003` EID payload decoding—including environmental telemetry, millimeter-wave radar `0x484E`, occupancy durations, multi-button events, and MIoT v2 / 4cs / Loock smart lock actions, anomalies, and door states—to pure Rust (`decode_mibeacon_object_py`).
+  - **Native Circuit Breaker, Backoff, Wire JSON & LAN Appliance Codecs (`unihome/router/breaker.py`, `unihome/net/backoff.py`, `unihome/net/jsonwire.py`, `unihome/platforms/panasonic/{echonet,taiseia}.py`, `unihome/platforms/daikin/protocol.py`)**: Migrated per-path `CircuitBreakerCore` state transitions, capped exponential backoff math, single-buffer `serde_json` wire codecs (`json_dumps_compact_opt`, `json_dumps_bytes_opt`, `json_loads_any`), Panasonic ECHONET Lite & TaiSEIA 101 binary/hex frame codecs, Daikin `key=val` LAN response parser, `LINK-01` HMAC-SHA256 authenticated gateway link framing, and zero-alloc device classification (`device_classify.py`) to `unihome_core`.
+- **SSD / Flash Disk-Wear & Recorder Pressure Reduction (`entity.py`, `sensor.py`, `scene.py`, `bridges/esphome.py`, `video/go2rtc.py`)**:
+  - Replaced fragile manual attribute copying with an MRO-safe `__init_subclass__` merger for `_unrecorded_attributes` across all Home Assistant entity subclasses so high-churn diagnostic metadata never bloats SQLite/PostgreSQL `state_attributes`.
+  - Wired Rust 60s 4-way set-associative `TelemetryGate` deadband filtering on sub-threshold RSSI/LQI/diagnostic sensor jitter and `atomic_write_if_changed` / `fast_content_fingerprint` content gating before disk config writes.
+
+### Changed
+
+- **Top-Level Domain Architecture Decomposition (`runtime.py`, `router.py`, `cloud.py`)**:
+  - Decomposed 8,984-line `custom_components/unihome/runtime.py` into a 2,509-line lifecycle core + 5 cohesive `runtime_domains/` mixins (`polling` with `O(1)` `_vrf_group_cache`, `ble_mesh`, `catalog_filters`, `panel_status`, `registry`).
+  - Decomposed 4,282-line `unihome/router/router.py` into an 809-line core + 4 zero-overhead `__globals__`-rebound `unihome/router/domains/` mixins (`health_stats`, `ordering`, `dispatch`, `diagnostics`).
+  - Decomposed 3,508-line `custom_components/unihome/core/cloud.py` into a 1,610-line persistence/session core + 3 `cloud_domains/` mixins (`room_metadata`, `keys_sync`, `auth_oauth`).
+- **UniHome Frontend Panel Visual & UX Overhaul (`custom_components/unihome/frontend/unihome-panel.js`)**:
+  - Merged desktop `<header>` and primary `<nav>` (`@media (min-width: 860px)`) into a unified 52px sticky glassmorphic topbar, reclaiming 49px of vertical viewport space while preserving full DOM compatibility and responsive mobile/sidebar layouts.
+  - Unified `binary_sensor` (`感应器`) and `sensor` (`传感器`) into a single `传感器` category filter chip, removed forced two-row `.chips.cats{flex-wrap:balance}` wrapping, and ordered category chips by control priority (`$R`) instead of ASCII alphabetical order.
+  - Guarded appliance classification, icons, and card subtitles against smart plugs/strips named after appliances (e.g. `冰箱洗碗机插座`, `冰箱洗碗机插线板` render `插座` + `power-socket-eu` instead of `洗碗机` + `washing-machine`), collapsed hidden `.speclnk` width when unhovered so short subtitles never truncate to `洗...`, unified active card border/glow/icon/toggle domain accent variables (`.hk-sw`, `.hk-sens`, `.dev.lit`, `.dev .tog.on`), and widened Link Health `.row .name` (`min-width: 156px`).
+
 ## [0.6.22] - 2026-12-21
 
 ### Added

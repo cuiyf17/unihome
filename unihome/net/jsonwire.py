@@ -12,10 +12,18 @@ import json
 import math
 from typing import Any, TypeVar
 
+from unihome.core.native import get_native_core
+
 try:
     import orjson as _orjson
 except ImportError:  # pragma: no cover - optional speedup
     _orjson = None  # type: ignore[assignment]
+
+_NATIVE = get_native_core()
+_NATIVE_DUMPS_STR = getattr(_NATIVE, "json_dumps_compact_opt", None)
+_NATIVE_DUMPS_BYTES = getattr(_NATIVE, "json_dumps_bytes_opt", None)
+_NATIVE_LOADS_ANY = getattr(_NATIVE, "json_loads_any", None)
+_NATIVE_LOADS_OBJ = getattr(_NATIVE, "json_loads_object_opt", None)
 
 _D = TypeVar("_D")
 _SEP = (",", ":")
@@ -53,6 +61,7 @@ def _check_finite(obj: Any) -> None:
 
 
 _ORJSON_SUPPORTED_KWS = frozenset({"ensure_ascii", "allow_nan", "sort_keys", "default"})
+_NATIVE_SUPPORTED_KWS = frozenset({"ensure_ascii", "allow_nan"})
 
 
 def _orjson_bytes(obj: Any, kw: dict[str, Any]) -> bytes | None:
@@ -88,6 +97,12 @@ def _orjson_bytes(obj: Any, kw: dict[str, Any]) -> bytes | None:
 def dumps_compact(obj: Any, **kw: Any) -> str:
     if (fast := _orjson_bytes(obj, kw)) is not None:
         return fast.decode("utf-8")
+    if _NATIVE_DUMPS_STR is not None and (not kw or kw.keys() <= _NATIVE_SUPPORTED_KWS):
+        allow_nan = bool(kw.get("allow_nan", True))
+        ensure_ascii = kw.get("ensure_ascii", True) is not False
+        out = _NATIVE_DUMPS_STR(obj, allow_nan, ensure_ascii)
+        if out is not None:
+            return out
     if not kw:
         return _COMPACT_ENC.encode(obj)
     if len(kw) == 1 and kw.get("allow_nan") is False:
@@ -98,6 +113,12 @@ def dumps_compact(obj: Any, **kw: Any) -> str:
 def dumps_bytes(obj: Any, **kw: Any) -> bytes:
     if (fast := _orjson_bytes(obj, kw)) is not None:
         return fast
+    if _NATIVE_DUMPS_BYTES is not None and (not kw or kw.keys() <= _NATIVE_SUPPORTED_KWS):
+        allow_nan = bool(kw.get("allow_nan", True))
+        ensure_ascii = kw.get("ensure_ascii", True) is not False
+        out = _NATIVE_DUMPS_BYTES(obj, allow_nan, ensure_ascii)
+        if out is not None:
+            return out
     return dumps_compact(obj, **kw).encode("utf-8")
 
 
@@ -108,17 +129,27 @@ def _stdlib_loads(text: str) -> Any:
         raise ValueError("JSON nested too deep") from None
 
 
+def _has_nonfinite_token(raw: str | bytes | bytearray) -> bool:
+    if isinstance(raw, (bytes, bytearray)):
+        return b"NaN" in raw or b"Infinity" in raw
+    return "NaN" in raw or "Infinity" in raw
+
+
 def loads(text: str | bytes | bytearray) -> Any:
     """``json.loads`` whose only failure for bad text is ``ValueError``."""
-    if _orjson is not None and isinstance(text, (str, bytes, bytearray)):
-        try:
-            return _orjson.loads(text)
-        except ValueError:
-            if isinstance(text, (bytes, bytearray)):
-                if b"NaN" not in text and b"Infinity" not in text:
+    if isinstance(text, (str, bytes, bytearray)):
+        if _orjson is not None:
+            try:
+                return _orjson.loads(text)
+            except ValueError:
+                if not _has_nonfinite_token(text):
                     raise
-            elif "NaN" not in text and "Infinity" not in text:
-                raise
+        elif _NATIVE_LOADS_ANY is not None:
+            try:
+                return _NATIVE_LOADS_ANY(text)
+            except ValueError:
+                if not _has_nonfinite_token(text):
+                    raise
     if isinstance(text, (bytes, bytearray)):
         text = text.decode("utf-8")
     return _stdlib_loads(text)
@@ -139,17 +170,35 @@ def loads_object(payload: Any, default: _D = None, *, lossy: bool = True) -> dic
                     obj = _orjson.loads(payload)
                     return obj if isinstance(obj, dict) else default
                 except ValueError:
-                    if not lossy and b"NaN" not in payload and b"Infinity" not in payload:
+                    if not lossy and not _has_nonfinite_token(payload):
+                        return default
+            elif _NATIVE_LOADS_OBJ is not None:
+                try:
+                    obj = _NATIVE_LOADS_OBJ(payload, bool(lossy))
+                    return obj if obj is not None else default
+                except ValueError:
+                    if not _has_nonfinite_token(payload):
                         return default
             obj = _stdlib_loads(payload.decode("utf-8", "replace" if lossy else "strict"))
-        elif not lossy and isinstance(payload, str) and _orjson is not None:
-            try:
-                obj = _orjson.loads(payload)
-                return obj if isinstance(obj, dict) else default
-            except ValueError:
-                if "NaN" not in payload and "Infinity" not in payload:
-                    return default
-                obj = _stdlib_loads(payload)
+        elif isinstance(payload, str):
+            if not lossy and _orjson is not None:
+                try:
+                    obj = _orjson.loads(payload)
+                    return obj if isinstance(obj, dict) else default
+                except ValueError:
+                    if not _has_nonfinite_token(payload):
+                        return default
+                    obj = _stdlib_loads(payload)
+            elif _orjson is None and _NATIVE_LOADS_OBJ is not None:
+                try:
+                    obj = _NATIVE_LOADS_OBJ(payload, bool(lossy))
+                    return obj if obj is not None else default
+                except ValueError:
+                    if not _has_nonfinite_token(payload):
+                        return default
+                    obj = _stdlib_loads(payload)
+            else:
+                obj = loads(payload)
         else:
             obj = loads(payload)
     except (TypeError, ValueError):   # JSONDecodeError and UnicodeDecodeError are ValueErrors

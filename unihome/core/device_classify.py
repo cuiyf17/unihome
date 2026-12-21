@@ -1,14 +1,38 @@
-"""Pure-stdlib shared device classification constants and helpers.
+"""Pure-stdlib + native Rust accelerated device classification constants and helpers.
 
 Single source of truth for model lists, DID prefixes, and sleepy/camera/Lumi
 heuristics shared across ``unihome`` transports and ``custom_components.unihome``.
-Keep this module free of heavy or internal package imports so it can be imported
-safely from any layer without circular dependencies.
+Delegates hot-path predicates to ``unihome_core`` (``mesh_core::classify``) with
+zero-allocation ASCII matching when loaded, falling back transparently to stdlib.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
+
+try:
+    _NC = get_native_core()
+    _N_IS_MAINS_OCCUPANCY = getattr(_NC, "is_mains_occupancy_model", None)
+    _N_IS_WIFI_OVERRIDE = getattr(_NC, "is_wifi_override_model", None)
+    _N_IS_LUMI_PRESENCE = getattr(_NC, "is_lumi_presence_model", None)
+    _N_IS_LUMI_MOTION = getattr(_NC, "is_lumi_motion_model", None)
+    _N_IS_CAMERA = getattr(_NC, "is_camera_model", None)
+    _N_IS_BATTERY_P2P = getattr(_NC, "is_battery_p2p_model", None)
+    _N_IS_NON_MIOT_DID = getattr(_NC, "is_non_miot_did", None)
+    _N_IS_STATELESS_BLT = getattr(_NC, "is_stateless_event_or_presence_blt", None)
+    _N_IS_SLEEPY_META = getattr(_NC, "is_sleepy_device_meta", None)
+except NativeKernelUnavailableError:
+    _N_IS_MAINS_OCCUPANCY = None
+    _N_IS_WIFI_OVERRIDE = None
+    _N_IS_LUMI_PRESENCE = None
+    _N_IS_LUMI_MOTION = None
+    _N_IS_CAMERA = None
+    _N_IS_BATTERY_P2P = None
+    _N_IS_NON_MIOT_DID = None
+    _N_IS_STATELESS_BLT = None
+    _N_IS_SLEEPY_META = None
 
 MAINS_OCCUPANCY_MODELS: frozenset[str] = frozenset({
     "090615.sensor_occupy.mw",
@@ -17,6 +41,7 @@ MAINS_OCCUPANCY_MODELS: frozenset[str] = frozenset({
     "izq.sensor_occupy.24",
     "izq.sensor_occupy.24n",
     "linp.sensor_occupy.es4b",
+    "linp.sensor_occupy.es5b",
     "linp.sensor_occupy.hb01",
     "lumi.motion.ac01",
     "lumi.sensor_occupy.acn01",
@@ -24,6 +49,11 @@ MAINS_OCCUPANCY_MODELS: frozenset[str] = frozenset({
     "rhj.sensor_occupy.l730a",
     "yeelink.sensor_occupy.a",
 })
+MAINS_OCCUPANCY_PREFIXES: tuple[str, ...] = (
+    "linp.sensor_occupy.",
+    "isa.sensor_occupy.",
+    "rhj.sensor_occupy.",
+)
 
 LUMI_MOTION_MODEL_PREFIXES: tuple[str, ...] = (
     "lumi.sensor_motion",
@@ -55,7 +85,6 @@ AQARA_CAMERA_HUB_MODELS: frozenset[str] = frozenset({
 
 # Keep "blt." out of NON_MIOT_DID_PREFIXES: BLE devices are still MIoT devices.
 NON_MIOT_DID_PREFIXES: tuple[str, ...] = (
-    # Every key in custom_components.unihome.driver_registry.DRIVER_REGISTRY
     "aqara:",
     "haier:",
     "zhonghong:",
@@ -74,7 +103,6 @@ NON_MIOT_DID_PREFIXES: tuple[str, ...] = (
     "sgcc_energy:",
     "video_p2p:",
     "ai_control:",
-    # Additional non-MIoT transport/integration prefixes
     "aux:",
     "esphome:",
     "panasonic:",
@@ -156,12 +184,30 @@ VRF_SLOW_SYNC_MODEL_PREFIXES: tuple[str, ...] = ("090615.aircondition.",)
 
 def is_mains_occupancy_model(model: str | None) -> bool:
     """Return True if *model* is a known mains-powered occupancy/presence sensor."""
-    return bool(model) and str(model).strip().lower() in MAINS_OCCUPANCY_MODELS
+    if not model:
+        return False
+    if _N_IS_MAINS_OCCUPANCY is not None:
+        return bool(_N_IS_MAINS_OCCUPANCY(str(model)))
+    m = str(model).strip().lower()
+    return bool(m) and (m in MAINS_OCCUPANCY_MODELS or m.startswith(MAINS_OCCUPANCY_PREFIXES))
+
+
+def is_wifi_override_model(model: str | None) -> bool:
+    """Return True for dual-radio Wi-Fi models that must never be steered via BLE Mesh."""
+    if not model:
+        return False
+    if _N_IS_WIFI_OVERRIDE is not None:
+        return bool(_N_IS_WIFI_OVERRIDE(str(model)))
+    return str(model).strip().lower() in WIFI_OVERRIDE_MODELS
 
 
 def is_lumi_motion_model(model: str | None) -> bool:
     """True for Xiaomi/Aqara Zigbee PIR motion sensors affected by stuck-True MIoT 2.1 (ha_xiaomi_home #1167)."""
-    m = (model or "").strip().lower()
+    if not model:
+        return False
+    if _N_IS_LUMI_MOTION is not None:
+        return bool(_N_IS_LUMI_MOTION(str(model)))
+    m = str(model).strip().lower()
     if not m or m in LUMI_PRESENCE_MODELS:
         return False
     return m.startswith(LUMI_MOTION_MODEL_PREFIXES)
@@ -169,7 +215,11 @@ def is_lumi_motion_model(model: str | None) -> bool:
 
 def is_lumi_presence_model(model: str | None) -> bool:
     """Return True for Aqara/Lumi mmWave presence models (not PIR motion sensors)."""
-    return bool(model) and str(model).strip().lower() in LUMI_PRESENCE_MODELS
+    if not model:
+        return False
+    if _N_IS_LUMI_PRESENCE is not None:
+        return bool(_N_IS_LUMI_PRESENCE(str(model)))
+    return str(model).strip().lower() in LUMI_PRESENCE_MODELS
 
 
 def is_zigbee_or_lumi_device(
@@ -189,20 +239,50 @@ def is_zigbee_or_lumi_device(
 
 def is_non_miot_did(did: str | None) -> bool:
     """Return True if *did* uses a non-MIoT ecosystem/driver prefix."""
-    d = (did or "").strip().lower()
+    if not did:
+        return False
+    if _N_IS_NON_MIOT_DID is not None:
+        return bool(_N_IS_NON_MIOT_DID(str(did)))
+    d = str(did).strip().lower()
     return bool(d) and d.startswith(NON_MIOT_DID_PREFIXES)
 
 
 def is_camera_model(model: str | None) -> bool:
     """Return True if *model* matches known camera/cateye/doorbell tokens."""
-    m = (model or "").strip().lower()
+    if not model:
+        return False
+    if _N_IS_CAMERA is not None:
+        return bool(_N_IS_CAMERA(str(model)))
+    m = str(model).strip().lower()
     return bool(m) and any(tok in m for tok in CAMERA_MODEL_TOKENS)
 
 
 def is_battery_p2p_model(model: str | None) -> bool:
     """Return True if *model* matches known battery-powered P2P camera/lock tokens."""
-    m = (model or "").strip().lower()
+    if not model:
+        return False
+    if _N_IS_BATTERY_P2P is not None:
+        return bool(_N_IS_BATTERY_P2P(str(model)))
+    m = str(model).strip().lower()
     return bool(m) and any(tok in m for tok in BATTERY_P2P_MODEL_TOKENS)
+
+
+def is_stateless_event_or_presence_blt(
+    did: str | None,
+    model: str | None = "",
+    urn: str | None = "",
+) -> bool:
+    """Return True for stateless/presence BLE ``blt.*`` models whose cloud ``isOnline`` lags."""
+    d = str(did or "")
+    if not d.startswith("blt."):
+        return False
+    if _N_IS_STATELESS_BLT is not None:
+        return bool(_N_IS_STATELESS_BLT(d, str(model or ""), str(urn or "")))
+    m = str(model or "").strip().lower()
+    if any(t in m for t in (".remote.", ".button.", ".knob.", ".sensor_occupy.", ".sensor_motion.", ".motion.", ".lock.", ".ks1bp")):
+        return True
+    u = str(urn or "").strip().lower()
+    return any(t in u for t in (":occupancy-sensor:", ":motion-sensor:", ":remote-control:", ":switch-sensor:", ":lock:"))
 
 
 _ZIGBEE_SLEEPY_URNS: tuple[str, ...] = (":lock:", ":video-doorbell:", ":doorbell:", ":cateye:")
@@ -216,32 +296,37 @@ def is_sleepy_device_info(info: Any) -> bool:
     if did.startswith("blt."):
         return True
     extra = getattr(info, "extra", None)
-    if isinstance(extra, Mapping) and (
-        extra.get("sleepy") or extra.get("battery_powered") or extra.get("passive")
-    ):
+    extra_sleepy = bool(
+        isinstance(extra, Mapping)
+        and (extra.get("sleepy") or extra.get("battery_powered") or extra.get("passive"))
+    )
+    if extra_sleepy:
         return True
-    model = str(getattr(info, "model", "") or "").strip().lower()
-    if model in MAINS_OCCUPANCY_MODELS:
+    model = str(getattr(info, "model", "") or "")
+    proto = str(getattr(info, "protocol", "") or "")
+    urn = str(getattr(info, "urn", "") or "")
+    if _N_IS_SLEEPY_META is not None:
+        return bool(_N_IS_SLEEPY_META(did, model, proto, urn, False))
+    m = model.strip().lower()
+    if is_mains_occupancy_model(m):
         return False
-    proto = str(getattr(info, "protocol", "") or "").strip().lower()
-    if proto in ("ble", "bt"):
+    p = proto.strip().lower()
+    if p in ("ble", "bt"):
         return True
-    urn = str(getattr(info, "urn", "") or "").strip().lower()
-    if proto == "zigbee":
+    u = urn.strip().lower()
+    if p == "zigbee":
         return (
-            model.startswith("lock.")
-            or any(tok in model for tok in ZIGBEE_SLEEPY_MODELS)
-            or any(tok in urn for tok in _ZIGBEE_SLEEPY_URNS)
+            m.startswith("lock.")
+            or any(tok in m for tok in ZIGBEE_SLEEPY_MODELS)
+            or any(tok in u for tok in _ZIGBEE_SLEEPY_URNS)
         )
     if (
-        model.startswith("lock.")
-        or any(tok in model for tok in SLEEPY_MODEL_TOKENS)
-        or any(tok in model for tok in BATTERY_P2P_MODEL_TOKENS)
+        m.startswith("lock.")
+        or any(tok in m for tok in SLEEPY_MODEL_TOKENS)
+        or any(tok in m for tok in BATTERY_P2P_MODEL_TOKENS)
     ):
         return True
-    if any(tok in urn for tok in SLEEPY_URN_TOKENS):
-        return True
-    return False
+    return any(tok in u for tok in SLEEPY_URN_TOKENS)
 
 
 def is_sleepy_wifi_device_info(info: Any) -> bool:
@@ -265,6 +350,7 @@ __all__ = [
     "LUMI_MOTION_MODEL_PREFIXES",
     "LUMI_PRESENCE_MODELS",
     "MAINS_OCCUPANCY_MODELS",
+    "MAINS_OCCUPANCY_PREFIXES",
     "MESH_MODEL_PREFIXES",
     "NON_MIOT_DID_PREFIXES",
     "SLEEPY_MODEL_TOKENS",
@@ -281,5 +367,7 @@ __all__ = [
     "is_non_miot_did",
     "is_sleepy_device_info",
     "is_sleepy_wifi_device_info",
+    "is_stateless_event_or_presence_blt",
+    "is_wifi_override_model",
     "is_zigbee_or_lumi_device",
 ]

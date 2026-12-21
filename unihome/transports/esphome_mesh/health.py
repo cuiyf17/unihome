@@ -23,10 +23,12 @@ try:
     _NATIVE_PERCENTILE = getattr(_hc, "mesh_health_percentile", None)
     _NATIVE_SILENCE_TIMEOUT = getattr(_hc, "mesh_health_silence_timeout", None)
     _NATIVE_PROBE_TIMEOUT = getattr(_hc, "mesh_health_probe_timeout", None)
+    _NATIVE_CLASSIFY_POWER = getattr(_hc, "classify_mesh_power_source", None)
 except NativeKernelUnavailableError:
     _NATIVE_PERCENTILE = None
     _NATIVE_SILENCE_TIMEOUT = None
     _NATIVE_PROBE_TIMEOUT = None
+    _NATIVE_CLASSIFY_POWER = None
 
 _LOG = logging.getLogger(__name__)
 
@@ -243,6 +245,22 @@ def classify_power_source(
     """Classify a Mesh node strictly into ``MAINS``, ``BATTERY``, ``EVENT_ONLY``, or ``UNKNOWN``."""
     if override is not None:
         return override
+    if _NATIVE_CLASSIFY_POWER is not None:
+        code = _NATIVE_CLASSIFY_POWER(
+            str(model or ""),
+            str(category or ""),
+            "",
+            bool(has_battery_service),
+            bool(has_ac_service or has_writable_actuator is True),
+            bool(is_event_only),
+        )
+        if code == "mains":
+            return PowerSource.MAINS
+        if code in ("battery", "sleepy"):
+            return PowerSource.BATTERY
+        if code == "event_only":
+            return PowerSource.EVENT_ONLY
+        return PowerSource.UNKNOWN
     cat = (category or "").strip().lower()
     m = (model or "").strip().lower()
     if is_event_only or cat in _EVENT_ONLY_CATEGORIES:

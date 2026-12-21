@@ -2755,4 +2755,56 @@ try {
   }
 }
 
+
+// v1.0.0 UI overhaul regression checks: plug-named-after-appliance guard, unified sensor chip, $R chip priority, color harmony & single-row topbar
+{
+  const dwPlug = {
+    did: "cuco.plug.dw1", name: "冰箱洗碗机插座", model: "cuco.plug.cp2d", room: "厨房",
+    online: true, path: "miio_lan",
+    entities: [
+      { key: "on", platform: "switch", name: "Switch", entity_id: "switch.dw_plug", primary: true, state: "on" },
+      { key: "power", platform: "sensor", device_class: "power", unit: "W", entity_id: "sensor.dw_plug_w", state: "125.33" },
+    ],
+  };
+  const realDw = {
+    did: " dishwasher.1", name: "厨房洗碗机", model: "viomi.dishwasher.v07", room: "厨房",
+    online: true, path: "miio_lan",
+    entities: [{ key: "on", platform: "switch", name: "Power", entity_id: "switch.real_dw", primary: true, state: "on" }],
+  };
+  assert.equal(P.deviceType(dwPlug), "plug");
+  assert.equal(P.deviceIcon(dwPlug, true), "power-socket-eu");
+  assert.equal(P.deviceIcon(realDw, true), "washing-machine");
+
+  const p2 = new P.UniHomePanel();
+  p2._hass = { language: "zh-Hans", states: {
+    "switch.dw_plug": { state: "on", attributes: {} },
+    "sensor.dw_plug_w": { state: "125.33", attributes: { unit_of_measurement: "W", device_class: "power" } },
+    "switch.real_dw": { state: "on", attributes: {} },
+    "binary_sensor.occ_u": { state: "on", attributes: { device_class: "occupancy" } },
+    "sensor.th_u": { state: "24.5", attributes: { unit_of_measurement: "°C", device_class: "temperature" } },
+    "light.l_u": { state: "on", attributes: {} },
+  }};
+  const occU = { did: "occ.u", name: "次卫存在传感器", model: "linp.sensor_occupy.hb01", room: "次卫生间", online: true, entities: [{ key: "occ", platform: "binary_sensor", device_class: "occupancy", primary: true, entity_id: "binary_sensor.occ_u" }] };
+  const thU = { did: "th.u", name: "温湿度计", model: "miaomiaoce.sensor_ht.t2", room: "次卫生间", online: true, entities: [{ key: "t", platform: "sensor", device_class: "temperature", primary: true, entity_id: "sensor.th_u" }] };
+  const ltU = { did: "lt.u", name: "餐厅吊灯", model: "yeelink.light.ceil26", room: "餐厅", online: true, entities: [{ key: "l", platform: "light", primary: true, entity_id: "light.l_u" }] };
+  assert.equal(P.deviceType(occU), "binary_sensor");
+  p2._s.status = { cloud: { logged_in: true }, counts: {} };
+  p2._s.devices = [occU, thU, dwPlug, realDw, ltU];
+  const dtHtml = p2._dt().h;
+  assert.doesNotMatch(dtHtml, /data-a="cat" data-v="binary_sensor"/, "binary_sensor merged into unified sensor chip");
+  assert.ok(dtHtml.indexOf('data-v="light"') < dtHtml.indexOf('data-v="plug"') && dtHtml.indexOf('data-v="plug"') < dtHtml.indexOf('data-v="sensor"'), "category chips sorted by $R priority");
+  const plugCardHtml = p2._devCard(dwPlug);
+  assert.match(plugCardHtml, /<span>插座<\/span>/);
+  assert.doesNotMatch(plugCardHtml, /洗碗机<\/span>/);
+  p2._s.cat = "sensor";
+  const filtSens = p2._filteredDevices();
+  assert.equal(filtSens.length, 2, "unified sensor chip matches both sensor and binary_sensor");
+
+  const rawPanelSrc = readFileSync(`${dir}/unihome-panel.js`, "utf8");
+  assert.doesNotMatch(rawPanelSrc, /flex-wrap:balance/);
+  assert.match(rawPanelSrc, /\.hk-sw\{--c:var\(--uh-hksw,var\(--uh-pri\)\)\}/);
+  assert.match(rawPanelSrc, /\.dev \.tog\.on\{background:var\(--c,var\(--uh-pri\)\)/);
+  assert.match(rawPanelSrc, /@media\(min-width:860px\)\{\.uh-shell\{display:grid/);
+}
+
 console.log("panel smoke ok");

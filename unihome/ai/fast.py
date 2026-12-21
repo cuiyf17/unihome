@@ -110,8 +110,15 @@ class FastPlan:
         return f"好的，{n}已调到 {v} 度。" if zh else f"Okay, {n} is set to {v} degrees."
 
 
+_NATIVE_CORE = __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core()
+_NATIVE_ZH_INT = getattr(_NATIVE_CORE, "parse_zh_int", None)
+_NATIVE_ZH_NUMERALS = getattr(_NATIVE_CORE, "replace_zh_numerals", None)
+
+
 def zh_int(s: str) -> int | None:
     """Chinese numerals up to a few hundred: 五, 十五, 二十, 二十五, 一百."""
+    if _NATIVE_ZH_INT is not None:
+        return _NATIVE_ZH_INT(s)
     total, cur = 0, None
     for ch in s:
         if ch in _DIGITS:
@@ -135,6 +142,8 @@ def normalize(text: str) -> str:
 
 def _numerals(s: str) -> str:
     """Spoken numbers to digits: ``百分之五十`` -> ``50%``, ``二十六度`` -> ``26度``."""
+    if _NATIVE_ZH_NUMERALS is not None:
+        return _NATIVE_ZH_NUMERALS(s)
     if not any(ch in _ZH_NUM_CHARS for ch in s):
         return s
     _compile_text_res()

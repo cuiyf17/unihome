@@ -21,9 +21,19 @@ from unihome.net.engine import (
     unix_socket_present,
     writer_needs_drain,
 )
+from unihome.core.native import get_native_core
 from unihome.transports._common import is_loopback_host, is_strict_int
 
 from . import codec as C
+
+_NC = get_native_core()
+_RUST_SERVER_PROOF = getattr(_NC, "link_server_proof_features", None)
+_RUST_CLIENT_PROOF = getattr(_NC, "link_client_proof_features", None)
+_RUST_DERIVE_MAC_KEYS = getattr(_NC, "link_derive_session_mac_keys", None)
+_RUST_WRAP_AUTH = getattr(_NC, "link_wrap_auth_frame", None)
+_RUST_ENCODE_AUTH = getattr(_NC, "link_encode_auth_frame", None)
+_RUST_UNWRAP_AUTH = getattr(_NC, "link_unwrap_auth_frame", None)
+_RUST_RAW_DECODER = getattr(_NC, "LinkRawFrameDecoder", None)
 
 _LOG = logging.getLogger(__name__)
 
@@ -50,17 +60,27 @@ def _proof_feature_suffix(features: int) -> bytes:
 
 
 def server_proof(key: bytes, cnonce: bytes, snonce: bytes, features: int = 0) -> bytes:
+    if not is_strict_int(features) or features < 0:
+        raise ValueError("features must be a non-negative int")
+    if _RUST_SERVER_PROOF is not None:
+        return _RUST_SERVER_PROOF(key, cnonce, snonce, features & 0xFFFFFFFF)
     msg = _CTX_SERVER + cnonce + snonce + _proof_feature_suffix(features)
     return hmac.new(key, msg, hashlib.sha256).digest()
 
 
 def client_proof(key: bytes, cnonce: bytes, snonce: bytes, features: int = 0) -> bytes:
+    if not is_strict_int(features) or features < 0:
+        raise ValueError("features must be a non-negative int")
+    if _RUST_CLIENT_PROOF is not None:
+        return _RUST_CLIENT_PROOF(key, cnonce, snonce, features & 0xFFFFFFFF)
     msg = _CTX_CLIENT + snonce + cnonce + _proof_feature_suffix(features)
     return hmac.new(key, msg, hashlib.sha256).digest()
 
 
 def derive_session_mac_keys(key: bytes, cnonce: bytes, snonce: bytes) -> tuple[bytes, bytes]:
     """Derive distinct directional HMAC-SHA256 session keys from the shared key and nonces."""
+    if _RUST_DERIVE_MAC_KEYS is not None:
+        return _RUST_DERIVE_MAC_KEYS(key, cnonce, snonce)
     c2s_key = hmac.new(key, _CTX_MAC_C2S + cnonce + snonce, hashlib.sha256).digest()
     s2c_key = hmac.new(key, _CTX_MAC_S2C + snonce + cnonce, hashlib.sha256).digest()
     return c2s_key, s2c_key
@@ -72,6 +92,11 @@ def wrap_auth_frame(key: bytes, direction: int, seq: int, inner: bytes) -> bytes
         raise C.CodecError("bad auth direction")
     if not is_strict_int(seq) or seq <= 0 or seq > 0xFFFFFFFFFFFFFFFF:
         raise C.CodecError("bad auth seq")
+    if _RUST_WRAP_AUTH is not None and len(key) == 32:
+        try:
+            return _RUST_WRAP_AUTH(key, direction, seq, inner)
+        except (ValueError, OverflowError) as err:
+            raise C.CodecError(str(err)) from err
     hdr = bytes((direction,)) + _U64_BE.pack(seq)
     tag = hmac.new(key, hdr + inner, hashlib.sha256).digest()
     payload = hdr + inner + tag
@@ -87,6 +112,11 @@ def unwrap_auth_frame(
     payload: bytes,
 ) -> tuple[int, bytes]:
     """Verify direction, strict monotonic sequence, and HMAC-SHA256 tag of an authenticated envelope."""
+    if _RUST_UNWRAP_AUTH is not None and len(key) == 32 and last_seq >= 0:
+        try:
+            return _RUST_UNWRAP_AUTH(key, expected_direction, last_seq, payload)
+        except (ValueError, OverflowError) as err:
+            raise C.CodecError(str(err)) from err
     if len(payload) < _MAC_OVERHEAD + 1:
         raise C.CodecError("truncated auth frame")
     direction = payload[0]
@@ -110,53 +140,33 @@ def _strip_frame_length(frame: bytes) -> bytes:
 
 
 class _RawFrameDecoder:
-    """Length-prefixed raw frame decoder used for negotiated authenticated frames."""
+    """Length-prefixed raw frame decoder backed by native ``LinkRawFrameDecoder``."""
 
-    __slots__ = ("_buf", "_max")
+    __slots__ = ("_dec", "_max")
 
     def __init__(self, max_frame: int = C.MAX_FRAME + _MAC_OVERHEAD) -> None:
-        self._buf = bytearray()
         self._max = max_frame
+        self._dec = _RUST_RAW_DECODER(max_frame)
+
+    @property
+    def _buf(self) -> bytes:
+        return self._dec.pending_bytes()
 
     def feed(self, data: bytes) -> list[bytes]:
         if not data:
             return []
-        out: list[bytes] = []
-        buf = self._buf
-        had_buf = bool(buf)
-        if had_buf:
-            buf += data
-            src: bytes | bytearray = buf
-        else:
-            src = data
-        off = 0
-        end = len(src)
-        while off < end:
-            b0 = src[off]
-            if b0 < 0x80:
-                n = b0
-                pos = off + 1
-            else:
-                try:
-                    n, pos = C.dec_uvarint(src, off)
-                except C.CodecError as exc:
-                    if exc.args == ("truncated varint",) and end - off < 10:
-                        break
-                    raise
-            if n == 0 or n > self._max:
-                raise C.CodecError("bad frame length")
-            if end - pos < n:
-                break
-            out.append(bytes(src[pos : pos + n]))
-            off = pos + n
-        if had_buf:
-            if off:
-                del buf[:off]
-                if not buf and (end > 4096 or buf.__sizeof__() > 4096):
-                    self._buf = bytearray()
-        elif off < end:
-            self._buf += data[off:]
-        return out
+        try:
+            return self._dec.feed(data if type(data) is bytes else bytes(data))
+        except ValueError as err:
+            raise C.CodecError(str(err)) from err
+
+    def feed_auth(self, data: bytes, key: bytes, direction: int, last_seq: int) -> tuple[int, list[tuple[int, int, Any]]]:
+        if not data:
+            return last_seq, []
+        try:
+            return self._dec.feed_auth(data if type(data) is bytes else bytes(data), key, direction, last_seq)
+        except ValueError as err:
+            raise C.CodecError(str(err)) from err
 
 
 class LinkError(Exception):
@@ -337,9 +347,17 @@ class LinkClient:
         return self._tx_mac_seq
 
     def _pack_wire_frame(self, ftype: int, seq: int, body: Any = _EMPTY) -> bytes:
-        raw = C.encode_frame(ftype, seq) if body is _EMPTY else C.encode_frame(ftype, seq, body)
         if not self.frame_auth:
-            return raw
+            return C.encode_frame(ftype, seq) if body is _EMPTY else C.encode_frame(ftype, seq, body)
+        if _RUST_ENCODE_AUTH is not None and len(self._mac_c2s_key) == 32 and 0 < ftype < 0x80 and seq >= 0:
+            try:
+                mac_seq = self._next_tx_mac_seq()
+                if body is _EMPTY:
+                    return _RUST_ENCODE_AUTH(self._mac_c2s_key, MAC_DIR_C2S, mac_seq, ftype, seq, None, False)
+                return _RUST_ENCODE_AUTH(self._mac_c2s_key, MAC_DIR_C2S, mac_seq, ftype, seq, body, True)
+            except (ValueError, OverflowError, TypeError) as err:
+                raise C.CodecError(str(err)) from err
+        raw = C.encode_frame(ftype, seq) if body is _EMPTY else C.encode_frame(ftype, seq, body)
         return wrap_auth_frame(
             self._mac_c2s_key, MAC_DIR_C2S, self._next_tx_mac_seq(), _strip_frame_length(raw)
         )
@@ -445,13 +463,18 @@ class LinkClient:
                     return
                 self._last_rx = time.monotonic()
                 if raw_dec is not None:
-                    frames: list[tuple[int, int, Any]] = []
-                    for payload in raw_dec.feed(chunk):
-                        new_seq, inner = unwrap_auth_frame(
-                            self._mac_s2c_key, MAC_DIR_S2C, self._rx_mac_seq, payload
+                    if len(self._mac_s2c_key) == 32:
+                        self._rx_mac_seq, frames = raw_dec.feed_auth(
+                            chunk, self._mac_s2c_key, MAC_DIR_S2C, self._rx_mac_seq
                         )
-                        self._rx_mac_seq = new_seq
-                        frames.append(C.decode_frame_inner(inner))
+                    else:
+                        frames = []
+                        for payload in raw_dec.feed(chunk):
+                            new_seq, inner = unwrap_auth_frame(
+                                self._mac_s2c_key, MAC_DIR_S2C, self._rx_mac_seq, payload
+                            )
+                            self._rx_mac_seq = new_seq
+                            frames.append(C.decode_frame_inner(inner))
                 else:
                     frames = dec.feed(chunk)  # type: ignore[union-attr]
                 for ftype, seq, body in frames:

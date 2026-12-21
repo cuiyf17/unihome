@@ -302,6 +302,14 @@ def _write_go2rtc_config(
     if ffmpeg:
         lines.extend(["ffmpeg:", f"  bin: {json.dumps(ffmpeg)}"])
     body = ("\n".join(lines) + "\n").encode("utf-8")
+    try:
+        from unihome.core.native import get_native_core as _g2r_nc
+        _aw = getattr(_g2r_nc(), "atomic_write_if_changed", None)
+    except Exception:
+        _aw = None
+    if _aw is not None:
+        _aw(cfg_path, body, 0o600, False)
+        return
     existing: bytes | None = None
     with contextlib.suppress(OSError):
         if os.path.isfile(cfg_path):

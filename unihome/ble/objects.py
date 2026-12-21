@@ -939,8 +939,26 @@ _MODEL_DECODERS: dict[int, Callable[..., list[Reading]]] = {
 }
 
 
+_NATIVE_DECODE_EID = getattr(
+    __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core(),
+    "decode_mibeacon_eid",
+    None,
+)
+
+
 def decode_object(eid: int, d: bytes, *, model: str | int | None = "") -> list[Reading]:
     """Decode one MiBeacon object. Unknown ids and malformed lengths return ``[]``."""
+    if _NATIVE_DECODE_EID is not None:
+        raw_rows = _NATIVE_DECODE_EID(int(eid), d, str(model or ""))
+        if not raw_rows:
+            return []
+        out: list[Reading] = []
+        for k, v, kind in raw_rows:
+            if kind == "prop" and type(v) is bool and k in _BOOL_READINGS:
+                out.append(_BOOL_READINGS[k][1 if v else 0])
+            else:
+                out.append(Reading(k, v, kind))
+        return out
     mfn = _MODEL_DECODERS.get(eid)
     if mfn is not None:
         return mfn(eid, d, len(d), model=str(model or "").strip().lower())

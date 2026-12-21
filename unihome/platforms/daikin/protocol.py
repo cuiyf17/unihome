@@ -81,11 +81,28 @@ def endpoint_paths(variant: str = VARIANT_BRP069) -> DaikinEndpoints:
     return BRP069_ENDPOINTS
 
 
+_NATIVE_DAIKIN_PARSE = getattr(
+    __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core(),
+    "daikin_parse_response",
+    None,
+)
+
+
 def parse_daikin_response(body: str | bytes, *, strict: bool = True) -> dict[str, str]:
     """Parse a Daikin ``key=value,key2=val2`` response payload.
 
     ``name`` and ``grp_name`` are percent-decoded as UTF-8.
     """
+    if _NATIVE_DAIKIN_PARSE is not None:
+        raw_bytes = (
+            body
+            if isinstance(body, (bytes, bytearray, memoryview))
+            else str(body).encode("utf-8")
+        )
+        try:
+            return _NATIVE_DAIKIN_PARSE(raw_bytes, bool(strict))
+        except ValueError as exc:
+            raise DaikinProtocolError(str(exc)) from exc
     text = (
         body.decode("utf-8", errors="replace")
         if isinstance(body, (bytes, bytearray, memoryview))

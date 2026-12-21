@@ -12,11 +12,20 @@ from __future__ import annotations
 import random
 from collections.abc import Callable
 
+from unihome.core.native import get_native_core
+
+_NATIVE = get_native_core()
+_NATIVE_CAPPED = getattr(_NATIVE, "backoff_capped_doubling", None)
+_NATIVE_EXTENDED = getattr(_NATIVE, "backoff_extended_delay", None)
+_NATIVE_STABLE = getattr(_NATIVE, "backoff_stable_after", None)
+
 JITTER_STYLES = ("none", "spread", "equal")
 
 
 def capped_doubling(min_s: float, max_s: float, attempt: int, factor: float = 2.0) -> float:
     """``min_s * factor**attempt`` capped at ``max_s`` (attempt 0 gives ``min_s``)."""
+    if _NATIVE_CAPPED is not None:
+        return float(_NATIVE_CAPPED(float(min_s), float(max_s), int(attempt), float(factor)))
     return min(max_s, min_s * (factor ** min(max(attempt, 0), 30)))
 
 
@@ -32,6 +41,19 @@ def extended_delay(
 ) -> float:
     """Current backoff delay, escalating beyond ``max_s`` after sustained failures."""
     wait = backoff.current()
+    if _NATIVE_EXTENDED is not None:
+        return float(
+            _NATIVE_EXTENDED(
+                float(wait),
+                float(backoff.max_s),
+                int(fails),
+                float(escalate_min_max),
+                int(threshold),
+                float(max_scale),
+                float(abs_cap),
+                int(max_exp),
+            )
+        )
     if backoff.max_s >= escalate_min_max and fails >= threshold:
         cap = min(abs_cap, backoff.max_s * max_scale)
         wait = min(cap, max(wait, backoff.max_s * (2 ** min(max_exp, fails - threshold))))
@@ -40,15 +62,13 @@ def extended_delay(
 
 def stable_after(max_s: float) -> float:
     """How long a session must last to count as stable: ``max_s``, kept within 0.2 .. 15 s."""
+    if _NATIVE_STABLE is not None:
+        return float(_NATIVE_STABLE(float(max_s)))
     return min(15.0, max(0.2, max_s))
 
 
 def after_session(backoff: Backoff, lasted: float, *, stable_s: float, settle_s: float) -> float:
-    """Delay before reconnecting once a session ended after ``lasted`` seconds.
-
-    A stable session (``lasted >= stable_s``) resets ``backoff`` and returns ``settle_s``; a
-    short one counts as one more failure (a hub that accepts and drops at once is backed off
-    like one that refuses)."""
+    """Delay before reconnecting once a session ended after ``lasted`` seconds."""
     if lasted >= stable_s:
         backoff.reset()
         return settle_s

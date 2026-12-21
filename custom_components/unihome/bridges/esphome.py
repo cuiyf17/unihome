@@ -373,7 +373,28 @@ def _esp_int_eq_prop(code: int, attr: str = "state") -> property:
     )
 
 
+try:
+    from unihome.core.native import get_native_core as _esp_get_nc
+    _esp_nc = _esp_get_nc()
+    _ESP_NATIVE_DEADBAND = getattr(_esp_nc, "deadband_threshold_for_class", None)
+    _ESP_NATIVE_SUPPRESS = getattr(_esp_nc, "should_suppress_jitter", None)
+except Exception:
+    _ESP_NATIVE_DEADBAND = None
+    _ESP_NATIVE_SUPPRESS = None
+
+
 class _EspBaseEntity(Entity):
+    _unrecorded_attributes = getattr(Entity, "_unrecorded_attributes", frozenset())
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        merged: set[str] = set()
+        for base in cls.__mro__:
+            attrs = getattr(base, "_unrecorded_attributes", None)
+            if attrs:
+                merged.update(attrs)
+        if merged:
+            cls._unrecorded_attributes = frozenset(merged)
     """Common device/state/suffix-reclaim base for bridged ESPHome entities."""
 
     __slots__ = ("_bridge", "_cached_device_info", "_mac", "_node_id", "_removed")
@@ -552,6 +573,8 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
     def _jitter_deadband(self) -> float | None:
         raw_dc = getattr(self, "_attr_device_class", None)
         dc_key = str(getattr(raw_dc, "value", raw_dc) or "")
+        if _ESP_NATIVE_DEADBAND is not None and dc_key:
+            return _ESP_NATIVE_DEADBAND(dc_key, 0.0)
         return _ESP_JITTER_DEADBAND.get(dc_key)
 
     def _within_jitter_deadband(self, prev_val: Any, cur_val: Any) -> bool:
@@ -559,9 +582,8 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
             return False
         if getattr(self, "_attr_state_class", None) != SensorStateClass.MEASUREMENT:
             return False
-        db = self._jitter_deadband()
         last_ts = getattr(self, "_last_emit_ts", 0.0)
-        if db is None or last_ts <= 0.0 or (time.monotonic() - last_ts) >= _ESP_JITTER_WINDOW_S:
+        if last_ts <= 0.0:
             return False
         if (
             not isinstance(prev_val, (int, float))
@@ -571,7 +593,15 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
         ):
             return False
         pv_f, cv_f = float(prev_val), float(cur_val)
-        return math.isfinite(pv_f) and math.isfinite(cv_f) and abs(cv_f - pv_f) < db
+        if not (math.isfinite(pv_f) and math.isfinite(cv_f)):
+            return False
+        raw_dc = getattr(self, "_attr_device_class", None)
+        dc_key = str(getattr(raw_dc, "value", raw_dc) or "")
+        elapsed = time.monotonic() - last_ts
+        if _ESP_NATIVE_SUPPRESS is not None and dc_key:
+            return bool(_ESP_NATIVE_SUPPRESS(dc_key, pv_f, cv_f, elapsed, _ESP_JITTER_WINDOW_S))
+        db = self._jitter_deadband()
+        return db is not None and elapsed < _ESP_JITTER_WINDOW_S and abs(cv_f - pv_f) < db
 
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None

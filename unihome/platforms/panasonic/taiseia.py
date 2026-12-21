@@ -77,8 +77,16 @@ class TaiseiaDiscoveryInfo:
     protocol: str = "taiseia"
 
 
+_NATIVE_CORE = __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core()
+_NATIVE_TAISEIA_MAKE = getattr(_NATIVE_CORE, "taiseia_make_pdu", None)
+_NATIVE_TAISEIA_PARSE = getattr(_NATIVE_CORE, "taiseia_parse_pdu_hex", None)
+_NATIVE_TAISEIA_STATES = getattr(_NATIVE_CORE, "taiseia_parse_all_states", None)
+
+
 def make_pdu(type_id: int, service_id: int, value: int, *, write: bool = False) -> bytes:
     """Build a 6-byte TaiSEIA 101 SAANET PDU with trailing XOR checksum."""
+    if _NATIVE_TAISEIA_MAKE is not None:
+        return _NATIVE_TAISEIA_MAKE(int(type_id), int(service_id), int(value), bool(write))
     sid = (int(service_id) & 0x7F) | (0x80 if write else 0)
     v = int(value) & 0xFFFF
     body = bytes((0x06, int(type_id) & 0xFF, sid, (v >> 8) & 0xFF, v & 0xFF))
@@ -90,6 +98,8 @@ def make_pdu(type_id: int, service_id: int, value: int, *, write: bool = False) 
 
 def parse_pdu_hex(hex_str: str) -> bytes | None:
     """Decode and validate a TaiSEIA SAANET hex response; return ``None`` on error/reject."""
+    if _NATIVE_TAISEIA_PARSE is not None:
+        return _NATIVE_TAISEIA_PARSE(str(hex_str or ""))
     clean = str(hex_str or "").strip()
     if len(clean) < 12 or len(clean) % 2 != 0:
         return None
@@ -111,6 +121,8 @@ def parse_pdu_hex(hex_str: str) -> bytes | None:
 
 def parse_all_states(resp: bytes) -> dict[int, int]:
     """Parse ``AllStates`` register response into ``{service_id: u16_value}``."""
+    if _NATIVE_TAISEIA_STATES is not None:
+        return _NATIVE_TAISEIA_STATES(resp)
     if len(resp) < 6:
         return {}
     payload = resp[3:-1]

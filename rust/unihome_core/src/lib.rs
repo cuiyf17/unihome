@@ -3,6 +3,7 @@ use pyo3::types::{PyDict, PyList};
 
 mod ble;
 mod catalog;
+mod classify_persist;
 mod esphome_api;
 #[cfg(feature = "smartcore-gemini")]
 mod gemini;
@@ -20,6 +21,7 @@ use tracing as _;
 mod protocols;
 mod py_util;
 mod stream_codecs;
+mod wave2_accel;
 
 #[pymodule]
 fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -65,5 +67,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     media_energy::register(m)?;
     stream_codecs::register(m)?;
     esphome_api::register(m)?;
+    classify_persist::register(m)?;
+    wave2_accel::register(m)?;
     Ok(())
 }

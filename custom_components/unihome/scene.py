@@ -22,7 +22,7 @@ class UniHomeScene(Scene):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _unrecorded_attributes = frozenset({"scene_id", "home_id"})
+    _unrecorded_attributes = getattr(Scene, "_unrecorded_attributes", frozenset()) | frozenset({"scene_id", "home_id"})
 
     def __init__(self, rt: Any, scene: Mapping[str, Any]) -> None:
         self.rt = rt

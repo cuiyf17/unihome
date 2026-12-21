@@ -5,10 +5,15 @@ import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from unihome.core.native import get_native_core
 from unihome.core.spec import INT_FORMATS, SpecAction, SpecProperty
 
 if TYPE_CHECKING:
     from unihome.core.spec import DeviceSpec
+
+_NATIVE = get_native_core()
+_NATIVE_PARSE_BOOL = getattr(_NATIVE, "parse_miot_bool_str", None)
+_NATIVE_COERCE_NUM = getattr(_NATIVE, "coerce_miot_number", None)
 
 _INT_BOUNDS: dict[str, tuple[int, int]] = {
     "uint8": (0, 2**8 - 1),
@@ -42,11 +47,16 @@ def _to_bool(prop: SpecProperty, v: Any) -> bool:
     if isinstance(v, (int, float)) and v in (0, 1):
         return bool(v)
     if isinstance(v, str):
-        low = v.strip().lower()
-        if low in _TRUE:
-            return True
-        if low in _FALSE:
-            return False
+        if _NATIVE_PARSE_BOOL is not None:
+            res = _NATIVE_PARSE_BOOL(v, False)
+            if res is not None:
+                return bool(res)
+        else:
+            low = v.strip().lower()
+            if low in _TRUE:
+                return True
+            if low in _FALSE:
+                return False
     raise SpecValueError(f"{_where(prop)}: not a bool: {v!r}")
 
 
@@ -137,18 +147,7 @@ def _numeric_str(s: str) -> bool:
 
 
 def coerce_value(prop: SpecProperty, value: Any, *, clamp: bool = False) -> Any:
-    """Return ``value`` converted to the property's wire type.
-
-    * bool: accepts bool, 0/1 and on/off/true/false strings.
-    * integer formats: accepts int, integral float, numeric string; checks the
-      format bounds, value-range and step (aligned to range min).
-    * float: checks value-range; snaps to step when the step is set.
-    * value-list: accepts a value or a description ("Auto" -> 0).
-    * string: str() of anything except None.
-
-    ``clamp=True`` clamps to the value-range and rounds to the nearest step
-    instead of raising.
-    """
+    """Return ``value`` converted to the property's wire type."""
     if value is None:
         raise SpecValueError(f"{_where(prop)}: value is None")
     fmt = prop.format
@@ -159,30 +158,53 @@ def coerce_value(prop: SpecProperty, value: Any, *, clamp: bool = False) -> Any:
     if fmt in INT_FORMATS or fmt == "float":
         f = _to_number(prop, value)
         rng = prop.value_range
-        if rng is not None:
-            if f < rng.min or f > rng.max:
-                if not clamp:
+        is_flt = fmt == "float"
+        if _NATIVE_COERCE_NUM is not None:
+            rng_tup = (
+                (float(rng.min), float(rng.max), float(rng.step or 0.0))
+                if rng is not None
+                else None
+            )
+            try:
+                f = float(_NATIVE_COERCE_NUM(f, rng_tup, is_flt, clamp))
+            except ValueError as err:
+                reason = str(err)
+                if reason == "range" and rng is not None:
                     raise SpecValueError(
                         f"{_where(prop)}: {value!r} outside [{rng.min:g}, {rng.max:g}]"
-                    )
-                f = min(max(f, rng.min), rng.max)
-            if rng.step and rng.step > 0:
-                n = (f - rng.min) / rng.step
-                if abs(n - round(n)) > 1e-6:
-                    if not clamp and fmt != "float":
+                    ) from None
+                if reason == "step" and rng is not None:
+                    raise SpecValueError(
+                        f"{_where(prop)}: {value!r} not on step {rng.step:g} from {rng.min:g}"
+                    ) from None
+                raise SpecValueError(f"{_where(prop)}: not an integer: {value!r}") from None
+            if is_flt:
+                return f
+        else:
+            if rng is not None:
+                if f < rng.min or f > rng.max:
+                    if not clamp:
                         raise SpecValueError(
-                            f"{_where(prop)}: {value!r} not on step {rng.step:g} from {rng.min:g}"
+                            f"{_where(prop)}: {value!r} outside [{rng.min:g}, {rng.max:g}]"
                         )
-                    f = rng.min + round(n) * rng.step
                     f = min(max(f, rng.min), rng.max)
-                elif fmt == "float":
-                    f = rng.min + round(n) * rng.step
-        if fmt == "float":
-            return round(f, 6)
-        if f != int(f):
-            if not clamp:
-                raise SpecValueError(f"{_where(prop)}: not an integer: {value!r}")
-            f = round(f)
+                if rng.step and rng.step > 0:
+                    n = (f - rng.min) / rng.step
+                    if abs(n - round(n)) > 1e-6:
+                        if not clamp and not is_flt:
+                            raise SpecValueError(
+                                f"{_where(prop)}: {value!r} not on step {rng.step:g} from {rng.min:g}"
+                            )
+                        f = rng.min + round(n) * rng.step
+                        f = min(max(f, rng.min), rng.max)
+                    elif is_flt:
+                        f = rng.min + round(n) * rng.step
+            if is_flt:
+                return round(f, 6)
+            if f != int(f):
+                if not clamp:
+                    raise SpecValueError(f"{_where(prop)}: not an integer: {value!r}")
+                f = round(f)
         i = int(f)
         lo, hi = _INT_BOUNDS[fmt]
         if i < lo or i > hi:
@@ -192,7 +214,6 @@ def coerce_value(prop: SpecProperty, value: Any, *, clamp: bool = False) -> Any:
         return i
     if fmt == "string":
         return value if isinstance(value, str) else str(value)
-    # hex / tlv8 / unknown formats: pass through untouched
     return value
 
 
@@ -279,6 +300,8 @@ def safe_bool(v: Any) -> bool | None:
             return None
         return f != 0.0
     if isinstance(v, str):
+        if _NATIVE_PARSE_BOOL is not None:
+            return _NATIVE_PARSE_BOOL(v, True)
         low = v.strip().lower()
         if low in _TRUE:
             return True
@@ -296,6 +319,11 @@ def _decode(prop: SpecProperty, value: Any) -> Any:
         if isinstance(value, (int, float)) and value in (0, 1):
             return bool(value)
         if isinstance(value, str):
+            if _NATIVE_PARSE_BOOL is not None:
+                res = _NATIVE_PARSE_BOOL(value, False)
+                if res is not None:
+                    return bool(res)
+                return value
             low = value.strip().lower()
             if low in _TRUE:
                 return True
