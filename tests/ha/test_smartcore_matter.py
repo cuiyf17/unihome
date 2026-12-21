@@ -8,6 +8,8 @@ from pathlib import Path
 import socket
 from typing import Any
 
+import pytest
+
 from tests.ha.conftest import harness, hass, light_info, plug_info  # noqa: F401
 from unihome.core.types import TransportKind
 
