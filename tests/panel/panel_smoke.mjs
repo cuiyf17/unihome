@@ -2728,4 +2728,31 @@ try {
   }
 }
 
+// Link Health merges cloud_mqtt + cloud_http into a single unified Xiaomi Cloud row
+{
+  const savedTr = el._s.status.transports;
+  const savedHist = el._s.hist;
+  const savedLang2 = el._s.langPref;
+  try {
+    el._s.status.transports = [
+      { name: "xiaomihub", kind: "xiaomihub", state: "connected", connected: true, devices: 53, rtt_ms: 0.7, enabled: true },
+      { name: "cloud_mqtt", kind: "cloud_mqtt", state: "connected", connected: true, devices: 69, rtt_ms: 38.0, enabled: true },
+      { name: "cloud_http", kind: "cloud_http", state: "connected", connected: true, devices: 69, rtt_ms: 44.0, enabled: true },
+      { name: "esphome_mesh", kind: "esphome_mesh", state: "connected", connected: true, devices: 33, rtt_ms: 3.1, enabled: true },
+      { name: "ble", kind: "ble", state: "connected", connected: true, devices: 10, rtt_ms: 2.6, enabled: true },
+    ];
+    el._s.hist = { cloud_mqtt: [36, 38, 37], cloud_http: [45, 44] };
+    el._s.langPref = "zh";
+    const pathsZh = el._p_paths();
+    assert.ok(pathsZh.includes("米家云端"), "unified Xiaomi Cloud label shown");
+    const linkCard = pathsZh.split(STR.zh.path_health)[1]?.split('class="card"')[0] || pathsZh;
+    assert.ok(linkCard.includes("<b>米家云端</b>") && !linkCard.includes("<b>米家云端推送</b>") && !linkCard.includes("<b>米家云端轮询</b>"), "split cloud labels omitted from Link Health card");
+    assert.ok(linkCard.includes("3.1 毫秒") && linkCard.includes("2.6 毫秒"), "ESPHome Mesh and BLE latencies rendered");
+  } finally {
+    el._s.status.transports = savedTr;
+    el._s.hist = savedHist;
+    el._s.langPref = savedLang2;
+  }
+}
+
 console.log("panel smoke ok");

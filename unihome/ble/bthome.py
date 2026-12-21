@@ -7,12 +7,12 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
-_AESCCM_CLS: Any = None
-
 from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.core.types import Event, PropKey, PropValue, TransportKind
 
 from .mibeacon import resolve_mac_be
+
+_AESCCM_CLS: Any = None
 
 try:
     _nc = get_native_core()

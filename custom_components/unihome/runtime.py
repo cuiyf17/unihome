@@ -6853,11 +6853,20 @@ class UniHomeRuntime:
             raw_state = str(getattr(h, "state", "") or "")
             if connected and raw_state in ("", "idle"):
                 raw_state = "connected"
+            row_rtt = getattr(h, "rtt_ms_ewma", None)
+            if row_rtt is None and connected:
+                pool_obj = getattr(t, "pool", None)
+                best_fn = getattr(pool_obj, "best_proxy_rtt_ms", None) if pool_obj is not None else None
+                if callable(best_fn):
+                    with contextlib.suppress(Exception):
+                        proxy_rtt = best_fn()
+                        if isinstance(proxy_rtt, (int, float)) and proxy_rtt > 0.0:
+                            row_rtt = float(proxy_rtt)
             rows.append({
                 "name": name, "label": label, "kind": kind,
                 "state": raw_state or ("connected" if connected else "idle"),
                 "connected": connected,
-                "rtt_ms": getattr(h, "rtt_ms_ewma", None),
+                "rtt_ms": row_rtt,
                 "errors": int(getattr(h, "errors", 0) or 0),
                 "last_error": str(getattr(h, "last_error", "") or "")[:200],
                 "last_error_type": str(getattr(h, "last_error_type", "") or "")[:80],
@@ -6906,10 +6915,33 @@ class UniHomeRuntime:
                     ):
                         ble_devs += 1
                 if getattr(ble_src, "active", False) or esp_ble or ble_frames > 0 or ble_devs > 0:
+                    ble_rtt: float | None = None
+                    if getattr(ble_src, "active", False):
+                        src_rtt = getattr(ble_src, "rtt_ms", None)
+                        ble_rtt = float(src_rtt) if isinstance(src_rtt, (int, float)) and src_rtt > 0.0 else 0.4
+                    if esp_mgr is not None and self.is_esphome_enabled():
+                        proxy_rtts: list[float] = []
+                        for rt_n in (getattr(esp_mgr, "_nodes", None) or {}).values():
+                            if not getattr(rt_n, "connected", False):
+                                continue
+                            flags = int((getattr(rt_n, "device_info", None) or {}).get("bluetooth_proxy_feature_flags") or 0)
+                            if flags <= 0:
+                                continue
+                            cl_rtt = getattr(getattr(rt_n, "client", None), "rtt_ms", None)
+                            if isinstance(cl_rtt, (int, float)) and cl_rtt > 0.0:
+                                proxy_rtts.append(float(cl_rtt))
+                        if proxy_rtts:
+                            min_p = min(proxy_rtts)
+                            ble_rtt = min_p if ble_rtt is None else min(ble_rtt, min_p)
+                    if ble_rtt is None:
+                        for r_item in rows:
+                            if r_item.get("kind") == "esphome_mesh" and isinstance(r_item.get("rtt_ms"), (int, float)):
+                                ble_rtt = float(r_item["rtt_ms"])
+                                break
                     rows.append({
                         "name": "ble", "label": "ble", "kind": "ble",
                         "state": "connected", "connected": True,
-                        "rtt_ms": None, "errors": 0, "last_error": "", "last_error_type": "",
+                        "rtt_ms": ble_rtt, "errors": 0, "last_error": "", "last_error_type": "",
                         "devices": ble_devs, "push": True, "host": "", "channel": "passive",
                         "enabled": True, "source": "auto", "reason": "passive BLE / ESPHome proxy", "built": True,
                     })

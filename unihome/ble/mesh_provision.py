@@ -40,6 +40,13 @@ from typing import Any
 
 from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.net.engine import finish_cleanup, kill_process
+from unihome.transports.central_mips.ssh_bridge import (
+    CentralSshConfig,
+    _base_ssh_argv,
+    _prepare_ssh_env,
+    _remove_askpass,
+    needs_legacy_rsa,
+)
 
 try:
     _mpc = get_native_core()
@@ -52,13 +59,6 @@ except NativeKernelUnavailableError:
     _NATIVE_PROV_DEVKEY = None
     _NATIVE_PROV_ENC = None
     _NATIVE_PROV_DEC = None
-from unihome.transports.central_mips.ssh_bridge import (
-    CentralSshConfig,
-    _base_ssh_argv,
-    _prepare_ssh_env,
-    _remove_askpass,
-    needs_legacy_rsa,
-)
 
 _UNSET = object()
 BleakClient: Any = _UNSET

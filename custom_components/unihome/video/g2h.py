@@ -977,6 +977,38 @@ def clean_camera_name(raw: str, *, kind: str = "", mac: str = "", model: str = "
     return cleaned or "Camera"
 
 
+async def async_probe_host_ports_with_liveness(
+    host: str,
+    ports: tuple[int, ...] = (23, 554, 8554),
+    *,
+    timeout: float = 0.45,
+) -> tuple[set[int], bool]:
+    """Return ``(open_ports, host_alive)`` on *host* (TCP RST proves Wi-Fi IP stack is online)."""
+    clean = _norm_host(host)
+    if not clean:
+        return set(), False
+    alive = False
+    open_ports: set[int] = set()
+
+    async def _chk(port: int) -> None:
+        nonlocal alive
+        p = int(port)
+        try:
+            async with asyncio.timeout(timeout):
+                _reader, writer = await asyncio.open_connection(clean, p)
+        except ConnectionRefusedError:
+            alive = True
+            return
+        except (OSError, TimeoutError, RuntimeError):
+            return
+        alive = True
+        open_ports.add(p)
+        await safe_close_writer(writer)
+
+    await asyncio.gather(*(_chk(p) for p in ports), return_exceptions=True)
+    return open_ports, alive
+
+
 async def async_probe_host_ports(
     host: str,
     ports: tuple[int, ...] = (23, 554, 8554),

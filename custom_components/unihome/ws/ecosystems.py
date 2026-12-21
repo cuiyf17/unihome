@@ -145,6 +145,10 @@ async def _ecosystems_payload(
     from ..ecosystems import async_build_ecosystems_payload
 
     built = list(getattr(getattr(rt, "stack", None), "platforms", None) or [])
+    from .._util import run_blocking
+    from ..ecosystems.bridges import warm_homekit_storage_paired_cache
+
+    await run_blocking(hass, warm_homekit_storage_paired_cache, hass)
     opts = rt.options if options is None else options
     return await async_build_ecosystems_payload(
         hass, rt.esphome, opts, built_platforms=built, entry=getattr(rt, "entry", None), runtime=rt

@@ -622,7 +622,7 @@ class EspHomeProxyClient:
         self.subscription_confirmed: bool = False
         self.subscription_conflict: bool = False
         self.last_ble_error: int = 0
-        self.rtt_ms: float | None = None
+        self._rtt_ms: float | None = None
         self.adv_count: int = 0
         self.last_error: str = ""
 
@@ -659,12 +659,27 @@ class EspHomeProxyClient:
     def supports_adv_tx(self) -> bool:
         return "send_mesh_pdu" in self.services
 
+    @property
+    def rtt_ms(self) -> float | None:
+        if self._connected and self._native_conn_id and self._io_hub is not None:
+            fn = getattr(self._io_hub, "esphome_rtt_ms", None)
+            if callable(fn):
+                with contextlib.suppress(Exception):
+                    hub_rtt = fn(self._native_conn_id)
+                    if isinstance(hub_rtt, (int, float)) and hub_rtt > 0.0:
+                        self._rtt_ms = float(hub_rtt)
+        return self._rtt_ms
+
+    @rtt_ms.setter
+    def rtt_ms(self, value: float | None) -> None:
+        self._rtt_ms = float(value) if isinstance(value, (int, float)) else None
+
     def _record_rtt(self, rtt_ms: float) -> None:
         sample = max(0.0, float(rtt_ms))
-        if self.rtt_ms is None:
-            self.rtt_ms = sample
+        if self._rtt_ms is None:
+            self._rtt_ms = sample
         else:
-            self.rtt_ms = (1.0 - _RTT_EWMA_ALPHA) * self.rtt_ms + _RTT_EWMA_ALPHA * sample
+            self._rtt_ms = (1.0 - _RTT_EWMA_ALPHA) * self._rtt_ms + _RTT_EWMA_ALPHA * sample
 
     def _fire_disconnect(self, reason: str) -> None:
         if self._disconnect_fired or self._closing:

@@ -31,12 +31,12 @@ from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from .._util import get_device_by_did, iter_device_entries, iter_entity_entries, iter_pairs
 from ..const import DOMAIN
 from .light_group_state import GroupMemberStore
+from .primary_label import apply_primary_label, feature_enabled
 
 try:
     _NATIVE_AGG_LIGHT_GROUP = getattr(get_native_core(), "aggregate_light_group_py", None)
 except NativeKernelUnavailableError:
     _NATIVE_AGG_LIGHT_GROUP = None
-from .primary_label import apply_primary_label, feature_enabled
 
 _LOG = logging.getLogger(__name__)
 

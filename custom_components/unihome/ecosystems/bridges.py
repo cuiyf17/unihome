@@ -84,15 +84,89 @@ def _entry_loaded(entry: Any) -> bool:
     return str(state or "").lower() == "loaded"
 
 
-def _extract_homekit_obj(entry: Any) -> Any:
-    rt_data = getattr(entry, "runtime_data", None)
-    if rt_data is None:
+_HK_STORAGE_PAIRED_CACHE: dict[str, tuple[int, list[str]]] = {}
+
+
+def _unwrap_hk_candidate(cand: Any) -> Any:
+    if cand is None:
         return None
-    if hasattr(rt_data, "homekit"):
-        return getattr(rt_data, "homekit", None)
-    if isinstance(rt_data, Mapping):
-        return rt_data.get("homekit")
-    return rt_data if hasattr(rt_data, "driver") or hasattr(rt_data, "bridge") else None
+    if hasattr(cand, "driver") or hasattr(cand, "bridge"):
+        return cand
+    if hasattr(cand, "homekit"):
+        inner = getattr(cand, "homekit", None)
+        if inner is not None:
+            return inner
+    if isinstance(cand, Mapping):
+        inner = cand.get("homekit")
+        if inner is not None:
+            return inner
+        for val in cand.values():
+            if hasattr(val, "driver") or hasattr(val, "bridge"):
+                return val
+    for attr in getattr(cand, "__dict__", {}).values():
+        if hasattr(attr, "driver") or hasattr(attr, "bridge"):
+            return attr
+    return None
+
+
+def _extract_homekit_obj(entry: Any, hass: Any = None) -> Any:
+    hit = _unwrap_hk_candidate(getattr(entry, "runtime_data", None))
+    if hit is not None:
+        return hit
+    entry_id = str(getattr(entry, "entry_id", "") or "")
+    hass_data = getattr(hass, "data", None) if hass is not None else None
+    if isinstance(hass_data, Mapping):
+        hk_dom = hass_data.get("homekit")
+        if isinstance(hk_dom, Mapping):
+            if entry_id and entry_id in hk_dom:
+                hit = _unwrap_hk_candidate(hk_dom.get(entry_id))
+                if hit is not None:
+                    return hit
+            for val in hk_dom.values():
+                unwrapped = _unwrap_hk_candidate(val)
+                if unwrapped is not None and (
+                    not entry_id
+                    or str(getattr(unwrapped, "_entry_id", "") or "") == entry_id
+                    or str(getattr(getattr(unwrapped, "config_entry", None), "entry_id", "") or "") == entry_id
+                ):
+                    return unwrapped
+    return None
+
+
+def warm_homekit_storage_paired_cache(hass: Any) -> None:
+    """Populate ``_HK_STORAGE_PAIRED_CACHE`` from ``.storage/homekit.<entry_id>.state`` off-loop."""
+    if hass is None:
+        return
+    try:
+        from ..bridges._common import read_json_file
+        from ..bridges.hap_storage import (
+            _normalize_paired_clients,
+            _strip_ha_storage_wrapper,
+            resolve_storage_dir,
+        )
+
+        storage_dir = resolve_storage_dir(hass)
+        if not storage_dir.is_dir():
+            return
+        for p in storage_dir.glob("homekit.*.state"):
+            parts = p.name.split(".")
+            if len(parts) != 3 or parts[0] != "homekit" or parts[2] != "state":
+                continue
+            eid = parts[1]
+            try:
+                mtime_ns = p.stat().st_mtime_ns
+            except OSError:
+                continue
+            cached = _HK_STORAGE_PAIRED_CACHE.get(eid)
+            if cached is not None and cached[0] == mtime_ns:
+                continue
+            raw = _strip_ha_storage_wrapper(read_json_file(p, dict_only=True))
+            clients = _normalize_paired_clients(raw.get("paired_clients"))
+            if not clients and isinstance(raw.get("client_properties"), Mapping):
+                clients = {str(k): "1" for k in raw["client_properties"] if str(k).strip()}
+            _HK_STORAGE_PAIRED_CACHE[eid] = (mtime_ns, sorted(clients))
+    except Exception:
+        return
 
 
 def _resolve_filter_entity_ids(hass: Any, hk: Any, options: Mapping[str, Any]) -> list[str]:
@@ -162,7 +236,7 @@ def inspect_homekit_bridges(hass: Any) -> list[dict[str, Any]]:
         data_map = data if isinstance(data, Mapping) else {}
         opts = getattr(entry, "options", None)
         opts_map = opts if isinstance(opts, Mapping) else {}
-        hk = _extract_homekit_obj(entry)
+        hk = _extract_homekit_obj(entry, hass)
 
         entry_id = str(getattr(entry, "entry_id", "") or "")
         title = str(getattr(entry, "title", "") or getattr(hk, "_entry_title", "") or "HomeKit")
@@ -179,14 +253,42 @@ def inspect_homekit_bridges(hass: Any) -> list[dict[str, Any]]:
 
         driver = getattr(hk, "driver", None) if hk is not None else None
         dstate = getattr(driver, "state", None) if driver is not None else None
-        paired = bool(getattr(dstate, "paired", False))
         raw_clients = getattr(dstate, "paired_clients", None)
+        if not raw_clients:
+            raw_clients = getattr(dstate, "client_properties", None)
         if isinstance(raw_clients, Mapping):
-            paired_clients = [str(k) for k in raw_clients]
+            paired_clients = [str(k) for k in raw_clients if str(k).strip()]
         elif isinstance(raw_clients, Iterable) and not isinstance(raw_clients, (str, bytes)):
-            paired_clients = [str(x) for x in raw_clients]
+            paired_clients = [str(x) for x in raw_clients if str(x).strip()]
         else:
             paired_clients = []
+        paired = bool(getattr(dstate, "paired", False)) or bool(paired_clients)
+        if not paired and entry_id in _HK_STORAGE_PAIRED_CACHE:
+            cached_clients = _HK_STORAGE_PAIRED_CACHE[entry_id][1]
+            if cached_clients:
+                paired_clients = list(cached_clients)
+                paired = True
+        if not paired:
+            hass_data = getattr(hass, "data", None)
+            uh_dom = hass_data.get("unihome") if isinstance(hass_data, Mapping) else None
+            if isinstance(uh_dom, Mapping):
+                for val in uh_dom.values():
+                    sc = getattr(val, "smartcore", None)
+                    hap_mgr = getattr(sc, "hap", None) if sc is not None else None
+                    if hap_mgr is None:
+                        continue
+                    try:
+                        st_hap = hap_mgr.status()
+                        backups = (getattr(hap_mgr, "_config", None) or {}).get("backups") or {}
+                        hap_paired = int((st_hap.get("metrics") or {}).get("paired_clients_count") or 0)
+                        if hap_paired > 0 and (
+                            (entry_id and entry_id in backups)
+                            or int(st_hap.get("port") or 0) == port
+                        ):
+                            paired = True
+                            break
+                    except Exception:
+                        continue
 
         entity_ids: list[str] = []
         bridge_obj = getattr(hk, "bridge", None) if hk is not None else None
@@ -636,8 +738,10 @@ def bridges_summary(
 
 async def async_bridge_overview(hass: Any, entry: Any = None) -> dict[str, Any]:
     """Return full bridge overview: HomeKit Bridges, Matter Bridge, HA Exposure, Overlaps, and Drift."""
+    from .._util import run_blocking
     from .curator import compute_bridge_drift
 
+    await run_blocking(hass, warm_homekit_storage_paired_cache, hass)
     hk_bridges = inspect_homekit_bridges(hass)
     mb_summary = await matter_bridge_manager(hass, entry).async_summary(include_pairing_svg=True)
     exposure = inspect_native_exposure(hass)

@@ -24,11 +24,6 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from unihome.core.device_classify import CAMERA_MODEL_TOKENS, NON_MIOT_DID_PREFIXES
 from unihome.core.native import NativeKernelUnavailableError, get_native_core
-
-try:
-    _NATIVE_AES_CBC_DECRYPT = getattr(get_native_core(), "aes_cbc_decrypt", None)
-except NativeKernelUnavailableError:
-    _NATIVE_AES_CBC_DECRYPT = None
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.legacy import _is_allowed_xiaomi_url
 from unihome.transports.cloud.regions import CloudEndpoints
@@ -36,6 +31,11 @@ from unihome.transports.cloud.regions import CloudEndpoints
 from .._util import get_device_by_did, iter_entity_entries, run_blocking
 from ..const import DOMAIN
 from .go2rtc import scrub_media_url
+
+try:
+    _NATIVE_AES_CBC_DECRYPT = getattr(get_native_core(), "aes_cbc_decrypt", None)
+except NativeKernelUnavailableError:
+    _NATIVE_AES_CBC_DECRYPT = None
 
 _LOG = logging.getLogger(__name__)
 

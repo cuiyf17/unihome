@@ -13,6 +13,13 @@ import struct
 from typing import Any
 
 from unihome.core.native import NativeKernelUnavailableError, get_native_core
+from unihome.net import jsonwire as _jsonwire
+from unihome.platforms._lan_common import (
+    build_discovery_targets,
+    norm_mac_compact,
+    pkcs7_pad,
+    pkcs7_unpad,
+)
 
 try:
     _tnc = get_native_core()
@@ -21,13 +28,6 @@ try:
 except NativeKernelUnavailableError:
     _NATIVE_KLAP_ENCRYPT = None
     _NATIVE_KLAP_DECRYPT = None
-from unihome.net import jsonwire as _jsonwire
-from unihome.platforms._lan_common import (
-    build_discovery_targets,
-    norm_mac_compact,
-    pkcs7_pad,
-    pkcs7_unpad,
-)
 
 DEFAULT_PORT = 9999
 KLAP_PORT = 80

@@ -152,16 +152,33 @@ class LiveCloudApi:
 
     Coroutine methods report an auth failure to the account before re-raising it."""
 
-    __slots__ = ("_account", "_wrap_cache")
+    __slots__ = ("_account", "_on_http_rtt", "_wrap_cache")
 
     def __init__(self, account: CloudAccountManager) -> None:
         object.__setattr__(self, "_account", account)
+        object.__setattr__(self, "_on_http_rtt", None)
         object.__setattr__(self, "_wrap_cache", {})
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "on_http_rtt":
+            object.__setattr__(self, "_on_http_rtt", value)
+            api = self._account.api
+            if api is not None:
+                with contextlib.suppress(AttributeError, TypeError):
+                    api.on_http_rtt = value
+            return
+        object.__setattr__(self, name, value)
+
     def __getattr__(self, name: str) -> Any:
+        if name == "on_http_rtt":
+            return object.__getattribute__(self, "_on_http_rtt")
         api = self._account.api
         if api is None:
             raise AttributeError(name)
+        rtt_cb = object.__getattribute__(self, "_on_http_rtt")
+        if rtt_cb is not None and getattr(api, "on_http_rtt", None) is not rtt_cb:
+            with contextlib.suppress(AttributeError, TypeError):
+                api.on_http_rtt = rtt_cb
         cache = object.__getattribute__(self, "_wrap_cache")
         cached = cache.get(name)
         if cached is not None and cached[0] is api:
@@ -186,6 +203,10 @@ class LiveCloudApi:
         api = self._account.api
         if api is None:
             return
+        rtt_cb = object.__getattribute__(self, "_on_http_rtt")
+        if rtt_cb is not None and getattr(api, "on_http_rtt", None) is not rtt_cb:
+            with contextlib.suppress(AttributeError, TypeError):
+                api.on_http_rtt = rtt_cb
         fn = getattr(api, "open", None)
         if callable(fn):
             await fn()

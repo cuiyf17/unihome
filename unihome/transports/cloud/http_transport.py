@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import time
@@ -95,8 +96,9 @@ class CloudHttpTransport(Transport):
         self._excluded: set[str] = set()
         self._http_rtt_samples: int = 0
         self._rtt_spike_pending: bool = False
-        if isinstance(api, CloudApi):
-            api.on_http_rtt = self._on_http_rtt
+        if isinstance(api, CloudApi) or hasattr(api, "on_http_rtt"):
+            with contextlib.suppress(AttributeError, TypeError):
+                api.on_http_rtt = self._on_http_rtt
 
     def _record_cloud_rtt(self, rtt_ms: float, *, clock: Callable[[], float]) -> None:
         sample, self._rtt_spike_pending = clamp_rtt_spike(

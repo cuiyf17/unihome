@@ -7,6 +7,28 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.22] - 2026-12-21
+
+### Added
+
+- **Rust Native Kernel Hot-Path Expansion (`rust/unihome_core`, `smarthome-core` `aa205d8`)**:
+  - **BTHome v1/v2 Native Codec & AES-128-CCM Decryptor (`unihome/ble/bthome.py`)**: Migrated BTHome `0x181C`/`0x181E`/`0xFCD2` service-data decoding (57 numeric specs, 28 binary specs, button/dimmer events, text/raw objects, IEEE-754 `f16`/`f32` finiteness checks) and RFC 3610 AES-128-CCM decryption to pure Rust (`bthome_parse_service_data`).
+  - **BLE Mesh Adaptive Health & Quantile Engine (`unihome/transports/esphome_mesh/health.py`)**: Added stack-allocated `[f64; 16]` ring-buffer quantile/packet-loss primitives (`mesh_health_compute_silence_timeout`, `mesh_health_compute_probe_timeout`) and `MeshHealthEngine` in Rust.
+  - **Single-Pass Room Light Group Aggregator (`custom_components/unihome/core/light_groups.py`)**: Migrated multi-entity room light group state aggregation (`available`, `any`/`all` `is_on`, `round_ties_even` brightness/color temperature/RGB, active color mode, effect) to single-pass Rust `aggregate_light_group_py` with per-cycle snapshot caching.
+  - **Zero-GIL Crypto, BLE Provisioning, Proximity & Tariff Primitives**: Enabled and wired Rust fast paths for `aes_cbc_encrypt`/`aes_cbc_decrypt` (Haier uHome TCP 56800 & Xiaomi SmartCamera HLS archive clip decryption), `tplink_klap_encrypt`/`tplink_klap_decrypt` (TP-Link Tapo KLAP v2), binary `sm4_ecb_encrypt_bytes`/`sm4_ecb_decrypt_bytes` (SGCC 95598), `0xFE95` BLE Mesh secure provisioning RDT/auth/HKDF (`mesh_provision.py`), BLE proximity room normalization (`proximity_room.py`), and tiered electricity tariff billing (`compute_month_bill_py`), eliminating top-level Python `cryptography` imports across protocol hot paths.
+- **UPnP / IGD Router WAN Panel Card (`custom_components/unihome/frontend/ecosystems-view.js`, `ws/ecosystems.py`, `ecosystems/payload.py`)**: Wired backend UPnP/IGD WAN telemetry into the Ecosystems view with one-click entity adoption, enable/disable toggle, router host override, external IP, and live link status.
+- **Switch-as-X In-Place Light Migration Card (`custom_components/unihome/frontend/migration-view.js`)**: Wired `unihome/migrate_switch_as_x_preview` and `unihome/migrate_switch_as_x_apply` into the Advanced -> Migration panel to convert `switch_as_x` wrappers to native `light.*` entities while preserving entity IDs and automations.
+
+### Fixed
+
+- **Aqara G2H / G2H Pro Wi-Fi Camera False-Offline Fix (`custom_components/unihome/video/g2h.py`, `video/manager.py`)**: Treated TCP `RST` (`ConnectionRefusedError`), active mDNS presence, and non-unavailable sibling HA entities on the same MAC as proof of Wi-Fi host liveness when Telnet `:23` / RAM RTSP `:554` is not yet unlocked (`G2H (待开启 Telnet)`), keeping powered-on Wi-Fi cameras online while preserving offline detection on genuine TCP timeouts.
+- **HomeKit Bridge Paired Status Detection (`custom_components/unihome/ecosystems/bridges.py`, `ws/ecosystems.py`)**: Checked `hass.data["homekit"]` alongside `entry.runtime_data`, `driver.state.paired_clients`/`client_properties`, off-loop `.storage/homekit.<entry_id>.state` cache, and active SmartCore Rust HAP takeovers so paired HomeKit bridges no longer misreport as `Unpaired`.
+- **Link Health Cloud Deduplication & Live Proxy/Cloud/BLE RTT (`custom_components/unihome/core/cloud.py`, `runtime.py`, `frontend/unihome-panel.js`, `unihome/transports/cloud/http_transport.py`, `esphome_mesh/api.py`, `esphome_mesh/pool.py`)**: Merged duplicate `cloud_mqtt` / `cloud_http` Link Health rows into a single `米家云端` (`Xiaomi Cloud`) row, forwarded `on_http_rtt` on slotted `LiveCloudApi`, exposed live Rust `io_hub.esphome_rtt_ms` on `EspHomeApiClient.rtt_ms`, and populated live RTT for `esphome_mesh` and `ble` rows.
+- **Dual-Plane SmartCore Matter 1.3 Operational mDNS (`custom_components/unihome/bridges/smartcore_matter.py`)**: Separated `_matterc._udp.local.` commissionable discovery from persistent `<CompressedFabricID>-<NodeID>._matter._tcp.local.` operational mDNS records (with `0x`-prefixed hex `node_id` parsing and a 0.5s commissioning watcher), preventing Apple Home / Google Home / Alexa fabrics from losing reachability after commissioning closes.
+- **BLE Mesh Unverified Probe Rotation, Backoff & Offline Convergence (`unihome/transports/esphome_mesh/health.py`)**: Rotated unverified `(siid, piid)` probe candidates on timeout, applied exponential retry backoff (`retry_backoff_base_s * 2**(attempt-1)`), and transitioned unresponsive unverified devices to `OFFLINE` after `unverified_offline_timeout_s` total radio silence.
+- **Config Flow Cleanup Task Strong Reference (`custom_components/unihome/config_flow.py`)**: Retained background cleanup tasks in `_CLEANUP_TASKS` with `add_done_callback(_CLEANUP_TASKS.discard)` to prevent premature GC cancellation.
+- **UniHome Frontend Panel UX & Localization Fixes (`custom_components/unihome/frontend/unihome-panel.js`, `ecosystems-view.js`, `smartcore-view.js`)**: Fixed appliance card subtitle short-circuiting (`洗碗机` / `净水器`), suppressed misleading `· 本地` badges and local/cloud header pill counts on offline devices, clamped sub-`0.05 W` negative standby ADC jitter (`-0.04 W` -> `0 W`), displayed `number`/`select` state values in room header pills, added intra-panel `history.pushState`/`popstate` browser Back/Forward navigation, fixed `zh-Hant` detection order, and added CSA Test VID `0xFFF1` pairing notes.
+
 ## [0.6.21] - 2026-12-21
 
 ### Fixed

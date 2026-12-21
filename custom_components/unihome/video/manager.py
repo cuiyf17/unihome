@@ -39,6 +39,7 @@ from .g2h import (
     async_fetch_aqara_pro_rtsp_urls,
     async_get_g2h_ir_led,
     async_probe_host_ports,
+    async_probe_host_ports_with_liveness,
     async_probe_rtsp,
     async_restore_g2h_ram_binary,
     async_scan_lan_video_candidates,
@@ -76,6 +77,7 @@ _AQARA_PRO_URL_TTL_S = 600.0
 _AQARA_PRO_URL_MAX_ENTRIES = 64
 _PANEL_PORT_CACHE_TTL_S = 10.0
 _HOST_PROBE_CONCURRENCY = 16
+_ORIG_ASYNC_PROBE_HOST_PORTS = async_probe_host_ports
 _G2H_BACKOFF_STEPS = (15.0, 60.0, 300.0)
 
 
@@ -294,6 +296,7 @@ class VideoManager:
         self._rtsp_codecs_cache: OrderedDict[str, tuple[float, tuple[str, ...], int]] = OrderedDict()
         self._stream_codecs_by_cam: dict[str, tuple[str, ...]] = {}
         self._host_open_ports: dict[str, set[int]] = {}
+        self._host_alive: dict[str, bool] = {}
         self._port_recheck_ts: dict[str, float] = {}
         self._port_recheck_next_ts: dict[str, float] = {}
         self._port_recheck_failures: dict[str, int] = {}
@@ -452,6 +455,7 @@ class VideoManager:
         self._rtsp_codecs_cache.clear()
         self._stream_codecs_by_cam.clear()
         self._host_open_ports.clear()
+        self._host_alive.clear()
         self._port_recheck_ts.clear()
         self._port_recheck_next_ts.clear()
         self._port_recheck_failures.clear()
@@ -512,6 +516,7 @@ class VideoManager:
         replace_ports: tuple[int, ...] = (),
         push: bool = True,
         invalidate_still: bool = True,
+        host_alive: bool | None = None,
     ) -> bool:
         if self._is_stopped():
             return False
@@ -519,14 +524,17 @@ class VideoManager:
         if not norm_h:
             return False
         prev = self._host_open_ports.get(norm_h)
+        prev_alive = self._host_alive.get(norm_h)
         cur = ((set(prev) - set(replace_ports)) if prev is not None else set()) | set(open_ports)
+        eff_alive = True if cur else (bool(host_alive) if host_alive is not None else bool(prev_alive))
         self._host_open_ports[norm_h] = cur
+        self._host_alive[norm_h] = eff_alive
         for cand in self._mdns_cache:
             if _norm_host(str(cand.get("host") or "")) == norm_h:
                 cand["telnet_open"] = 23 in cur
                 cport = int(cand.get("port") or _default_port(str(cand.get("kind") or "rtsp")))
                 cand["rtsp_open"] = cport in cur
-        changed = prev != cur
+        changed = (prev != cur) or (prev_alive != eff_alive)
         if cur:
             self._port_recheck_failures.pop(norm_h, None)
             self._port_recheck_next_ts.pop(norm_h, None)
@@ -569,11 +577,17 @@ class VideoManager:
             async with self._host_probe_sem:
                 if self._is_stopped(stop_epoch):
                     return set()
-                found = await async_probe_host_ports(host, ptuple, timeout=timeout)
+                if async_probe_host_ports is _ORIG_ASYNC_PROBE_HOST_PORTS:
+                    found, alive = await async_probe_host_ports_with_liveness(host, ptuple, timeout=timeout)
+                else:
+                    found = await async_probe_host_ports(host, ptuple, timeout=timeout)
+                    alive = bool(found)
             open_set = set(found) if isinstance(found, set) else set()
             if epoch == self._config_epoch and not self._is_stopped(stop_epoch):
                 self._host_probe_ts[key] = time.monotonic()
-                self._record_host_ports(norm_h, open_set, replace_ports=ptuple, push=push)
+                self._record_host_ports(
+                    norm_h, open_set, replace_ports=ptuple, push=push, host_alive=bool(alive or open_set)
+                )
             return open_set
 
         task = asyncio.create_task(_run_probe())
@@ -744,6 +758,7 @@ class VideoManager:
                     open_p,
                     replace_ports=tuple(sorted({23, 554, 8554, cport})),
                     push=False,
+                    host_alive=True,
                 ):
                     if norm_h:
                         changed_hosts.add(norm_h)
@@ -1043,12 +1058,40 @@ class VideoManager:
             else:
                 telnet_open = mdns_hit.get("telnet_open")
                 rtsp_open = True if g2h_ready else mdns_hit.get("rtsp_open")
+            peer_ha_online = False
+            row_mac = _norm_mac_colon(str(row.get("mac") or ""))
+            if row_mac and dreg is not None and ereg is not None and states is not None:
+                with contextlib.suppress(Exception):
+                    for d_entry in iter_device_entries(dreg):
+                        if getattr(d_entry, "id", None) == getattr(ha_dev, "id", None):
+                            continue
+                        conns = getattr(d_entry, "connections", None) or ()
+                        if any(_norm_mac_colon(str(cv or "")) == row_mac for _ck, cv in conns):
+                            peer_ents = [
+                                e
+                                for e in iter_entity_entries(ereg)
+                                if getattr(e, "device_id", None) == d_entry.id
+                            ]
+                            if any(
+                                str(getattr(states.get(pe.entity_id), "state", "") or "").lower()
+                                not in ("", "unavailable", "unknown")
+                                for pe in peer_ents
+                                if getattr(pe, "disabled_by", None) is None and getattr(pe, "entity_id", None)
+                            ):
+                                peer_ha_online = True
+                                break
             if live_ports is None:
                 is_online = True
             elif kind == "rtsp":
                 is_online = bool(rtsp_open)
             else:
-                is_online = bool(rtsp_open or telnet_open)
+                is_online = bool(
+                    rtsp_open
+                    or telnet_open
+                    or self._host_alive.get(norm_h, False)
+                    or bool(mdns_hit)
+                    or peer_ha_online
+                )
             if kind == "g2h_ram":
                 is_ready = bool(rtsp_open or telnet_open or (rtsp_open is None and telnet_open is None))
                 path_lbl = "G2H 内存直通" if is_ready else "G2H (待开启 Telnet)"
@@ -1191,6 +1234,7 @@ class VideoManager:
         for host_map in (
             self._g2h_rtsp_ready_until,
             self._host_open_ports,
+            self._host_alive,
             self._port_recheck_ts,
             self._port_recheck_next_ts,
             self._port_recheck_failures,

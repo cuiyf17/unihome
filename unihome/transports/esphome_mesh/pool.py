@@ -1685,10 +1685,10 @@ class EspHomeProxyPool:
     def best_proxy_rtt_ms(self) -> float | None:
         """Return lowest finite proxy TCP RTT (ms) across connected proxies, if available."""
         best: float | None = None
-        for cl in self._clients.values():
+        for key, cl in self._clients.items():
             if not getattr(cl, "connected", False):
                 continue
-            rtt = _finite_float(getattr(cl, "rtt_ms", None))
+            rtt = self._effective_rtt(key, cl)
             if rtt is not None and (best is None or rtt < best):
                 best = rtt
         return best
