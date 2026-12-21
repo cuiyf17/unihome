@@ -12,9 +12,15 @@ import socket
 import struct
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
 
-from unihome.core.native import get_native_core
+try:
+    _tnc = get_native_core()
+    _NATIVE_KLAP_ENCRYPT = getattr(_tnc, "tplink_klap_encrypt", None)
+    _NATIVE_KLAP_DECRYPT = getattr(_tnc, "tplink_klap_decrypt", None)
+except NativeKernelUnavailableError:
+    _NATIVE_KLAP_ENCRYPT = None
+    _NATIVE_KLAP_DECRYPT = None
 from unihome.net import jsonwire as _jsonwire
 from unihome.platforms._lan_common import (
     build_discovery_targets,
@@ -161,8 +167,8 @@ class KlapSession:
         self.iv_prefix = iv_hash[:12]
         self.seq = int.from_bytes(iv_hash[-4:], "big", signed=True)
         self.sig_key = hashlib.sha256(b"ldk" + material).digest()[:28]
-        self._aes_alg = algorithms.AES(self.key)
-        self._sig_hasher = hashlib.sha256(self.sig_key)
+        self._aes_alg = None
+        self._sig_hasher = None
 
     def handshake1_payload(self) -> bytes:
         """Return the 16-byte ``local_seed`` body for ``POST /app/handshake1``."""
@@ -194,10 +200,13 @@ class KlapSession:
     def _require_ready(self) -> None:
         if len(self.key) != 16 or len(self.iv_prefix) != 12 or len(self.sig_key) != 28:
             raise TpLinkProtocolError("KLAP session keys are not initialized")
-        if self._aes_alg is None:
-            self._aes_alg = algorithms.AES(self.key)
-        if self._sig_hasher is None:
-            self._sig_hasher = hashlib.sha256(self.sig_key)
+        if _NATIVE_KLAP_ENCRYPT is None or _NATIVE_KLAP_DECRYPT is None:
+            if self._aes_alg is None:
+                from cryptography.hazmat.primitives.ciphers import algorithms
+
+                self._aes_alg = algorithms.AES(self.key)
+            if self._sig_hasher is None:
+                self._sig_hasher = hashlib.sha256(self.sig_key)
 
     def encrypt(self, plaintext: bytes) -> tuple[bytes, int]:
         """Encrypt *plaintext* with AES-128-CBC and prepend 32-byte SHA-256 signature.
@@ -206,9 +215,12 @@ class KlapSession:
         """
         self._require_ready()
         self.seq = _wrap_i32(self.seq + 1)
+        if _NATIVE_KLAP_ENCRYPT is not None:
+            return _NATIVE_KLAP_ENCRYPT(self.key, self.iv_prefix, self.sig_key, self.seq, plaintext), self.seq
+        from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
         seq_bytes = _I32_BE.pack(self.seq)
         iv = self.iv_prefix + seq_bytes
-
         padded = pkcs7_pad(bytes(plaintext) if not isinstance(plaintext, bytes) else plaintext)
         encryptor = Cipher(self._aes_alg, modes.CBC(iv)).encryptor()
         ciphertext = encryptor.update(padded) + encryptor.finalize()
@@ -222,7 +234,17 @@ class KlapSession:
         self._require_ready()
         if len(payload) < 48 or (len(payload) - 32) % 16 != 0:
             raise TpLinkProtocolError(f"invalid KLAP encrypted payload length: {len(payload)}")
-        use_seq = self.seq if seq is None else int(seq)
+        use_seq = _wrap_i32(self.seq if seq is None else int(seq))
+        if _NATIVE_KLAP_DECRYPT is not None:
+            try:
+                return _NATIVE_KLAP_DECRYPT(self.key, self.iv_prefix, self.sig_key, use_seq, payload)
+            except ValueError as exc:
+                msg = str(exc)
+                if "signature mismatch" in msg:
+                    raise TpLinkAuthError(msg) from exc
+                raise TpLinkProtocolError(msg) from exc
+        from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
         seq_bytes = _I32_BE.pack(use_seq)
         mv = memoryview(payload)
         signature = mv[:32]

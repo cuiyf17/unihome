@@ -2634,4 +2634,98 @@ try {
   }
 }
 
+
+// Audit regressions: dishwasher subtitle, offline badge/count suppression, plug -0.04W clamp, timer pill, router_wan & switch_as_x cards
+{
+  const savedLang = el._s.langPref;
+  const savedStates = el._hass.states;
+  const savedDevs = el._s.devices;
+  try {
+    el._s.langPref = "zh";
+    const dishDev = {
+      did: "dw_1",
+      name: "厨房洗碗机",
+      model: "viomi.dishwasher.v11",
+      category: "appliance",
+      online: true,
+      path: "miio_lan",
+      kind: "miio_lan",
+      entities: [{ key: "switch_2_1", platform: "switch", name: "电源", primary: true, entity_id: "switch.dw1" }],
+    };
+    const offHub = {
+      did: "hub_off",
+      name: "餐厅 Google Nest Hub",
+      model: "google.cast.hub",
+      online: false,
+      path: "ha_cast",
+      kind: "miio_lan",
+      entities: [{ key: "mp_1", platform: "media_player", name: "Hub", primary: true, entity_id: "media_player.hub_off" }],
+    };
+    const plugDev = {
+      did: "plug_1",
+      name: "厨余垃圾清理器开关",
+      model: "cuco.plug.v3",
+      online: true,
+      path: "miio_lan",
+      kind: "miio_lan",
+      entities: [
+        { key: "switch_2_1", platform: "switch", device_class: "outlet", name: "开关", primary: true, entity_id: "switch.disp" },
+        { key: "sensor_11_2", platform: "sensor", device_class: "power", name: "功率", entity_id: "sensor.disp_w" },
+      ],
+    };
+    el._hass.states = {
+      ...savedStates,
+      "switch.dw1": { state: "off", attributes: {} },
+      "switch.disp": { state: "off", attributes: {} },
+      "sensor.disp_w": { state: "-0.04", attributes: { unit_of_measurement: "W" } },
+    };
+    const dwHtml = el._devCard(dishDev);
+    assert.match(dwHtml, /洗碗机/);
+    assert.doesNotMatch(dwHtml, />其他</);
+
+    const offHtml = el._devCard(offHub);
+    assert.match(offHtml, /离线/);
+    assert.doesNotMatch(offHtml, /badge local/);
+
+    const plugHtml = el._devCard(plugDev);
+    assert.match(plugHtml, />0 <small class="muted">W<\/small>/);
+    assert.doesNotMatch(plugHtml, /-0\.04/);
+
+    // Offline device excluded from local count in _dt()
+    el._s.devices = [dishDev, offHub, plugDev];
+    el._3 = (el._3 || 0) + 1;
+    const dtRes = el._dt();
+    assert.equal(el._mc[9], 2);  // nl = 2 online local devices (offHub excluded)
+    assert.equal(el._mc[11], 1); // no = 1 offline device
+
+    // Router WAN card in ecosystems-view & Switch-as-X card in migration-view
+    const ecoMod = await import(pathToFileURL(`${dir}/ecosystems-view.js`).href);
+    const ecoHtml = ecoMod.renderEcosystems({
+      data: { counts: {}, protocols: {}, router_wan: { enabled: true, running: true, host: "router.local", data: { connected: true, external_ip: "203.0.113.8" } } },
+      busy: new Set(),
+      icon: (n) => `<i data-i="${n}"></i>`,
+      lang: "zh-Hant",
+      draft: {},
+    });
+    assert.match(ecoHtml, /UPnP \/ IGD WAN/);
+    assert.match(ecoHtml, /203\.0\.113\.8/);
+
+    const migMod = await import(pathToFileURL(`${dir}/migration-view.js`).href);
+    const migHtml = migMod.render({
+      data: { sax_scan: { items: [{ sax_entry_id: "e1", source_entity_id: "switch.k1", sax_light_entity_id: "light.k1", migratable: true }], duplicates: [] } },
+      busy: new Set(),
+      icon: (n) => `<i data-i="${n}"></i>`,
+      lang: "zh",
+      draft: {},
+    });
+    assert.match(migHtml, /Switch-as-X/);
+    assert.match(migHtml, /light\.k1/);
+  } finally {
+    el._s.langPref = savedLang;
+    el._hass.states = savedStates;
+    el._s.devices = savedDevs;
+    el._3 = (el._3 || 0) + 1;
+  }
+}
+
 console.log("panel smoke ok");

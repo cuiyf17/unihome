@@ -52,10 +52,16 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
-if [ -x "$ROOT/.venv/bin/python" ]; then
+if [ -n "${PYO3_PYTHON:-}" ] && [ -x "${PYO3_PYTHON}" ]; then
+  PY="${PYO3_PYTHON}"
+elif [ -x "$ROOT/.venv/bin/python" ]; then
   PY="$ROOT/.venv/bin/python"
-else
+elif command -v python3 >/dev/null 2>&1; then
   PY="$(command -v python3)"
+elif [ -x "/opt/homebrew/bin/python3.14" ]; then
+  PY="/opt/homebrew/bin/python3.14"
+else
+  PY="$(command -v python3.14)"
 fi
 
 export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"

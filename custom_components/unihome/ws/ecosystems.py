@@ -2553,13 +2553,67 @@ async def ws_router_wan_status(hass: HomeAssistant, connection: Any, msg: dict, 
     })
 
 
-@make_ws_cmd("unihome/router_wan_adopt", {}, pass_rt=True)
+@make_ws_cmd(
+    "unihome/router_wan_adopt",
+    {
+        vol.Optional("enabled"): bool,
+        vol.Optional("host"): str,
+        vol.Optional("adopt", default=True): bool,
+    },
+    pass_rt=True,
+)
 async def ws_router_wan_adopt(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
-    """Adopt existing HA ``upnp`` WAN status / external IP entities into UniHome."""
-    from ..ecosystems.router_wan import async_adopt_upnp_router_entities
+    """Adopt existing HA ``upnp`` WAN entities and optionally toggle/configure ``router_wan``."""
+    from ..ecosystems.router_wan import async_adopt_upnp_router_entities, resolve_router_wan_host
 
     async def _work() -> dict[str, Any]:
-        adopted = await async_adopt_upnp_router_entities(hass, rt.entry)
-        return {"adopted": adopted, "count": len(adopted)}
+        opts = dict(getattr(rt.entry, "options", None) or {})
+        cur_rw = dict(opts["router_wan"]) if isinstance(opts.get("router_wan"), Mapping) else {}
+        changed = False
+        if "enabled" in msg:
+            cur_rw["enabled"] = bool(msg["enabled"])
+            changed = True
+        if "host" in msg:
+            h = str(msg.get("host") or "").strip()
+            if h:
+                cur_rw["host"] = h
+            else:
+                cur_rw.pop("host", None)
+            changed = True
+        if changed:
+            update_entry_options(hass, rt.entry, router_wan=cur_rw)
+            if cur_rw.get("enabled"):
+                ensure = getattr(rt, "async_ensure_router_wan", None)
+                if callable(ensure):
+                    await ensure()
+            else:
+                coord = getattr(rt, "attached_router_wan", None)
+                if coord is not None:
+                    shut = getattr(coord, "async_shutdown", None)
+                    if callable(shut):
+                        await shut()
+                    rt._router_wan = None
+
+        adopted: list[str] = []
+        if bool(msg.get("adopt", True)):
+            adopted = await async_adopt_upnp_router_entities(hass, rt.entry)
+            if adopted and not cur_rw.get("enabled") and "enabled" not in msg:
+                cur_rw["enabled"] = True
+                update_entry_options(hass, rt.entry, router_wan=cur_rw)
+                ensure = getattr(rt, "async_ensure_router_wan", None)
+                if callable(ensure):
+                    await ensure()
+
+        coord = getattr(rt, "attached_router_wan", None)
+        data = getattr(coord, "data", None) if coord is not None else None
+        return {
+            "adopted": adopted,
+            "count": len(adopted),
+            "enabled": bool(cur_rw.get("enabled", False)),
+            "host": resolve_router_wan_host(rt.entry),
+            "running": coord is not None,
+            "last_update_success": bool(getattr(coord, "last_update_success", False)) if coord is not None else False,
+            "data": dict(data) if isinstance(data, Mapping) else None,
+        }
 
     await _answer(connection, msg, _work)

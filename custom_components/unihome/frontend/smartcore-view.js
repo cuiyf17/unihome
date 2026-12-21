@@ -309,15 +309,21 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
       ? `<div class="sc-qr mt8">${matterQrImg}<div><b>${isZh ? "Matter 1.3 配网码 (Google Home / Apple Home 通用)" : "Matter 1.3 Commissioning"}</b>
         <p class="sc-qr-code"><code>${esc(pairing.manual_code || "")}</code></p>
         <div class="sc-hint">${esc(pairing.qr_code || "")}</div>
+        <div class="sc-hint mt8">${isZh ? "提示：自建桥接默认采用 CSA 测试厂商 VID 0xFFF1（开发签名 PAA），Apple 家庭或 Google Home 首次扫码前需在对应生态开启 Matter 开发者测试模式。" : "Note: Uses CSA Test VID 0xFFF1 (dev PAA); enable Matter developer/test mode in Apple Home or Google Home before first commissioning."}</div>
         <div class="acts mt8"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_ecm" ${scBusy ? "disabled" : ""}>${isZh ? "开启多生态增配窗口 (ECM)" : "Open Multi-Admin Window"}</button></div></div></div>`
       : "";
 
     const fabricsHtml = fabrics.length
       ? `<div class="mt8"><b>${isZh ? "已绑定生态 Fabrics" : "Bound Fabrics"} (${fabrics.length})</b>${fabrics
-          .map(
-            (f) => `<div class="row"><div class="name"><b>${esc(f.label || `Fabric #${f.fabric_index}`)}</b><small>${isZh ? "索引" : "Index"} ${esc(f.fabric_index)} · VID ${esc(f.vendor_id)}</small></div>
-            <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_rm_fabric_confirm" data-fidx="${esc(f.fabric_index)}" ${scBusy ? "disabled" : ""}>${isZh ? "移除 Fabric" : "Remove"}</button></div>`,
-          )
+          .map((f) => {
+            const rawCf = String(f.compressed_fabric_id_hex || f.compressed_fabric_id || "").replace(/^0x/i, "");
+            const rawNd = String(f.node_id_hex || f.node_id || "").replace(/^0x/i, "");
+            const cfHex = rawCf ? rawCf.toUpperCase().padStart(16, "0") : "";
+            const ndHex = rawNd ? rawNd.toUpperCase().padStart(16, "0") : "";
+            const opMdns = (cfHex && ndHex) ? ` · ${cfHex}-${ndHex}._matter._tcp` : " · _matter._tcp";
+            return `<div class="row"><div class="name"><b>${esc(f.label || `Fabric #${f.fabric_index}`)}</b><small>${isZh ? "索引" : "Index"} ${esc(f.fabric_index)} · VID ${esc(f.vendor_id)}${esc(opMdns)}</small></div>
+            <button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_matter_rm_fabric_confirm" data-fidx="${esc(f.fabric_index)}" ${scBusy ? "disabled" : ""}>${isZh ? "移除 Fabric" : "Remove"}</button></div>`;
+          })
           .join("")}</div>`
       : "";
 

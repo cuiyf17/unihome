@@ -26,9 +26,16 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Context, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
+
 from .._util import get_device_by_did, iter_device_entries, iter_entity_entries, iter_pairs
 from ..const import DOMAIN
 from .light_group_state import GroupMemberStore
+
+try:
+    _NATIVE_AGG_LIGHT_GROUP = getattr(get_native_core(), "aggregate_light_group_py", None)
+except NativeKernelUnavailableError:
+    _NATIVE_AGG_LIGHT_GROUP = None
 from .primary_label import apply_primary_label, feature_enabled
 
 _LOG = logging.getLogger(__name__)
@@ -384,6 +391,7 @@ class UniHomeLightGroupEntity(LightEntity):
         self._disabled = False
         self._unsub_track: Callable[[], None] | None = None
         self._cached_mstates: list[tuple[str, Any]] | None = None
+        self._cached_agg: tuple[Any, ...] | None = None
         self._cached_raw_states: list[Any] | None = None
         self._observed_in_write: bool = False
         self._coalesce_handle: Any = None
@@ -572,6 +580,7 @@ class UniHomeLightGroupEntity(LightEntity):
             finally:
                 self._cached_raw_states = None
                 self._cached_mstates = None
+                self._cached_agg = None
                 self._observed_in_write = False
             return
         self.async_write_ha_state()
@@ -605,6 +614,7 @@ class UniHomeLightGroupEntity(LightEntity):
         finally:
             self._cached_raw_states = None
             self._cached_mstates = None
+            self._cached_agg = None
             self._observed_in_write = False
 
     @callback
@@ -1269,10 +1279,58 @@ class UniHomeLightGroupEntity(LightEntity):
                 out.append((eid, st))
         return out
 
+    def _compute_rust_agg(self) -> tuple[Any, ...] | None:
+        if _NATIVE_AGG_LIGHT_GROUP is None or not self._entity_ids:
+            return None
+        if self._cached_agg is not None:
+            return self._cached_agg
+        if self._cached_raw_states is not None:
+            raw_states = self._cached_raw_states
+        else:
+            hass = getattr(self, "hass", None)
+            states = getattr(hass, "states", None) if hass is not None else None
+            if states is None:
+                return None
+            raw_states = [states.get(eid) for eid in self._entity_ids]
+        snaps: list[tuple[bool, str, int | None, int | None, tuple[int, int, int] | None, str, str]] = []
+        any_present = False
+        for eid, st in zip(self._entity_ids, raw_states, strict=False):
+            is_light = eid.startswith("light.")
+            if st is None:
+                snaps.append((is_light, STATE_UNAVAILABLE, None, None, None, "", ""))
+                continue
+            any_present = True
+            st_val = str(getattr(st, "state", "") or "")
+            attrs = getattr(st, "attributes", None) or {}
+            if is_light and st_val.lower() == "on":
+                br = _safe_int_attr(attrs, "brightness")
+                ct = _safe_int_attr(attrs, "color_temp_kelvin")
+                rgb = _safe_rgb_attr(attrs)
+                cm = str(attrs.get("color_mode") or "")
+                fx_raw = attrs.get("effect")
+                fx = fx_raw.strip() if isinstance(fx_raw, str) else ""
+            else:
+                br = None
+                ct = None
+                rgb = None
+                cm = ""
+                fx = ""
+            snaps.append((is_light, st_val, br, ct, rgb, cm, fx))
+        if not any_present:
+            agg: tuple[Any, ...] = (False, None, None, None, None, False, None)
+        else:
+            agg = _NATIVE_AGG_LIGHT_GROUP(snaps, bool(self._all_mode))
+        if self._cached_raw_states is not None:
+            self._cached_agg = agg
+        return agg
+
     @property
     def available(self) -> bool:
         if self._disabled:
             return False
+        agg = self._compute_rust_agg()
+        if agg is not None:
+            return bool(agg[0])
         m_states = self._member_states()
         return any(str(getattr(st, "state", "")) != STATE_UNAVAILABLE for _, st in m_states)
 
@@ -1280,6 +1338,9 @@ class UniHomeLightGroupEntity(LightEntity):
     def is_on(self) -> bool | None:
         if not self._entity_ids:
             return None
+        agg = self._compute_rust_agg()
+        if agg is not None:
+            return agg[1]
         if self._cached_raw_states is not None:
             raw_states = self._cached_raw_states
         else:
@@ -1372,16 +1433,25 @@ class UniHomeLightGroupEntity(LightEntity):
 
     @property
     def brightness(self) -> int | None:
+        agg = self._compute_rust_agg()
+        if agg is not None:
+            return agg[2]
         vals = self._member_int_attrs("brightness", on_only=True)
         return round(sum(vals) / len(vals)) if vals else None
 
     @property
     def color_temp_kelvin(self) -> int | None:
+        agg = self._compute_rust_agg()
+        if agg is not None:
+            return agg[3]
         vals = self._member_int_attrs("color_temp_kelvin", on_only=True)
         return round(sum(vals) / len(vals)) if vals else None
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
+        agg = self._compute_rust_agg()
+        if agg is not None:
+            return agg[4]
         vals: list[tuple[int, int, int]] = []
         for eid, st in self._member_states():
             if eid.startswith("light.") and str(getattr(st, "state", "")).lower() == "on":
@@ -1401,11 +1471,16 @@ class UniHomeLightGroupEntity(LightEntity):
     def color_mode(self) -> ColorMode:
         supported = self.supported_color_modes
         if ColorMode.RGB in supported:
-            for eid, st in self._member_states():
-                if eid.startswith("light.") and str(getattr(st, "state", "")).lower() == "on":
-                    cm = str((getattr(st, "attributes", None) or {}).get("color_mode") or "").lower()
-                    if cm in _COLOR_CAPABLE_MODES:
-                        return ColorMode.RGB
+            agg = self._compute_rust_agg()
+            if agg is not None:
+                if agg[5]:
+                    return ColorMode.RGB
+            else:
+                for eid, st in self._member_states():
+                    if eid.startswith("light.") and str(getattr(st, "state", "")).lower() == "on":
+                        cm = str((getattr(st, "attributes", None) or {}).get("color_mode") or "").lower()
+                        if cm in _COLOR_CAPABLE_MODES:
+                            return ColorMode.RGB
         if ColorMode.COLOR_TEMP in supported:
             return ColorMode.COLOR_TEMP
         return next(iter(supported))
@@ -1417,6 +1492,9 @@ class UniHomeLightGroupEntity(LightEntity):
 
     @property
     def effect(self) -> str | None:
+        agg = self._compute_rust_agg()
+        if agg is not None:
+            return agg[6]
         for eid, st in self._member_states():
             if eid.startswith("light.") and str(getattr(st, "state", "")).lower() == "on":
                 fx = (getattr(st, "attributes", None) or {}).get("effect")

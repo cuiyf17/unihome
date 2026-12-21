@@ -1873,6 +1873,518 @@ impl PyMeshRuntimeCore {
     }
 }
 
+
+#[pyfunction]
+#[pyo3(signature = (uuid16, payload, mac = "", bindkey = None))]
+pub fn bthome_parse_service_data<'py>(
+    py: Python<'py>,
+    uuid16: u16,
+    payload: BytesLike,
+    mac: &str,
+    bindkey: Option<BytesLike>,
+) -> PyResult<(
+    u8,
+    String,
+    bool,
+    bool,
+    Option<i64>,
+    Option<u32>,
+    Bound<'py, PyList>,
+)> {
+    let bk_ref = bindkey.as_ref().map(|b| b.as_slice());
+    let frame = mesh_core::bthome::parse_bthome_service_data(uuid16, &payload, mac, bk_ref)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let meas_list = PyList::empty_bound(py);
+    for m in frame.measurements {
+        let py_val: PyObject = match m.value {
+            mesh_core::bthome::BthomeVal::Bool(b) => b.into_py(py),
+            mesh_core::bthome::BthomeVal::Int(i) => i.into_py(py),
+            mesh_core::bthome::BthomeVal::Float(f) => f.into_py(py),
+            mesh_core::bthome::BthomeVal::Str(s) => s.into_py(py),
+        };
+        let tup = PyTuple::new_bound(
+            py,
+            [
+                m.obj_id.into_py(py),
+                m.name.into_py(py),
+                m.kind.into_py(py),
+                py_val,
+                m.unit.into_py(py),
+                m.event_steps.into_py(py),
+            ],
+        );
+        meas_list.append(tup)?;
+    }
+    Ok((
+        frame.version,
+        frame.mac,
+        frame.encrypted,
+        frame.trigger_based,
+        frame.packet_id,
+        frame.counter,
+        meas_list,
+    ))
+}
+
+#[pyfunction]
+pub fn bthome_resolve_mac_be<'py>(
+    py: Python<'py>,
+    mac: &str,
+) -> (String, Bound<'py, PyBytes>) {
+    let (clean, be_opt) = mesh_core::bthome::resolve_bthome_mac_be(mac);
+    match be_opt {
+        Some(be) => (clean, PyBytes::new_bound(py, &be)),
+        None => (clean, PyBytes::new_bound(py, &[])),
+    }
+}
+
+#[pyfunction]
+pub fn mesh_health_percentile(samples: Vec<f64>, pct: f64) -> Option<f64> {
+    mesh_core::health::percentile_slice(&samples, pct)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    has_periodic_traffic,
+    ema_interval,
+    passive_intervals,
+    is_unknown_power,
+    packet_loss_rate,
+    jitter_s,
+    min_silence_timeout_s,
+    max_silence_timeout_s,
+    fallback_silence_timeout_s,
+    unknown_silence_timeout_s,
+    silence_multiplier,
+    direct_jitter_max_s,
+    fallback_jitter_max_s
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_health_silence_timeout(
+    has_periodic_traffic: bool,
+    ema_interval: Option<f64>,
+    passive_intervals: Vec<f64>,
+    is_unknown_power: bool,
+    packet_loss_rate: f64,
+    jitter_s: f64,
+    min_silence_timeout_s: f64,
+    max_silence_timeout_s: f64,
+    fallback_silence_timeout_s: f64,
+    unknown_silence_timeout_s: f64,
+    silence_multiplier: f64,
+    direct_jitter_max_s: f64,
+    fallback_jitter_max_s: f64,
+) -> f64 {
+    let p75 = mesh_core::health::percentile_slice(&passive_intervals, 0.75);
+    mesh_core::health::compute_silence_timeout(
+        has_periodic_traffic,
+        ema_interval,
+        p75,
+        is_unknown_power,
+        packet_loss_rate,
+        jitter_s,
+        min_silence_timeout_s,
+        max_silence_timeout_s,
+        fallback_silence_timeout_s,
+        unknown_silence_timeout_s,
+        silence_multiplier,
+        direct_jitter_max_s,
+        fallback_jitter_max_s,
+    )
+}
+
+#[pyfunction]
+pub fn mesh_health_probe_timeout(
+    rtt_samples_ms: Vec<f64>,
+    packet_loss_rate: f64,
+    probe_timeout_s: f64,
+    min_probe_timeout_s: f64,
+    max_probe_timeout_s: f64,
+) -> f64 {
+    let p90 = mesh_core::health::percentile_slice(&rtt_samples_ms, 0.90);
+    mesh_core::health::compute_probe_timeout(
+        p90,
+        packet_loss_rate,
+        probe_timeout_s,
+        min_probe_timeout_s,
+        max_probe_timeout_s,
+    )
+}
+
+#[pyclass(name = "MeshHealthEngine")]
+pub struct PyMeshHealthEngine {
+    inner: Mutex<mesh_core::health::MeshHealthEngine>,
+}
+
+#[pymethods]
+impl PyMeshHealthEngine {
+    #[new]
+    #[pyo3(signature = (
+        min_silence_timeout_s = 15.0,
+        max_silence_timeout_s = 180.0,
+        fallback_silence_timeout_s = 60.0,
+        unknown_silence_timeout_s = 180.0,
+        ema_alpha = 0.25,
+        ema_min_interval_s = 5.0,
+        ema_max_interval_s = 90.0,
+        silence_multiplier = 3.0,
+        direct_jitter_max_s = 5.0,
+        fallback_jitter_max_s = 15.0,
+        probe_timeout_s = 2.5,
+        min_probe_timeout_s = 1.2,
+        max_probe_timeout_s = 4.5,
+        probe_max_retries = 2,
+        retry_backoff_base_s = 0.6,
+        offline_backoff_s = 180.0,
+        unverified_offline_timeout_s = 900.0,
+        battery_timeout_s = 86400.0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        min_silence_timeout_s: f64,
+        max_silence_timeout_s: f64,
+        fallback_silence_timeout_s: f64,
+        unknown_silence_timeout_s: f64,
+        ema_alpha: f64,
+        ema_min_interval_s: f64,
+        ema_max_interval_s: f64,
+        silence_multiplier: f64,
+        direct_jitter_max_s: f64,
+        fallback_jitter_max_s: f64,
+        probe_timeout_s: f64,
+        min_probe_timeout_s: f64,
+        max_probe_timeout_s: f64,
+        probe_max_retries: u32,
+        retry_backoff_base_s: f64,
+        offline_backoff_s: f64,
+        unverified_offline_timeout_s: f64,
+        battery_timeout_s: f64,
+    ) -> Self {
+        let cfg = mesh_core::health::HealthEngineConfig {
+            min_silence_timeout_s,
+            max_silence_timeout_s,
+            fallback_silence_timeout_s,
+            unknown_silence_timeout_s,
+            ema_alpha,
+            ema_min_interval_s,
+            ema_max_interval_s,
+            silence_multiplier,
+            direct_jitter_max_s,
+            fallback_jitter_max_s,
+            probe_timeout_s,
+            min_probe_timeout_s,
+            max_probe_timeout_s,
+            probe_max_retries,
+            retry_backoff_base_s,
+            offline_backoff_s,
+            unverified_offline_timeout_s,
+            battery_timeout_s,
+        };
+        Self {
+            inner: Mutex::new(mesh_core::health::MeshHealthEngine::new(cfg)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
+    #[pyo3(signature = (did, power_source, now, grace_until = 0.0, jitter_s = 0.0, initial_online = true))]
+    pub fn register(
+        &self,
+        did: &str,
+        power_source: &str,
+        now: f64,
+        grace_until: f64,
+        jitter_s: f64,
+        initial_online: bool,
+    ) {
+        let ps = mesh_core::health::MeshPowerSource::from_str_code(power_source);
+        self.inner
+            .lock()
+            .unwrap()
+            .register(did, ps, now, grace_until, jitter_s, initial_online);
+    }
+
+    pub fn unregister(&self, did: &str) -> bool {
+        self.inner.lock().unwrap().unregister(did)
+    }
+
+    pub fn state_of(&self, did: &str) -> Option<&'static str> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(did)
+            .map(|r| r.state.as_str())
+    }
+
+    #[pyo3(signature = (did, siid, piid, verified = false))]
+    pub fn register_probe_candidate(&self, did: &str, siid: u32, piid: u32, verified: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .register_probe_candidate(did, siid, piid, verified);
+    }
+
+    pub fn select_probe_command(&self, did: &str) -> Option<(u32, u32, bool, u32, u32)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .select_probe_command(did)
+            .map(|c| (c.siid, c.piid, c.verified, c.success_count, c.fail_count))
+    }
+
+    pub fn record_beacon(&self, did: &str, now: f64) -> bool {
+        self.inner.lock().unwrap().record_beacon(did, now)
+    }
+
+    #[pyo3(signature = (did, now, rtt_ms = None, cmd = None))]
+    pub fn record_trusted(
+        &self,
+        did: &str,
+        now: f64,
+        rtt_ms: Option<f64>,
+        cmd: Option<(u32, u32)>,
+    ) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .record_trusted(did, now, rtt_ms, cmd)
+    }
+
+    #[pyo3(signature = (did, now, cmd = None))]
+    pub fn record_probe_no_response(
+        &self,
+        did: &str,
+        now: f64,
+        cmd: Option<(u32, u32, bool)>,
+    ) -> Option<bool> {
+        self.inner
+            .lock()
+            .unwrap()
+            .record_probe_no_response(did, now, cmd)
+    }
+
+    pub fn evaluate_due(&self, now: f64) -> (Vec<String>, Vec<String>) {
+        self.inner.lock().unwrap().evaluate_due(now)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (data_type, payload, att_mtu = 23))]
+pub fn rdt_pack_frames<'py>(
+    py: Python<'py>,
+    data_type: u8,
+    payload: BytesLike,
+    att_mtu: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let frames = mesh_core::mesh_provision::rdt_pack_frames(data_type, &payload, att_mtu);
+    let out = PyList::empty_bound(py);
+    for f in frames {
+        out.append(PyBytes::new_bound(py, &f))?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+pub fn rdt_encode_ack<'py>(py: Python<'py>, ack_code: u8) -> Bound<'py, PyBytes> {
+    let ack = mesh_core::mesh_provision::rdt_encode_ack(ack_code);
+    PyBytes::new_bound(py, &ack)
+}
+
+#[pyclass(name = "RdtReassembler")]
+pub struct PyRdtReassembler {
+    inner: Mutex<mesh_core::mesh_provision::RdtReassembler>,
+}
+
+#[pymethods]
+impl PyRdtReassembler {
+    #[new]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(mesh_core::mesh_provision::RdtReassembler::default()),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.inner.lock().unwrap().reset();
+    }
+
+    pub fn feed<'py>(
+        &self,
+        py: Python<'py>,
+        pkt: BytesLike,
+    ) -> Option<(u8, Bound<'py, PyBytes>)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .feed(&pkt)
+            .map(|(dt, buf)| (dt, PyBytes::new_bound(py, &buf)))
+    }
+}
+
+#[pyfunction]
+pub fn encrypt_provision_data<'py>(
+    py: Python<'py>,
+    static_oob: BytesLike,
+    plaintext: BytesLike,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let oob: &[u8; 16] = static_oob
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err("static_oob must be 16 bytes"))?;
+    let out = mesh_core::mesh_provision::encrypt_provision_data(oob, &plaintext)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn decrypt_provision_data<'py>(
+    py: Python<'py>,
+    static_oob: BytesLike,
+    ciphertext: BytesLike,
+) -> Option<Bound<'py, PyBytes>> {
+    let oob: &[u8; 16] = static_oob.as_slice().try_into().ok()?;
+    mesh_core::mesh_provision::decrypt_provision_data(oob, &ciphertext)
+        .ok()
+        .map(|pt| PyBytes::new_bound(py, &pt))
+}
+
+#[pyfunction]
+pub fn compute_provision_auth(static_oob: BytesLike) -> PyResult<String> {
+    if static_oob.len() != 16 {
+        return Err(PyValueError::new_err("static_oob must be 16 bytes"));
+    }
+    let digest = mesh_core::crypto::sha256_bytes(&static_oob);
+    let mut out = String::with_capacity(32);
+    for &b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+pub fn derive_provision_device_key<'py>(
+    py: Python<'py>,
+    static_oob: BytesLike,
+    seed: BytesLike,
+) -> PyResult<Bound<'py, PyBytes>> {
+    if static_oob.len() != 16 {
+        return Err(PyValueError::new_err("static_oob must be 16 bytes"));
+    }
+    if seed.len() != 16 {
+        return Err(PyValueError::new_err("seed must be 16 bytes"));
+    }
+    let mut buf = [0u8; 32];
+    buf[..16].copy_from_slice(&seed);
+    buf[16..32].copy_from_slice(&static_oob);
+    let digest = mesh_core::crypto::sha256_bytes(&buf);
+    let mut dk = [0u8; 16];
+    for i in 0..16 {
+        dk[i] = digest[i] ^ digest[31 - i];
+    }
+    Ok(PyBytes::new_bound(py, &dk))
+}
+
+#[cfg(feature = "mesh-runtime")]
+#[pyfunction]
+#[pyo3(signature = (eid, edata, model = ""))]
+pub fn decode_mibeacon_eid<'py>(
+    py: Python<'py>,
+    eid: u16,
+    edata: BytesLike,
+    model: &str,
+) -> PyResult<Bound<'py, PyList>> {
+    let items = mesh_proto::mibeacon::decode_mibeacon_eid(eid, &edata, model);
+    let out = PyList::empty_bound(py);
+    for it in items {
+        let py_v: PyObject = match it.val {
+            mesh_proto::mibeacon::EidVal::Str(s) => s.as_ref().into_py(py),
+            mesh_proto::mibeacon::EidVal::Int(i) => i.into_py(py),
+            mesh_proto::mibeacon::EidVal::Float(f) => f.into_py(py),
+        };
+        out.append(PyTuple::new_bound(
+            py,
+            [
+                it.key.into_py(py),
+                py_v,
+                it.component.into_py(py),
+                it.meta_kind.into_py(py),
+            ],
+        ))?;
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "mesh-runtime")]
+#[pyfunction]
+pub fn proximity_normalize_proxy_key(raw: &str) -> String {
+    mesh_proto::proximity::normalize_proxy_key(raw)
+}
+
+#[cfg(feature = "mesh-runtime")]
+#[pyfunction]
+pub fn proximity_normalize_room_key(name: &str) -> String {
+    mesh_proto::proximity::normalize_room_key(name)
+}
+
+#[cfg(feature = "mesh-runtime")]
+#[pyfunction]
+pub fn proximity_canonicalize_room_name(candidate: &str, known_rooms: Vec<String>) -> String {
+    mesh_proto::proximity::canonicalize_room_name(candidate, &known_rooms)
+}
+
+#[cfg(feature = "mesh-runtime")]
+#[pyfunction]
+pub fn proximity_infer_nearest_room(
+    target_key: &str,
+    proxy_scores: Vec<(String, f64)>,
+    proxy_rooms: Vec<(String, String)>,
+    peers: Vec<(String, String, Vec<(String, f64)>)>,
+    known_rooms: Vec<String>,
+) -> Option<(String, String)> {
+    let samples: Vec<mesh_proto::proximity::PeerRoomSample> = peers
+        .into_iter()
+        .map(|(key, room, proxy_rssi)| mesh_proto::proximity::PeerRoomSample {
+            key,
+            room,
+            proxy_rssi,
+        })
+        .collect();
+    mesh_proto::proximity::infer_nearest_room(
+        target_key,
+        &proxy_scores,
+        &proxy_rooms,
+        &samples,
+        &known_rooms,
+    )
+}
+
+#[cfg(feature = "mesh-runtime")]
+#[pyfunction]
+pub fn proximity_infer_proxy_room(
+    proxy_aliases: Vec<String>,
+    peers: Vec<(String, String, Vec<(String, f64)>)>,
+    forward_hits: Vec<(String, f64)>,
+    known_rooms: Vec<String>,
+) -> Option<(String, String)> {
+    let samples: Vec<mesh_proto::proximity::PeerRoomSample> = peers
+        .into_iter()
+        .map(|(key, room, proxy_rssi)| mesh_proto::proximity::PeerRoomSample {
+            key,
+            room,
+            proxy_rssi,
+        })
+        .collect();
+    mesh_proto::proximity::infer_proxy_room_from_peers(
+        &proxy_aliases,
+        &samples,
+        &forward_hits,
+        &known_rooms,
+    )
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BleMeshEngine>()?;
     m.add_class::<PyHciTapDecoder>()?;
@@ -1905,5 +2417,27 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rgb_to_hsl16, m)?)?;
     m.add_function(wrap_pyfunction!(expand_legacy_beaconkey, m)?)?;
     m.add_function(wrap_pyfunction!(is_placeholder_beaconkey, m)?)?;
+    m.add_class::<PyMeshHealthEngine>()?;
+    m.add_class::<PyRdtReassembler>()?;
+    m.add_function(wrap_pyfunction!(bthome_parse_service_data, m)?)?;
+    m.add_function(wrap_pyfunction!(bthome_resolve_mac_be, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh_health_percentile, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh_health_silence_timeout, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh_health_probe_timeout, m)?)?;
+    m.add_function(wrap_pyfunction!(rdt_pack_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(rdt_encode_ack, m)?)?;
+    m.add_function(wrap_pyfunction!(encrypt_provision_data, m)?)?;
+    m.add_function(wrap_pyfunction!(decrypt_provision_data, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_provision_auth, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_provision_device_key, m)?)?;
+    #[cfg(feature = "mesh-runtime")]
+    {
+        m.add_function(wrap_pyfunction!(decode_mibeacon_eid, m)?)?;
+        m.add_function(wrap_pyfunction!(proximity_normalize_proxy_key, m)?)?;
+        m.add_function(wrap_pyfunction!(proximity_normalize_room_key, m)?)?;
+        m.add_function(wrap_pyfunction!(proximity_canonicalize_room_name, m)?)?;
+        m.add_function(wrap_pyfunction!(proximity_infer_nearest_room, m)?)?;
+        m.add_function(wrap_pyfunction!(proximity_infer_proxy_room, m)?)?;
+    }
     Ok(())
 }

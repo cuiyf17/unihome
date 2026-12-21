@@ -2354,8 +2354,7 @@ function localizeCuratorReason(reason, isZh) {
   return (isZh ? zh[r] : en[r]) || r.replace(/_/g, " ");
 }
 
-function renderCuratorCard(ov, d, busy, s, esc, icon) {
-  const isZh = s.connected === "已连接";
+function renderCuratorCard(ov, d, busy, s, esc, icon, isZh = true) {
   const validTabs = ["homekit", "google_assistant", "matter_bridge"];
   let curView = ["rooms", ...validTabs].includes(d.cur_view) ? d.cur_view : "";
   if (!curView) {
@@ -3035,8 +3034,7 @@ function renderHomeKitCard(ov, d, busy, s, esc, icon) {
   </article>`;
 }
 
-function renderMeshPoolCard(data, d, busy, s, esc, icon) {
-  const isZh = s.connected === "已连接";
+function renderMeshPoolCard(data, d, busy, s, esc, icon, isZh = true) {
   const pool = data.mesh_pool || {};
   const mpBusy = busy && busy.has("mesh_pool");
   const proxies = Array.isArray(d.mesh_proxies) ? d.mesh_proxies : (Array.isArray(pool.proxies) ? pool.proxies : []);
@@ -3234,7 +3232,7 @@ function renderRouterBleSubSection(pool, d, mpBusy, s, esc, icon) {
   </div></div>`;
 }
 
-function renderBridgeCard(data, d, busy, s, esc, icon, tab) {
+function renderBridgeCard(data, d, busy, s, esc, icon, tab, isZh = true) {
   const mb = data.matter_bridge || {};
   const cfg = mb.config || {};
   const pairing = mb.pairing || {};
@@ -3436,7 +3434,47 @@ function renderBridgeCard(data, d, busy, s, esc, icon, tab) {
     ${advDetails}
   </article>`;
 
-  return `${renderCuratorCard(ov, d, busy, s, esc, icon)}${quickConnectCard}${renderHomeKitCard(ov, d, busy, s, esc, icon)}${renderMeshPoolCard(data, d, busy, s, esc, icon)}`;
+  return `${renderCuratorCard(ov, d, busy, s, esc, icon, isZh)}${quickConnectCard}${renderHomeKitCard(ov, d, busy, s, esc, icon)}${renderMeshPoolCard(data, d, busy, s, esc, icon, isZh)}`;
+}
+
+
+function renderRouterWanCard(data, d, busy, s, esc, icon, isZh) {
+  const rw = (d && d.router_wan_status) || (data && data.router_wan) || {};
+  const rwBusy = !!(busy && busy.has("router_wan"));
+  const enabled = d && d.rw_enabled !== undefined ? !!d.rw_enabled : !!rw.enabled;
+  const hostVal = d && d.rw_host !== undefined ? String(d.rw_host) : String(rw.host || "");
+  const st = rw.data || {};
+  const connected = st.connected === true || st.connection_status === "Connected";
+  const extIp = st.external_ip || "";
+  const upStr = st.uptime_s ? fmtUptime(st.uptime_s, isZh) : "";
+  const rxBytes = Number(st.bytes_received || 0);
+  const txBytes = Number(st.bytes_sent || 0);
+  const res = d && d.rw_res;
+
+  return `<article class="card mt">
+  <h2>${icon("router-wireless", 20)}<span>${isZh ? "路由器 UPnP / IGD WAN 状态与实体纳管" : "Router UPnP / IGD WAN Monitor & Adoption"}</span><span class="sp"></span>
+    ${rw.running ? dotPill(connected ? "ok" : "warn", connected ? (isZh ? "WAN 已连通" : "WAN Connected") : (isZh ? "轮询中" : "Polling"), esc) : `<span class="pill">${isZh ? "按需启用" : "On-Demand"}</span>`}
+  </h2>
+  <p class="muted" style="margin:0 0 10px;font-size:13px">${isZh ? "基于 Rust 原生 UPnP/IGD SSDP 与 SOAP 引擎采集公网 IP、物理链路与上下行字节计数，并一键将 HA 原生 upnp WAN 实体归并至路由器设备卡片。" : "Rust-native UPnP/IGD SSDP & SOAP WAN telemetry (external IP, link status, RX/TX counters) with one-click HA upnp entity adoption."}</p>
+  ${st && (extIp || st.connection_status || st.physical_link_status) ? `<div class="meta-line mb8">
+    ${extIp ? `<span class="pill ok num">IP: ${esc(extIp)}</span>` : ""}
+    ${st.connection_status ? `<span class="pill">${esc(st.connection_status)}</span>` : ""}
+    ${st.physical_link_status ? `<span class="pill">${isZh ? "链路" : "Link"}: ${esc(st.physical_link_status)}</span>` : ""}
+    ${upStr ? `<span class="pill num">${isZh ? "在线" : "Uptime"}: ${esc(upStr)}</span>` : ""}
+    ${rxBytes > 0 || txBytes > 0 ? `<span class="pill num">RX ${esc(fmtClipBytes(rxBytes))} / TX ${esc(fmtClipBytes(txBytes))}</span>` : ""}
+  </div>` : ""}
+  <div class="form-grid" style="margin-bottom:10px">
+    ${swRow('data-bind="lazy.ecosystems.rw_enabled"', enabled, isZh ? "启用 Rust UPnP/IGD WAN 实时监测" : "Enable Rust UPnP/IGD WAN Monitor", esc)}
+    <label class="field"><span>${isZh ? "路由器网关地址（留空自动解析）" : "Router Host (blank = auto)"}</span>
+      <input data-bind="lazy.ecosystems.rw_host" value="${esc(hostVal)}" placeholder="router.local" ${NO_AUTO}>
+    </label>
+  </div>
+  <div class="acts">
+    <button type="button" class="btn sm pri" data-a="lazy" data-mod="ecosystems" data-fn="rw_save_adopt" ${rwBusy ? "disabled" : ""}>${rwBusy ? icon("refresh", 14, "spin") : icon("check", 14)}${isZh ? "保存配置并纳管 UPnP 实体" : "Save & Adopt UPnP Entities"}</button>
+    <button type="button" class="btn sm" data-a="lazy" data-mod="ecosystems" data-fn="rw_refresh" ${rwBusy ? "disabled" : ""}>${icon("refresh", 14)}${isZh ? "刷新 WAN 状态" : "Refresh Status"}</button>
+  </div>
+  ${res ? bannerHtml(icon, "ok", esc(isZh ? `已保存 WAN 配置，纳管 UPnP 实体 ${res.count ?? 0} 项${res.host ? `（目标网关 ${res.host}）` : ""}` : `Saved WAN settings; adopted ${res.count ?? 0} UPnP entities`), { style: "margin:8px 0 0" }) : ""}
+</article>`;
 }
 
 export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft, draft, haierProbe, protoProbe, ecoTab, panel }) {
@@ -3456,7 +3494,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
 
   const tabBtn = (val, label, cnt) => `<button type="button" class="chip ${tab === val ? "on" : ""}" aria-pressed="${tab === val}" data-a="lazy" data-mod="ecosystems" data-fn="eco_tab" data-tab="${esc(val)}">${esc(label)}${cnt != null ? ` <span class="num">${esc(cnt)}</span>` : ""}</button>`;
 
-  const lanBrandsCard = show("lan_brands") ? renderLanBrandsCard(data, hd, busy, s, esc, icon, isZh) : "";
+  const lanBrandsCard = show("lan_brands") ? `${renderLanBrandsCard(data, hd, busy, s, esc, icon, isZh)}${renderRouterWanCard(data, hd, busy, s, esc, icon, isZh)}` : "";
 
   const protoCards = show("protocols") && hasProtos ? `
 <article class="card">
@@ -3704,7 +3742,7 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
 </article>` : ""}`;
   })() : "";
 
-  const bridgeCard = show("bridge") ? `${renderSmartCoreCard({ busy, esc, icon, lang, panel })}${renderBridgeCard(data, hd, busy, s, esc, icon, tab)}` : "";
+  const bridgeCard = show("bridge") ? `${renderSmartCoreCard({ busy, esc, icon, lang, panel })}${renderBridgeCard(data, hd, busy, s, esc, icon, tab, isZh)}` : "";
 
   return `${cssHtml}<div class="eco-page">${bannerHtml(icon, "", esc(s.zero_banner), { size: undefined })}
 <div class="chips rooms">${tabBtn("", s.tab_all, null)}${tabBtn("lan_brands", s.tab_lan_brands, counts.lan_brands || 0)}${hasProtos ? tabBtn("protocols", s.tab_protocols, protoTotal) : ""}${tabBtn("esphome", s.tab_esphome, counts.esphome || 0)}${tabBtn("appliances", s.tab_appliances, counts.appliances || 0)}${tabBtn("cameras", s.tab_cameras, Math.max(counts.cameras || 0, unifiedCams.length))}${tabBtn("bridge", s.tab_bridge, null)}</div>
@@ -3752,6 +3790,34 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   const locStr = loc(panel._effLang && panel._effLang());
   const ecoWs = (protocol, action, extra) => panel._ws(WS.ECOSYSTEM_ACTION, { protocol, action, ...extra });
   const espWs = (action, extra) => panel._ws(WS.ESPHOME_ACTION, { action, ...extra });
+
+  if (fn === "rw_refresh") {
+    return busyCall(panel, "router_wan", async () => {
+      const cmd = (WS && WS.ROUTER_WAN_STATUS) || "unihome/router_wan_status";
+      const r = await panel._ws(cmd, {});
+      if (r) {
+        d.router_wan_status = r;
+        eco.router_wan = r;
+      }
+    });
+  }
+  if (fn === "rw_save_adopt") {
+    return busyCall(panel, "router_wan", async () => {
+      const curRw = d.router_wan_status || eco.router_wan || {};
+      const enabled = d.rw_enabled !== undefined ? !!d.rw_enabled : !!curRw.enabled;
+      const host = d.rw_host !== undefined ? String(d.rw_host).trim() : String(curRw.host || "").trim();
+      const cmd = (WS && WS.ROUTER_WAN_ADOPT) || "unihome/router_wan_adopt";
+      const r = await panel._ws(cmd, { enabled, host, adopt: true });
+      if (r) {
+        d.router_wan_status = r;
+        d.rw_res = r;
+        eco.router_wan = r;
+        delete d.rw_enabled;
+        delete d.rw_host;
+        panel._toast?.(panel.t?.saved || "Saved");
+      }
+    });
+  }
 
   if (fn === "eco_tab") {
     const nextTab = (ds && ds.tab) || "";

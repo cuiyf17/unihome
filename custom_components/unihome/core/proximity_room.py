@@ -9,8 +9,18 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
+
 from .. import _util
 from ..const import DOMAIN
+
+try:
+    _prc = get_native_core()
+    _NATIVE_NORM_PROXY_KEY = getattr(_prc, "proximity_normalize_proxy_key", None)
+    _NATIVE_NORM_ROOM_KEY = getattr(_prc, "proximity_normalize_room_key", None)
+except NativeKernelUnavailableError:
+    _NATIVE_NORM_PROXY_KEY = None
+    _NATIVE_NORM_ROOM_KEY = None
 
 _NORM_ROOM_RE = re.compile(r"[\s_\-·・/\\()（）]+")
 _PROXY_MIN_VOTE_RSSI = -88.0
@@ -20,6 +30,8 @@ def _norm_proxy_key(raw: Any) -> str:
     s = str(raw or "").strip()
     if not s:
         return ""
+    if _NATIVE_NORM_PROXY_KEY is not None:
+        return _NATIVE_NORM_PROXY_KEY(s)
     norm = _util.norm_mac_colon(s)
     return norm if norm else s.lower()
 
@@ -50,6 +62,8 @@ def is_ble_or_mesh_device(info: Any) -> bool:
 
 
 def _norm_room_key(name: str) -> str:
+    if _NATIVE_NORM_ROOM_KEY is not None:
+        return _NATIVE_NORM_ROOM_KEY(str(name or ""))
     s = _NORM_ROOM_RE.sub("", str(name or "").strip().lower())
     for suffix in ("房间", "room"):
         if len(s) > len(suffix) and s.endswith(suffix):

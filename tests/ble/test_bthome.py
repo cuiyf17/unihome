@@ -243,3 +243,20 @@ def test_encrypted_bthome_monotonic_counter_and_64bit_replay_window(monkeypatch)
     plain_p = bytes([0x40, 0x00, 1, 0x02]) + struct.pack("<h", 2100)
     assert adp2.ingest_bthome(BTHOME_V2_UUID16, plain_p, mac=mac2) == 1
     assert adp2.ingest_bthome(BTHOME_V2_UUID16, plain_p, mac=mac2) == 0
+
+
+def test_rust_bthome_native_codec_parity(monkeypatch) -> None:
+    from unihome.ble import bthome as bt_mod
+
+    assert bt_mod._NATIVE_BTHOME_PARSE is not None
+    payload = (
+        bytes([0x44, 0x00, 17, 0x02])
+        + struct.pack("<h", -1234)
+        + bytes([0x1A, 1, 0x3A, 0x04, 0x3C, 0x02, 5, 0x53, 3])
+        + b"ok!"
+        + bytes([0x54, 2, 0xCA, 0xFE])
+    )
+    rust_frame = parse_bthome(BTHOME_V2_UUID16, payload, mac="aa:bb:cc:dd:ee:ff")
+    monkeypatch.setattr(bt_mod, "_NATIVE_BTHOME_PARSE", None)
+    py_frame = parse_bthome(BTHOME_V2_UUID16, payload, mac="aa:bb:cc:dd:ee:ff")
+    assert rust_frame == py_frame

@@ -1,6 +1,7 @@
 """SmartCore Matter 1.3 Dynamic Bridge Manager (Native HA Host + HAMH Migration + Google Home)."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 import ipaddress
@@ -79,10 +80,13 @@ class SmartCoreMatterManager:
 
     __slots__ = (
         "_bridged_eids",
+        "_comm_mdns_handles",
         "_config",
         "_last_port_conflict",
         "_last_saved_json",
         "_mdns_handles",
+        "_mdns_watch_task",
+        "_op_mdns_by_key",
         "_pairing_cache",
         "_running",
         "_server",
@@ -97,7 +101,10 @@ class SmartCoreMatterManager:
         self._store: Store[dict[str, Any]] = Store(hass, _STORE_VERSION, _STORE_KEY, private=True)
         self._config: dict[str, Any] = {}
         self._server: Any = None
+        self._comm_mdns_handles: list[tuple[Any, Any]] = []
+        self._op_mdns_by_key: dict[tuple[str, int, int], tuple[Any, Any]] = {}
         self._mdns_handles: list[tuple[Any, Any]] = []
+        self._mdns_watch_task: asyncio.Task[None] | None = None
         self._running = False
         self._bridged_eids: frozenset[str] | None = None
         self._last_port_conflict: dict[str, Any] | None = None
@@ -435,7 +442,10 @@ class SmartCoreMatterManager:
             },
         )
 
-        await self._async_advertise_mdns(bound_port, dict(srv.pairing_info()))
+        pairing_bundle = dict(srv.pairing_info())
+        await self._async_advertise_mdns(bound_port, pairing_bundle)
+        if pairing_bundle.get("window_open"):
+            self._ensure_mdns_watcher()
         return {"ok": True, "port": bound_port, "bridged_count": bridged_count, **self.status()}
 
     def _filter_announce_addresses(self, raw_addrs: Iterable[Any]) -> list[str]:
@@ -454,53 +464,184 @@ class SmartCoreMatterManager:
             out.append(s)
         return out
 
-    async def _async_unregister_mdns(self) -> None:
-        if not self._mdns_handles:
+    def _rebuild_mdns_handle_union(self) -> None:
+        self._mdns_handles[:] = [*self._comm_mdns_handles, *self._op_mdns_by_key.values()]
+
+    async def _async_unregister_commissionable_mdns(self) -> None:
+        if not self._comm_mdns_handles:
             return
-        handles = list(self._mdns_handles)
+        handles = list(self._comm_mdns_handles)
+        self._comm_mdns_handles.clear()
+        self._rebuild_mdns_handle_union()
+        for azc, info in handles:
+            with suppress(Exception):
+                await azc.async_unregister_service(info)
+
+    async def _async_unregister_mdns(self) -> None:
+        handles: list[tuple[Any, Any]] = []
+        seen_ids: set[int] = set()
+        for h in (*self._comm_mdns_handles, *self._op_mdns_by_key.values(), *self._mdns_handles):
+            if id(h) not in seen_ids:
+                seen_ids.add(id(h))
+                handles.append(h)
+        self._comm_mdns_handles.clear()
+        self._op_mdns_by_key.clear()
         self._mdns_handles.clear()
         for azc, info in handles:
             with suppress(Exception):
                 await azc.async_unregister_service(info)
 
-    async def _async_advertise_mdns(self, port: int, pairing: Mapping[str, Any]) -> None:
+    @staticmethod
+    def _parse_operational_fabric_key(
+        fab: Mapping[str, Any], port: int
+    ) -> tuple[str, int, int] | None:
+        raw_cfid = str(
+            fab.get("compressed_fabric_id") or fab.get("compressed_fabric_id_hex") or ""
+        ).strip()
+        if raw_cfid.lower().startswith("0x"):
+            raw_cfid = raw_cfid[2:]
+        if len(raw_cfid) != 16:
+            return None
+        raw_node = fab.get("node_id")
         try:
-            await self._async_unregister_mdns()
-            raw_vid = self._config.get("vendor_id")
-            vid = int(0xFFF1 if raw_vid is None else raw_vid)
-            raw_pid = self._config.get("product_id")
-            pid = int(0x8000 if raw_pid is None else raw_pid)
-            raw_disc = pairing.get("discriminator")
-            if raw_disc is None:
-                raw_disc = self._config.get("discriminator")
-            disc = int(3840 if raw_disc is None else raw_disc)
-            inst_id = f"{vid:04X}{pid:04X}{disc:04X}".upper()
-            window_open = bool(pairing.get("window_open"))
-            txt = {
-                "VP": f"{vid}+{pid}",
-                "D": str(disc),
-                "CM": "1" if window_open else "0",
-                "DT": "14",
-                "DN": str(self._config.get("node_label") or "UniHome"),
-                "PH": "33",
+            int(raw_cfid, 16)
+            if isinstance(raw_node, str):
+                s_node = raw_node.strip()
+                node_id = int(s_node, 0) if s_node else 0
+            else:
+                node_id = int(raw_node or 0)
+        except (TypeError, ValueError):
+            return None
+        if node_id <= 0 or node_id > 0xFFFF_FFFF_FFFF_FFFF or port <= 0:
+            return None
+        return (raw_cfid.upper(), node_id, int(port))
+
+    async def _async_sync_operational_mdns(
+        self, port: int, fabrics: Iterable[Mapping[str, Any]] | None = None
+    ) -> int:
+        active_list = list(self.list_fabrics() if fabrics is None else fabrics)
+        desired: set[tuple[str, int, int]] = set()
+        for fab in active_list:
+            key = self._parse_operational_fabric_key(fab, port)
+            if key is not None:
+                desired.add(key)
+
+        stale_keys = [k for k in self._op_mdns_by_key if k not in desired]
+        for k in stale_keys:
+            azc, info = self._op_mdns_by_key.pop(k)
+            with suppress(Exception):
+                await azc.async_unregister_service(info)
+
+        for key in sorted(desired):
+            if key in self._op_mdns_by_key:
+                continue
+            cfid_hex, node_id, listen_p = key
+            inst_id = f"{cfid_hex}-{node_id:016X}"
+            op_txt = {
                 "SII": "500",
                 "SAI": "300",
+                "T": "0",
             }
             handle = await async_register_mdns_service(
                 self.hass,
-                service_type="_matterc._udp.local.",
-                service_name=f"{inst_id}._matterc._udp.local.",
-                port=port,
-                properties=txt,
+                service_type="_matter._tcp.local.",
+                service_name=f"{inst_id}._matter._tcp.local.",
+                port=listen_p,
+                properties=op_txt,
                 server=f"{inst_id.lower()}.local.",
                 address_filter=self._filter_announce_addresses,
             )
             if handle is not None:
-                self._mdns_handles.append(handle)
+                self._op_mdns_by_key[key] = handle
+
+        self._rebuild_mdns_handle_union()
+        return len(desired)
+
+    async def _async_advertise_mdns(
+        self,
+        port: int,
+        pairing: Mapping[str, Any],
+        *,
+        fabrics: Iterable[Mapping[str, Any]] | None = None,
+    ) -> None:
+        try:
+            await self._async_unregister_commissionable_mdns()
+            op_count = await self._async_sync_operational_mdns(port, fabrics)
+            window_open = bool(pairing.get("window_open"))
+            # Advertise _matterc._udp when commissioning window is open or no fabric is bound yet.
+            if window_open or op_count == 0:
+                raw_vid = self._config.get("vendor_id")
+                vid = int(0xFFF1 if raw_vid is None else raw_vid)
+                raw_pid = self._config.get("product_id")
+                pid = int(0x8000 if raw_pid is None else raw_pid)
+                raw_disc = pairing.get("discriminator")
+                if raw_disc is None:
+                    raw_disc = self._config.get("discriminator")
+                disc = int(3840 if raw_disc is None else raw_disc)
+                inst_id = f"{vid:04X}{pid:04X}{disc:04X}".upper()
+                txt = {
+                    "VP": f"{vid}+{pid}",
+                    "D": str(disc),
+                    "CM": "1" if window_open else "0",
+                    "DT": "14",
+                    "DN": str(self._config.get("node_label") or "UniHome"),
+                    "PH": "33",
+                    "SII": "500",
+                    "SAI": "300",
+                }
+                handle = await async_register_mdns_service(
+                    self.hass,
+                    service_type="_matterc._udp.local.",
+                    service_name=f"{inst_id}._matterc._udp.local.",
+                    port=port,
+                    properties=txt,
+                    server=f"{inst_id.lower()}.local.",
+                    address_filter=self._filter_announce_addresses,
+                )
+                if handle is not None:
+                    self._comm_mdns_handles.append(handle)
+            self._rebuild_mdns_handle_union()
         except ImportError:
             pass
         except Exception as err:
             _LOG.warning("SmartCore Matter mDNS advertise failed: %s", err)
+
+    def _ensure_mdns_watcher(self) -> None:
+        if self._mdns_watch_task is not None and not self._mdns_watch_task.done():
+            return
+
+        async def _watch() -> None:
+            try:
+                while self._running and self._server is not None:
+                    await asyncio.sleep(0.5)
+                    if not self._running or self._server is None:
+                        break
+                    port = int(self._server.metrics().get("listen_port") or 0)
+                    if port <= 0:
+                        continue
+                    fabrics = self.list_fabrics()
+                    pairing = dict(self._server.pairing_info())
+                    await self._async_sync_operational_mdns(port, fabrics)
+                    if not pairing.get("window_open"):
+                        if fabrics:
+                            await self._async_unregister_commissionable_mdns()
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                _LOG.debug("SmartCore Matter mDNS watcher exited: %s", err)
+
+        try:
+            self._mdns_watch_task = asyncio.create_task(_watch())
+        except RuntimeError:
+            self._mdns_watch_task = None
+
+    async def _async_stop_mdns_watcher(self) -> None:
+        task, self._mdns_watch_task = self._mdns_watch_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
 
     async def async_open_commissioning_window(
         self,
@@ -518,6 +659,7 @@ class SmartCoreMatterManager:
             bundle = dict(self._server.open_commissioning_window(int(timeout_secs), pin, disc))
             if self._running:
                 await self._async_advertise_mdns(int(self._server.metrics()["listen_port"]), bundle)
+                self._ensure_mdns_watcher()
             return {"ok": True, "pairing": bundle}
         raw_vid = self._config.get("vendor_id")
         vid = int(0xFFF1 if raw_vid is None else raw_vid)
@@ -526,9 +668,15 @@ class SmartCoreMatterManager:
         return {"ok": True, "pairing": self._cached_offline_pairing(pin, disc, vid, pid)}
 
     async def async_revoke_commissioning_window(self) -> dict[str, Any]:
+        await self._async_stop_mdns_watcher()
         if self._server is not None:
             self._server.revoke_commissioning_window()
-        await self._async_unregister_mdns()
+        await self._async_unregister_commissionable_mdns()
+        if self._running and self._server is not None:
+            port = int(self._server.metrics().get("listen_port") or 0)
+            if port > 0:
+                with suppress(Exception):
+                    await self._async_sync_operational_mdns(port)
         return {"ok": True}
 
     def list_fabrics(self) -> list[dict[str, Any]]:
@@ -540,7 +688,13 @@ class SmartCoreMatterManager:
         if self._server is None:
             return {"ok": False, "error": "not_running"}
         await run_blocking(self.hass, self._server.remove_fabric, int(fabric_index))
-        return {"ok": True, "fabrics": self.list_fabrics()}
+        fabrics = self.list_fabrics()
+        if self._running and self._server is not None:
+            port = int(self._server.metrics().get("listen_port") or 0)
+            if port > 0:
+                with suppress(Exception):
+                    await self._async_sync_operational_mdns(port, fabrics)
+        return {"ok": True, "fabrics": fabrics}
 
     async def async_user_stop(self) -> None:
         """Stop Matter bridge on user request and persist ``enabled = False``."""
@@ -551,6 +705,7 @@ class SmartCoreMatterManager:
         await self.async_stop()
 
     async def async_stop(self) -> None:
+        await self._async_stop_mdns_watcher()
         await self._async_unregister_mdns()
         if self._server is not None:
             srv, self._server = self._server, None

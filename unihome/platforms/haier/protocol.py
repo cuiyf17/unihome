@@ -11,9 +11,16 @@ import os
 import struct
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.net import jsonwire as _jsonwire
+
+try:
+    _hnc = get_native_core()
+    _NATIVE_AES_CBC_ENCRYPT = getattr(_hnc, "aes_cbc_encrypt", None)
+    _NATIVE_AES_CBC_DECRYPT = getattr(_hnc, "aes_cbc_decrypt", None)
+except NativeKernelUnavailableError:
+    _NATIVE_AES_CBC_ENCRYPT = None
+    _NATIVE_AES_CBC_DECRYPT = None
 
 UHOME_PORT = 56800
 FRAME_MAGIC = b"\xaa\x55"
@@ -71,7 +78,9 @@ def derive_aes_key(key: str | bytes | None) -> bytes | None:
 
 
 @functools.lru_cache(maxsize=32)
-def _aes_algorithm(aes_key: bytes) -> algorithms.AES:
+def _aes_algorithm(aes_key: bytes) -> Any:
+    from cryptography.hazmat.primitives.ciphers import algorithms
+
     return algorithms.AES(aes_key)
 
 
@@ -79,6 +88,13 @@ def _encrypt_payload(plain: bytes, aes_key: bytes, iv: bytes | None) -> bytes:
     iv_bytes = iv if iv is not None else os.urandom(_IV_LEN)
     if len(iv_bytes) != _IV_LEN:
         raise HaierProtocolError(f"invalid AES IV length: {len(iv_bytes)}")
+    if _NATIVE_AES_CBC_ENCRYPT is not None and len(aes_key) == 16:
+        try:
+            return bytes(iv_bytes) + _NATIVE_AES_CBC_ENCRYPT(aes_key, iv_bytes, plain, True)
+        except Exception as err:
+            raise HaierProtocolError(f"AES encrypt failed: {err}") from err
+    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
     pad_len = 16 - (len(plain) & 15)
     padded = plain + _PAD_BYTES[pad_len]
     enc = Cipher(_aes_algorithm(aes_key), modes.CBC(iv_bytes)).encryptor()
@@ -88,6 +104,26 @@ def _encrypt_payload(plain: bytes, aes_key: bytes, iv: bytes | None) -> bytes:
 def _decrypt_payload(blob: bytes | bytearray | memoryview, aes_key: bytes) -> bytes:
     if len(blob) < _IV_LEN + 16:
         raise HaierProtocolError("encrypted payload too short")
+    if _NATIVE_AES_CBC_DECRYPT is not None and len(aes_key) == 16:
+        own_v = not isinstance(blob, memoryview)
+        mv = memoryview(blob) if own_v else blob
+        iv_v = None
+        ct_v = None
+        try:
+            iv_v = mv[:_IV_LEN]
+            ct_v = mv[_IV_LEN:]
+            return _NATIVE_AES_CBC_DECRYPT(aes_key, iv_v, ct_v, True)
+        except Exception as err:
+            raise HaierProtocolError(f"AES decrypt/padding failed: {err}") from err
+        finally:
+            if ct_v is not None:
+                ct_v.release()
+            if iv_v is not None:
+                iv_v.release()
+            if own_v:
+                mv.release()
+    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
     own_view = not isinstance(blob, memoryview)
     view = memoryview(blob) if own_view else blob
     iv_view = None

@@ -29,6 +29,24 @@ from .config import (
 from .collect import _collect_ha_ecosystem_data, _dev_mac
 
 
+
+def _router_wan_summary(options: Mapping[str, Any] | None, runtime: Any) -> dict[str, Any]:
+    from .router_wan import resolve_router_wan_host
+
+    opts = options or {}
+    rw_opt = opts.get("router_wan") if isinstance(opts.get("router_wan"), Mapping) else {}
+    entry = getattr(runtime, "entry", None) if runtime is not None else None
+    host = resolve_router_wan_host(entry) if entry is not None else str(rw_opt.get("host") or "")
+    coord = getattr(runtime, "attached_router_wan", None) if runtime is not None else None
+    data = getattr(coord, "data", None) if coord is not None else None
+    return {
+        "enabled": bool(rw_opt.get("enabled", False)),
+        "host": host,
+        "running": coord is not None,
+        "last_update_success": bool(getattr(coord, "last_update_success", False)) if coord is not None else False,
+        "data": dict(data) if isinstance(data, Mapping) else None,
+    }
+
 _UNAVAIL_ESP_STATES = frozenset({"", "unavailable", "unknown"})
 _ESP_AUX_TOKENS = ("led", "指示灯", "threshold", "告警", "阈值", "offset", "补偿", "微调", "校准", "model", "型号")
 
@@ -640,6 +658,7 @@ def build_ecosystems_payload(
         "matter_bridge": dict(matter_bridge or {"enabled": False}),
         "bridges_summary": _safe_bridges_summary(hass, matter_bridge=matter_bridge),
         "mesh_pool": _mesh_pool_status(hass, runtime=runtime),
+        "router_wan": _router_wan_summary(options, runtime),
         "cameras": ha_groups["cameras"],
         "counts": {
             "esphome": len(nodes),

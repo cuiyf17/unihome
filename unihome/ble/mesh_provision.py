@@ -38,9 +38,20 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.net.engine import finish_cleanup, kill_process
+
+try:
+    _mpc = get_native_core()
+    _NATIVE_PROV_AUTH = getattr(_mpc, "compute_provision_auth", None)
+    _NATIVE_PROV_DEVKEY = getattr(_mpc, "derive_provision_device_key", None)
+    _NATIVE_PROV_ENC = getattr(_mpc, "encrypt_provision_data", None)
+    _NATIVE_PROV_DEC = getattr(_mpc, "decrypt_provision_data", None)
+except NativeKernelUnavailableError:
+    _NATIVE_PROV_AUTH = None
+    _NATIVE_PROV_DEVKEY = None
+    _NATIVE_PROV_ENC = None
+    _NATIVE_PROV_DEC = None
 from unihome.transports.central_mips.ssh_bridge import (
     CentralSshConfig,
     _base_ssh_argv,
@@ -277,6 +288,8 @@ def compute_provision_auth(static_oob: bytes) -> str:
     """Compute ``_sync.ble_mesh_provision_done`` ``auth`` hex string from 16-byte ``static_oob``."""
     if not isinstance(static_oob, (bytes, bytearray)) or len(static_oob) != 16:
         raise ValueError("static_oob must be 16 bytes")
+    if _NATIVE_PROV_AUTH is not None:
+        return _NATIVE_PROV_AUTH(static_oob)
     return hashlib.sha256(bytes(static_oob)).digest()[:16].hex()
 
 
@@ -290,6 +303,8 @@ def derive_device_key(static_oob: bytes, *, seed: bytes | None = None) -> bytes:
         r = bytes(seed)
     else:
         raise ValueError("seed must be 16 bytes")
+    if _NATIVE_PROV_DEVKEY is not None:
+        return _NATIVE_PROV_DEVKEY(static_oob, r)
     digest = hashlib.sha256(r + bytes(static_oob)).digest()
     return bytes(digest[i] ^ digest[31 - i] for i in range(16))
 
@@ -347,15 +362,23 @@ def encrypt_provision_data(static_oob: bytes, plaintext: bytes) -> bytes:
     """Encrypt provisioning TLV with AES-128-CCM (``key=static_oob``, ``nonce=static_oob[:8]``, ``tag=4``)."""
     if len(static_oob) != 16:
         raise ValueError("static_oob must be 16 bytes")
-    return AESCCM(static_oob, tag_length=4).encrypt(static_oob[:8], plaintext, b"")
+    if _NATIVE_PROV_ENC is not None:
+        return _NATIVE_PROV_ENC(static_oob, plaintext)
+    from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+    return AESCCM(bytes(static_oob), tag_length=4).encrypt(bytes(static_oob[:8]), bytes(plaintext), b"")
 
 
 def decrypt_provision_data(static_oob: bytes, ciphertext: bytes) -> bytes | None:
     """Decrypt provisioning TLV ciphertext (primarily for tests and self-checks)."""
     if len(static_oob) != 16 or len(ciphertext) < 4:
         return None
+    if _NATIVE_PROV_DEC is not None:
+        return _NATIVE_PROV_DEC(static_oob, ciphertext)
     try:
-        return AESCCM(static_oob, tag_length=4).decrypt(static_oob[:8], ciphertext, b"")
+        from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+        return AESCCM(bytes(static_oob), tag_length=4).decrypt(bytes(static_oob[:8]), bytes(ciphertext), b"")
     except Exception:
         return None
 

@@ -327,23 +327,23 @@ def sm4_ecb_decrypt_b64(blob: str, key: str) -> str:
 
 def sm4_ecb_encrypt_hex(plain: str | bytes, key: str) -> str:
     """Encrypt *plain* with SM4-ECB + PKCS7 and return lowercase hex (native App envelope)."""
-    text_plain: str | None = None
-    if isinstance(plain, str):
-        text_plain = plain
-    else:
-        try:
-            text_plain = bytes(plain).decode("utf-8")
-        except UnicodeDecodeError:
-            text_plain = None
+    raw = plain.encode("utf-8") if isinstance(plain, str) else bytes(plain)
+    core = get_native_core()
+    fn_bytes = getattr(core, "sm4_ecb_encrypt_bytes", None)
+    if callable(fn_bytes):
+        return fn_bytes(raw, str(key)).hex()
+    try:
+        text_plain = plain if isinstance(plain, str) else raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text_plain = None
     if text_plain is not None:
-        fn = getattr(get_native_core(), "sm4_ecb_encrypt_b64", None)
+        fn = getattr(core, "sm4_ecb_encrypt_b64", None)
         if callable(fn):
             return base64.b64decode(fn(text_plain, str(key))).hex()
 
     from cryptography.hazmat.primitives import padding
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-    raw = plain.encode("utf-8") if isinstance(plain, str) else bytes(plain)
     padder = padding.PKCS7(128).padder()
     padded = padder.update(raw) + padder.finalize()
     enc = Cipher(algorithms.SM4(_app_sm4_key(key)), modes.ECB()).encryptor()
@@ -355,12 +355,15 @@ def sm4_ecb_decrypt_hex(cipher_hex: str, key: str) -> bytes:
     ct = bytes.fromhex((cipher_hex or "").strip())
     if not ct or len(ct) % 16 != 0:
         raise ValueError(f"invalid SM4-ECB ciphertext length: {len(ct)}")
-    fn = getattr(get_native_core(), "sm4_ecb_decrypt_b64", None)
+    core = get_native_core()
+    fn_bytes = getattr(core, "sm4_ecb_decrypt_bytes", None)
+    if callable(fn_bytes):
+        return fn_bytes(ct, str(key))
+    fn = getattr(core, "sm4_ecb_decrypt_b64", None)
     if callable(fn):
         try:
             return fn(base64.b64encode(ct).decode("ascii"), str(key)).encode("utf-8")
         except ValueError:
-            # Fall back to raw-byte decrypt when payload is non-UTF-8 binary, or propagate real error
             pass
 
     from cryptography.hazmat.primitives import padding

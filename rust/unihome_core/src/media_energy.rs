@@ -355,6 +355,46 @@ pub fn xiaomi_x25519_shared_secret<'py>(
     Ok(PyBytes::new_bound(py, &shared))
 }
 
+
+#[pyfunction]
+pub fn sm4_ecb_encrypt_bytes<'py>(
+    py: Python<'py>,
+    plain: BytesLike,
+    key: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = energy_core::sm4_ecb_encrypt_bytes(&plain, key)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn sm4_ecb_decrypt_bytes<'py>(
+    py: Python<'py>,
+    ciphertext: BytesLike,
+    key: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = energy_core::sm4_ecb_decrypt_bytes(&ciphertext, key)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn compute_month_bill_py(
+    config_json: &str,
+    prev_kwh: f64,
+    valley_kwh: f64,
+    flat_kwh: f64,
+    peak_kwh: f64,
+    tip_kwh: f64,
+) -> PyResult<String> {
+    let cfg: energy_core::TariffConfig = serde_json::from_str(config_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid tariff config: {e}")))?;
+    let raw = energy_core::compute_month_bill_json(
+        &cfg, prev_kwh, valley_kwh, flat_kwh, peak_kwh, tip_kwh,
+    );
+    String::from_utf8(raw).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnnexBFramer>()?;
     m.add_function(wrap_pyfunction!(split_annexb_nalus, m)?)?;
@@ -383,5 +423,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xiaomi_x25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(xiaomi_x25519_public_from_private, m)?)?;
     m.add_function(wrap_pyfunction!(xiaomi_x25519_shared_secret, m)?)?;
+    m.add_function(wrap_pyfunction!(sm4_ecb_encrypt_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sm4_ecb_decrypt_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_month_bill_py, m)?)?;
     Ok(())
 }

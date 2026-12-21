@@ -444,11 +444,62 @@ pub fn mdns_encode_announcement_py(py: Python<'_>, record_json: &str) -> PyResul
     .map_err(PyValueError::new_err)
 }
 
+
+#[pyfunction]
+#[pyo3(signature = (members, all_mode = false))]
+#[allow(clippy::type_complexity)]
+pub fn aggregate_light_group_py(
+    members: Vec<(
+        bool,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<(i64, i64, i64)>,
+        String,
+        String,
+    )>,
+    all_mode: bool,
+) -> (
+    bool,
+    Option<bool>,
+    Option<u16>,
+    Option<u32>,
+    Option<(u8, u8, u8)>,
+    bool,
+    Option<String>,
+) {
+    let snaps: Vec<smartcore_omni::LightMemberSnapshot<'_>> = members
+        .iter()
+        .map(
+            |(is_light, st, br, ct, rgb, cm, fx)| smartcore_omni::LightMemberSnapshot {
+                is_light_domain: *is_light,
+                state: st.as_str(),
+                brightness: *br,
+                color_temp_kelvin: *ct,
+                rgb_color: *rgb,
+                color_mode: cm.as_str(),
+                effect: fx.as_str(),
+            },
+        )
+        .collect();
+    let agg = smartcore_omni::aggregate_light_group(&snaps, all_mode);
+    (
+        agg.available,
+        agg.is_on,
+        agg.brightness,
+        agg.color_temp_kelvin,
+        agg.rgb_color,
+        agg.has_active_color_mode,
+        agg.effect,
+    )
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<OmniSwitchboard>()?;
     m.add_class::<BatchStaggerQueue>()?;
     m.add_class::<LanDiscoveryEngine>()?;
     m.add_class::<MdnsAdvertiser>()?;
     m.add_function(wrap_pyfunction!(mdns_encode_announcement_py, m)?)?;
+    m.add_function(wrap_pyfunction!(aggregate_light_group_py, m)?)?;
     Ok(())
 }

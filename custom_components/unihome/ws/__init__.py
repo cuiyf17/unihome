@@ -480,7 +480,11 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
         vol.Optional("keep_canonical_map"): {str: str},
     }),
     ("ecosystems", "ws_router_wan_status", "unihome/router_wan_status", {}),
-    ("ecosystems", "ws_router_wan_adopt", "unihome/router_wan_adopt", {}),
+    ("ecosystems", "ws_router_wan_adopt", "unihome/router_wan_adopt", {
+        vol.Optional("enabled"): bool,
+        vol.Optional("host"): str,
+        vol.Optional("adopt", default=True): bool,
+    }),
     ("ai", "ws_ai_status", "unihome/ai_status", None),
     ("ai", "ws_ai_settings_get", "unihome/ai_settings_get", None),
     ("ai", "ws_ai_settings_set", "unihome/ai_settings_set", {vol.Required("options"): dict}),

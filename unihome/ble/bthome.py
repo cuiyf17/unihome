@@ -7,10 +7,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
-try:
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM as _AESCCM_CLS
-except ImportError:
-    _AESCCM_CLS = None  # type: ignore[assignment]
+_AESCCM_CLS: Any = None
 
 from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.core.types import Event, PropKey, PropValue, TransportKind
@@ -18,9 +15,12 @@ from unihome.core.types import Event, PropKey, PropValue, TransportKind
 from .mibeacon import resolve_mac_be
 
 try:
-    _NATIVE_AES_CCM_DECRYPT = get_native_core().aes_ccm_decrypt
+    _nc = get_native_core()
+    _NATIVE_AES_CCM_DECRYPT = getattr(_nc, "aes_ccm_decrypt", None)
+    _NATIVE_BTHOME_PARSE = getattr(_nc, "bthome_parse_service_data", None)
 except NativeKernelUnavailableError:
     _NATIVE_AES_CCM_DECRYPT = None
+    _NATIVE_BTHOME_PARSE = None
 
 BTHOME_V2_UUID16 = 0xFCD2
 BTHOME_V2_UUID128 = "0000fcd2-0000-1000-8000-00805f9b34fb"
@@ -205,11 +205,18 @@ def _as_byteslike(raw: bytes | bytearray | memoryview) -> bytes | bytearray | me
 
 
 def _get_ccm(key: bytes) -> Any:
+    global _AESCCM_CLS
     key_b = key if type(key) is bytes else bytes(key)
     if len(key_b) != 16:
         raise BTHomeError(f"BTHome encryption requires 16-byte key, got {len(key_b)}")
-    if _AESCCM_CLS is None or sys.modules.get("cryptography.hazmat.primitives.ciphers.aead", True) is None:
+    if sys.modules.get("cryptography.hazmat.primitives.ciphers.aead", True) is None:
         raise BTHomeError("cryptography library unavailable")
+    if _AESCCM_CLS is None:
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESCCM as _cls
+            _AESCCM_CLS = _cls
+        except ImportError:
+            raise BTHomeError("cryptography library unavailable") from None
     ccm = _CCM_CACHE.get(key_b)
     if ccm is None:
         if len(_CCM_CACHE) >= 256:
@@ -395,6 +402,38 @@ def parse_bthome(
     bindkey: bytes | None = None,
 ) -> BTHomeFrame:
     """Parse a BTHome v1 (`0x181C`/`0x181E`) or v2 (`0xFCD2`) service data payload."""
+    if (
+        _NATIVE_BTHOME_PARSE is not None
+        and _NATIVE_AES_CCM_DECRYPT is not None
+        and sys.modules.get("cryptography.hazmat.primitives.ciphers.aead", True) is not None
+    ):
+        if not (0 <= int(uuid16) <= 0xFFFF):
+            raise BTHomeError(f"unknown BTHome service UUID 0x{uuid16:04x}")
+        try:
+            ver, clean_mac, enc, trig, pkt_id, cnt, meas_raw = _NATIVE_BTHOME_PARSE(
+                int(uuid16),
+                _as_byteslike(payload),
+                mac,
+                _as_byteslike(bindkey) if bindkey is not None else None,
+            )
+        except Exception as exc:
+            raise BTHomeError(str(exc)) from exc
+        meas = tuple(
+            BTHomeMeasurement(
+                oid,
+                name,
+                kind,
+                val,
+                unit=unit,
+                args=(
+                    None
+                    if kind != "event"
+                    else ({"event_type": val} if steps is None else {"event_type": val, "steps": steps})
+                ),
+            )
+            for oid, name, kind, val, unit, steps in meas_raw
+        )
+        return BTHomeFrame(ver, clean_mac, enc, trig, pkt_id, cnt, meas)
     payload = payload if type(payload) is bytes else bytes(payload)
     if len(payload) < 2:
         raise BTHomeError("empty BTHome payload")

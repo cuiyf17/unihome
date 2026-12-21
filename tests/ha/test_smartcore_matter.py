@@ -1,6 +1,8 @@
 """Tests for SmartCore Matter 1.3 Bridge, HAMH import, and :5540 conflict detection."""
 from __future__ import annotations
 
+import sys
+
 import json
 from pathlib import Path
 import socket
@@ -278,4 +280,97 @@ async def test_smartcore_matter_check_port_ignores_own_running_socket(hass, harn
     harness.hass.states.async_set("cover.curtain_1", "closed", {"friendly_name": "Curtain"})
     assert await rt.smartcore.matter.async_refresh_devices() == 1
     assert rt.smartcore.matter.status()["metrics"]["bridged_devices"] == 1
+    await rt.smartcore.async_stop()
+
+
+async def test_smartcore_matter_operational_mdns_lifecycle_and_hex_node_id(
+    hass, harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Operational <CFID>-<NodeID>._matter._tcp.local. mDNS stays alive when commissioning closes."""
+    from types import ModuleType
+
+    harness.hass.config.config_dir = str(tmp_path)
+    harness.add(TransportKind.XIAOMIHUB, [light_info()])
+    harness.probe_open.add(("127.0.0.1", 1883))
+    entry = await harness.setup()
+    rt = entry.runtime_data
+    mgr = rt.smartcore.matter
+
+    registered: list[Any] = []
+    unregistered: list[Any] = []
+
+    class _FakeAzc:
+        async def async_register_service(self, info: Any) -> None:
+            registered.append(info)
+
+        async def async_unregister_service(self, info: Any) -> None:
+            unregistered.append(info)
+
+    class _FakeServiceInfo:
+        def __init__(
+            self,
+            stype: str,
+            name: str,
+            *,
+            port: int,
+            properties: dict[str, str],
+            server: str,
+            parsed_addresses: list[str],
+        ) -> None:
+            self.type = stype
+            self.name = name
+            self.port = port
+            self.properties = properties
+            self.server = server
+            self.parsed_addresses = parsed_addresses
+
+    fake_zc = ModuleType("homeassistant.components.zeroconf")
+    fake_zc.AsyncServiceInfo = _FakeServiceInfo  # type: ignore[attr-defined]
+
+    async def _get_azc(_h: Any) -> _FakeAzc:
+        return _FakeAzc()
+
+    fake_zc.async_get_async_zeroconf = _get_azc  # type: ignore[attr-defined]
+    fake_zc.async_get_async_instance = _get_azc  # type: ignore[attr-defined]
+    fake_net = ModuleType("homeassistant.components.network")
+
+    async def _get_addrs(_h: Any) -> list[str]:
+        return ["10.0.0.15", "fe80::2"]
+
+    fake_net.async_get_announce_addresses = _get_addrs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "homeassistant.components.zeroconf", fake_zc)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.network", fake_net)
+
+    # Exact format returned by Rust MatterBridgeServer.list_fabrics() ("0x000000000000002A")
+    fabrics = [
+        {
+            "fabric_index": 1,
+            "fabric_id": "0x0000000000000001",
+            "node_id": "0x000000000000002A",
+            "vendor_id": 0xFFF1,
+            "label": "Apple Home",
+            "compressed_fabric_id": "87E1B004E235A130",
+        }
+    ]
+    await mgr._async_advertise_mdns(
+        5540,
+        {"discriminator": 3840, "window_open": True},
+        fabrics=fabrics,
+    )
+    by_type = {r.type: r for r in registered}
+    assert set(by_type) == {"_matterc._udp.local.", "_matter._tcp.local."}
+    op_svc = by_type["_matter._tcp.local."]
+    assert op_svc.name == "87E1B004E235A130-000000000000002A._matter._tcp.local."
+    assert op_svc.properties == {"SII": "500", "SAI": "300", "T": "0"}
+
+    # Closing commissioning window unregisters _matterc._udp.local. ONLY; _matter._tcp.local. stays live!
+    await mgr._async_unregister_commissionable_mdns()
+    assert [r.type for r in unregistered] == ["_matterc._udp.local."]
+    assert len(mgr._op_mdns_by_key) == 1
+    assert len(mgr._mdns_handles) == 1
+
+    # Removing the fabric unregisters _matter._tcp.local.
+    await mgr._async_sync_operational_mdns(5540, fabrics=[])
+    assert [r.type for r in unregistered] == ["_matterc._udp.local.", "_matter._tcp.local."]
+    assert len(mgr._op_mdns_by_key) == 0
     await rt.smartcore.async_stop()

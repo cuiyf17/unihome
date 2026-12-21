@@ -20,10 +20,15 @@ from typing import Any
 from urllib.parse import urljoin
 
 from aiohttp import ClientTimeout, hdrs, web
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from unihome.core.device_classify import CAMERA_MODEL_TOKENS, NON_MIOT_DID_PREFIXES
+from unihome.core.native import NativeKernelUnavailableError, get_native_core
+
+try:
+    _NATIVE_AES_CBC_DECRYPT = getattr(get_native_core(), "aes_cbc_decrypt", None)
+except NativeKernelUnavailableError:
+    _NATIVE_AES_CBC_DECRYPT = None
 from unihome.net.engine import read_bounded_response
 from unihome.transports.cloud.legacy import _is_allowed_xiaomi_url
 from unihome.transports.cloud.regions import CloudEndpoints
@@ -454,8 +459,13 @@ def decrypt_aes_cbc_pkcs7(enc: bytes, key: bytes, iv: bytes) -> bytes:
         raise ValueError(f"AES-128 IV must be 16 bytes, got {len(iv)}")
     if not enc or (len(enc) % 16) != 0:
         raise ValueError("AES-128-CBC ciphertext must be a non-empty multiple of 16 bytes")
-    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-    plain = dec.update(enc) + dec.finalize()
+    if _NATIVE_AES_CBC_DECRYPT is not None:
+        plain = _NATIVE_AES_CBC_DECRYPT(key, iv, enc, False)
+    else:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        plain = dec.update(enc) + dec.finalize()
     pad = plain[-1]
     if 1 <= pad <= 16 and plain.endswith(bytes([pad]) * pad):
         plain = plain[:-pad]

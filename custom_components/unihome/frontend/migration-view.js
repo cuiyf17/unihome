@@ -641,6 +641,56 @@ function renderOptimizerTab(st, d, busy, s, icon, esc, isZh, panel) {
   </article>` : ""}`;
 }
 
+
+function renderSwitchAsXCard(st, d, busy, s, icon, esc, isZh) {
+  const saxRes = st.sax_res || null;
+  const saxScan = (saxRes && saxRes.scan) || st.sax_scan || null;
+  const saxBusy = !!(busy && busy.has("sax"));
+  const items = Array.isArray(saxScan?.items) ? saxScan.items : [];
+  const dups = Array.isArray(saxScan?.duplicates) ? saxScan.duplicates : [];
+  const migratable = items.filter((it) => it && it.migratable);
+  const keepMap = (d && d.sax_keep && typeof d.sax_keep === "object") ? d.sax_keep : {};
+  const unresolvedSplit = dups.some((g) => g.kind === "active_split_brain" && !keepMap[g.source_entity_id] && !g.canonical_entry_id);
+
+  const dupHtml = dups.filter((g) => g.kind === "active_split_brain").map((g) => {
+    const chosen = keepMap[g.source_entity_id] || g.canonical_entry_id || "";
+    const btns = (g.active_entry_ids || g.entry_ids || []).map((eid) => {
+      const hit = items.find((x) => x.sax_entry_id === eid);
+      const label = (hit && (hit.sax_light_entity_id || hit.sax_title)) || eid;
+      const on = chosen === eid;
+      return `<button type="button" class="chip ${on ? "on" : ""}" aria-pressed="${on}" data-a="lazy" data-mod="migration" data-fn="sax_pick" data-src="${esc(g.source_entity_id)}" data-eid="${esc(eid)}">${esc(label)}</button>`;
+    }).join("");
+    return `<div class="sub-card" style="margin-top:8px"><div class="sub-card-body">
+      <div style="font-size:12.5px;margin-bottom:6px"><b>${isZh ? "重名包装冲突 — 请选择保留为主灯的实体" : "Duplicate Light Wrappers — Pick Canonical Winner"}:</b> <code>${esc(g.source_entity_id)}</code></div>
+      <div class="chips">${btns}</div>
+    </div></div>`;
+  }).join("");
+
+  const rowsHtml = items.slice(0, 24).map((it) => `<div class="row">
+    <div class="name">
+      <b><code>${esc(it.source_entity_id || "")}</code> → <code>${esc(it.sax_light_entity_id || "light.?")}</code></b>
+      <small>${esc(it.sax_title || it.did || "")}${it.light_groups?.length ? ` · ${isZh ? "同步改写灯组" : "Light groups"}: ${esc(it.light_groups.join(", "))}` : ""}</small>
+    </div>
+    <span class="pill ${it.migratable ? "ok" : "warn"}">${esc(it.migratable ? (isZh ? "可无感直转" : "Ready") : (it.duplicate_kind || (it.target_exists ? "Target exists" : "Check")))}</span>
+  </div>`).join("");
+
+  return `<article class="card">
+  <h2>${icon("lightbulb", 20)}<span>${isZh ? "Switch-as-X 开关转灯无感原地收编" : "Switch-as-X In-Place Light Migration"}</span><span class="sp"></span>
+    <span class="acts">
+      <button type="button" class="btn sm" data-a="lazy" data-mod="migration" data-fn="sax_scan" ${saxBusy ? "disabled" : ""}>${icon("magnify", 14, saxBusy ? "spin" : "")}${isZh ? "扫描 Switch-as-X" : "Scan Switch-as-X"}</button>
+      <button type="button" class="btn sm pri" data-a="lazy" data-mod="migration" data-fn="sax_apply" ${saxBusy || !saxScan || (!migratable.length && !dups.length) || unresolvedSplit ? "disabled" : ""}>${icon("check", 14)}${isZh ? "一键原地收编为原生灯" : "Migrate In-Place"}</button>
+    </span>
+  </h2>
+  <p class="muted">${isZh ? "将 Home Assistant 辅助元素 switch_as_x 包装出的 light.* 实体原地继承至 UniHome 原生灯实体（保留原 light entity_id、历史曲线、房间灯组引用并自动刷新 SmartCore HAP/Matter 网桥）。" : "Convert HA switch_as_x light.* wrappers into native UniHome lights in-place while preserving entity_ids, history, light groups, and SmartCore HAP/Matter bridges."}</p>
+  ${saxScan ? `<div class="opt-pills" style="margin-bottom:8px">
+    <span class="pill pri num">${isZh ? "发现包装器" : "Found"}: ${esc(items.length)}</span>
+    <span class="pill ok num">${isZh ? "可直接迁移" : "Migratable"}: ${esc(migratable.length)}</span>
+    ${dups.length ? `<span class="pill warn num">${isZh ? "重复包装组" : "Duplicates"}: ${esc(dups.length)}</span>` : ""}
+  </div>${dupHtml}${rowsHtml || `<p class="muted" style="margin:6px 0 0">${isZh ? "当前未发现指向 UniHome 开关的 switch_as_x 灯包装器。" : "No switch_as_x light wrappers targeting UniHome switches found."}</p>`}` : ""}
+  ${saxRes && saxRes.applied ? `<div class="banner ok" style="margin-top:10px">${icon("check", 16)}<span>${esc(isZh ? `已完成原地收编：迁移 ${(saxRes.migrated || []).length} 项，清理重复 ${(saxRes.removed_duplicates || []).length} 项，自动备份目录 ${saxRes.backup?.tag || "已创建"}` : `Migrated ${(saxRes.migrated || []).length} lights, cleaned ${(saxRes.removed_duplicates || []).length} duplicates.`)}</span></div>` : ""}
+</article>`;
+}
+
 export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
   const s = loc(lang);
   const isZh = isZhLang(lang);
@@ -712,6 +762,7 @@ export function render({ data, busy, esc = _esc, icon, lang, draft, panel }) {
 </article>
 ${renderSources(plan, d, s, esc, isZh)}
 ${renderPreview(plan, st, refState, d, s, icon, esc, isZh)}
+${renderSwitchAsXCard(st, d, busy, s, icon, esc, isZh)}
 ${renderBackups(backups, d, busy, s, icon, esc)}</div>`;
 }
 
@@ -736,6 +787,37 @@ export async function handleAction({ fn, ds, panel, WS }) {
   const s = panel._s;
   const d = lazyDraft(panel, "migration");
   const cur = (s.migration = s.migration || {});
+
+  if (fn === "sax_pick") {
+    const src = ds.src;
+    const eid = ds.eid;
+    if (!src || !eid) return;
+    d.sax_keep = { ...(d.sax_keep || {}), [src]: eid };
+    return panel._render();
+  }
+  if (fn === "sax_scan") {
+    return busyCall(panel, "sax", async () => {
+      const keepMap = (d.sax_keep && Object.keys(d.sax_keep).length) ? d.sax_keep : undefined;
+      const res = await panel._ws(wsCmd(WS, "MIGRATE_SWITCH_AS_X", "unihome/migrate_switch_as_x"), {
+        dry_run: true,
+        ...(keepMap ? { keep_canonical_map: keepMap } : {}),
+      });
+      cur.sax_scan = (res && res.scan) || res;
+      cur.sax_res = null;
+    });
+  }
+  if (fn === "sax_apply") {
+    return busyCall(panel, "sax", async () => {
+      const keepMap = (d.sax_keep && Object.keys(d.sax_keep).length) ? d.sax_keep : undefined;
+      const res = await panel._ws(wsCmd(WS, "MIGRATE_SWITCH_AS_X", "unihome/migrate_switch_as_x"), {
+        dry_run: false,
+        ...(keepMap ? { keep_canonical_map: keepMap } : {}),
+      });
+      cur.sax_res = res;
+      cur.sax_scan = (res && res.scan) || cur.sax_scan;
+      panel._toast?.(panel.t ? panel.t.saved : "Migrated");
+    });
+  }
 
   if (fn === "mig_tab") {
     const nextTab = ds.tab === "optimizer" ? "optimizer" : "migrate";

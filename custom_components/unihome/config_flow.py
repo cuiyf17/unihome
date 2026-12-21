@@ -19,6 +19,7 @@ from .ecosystems.aqara import AQARA_SERVICES as _AQARA_SERVICES
 ensure_core_importable()
 
 _LOG = logging.getLogger(__name__)
+_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def _mode_schema(default: str = MODE_CLOUD) -> vol.Schema:
@@ -303,7 +304,9 @@ class UniHomeConfigFlow(CloudLoginSteps, ReauthSteps, ConfigFlow, domain=DOMAIN)
             if callable(spawn):
                 spawn(coro)
             else:
-                asyncio.get_running_loop().create_task(coro)
+                task = asyncio.get_running_loop().create_task(coro)
+                _CLEANUP_TASKS.add(task)
+                task.add_done_callback(_CLEANUP_TASKS.discard)
         except Exception:
             coro.close()
 

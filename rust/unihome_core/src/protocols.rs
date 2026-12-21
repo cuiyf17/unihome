@@ -729,6 +729,174 @@ pub fn miwifi_fetch_init_info(py: Python<'_>, host: &str, timeout_ms: u64) -> Py
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
+
+#[pyfunction]
+#[pyo3(signature = (key, iv, plaintext, pkcs7 = true))]
+pub fn aes_cbc_encrypt<'py>(
+    py: Python<'py>,
+    key: BytesLike,
+    iv: BytesLike,
+    plaintext: BytesLike,
+    pkcs7: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let k: &[u8; 16] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("AES-128 key must be 16 bytes, got {}", key.len())))?;
+    let iv_arr: &[u8; 16] = iv
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("AES-128 IV must be 16 bytes, got {}", iv.len())))?;
+    let out = maybe_allow_threads!(py, plaintext.len(), {
+        if pkcs7 {
+            Ok(mesh_core::crypto::aes128_cbc_encrypt(k, iv_arr, &plaintext))
+        } else {
+            mesh_core::crypto::aes128_cbc_encrypt_raw(k, iv_arr, &plaintext)
+        }
+    })
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (key, iv, ciphertext, pkcs7 = true))]
+pub fn aes_cbc_decrypt<'py>(
+    py: Python<'py>,
+    key: BytesLike,
+    iv: BytesLike,
+    ciphertext: BytesLike,
+    pkcs7: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let k: &[u8; 16] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("AES-128 key must be 16 bytes, got {}", key.len())))?;
+    let iv_arr: &[u8; 16] = iv
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("AES-128 IV must be 16 bytes, got {}", iv.len())))?;
+    let out = maybe_allow_threads!(py, ciphertext.len(), {
+        if pkcs7 {
+            mesh_core::crypto::aes128_cbc_decrypt(k, iv_arr, &ciphertext)
+        } else {
+            mesh_core::crypto::aes128_cbc_decrypt_raw(k, iv_arr, &ciphertext)
+        }
+    })
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn sha256_bytes<'py>(py: Python<'py>, data: BytesLike) -> Bound<'py, PyBytes> {
+    let out = maybe_allow_threads!(py, data.len(), mesh_core::crypto::sha256_bytes(&data));
+    PyBytes::new_bound(py, &out)
+}
+
+#[pyfunction]
+pub fn hmac_sha256<'py>(py: Python<'py>, key: BytesLike, msg: BytesLike) -> Bound<'py, PyBytes> {
+    let out = maybe_allow_threads!(
+        py,
+        msg.len(),
+        mesh_core::crypto::hmac_sha256(&key, &msg)
+    );
+    PyBytes::new_bound(py, &out)
+}
+
+#[pyfunction]
+pub fn hkdf_sha256<'py>(
+    py: Python<'py>,
+    salt: BytesLike,
+    ikm: BytesLike,
+    info: BytesLike,
+    out_len: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let out = mesh_core::crypto::hkdf_sha256(&salt, &ikm, &info, out_len)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn tplink_klap_encrypt<'py>(
+    py: Python<'py>,
+    key: BytesLike,
+    iv_prefix: BytesLike,
+    sig_key: BytesLike,
+    seq: i32,
+    plaintext: BytesLike,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let k: &[u8; 16] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err("KLAP key must be 16 bytes"))?;
+    if iv_prefix.len() != 12 || sig_key.len() != 28 {
+        return Err(PyValueError::new_err("KLAP session keys are not initialized"));
+    }
+    let seq_bytes = seq.to_be_bytes();
+    let mut iv = [0u8; 16];
+    iv[..12].copy_from_slice(&iv_prefix);
+    iv[12..16].copy_from_slice(&seq_bytes);
+
+    let out = maybe_allow_threads!(py, plaintext.len(), {
+        let ct = mesh_core::crypto::aes128_cbc_encrypt(k, &iv, &plaintext);
+        let mut sig_in = Vec::with_capacity(28 + 4 + ct.len());
+        sig_in.extend_from_slice(&sig_key);
+        sig_in.extend_from_slice(&seq_bytes);
+        sig_in.extend_from_slice(&ct);
+        let sig = mesh_core::crypto::sha256_bytes(&sig_in);
+        let mut frame = Vec::with_capacity(32 + ct.len());
+        frame.extend_from_slice(&sig);
+        frame.extend_from_slice(&ct);
+        frame
+    });
+    Ok(PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+pub fn tplink_klap_decrypt<'py>(
+    py: Python<'py>,
+    key: BytesLike,
+    iv_prefix: BytesLike,
+    sig_key: BytesLike,
+    seq: i32,
+    payload: BytesLike,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let k: &[u8; 16] = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err("KLAP key must be 16 bytes"))?;
+    if iv_prefix.len() != 12 || sig_key.len() != 28 {
+        return Err(PyValueError::new_err("KLAP session keys are not initialized"));
+    }
+    if payload.len() < 48 || !(payload.len() - 32).is_multiple_of(16) {
+        return Err(PyValueError::new_err(format!(
+            "invalid KLAP encrypted payload length: {}",
+            payload.len()
+        )));
+    }
+    let seq_bytes = seq.to_be_bytes();
+    let mut iv = [0u8; 16];
+    iv[..12].copy_from_slice(&iv_prefix);
+    iv[12..16].copy_from_slice(&seq_bytes);
+
+    let pt = maybe_allow_threads!(py, payload.len(), {
+        let sig = &payload[..32];
+        let ct = &payload[32..];
+        let mut sig_in = Vec::with_capacity(28 + 4 + ct.len());
+        sig_in.extend_from_slice(&sig_key);
+        sig_in.extend_from_slice(&seq_bytes);
+        sig_in.extend_from_slice(ct);
+        let expected = mesh_core::crypto::sha256_bytes(&sig_in);
+        if !mesh_core::crypto::ct_eq(sig, &expected) {
+            Err("KLAP response signature mismatch")
+        } else {
+            mesh_core::crypto::aes128_cbc_decrypt(k, &iv, ct)
+                .map_err(|_| "invalid KLAP PKCS7 padding")
+        }
+    })
+    .map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new_bound(py, &pt))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MiioCrypto>()?;
     m.add_class::<Rc4Cipher>()?;
@@ -781,5 +949,12 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(upnp_igd_fetch_description, m)?)?;
     m.add_function(wrap_pyfunction!(upnp_igd_poll_status, m)?)?;
     m.add_function(wrap_pyfunction!(miwifi_fetch_init_info, m)?)?;
+    m.add_function(wrap_pyfunction!(aes_cbc_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(aes_cbc_decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(sha256_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(hmac_sha256, m)?)?;
+    m.add_function(wrap_pyfunction!(hkdf_sha256, m)?)?;
+    m.add_function(wrap_pyfunction!(tplink_klap_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(tplink_klap_decrypt, m)?)?;
     Ok(())
 }

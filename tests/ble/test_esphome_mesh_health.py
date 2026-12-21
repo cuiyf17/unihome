@@ -750,3 +750,58 @@ async def test_stack_fresh_online_checker_suppresses_stale_mesh_probe(tmp_path: 
     fake_central._confirmed_online_dids["sw1"] = now - 5.0
     fake_central.connected = False
     assert tr._fresh_online_checker("sw1") is False
+
+
+def test_15_unverified_command_rotation_backoff_and_silence_offline_plus_rust_engine() -> None:
+    from unihome.core.native import get_native_core
+
+    now = [100.0]
+    cfg = HealthMonitorConfig(
+        startup_grace_min_s=0.0,
+        startup_grace_jitter_s=0.0,
+        direct_jitter_max_s=0.0,
+        fallback_jitter_max_s=0.0,
+        fallback_silence_timeout_s=60.0,
+        probe_max_retries=1,
+        retry_backoff_base_s=0.6,
+        offline_backoff_s=180.0,
+        unverified_offline_timeout_s=300.0,
+    )
+    tracker = MeshHealthTracker(cfg, clock=lambda: now[0], rng=lambda: 0.0)
+    tracker.register("unv_dev", PowerSource.MAINS, now=now[0])
+    tracker.register_probe_candidate("unv_dev", 2, 1, verified=False)
+    tracker.register_probe_candidate("unv_dev", 3, 1, verified=False)
+
+    now[0] = 165.0
+    due, off = tracker.evaluate_due(now=now[0])
+    assert due == ["unv_dev"] and off == []
+    c1 = tracker.select_probe_command("unv_dev")
+    assert c1 is not None and (c1.siid, c1.piid) == (2, 1)
+    assert tracker.record_probe_result("unv_dev", outcome=ProbeOutcome.NO_RESPONSE, cmd=c1, now=now[0]) is None
+
+    # Candidate rotation: next probe selects untried (3, 1) instead of stuck on (2, 1)
+    c2 = tracker.select_probe_command("unv_dev")
+    assert c2 is not None and (c2.siid, c2.piid) == (3, 1)
+    assert tracker.record_probe_result("unv_dev", outcome=ProbeOutcome.NO_RESPONSE, cmd=c2, now=now[0] + 0.6) is None
+    assert tracker.state_of("unv_dev") is HealthState.SUSPECT
+
+    # Once all unverified candidates are exhausted and total radio silence exceeds 300s -> OFFLINE
+    now[0] = 405.0
+    due2, off2 = tracker.evaluate_due(now=now[0])
+    assert off2 == ["unv_dev"]
+    assert tracker.state_of("unv_dev") is HealthState.OFFLINE
+    assert tracker.get("unv_dev").offline_reason == "unverified_silence_timeout"
+
+    # Verify standalone Rust MeshHealthEngine parity
+    core = get_native_core()
+    eng = core.MeshHealthEngine(probe_max_retries=1, unverified_offline_timeout_s=300.0)
+    eng.register("unv_dev", "mains", 100.0, 100.0, 0.0, True)
+    eng.register_probe_candidate("unv_dev", 2, 1, False)
+    eng.register_probe_candidate("unv_dev", 3, 1, False)
+    assert eng.evaluate_due(165.0) == (["unv_dev"], [])
+    assert eng.select_probe_command("unv_dev")[:2] == (2, 1)
+    assert eng.record_probe_no_response("unv_dev", 165.0, (2, 1, False)) is None
+    assert eng.select_probe_command("unv_dev")[:2] == (3, 1)
+    assert eng.record_probe_no_response("unv_dev", 165.6, (3, 1, False)) is None
+    assert eng.evaluate_due(405.0)[1] == ["unv_dev"]
+    assert eng.state_of("unv_dev") == "offline"
