@@ -9,9 +9,9 @@
 
 [English](#english) · [简体中文](#中文) · [Install Guide](docs/INSTALL.md) · [Tutorials](docs/TUTORIAL.md) · [FAQ](docs/FAQ.md) · [Changelog](CHANGELOG.md)
 
-> All screenshots below are rendered from the **UniHome `v0.5.0`** panel using sanitized demo data—**no real device DIDs, accounts, IPs, MACs, meter IDs, utility offices, bridge ports, or private endpoints are included**.
+> All screenshots below are rendered from the **UniHome** panel using sanitized demo data—**no real device DIDs, accounts, IPs, MACs, meter IDs, utility offices, bridge ports, or private endpoints are included**.
 >
-> 下列界面截图均基于 **UniHome `v0.5.0`** 前端面板与脱敏演示数据生成，**不含任何真实设备 DID、账号、IP、MAC、电表户号、供电单位、桥接端口或自定义接口地址**。
+> 下列界面截图均基于 **UniHome** 前端面板与脱敏演示数据生成，**不含任何真实设备 DID、账号、IP、MAC、电表户号、供电单位、桥接端口或自定义接口地址**。
 
 ![UniHome Devices View / 设备控制面板](docs/ui/devices.png)
 
@@ -43,8 +43,8 @@
 
 | Project | Role | When to Choose |
 | --- | --- | --- |
-| **[UniHome](https://github.com/elvin-li/unihome)** *(this repo)* | Unified multi-ecosystem HA integration (15+ LAN brands, WebRTC, BLE Mesh, Energy, AI, Migration) | **Primary whole-home entry**: install this alone if you run HA `2026.9+` and want everything in one panel |
-| **[XiaomiHub](https://github.com/elvin-li/xiaomihub)** | Standby Xiaomi Central Hub, failover & local BLE/Mesh 2.0 gateway | Add high-availability central-hub failover, Geek UI auto-login, or Link-TCP `:18089` acceleration for UniHome |
+| **[UniHome](https://github.com/elvin-li/unihome)** *(this repo)* | Unified multi-ecosystem HA integration (16+ LAN brands, WebRTC, BLE Mesh, Energy, AI, Migration) | **Primary whole-home entry**: install this alone if you run HA `2026.9+` and want everything in one panel |
+| **[XiaomiHub](https://github.com/elvin-li/xiaomihub)** | Single-binary Rust (`~14 MB` RAM) Xiaomi Central Hub standby, failover & local BLE/Mesh 2.0 gateway | Add high-availability central-hub failover, Geek UI auto-login, or frame-authenticated Link-TCP `:18089` acceleration for UniHome |
 | **[ESPHome Xiaomi Mesh](https://github.com/elvin-li/esphome-xiaomi-mesh)** | Standalone Xiaomi BLE Mesh 1.0/2.0 & passive BLE bridge via stock ESP32 proxies | **Mesh-only / standalone Docker/HAOS/N1** deployments; unnecessary alongside UniHome |
 | **[ESPHome Daikin BRY88AB151K](https://github.com/elvin-li/esphome-daikin-bry88ab151k)** | Solder-free wireless ESPHome firmware for Daikin BRY88AB151K air monitor | Low-cost CO₂ + PM2.5 + TVOC + T/H monitor acting as an Active BLE Proxy + `0x2A` Mesh TX node for UniHome |
 | **[ZhongHong Local VRF](https://github.com/elvin-li/zhonghong-local)** | Zero-dependency `<1 ms` ZhongHong VRF AC integration (`UDP 43708` / `TCP 9999`) | **ZhongHong-only** setups without installing UniHome |
@@ -54,13 +54,14 @@
 
 | Area | Highlights |
 | --- | --- |
+| **Ultra-Fast Response & Phase-2 Lifeguard** | `0.1–0.4 ms` pure-Rust microkernel overhead, `<5 ms` local hub direct, `SmartCoreIoHub` native Rust I/O & HAOS memory slimming, `LINK-01` frame-authenticated Link-TCP, `10–20s` near-field mains outage detection (`2–6s` on control failure, `0ms` instant recovery), Plan A zero-wake Wi-Fi, 7-category multi-gateway offline authority, Linp/BLE push-only local links & button bridging |
 | **Multi-Path MIoT Router** | Dynamically picks the lowest `p50` healthy route across `xiaomihub`, dual rooted gateways (`local_standby`), dual Xiaomi central hubs, `miio LAN`, and cloud standby with per-path circuit breakers |
 | **Sub-5ms Central Fast-Link** | Router SSH RAM relay (`<5 ms`) or zero-config SSH tunnel to bypass external mTLS without touching router flash |
 | **4-Tab Modal & Local Light Groups** | Compact cards with **Control / Feature Settings / Status & Logs / Device Settings** modal, multi-home `Home - Room` assignment & sorting, and local light groups featuring `sync_on_off` Flex-switch reconciliation & `hide_members` |
 | **Multi-Brand LAN & HVAC** | Zero-dependency native **Gree**, **Midea (`171PNL01` VRF)**, **Daikin**, **Panasonic (SmartApp + Overseas ECHONET Lite / TaiSEIA 101)**, **AUX / Broadlink**, **Tuya Local**, **Haier uSS v2**, **Bosch / Siemens Home Connect (`EI v2` + cloud merge)**, **ZhongHong VRF**, **Aqara**, **TP-Link Kasa/Tapo**, **Shelly**, **Yeelight**, **WiZ**, and **Philips Hue (`CLIP v2 SSE`)** |
 | **SmartCore Rust Bridges (HomeKit + Matter 1.3 + Gemini)** | In-process pure-Rust **HomeKit Bridge zero-re-pairing takeover (`smartcore-hap`)**, **Matter 1.3 Dynamic Bridge (`smartcore-matter`)** (no Node.js / `python-matter-server`, Multi-Admin up to 5 Fabrics + one-click `home-assistant-matter-hub` migrator), and **Gemini Home (`smartcore-gemini`)** synchronized via `OmniSwitchboard` with loop suppression |
-| **Lossless WebRTC Video & Locks** | On-demand 60 s hibernating `go2rtc` (immune to Clash Verge Fake-IP / TUN) + WebSocket fallback: **Aqara G2H** RAM `:8554` RTSP + `940nm` IR switch + reboot auto-heal, **G2H Pro/G3**, **EZVIZ / Hikvision / Dahua**, **Xiaomi P2P** 2FA & wakeup retries, and **ONVIF / Tapo** |
-| **BLE Mesh Self-Heal, Rooms & Color** | Automatic factory-reset self-healing for BLE Mesh switches/breakers, nearest-room auto-join by RSSI, plus ESP32 proxy Xiaomi Mesh 1.0/2.0 (`Light HSL`) & multi-brand passive BLE |
+| **Lossless WebRTC Video, Archive & Locks** | On-demand 60 s hibernating `go2rtc` (immune to Clash Verge Fake-IP / TUN) + WebSocket fallback: **Aqara G2H** RAM `:8554` RTSP + `940nm` IR switch + reboot auto-heal, **G2H Pro/G3**, **EZVIZ / Hikvision / Dahua**, **Xiaomi P2P** 2FA, wakeup retries & local event archive, and **ONVIF / Tapo** |
+| **BLE Mesh Self-Heal, Rooms & Sync** | Automatic factory-reset self-healing for BLE Mesh switches/breakers, nearest-room auto-join by RSSI, Mi Home room & deleted-device sync, vacuum cloud map snapshots, plus ESP32 proxy Xiaomi Mesh 1.0/2.0 (`Light HSL`) & multi-brand passive BLE |
 | **ESPHome Seamless Takeover** | Zero-overhead ESPHome node/YAML/OTA management plus race-free entity ID handover (no `_2` suffixes) |
 | **Energy, AI & Migration** | Multi-account **SGCC 95598** & **CSG** billing sync, natural-language AI + deterministic HA rule compilation, XiaoAI voice bridge, and SHA-256 snapshot migration/rollback across 6 legacy integrations |
 
@@ -128,7 +129,7 @@ The **Apple / Google / Matter Bridges** sub-tab provides **Multi-Ecosystem Smart
 
 #### SmartCore Pure-Rust Bridges: Zero-Re-Pairing HomeKit & Matter 1.3 Takeover
 
-Starting in `v0.6.0`, the single zero-GIL `unihome_core` native module embeds three native gateway engines with zero external daemons, no Node.js, and no `python-matter-server`:
+The single zero-GIL `unihome_core` native module embeds three native gateway engines with zero external daemons, no Node.js, and no `python-matter-server`:
 
 * **Native Rust HomeKit Bridge Takeover (`smartcore-hap`)**:
   * Pure-Rust HAP R2 accessory server (`SRP-6a`, `Ed25519`, `X25519`, ChaCha20-Poly1305 AEAD, TLV8, and 20 ms `EVENT/1.0` coalescing).
@@ -159,8 +160,8 @@ Measured via `python -m bench.gate` (`44/44` gates passing) and verified against
 
 * **Startup & Memory**: `startup.imports_ms ~31.4 ms`; `500` devices / `2,500` entities idle RSS **`~49.0 MB`**.
 * **Latency & Rendering**: `500`-entity fanout `p99 ~1.5 ms`; panel first render `~12.6 ms`; incremental HA state update **`~0.6 ms`**.
-* **SmartCore Bridges (`v0.6.0`)**: `150`-device HAP registration **`3.29 ms`**, Matter 1.3 registration **`18.76 ms`**, `OmniSwitchboard` dispatch **`1.23 ms`**; dual-bridge `150`-device incremental RSS **`+8.62 MB`**; Gemini context compression **`88.34%`** (**`89.21%`** measured on a live 537-device HA instance) with **`216.6 µs`** average fast-intent match.
-* **Compact Bundles & Native Rust Core**: Feature-gated zero-GIL `unihome_core` `.abi3.so` (embedding `.rodata` catalogs, BLE Mesh, Crypto, Media, HAP, Matter, and Gemini) ships both per-architecture slim zips (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, etc.) and the universal HACS/Marketplace `unihome.zip` backed by **`5,655+`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
+* **SmartCore Bridges**: `150`-device HAP registration **`3.29 ms`**, Matter 1.3 registration **`18.76 ms`**, `OmniSwitchboard` dispatch **`1.23 ms`**; dual-bridge `150`-device incremental RSS **`+8.62 MB`**; Gemini context compression **`88.34%`** (**`89.21%`** measured on a live 537-device HA instance) with **`216.6 µs`** average fast-intent match.
+* **Compact Bundles & Native Rust Core**: Feature-gated zero-GIL `unihome_core` `.abi3.so` (embedding `.rodata` catalogs, BLE Mesh, Crypto, Media, HAP, Matter, and Gemini) ships both per-architecture slim zips (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, etc.) and the universal HACS/Marketplace `unihome.zip`; **`414K+`** source lines across **`1,189`** files backed by **`5,655+`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
 
 ### Quick FAQ (English)
 
@@ -179,7 +180,7 @@ No. UniHome bundles both the ESPHome BLE Mesh proxy pool and the ZhongHong VRF L
 <details>
 <summary><strong>3. Why did WebRTC spin forever when Clash Verge / TUN / Fake-IP is active?</strong></summary>
 
-`v0.3.7+` strips proxy env vars when launching `go2rtc`, filters out `198.18.0.0/15` Fake-IP and `utun*`/`tun*` ICE candidates, binds physical LAN IPv4 addresses, and retries cold-start timeouts transparently.
+UniHome strips proxy env vars when launching `go2rtc`, filters out `198.18.0.0/15` Fake-IP and `utun*`/`tun*` ICE candidates, binds physical LAN IPv4 addresses, and retries cold-start timeouts transparently.
 </details>
 
 <details>
@@ -245,8 +246,8 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 
 | 项目 | 定位与职责 | 适用场景与选型建议 |
 | --- | --- | --- |
-| **[UniHome](https://github.com/elvin-li/unihome)**（当前项目） | 全屋多生态本地统一 HA 集成（15+ 品牌直连 / WebRTC / BLE Mesh / 能源 / AI / 迁移） | **全屋主入口**：已有 HA `2026.9+` 且希望用一套统一面板管全屋设备与视频/能源/AI，装它即可 |
-| **[XiaomiHub](https://github.com/elvin-li/xiaomihub)** | 小米中枢备网关、容灾接管与纯本地 BLE / Mesh 2.0 网关（~27 MB / ~95 MB） | 需给家里小米主中枢做容灾热备、开启极客版自动免密登录，或通过 Link-TCP `:18089` 为 UniHome 加速 |
+| **[UniHome](https://github.com/elvin-li/unihome)**（当前项目） | 全屋多生态本地统一 HA 集成（16+ 品牌直连 / WebRTC / BLE Mesh / 能源 / AI / 迁移） | **全屋主入口**：已有 HA `2026.9+` 且希望用一套统一面板管全屋设备与视频/能源/AI，装它即可 |
+| **[XiaomiHub](https://github.com/elvin-li/xiaomihub)** | 单文件原生 Rust 小米中枢备网关、容灾接管与纯本地 BLE / Mesh 2.0 网关（~14 MB 内存，零 Python/`qemu-arm`） | 需给家里小米主中枢做容灾热备、开启极客版自动免密登录，或通过帧认证 Link-TCP `:18089` 为 UniHome 加速 |
 | **[ESPHome Xiaomi Mesh](https://github.com/elvin-li/esphome-xiaomi-mesh)** | 用普通 ESP32 蓝牙代理或本机蓝牙，免小米网关接入小米 BLE Mesh 与被动蓝牙 | **只需轻量级蓝牙 Mesh 接入**（HACS / 独立 Docker / HAOS / N1 纯代理）；若已安装 UniHome 无需重复安装 |
 | **[ESPHome Daikin BRY88AB151K](https://github.com/elvin-li/esphome-daikin-bry88ab151k)** | 大金空气质量检测仪全程免拆机无线直刷 ESPHome 预编译固件 | 低成本获取高精度 CO₂ + PM2.5 + TVOC + 温湿度，并顺便为 UniHome / HA 提供分布式蓝牙代理与 `0x2A` 发射能力 |
 | **[ZhongHong Local VRF](https://github.com/elvin-li/zhonghong-local)** | 中弘中央空调 VRF `<1 ms` 零依赖 HA 集成（`UDP 43708` / `TCP 9999`） | **只需单独接入中弘中央空调**（B17 / `HAIF-Hi32`）；若已安装 UniHome 可直接在「多生态」内接入 |
@@ -256,13 +257,14 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 
 | 模块 | 核心特性 |
 | --- | --- |
+| **极速响应与 Phase-2 Lifeguard** | 纯 Rust 微内核自身开销仅 `0.1–0.4 ms`，硬件中枢直连 `<5 ms`；内置 `SmartCoreIoHub` 原生 Rust I/O 接管与 HAOS 瘦身体检、`LINK-01` 帧认证 Link-TCP；常电近场 `10–20s` 发现断电（控制异常 `2–6s` 确认、上电 `0ms` 秒恢复），Plan A Wi-Fi 零唤醒防误离线、7 类设备多网关离线权收敛，支持领普 Linp 与蓝牙纯推送本地链路识别及按键事件桥接 |
 | **MIoT 多链路路由** | `xiaomihub`、双已 Root 多模网关（`local_standby` 自动热备不抢占）、双米家中枢本地 TLS/SSH 直连、`miio LAN` 与云端兜底动态按 `p50` 延迟选优，自动熔断与全链路休眠省电退避 |
 | **硬件中枢快速直连** | 支持路由 SSH 内存转发或 SSH 隧道绕过外部 mTLS，实测本地中枢往返 **`~1–2 ms`**，不写入路由器闪存 |
 | **米家同款弹窗与本地灯组** | 单行紧凑设备卡片 + 四合一弹窗（**设备控制 / 功能设置 / 状态与日志 / 设备设置**）；支持本地灯组、灵动防分叉 `sync_on_off` 同步、HA 仅暴露灯组 `hide_members` 及成员设置直达；支持多家庭默认展示、`家庭 - 房间` 归属与排序 |
 | **多品牌与暖通本地直连** | 零三方库原生实现 **格力 (UDP 7000 V1/V2 + 商用风管机双向同步)**、**美的 (V2/V3 + `171PNL01` VRF)**、**大金 (HTTP/SkyFi)**、**松下 (国内 SmartApp / 境外 ECHONET Lite & TaiSEIA 101)**、**奥克斯 / 博联 (UDP 80)**、**涂鸦本地 (`TCP 6668` v3.1–v3.5)**、**海尔 uSS v2**、**博世 / 西门子 Home Connect (TLS-PSK/AES-CBC + 云端扩展合并)**、**中弘 VRF**、**绿米 Aqara (`whois`)**、**TP-Link Kasa & Tapo (`9999`/KLAP v2)**、**Shelly Gen1–Gen3**、**Yeelight**、**WiZ** 与 **Philips Hue (`CLIP v2 SSE`)** |
 | **SmartCore 原生 Rust 桥接（HomeKit + Matter 1.3 + Gemini）** | 同一个 `unihome_core` `.abi3.so` 内原生实现 **HomeKit Bridge 无损接管（`smartcore-hap`）**、**纯 Rust Matter 1.3 Bridge（`smartcore-matter`，免 Node.js/`python-matter-server`，支持 Google Home / Apple Home 多生态并存与 HAMH 一键迁移）** 与 **Gemini Home 本地语义中枢（`smartcore-gemini`）**，通过 `OmniSwitchboard` 毫秒级防回环内存直通 |
-| **原画 WebRTC 视频与门锁猫眼** | 内置按需 60 秒休眠 `go2rtc`（免疫 Clash Verge Fake-IP / TUN）与 WebSocket 信令回退：支持 **Aqara G2H** `/tmp/camera` 纯内存态 `:8554` 双码流 RTSP + `940nm` 红外开关（零改写 Flash、保留 HomeKit/HKSV、支持断电自动重补）、**G2H Pro / G3**、**萤石 / 海康 / 大华** RTSP 预设、**米家 P2P 猫眼门锁** 2FA 唤醒点播、**ONVIF / Tapo** 免 `ffmpeg` 直通 |
-| **BLE Mesh 自愈、就近入房与彩光** | **BLE Mesh 开关/通断器连按重置自动自愈**（通过最强信号网关重配网绑定并自动恢复名称、房间、实体 ID 与灵动模式）、**新设备自动发现与按 RSSI 就近分配房间**；复用标准 ESPHome 蓝牙代理支持小米 Mesh 1.0/2.0（含 SIG Light HSL 彩光与群组多播）与多品牌被动蓝牙 |
+| **原画 WebRTC 视频、录像归档与门锁猫眼** | 内置按需 60 秒休眠 `go2rtc`（免疫 Clash Verge Fake-IP / TUN）与 WebSocket 信令回退：支持 **Aqara G2H** `/tmp/camera` 纯内存态 `:8554` 双码流 RTSP + `940nm` 红外开关（零改写 Flash、保留 HomeKit/HKSV、支持断电自动重补）、**G2H Pro / G3**、**萤石 / 海康 / 大华** RTSP 预设、**米家 P2P 猫眼门锁** 2FA 唤醒点播与本地事件录像归档、**ONVIF / Tapo** 免 `ffmpeg` 直通 |
+| **BLE Mesh 自愈、双向同步与彩光** | **BLE Mesh 开关/通断器连按重置自动自愈**（通过最强信号网关重配网绑定并自动恢复名称、房间、实体 ID 与灵动模式）、**新设备自动发现与按 RSSI 就近分配房间**、米家改房/删设备双向同步与扫地机云端地图快照；复用标准 ESPHome 蓝牙代理支持小米 Mesh 1.0/2.0（含 SIG Light HSL 彩光与群组多播）与多品牌被动蓝牙 |
 | **ESPHome 无感接管** | 零开销 ESPHome 节点、YAML 在线编辑校验与 OTA 管理；禁用官方 ESPHome 后可原样无 `_2` 冲突无缝接管实体 ID |
 | **国网 / 南网能源 · AI · 迁移** | 支持国家电网 95598 与南方电网（粤桂云贵琼）多户号阶梯/分时电价自动写入 HA 能源统计；内置 AI 控家、本地规则编译与小爱语音桥；兼容 6 大旧集成且支持 SHA-256 一键无损回滚 |
 
@@ -344,7 +346,7 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 
 #### SmartCore 纯 Rust 原生网关：HomeKit 与 Matter 1.3 Bridge 无损接管
 
-从 `v0.6.0` 起，UniHome 在同一个无 GIL Rust `unihome_core` 原生微内核中内聚了三大跨生态桥接引擎（零额外守护进程、免 Node.js、免 `python-matter-server`）：
+UniHome 在同一个无 GIL Rust `unihome_core` 原生微内核中内聚了三大跨生态桥接引擎（零额外守护进程、免 Node.js、免 `python-matter-server`）：
 
 * **HomeKit Bridge 原生 Rust 无损接管（`smartcore-hap`）**：
   * 纯 Rust 实现 HAP R2 服务端（`SRP-6a`、`Ed25519`、`X25519`、`ChaCha20-Poly1305` AEAD、TLV8、`EVENT/1.0` 20 ms 微批合包推送）。
@@ -395,9 +397,9 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 
 * **冷启动导入与内存占用**：核心模块冷导入 `~31.4 ms`；`500` 台设备 / `2,500` 实体静默常驻内存（RSS）约 **`49.0 MB`**。
 * **端到端扇出与页面渲染**：500 实体事件端到端 `p99` 延迟 **`~1.5 ms`**；前端首次渲染 `~12.6 ms`，HA 状态变更局部刷新 **`~0.6 ms`**。
-* **SmartCore 双桥实测（`v0.6.0`）**：150 设备 HAP 注册 **`3.29 ms`**、Matter 1.3 注册 **`18.76 ms`**、`OmniSwitchboard` 150 设备分发 **`1.23 ms`**；HAP + Matter 双桥 150 设备并发增量内存仅 **`+8.62 MB`**；Gemini Home 状态图压缩率 **`88.34%`**（真实 537 设备 HA 环境实测 **`89.21%`**），高频本地指令快筛平均 **`216.6 µs`**。
+* **SmartCore 双桥实测**：150 设备 HAP 注册 **`3.29 ms`**、Matter 1.3 注册 **`18.76 ms`**、`OmniSwitchboard` 150 设备分发 **`1.23 ms`**；HAP + Matter 双桥 150 设备并发增量内存仅 **`+8.62 MB`**；Gemini Home 状态图压缩率 **`88.34%`**（真实 537 设备 HA 环境实测 **`89.21%`**），高频本地指令快筛平均 **`216.6 µs`**。
 * **精简包体与原生微内核**：内置纯 Rust 无 GIL 原生微内核 `unihome_core`（按模块 Cargo Feature 裁剪，含 `.rodata` 只读规格索引 + BLE Mesh / Crypto / Media / HAP / Matter / Gemini 引擎），提供单架构精简 zip（`linux-x86_64-musl`、`linux-aarch64-musl`、`darwin-arm64` 等）及含全 6 架构 `.abi3.so` 的 HACS / 市场通用包 `unihome.zip`。
-* **全量测试覆盖**：**`5,655+`** 项自动化单元与集成测试、`ruff` 静态检查、`hassfest` / `hacs` 校验与实时 HA 零阻塞告警校验。
+* **工程规模与全量测试**：**`41.4 万+`** 行源码（`1,189` 个文件）、**`5,655+`** 项自动化单元与集成测试、`ruff` 静态检查、`hassfest` / `hacs` 校验与实时 HA 零阻塞告警校验。
 
 ### 高频问答精选（FAQ）
 
@@ -424,13 +426,13 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 <details>
 <summary><strong>4. 宿主机开启 Clash Verge / TUN / Fake-IP 后 WebRTC 视频黑屏或一直转圈？</strong></summary>
 
-`v0.3.7+` 已在调起 `go2rtc` 时自动剥离代理环境变量，并屏蔽 `198.18.0.0/15` Fake-IP 与 `utun*`/`tun*` 虚拟候选地址，仅绑定物理局域网网卡 IPv4 并支持冷启动自动重试。
+UniHome 已在调起 `go2rtc` 时自动剥离代理环境变量，并屏蔽 `198.18.0.0/15` Fake-IP 与 `utun*`/`tun*` 虚拟候选地址，仅绑定物理局域网网卡 IPv4 并支持冷启动自动重试。
 </details>
 
 <details>
 <summary><strong>5. 广东 / 广西 / 云南 / 贵州 / 海南地区怎么查电费？提示 <code>cached bad password</code> 怎么办？</strong></summary>
 
-上述五省区请在 **UniHome → 能源** 顶部切换至 **「南方电网 (CSG)」**（支持扫码/短信登录）。若国网遇到 `cached bad password`，升级至 `v0.3.4+` 后在能源页重新点击保存即可自动清除缓存并恢复同步。
+上述五省区请在 **UniHome → 能源** 顶部切换至 **「南方电网 (CSG)」**（支持扫码/短信登录）。若国网遇到 `cached bad password`，升级至最新版后在能源页重新点击保存即可自动清除缓存并恢复同步。
 </details>
 
 <details>

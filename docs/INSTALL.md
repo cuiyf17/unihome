@@ -127,7 +127,7 @@ unihome:
 
 * **Home Assistant `2026.9.0` or newer** (HA `2026.11+` supports built-in Marketplace one-click links).
 * **Zero extra PyPI installation** in the repository manifest (`requirements: []`); the release `unihome.zip` bundles `_lib/unihome` cleanly.
-* **Single config entry**: All Xiaomi accounts, multi-home filters, BLE Mesh proxies, and 15+ LAN ecosystems live inside one unified sidebar panel.
+* **Single config entry**: All Xiaomi accounts, multi-home filters, BLE Mesh proxies, and 16+ LAN ecosystems live inside one unified sidebar panel.
 
 ### 2. Installation Options
 

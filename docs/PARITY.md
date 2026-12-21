@@ -1,6 +1,6 @@
-# UniHome Feature Parity Matrix (`v0.1.6`)
+# UniHome Feature Parity Matrix (`v0.6.20`)
 
-UniHome is a local-first, multi-path Home Assistant integration and standalone daemon for Xiaomi / MIoT, Aqara, ESPHome, BLE, and multi-ecosystem devices. This document provides a technical feature parity matrix comparing **UniHome (`v0.1.6`)** against **XiaomiGateway3 (`4.3.0`)**, **hass-xiaomi-miot (`1.1.6`)**, and **ha_xiaomi_home (`v0.5.0`)**.
+UniHome is a local-first, pure-Rust `unihome_core` Home Assistant integration and standalone daemon for Xiaomi / MIoT, Aqara, ESPHome, BLE Mesh, SmartCore HomeKit/Matter 1.3/Gemini Home bridges, and 16+ multi-ecosystem LAN brands. This document provides a technical feature parity matrix comparing **UniHome (`v0.6.20`)** against **XiaomiGateway3 (`4.3.0`)**, **hass-xiaomi-miot (`1.1.6`)**, and **ha_xiaomi_home (`v0.5.0`)**.
 
 Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicable.
 
@@ -8,9 +8,9 @@ Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicabl
 
 ## 1. Architecture & Protocol Summary
 
-| Dimension | XiaomiGateway3 (`4.3.0`) | hass-xiaomi-miot (`1.1.6`) | ha_xiaomi_home (`v0.5.0`) | UniHome (`v0.1.6`) |
+| Dimension | XiaomiGateway3 (`4.3.0`) | hass-xiaomi-miot (`1.1.6`) | ha_xiaomi_home (`v0.5.0`) | UniHome (`v0.6.20`) |
 | --- | --- | --- | --- | --- |
-| Primary control model | Rooted stock gateway internal MQTT | miio LAN UDP polling + MIoT cloud HTTP | Central Hub local TLS MQTT + LAN + Cloud MQTT/HTTP | Multi-path latency-ranked router across 6 transports + direct BLE + platform bridges |
+| Primary control model | Rooted stock gateway internal MQTT | miio LAN UDP polling + MIoT cloud HTTP | Central Hub local TLS MQTT + LAN + Cloud MQTT/HTTP | Pure-Rust `unihome_core` / `SmartCoreIoHub` microkernel (`0.1–0.4 ms` overhead) + latency-ranked multi-path router + 16+ brand LAN drivers |
 | Local push sources | Rooted gateway MQTT (Zigbee, BLE, Mesh, Matter) | None (polling only) | Central Hub TLS MQTT; optional LAN subscribe | `xiaomihub` link/MQTT, `gateway_root` MQTT, `central_mips` TLS/LAN/SSH, `miio_lan` subscribe, direct BLE/BTHome |
 | Automatic path failover | N (single gateway path) | P (manual per-entity flags) | P (central > LAN > cloud, coarse) | Y (`TransportRouter`: local-first invariant, p50 latency ranking, circuit breakers, hedged reads, write failover) |
 | Non-idempotent action safety | N | N | N | Y (`AmbiguousTransportError` prevents duplicate `call_action` retries on mid-flight disconnects) |
@@ -25,7 +25,7 @@ Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicabl
 
 ## 2. Transports, Latency & Multi-Path Routing
 
-| Feature | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.1.6`) | UniHome Implementation |
+| Feature | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.6.20`) | UniHome Implementation |
 | --- | --- | --- | --- | --- | --- |
 | Local `xiaomihub` fast link | N | N | N | Y (binary TCP/Unix link + MQTT fallback) | `unihome/transports/xiaomihub/` |
 | Rooted gateway local push | Y (`openmiio_agent`) | N | N | Y (explicit confirm-gated wizard, `lumi`/BLE/Mesh converters, `:1883` attach) | `unihome/transports/gateway_root/` |
@@ -47,7 +47,7 @@ Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicabl
 
 ## 3. Home Assistant Platforms (`25` in UniHome)
 
-| Platform | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.1.6`) |
+| Platform | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.6.20`) |
 | --- | --- | --- | --- | --- |
 | `sensor` / `binary_sensor` | Y | Y | Y | Y |
 | `switch` / `light` | Y | Y | Y | Y |
@@ -71,7 +71,7 @@ Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicabl
 
 ## 4. Entities, Spec Normalization & Localization
 
-| Feature | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.1.6`) |
+| Feature | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.6.20`) |
 | --- | --- | --- | --- | --- |
 | Bundled offline market catalog | 563 models | 1,125 LAN models | 823 LAN models | **15,185** released `miot-spec-v2` models (`miot_models.json.gz`), ~4–6 ms search |
 | Unified spec normalization table | Converters | `device_customizes.py` (579) | `spec_filter` / `spec_modify` / `spec_add` | `spec_patches.json` (**155** URN entries: 17 drop, 11 add, 89 modify, 39 aliases; schema-validated, zero `eval`) + **499** `miot_customizes` |
@@ -86,7 +86,7 @@ Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicabl
 
 ## 5. Diagnostics, Device Triggers, Migration & Ecosystem Features
 
-| Feature | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.1.6`) |
+| Feature | XiaomiGateway3 | hass-xiaomi-miot | ha_xiaomi_home | UniHome (`v0.6.20`) |
 | --- | --- | --- | --- | --- |
 | HA integration & device diagnostics (`diagnostics.py`) | Y | N | N | Y (`async_redact_data`, IP/MAC masking, log scrubbing, router metrics, `spec_error`, `spec_patches` summary, `customizes` match report) |
 | HA device automation triggers (`device_trigger.py`) | Y (button actions) | N | N | Y (MIoT spec events, Zigbee/BLE/Mesh actions, binary/lock state transitions; fires even when entity is disabled) |
@@ -96,9 +96,11 @@ Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicabl
 | Cloud account per entry | N (1 cloud entry) | 1 per account | 1 per account | 1 active cloud account per entry with one-click account switching (`切换账号`) |
 | Independent `xiaomi_home` storage discovery | N | N | - | Y (`import_xh.py`: SHA-256 verified token & cert discovery with independent `client_id` rotation) |
 | Seamless Migration & Rollback Assistant | N | N | N | Y (`migration.py`, `migration-view.js`, `unihome migrate` CLI: scan 6 source integrations, SHA-256 backups, lossless one-click rollback) |
-| Multi-Ecosystem Protocol Hub | N | N | N | Y (`ecosystems.py`, `ecosystems-view.js`: Thread/OTBR, Zigbee, Aqara, Matter, HomeKit, BLE, LAN IoT) |
-| Persistent ESPHome node bridge & OTA | N | N | N | Y (`esphome_bridge.py`: persistent connections, 8 entity domains, OTA & core updates) |
-| Energy & State Grid (SGCC / 95598) | N | Cloud power-cost stats | N | Y (`sgcc_hub.py`, `energy-view.js`: pure-HTTP sync, tiered tariffs, HA Energy statistics calibration, daily quota guard) |
+| Multi-Ecosystem Hub & SmartCore Rust Bridges | N | N | N | Y (16+ native LAN brands, native Rust HomeKit HAP R2, Matter 1.3 Multi-Admin, Gemini Home & `OmniSwitchboard` `1.23 ms` dispatch) |
+| Offline Health & Zero-Wake Wi-Fi | N | N | N | Y (Phase-2 Lifeguard three-state health: `10–20s` near-field mains outage, `2–6s` control-failure confirm, `0ms` recovery; Plan A zero-wake Wi-Fi; 7-category authority; Linp/BLE push-only local links) |
+| Persistent ESPHome node bridge & OTA | N | N | N | Y (`esphome_bridge.py`: persistent connections, 8 entity domains, YAML/OTA & core updates, race-free takeover) |
+| Grid Energy (SGCC & CSG) & WebRTC Video | N | Cloud power-cost stats | N | Y (SGCC 95598 + CSG billing/TOU tariffs, HA Energy statistics; on-demand `go2rtc` WebRTC & local camera/peephole event archive) |
+| Automated Test Suite | - | - | - | **5,655+** automated tests (`ruff`, `hassfest`/`hacs`, 44 perf gates) |
 | Rooted gateway & Aqara LAN tools | Y (`openmiio`) | N | N | Y (confirm-gated `gateway_control` service + panel buttons + native Aqara LAN + Haier bridge) |
 
 ---
@@ -107,4 +109,3 @@ Legend: **Y** supported, **P** partial, **N** not supported, **-** not applicabl
 
 1. **Additional UI languages**: expanding from 13 toward the 21-language union (`cs`, `el`, `hu`, `ko`, `pl`, `ro`, `uk`, `vi`).
 2. **Gateway EZSP radio socket & Matter on MGW2**: optional advanced gateway radio exposure and Matter topic decoding.
-3. *(Done in `v0.1.26`)*: **Camera platform** (`camera.py`, 25th HA platform) & **Daemon MQTT discovery parity** (`climate`, `fan`, `cover`, `vacuum`).
