@@ -5,7 +5,7 @@ use pyo3::exceptions::PyOSError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 #[pyclass(name = "TelemetryGate")]
@@ -177,12 +177,12 @@ pub fn content_fingerprint_hex(data: BytesLike) -> String {
 #[pyo3(signature = (path, data, mode = None, fsync = false))]
 pub fn atomic_write_if_changed(
     py: Python<'_>,
-    path: &str,
+    path: PathBuf,
     data: BytesLike,
     mode: Option<u32>,
     fsync: bool,
 ) -> PyResult<bool> {
-    py.allow_threads(|| mesh_core::persist::atomic_write_if_changed(Path::new(path), &data, mode, fsync))
+    py.allow_threads(|| mesh_core::persist::atomic_write_if_changed(&path, &data, mode, fsync))
         .map_err(|e| PyOSError::new_err(e.to_string()))
 }
 

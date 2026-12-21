@@ -487,6 +487,9 @@ class UniHomeEntity(Entity):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get("_unrecorded_attributes")
+        if own is not None and not UniHomeEntity._unrecorded_attributes.issubset(own):
+            return
         merged: set[str] = set()
         for base in cls.__mro__:
             attrs = getattr(base, "_unrecorded_attributes", None)

@@ -18,6 +18,7 @@ use pyo3::types::{
 };
 use serde_json::Value;
 use std::borrow::Cow;
+use std::io::Write;
 use std::sync::Mutex;
 
 // ---------------------------------------------------------------------------
@@ -529,6 +530,19 @@ pub fn daikin_parse_response<'py>(
 // 6. Native Wire JSON (`serde_json` fallback accelerator when `orjson` is absent)
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn write_u16_hex_escape(buf: &mut Vec<u8>, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf.extend_from_slice(&[
+        b'\\',
+        b'u',
+        HEX[((unit >> 12) & 0x0F) as usize],
+        HEX[((unit >> 8) & 0x0F) as usize],
+        HEX[((unit >> 4) & 0x0F) as usize],
+        HEX[(unit & 0x0F) as usize],
+    ]);
+}
+
 fn write_json_escaped_str(buf: &mut Vec<u8>, s: &str, ensure_ascii: bool) {
     buf.push(b'"');
     for ch in s.chars() {
@@ -541,15 +555,12 @@ fn write_json_escaped_str(buf: &mut Vec<u8>, s: &str, ensure_ascii: bool) {
             '\r' => buf.extend_from_slice(b"\\r"),
             '\t' => buf.extend_from_slice(b"\\t"),
             c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                let hex = format!("\\u{code:04x}");
-                buf.extend_from_slice(hex.as_bytes());
+                write_u16_hex_escape(buf, c as u16);
             }
             c if ensure_ascii && !c.is_ascii() => {
                 let mut u16_buf = [0u16; 2];
                 for &unit in c.encode_utf16(&mut u16_buf).iter() {
-                    let hex = format!("\\u{unit:04x}");
-                    buf.extend_from_slice(hex.as_bytes());
+                    write_u16_hex_escape(buf, unit);
                 }
             }
             c => {
@@ -585,11 +596,11 @@ fn encode_py_json_into(
     }
     if obj.is_exact_instance_of::<PyInt>() {
         if let Ok(iv) = obj.extract::<i64>() {
-            buf.extend_from_slice(iv.to_string().as_bytes());
+            let _ = write!(buf, "{iv}");
             return Ok(true);
         }
         if let Ok(uv) = obj.extract::<u64>() {
-            buf.extend_from_slice(uv.to_string().as_bytes());
+            let _ = write!(buf, "{uv}");
             return Ok(true);
         }
         return Ok(false);
@@ -611,13 +622,8 @@ fn encode_py_json_into(
             }
             return Ok(true);
         }
-        if let Some(num) = serde_json::Number::from_f64(fv) {
-            if let Ok(rendered) = serde_json::to_string(&Value::Number(num)) {
-                buf.extend_from_slice(rendered.as_bytes());
-                return Ok(true);
-            }
-        }
-        return Ok(false);
+        return Ok(serde_json::Number::from_f64(fv)
+            .is_some_and(|num| serde_json::to_writer(&mut *buf, &num).is_ok()));
     }
     if obj.is_exact_instance_of::<PyString>() {
         let pystr = obj.downcast::<PyString>()?;

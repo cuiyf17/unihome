@@ -1144,6 +1144,9 @@ def _minify_svg(src: str) -> str:
     return re.sub(r"\s+", " ", src).strip() + "\n"
 
 
+_TRANSFORM_CACHE: dict[tuple[str, int, int, tuple[tuple[str, ...], tuple[str, ...]]], tuple[str, bytes, int]] = {}
+
+
 def _transform_entry(
     p: Path,
     name: str,
@@ -1152,12 +1155,20 @@ def _transform_entry(
 ) -> tuple[str, bytes, int]:
     if name == "manifest.json":
         return name, manifest_text.encode("utf-8"), zipfile.ZIP_DEFLATED
+    st = p.stat()
+    cacheable = not name.endswith((".so", ".pyd"))
+    ckey = (name, st.st_mtime_ns, st.st_size, locale_keys)
+    if cacheable and (cached := _TRANSFORM_CACHE.get(ckey)) is not None:
+        return cached
     data = p.read_bytes()
     if name in _GZ_CONVERT_JSON:
         compact = json.dumps(json.loads(data), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         gz = bytearray(gzip.compress(compact, compresslevel=9, mtime=0))
         gz[9] = 0xFF
-        return f"{name}.gz", bytes(gz), zipfile.ZIP_STORED
+        res = (f"{name}.gz", bytes(gz), zipfile.ZIP_STORED)
+        if cacheable:
+            _TRANSFORM_CACHE[ckey] = res
+        return res
     if name.endswith((".gz", ".png")):
         return name, data, zipfile.ZIP_STORED
     if name.endswith(".svg"):
@@ -1176,11 +1187,21 @@ def _transform_entry(
             else ()
         )
         if keys and (packed := pack_locale_module(text, keys)) is not None:
-            return name, packed.encode("utf-8"), zipfile.ZIP_DEFLATED
-        return name, minify_js(text).encode("utf-8"), zipfile.ZIP_DEFLATED
+            res = (name, packed.encode("utf-8"), zipfile.ZIP_DEFLATED)
+        else:
+            res = (name, minify_js(text).encode("utf-8"), zipfile.ZIP_DEFLATED)
+        if cacheable:
+            _TRANSFORM_CACHE[ckey] = res
+        return res
     if name.endswith(".py"):
-        return name, strip_python(data.decode("utf-8"), prune_imports=True).encode("utf-8"), zipfile.ZIP_DEFLATED
-    return name, data, zipfile.ZIP_DEFLATED
+        res = (name, strip_python(data.decode("utf-8"), prune_imports=True).encode("utf-8"), zipfile.ZIP_DEFLATED)
+        if cacheable:
+            _TRANSFORM_CACHE[ckey] = res
+        return res
+    res = (name, data, zipfile.ZIP_DEFLATED)
+    if cacheable:
+        _TRANSFORM_CACHE[ckey] = res
+    return res
 
 
 def _write_zip_from_transformed(out: Path, items: list[tuple[str, bytes, int]]) -> Path:

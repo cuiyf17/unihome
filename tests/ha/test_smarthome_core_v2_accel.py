@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_native_core_v2_rev_exports_and_no_tokio() -> None:
     native = get_native_core()
-    assert str(native.SMARTHOME_CORE_REV).startswith("ff718d4ad062")
+    assert str(native.SMARTHOME_CORE_REV).startswith("34f8f5de7d63")
     for sym in (
         "EsphomeStreamCodec",
         "TelemetryGate",
@@ -505,3 +505,15 @@ def test_catalog_engine_stats_block_budget_fields() -> None:
     assert isinstance(st["block_cached_entries"], int) and st["block_cached_entries"] >= 1
     assert isinstance(st["block_cached_bytes"], int) and st["block_cached_bytes"] > 0
     assert isinstance(st["block_allocated_bytes"], int) and st["block_allocated_bytes"] >= st["block_cached_bytes"]
+
+
+def test_atomic_write_if_changed_accepts_pathlib_and_mains_radar_separation(tmp_path: Path) -> None:
+    native = get_native_core()
+    p = tmp_path / "go2rtc_pathlike.yaml"
+    assert native.atomic_write_if_changed(p, b"streams:\n", 0o600, False) is True
+    assert native.atomic_write_if_changed(p, b"streams:\n", 0o600, False) is False
+    assert p.read_bytes() == b"streams:\n"
+    assert native.is_mains_occupancy_model("linp.sensor_occupy.es4b") is True
+    assert native.is_mains_occupancy_model("linp.sensor_occupy.hb01") is True
+    assert native.is_mains_occupancy_model("linp.sensor_occupy.es2") is False
+    assert native.is_mains_occupancy_model("linp.sensor_occupy.es5b") is False

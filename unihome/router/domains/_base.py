@@ -7,7 +7,14 @@ from typing import Any
 _UNSET = object()
 
 
+def _seed_missing_globals(src_globs: dict[str, Any], dst_globs: dict[str, Any]) -> None:
+    for key, val in src_globs.items():
+        if not (key.startswith("__") and key.endswith("__")) and key not in dst_globs:
+            dst_globs[key] = val
+
+
 def _rebind_fn(fn: types.FunctionType, globs: dict[str, Any]) -> types.FunctionType:
+    _seed_missing_globals(fn.__globals__, globs)
     rebound = types.FunctionType(
         fn.__code__,
         globs,

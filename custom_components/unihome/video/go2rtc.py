@@ -308,7 +308,7 @@ def _write_go2rtc_config(
     except Exception:
         _aw = None
     if _aw is not None:
-        _aw(cfg_path, body, 0o600, False)
+        _aw(os.fspath(cfg_path), body, 0o600, False)
         return
     existing: bytes | None = None
     with contextlib.suppress(OSError):
