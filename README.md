@@ -19,7 +19,7 @@
 
 ## English
 
-A **local-first, sub-5ms, zero third-party library** multi-ecosystem Home Assistant integration powered by the pure-Rust **`unihome_core`** microkernel (requires Home Assistant 2026.9.0 or newer) covering **16+ native brands & protocols**—**Xiaomi / MIoT**, **Aqara**, **Gree** (including bidirectional commercial ducted wired sync), **Midea** (including `171PNL01` VRF), **Daikin**, **Panasonic** (China SmartApp + Overseas ECHONET Lite / TaiSEIA 101), **AUX / Broadlink**, **Tuya Local**, **Haier / Casarte uSS v2**, **Bosch / Siemens Home Connect**, **ZhongHong VRF**, **TP-Link Kasa & Tapo**, **Shelly**, **Yeelight**, **WiZ**, and **Philips Hue**—plus **SmartCore native Rust HomeKit Bridge takeover, pure-Rust Matter 1.3 Bridge & Gemini Home**, **zero-idle-overhead lossless WebRTC video**, **local light groups with Flex-switch sync**, **BLE Mesh self-healing & nearest-room auto-join**, **SGCC / CSG grid energy**, **built-in AI control**, and **SHA-256 verified migration**.
+**Local-first, far faster than official OEM apps & bridges** — a **sub-5ms, zero third-party library** multi-ecosystem Home Assistant integration powered by the pure-Rust **`unihome_core`** microkernel (`0.1–0.4 ms` protocol/routing overhead, `1.23 ms` in-process Rust `OmniSwitchboard` cross-bridge dispatch; requires Home Assistant 2026.9.0 or newer) covering **16+ native brands & protocols**—**Xiaomi / MIoT**, **Aqara**, **Gree** (including bidirectional commercial ducted wired sync), **Midea** (including `171PNL01` VRF), **Daikin**, **Panasonic** (China SmartApp + Overseas ECHONET Lite / TaiSEIA 101), **AUX / Broadlink**, **Tuya Local**, **Haier / Casarte uSS v2**, **Bosch / Siemens Home Connect**, **ZhongHong VRF**, **TP-Link Kasa & Tapo**, **Shelly**, **Yeelight**, **WiZ**, and **Philips Hue**—plus **SmartCore native Rust HomeKit Bridge takeover, pure-Rust Matter 1.3 Bridge & Gemini Home**, **zero-idle-overhead lossless WebRTC video**, **local light groups with Flex-switch sync**, **BLE Mesh self-healing & nearest-room auto-join**, **SGCC / CSG grid energy**, **built-in AI control**, and **SHA-256 verified migration**.
 
 ### Table of Contents
 
@@ -160,7 +160,7 @@ Measured via `python -m bench.gate` (`44/44` gates passing) and verified against
 * **Startup & Memory**: `startup.imports_ms ~31.4 ms`; `500` devices / `2,500` entities idle RSS **`~49.0 MB`**.
 * **Latency & Rendering**: `500`-entity fanout `p99 ~1.5 ms`; panel first render `~12.6 ms`; incremental HA state update **`~0.6 ms`**.
 * **SmartCore Bridges (`v0.6.0`)**: `150`-device HAP registration **`3.29 ms`**, Matter 1.3 registration **`18.76 ms`**, `OmniSwitchboard` dispatch **`1.23 ms`**; dual-bridge `150`-device incremental RSS **`+8.62 MB`**; Gemini context compression **`88.34%`** (**`89.21%`** measured on a live 537-device HA instance) with **`216.6 µs`** average fast-intent match.
-* **Compact Bundles & Native Rust Core**: Feature-gated zero-GIL `unihome_core` `.abi3.so` (embedding `.rodata` catalogs, BLE Mesh, Crypto, Media, HAP, Matter, and Gemini) ships both per-architecture slim zips (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, etc.) and the universal HACS/Marketplace `unihome.zip` backed by **`4,788+`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
+* **Compact Bundles & Native Rust Core**: Feature-gated zero-GIL `unihome_core` `.abi3.so` (embedding `.rodata` catalogs, BLE Mesh, Crypto, Media, HAP, Matter, and Gemini) ships both per-architecture slim zips (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, etc.) and the universal HACS/Marketplace `unihome.zip` backed by **`5,655+`** automated tests, `ruff`, and `hassfest`/`hacs` validation.
 
 ### Quick FAQ (English)
 
@@ -218,7 +218,7 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 
 ## 中文
 
-**本地优先、亚 5 毫秒响应、零外部三方依赖、由纯 Rust `unihome_core` 微内核驱动**的全屋多生态 Home Assistant 集成（要求 Home Assistant 2026.9.0 及以上版本）。一个集成、一个原生侧边栏面板，统一本地直连 **16+ 原生生态与品牌**（小米 / MIoT、绿米 Aqara、格力含商用风管机线控双向回读、美的含 VRF `171PNL01` 线控、大金、松下国内/境外本地、奥克斯 / 博联、涂鸦本地、海尔 / 卡萨帝 uSS v2、博世 / 西门子 Home Connect、中弘 VRF 中央空调、TP-Link Kasa & Tapo、Shelly、Yeelight、WiZ、飞利浦 Philips Hue），内置 **SmartCore 纯 Rust 原生三合一网关（HomeKit Bridge 零重配无损接管 + 纯 Rust Matter 1.3 Bridge + Gemini Home 本地语义中枢）**、**零闲置损耗原画 WebRTC 视频直通**、**本地灯组与灵动防分叉同步**、**BLE Mesh 代理池与重置自愈**、**国网 / 南网能源统计**、**内置 AI 控家与小爱语音** 及 **SHA-256 无感迁移回滚**。
+**本地优先、响应速度远超原厂 App 与官方桥接**——由纯 Rust 无 GIL `unihome_core` 微内核驱动（协议与路由开销仅 `0.1–0.4 ms`、亚 5ms 本地直连多路择优、HomeKit / Matter 1.3 同进程 `1.23 ms` 内存直通）、**零外部三方依赖**的全屋多生态 Home Assistant 集成（要求 Home Assistant 2026.9.0 及以上版本）。一个集成、一个原生侧边栏面板，统一本地直连 **16+ 原生生态与品牌**（小米 / MIoT、绿米 Aqara、格力含商用风管机线控双向回读、美的含 VRF `171PNL01` 线控、大金、松下国内/境外本地、奥克斯 / 博联、涂鸦本地、海尔 / 卡萨帝 uSS v2、博世 / 西门子 Home Connect、中弘 VRF 中央空调、TP-Link Kasa & Tapo、Shelly、Yeelight、WiZ、飞利浦 Philips Hue），内置 **SmartCore 纯 Rust 原生三合一网关（HomeKit Bridge 零重配无损接管 + 纯 Rust Matter 1.3 Bridge + Gemini Home 本地语义中枢）**、**零闲置损耗原画 WebRTC 视频直通**、**本地灯组与灵动防分叉同步**、**BLE Mesh 代理池与重置自愈**、**国网 / 南网能源统计**、**内置 AI 控家与小爱语音** 及 **SHA-256 无感迁移回滚**。
 
 ### 目录
 
@@ -397,7 +397,7 @@ Use the **`Home - Room`** selector in Device Settings (and explicit Home assignm
 * **端到端扇出与页面渲染**：500 实体事件端到端 `p99` 延迟 **`~1.5 ms`**；前端首次渲染 `~12.6 ms`，HA 状态变更局部刷新 **`~0.6 ms`**。
 * **SmartCore 双桥实测（`v0.6.0`）**：150 设备 HAP 注册 **`3.29 ms`**、Matter 1.3 注册 **`18.76 ms`**、`OmniSwitchboard` 150 设备分发 **`1.23 ms`**；HAP + Matter 双桥 150 设备并发增量内存仅 **`+8.62 MB`**；Gemini Home 状态图压缩率 **`88.34%`**（真实 537 设备 HA 环境实测 **`89.21%`**），高频本地指令快筛平均 **`216.6 µs`**。
 * **精简包体与原生微内核**：内置纯 Rust 无 GIL 原生微内核 `unihome_core`（按模块 Cargo Feature 裁剪，含 `.rodata` 只读规格索引 + BLE Mesh / Crypto / Media / HAP / Matter / Gemini 引擎），提供单架构精简 zip（`linux-x86_64-musl`、`linux-aarch64-musl`、`darwin-arm64` 等）及含全 6 架构 `.abi3.so` 的 HACS / 市场通用包 `unihome.zip`。
-* **全量测试覆盖**：**`4,788+`** 项自动化单元与集成测试、`ruff` 静态检查、`hassfest` / `hacs` 校验与实时 HA 零阻塞告警校验。
+* **全量测试覆盖**：**`5,655+`** 项自动化单元与集成测试、`ruff` 静态检查、`hassfest` / `hacs` 校验与实时 HA 零阻塞告警校验。
 
 ### 高频问答精选（FAQ）
 
