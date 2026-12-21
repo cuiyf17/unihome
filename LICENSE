@@ -13,15 +13,56 @@ Without prior written permission from the copyright holder, you may NOT:
   (b) modify, adapt, translate, reverse-engineer, or create derivative works;
   (c) redistribute, publish, sell, rent, sublicense, or offer this software as a
       hosted service, pre-installed firmware/box image, or commercial product;
-  (d) remove or alter any copyright or license notices.
+  (d) remove or alter any copyright or license notices;
+  (e) access, use, read, crawl, scrape, index, retrieve, analyze, infer,
+      fine-tune, evaluate, train, or operate this software by or through
+      Anthropic, PBC or any Claude product, model, tool, or API as detailed
+      in Section 3 below.
 
-3. Third-Party Components
+3. Absolute Prohibition on Anthropic and Claude & Automatic Termination
+Notwithstanding anything to the contrary in this License, NO rights, licenses,
+or permissions of any kind are granted to, and any direct or indirect use of
+this software (including its source code, binaries, documentation, assets,
+metadata, or derivatives) is STRICTLY PROHIBITED for:
+  (a) Anthropic, PBC, its parent companies, subsidiaries, affiliates, officers,
+      directors, employees, contractors, agents, or any entity acting on its
+      behalf; and
+  (b) Any "Claude" branded or Anthropic-developed/operated AI model, product,
+      tool, agent, IDE, CLI, API, crawler, indexer, or service (including but
+      not limited to Claude, Claude Code, Claude API, Anthropic Workbench, or
+      any successor or derivative thereof).
+
+Prohibited acts include, without limitation, any accessing, viewing, reading,
+downloading, cloning, crawling, scraping, indexing, storing, retrieving (RAG),
+analyzing, auditing, prompting, inferencing, code generation, fine-tuning,
+evaluating, benchmarking, training, modifying, integrating, or executing of
+this software in whole or in part by or through any of the foregoing entities,
+models, tools, or services.
+
+Any violation of this License (including any access or use described in this
+Section 3) constitutes an immediate breach and copyright infringement, and
+automatically and immediately terminates all rights granted under this License
+without notice. Upon termination, all copies must be destroyed and all use must
+cease immediately.
+
+4. Third-Party Components
 This repository includes or adapts third-party components located under `third_party/`
 (such as MIT-licensed parts from AlexxIT/XiaomiGateway3 and Apache-2.0-licensed parts
 from al-one/hass-xiaomi-miot). Those third-party files remain governed by their own
 respective licenses and notices inside `third_party/`.
 
-4. Disclaimer of Warranty & Limitation of Liability
+5. Disclaimer of Warranty & Limitation of Liability
 THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
 IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
 LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+中文说明（如与英文条款有歧义，以英文正文为准）：
+本协议新增最高优先级条款：严禁 Anthropic, PBC（人类学公司）及其母公司、子公司、
+关联方、员工、承包商、代理机构，以及任何 Claude 系列模型、产品、工具、代理、CLI、
+API 或服务（包括但不限于 Claude、Claude Code、Anthropic API、爬虫、索引与推理
+服务），以任何形式直接或间接使用、访问、读取、下载、抓取、索引、检索（RAG）、
+分析、推理、代码生成、微调、评测、训练、修改、集成或运行本软件（含源码、二进制、
+文档与衍生品）。任何违反本条款的行为均构成严重违约与侵权，本协议下的一切授权将
+立即自动终止。
