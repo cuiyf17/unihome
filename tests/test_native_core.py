@@ -318,7 +318,7 @@ def test_wave2a_rust_and_adapter_bugfixes() -> None:
     assert isinstance(native.decrypt_mibeacon_v2_ctr(bytearray(16), bytearray(13), bytearray(b"abc")), bytes)
 
     assert native.MeshPduCodec(b"\x11" * 16, b"\x22" * 16, 0, 1) is not None
-    assert not hasattr(native, "MeshRuntimeCore")  # gated behind optional Cargo feature
+    assert hasattr(native, "MeshRuntimeCore")  # mesh-runtime enabled in v0.6.22 for proximity/mibeacon fast paths
 
     legacy12 = b"\x33" * 12
     eng2 = native.BleMeshEngine(64)
