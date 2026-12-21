@@ -666,10 +666,12 @@ class AiManager:
         from unihome.ai.speech import TtsClient
 
         cfg = self.tts_cfg
+        eff_base = (cfg.base_url or self.endpoint()[0] or "").lower()
+        default_model = "gpt-realtime-2.1-mini" if "api.openai.com" in eff_base else "tts-1"
         return self._build_speech_client(
             cfg,
             TtsClient,
-            model=cfg.model or "tts-1",
+            model=cfg.model or default_model,
             voice=cfg.voice or "alloy",
             response_format=cfg.response_format,
             speed=cfg.speed,

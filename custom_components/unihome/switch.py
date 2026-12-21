@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import logging
 from typing import Any
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
@@ -13,6 +14,8 @@ from unihome.core.values import safe_bool
 
 from ._platform_helpers import make_platform_setup, video_device_info
 from .entity import UniHomeEntity, coerce_device_class
+
+_LOG = logging.getLogger(__name__)
 
 
 class UniHomeSwitch(UniHomeEntity, RestoreEntity, SwitchEntity):
@@ -135,7 +138,11 @@ class UniHomeG2hIrSwitch(SwitchEntity):
         video = getattr(self.rt, "video", None)
         if video is None:
             return
-        res = await video.async_get_source_ir_led(self.source_id, quiet=True)
+        try:
+            res = await video.async_get_source_ir_led(self.source_id, quiet=True)
+        except Exception as err:
+            _LOG.debug("Video IR LED state sync skipped for %s: %s", self.source_id, err)
+            return
         if res.get("ok"):
             self._is_on = bool(res.get("ir_on"))
             if getattr(self, "hass", None) is not None:

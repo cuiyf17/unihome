@@ -2140,7 +2140,15 @@ function _normStatsRows(rawRows) {
 }
 
 function _ensureHtHistory(panel, did, tempEid, humEid, range) {
-  const eids = [tempEid, humEid].filter(Boolean);
+  let eids, effRange;
+  if (Array.isArray(tempEid)) {
+    eids = tempEid.filter(Boolean);
+    effRange = humEid;
+  } else {
+    eids = [tempEid, humEid].filter(Boolean);
+    effRange = range;
+  }
+  range = effRange;
   if (!panel || typeof panel._ws !== "function" || !eids.length) return { status: "empty", series: {} };
   const key = `${did}:${range}:${eids.join(",")}`;
   const cached = _HT_CACHE.get(key);
@@ -2296,33 +2304,65 @@ function _buildHtSeriesStats(pts) {
   return { max: hi.val, maxTs: hi.ts, min: lo.val, minTs: lo.ts, avg: sum / pts.length };
 }
 
-function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, isZh) {
-  if (!tempEnt && !humEnt) return "";
+function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, isZh, extraMetrics = null) {
+  const hasAq = Array.isArray(extraMetrics) && extraMetrics.length > 0;
+  if (!hasAq && !tempEnt && !humEnt) return "";
   const range = ["24h", "7d", "30d"].includes(draft.ht_range) ? draft.ht_range : "24h";
   const hasBoth = !!(tempEnt && humEnt);
-  let metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (tempEnt && humEnt ? "both" : (tempEnt ? "temp" : "hum"));
-  if (!hasBoth) metric = tempEnt ? "temp" : "hum";
+  const aqById = new Map();
+  if (hasAq) {
+    for (const m of extraMetrics) {
+      if (m && m.id && m.ent && !aqById.has(m.id)) aqById.set(m.id, m);
+    }
+  }
+  const aqTabsList = hasAq
+    ? [
+        ...extraMetrics.filter((m) => m && m.id && m.ent && aqById.get(m.id) === m).map((m) => [m.id, m.label]),
+        ...(hasBoth ? [["both", isZh ? "温湿度" : "T+H"]] : []),
+      ]
+    : [];
+  const validAqIds = new Set(aqTabsList.map(([id]) => id));
+  let metric;
+  if (hasAq) {
+    metric = validAqIds.has(draft.ht_metric)
+      ? draft.ht_metric
+      : (aqById.has("co2") ? "co2" : (aqById.has("pm25") ? "pm25" : (hasBoth ? "both" : aqTabsList[0][0])));
+  } else {
+    metric = ["temp", "hum", "both"].includes(draft.ht_metric) ? draft.ht_metric : (hasBoth ? "both" : (tempEnt ? "temp" : "hum"));
+    if (!hasBoth) metric = tempEnt ? "temp" : "hum";
+  }
 
+  const activeAq = hasAq && metric !== "both" ? aqById.get(metric) : null;
+  const isPollutant = !!(activeAq && activeAq.id !== "temp" && activeAq.id !== "hum");
   const tempUnit = tempEnt ? fmtUnit((entState(panel, tempEnt).attributes || {}).unit_of_measurement || tempEnt.unit || "°C", isZh) : "°C";
   const humUnit = humEnt ? fmtUnit((entState(panel, humEnt).attributes || {}).unit_of_measurement || humEnt.unit || "%", isZh) : "%";
-  const hist = _ensureHtHistory(panel, dev.did, tempEnt?.entity_id || "", humEnt?.entity_id || "", range);
+  const hist = isPollutant
+    ? _ensureHtHistory(panel, dev.did, [activeAq.ent?.entity_id || ""], range)
+    : _ensureHtHistory(panel, dev.did, tempEnt?.entity_id || "", humEnt?.entity_id || "", range);
   const tPts = tempEnt?.entity_id ? (hist.series[tempEnt.entity_id] || []) : [];
   const hPts = humEnt?.entity_id ? (hist.series[humEnt.entity_id] || []) : [];
+  const aqPts = isPollutant && activeAq.ent?.entity_id ? (hist.series[activeAq.ent.entity_id] || []) : [];
 
-  const activePts = metric === "hum" ? hPts : tPts;
-  const activeUnit = metric === "hum" ? humUnit : tempUnit;
+  const activePts = isPollutant ? aqPts : (metric === "hum" ? hPts : tPts);
+  const activeUnit = isPollutant
+    ? fmtUnit((entState(panel, activeAq.ent).attributes || {}).unit_of_measurement || activeAq.ent.unit || activeAq.unit || "", isZh)
+    : (metric === "hum" ? humUnit : tempUnit);
   const isBoth = metric === "both" && hasBoth;
   const fmtHum = (v) => { const r = Number(v.toFixed(1)); return Number.isInteger(r) ? String(r) : r.toFixed(1); };
-  const fmtActive = (v) => (metric === "hum" ? fmtHum(v) : v.toFixed(1));
+  const fmtActive = (v) => (isPollutant && activeAq.isInt ? String(Math.round(v)) : (metric === "hum" ? fmtHum(v) : v.toFixed(1)));
   const tSt = _buildHtSeriesStats(tPts);
   const hSt = _buildHtSeriesStats(hPts);
-  const st = metric === "hum" ? hSt : tSt;
+  const st = isPollutant ? _buildHtSeriesStats(aqPts) : (metric === "hum" ? hSt : tSt);
 
-  const metricTabs = hasBoth
+  const metricTabs = hasAq
     ? `<div class="ht-seg" role="group" aria-label="${esc(isZh ? "图表指标" : "Chart metric")}">
-        ${[["temp", isZh ? "温度" : "Temp"], ["hum", isZh ? "湿度" : "Humidity"], ["both", isZh ? "双轴" : "Both"]].map(([id, lbl]) => `<button type="button" aria-pressed="${metric === id}" data-a="lazy" data-mod="device" data-fn="ht_metric" data-val="${id}">${esc(lbl)}</button>`).join("")}
+        ${aqTabsList.map(([id, lbl]) => `<button type="button" aria-pressed="${metric === id}" data-a="lazy" data-mod="device" data-fn="ht_metric" data-val="${esc(id)}">${esc(lbl)}</button>`).join("")}
       </div>`
-    : `<span style="font-size:13px;font-weight:600">${esc(tempEnt ? (isZh ? "温度趋势日志" : "Temperature Log") : (isZh ? "湿度趋势日志" : "Humidity Log"))}</span>`;
+    : (hasBoth
+      ? `<div class="ht-seg" role="group" aria-label="${esc(isZh ? "图表指标" : "Chart metric")}">
+          ${[["temp", isZh ? "温度" : "Temp"], ["hum", isZh ? "湿度" : "Humidity"], ["both", isZh ? "双轴" : "Both"]].map(([id, lbl]) => `<button type="button" aria-pressed="${metric === id}" data-a="lazy" data-mod="device" data-fn="ht_metric" data-val="${id}">${esc(lbl)}</button>`).join("")}
+        </div>`
+      : `<span style="font-size:13px;font-weight:600">${esc(tempEnt ? (isZh ? "温度趋势日志" : "Temperature Log") : (isZh ? "湿度趋势日志" : "Humidity Log"))}</span>`);
 
   const rangeTabs = `<div class="ht-seg" role="group" aria-label="${esc(isZh ? "时间范围" : "Time range")}">
     ${[["24h", isZh ? "24小时" : "24h"], ["7d", isZh ? "7天" : "7d"], ["30d", isZh ? "30天" : "30d"]].map(([id, lbl]) => `<button type="button" aria-pressed="${range === id}" data-a="lazy" data-mod="device" data-fn="ht_range" data-val="${id}">${esc(lbl)}</button>`).join("")}
@@ -2335,12 +2375,12 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><div class="ht-stat-pair">${tSt ? svRow("#f97316", tSt.min.toFixed(1), tempUnit, _fmtHtTick(tSt.minTs, range)) : ""}${hSt ? svRow("#0ea5e9", fmtHum(hSt.min), humUnit, _fmtHtTick(hSt.minTs, range)) : ""}</div></div>
   </div>` : (st ? `<div class="ht-stats">
     <div class="ht-stat"><small>${esc(isZh ? "最高" : "High")}</small><b class="num">${fmtActive(st.max)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.maxTs, range))}</small></div>
-    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><b class="num">${fmtActive(st.avg)}${esc(activeUnit)}</b><small>${esc(metric === "hum" ? (isZh ? "相对湿度" : "Humidity") : (isZh ? "均值" : "Mean"))}</small></div>
+    <div class="ht-stat"><small>${esc(isZh ? "平均" : "Avg")}</small><b class="num">${fmtActive(st.avg)}${esc(activeUnit)}</b><small>${esc(isPollutant ? activeAq.label : (metric === "hum" ? (isZh ? "相对湿度" : "Humidity") : (isZh ? "均值" : "Mean")))}</small></div>
     <div class="ht-stat"><small>${esc(isZh ? "最低" : "Low")}</small><b class="num">${fmtActive(st.min)}${esc(activeUnit)}</b><small class="num">${esc(_fmtHtTick(st.minTs, range))}</small></div>
   </div>` : "");
 
   let chartBody;
-  if (hist.status === "loading" && !tPts.length && !hPts.length) {
+  if (hist.status === "loading" && (isPollutant ? !aqPts.length : (!tPts.length && !hPts.length))) {
     chartBody = `<div class="ht-shimmer" aria-label="${esc(isZh ? "加载历史记录…" : "Loading history…")}"></div>`;
   } else if ((isBoth && !tPts.length && !hPts.length) || (!isBoth && !activePts.length)) {
     chartBody = `<div class="ht-empty">${esc(isZh ? "暂无历史记录" : "No history recorded yet")}</div>`;
@@ -2349,7 +2389,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const isF = _isTempF(tempUnit);
     const tComfLo = isF ? 64.4 : 18, tComfHi = isF ? 78.8 : 26;
-    const timePts = isBoth ? [...tPts, ...hPts] : (metric === "hum" ? hPts : tPts);
+    const timePts = isBoth ? [...tPts, ...hPts] : activePts;
     let minTs = Infinity, maxTs = -Infinity;
     for (const p of timePts) {
       if (p.ts < minTs) minTs = p.ts;
@@ -2377,19 +2417,21 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
           outLo = Math.max(0, outHi - 4);
           outHi = Math.min(100, outLo + 4);
         }
+      } else if (isPollutant) {
+        outLo = Math.max(0, outLo);
       }
       return { lo: outLo, hi: outHi };
     };
-    const b1 = boundsFor(metric === "hum" ? hPts : tPts, metric === "hum" ? 40 : tComfLo, metric === "hum" ? 60 : tComfHi, metric === "hum");
+    const b1 = boundsFor(activePts, metric === "hum" ? 40 : (isPollutant ? 0 : tComfLo), metric === "hum" ? 60 : (isPollutant ? 100 : tComfHi), metric === "hum");
     const b2 = boundsFor(hPts, 40, 60, true);
     const yOf = (v, b) => padT + plotH - ((v - b.lo) / Math.max(0.01, b.hi - b.lo)) * plotH;
 
     const isHumMain = metric === "hum";
-    const mainColor = isHumMain ? "#0ea5e9" : "#f97316";
+    const mainColor = isPollutant ? activeAq.color : (isHumMain ? "#0ea5e9" : "#f97316");
     const secColor = "#0ea5e9";
     const gradId = `ht-grad-${metric}-${range}`;
 
-    const cBand = (() => {
+    const cBand = isPollutant ? "" : (() => {
       const cLo = isHumMain ? 40 : tComfLo, cHi = isHumMain ? 60 : tComfHi;
       const top = Math.max(padT, Math.min(padT + plotH, yOf(cHi, b1)));
       const bot = Math.max(padT, Math.min(padT + plotH, yOf(cLo, b1)));
@@ -2403,7 +2445,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     const gridLines = [0, 0.5, 1].map((f) => {
       const y = padT + f * plotH;
       const v = b1.hi - f * (b1.hi - b1.lo);
-      const lTxt = `${isHumMain ? Math.round(v) : v.toFixed(1)}${esc(activeUnit)}`;
+      const lTxt = `${(isHumMain || (isPollutant && activeAq.isInt)) ? Math.round(v) : v.toFixed(1)}${esc(activeUnit)}`;
       const lAttr = isBoth ? `class="ht-ax-t" fill-opacity="0.9"` : `fill="currentColor" fill-opacity="0.55"`;
       let rLbl = "";
       if (isBoth) {
@@ -2413,12 +2455,12 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
       return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 3"/><text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="9.5" ${lAttr}>${lTxt}</text>${rLbl}`;
     }).join("");
 
-    const c1 = (metric === "hum" ? hPts : tPts).map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b1), p }));
+    const c1 = activePts.map((p) => ({ x: xOf(p.ts), y: yOf(p.val, b1), p }));
     const path1 = _smoothSvgPath(c1);
     const area1 = c1.length >= 2 ? `${path1} L ${c1[c1.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${c1[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z` : "";
 
     let ribbon = "";
-    if (range !== "24h" && c1.length >= 2 && (metric === "hum" ? hPts : tPts).some((p) => p.min != null && p.max != null)) {
+    if (range !== "24h" && c1.length >= 2 && activePts.some((p) => p.min != null && p.max != null)) {
       const topLine = c1.map((c) => `${c.x.toFixed(1)},${yOf(c.p.max ?? c.p.val, b1).toFixed(1)}`).join(" ");
       const botLine = [...c1].reverse().map((c) => `${c.x.toFixed(1)},${yOf(c.p.min ?? c.p.val, b1).toFixed(1)}`).join(" ");
       ribbon = `<polygon points="${topLine} ${botLine}" fill="${mainColor}" fill-opacity="0.12"/>`;
@@ -2483,7 +2525,7 @@ function _renderHtChartCard(dev, tempEnt, humEnt, panel, draft, s, esc, icon, is
     </div>${singleNote}`;
   }
 
-  const primaryMoreEid = (metric === "hum" && humEnt?.entity_id) || tempEnt?.entity_id || humEnt?.entity_id || "";
+  const primaryMoreEid = (activeAq?.ent?.entity_id) || (metric === "hum" && humEnt?.entity_id) || tempEnt?.entity_id || humEnt?.entity_id || "";
   return `<section class="ht-chart-card">
     <div class="ht-chart-hd">${metricTabs}<div style="display:flex;align-items:center;gap:6px">${rangeTabs}${primaryMoreEid ? `<button type="button" class="icb" data-a="lazy" data-mod="device" data-fn="more_info" data-eid="${esc(primaryMoreEid)}" title="${esc(s.ha_more)}" aria-label="${esc(s.ha_more)}">${icon("information-outline", 14)}</button>` : ""}</div></div>
     ${statsHtml}
@@ -3559,7 +3601,26 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
     let aqChartHtml = "";
     if (aqRes) {
       const { tempEnt: aqT, humEnt: aqH } = _extractHtEntities(sensEnts);
-      if (aqT || aqH) aqChartHtml = _renderHtChartCard(dev, aqT, aqH, panel, d, s, esc, icon, isZh);
+      const aqByKind = new Map();
+      for (const e of sensEnts || []) {
+        if (e.disabled) continue;
+        const k = _aqKind(e);
+        if (k && !aqByKind.has(k)) aqByKind.set(k, e);
+      }
+      const aqDefs = [
+        ["co2", "CO₂", "#10b981", "ppm", true],
+        ["pm25", "PM2.5", "#8b5cf6", "µg/m³", true],
+        ["tvoc", "TVOC", "#ec4899", "ppb", true],
+        ["pm10", "PM10", "#6366f1", "µg/m³", true],
+        ["temp", isZh ? "温度" : "Temp", "#f97316", "°C", false],
+        ["hum", isZh ? "湿度" : "Humidity", "#0ea5e9", "%", false],
+      ];
+      const aqMetrics = aqDefs
+        .filter(([id]) => aqByKind.has(id))
+        .map(([id, label, color, unit, isInt]) => ({ id, label, ent: aqByKind.get(id), color, unit, isInt }));
+      if (aqMetrics.length || aqT || aqH) {
+        aqChartHtml = _renderHtChartCard(dev, aqT, aqH, panel, d, s, esc, icon, isZh, aqMetrics);
+      }
     }
     const aqHero = aqRes ? `${aqRes.html}${aqChartHtml}` : "";
     const htHero = htRes ? htRes.html : "";
@@ -4378,7 +4439,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       }
       return;
     case "ht_metric":
-      draft.ht_metric = ["temp", "hum", "both"].includes(ds.val) ? ds.val : "both";
+      draft.ht_metric = ["co2", "pm25", "tvoc", "pm10", "pm1", "temp", "hum", "both"].includes(ds.val) ? ds.val : "both";
       return renderDlg();
     case "ht_range":
       draft.ht_range = ["24h", "7d", "30d"].includes(ds.val) ? ds.val : "24h";

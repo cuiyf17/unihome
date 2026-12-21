@@ -7,6 +7,19 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.6.21] - 2026-12-21
+
+### Fixed
+
+- **Recorder Write-Amplification Deadband (`custom_components/unihome/sensor.py`, `custom_components/unihome/bridges/esphome.py`)**: Added a 60s per-device-class jitter deadband (`temperature: 0.15°C`, `humidity: 0.5%`, `CO₂/TVOC: 15`) for `MEASUREMENT` sensors on both `UniHomeSensor` (even when `precision` is set) and `UniHomeEspSensor` (with 15s coalescing for jitter-sensitive air/climate sensors), suppressing 5s oscillation noise while preserving immediate availability changes and sustained drift writes after 60s.
+- **Video IR LED Sync Exception Guard (`custom_components/unihome/switch.py`)**: Caught connection/timeout errors in `UniHomeVideoIrLedSwitch.async_sync_state` so unreachable G2H telnet sockets no longer emit unhandled `Task exception was never retrieved` tracebacks.
+- **Dynamic ESPHome First-Enable Reload (`custom_components/unihome/__init__.py`)**: Forced a config entry reload in `_can_apply_options_live` when `esphome.enabled` transitions from `false` to `true` before platform adders were registered, ensuring entities are created immediately without manual reload.
+- **OpenAI Default TTS Model (`custom_components/unihome/ai/control.py`, `custom_components/unihome/frontend/ai-view.js`)**: Defaulted blank TTS model to `gpt-realtime-2.1-mini` for `api.openai.com` endpoints (ahead of the 2027-01-06 shutdown of `tts-1` and `gpt-4o-mini-tts`) while keeping `tts-1` compatibility for third-party REST endpoints.
+
+### Added
+
+- **Multi-Metric Air Quality History Charts (`custom_components/unihome/frontend/device-view.js`)**: Added `CO₂`, `PM2.5`, `TVOC`, `PM10`, `Temp`, `Humidity`, and dual-axis `T+H` tabs to the `air_monitor` device dialog chart card with 24h / 7d / 30d history loading.
+
 ## [0.6.20] - 2026-12-21
 
 ### Fixed

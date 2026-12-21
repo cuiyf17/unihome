@@ -26,6 +26,14 @@ _HA_DC_UNIT_STRS: dict[Any, frozenset[str | None]] = {
 
 _MISSING = object()
 _LINK_STAT_COALESCE_S = 60.0
+_JITTER_WINDOW_S = 60.0
+_DC_JITTER_DEADBAND: dict[str, float] = {
+    "temperature": 0.15,
+    "humidity": 0.5,
+    "carbon_dioxide": 15.0,
+    "volatile_organic_compounds": 15.0,
+    "volatile_organic_compounds_parts": 15.0,
+}
 _HA_UNIT_REWRITES: dict[str, str] = {
     "ug/m3": "μg/m³",
     "ug/m³": "μg/m³",
@@ -140,6 +148,7 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
     __slots__ = (
         "_dc_name",
         "_enum",
+        "_last_emit_ts",
         "_last_emitted",
         "_prec",
         "_ratio",
@@ -152,6 +161,7 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
         super().__init__(rt, info, desc, use_device_name)
         self._restored: Any = None
         self._last_emitted: Any = _MISSING
+        self._last_emit_ts: float = 0.0
         self._prec: int | None = None
         self._dc_name: str | None = None
         dc = desc.device_class
@@ -216,6 +226,7 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
                     val = parsed
             self._restored = val
         self._last_emitted = (self.available, self.native_value)
+        self._last_emit_ts = time.monotonic()
 
     def _is_same_emitted(self) -> bool:
         prev = getattr(self, "_last_emitted", _MISSING)
@@ -232,15 +243,29 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
             return True
         if (
             not self._enum
-            and self._prec is None
             and getattr(self, "_attr_state_class", None) == SensorStateClass.MEASUREMENT
-            and isinstance(prev_v, float)
-            and isinstance(nv, float)
-            and math.isfinite(prev_v)
-            and math.isfinite(nv)
+            and isinstance(prev_v, (int, float))
+            and not isinstance(prev_v, bool)
+            and isinstance(nv, (int, float))
+            and not isinstance(nv, bool)
+            and math.isfinite(float(prev_v))
+            and math.isfinite(float(nv))
         ):
-            deadband = max(0.01, abs(prev_v) * 0.002)
-            return abs(nv - prev_v) < deadband
+            if self._prec is None and isinstance(prev_v, float) and isinstance(nv, float):
+                deadband = max(0.01, abs(prev_v) * 0.002)
+                if abs(nv - prev_v) < deadband:
+                    return True
+            raw_dc = self._dc_name or getattr(self, "_attr_device_class", None)
+            dc_key = str(getattr(raw_dc, "value", raw_dc) or "")
+            jitter_db = _DC_JITTER_DEADBAND.get(dc_key)
+            last_ts = getattr(self, "_last_emit_ts", 0.0)
+            if (
+                jitter_db is not None
+                and last_ts > 0.0
+                and (time.monotonic() - last_ts) < _JITTER_WINDOW_S
+                and abs(float(nv) - float(prev_v)) < jitter_db
+            ):
+                return True
         return False
 
     def _write_or_coalesce(self, kind: str, prev_snap: tuple[Any, ...] | None) -> None:
@@ -267,6 +292,7 @@ class UniHomeSensor(UniHomeEntity, RestoreEntity, SensorEntity):
         if getattr(self, "hass", None) is None:
             return
         self._last_emitted = (self.available, self.native_value)
+        self._last_emit_ts = time.monotonic()
         super()._async_write_ha_state()
 
     @property

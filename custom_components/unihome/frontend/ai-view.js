@@ -150,7 +150,7 @@ function speechCard(v, s, esc, icon, b, d) {
   return `<div class="card"><h2>${icon("translate")}<span>${esc(s.sp_title)}</span></h2>
 <p class="muted">${esc(s.sp_hint)}</p>
 ${aiSw("sp_stt_en", !!stt.enabled, s.sp_stt, esc)}${flds([[s.sp_base, "stt_url", stt.base_url, "https://api.siliconflow.cn/v1"], [s.sp_key, "stt_key", "", stt.key_set ? "***" : s.key_none, "password"], [s.model, "stt_model", stt.model, "whisper-1"], [s.sp_lang, "stt_lang", stt.language, "zh"]])}
-${aiSw("sp_tts_en", !!tts.enabled, s.sp_tts, esc)}${flds([[s.sp_base, "tts_url", tts.base_url, "https://api.siliconflow.cn/v1"], [s.sp_key, "tts_key", "", tts.key_set ? "***" : s.key_none, "password"], [s.model, "tts_model", tts.model, "tts-1"], [s.sp_voice, "tts_voice", tts.voice, "alloy"]])}
+${aiSw("sp_tts_en", !!tts.enabled, s.sp_tts, esc)}${flds([[s.sp_base, "tts_url", tts.base_url, "https://api.siliconflow.cn/v1"], [s.sp_key, "tts_key", "", tts.key_set ? "***" : s.key_none, "password"], [s.model, "tts_model", tts.model, "gpt-realtime-2.1-mini"], [s.sp_voice, "tts_voice", tts.voice, "alloy"]])}
 <div class="form-grid my6">${fieldHtml(esc(s.sp_fmt), `<select data-bind="lazy.ai.tts_fmt">${fmtOpts}</select>`)}${fieldHtml(esc(s.sp_speed), `<input type="number" step="0.05" min="0.25" max="4" data-bind="lazy.ai.tts_speed" value="${esc(draftVal(d, "tts_speed", tts.speed ?? 1.0))}">`)}</div>
 ${taskBlock}
 <div class="acts mt">${ab("sp_save", esc(s.sp_save), { cls: "btn pri", ic: b.has("ai:speech") ? icon("refresh", 16, "spin") : icon("check", 16), dis: b.has("ai:speech") })}</div></div>`;

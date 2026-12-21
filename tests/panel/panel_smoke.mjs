@@ -700,6 +700,30 @@ try {
   const aqStalled = Dev.renderAirQualityStage(aqDev, aqEnts.slice(0, 2), [], [], el, P.STR?.zh || {}, P.esc, P.icon, true);
   assert.match(aqStalled.html, /CO₂ 无读数/);
   assert.doesNotMatch(aqStalled.html, /预热中/);
+  const aqDlgHtml = Dev.renderDeviceDialog({
+    dev: {
+      did: "daikin_chart",
+      name: "大金空气检测仪",
+      model: "DAIKIN.BRY88AB151K",
+      category: "air_monitor",
+      protocol: "esphome",
+      online: true,
+      entities: [
+        { key: "co2", entity_id: "sensor.aq_co2", platform: "sensor", name: "CO2", device_class: "carbon_dioxide", unit: "ppm", cur_val: 720 },
+        { key: "pm25", entity_id: "sensor.aq_pm25", platform: "sensor", name: "PM2.5", device_class: "pm25", unit: "µg/m³", cur_val: 18 },
+        { key: "tvoc", entity_id: "sensor.aq_tvoc", platform: "sensor", name: "TVOC", device_class: "volatile_organic_compounds_parts", unit: "ppb", cur_val: 43 },
+        { key: "temp", entity_id: "sensor.aq_temp", platform: "sensor", name: "Temperature", device_class: "temperature", unit: "°C", cur_val: 22.5 },
+        { key: "hum", entity_id: "sensor.aq_hum", platform: "sensor", name: "Humidity", device_class: "humidity", unit: "%", cur_val: 52 },
+      ],
+    },
+    panel: el, esc: P.esc, icon: P.icon, sparkline: P.sparkline, localityOf: P.localityOf,
+    deviceType: P.deviceType, deviceIcon: P.deviceIcon, KIND_ICONS: P.KIND_ICONS,
+    lang: "zh", tab: "sensors", draft: { ht_metric: "pm25" }, busy: new Set(),
+  });
+  assert.match(aqDlgHtml, /data-fn="ht_metric" data-val="co2"/);
+  assert.match(aqDlgHtml, /aria-pressed="true" data-a="lazy" data-mod="device" data-fn="ht_metric" data-val="pm25"/);
+  assert.match(aqDlgHtml, /data-fn="ht_metric" data-val="tvoc"/);
+  assert.match(aqDlgHtml, /data-fn="ht_metric" data-val="both"/);
   const delayDev = {
     did: "d_min", name: "DelayLamp", model: "yeelink.light.ceiling22", room: "客厅", protocol: "wifi", online: true, path: "xiaomihub", kind: "xiaomihub",
     entities: [

@@ -7,6 +7,7 @@ import contextlib
 import logging
 import math
 import re
+import time
 from collections.abc import Callable, Mapping
 from functools import partial
 from types import SimpleNamespace
@@ -495,15 +496,26 @@ class _UniHomeEspEntity(_EspBaseEntity):
         await self._reclaim_on_suffix()
 
 
+_ESP_JITTER_WINDOW_S = 60.0
+_ESP_JITTER_DEADBAND: dict[str, float] = {
+    "temperature": 0.15,
+    "humidity": 0.5,
+    "carbon_dioxide": 15.0,
+    "volatile_organic_compounds": 15.0,
+    "volatile_organic_compounds_parts": 15.0,
+}
+
+
 class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
     """Bridged ESPHome numeric or text sensor."""
 
-    __slots__ = ("_dec", "_coalesce_handle", "_skip_throttle")
+    __slots__ = ("_dec", "_coalesce_handle", "_skip_throttle", "_last_emit_ts")
     _unrecorded_attributes = getattr(SensorEntity, "_unrecorded_attributes", frozenset()) | frozenset({"full_value"})
 
     def __init__(self, bridge: EspHomeHaBridge, node_id: str, mac: str, info: Any, esp_kind: str) -> None:
         super().__init__(bridge, node_id, mac, info, esp_kind)
         self._coalesce_handle: Any = None
+        self._last_emit_ts: float = 0.0
         is_text = esp_kind == "text_sensor"
         self._skip_throttle = is_text
         self._dec: int | None = None
@@ -537,26 +549,56 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
         full = raw if isinstance(raw, str) and len(raw) > 255 else None
         return (avail, val, full)
 
+    def _jitter_deadband(self) -> float | None:
+        raw_dc = getattr(self, "_attr_device_class", None)
+        dc_key = str(getattr(raw_dc, "value", raw_dc) or "")
+        return _ESP_JITTER_DEADBAND.get(dc_key)
+
+    def _within_jitter_deadband(self, prev_val: Any, cur_val: Any) -> bool:
+        if self._skip_throttle:
+            return False
+        if getattr(self, "_attr_state_class", None) != SensorStateClass.MEASUREMENT:
+            return False
+        db = self._jitter_deadband()
+        last_ts = getattr(self, "_last_emit_ts", 0.0)
+        if db is None or last_ts <= 0.0 or (time.monotonic() - last_ts) >= _ESP_JITTER_WINDOW_S:
+            return False
+        if (
+            not isinstance(prev_val, (int, float))
+            or isinstance(prev_val, bool)
+            or not isinstance(cur_val, (int, float))
+            or isinstance(cur_val, bool)
+        ):
+            return False
+        pv_f, cv_f = float(prev_val), float(cur_val)
+        return math.isfinite(pv_f) and math.isfinite(cv_f) and abs(cv_f - pv_f) < db
+
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None
         if not self._can_write_state():
             return
         snap = self._snapshot()
-        if not bool(getattr(self, "_attr_force_update", False)) and snap == self._last_snap:
+        prev = self._last_snap
+        if not bool(getattr(self, "_attr_force_update", False)) and (
+            snap == prev
+            or (prev is not None and prev[0] == snap[0] and self._within_jitter_deadband(prev[1], snap[1]))
+        ):
             return
         self._last_snap = snap
+        self._last_emit_ts = time.monotonic()
         self.async_write_ha_state()
 
     def _schedule_coalesced_write(self) -> None:
         if self._coalesce_handle is not None:
             return
+        delay = 15.0 if self._jitter_deadband() is not None else 5.0
         loop = getattr(self.hass, "loop", None)
         if loop is None:
             with contextlib.suppress(RuntimeError):
                 loop = asyncio.get_running_loop()
         call_later = getattr(loop, "call_later", None) if loop is not None else None
         if callable(call_later):
-            self._coalesce_handle = call_later(5.0, self._flush_coalesced_write)
+            self._coalesce_handle = call_later(delay, self._flush_coalesced_write)
         else:
             self._flush_coalesced_write()
 
@@ -568,15 +610,19 @@ class UniHomeEspSensor(_UniHomeEspEntity, SensorEntity):
         if bool(getattr(self, "_attr_force_update", False)):
             self._cancel_coalesce()
             self._last_snap = snap
+            self._last_emit_ts = time.monotonic()
             self.async_write_ha_state()
             return
         prev = self._last_snap
-        if snap == prev:
+        if snap == prev or (
+            prev is not None and prev[0] == snap[0] and self._within_jitter_deadband(prev[1], snap[1])
+        ):
             self._cancel_coalesce()
             return
         if self._skip_throttle or prev is None or prev[0] != snap[0] or prev[1] is None or snap[1] is None:
             self._cancel_coalesce()
             self._last_snap = snap
+            self._last_emit_ts = time.monotonic()
             self.async_write_ha_state()
             return
         self._schedule_coalesced_write()

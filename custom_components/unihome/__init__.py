@@ -675,6 +675,8 @@ async def async_locked_reload(hass: HomeAssistant, entry_id: str) -> None:
 
 
 def _can_apply_options_live(entry: UniHomeConfigEntry) -> bool:
+    from .runtime import esphome_enabled
+
     rt: UniHomeRuntime | None = getattr(entry, "runtime_data", None)
     cur_mode = entry.data.get(CONF_MODE, MODE_LOCAL)
     rw_cur = entry.options.get("router_wan")
@@ -684,9 +686,16 @@ def _can_apply_options_live(entry: UniHomeConfigEntry) -> bool:
         and isinstance(rw_cur, Mapping)
         and bool(rw_cur.get("enabled"))
     )
+    esp_first_enable = (
+        rt is not None
+        and not esphome_enabled(rt.applied_options)
+        and esphome_enabled(entry.options)
+        and not getattr(getattr(rt, "_esphome_bridge", None), "_adders", None)
+    )
     return bool(
         rt is not None
         and not rw_first_enable
+        and not esp_first_enable
         and cur_mode == getattr(rt, "applied_mode", cur_mode)
         and _canonical_stack_options(entry.options) == _canonical_stack_options(rt.applied_options)
     )
