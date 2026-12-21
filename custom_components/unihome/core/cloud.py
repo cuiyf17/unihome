@@ -20,6 +20,7 @@ import inspect
 import logging
 import re
 import secrets
+import sys as _sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from typing import Any
@@ -1599,8 +1600,6 @@ class CloudAccountManager(
             "needs_reauth": self.auth_failed,
         }
 
-
-import sys as _sys
 
 bind_cloud_module(
     _sys.modules[__name__],

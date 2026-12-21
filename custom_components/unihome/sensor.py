@@ -17,13 +17,13 @@ from unihome.core.customizes.converters import apply_value_ratio
 from unihome.core.native import NativeKernelUnavailableError, get_native_core
 from unihome.core.values import safe_bool
 
+from ._platform_helpers import make_platform_setup
+from .entity import _PUSH_KINDS, UniHomeEntity, binary_invert_flag, coerce_device_class
+
 try:
     _NATIVE_SUPPRESS_JITTER = getattr(get_native_core(), "should_suppress_jitter", None)
 except NativeKernelUnavailableError:
     _NATIVE_SUPPRESS_JITTER = None
-
-from ._platform_helpers import make_platform_setup
-from .entity import _PUSH_KINDS, UniHomeEntity, binary_invert_flag, coerce_device_class
 
 _HA_DC_UNIT_STRS: dict[Any, frozenset[str | None]] = {
     dc: frozenset(str(x) if x is not None else None for x in units)

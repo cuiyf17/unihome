@@ -4,7 +4,6 @@ from __future__ import annotations
 import collections
 import contextlib
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any
 
 from homeassistant.core import callback

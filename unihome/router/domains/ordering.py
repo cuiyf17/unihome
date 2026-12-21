@@ -8,7 +8,7 @@ from typing import Any
 from unihome.core.types import TransportKind
 from unihome.transports.base import Transport
 
-from ..breaker import BreakerState
+from ..breaker import BreakerState, CircuitBreaker
 from ..config import is_cloud
 from ..metrics import PathStats
 from ..router import (

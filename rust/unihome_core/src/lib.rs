@@ -1,3 +1,4 @@
+#![allow(clippy::useless_conversion, clippy::type_complexity, clippy::too_many_arguments)]
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 

@@ -19,7 +19,8 @@ const SC_TABS = ["hap", "matter", "gemini"];
 const _TAB_BOUND = new WeakSet();
 
 const SC_CSS = `
-.sc-tablist{display:flex;gap:4px;border-bottom:1px solid var(--uh-div);margin:8px 0 14px;overflow-x:auto}
+.sc-tablist{display:flex;gap:4px;border-bottom:1px solid var(--uh-div);margin:8px 0 14px;overflow-x:auto;scrollbar-width:none}
+.sc-tablist::-webkit-scrollbar{display:none}
 .sc-tab{position:relative;background:none;border:0;color:var(--uh-sec);padding:9px 14px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;flex:none;white-space:nowrap}
 .sc-tab:hover{color:var(--uh-pt)}
 .sc-tab:focus-visible{outline:2px solid var(--uh-pri);outline-offset:-2px;border-radius:6px}
@@ -48,9 +49,9 @@ const SC_CSS = `
 .sc-sub-item{padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2)}
 .sc-sub-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .sc-sub-acts{display:flex;gap:6px;margin-left:auto}
-dialog.sc-dlg{border:1px solid var(--uh-bdr);border-radius:12px;padding:18px 20px;max-width:440px;width:calc(100% - 32px);background:var(--uh-s1);color:var(--uh-pt)}
+dialog.sc-dlg{border:1px solid var(--uh-bdr);border-radius:16px;padding:18px 20px;max-width:440px;width:calc(100% - 32px);background:var(--uh-s1);color:var(--uh-pt);box-shadow:0 16px 40px rgba(0,0,0,.28)}
 dialog.sc-dlg:modal{overscroll-behavior:contain}
-dialog.sc-dlg::backdrop{background:rgba(0,0,0,.48)}
+dialog.sc-dlg::backdrop{background:rgba(0,0,0,.48);backdrop-filter:blur(4px)}
 dialog.sc-dlg h3{margin:0 0 8px;font-size:16px}
 dialog.sc-dlg .sc-dlg-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 @container(max-width:500px){.sc-field.span2{grid-column:auto}}

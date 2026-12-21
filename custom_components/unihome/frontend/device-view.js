@@ -585,7 +585,7 @@ const RGB_SWATCHES = [
 ];
 
 export const STYLES = `
-.dlg-scrim{position:fixed;inset:0;z-index:9998;background:light-dark(rgba(15,23,42,.38),rgba(2,6,23,.68));touch-action:none}
+.dlg-scrim{position:fixed;inset:0;z-index:9998;background:light-dark(rgba(15,23,42,.38),rgba(2,6,23,.68));backdrop-filter:blur(4px);touch-action:none}
 .dlg-scrim[hidden]{display:none !important}
 dialog.dev-dlg{padding:0;border:1px solid color-mix(in oklab,var(--uh-div) 92%,transparent);border-radius:24px;background:#f4f6f9;background:var(--primary-background-color,var(--uh-s0,#f4f6f9));color:#1a202c;color:var(--primary-text-color,var(--uh-pt,#1a202c));width:min(94vw,544px);max-width:544px;height:fit-content;max-height:min(90vh,860px);max-height:min(90dvh,860px);box-shadow:0 8px 24px rgba(15,23,42,.14);margin:auto;overflow:hidden;overscroll-behavior:contain}
 dialog.dev-dlg[open]{display:flex;flex-direction:column;opacity:1;transform:none;animation:uhDlgIn .18s cubic-bezier(.22,1,.36,1)}
@@ -658,7 +658,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .mi-stage-kpi .sub{font-size:12.5px;color:var(--uh-sec);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .mi-pwr{width:46px;height:46px;border-radius:50%;border:1px solid var(--uh-div);background:var(--uh-s2);color:var(--uh-sec);font-size:18px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none;transition:background .15s,color .15s,border-color .15s}
 .mi-pwr:hover:not([disabled]){border-color:color-mix(in oklab,var(--dlg-acc) 45%,var(--uh-div));color:var(--primary-text-color,var(--uh-pt))}
-.mi-pwr.on{background:var(--dlg-acc);border-color:transparent;color:#fff}
+.mi-pwr.on{background:var(--dlg-acc);border-color:transparent;color:#fff;box-shadow:0 2px 8px color-mix(in oklab,var(--dlg-acc) 32%,transparent)}
 .mi-scenes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
 .mi-scene{display:flex;flex-direction:column;align-items:center;gap:5px;padding:10px 6px;border-radius:14px;border:1px solid var(--uh-div);background:color-mix(in oklab,var(--uh-s0) 78%,var(--uh-s1));color:var(--primary-text-color,var(--uh-pt));font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background .15s,color .15s,border-color .15s}
 .mi-scene:hover{border-color:color-mix(in oklab,var(--dlg-acc) 45%,var(--uh-div));background:color-mix(in oklab,var(--dlg-acc) 9%,var(--uh-s1))}
@@ -699,7 +699,7 @@ dialog.dev-dlg::backdrop{background:rgba(15,23,42,.38);backdrop-filter:blur(4px)
 .mi-paddle.on{border-color:color-mix(in oklab,var(--dlg-acc) 55%,var(--uh-div));background:color-mix(in oklab,var(--dlg-acc) 11%,var(--uh-s1))}
 .mi-paddle-led{width:28px;height:4px;border-radius:999px;background:color-mix(in oklab,var(--uh-sec) 26%,transparent)}
 .mi-paddle.on .mi-paddle-led{background:var(--dlg-acc)}
-.mi-metric-strip{display:flex;flex-wrap:wrap;flex-wrap:balance;gap:8px}
+.mi-metric-strip{display:flex;flex-wrap:wrap;gap:8px}
 .mi-metric-strip.cols2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .mi-metric{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:11px;background:color-mix(in oklab,var(--uh-s0) 76%,var(--uh-s1));border:1px solid var(--uh-div);font-size:12px;min-width:0}
 .mi-metric span:nth-child(2){flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

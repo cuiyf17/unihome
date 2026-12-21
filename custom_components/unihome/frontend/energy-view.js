@@ -168,7 +168,7 @@ const ENG_CSS = `
 .eng-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:2px 0 10px}
 .eng-kpi{padding:10px 12px;border-radius:12px;background:color-mix(in oklab,var(--uh-s2) 48%,var(--uh-s1));border:1px solid var(--uh-div);display:grid;gap:3px;min-inline-size:0}
 .eng-kpi small{font-size:11.5px;color:var(--uh-sec)}
-.eng-kpi b{font-size:18px;font-weight:700;line-height:1.15;font-variant-numeric:tabular-nums}
+.eng-kpi b{font-size:18px;font-weight:700;line-height:1.15;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
 .eng-page .kv-rows .kv{grid-template-columns:auto minmax(0,1fr);align-items:baseline;padding:6px 0;gap:6px 10px;min-inline-size:0}
 .eng-page .kv-rows .kv>span:first-child{white-space:nowrap;color:var(--uh-sec);font-size:12.5px}
 .eng-page .kv-rows .kv>span:last-child{min-inline-size:0;text-align:right;overflow-wrap:break-word;word-break:break-word}

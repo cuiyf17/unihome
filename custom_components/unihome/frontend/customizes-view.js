@@ -111,8 +111,9 @@ const CUS_CSS = `
 .cus-page .seg button.on{background:var(--uh-s1);border-color:var(--uh-div)}
 .cus-page .search input{background:var(--uh-s0);border:1px solid var(--uh-div)}
 .cus-page .row{border-inline-start:3px solid transparent;padding-inline-start:10px}
+.cus-page .row:hover:not(.sel){background:color-mix(in oklab,var(--uh-sec) 6%,transparent)}
 .cus-page .row.sel{background:color-mix(in oklab,var(--uh-pri) 11%,var(--uh-s1));border-inline-start-color:var(--uh-pri)}
-.cus-list{overflow-anchor:none}
+.cus-list{overflow-anchor:none;scrollbar-width:thin}
 .cus-page .name small{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:3px}
 @media (min-width:960px){.cus-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:16px;align-items:start}.cus-grid>.card+.card{margin-top:0}}
 @media (max-width:640px){.cus-page .card>h2{flex-wrap:wrap;row-gap:6px}.cus-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.cus-page .row{flex-wrap:wrap;gap:8px}.cus-page .row .acts{width:100%}.cus-page .btn,.cus-page .pill{white-space:nowrap}.cus-page .form-grid{grid-template-columns:minmax(0,1fr)}}

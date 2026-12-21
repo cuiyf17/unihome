@@ -11,7 +11,7 @@ that matches the tag as the GitHub release notes.
 
 ### Added
 
-- **Complete Shared Rust Kernel Unification (`rust/unihome_core` on `smarthome-core` `b3a97fdc88b3`)**:
+- **Complete Shared Rust Kernel Unification (`rust/unihome_core` on `smarthome-core` `ff718d4ad062`)**:
   - **Zero-Regex Native Redaction, Masking & Numeral Normalization (`custom_components/unihome/core/redact.py`, `runtime.py`, `unihome/ai/fast.py`)**: Migrated log/diagnostic credential scrubbing (`scrub_log_line`: PEM blocks, URL passwords, OAuth query/fragment tokens, Bearer headers, key-value secrets, and 24+ char hex material), IPv4 and RFC 5952 `/64` IPv6 masking (`mask_ip`), DID/UID middle masking (`mask_middle`), firmware version tuple extraction (`parse_version_key`), and Chinese numeral parsing (`parse_zh_int`, `replace_zh_numerals`) to single-pass zero-regex Rust.
   - **Compiled O(1) Device Filter Engine & MIoT Coercion (`custom_components/unihome/core/filters.py`, `unihome/core/values.py`)**: Added `CompiledDeviceFilter` in Rust for `O(1)` hash-set evaluation across `homes`, `devices`, `rooms`, `connection`, and wildcard `models` include/exclude rules, plus zero-exception `parse_miot_bool_str` and `coerce_miot_number`.
   - **Full Native MiBeacon Object & Smart Lock Decoder (`unihome/ble/objects.py`)**: Migrated MiBeacon `0x0003`..`0x6003` EID payload decoding—including environmental telemetry, millimeter-wave radar `0x484E`, occupancy durations, multi-button events, and MIoT v2 / 4cs / Loock smart lock actions, anomalies, and door states—to pure Rust (`decode_mibeacon_object_py`).

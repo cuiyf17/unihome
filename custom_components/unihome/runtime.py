@@ -21,9 +21,6 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError  # noqa: F401
 from homeassistant.helpers.dispatcher import async_dispatcher_send  # noqa: F401
 
-if TYPE_CHECKING:
-    from unihome.ble.router_ssh_proxy import RouterBleProxyManager
-
 from unihome.core.device_classify import APPLIANCE_DID_PREFIXES, MAINS_OCCUPANCY_MODELS
 
 from . import _util
@@ -50,6 +47,9 @@ from .core.latency_store import async_load_seeds, async_save_seeds
 from .core.redact import scrub
 from .core.supervisor import ISSUE_LOGIN, Supervisor  # noqa: F401
 from .core import vrf_poll as _vrf_poll  # noqa: F401
+
+if TYPE_CHECKING:
+    from unihome.ble.router_ssh_proxy import RouterBleProxyManager
 
 HISTORY = 60                 # latency samples kept per path (panel sparkline)
 SAMPLE_S = 10.0              # how often a latency sample is taken while the panel is open
@@ -641,7 +641,7 @@ def _compile_filter_obj(f: Mapping[str, Any]) -> Any:
     return _CompiledFilterFallback(f)
 
 
-from .runtime_domains import (
+from .runtime_domains import (  # noqa: E402
     BleMeshOpsMixin,
     CatalogFiltersBusMixin,
     DeviceRegistryMixin,

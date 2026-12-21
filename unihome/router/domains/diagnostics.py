@@ -4,10 +4,10 @@ from __future__ import annotations
 import math
 import time
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from unihome.core.types import Event, PropValue, TransportKind
+from unihome.core.types import Event, PropKey, PropValue, TransportKind
 from unihome.transports.base import Transport
 
 from ..breaker import BreakerState

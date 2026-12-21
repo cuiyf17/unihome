@@ -63,6 +63,7 @@ import dataclasses
 import inspect  # noqa: F401
 import logging
 import math  # noqa: F401
+import sys as _sys
 import time
 from collections import OrderedDict, defaultdict  # noqa: F401
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence  # noqa: F401
@@ -800,8 +801,6 @@ class TransportRouter(
             self._stall_min_expiry = _INF
 
 
-
-import sys as _sys
 
 bind_router_module(
     _sys.modules[__name__],

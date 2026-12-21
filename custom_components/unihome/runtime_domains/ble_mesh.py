@@ -5,8 +5,6 @@ import contextlib
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from homeassistant.core import callback
-
 from .. import _util
 
 from ..core import stack_adapter as sa

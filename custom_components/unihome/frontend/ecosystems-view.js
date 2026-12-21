@@ -1072,6 +1072,7 @@ const ECO_CSS = `
 .eco-meter.warn>i{background:var(--uh-warn)}
 .eco-meter.err>i{background:var(--uh-err)}
 .cur-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--uh-div);margin:8px 0 12px;scrollbar-width:none}
+.cur-tabs::-webkit-scrollbar{display:none}
 .cur-tabs [role="tab"]{position:relative;flex:none;background:none;border:0;color:var(--uh-sec);font:inherit;font-size:13.5px;font-weight:500;padding:8px 14px;cursor:pointer;white-space:nowrap}
 .cur-tabs [role="tab"]:focus-visible{outline:2px solid var(--uh-pri);outline-offset:-2px;border-radius:6px}
 .cur-tabs [role="tab"][aria-selected="true"]{color:var(--uh-pri);font-weight:600}

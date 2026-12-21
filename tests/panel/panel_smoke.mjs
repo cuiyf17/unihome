@@ -2774,6 +2774,23 @@ try {
   assert.equal(P.deviceType(dwPlug), "plug");
   assert.equal(P.deviceIcon(dwPlug, true), "power-socket-eu");
   assert.equal(P.deviceIcon(realDw, true), "washing-machine");
+  assert.equal(P.deviceIcon({ name: "米家智能计时器", model: "miaomiaoce.timer.t1", entities: [] }), "timer-outline");
+  assert.equal(P.deviceIcon({ name: "恒温电水壶", model: "yunmi.kettle.v5", entities: [] }), "kettle");
+  const pcbSw = {
+    did: "sw.pcb1", name: "厨房垃圾清理器开关", model: "lumi.switch.b1naus01", room: "厨房", online: true,
+    entities: [
+      { key: "device_temperature", platform: "sensor", device_class: "temperature", name: "PCB Temp", entity_id: "sensor.sw_temp", state: "18.4" },
+      { key: "channel_1", platform: "switch", name: "Switch", entity_id: "switch.sw_ch1", state: "off" },
+    ],
+  };
+  assert.equal(P.deviceType(pcbSw), "switch", "wall switch with unflagged relay beats auxiliary PCB temperature sensor");
+  const cookerDev = {
+    did: "cooker.1", name: "米家智能IH电饭煲P1 3L", model: "chunmi.cooker.eh3", room: "厨房", online: true,
+    entities: [
+      { key: "start_cook", platform: "button", name: "开始烹饪", primary: true, entity_id: "button.ck_start" },
+      { key: "status", platform: "sensor", device_class: "enum", name: "工作状态", entity_id: "sensor.ck_st", state: "Idle" },
+    ],
+  };
 
   const p2 = new P.UniHomePanel();
   p2._hass = { language: "zh-Hans", states: {
@@ -2793,6 +2810,8 @@ try {
   const dtHtml = p2._dt().h;
   assert.doesNotMatch(dtHtml, /data-a="cat" data-v="binary_sensor"/, "binary_sensor merged into unified sensor chip");
   assert.ok(dtHtml.indexOf('data-v="light"') < dtHtml.indexOf('data-v="plug"') && dtHtml.indexOf('data-v="plug"') < dtHtml.indexOf('data-v="sensor"'), "category chips sorted by $R priority");
+  p2._hass.states["sensor.ck_st"] = { state: "Idle", attributes: { device_class: "enum" } };
+  assert.match(p2._devCard(cookerDev), /待机/);
   const plugCardHtml = p2._devCard(dwPlug);
   assert.match(plugCardHtml, /<span>插座<\/span>/);
   assert.doesNotMatch(plugCardHtml, /洗碗机<\/span>/);

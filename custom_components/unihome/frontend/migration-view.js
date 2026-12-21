@@ -335,7 +335,7 @@ const MIG_CSS = `
 @container(max-width:760px){.mig-page .opt-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container(max-width:390px){.mig-page .opt-kpis{grid-template-columns:minmax(0,1fr)}}
 .opt-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-.opt-code{margin:8px 0 0;padding:10px 12px;border-radius:10px;background:color-mix(in oklab,var(--uh-s2) 65%,var(--uh-s0));border:1px solid var(--uh-div);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;overflow-x:auto;white-space:pre}
+.opt-code{margin:8px 0 0;padding:10px 12px;border-radius:10px;background:color-mix(in oklab,var(--uh-s2) 65%,var(--uh-s0));border:1px solid var(--uh-div);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;overflow-x:auto;scrollbar-width:thin;white-space:pre}
 @media (max-width:640px){.mig-page .gd,.mig-page .form-grid{grid-template-columns:minmax(0,1fr)}.mig-page .card>h2{flex-wrap:wrap;row-gap:6px}.mig-page .card>h2 .acts{width:100%;flex-wrap:wrap;justify-content:flex-start;gap:6px}.mig-page .row{gap:8px}.mig-page .row .acts{justify-content:flex-start}.mig-page .btn{white-space:nowrap}}
 `;
 

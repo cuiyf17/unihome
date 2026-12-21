@@ -335,7 +335,7 @@ fn index_xg3_catalog(builder: &mut CatalogBuilder, xg3_path: &Path) -> (usize, u
         } else {
             serde_json::json!([section, models_rows, conv_vals, ext_obj])
         };
-        builder.insert_json(&format!("xg3_prof:{prof_idx}"), &prof_doc).unwrap();
+        builder.insert_json(format!("xg3_prof:{prof_idx}"), &prof_doc).unwrap();
 
         for (model_idx, mval) in models_rows.iter().enumerate() {
             let Some(marr) = mval.as_array() else { continue };
@@ -353,8 +353,8 @@ fn index_xg3_catalog(builder: &mut CatalogBuilder, xg3_path: &Path) -> (usize, u
                 }
                 by_low.entry(ms.to_ascii_lowercase()).or_insert(pair);
             } else if let Some(mk) = model_key_str(model_v) {
-                if !by_int.contains_key(&mk) {
-                    by_int.insert(mk, pair);
+                if let std::collections::btree_map::Entry::Vacant(e) = by_int.entry(mk) {
+                    e.insert(pair);
                     is_new_model = true;
                 }
             }
@@ -386,22 +386,22 @@ fn index_xg3_catalog(builder: &mut CatalogBuilder, xg3_path: &Path) -> (usize, u
     }
 
     for (k, (pidx, midx)) in &by_int {
-        builder.insert_json(&format!("xg3_int:{k}"), &serde_json::json!([pidx, midx])).unwrap();
+        builder.insert_json(format!("xg3_int:{k}"), &serde_json::json!([pidx, midx])).unwrap();
     }
     for (lk, (pidx, midx)) in &by_low {
-        builder.insert_json(&format!("xg3_low:{lk}"), &serde_json::json!([pidx, midx])).unwrap();
+        builder.insert_json(format!("xg3_low:{lk}"), &serde_json::json!([pidx, midx])).unwrap();
     }
     for (ms, &(pidx, midx)) in &by_exact_str {
         let low = ms.to_ascii_lowercase();
         if by_low.get(&low).copied() != Some((pidx, midx)) {
-            builder.insert_json(&format!("xg3_exact:{ms}"), &serde_json::json!([pidx, midx])).unwrap();
+            builder.insert_json(format!("xg3_exact:{ms}"), &serde_json::json!([pidx, midx])).unwrap();
         }
     }
     for (kind, pidx) in &defaults {
-        builder.insert_json(&format!("xg3_default:{kind}"), &serde_json::json!(pidx)).unwrap();
+        builder.insert_json(format!("xg3_default:{kind}"), &serde_json::json!(pidx)).unwrap();
     }
     for (kind, rows) in &models_by_kind {
-        builder.insert_json(&format!("xg3_models:{kind}"), &Value::Array(rows.clone())).unwrap();
+        builder.insert_json(format!("xg3_models:{kind}"), &Value::Array(rows.clone())).unwrap();
     }
     builder.insert_json("__meta__:xg3_models", &Value::Array(all_models_rows.clone())).unwrap();
     builder.insert_json("__meta__:xg3_count", &serde_json::json!(all_models_rows.len())).unwrap();
@@ -475,7 +475,7 @@ fn main() {
         }
     }
     for (model, urn) in &urn_models {
-        builder.insert_bytes(&format!("urn:{model}"), urn.as_bytes());
+        builder.insert_bytes(format!("urn:{model}"), urn.as_bytes());
         urn_count += 1;
     }
     if let Some(meta) = miot_doc.get("meta") {
@@ -514,7 +514,7 @@ fn main() {
         for (orig_k, val) in pairs {
             obj.insert(orig_k, val);
         }
-        builder.insert_json(&format!("cust_model:{lk}"), &Value::Object(obj)).unwrap();
+        builder.insert_json(format!("cust_model:{lk}"), &Value::Object(obj)).unwrap();
         cust_model_count += 1;
     }
     if let Some(entities) = cust_entities_raw {
@@ -535,7 +535,7 @@ fn main() {
         for (orig_k, val) in pairs {
             obj.insert(orig_k, val);
         }
-        builder.insert_json(&format!("cust_ent:{lk}"), &Value::Object(obj)).unwrap();
+        builder.insert_json(format!("cust_ent:{lk}"), &Value::Object(obj)).unwrap();
         cust_ent_count += 1;
     }
     let globs_bundle = serde_json::json!({
@@ -563,7 +563,7 @@ fn main() {
             for (orig_k, val) in pairs {
                 obj.insert(orig_k, val);
             }
-            builder.insert_json(&format!("miio:{lk}"), &Value::Object(obj)).unwrap();
+            builder.insert_json(format!("miio:{lk}"), &Value::Object(obj)).unwrap();
             miio_count += 1;
         }
     }
@@ -573,7 +573,7 @@ fn main() {
     let mut patch_alias_count = 0usize;
     if let Some(patches) = patch_doc.get("patches").and_then(|v| v.as_object()) {
         for (urn, val) in patches {
-            builder.insert_json(&format!("patch:{urn}"), val).unwrap();
+            builder.insert_json(format!("patch:{urn}"), val).unwrap();
             patch_count += 1;
             if val.is_string() {
                 patch_alias_count += 1;
@@ -621,7 +621,7 @@ fn main() {
         if let Some(e) = en_map.get(&model) {
             entry.insert("en".to_string(), Value::String(e.clone()));
         }
-        builder.insert_json(&format!("pname:{model}"), &Value::Object(entry)).unwrap();
+        builder.insert_json(format!("pname:{model}"), &Value::Object(entry)).unwrap();
         pname_count += 1;
     }
 
