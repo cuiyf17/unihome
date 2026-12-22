@@ -54,6 +54,18 @@ dialog.sc-dlg:modal{overscroll-behavior:contain}
 dialog.sc-dlg::backdrop{background:rgba(0,0,0,.48);backdrop-filter:blur(4px)}
 dialog.sc-dlg h3{margin:0 0 8px;font-size:16px}
 dialog.sc-dlg .sc-dlg-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.sc-dual-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0 6px}
+.sc-dual-card{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--uh-div);border-radius:10px;background:var(--uh-s2);min-inline-size:0}
+.sc-dual-card .sc-qr-img{width:76px;height:76px;padding:4px}
+.sc-dual-meta{flex:1;min-inline-size:0;display:grid;gap:3px}
+.sc-dual-meta code{font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
+.sc-shard-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:12px}
+.sc-shard-svg{width:110px;height:7px;border-radius:999px;overflow:hidden;flex:none;display:block}
+.sc-shard-bg{fill:color-mix(in oklab,var(--uh-sec) 22%,transparent)}
+.sc-shard-fg{fill:var(--uh-ok,#16a34a)}
+.sc-shard-fg.warn{fill:var(--uh-warn,#d97706)}
+.sc-undo-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+@container(max-width:560px){.sc-dual-grid{grid-template-columns:1fr}}
 @container(max-width:500px){.sc-field.span2{grid-column:auto}}
 @container(max-width:420px){.sc-tablist{flex-wrap:wrap}.sc-tab{padding:7px 10px;font-size:12.5px}}
 @media (forced-colors:active){
@@ -254,6 +266,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
         ${hap.running ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_stop" ${scBusy ? "disabled" : ""}>${isZh ? "停止 HAP 桥" : "Stop HAP"}</button>` : ""}
         ${hasBackups ? `<button type="button" class="btn sm danger-ghost" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_rollback_confirm" ${scBusy ? "disabled" : ""}>${isZh ? "一键回滚原桥" : "Rollback"}</button>` : ""}
       </div>
+      ${d.hap_shard_plan ? `<div class="sc-alert ${d.hap_shard_plan.needs_sharding ? "warn" : "ok"}"><b>${esc(isZh ? `150 上限分片规划：建议 ${d.hap_shard_plan.shard_count || 1} 个桥接实例` : `150-Limit Shard Plan: ${d.hap_shard_plan.shard_count || 1} bridge shard(s)`)}</b><div class="sc-hint">${esc((d.hap_shard_plan.shards || []).map((s) => `${s.bridge_name} (:${s.port}, ${s.accessory_count}/150)`).join(" · "))}</div></div>` : ""}
       ${roomBoxHtml}
       ${legacyHtml}
       ${qrBlock}
@@ -372,11 +385,41 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
           <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_sync" ${scBusy ? "disabled" : ""}>${isZh ? "同步 HA 设备与别名图" : "Sync HomeGraph"}</button>
         </div>
         <div class="sc-hint">${isZh ? "图谱设备" : "Graph Devices"}: ${esc(gMetrics.graph_devices || 0)} · ${isZh ? "Token 压缩率" : "Token Saved"}: ${esc((gMetrics.last_compression_pct || 0).toFixed(1))}% · ${isZh ? "快筛命中" : "Fast Hits"}: ${esc(gMetrics.fast_hits || 0)}</div>
-        <div class="sc-field mt8"><label for="sc-gem-test">${isZh ? "测试本地快筛 / 指令" : "Test Fast-Intent / Command"}</label><div class="sc-pwd-row"><input id="sc-gem-test" name="test_text" type="text" ${NO_AUTO} data-bind="lazy.smartcore.g_test_txt" data-enter="lazy" data-mod="smartcore" data-fn="sc_gem_test" placeholder="${isZh ? "关闭客厅所有灯" : "turn off all living room lights"}" value="${esc(d.g_test_txt || "")}"><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_test" ${scBusy ? "disabled" : ""}>${isZh ? "本地测速" : "Test"}</button></div></div>
-        ${fastTestRes ? `<div class="sc-alert ok">${esc(fastTestRes.answer || "")} <small>(${esc(fastTestRes.latency_us || 0)} μs · ${esc(fastTestRes.used_fast_intent ? (isZh ? "本地快筛命中" : "Fast Intent") : (isZh ? "LLM 路径" : "LLM Path"))})</small></div>` : ""}
+        <div class="sc-field mt8"><label for="sc-gem-test">${isZh ? "测试本地快筛 / 指令" : "Test Fast-Intent / Command"}</label><div class="sc-pwd-row"><input id="sc-gem-test" name="test_text" type="text" ${NO_AUTO} data-bind="lazy.smartcore.g_test_txt" data-enter="lazy" data-mod="smartcore" data-fn="sc_gem_test" placeholder="${isZh ? "关闭客厅所有灯" : "turn off all living room lights"}" value="${esc(d.g_test_txt || "")}"><button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_test" ${scBusy ? "disabled" : ""}>${isZh ? "本地测速" : "Dry-Run"}</button><button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_run" ${scBusy ? "disabled" : ""}>${isZh ? "执行" : "Run"}</button></div></div>
+        ${fastTestRes ? `<div class="sc-alert ok sc-undo-bar"><span>${esc(fastTestRes.answer || "")} <small>(${esc(fastTestRes.latency_us || 0)} μs · ${esc(fastTestRes.used_fast_intent ? (isZh ? "本地快筛命中" : "Fast Intent") : (isZh ? "LLM 路径" : "LLM Path"))})</small></span>${(fastTestRes.undo_available || gemini.undo_available) ? `<button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_undo" data-tok="${esc(fastTestRes.undo_token || gemini.undo_token || "")}" ${scBusy ? "disabled" : ""}>${_icon("undo", 14)}${esc(isZh ? "15秒撤销" : "15s Undo")}</button>` : ""}</div>` : ""}
+        ${(!fastTestRes && (gemini.undo_available || gemini.last_undo_token)) ? `<div class="sc-alert ok sc-undo-bar"><span>${esc(isZh ? "最近一次语音/快捷控制仍在可回滚窗口内" : "Last action is still within the 15s rollback window")}</span><button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_gem_undo" data-tok="${esc(gemini.undo_token || gemini.last_undo_token || "")}" ${scBusy ? "disabled" : ""}>${_icon("undo", 14)}${esc(isZh ? "15秒撤销" : "15s Undo")}</button></div>` : ""}
       </form>
     `;
   };
+
+  const shardSum = hap.shard_summary || {};
+  const hapAccCnt = Number(shardSum.total_accessories ?? hap.metrics?.accessory_count ?? 0);
+  const hapPct = Math.max(0, Math.min(100, Math.round((hapAccCnt / 149) * 100)));
+  const hapOver = hapAccCnt > 149;
+  const dualHapImg = safeSvgImg(hap.setup_qr_svg, isZh ? "HomeKit 二维码" : "HomeKit QR", esc);
+  const dualMatImg = safeSvgImg(matter.pairing?.qr_svg, isZh ? "Matter 二维码" : "Matter QR", esc);
+  const dualStripHtml = (dualHapImg || dualMatImg || hapAccCnt > 0)
+    ? `<div class="sc-dual-grid">
+        <div class="sc-dual-card">${dualHapImg}
+          <div class="sc-dual-meta">
+            <b>Apple HomeKit ${hap.running ? `<span class="pill ok">${esc(isZh ? "运行中" : "Live")}</span>` : ""}</b>
+            ${hap.setup_uri ? `<code>${esc(hap.setup_uri)}</code>` : `<span class="sc-hint">${esc(isZh ? "启动后自动生成矢量配对码" : "Start bridge to render vector QR")}</span>`}
+            <div class="sc-shard-row">
+              <svg class="sc-shard-svg" viewBox="0 0 100 7" aria-hidden="true"><rect class="sc-shard-bg" width="100" height="7" rx="3.5"/><rect class="sc-shard-fg ${hapOver ? "warn" : ""}" width="${hapPct}" height="7" rx="3.5"/></svg>
+              <span class="num">${esc(hapAccCnt)} / 149 ${esc(isZh ? "配件" : "items")}</span>
+              ${hapOver ? `<button type="button" class="btn sm pri" data-a="lazy" data-mod="smartcore" data-fn="sc_hap_plan_shards" ${scBusy ? "disabled" : ""}>${esc(isZh ? "自动分桥规划" : "Plan Shards")}</button>` : ""}
+            </div>
+          </div>
+        </div>
+        <div class="sc-dual-card">${dualMatImg}
+          <div class="sc-dual-meta">
+            <b>Matter 1.3 ${matter.running ? `<span class="pill ok">${esc(isZh ? "运行中" : "Live")}</span>` : ""}</b>
+            ${matter.pairing?.manual_code ? `<code>${esc(matter.pairing.manual_code)}</code>` : `<span class="sc-hint">${esc(isZh ? "Google Home / Apple Home 双生态通用" : "Universal Google & Apple Home")}</span>`}
+            <span class="sc-hint">UDP :${esc(matter.listen_port || 5540)} · ${esc((matter.fabrics || []).length)} Fabrics</span>
+          </div>
+        </div>
+      </div>`
+    : "";
 
   const activePanelHtml = tab === "hap"
     ? renderHapPanel()
@@ -394,7 +437,7 @@ export function renderSmartCoreCard({ busy, esc = _esc, icon, lang, panel }) {
     <span class="sp"></span>
     <button type="button" class="btn sm" data-a="lazy" data-mod="smartcore" data-fn="sc_refresh" ${scBusy ? "disabled" : ""}>${_icon("refresh", 14, scBusy ? "spin" : "")}${esc(t.refresh)}</button>
   </h2>
-  <p class="muted sc-sub">${esc(t.sub)}</p>${errBanner}
+  <p class="muted sc-sub">${esc(t.sub)}</p>${errBanner}${dualStripHtml}
   <div class="sc-tablist" role="tablist" aria-label="${esc(t.tablist)}">
     ${SC_TABS.map((k) => {
       const active = tab === k;
@@ -718,6 +761,32 @@ export async function handleAction({ fn, ds, panel, WS }) {
       const res = await panel._ws(wsGemini, { action: "sync_graph" });
       if (!checkRes(res)) return;
       await refresh();
+    });
+  }
+  if (fn === "sc_hap_plan_shards") {
+    return runBusy(async () => {
+      const res = await panel._ws(wsHap, { action: "plan_shards" });
+      if (!checkRes(res)) return;
+      d.hap_shard_plan = res;
+    });
+  }
+  if (fn === "sc_gem_run") {
+    const txt = panel.shadowRoot?.getElementById?.("sc-gem-test")?.value ?? d.g_test_txt ?? "";
+    d.g_test_txt = txt;
+    if (!txt.trim()) return;
+    return runBusy(async () => {
+      const res = await panel._ws(wsGemini, { action: "command", text: txt, lang: isZh ? "zh" : "en", dry_run: false });
+      if (!checkRes(res)) return;
+      d.g_test_res = res;
+    });
+  }
+  if (fn === "sc_gem_undo") {
+    return runBusy(async () => {
+      const res = await panel._ws(wsGemini, { action: "undo", undo_token: String(ds?.tok || "") });
+      if (!checkRes(res)) return;
+      if (d.g_test_res) d.g_test_res = { ...d.g_test_res, undo_available: false };
+      await refresh();
+      panel._toast?.(isZh ? `已回滚 ${res.restored_count || 0} 个实体状态` : `Reverted ${res.restored_count || 0} entity state(s)`);
     });
   }
   if (fn === "sc_gem_test") {

@@ -445,7 +445,7 @@ def test_r3_haier_dishwasher_power_and_unreadable_list_attrs() -> None:
 def test_r3_strings_and_all_13_translations_complete() -> None:
     """R3[55, 56, 60, 99, 102]: router_wan entities, options.error, and full non-en/zh translations."""
     strings = json.loads((CC / "strings.json").read_text(encoding="utf-8"))
-    assert set(strings["options"]["error"]) == {"invalid_port", "invalid_protocol"}
+    assert {"invalid_port", "invalid_protocol", "invalid_name", "invalid_url", "invalid_model"} <= set(strings["options"]["error"])
     assert "router_wan_status" in strings["entity"]["binary_sensor"]
     assert {
         "router_wan_external_ip",

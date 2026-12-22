@@ -1173,3 +1173,14 @@ export function openCameraArchive(panel, WS, opts = {}) {
     else load();
   }
 }
+
+export function groupBy(items, keyFn) {
+  if (typeof Object.groupBy === "function") return Object.groupBy(items, keyFn);
+  const out = Object.create(null);
+  let i = 0;
+  for (const it of items || []) {
+    const k = keyFn(it, i++);
+    (out[k] ||= []).push(it);
+  }
+  return out;
+}

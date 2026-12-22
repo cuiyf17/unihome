@@ -4,3 +4,4 @@ globalThis.customElements = { get: () => undefined, define() {} };
 globalThis.requestAnimationFrame = () => 0;
 globalThis.cancelAnimationFrame = () => {};
 globalThis.window = { confirm: () => true, open() {}, scrollTo() {}, addEventListener() {}, removeEventListener() {}, scrollX: 0, scrollY: 0 };
+globalThis.CustomEvent ??= class CustomEvent extends Event { constructor(type, init) { super(type, init); this.detail = init?.detail ?? null; } };

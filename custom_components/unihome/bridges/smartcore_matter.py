@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets as _secrets
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 import ipaddress
@@ -31,9 +32,36 @@ _STORE_VERSION = 1
 _STORE_KEY = "unihome.smartcore_matter"
 
 
+_WEAK_MATTER_PASSCODES = frozenset({
+    20202021, 12345678, 87654321,
+    11111111, 22222222, 33333333, 44444444, 55555555,
+    66666666, 77777777, 88888888, 99999999,
+})
+
+
+def _generate_random_matter_credentials() -> tuple[int, int]:
+    with suppress(Exception):
+        nat = get_native_core()
+        fn = getattr(nat, "matter_generate_random_credentials_py", None)
+        if callable(fn):
+            disc, pc = fn()
+            return int(disc), int(pc)
+    disc = _secrets.randbelow(4096)
+    while True:
+        pc = 1 + _secrets.randbelow(99_999_998)
+        if pc not in _WEAK_MATTER_PASSCODES:
+            return disc, pc
+
+
+def _resolve_matter_country(hass: Any) -> str:
+    raw = str(getattr(getattr(hass, "config", None), "country", "") or "").strip().upper()
+    return raw if len(raw) == 2 and raw.isalpha() and raw.isascii() else "US"
+
+
 def _default_matter_cfg(hass: HomeAssistant, *, storage_dir: Path | None = None) -> dict[str, Any]:
     resolved_dir = storage_dir if storage_dir is not None else resolve_storage_dir(hass)
     fabrics_path = resolved_dir / "unihome_smartcore_matter_fabrics.json"
+    _disc, _pc = _generate_random_matter_credentials()
     return {
         "enabled": False,
         "listen_port": 5540,
@@ -42,9 +70,9 @@ def _default_matter_cfg(hass: HomeAssistant, *, storage_dir: Path | None = None)
         "vendor_name": "UniHome",
         "product_name": "UniHome SmartCore Matter Bridge",
         "node_label": "UniHome SmartCore Bridge",
-        "location": "CN",
-        "discriminator": 3840,
-        "passcode": 20202021,
+        "location": _resolve_matter_country(hass),
+        "discriminator": _disc,
+        "passcode": _pc,
         "pbkdf2_iterations": 1000,
         "storage_path": str(fabrics_path),
         "unique_id": "unihome-smartcore-matter",
@@ -89,6 +117,7 @@ class SmartCoreMatterManager:
         "_op_mdns_by_key",
         "_pairing_cache",
         "_running",
+        "_save_lock",
         "_server",
         "_store",
         "hass",
@@ -110,28 +139,45 @@ class SmartCoreMatterManager:
         self._last_port_conflict: dict[str, Any] | None = None
         self._pairing_cache: dict[tuple[int, int, int, int], dict[str, Any]] = {}
         self._last_saved_json: str | None = None
+        self._save_lock: asyncio.Lock | None = None
+
+    def _get_save_lock(self) -> asyncio.Lock:
+        if self._save_lock is None:
+            self._save_lock = asyncio.Lock()
+        return self._save_lock
 
     async def _async_load_store(self) -> dict[str, Any]:
         if self._config:
             return self._config
-        storage_dir = await run_blocking(self.hass, resolve_storage_dir, self.hass)
-        defaults = _default_matter_cfg(self.hass, storage_dir=storage_dir)
-        loaded = await self._store.async_load()
-        if isinstance(loaded, dict):
-            self._config = {**defaults, **loaded}
-            if not self._config.get("storage_path"):
-                self._config["storage_path"] = defaults["storage_path"]
-            self._last_saved_json = _json_dumps(self._config, sort_keys=True, ensure_ascii=False)
-        else:
-            self._config = defaults
-        return self._config
+        async with self._get_save_lock():
+            if self._config:
+                return self._config
+            storage_dir = await run_blocking(self.hass, resolve_storage_dir, self.hass)
+            defaults = _default_matter_cfg(self.hass, storage_dir=storage_dir)
+            loaded = await self._store.async_load()
+            if isinstance(loaded, dict):
+                self._config = {**defaults, **loaded}
+                if not self._config.get("storage_path"):
+                    self._config["storage_path"] = defaults["storage_path"]
+                # Auto-upgrade uncommissioned legacy well-known test passcode 20202021
+                if int(self._config.get("passcode") or 0) in _WEAK_MATTER_PASSCODES:
+                    fpath = Path(str(self._config["storage_path"]))
+                    if not fpath.is_file():
+                        new_d, new_p = _generate_random_matter_credentials()
+                        self._config["discriminator"] = new_d
+                        self._config["passcode"] = new_p
+                self._last_saved_json = _json_dumps(self._config, sort_keys=True, ensure_ascii=False)
+            else:
+                self._config = defaults
+            return self._config
 
     async def _async_save_store(self) -> None:
-        serialized = _json_dumps(self._config, sort_keys=True, ensure_ascii=False)
-        if serialized == self._last_saved_json:
-            return
-        await self._store.async_save(self._config)
-        self._last_saved_json = serialized
+        async with self._get_save_lock():
+            serialized = _json_dumps(self._config, sort_keys=True, ensure_ascii=False)
+            if serialized == self._last_saved_json:
+                return
+            await self._store.async_save(self._config)
+            self._last_saved_json = serialized
 
     async def async_scan_hamh(self, extra_paths: Iterable[str] = ()) -> list[dict[str, Any]]:
         def _scan() -> list[dict[str, Any]]:

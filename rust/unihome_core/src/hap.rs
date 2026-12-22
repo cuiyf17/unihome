@@ -2,8 +2,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use smartcore_hap::{
-    hap_setup_qr_svg, hap_setup_uri, parse_hap_storage_json, Bytes, HapBridgeServer as InnerHapServer,
-    HapEntityConfig, HapServerConfig,
+    hap_setup_qr_svg, hap_setup_uri, parse_hap_storage_json, plan_hap_shards, Bytes,
+    HapBridgeServer as InnerHapServer, HapEntityConfig, HapServerConfig, HapShardStrategy,
+    HAP_MAX_ENTITIES_PER_BRIDGE,
 };
 use smartcore_omni::DeviceStateSnapshot;
 
@@ -74,7 +75,7 @@ impl HapBridgeServer {
     }
 
     pub fn set_camera_snapshot(&self, py: Python<'_>, entity_id: &str, jpeg_bytes: crate::py_util::BytesLike) {
-        let bytes = Bytes::from(jpeg_bytes.as_slice().to_vec());
+        let bytes = Bytes::from(jpeg_bytes.into_vec());
         py.allow_threads(|| self.inner.camera_cache().set_snapshot(entity_id, bytes));
     }
 
@@ -119,6 +120,10 @@ impl HapBridgeServer {
 
     pub fn take_mdns_dirty(&self) -> bool {
         self.inner.take_mdns_dirty()
+    }
+
+    pub fn bound_port(&self) -> u16 {
+        self.inner.bound_port()
     }
 
     pub fn is_paired(&self) -> bool {
@@ -179,10 +184,51 @@ pub fn hap_setup_qr_svg_py(uri: &str) -> PyResult<String> {
     hap_setup_qr_svg(uri).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+
+#[pyfunction]
+#[pyo3(signature = (base_bridge_name, base_mac, base_setup_id, devices_json, pinned_aids_json = "{}", strategy = "preserve_single_then_domain", max_per_bridge = HAP_MAX_ENTITIES_PER_BRIDGE))]
+pub fn hap_plan_shards_py(
+    py: Python<'_>,
+    base_bridge_name: &str,
+    base_mac: &str,
+    base_setup_id: &str,
+    devices_json: &str,
+    pinned_aids_json: &str,
+    strategy: &str,
+    max_per_bridge: usize,
+) -> PyResult<String> {
+    py.allow_threads(|| {
+        let devices: Vec<DeviceStateSnapshot> = serde_json::from_str(devices_json)
+            .map_err(|e| PyValueError::new_err(format!("invalid devices JSON: {e}")))?;
+        let pinned: std::collections::HashMap<String, u64> = if pinned_aids_json.trim().is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            serde_json::from_str(pinned_aids_json)
+                .map_err(|e| PyValueError::new_err(format!("invalid pinned_aids JSON: {e}")))?
+        };
+        let strat = match strategy {
+            "by_domain_group" => HapShardStrategy::ByDomainGroup,
+            "by_room" => HapShardStrategy::ByRoom,
+            _ => HapShardStrategy::PreserveSingleThenDomain,
+        };
+        let shards = plan_hap_shards(
+            base_bridge_name,
+            base_mac,
+            base_setup_id,
+            &devices,
+            &pinned,
+            strat,
+            max_per_bridge,
+        );
+        serde_json::to_string(&shards).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HapBridgeServer>()?;
     m.add_function(wrap_pyfunction!(hap_parse_storage_py, m)?)?;
     m.add_function(wrap_pyfunction!(hap_setup_uri_py, m)?)?;
     m.add_function(wrap_pyfunction!(hap_setup_qr_svg_py, m)?)?;
+    m.add_function(wrap_pyfunction!(hap_plan_shards_py, m)?)?;
     Ok(())
 }

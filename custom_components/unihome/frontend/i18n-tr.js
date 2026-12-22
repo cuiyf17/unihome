@@ -76,4 +76,5 @@ export default {
  ssh_probe_ok: "Erişilebilir", ch_ssh_tunnel: "SSH tüneli", ch_lan_direct: "Doğrudan LAN", ch_mtls: "mTLS",
  cloud_oauth_paste: "Yönlendirilen URL veya code yapıştırın", cloud_oauth_submit: "OAuth’u tamamla", central_add_ip: "SSH olmadan manuel hub IP",
  type_alarm_control_panel: "Alarm paneli", type_number: "Sayı", type_select: "Seçim",
+ type_siren: "Siren", type_valve: "Vana", type_update: "Donanım yazılımı",
 };

@@ -147,6 +147,8 @@ def platform_options(options: Mapping[str, Any]) -> dict[str, Any]:
             if transports or enabled is True:
                 out["aqara"] = {"enabled": True, "transports": transports}
     if "haier" not in out:
+        from .haier_cloud import resolve_haier_local_key
+
         hr = options.get("haier") if isinstance(options.get("haier"), Mapping) else {}
         if hr.get("enabled") is not False:
             devs = [
@@ -154,7 +156,7 @@ def platform_options(options: Mapping[str, Any]) -> dict[str, Any]:
                     "host": str(d.get("host") or ""),
                     "port": _haier_port(d.get("port")),
                     "mac": str(d.get("mac") or ""),
-                    "key": str(d.get("key") or ""),
+                    "key": resolve_haier_local_key(mac=d.get("mac"), host=d.get("host"), fallback=d.get("key")),
                     "model": str(d.get("model") or "LHPA200-1.0HU1"),
                     "name": str(d.get("name") or ""),
                     **({"localkey_version": int(d["localkey_version"])} if d.get("localkey_version") not in (None, "") else {}),

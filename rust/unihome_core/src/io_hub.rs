@@ -54,7 +54,7 @@ impl PySmartCoreIoHub {
         }
         let cap = max_items;
         let events = py.allow_threads(|| {
-            let mut kept = Vec::new();
+            let mut kept = Vec::with_capacity(cap.min(256));
             for _ in 0..64 {
                 if kept.len() >= cap {
                     break;
@@ -75,18 +75,18 @@ impl PySmartCoreIoHub {
             }
             kept
         });
-        let out = PyList::empty_bound(py);
+        let mut out_items: Vec<PyObject> = Vec::with_capacity(events.len());
         for ev in events {
             match ev {
                 IoEvent::Connected(cid) => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "connected".into_py(py),
+                            ::pyo3::intern!(py, "connected").clone().into_py(py),
                             cid.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::Frame {
                     conn_id,
@@ -96,13 +96,13 @@ impl PySmartCoreIoHub {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "frame".into_py(py),
+                            ::pyo3::intern!(py, "frame").clone().into_py(py),
                             conn_id.into_py(py),
                             msg_type.into_py(py),
                             PyBytes::new_bound(py, &payload).into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::BleAdv {
                     conn_id,
@@ -114,7 +114,7 @@ impl PySmartCoreIoHub {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "ble_adv".into_py(py),
+                            ::pyo3::intern!(py, "ble_adv").clone().into_py(py),
                             conn_id.into_py(py),
                             mac.into_py(py),
                             rssi.into_py(py),
@@ -122,7 +122,7 @@ impl PySmartCoreIoHub {
                             PyBytes::new_bound(py, &raw_ad).into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::HciAdv { tap_id, adv } => {
                     if adv.rssi == 127 || adv_is_empty(&adv) {
@@ -132,41 +132,41 @@ impl PySmartCoreIoHub {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "hci_adv".into_py(py),
+                            ::pyo3::intern!(py, "hci_adv").clone().into_py(py),
                             tap_id.into_py(py),
                             adv_py.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::HciHeartbeat { tap_id } => {
                     let tup = PyTuple::new_bound(
                         py,
-                        &["hci_hb".into_py(py), tap_id.into_py(py)],
+                        &[::pyo3::intern!(py, "hci_hb").clone().into_py(py), tap_id.into_py(py)],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::Disconnected { conn_id, reason } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "disconnected".into_py(py),
+                            ::pyo3::intern!(py, "disconnected").clone().into_py(py),
                             conn_id.into_py(py),
                             reason.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::TapClosed { tap_id, reason } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "tap_closed".into_py(py),
+                            ::pyo3::intern!(py, "tap_closed").clone().into_py(py),
                             tap_id.into_py(py),
                             reason.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::MqttConnected {
                     conn_id,
@@ -175,12 +175,12 @@ impl PySmartCoreIoHub {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "mqtt_connected".into_py(py),
+                            ::pyo3::intern!(py, "mqtt_connected").clone().into_py(py),
                             conn_id.into_py(py),
                             PyBytes::new_bound(py, &peer_cert_der).into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::MqttFrame {
                     conn_id,
@@ -194,7 +194,7 @@ impl PySmartCoreIoHub {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "mqtt_frame".into_py(py),
+                            ::pyo3::intern!(py, "mqtt_frame").clone().into_py(py),
                             conn_id.into_py(py),
                             packet_type.into_py(py),
                             flags.into_py(py),
@@ -204,87 +204,87 @@ impl PySmartCoreIoHub {
                             PyBytes::new_bound(py, &raw_remaining).into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::MqttPingRtt { conn_id, rtt_ms } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "mqtt_ping_rtt".into_py(py),
+                            ::pyo3::intern!(py, "mqtt_ping_rtt").clone().into_py(py),
                             conn_id.into_py(py),
                             rtt_ms.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::MqttClosed { conn_id, reason } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "mqtt_closed".into_py(py),
+                            ::pyo3::intern!(py, "mqtt_closed").clone().into_py(py),
                             conn_id.into_py(py),
                             reason.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::TcpConnected { conn_id } => {
                     let tup = PyTuple::new_bound(
                         py,
-                        &["tcp_connected".into_py(py), conn_id.into_py(py)],
+                        &[::pyo3::intern!(py, "tcp_connected").clone().into_py(py), conn_id.into_py(py)],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::TcpData { conn_id, data } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "tcp_data".into_py(py),
+                            ::pyo3::intern!(py, "tcp_data").clone().into_py(py),
                             conn_id.into_py(py),
                             PyBytes::new_bound(py, &data).into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::TcpClosed { conn_id, reason } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "tcp_closed".into_py(py),
+                            ::pyo3::intern!(py, "tcp_closed").clone().into_py(py),
                             conn_id.into_py(py),
                             reason.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::UdpDatagram { sock_id, data } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "udp_datagram".into_py(py),
+                            ::pyo3::intern!(py, "udp_datagram").clone().into_py(py),
                             sock_id.into_py(py),
                             PyBytes::new_bound(py, &data).into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::UdpClosed { sock_id, reason } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "udp_closed".into_py(py),
+                            ::pyo3::intern!(py, "udp_closed").clone().into_py(py),
                             sock_id.into_py(py),
                             reason.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::WsConnected { conn_id } => {
                     let tup = PyTuple::new_bound(
                         py,
-                        &["ws_connected".into_py(py), conn_id.into_py(py)],
+                        &[::pyo3::intern!(py, "ws_connected").clone().into_py(py), conn_id.into_py(py)],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::WsMessage {
                     conn_id,
@@ -294,39 +294,39 @@ impl PySmartCoreIoHub {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "ws_msg".into_py(py),
+                            ::pyo3::intern!(py, "ws_msg").clone().into_py(py),
                             conn_id.into_py(py),
                             is_binary.into_py(py),
                             PyBytes::new_bound(py, &data).into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::WsPong { conn_id, rtt_ms } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "ws_pong".into_py(py),
+                            ::pyo3::intern!(py, "ws_pong").clone().into_py(py),
                             conn_id.into_py(py),
                             rtt_ms.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
                 IoEvent::WsClosed { conn_id, reason } => {
                     let tup = PyTuple::new_bound(
                         py,
                         &[
-                            "ws_closed".into_py(py),
+                            ::pyo3::intern!(py, "ws_closed").clone().into_py(py),
                             conn_id.into_py(py),
                             reason.into_py(py),
                         ],
                     );
-                    out.append(tup)?;
+                    out_items.push(tup.into_py(py));
                 }
             }
         }
-        Ok(out)
+        Ok(PyList::new_bound(py, out_items))
     }
 
     pub fn set_tracked_macs(&self, py: Python<'_>, macs: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -349,7 +349,7 @@ impl PySmartCoreIoHub {
     #[pyo3(signature = (max_age_ms = 180000))]
     pub fn rssi_snapshot<'py>(&self, py: Python<'py>, max_age_ms: u64) -> PyResult<Bound<'py, PyList>> {
         let snap = py.allow_threads(|| self.inner.rssi_snapshot(max_age_ms));
-        let out = PyList::empty_bound(py);
+        let mut out_items: Vec<PyObject> = Vec::with_capacity(snap.len());
         for (mac, sid, rssi, age_ms, count) in snap {
             let tup = PyTuple::new_bound(
                 py,
@@ -361,9 +361,9 @@ impl PySmartCoreIoHub {
                     count.into_py(py),
                 ],
             );
-            out.append(tup)?;
+            out_items.push(tup.into_py(py));
         }
-        Ok(out)
+        Ok(PyList::new_bound(py, out_items))
     }
 
     pub fn ingest_external_ble(
@@ -374,7 +374,7 @@ impl PySmartCoreIoHub {
         rssi: i32,
         raw_ad: BytesLike,
     ) -> bool {
-        let data = raw_ad.as_slice().to_vec();
+        let data = raw_ad.into_vec();
         py.allow_threads(|| self.inner.ingest_external_ble(source_id, mac, rssi, &data))
     }
 
@@ -406,7 +406,7 @@ impl PySmartCoreIoHub {
         msg_type: u32,
         payload: BytesLike,
     ) -> PyResult<()> {
-        let data = payload.as_slice().to_vec();
+        let data = payload.into_vec();
         py.allow_threads(|| self.inner.send_esphome(conn_id, msg_type, data))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
@@ -433,7 +433,7 @@ impl PySmartCoreIoHub {
     }
 
     pub fn send_hci_tap(&self, py: Python<'_>, tap_id: u64, data: BytesLike) -> PyResult<()> {
-        let buf = data.as_slice().to_vec();
+        let buf = data.into_vec();
         py.allow_threads(|| self.inner.send_hci_tap(tap_id, buf))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
@@ -458,7 +458,7 @@ impl PySmartCoreIoHub {
             if dup_fd < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
-            let init = initial_bytes.map(|b| b.as_slice().to_vec()).unwrap_or_default();
+            let init = initial_bytes.map(|b| b.into_vec()).unwrap_or_default();
             py.allow_threads(|| {
                 self.inner
                     .attach_hci_tap_fd(tap_id, dup_fd, init, heartbeat_timeout_ms)
@@ -588,7 +588,7 @@ impl PySmartCoreIoHub {
     }
 
     pub fn send_mqtt(&self, py: Python<'_>, conn_id: u64, data: BytesLike) -> PyResult<()> {
-        let buf = data.as_slice().to_vec();
+        let buf = data.into_vec();
         py.allow_threads(|| self.inner.send_mqtt(conn_id, buf))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
@@ -680,7 +680,7 @@ impl PySmartCoreIoHub {
     }
 
     pub fn send_tcp(&self, py: Python<'_>, conn_id: u64, data: BytesLike) -> PyResult<()> {
-        let buf = data.as_slice().to_vec();
+        let buf = data.into_vec();
         py.allow_threads(|| self.inner.send_tcp(conn_id, buf))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
@@ -702,7 +702,7 @@ impl PySmartCoreIoHub {
         data: BytesLike,
         expect_reply: bool,
     ) -> PyResult<()> {
-        let buf = data.as_slice().to_vec();
+        let buf = data.into_vec();
         py.allow_threads(|| self.inner.send_udp(sock_id, buf, expect_reply))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
@@ -733,11 +733,11 @@ impl PySmartCoreIoHub {
         let poll = interval_ms.map(|iv| UdpPollConfig {
             interval_ms: iv,
             primary_payload: primary_payload
-                .map(|b| b.as_slice().to_vec())
+                .map(|b| b.into_vec())
                 .unwrap_or_default(),
             secondary_every,
             secondary_payload: secondary_payload
-                .map(|b| b.as_slice().to_vec())
+                .map(|b| b.into_vec())
                 .unwrap_or_default(),
             probe_timeout_ms,
             max_failures,
@@ -779,7 +779,7 @@ impl PySmartCoreIoHub {
         connect_timeout_ms: u64,
         max_message_bytes: usize,
     ) -> PyResult<()> {
-        let psk = psk_bytes.map(|b| b.as_slice().to_vec());
+        let psk = psk_bytes.map(|b| b.into_vec());
         let path_owned = path.to_string();
         py.allow_threads(|| {
             self.inner.open_ws(
@@ -805,7 +805,7 @@ impl PySmartCoreIoHub {
         kind: &str,
         data: Option<BytesLike>,
     ) -> PyResult<()> {
-        let raw = data.map(|b| b.as_slice().to_vec()).unwrap_or_default();
+        let raw = data.map(|b| b.into_vec()).unwrap_or_default();
         let cmd = match kind {
             "text" => WsOutCmd::Text(raw),
             "binary" => WsOutCmd::Binary(raw),

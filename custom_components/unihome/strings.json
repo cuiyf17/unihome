@@ -43,6 +43,7 @@
         "title": "Choose homes & devices",
         "description": "Synced {count} devices across homes ({homes}). Select which homes UniHome should load now (you can change filters anytime in the UniHome panel).",
         "data": {
+          "all_homes": "Load all homes under this Mi Home account",
           "homes": "Homes to load",
           "defer_entities": "Defer entity creation (choose devices manually in the UniHome panel)"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "Enable SmartCore HomeKit Bridge",
           "bridge_name": "Bridge name",
-          "port": "HAP TCP port"
+          "port": "HAP TCP port",
+          "back_to_menu": "Return to SmartCore section menu without saving"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "Enable SmartCore Matter Bridge",
           "node_label": "Bridge label",
           "listen_port": "Matter UDP port",
-          "strip_global_ipv6": "Strip global IPv6 addresses (prefer link-local on macOS)"
+          "strip_global_ipv6": "Strip global IPv6 addresses (prefer link-local on macOS)",
+          "back_to_menu": "Return to SmartCore section menu without saving"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "Protocol (auto / gemini / openai)",
           "base_url": "API base URL",
           "model": "Model name",
-          "local_fast_intent": "Enable local <0.5ms fast-intent bypass"
+          "local_fast_intent": "Enable local <0.5ms fast-intent bypass",
+          "back_to_menu": "Return to SmartCore section menu without saving"
         }
       }
     },
     "error": {
       "invalid_port": "Enter a valid port number between 1 and 65535.",
-      "invalid_protocol": "Choose auto, gemini, or openai."
+      "invalid_protocol": "Choose auto, gemini, or openai.",
+      "invalid_name": "Enter a valid non-empty name (1 to 64 characters).",
+      "invalid_url": "Enter a valid HTTP or HTTPS base URL.",
+      "invalid_model": "Enter a non-empty model identifier."
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "us": "United States",
         "ru": "Russia",
         "i2": "India"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "Auto-detect endpoint protocol",
+        "gemini": "Google Gemini Native API",
+        "openai": "OpenAI-compatible Chat Completions"
       }
     }
   },

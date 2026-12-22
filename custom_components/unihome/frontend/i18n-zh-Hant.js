@@ -76,4 +76,5 @@ export default {
  ssh_probe_ok: "已連通", ch_ssh_tunnel: "SSH 通道", ch_lan_direct: "區網直連", ch_mtls: "mTLS",
  cloud_oauth_paste: "貼上授權後跳轉 URL 或 code", cloud_oauth_submit: "完成 OAuth 登入", central_add_ip: "無 SSH 手動新增中樞 IP",
  type_alarm_control_panel: "安防警報", type_number: "數值", type_select: "選項",
+ type_siren: "聲光警號", type_valve: "閥門", type_update: "韌體更新",
 };

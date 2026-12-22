@@ -57,6 +57,9 @@ class Platform(str, enum.Enum):
     DEVICE_TRACKER = "device_tracker"
     REMOTE = "remote"
     CAMERA = "camera"
+    SIREN = "siren"
+    VALVE = "valve"
+    UPDATE = "update"
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +155,14 @@ _PRIMARY_SERVICES: dict[str, Platform] = {
     "water-heater": Platform.WATER_HEATER,
     "kettle": Platform.WATER_HEATER,
     "arming": Platform.ALARM_CONTROL_PANEL,
+    "siren": Platform.SIREN,
+    "audible-visual-alarm": Platform.SIREN,
+    "valve": Platform.VALVE,
+    "electronic-valve": Platform.VALVE,
+    "water-valve": Platform.VALVE,
+    "gas-valve": Platform.VALVE,
+    "ota": Platform.UPDATE,
+    "firmware-upgrade": Platform.UPDATE,
 }
 
 # services whose content is never exposed
@@ -1299,6 +1310,70 @@ class _Builder:
         ent.options["arm_states"] = states
         return True
 
+
+    def _p_siren(self, svc: SpecService, ent: EntityDesc) -> bool:
+        on = self.take(svc, ent, "on", "on", "alarm", "siren-on")
+        vol_p = self.take(svc, ent, "volume", "volume", "alarm-volume")
+        tone_p = self.take(svc, ent, "tone", "tone", "ringtone", "alarm-ringtone", "sound")
+        dur_p = self.take(svc, ent, "duration", "duration", "alarm-time", "alarm-duration")
+        self.take_action(svc, ent, "turn_on", "start-alarm", "turn-on", "ring")
+        self.take_action(svc, ent, "turn_off", "stop-alarm", "turn-off", "mute")
+        if on is None and "turn_on" not in ent.actions:
+            return False
+        if tone_p and tone_p.value_list:
+            ent.options["available_tones"] = [i.description for i in tone_p.value_list]
+        if vol_p and vol_p.value_range:
+            ent.options["volume_range"] = (vol_p.value_range.min, vol_p.value_range.max)
+        if dur_p and dur_p.value_range:
+            ent.options["duration_range"] = (dur_p.value_range.min, dur_p.value_range.max)
+        return True
+
+    def _p_valve(self, svc: SpecService, ent: EntityDesc) -> bool:
+        on = self.take(svc, ent, "on", "on", "switch-status", "valve-switch")
+        motor = self.take(svc, ent, "motor", "motor-control")
+        pos = self.take(svc, ent, "target_position", "target-position", "target-valve-position")
+        cur = self.take(svc, ent, "position", "current-position", "valve-position")
+        self.take_action(svc, ent, "open", "open", "open-valve")
+        self.take_action(svc, ent, "close", "close", "close-valve")
+        self.take_action(svc, ent, "stop", "stop", "pause")
+        if not (on or motor or pos or cur or ent.actions):
+            return False
+        if motor and motor.value_list:
+            cmds: dict[str, Any] = {}
+            for item in motor.value_list:
+                d = item.description.strip().lower()
+                if any(w in d for w in _COVER_OPEN_WORDS):
+                    cmds.setdefault("open", item.value)
+                elif any(w in d for w in _COVER_CLOSE_WORDS):
+                    cmds.setdefault("close", item.value)
+                elif any(w in d for w in _COVER_STOP_WORDS):
+                    cmds.setdefault("stop", item.value)
+            if cmds:
+                ent.options["motor_values"] = cmds
+        if pos and pos.value_range:
+            ent.options["position_range"] = (pos.value_range.min, pos.value_range.max)
+        if cur and cur.value_range:
+            ent.options["current_position_range"] = (cur.value_range.min, cur.value_range.max)
+            ent.options.setdefault("position_range", (cur.value_range.min, cur.value_range.max))
+        ent.options["reports_position"] = bool(pos or cur)
+        self.take(svc, ent, "status", "status")
+        hint = f"{svc.name} {getattr(self.spec.urn, 'name', '')}".lower()
+        ent.device_class = "gas" if "gas" in hint else "water"
+        return True
+
+    def _p_update(self, svc: SpecService, ent: EntityDesc) -> bool:
+        cur_v = self.take(svc, ent, "installed_version", "firmware-version", "current-version", "version")
+        lat_v = self.take(svc, ent, "latest_version", "latest-firmware-version", "target-version", "new-version")
+        prog = self.take(svc, ent, "progress", "upgrade-progress", "ota-progress", "progress")
+        st = self.take(svc, ent, "in_progress", "ota-status", "upgrade-state", "status")
+        self.take(svc, ent, "release_summary", "release-notes", "changelog", "firmware-description")
+        act = self.take_action(svc, ent, "install", "start-upgrade", "upgrade", "ota-upgrade", "install")
+        if not (lat_v or prog or act or (cur_v and st)):
+            return False
+        ent.primary = False
+        ent.options.setdefault("entity_category", "config")
+        return True
+
     # -- generic
 
     def generic_prop(self, svc: SpecService, p: SpecProperty) -> None:
@@ -1712,6 +1787,9 @@ _PRIMARY_BUILDERS = {
     Platform.MEDIA_PLAYER: _Builder._p_media_player,
     Platform.WATER_HEATER: _Builder._p_water_heater,
     Platform.ALARM_CONTROL_PANEL: _Builder._p_alarm_control_panel,
+    Platform.SIREN: _Builder._p_siren,
+    Platform.VALVE: _Builder._p_valve,
+    Platform.UPDATE: _Builder._p_update,
 }
 
 

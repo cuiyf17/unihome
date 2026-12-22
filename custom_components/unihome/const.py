@@ -131,6 +131,8 @@ PLATFORMS: tuple[str, ...] = (
     "remote",
     "update",
     "camera",
+    "siren",
+    "valve",
 )
 # Forwarded only while AI features are turned on (zero extra entities otherwise).
 AI_PLATFORM = "conversation"

@@ -76,4 +76,5 @@ export default {
  ssh_probe_ok: "Доступен", ch_ssh_tunnel: "SSH-туннель", ch_lan_direct: "Прямой LAN", ch_mtls: "mTLS",
  cloud_oauth_paste: "Вставьте URL перенаправления или code", cloud_oauth_submit: "Завершить OAuth", central_add_ip: "IP хаба вручную (без SSH)",
  type_alarm_control_panel: "Охранная панель", type_number: "Число", type_select: "Выбор",
+ type_siren: "Сирена", type_valve: "Клапан", type_update: "Обновление ПО",
 };

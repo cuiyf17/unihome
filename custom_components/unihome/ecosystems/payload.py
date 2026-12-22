@@ -284,6 +284,8 @@ def _match_spec_id(
 
 def redact_haier_devices(devices: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """Return configured Haier LAN devices with key replaced by ``has_key``."""
+    from .haier_cloud import resolve_haier_local_key as _resolve_hk
+
     return [
         {
             "host": str(d.get("host") or ""),
@@ -292,7 +294,7 @@ def redact_haier_devices(devices: list[dict[str, Any]] | None) -> list[dict[str,
             "name": str(d.get("name") or ""),
             "port": int(d.get("port") or 56800),
             "enabled": bool(d.get("enabled", True)),
-            "has_key": bool(d.get("key")),
+            "has_key": bool(d.get("key") or d.get("has_key") or _resolve_hk(mac=d.get("mac"), host=d.get("host"))),
             **({"localkey_version": int(d["localkey_version"])} if d.get("localkey_version") not in (None, "") else {}),
         }
         for d in (devices or ())

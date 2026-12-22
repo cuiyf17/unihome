@@ -205,6 +205,7 @@ class SmartCoreHapManager:
         "_poll_task",
         "_primary_bridged",
         "_running",
+        "_save_lock",
         "_server",
         "_state_persist_path",
         "_store",
@@ -233,6 +234,7 @@ class SmartCoreHapManager:
         self._state_persist_path: Path | None = None
         self._last_pairing_gen: int = 0
         self._running = False
+        self._save_lock: asyncio.Lock | None = None
         self._bridged_eids: frozenset[str] | None = None
         self._primary_bridged: frozenset[str] | None = None
         self._bridge_meta: dict[str, Any] = {}
@@ -244,6 +246,11 @@ class SmartCoreHapManager:
         self._sub_bridged: dict[str, frozenset[str] | None] = {}
         self._last_saved_json: str | None = None
         self._trimmed_import_state = False
+
+    def _get_save_lock(self) -> asyncio.Lock:
+        if self._save_lock is None:
+            self._save_lock = asyncio.Lock()
+        return self._save_lock
 
     async def _async_load_store(self, *, need_import_state: bool = False) -> dict[str, Any]:
         if self._config and not (need_import_state and self._trimmed_import_state):
@@ -291,19 +298,20 @@ class SmartCoreHapManager:
     async def _async_save_store(self) -> None:
         if self._store is None:
             return
-        to_save = self._config
-        if self._trimmed_import_state and isinstance(self._config.get("active"), Mapping):
-            disk = await self._store.async_load()
-            if isinstance(disk, Mapping) and isinstance(disk.get("active"), Mapping) and "import_state" in disk["active"]:
-                to_save = dict(self._config)
-                active_copy = dict(self._config["active"])
-                active_copy["import_state"] = disk["active"]["import_state"]
-                to_save["active"] = active_copy
-        serialized = _json_dumps(to_save, sort_keys=True, ensure_ascii=False)
-        if serialized == self._last_saved_json:
-            return
-        await self._store.async_save(to_save)
-        self._last_saved_json = serialized
+        async with self._get_save_lock():
+            to_save = self._config
+            if self._trimmed_import_state and isinstance(self._config.get("active"), Mapping):
+                disk = await self._store.async_load()
+                if isinstance(disk, Mapping) and isinstance(disk.get("active"), Mapping) and "import_state" in disk["active"]:
+                    to_save = dict(self._config)
+                    active_copy = dict(self._config["active"])
+                    active_copy["import_state"] = disk["active"]["import_state"]
+                    to_save["active"] = active_copy
+            serialized = _json_dumps(to_save, sort_keys=True, ensure_ascii=False)
+            if serialized == self._last_saved_json:
+                return
+            await self._store.async_save(to_save)
+            self._last_saved_json = serialized
 
     def _recompute_bridged_eids(self) -> None:
         self._running = bool(self._server is not None or self._sub_servers)
@@ -690,9 +698,7 @@ class SmartCoreHapManager:
         desired_port = int(port or 0)
         if desired_port > 0 and (desired_port in reserved_ports or not _is_tcp_port_bindable(desired_port)):
             return {"ok": False, "error": "port_in_use", "port": desired_port}
-        bind_port = desired_port if desired_port > 0 else _alloc_free_port(21065, reserved_ports)
-        if bind_port <= 0:
-            return {"ok": False, "error": "no_free_port"}
+        bind_port = desired_port
 
         bid = f"sub_{secrets.token_hex(4)}"
         clean_name = _unique_bridge_name(
@@ -719,6 +725,8 @@ class SmartCoreHapManager:
         bridges[bid] = sub_cfg
         res = await self._async_start_sub_bridge(bid, sub_cfg, _fresh_bridge=True)
         if res.get("ok"):
+            if res.get("port"):
+                sub_cfg["port"] = int(res["port"])
             self._config["enabled"] = True
             await self._async_save_store()
             self._release_heavy_ram()
@@ -1098,21 +1106,18 @@ class SmartCoreHapManager:
         *,
         is_primary: bool,
     ) -> tuple[bool, int]:
-        persisted = False
-        if persist_path is not None and hasattr(srv, "set_state_persist_path"):
-            with suppress(Exception):
-                await run_blocking(self.hass, srv.set_state_persist_path, str(persist_path))
-                persisted = True
+        native_persists = persist_path is not None and callable(getattr(srv, "set_state_persist_path", None))
+        persisted = native_persists
         cur_pgen = (
             int(srv.pairing_generation())
             if callable(getattr(srv, "pairing_generation", None))
             else last_pgen
         )
-        pairing_changed = cur_pgen != last_pgen
-        need_export = (persist_path is not None and not persisted) or (
+        # Only export to Python disk/Store when Rust native file persistence is unavailable or persist_path is None
+        need_export = (persist_path is not None and not native_persists) or (
             is_primary
+            and persist_path is None
             and isinstance(self._config.get("active"), dict)
-            and (persist_path is None or pairing_changed)
         )
         if need_export and callable(getattr(srv, "export_state_json", None)):
             raw = ""
@@ -1121,15 +1126,15 @@ class SmartCoreHapManager:
             if raw:
                 exported = _json_loads(raw)
                 if isinstance(exported, dict):
-                    if persist_path is not None and not persisted:
-                        with suppress(Exception):
+                    if persist_path is not None and not native_persists:
+                        try:
                             await run_blocking(
                                 self.hass, atomic_write_json, persist_path, exported, mode=0o600
                             )
                             persisted = True
-                    if is_primary and isinstance(self._config.get("active"), dict) and (
-                        persist_path is None or pairing_changed
-                    ):
+                        except Exception as err:
+                            _LOG.warning("SmartCore HAP fallback persist failed (%s): %s", persist_path, err)
+                    if is_primary and persist_path is None and isinstance(self._config.get("active"), dict):
                         self._config["active"]["import_state"] = exported
                         self._trimmed_import_state = False
                         await self._async_save_store()
@@ -1392,7 +1397,10 @@ class SmartCoreHapManager:
             self.omni.switchboard,
         )
         if persist_path is not None and callable(getattr(srv, "set_state_persist_path", None)):
-            await run_blocking(self.hass, srv.set_state_persist_path, str(persist_path))
+            try:
+                await run_blocking(self.hass, srv.set_state_persist_path, str(persist_path))
+            except Exception as err:
+                _LOG.warning("SmartCore HAP set_state_persist_path(%s) failed: %s", persist_path, err)
         return srv, persist_path, effective_cfg, 0
 
     async def async_start(
@@ -1600,6 +1608,71 @@ class SmartCoreHapManager:
         self._sync_mdns_records()
         self.omni.recompute_tracked_entities()
 
+    async def async_plan_auto_shards(
+        self,
+        *,
+        strategy: str = "preserve_single_then_domain",
+        max_per_bridge: int = 149,
+        snapshots: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Plan 150-accessory HomeKit auto-sharding using native Rust ``hap_plan_shards_py``."""
+        await self._async_load_store()
+        src_filter, _ = self._active_source_filter_and_ec()
+        base_snaps = (
+            self.omni.build_entity_snapshots() if snapshots is None else snapshots
+        )
+        filtered = _filter_hap_snapshots(base_snaps, src_filter)
+        active = self._config.get("active") if isinstance(self._config.get("active"), Mapping) else {}
+        base_name = str(active.get("bridge_name") or "UniHome SmartCore Bridge")
+        base_mac = str(active.get("mac") or _random_mac())
+        base_setup = str(active.get("setup_id") or _random_setup_id())
+        pinned: dict[str, int] = {}
+        if self._server is not None and callable(getattr(self._server, "aid_for_entity", None)):
+            for snap in filtered:
+                eid = str(snap.get("entity_id") or "")
+                if eid:
+                    aid = self._server.aid_for_entity(eid)
+                    if isinstance(aid, int) and aid > 1:
+                        pinned[eid] = aid
+        nat = self.omni._native or get_native_core()
+        plan_fn = getattr(nat, "hap_plan_shards_py", None)
+        cap = max(1, min(149, int(max_per_bridge)))
+        if callable(plan_fn):
+            raw = await run_blocking(
+                self.hass,
+                plan_fn,
+                base_name,
+                base_mac,
+                base_setup,
+                _json_dumps(filtered, allow_nan=False, ensure_ascii=False),
+                _json_dumps(pinned, ensure_ascii=False),
+                strategy,
+                cap,
+            )
+            shards = list(_json_loads(raw))
+        else:
+            eids = sorted(str(x.get("entity_id") or "") for x in filtered if x.get("entity_id"))
+            shards = [
+                {
+                    "shard_index": idx,
+                    "shard_key": "primary" if idx == 0 else f"overflow_{idx}",
+                    "bridge_name": base_name if idx == 0 else f"{base_name} (#{idx + 1})",
+                    "mac": base_mac if idx == 0 else _random_mac(),
+                    "setup_id": base_setup if idx == 0 else _random_setup_id(),
+                    "port_offset": idx,
+                    "entity_ids": eids[pos : pos + cap],
+                }
+                for idx, pos in enumerate(range(0, max(1, len(eids)), cap))
+            ]
+        return {
+            "ok": True,
+            "total_entities": len(filtered),
+            "max_per_bridge": cap,
+            "accessory_ceiling": 150,
+            "requires_sharding": len(filtered) > cap,
+            "shards": shards,
+        }
+
     def status(self, *, include_qr: bool = True) -> dict[str, Any]:
         metrics = dict(self._server.metrics()) if self._server is not None else {}
         sub_list: list[dict[str, Any]] = []
@@ -1651,6 +1724,14 @@ class SmartCoreHapManager:
             },
             "metrics": metrics,
             "bridges": sub_list,
+            "shard_summary": {
+                "primary_entities": max(0, int(metrics.get("accessory_count") or (self._bridge_meta.get("entity_count") or 0))),
+                "sub_bridge_entities": sum(int(b.get("entity_count") or 0) for b in sub_list),
+                "shard_count": (1 if (self._server is not None or self._config.get("active")) else 0) + len(sub_list),
+                "max_entities_per_bridge": 149,
+                "accessory_ceiling": 150,
+                "near_limit": int(metrics.get("accessory_count") or (self._bridge_meta.get("entity_count") or 0)) >= 135,
+            },
         }
         if include_qr:
             out["setup_uri"] = self._bridge_meta.get("setup_uri", "")

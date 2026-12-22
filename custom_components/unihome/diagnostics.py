@@ -41,12 +41,15 @@ SECRET_KEYS = frozenset({
     "manual_pairing_code", "qr_pairing_code", "client_uuid_to_bytes",
     "storage_path", "plist_path", "backup_dir", "persist_dir",
     "username", "iv", "aes_iv", "iv64", "code_verifier",
+    "ss_id", "ssid", "wifi_ssid", "bssid", "link_key", "unihome_link_key",
+    "net_key", "netkey", "app_key", "appkey", "mesh_netkey", "mesh_appkey",
+    "device_key", "dev_key",
 })
 TO_REDACT: frozenset[str] = SECRET_KEYS
 
 _SECRET_RE = re.compile(
     r"(?i)(token|secret|passw|passcode|pincode|passphrase|bindkey|beaconkey|cookie|ssecurity|_pem$|private|(?:^|_)certs?\b"
-    r"|psk|encryption[_-]?key|api[_-]?key|local[_-]?key|paired_clients|setup_payload|sign[sp]k|resumption_key|(?:^|_)(?:noc|icac|rcac|ipk)$)"
+    r"|psk|encryption[_-]?key|api[_-]?key|local[_-]?key|link[_-]?key|(?:net|app)[_-]?key|ss_?id|paired_clients|setup_payload|sign[sp]k|resumption_key|(?:^|_)(?:noc|icac|rcac|ipk)$)"
 )
 _IP_KEYS = frozenset({"ip", "host", "localip", "local_ip", "mqtt_host", "external_ip", "wan_ip", "public_ip"})
 _IP_LIST_KEYS = frozenset({"hosts", "ips"})

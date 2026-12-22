@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import sys
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
@@ -142,8 +143,25 @@ DRIVER_REGISTRY: Final[Mapping[str, DriverSpec]] = {
     ),
 }
 
+
 _LOADED_DRIVERS: dict[str, ModuleType] = {}
 _DRIVER_LOCKS: dict[str, asyncio.Lock] = {}
+_LOOP_DRIVER_LOCKS: weakref.WeakKeyDictionary[Any, dict[str, asyncio.Lock]] = weakref.WeakKeyDictionary()
+_FALLBACK_DRIVER_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _get_driver_lock(brand_key: str) -> asyncio.Lock:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _FALLBACK_DRIVER_LOCKS.setdefault((0, brand_key), asyncio.Lock())
+    try:
+        bucket = _LOOP_DRIVER_LOCKS.get(loop)
+        if bucket is None:
+            bucket = _LOOP_DRIVER_LOCKS[loop] = {}
+        return bucket.setdefault(brand_key, asyncio.Lock())
+    except TypeError:
+        return _FALLBACK_DRIVER_LOCKS.setdefault((id(loop), brand_key), asyncio.Lock())
 
 
 def match_driver_fingerprint(
@@ -190,14 +208,8 @@ async def async_get_driver(hass: HomeAssistant | Any, brand_key: str) -> ModuleT
         _LOADED_DRIVERS[brand_key] = existing
         return existing
 
-    loop: asyncio.AbstractEventLoop | None = None
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    lock = _DRIVER_LOCKS.get(brand_key)
-    if lock is None or (loop is not None and getattr(lock, "_loop", loop) is not loop):
-        lock = _DRIVER_LOCKS[brand_key] = asyncio.Lock()
+    lock = _get_driver_lock(brand_key)
+    _DRIVER_LOCKS[brand_key] = lock
     try:
         async with lock:
             cached = _LOADED_DRIVERS.get(brand_key)
@@ -217,16 +229,23 @@ async def async_get_driver(hass: HomeAssistant | Any, brand_key: str) -> ModuleT
             _LOADED_DRIVERS[brand_key] = mod
             return mod
     finally:
-        if _DRIVER_LOCKS.get(brand_key) is lock and not lock.locked():
+        if not lock.locked():
             _DRIVER_LOCKS.pop(brand_key, None)
 
 
 def unload_driver(brand_key: str) -> None:
     """Forget cached reference and idle lock for ``brand_key`` when a ConfigEntry unloads."""
     _LOADED_DRIVERS.pop(brand_key, None)
-    lock = _DRIVER_LOCKS.get(brand_key)
-    if lock is not None and not lock.locked():
+    if (lk0 := _DRIVER_LOCKS.get(brand_key)) is not None and not lk0.locked():
         _DRIVER_LOCKS.pop(brand_key, None)
+    for bucket in list(_LOOP_DRIVER_LOCKS.values()):
+        lk = bucket.get(brand_key)
+        if lk is not None and not lk.locked():
+            bucket.pop(brand_key, None)
+    for key in [k for k in _FALLBACK_DRIVER_LOCKS if k[1] == brand_key]:
+        lk = _FALLBACK_DRIVER_LOCKS.get(key)
+        if lk is not None and not lk.locked():
+            _FALLBACK_DRIVER_LOCKS.pop(key, None)
 
 
 def loaded_driver_keys() -> tuple[str, ...]:

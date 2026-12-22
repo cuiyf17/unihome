@@ -285,6 +285,12 @@ def safe_float(v: Any, default: float | None = None) -> float | None:
     return default
 
 
+def safe_int(v: Any, default: int | None = None) -> int | None:
+    """Convert *v* to a finite integer, returning *default* for bools or invalid values."""
+    f = safe_float(v)
+    return default if f is None else int(round(f))
+
+
 def safe_bool(v: Any) -> bool | None:
     """Convert *v* to a bool, handling numeric 0/1 and common on/off/true/false strings."""
     if v is None:

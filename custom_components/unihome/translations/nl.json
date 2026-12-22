@@ -43,6 +43,7 @@
         "title": "Kies woningen & apparaten",
         "description": "{count} apparaten gesynchroniseerd over woningen ({homes}). Selecteer welke woningen UniHome nu moet laden (je kunt filters altijd wijzigen in het UniHome-paneel).",
         "data": {
+          "all_homes": "Alle woningen van dit Mi Home-account direct laden",
           "homes": "Te laden woningen",
           "defer_entities": "Entiteitenaanmaak uitstellen (kies apparaten handmatig in het UniHome-paneel)"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "SmartCore HomeKit-bridge inschakelen",
           "bridge_name": "Bridgenaam",
-          "port": "HAP TCP-poort"
+          "port": "HAP TCP-poort",
+          "back_to_menu": "Terug naar het SmartCore-keuzemenu zonder op te slaan"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "SmartCore Matter-bridge inschakelen",
           "node_label": "Bridgelabel",
           "listen_port": "Matter UDP-poort",
-          "strip_global_ipv6": "Globale IPv6-adressen strippen (voorkeur voor link-local op macOS)"
+          "strip_global_ipv6": "Globale IPv6-adressen strippen (voorkeur voor link-local op macOS)",
+          "back_to_menu": "Terug naar het SmartCore-keuzemenu zonder op te slaan"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "Protocol (auto / gemini / openai) kiezen",
           "base_url": "API-basis-URL",
           "model": "Modelnaam",
-          "local_fast_intent": "Lokale <0,5 ms fast-intent-bypass inschakelen"
+          "local_fast_intent": "Lokale <0,5 ms fast-intent-bypass inschakelen",
+          "back_to_menu": "Terug naar het SmartCore-keuzemenu zonder op te slaan"
         }
       }
     },
     "error": {
       "invalid_port": "Voer een geldig poortnummer in tussen 1 en 65535.",
-      "invalid_protocol": "Kies auto, gemini of openai."
+      "invalid_protocol": "Kies auto, gemini of openai.",
+      "invalid_name": "Voer een geldige naam in van 1 tot 64 tekens.",
+      "invalid_url": "Voer een geldige HTTP- of HTTPS-basis-URL in.",
+      "invalid_model": "Voer een geldige en niet-lege modelnaam in."
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "smartcore_hap": "SmartCore Native HomeKit-bridge",
         "smartcore_matter": "SmartCore Native Matter-bridge (Google Home)",
         "smartcore_gemini": "SmartCore Gemini Home-gespreksengine"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "Protocol van eindpunt automatisch herkennen",
+        "gemini": "Native Google Gemini-API",
+        "openai": "OpenAI-compatibele Chat-API"
       }
     }
   },

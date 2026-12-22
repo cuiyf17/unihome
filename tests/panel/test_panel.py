@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 
 PANEL_FILES = ["unihome-panel.js", "i18n.js", "mdi-icons.js"]
 LAZY_FILES = ["view-utils.js", "device-view.js", "ecosystems-view.js", "smartcore-view.js", "energy-view.js", "customizes-view.js", "migration-view.js",
-              "root-view.js", "ai-view.js", "ai-i18n.js"]
+              "root-view.js", "ai-view.js", "ai-i18n.js", "device-topology.js", "device-drawer.js", "ecosystem-wizard.js"]
 # zh and en are inside i18n.js / ai-i18n.js; every other UI language is fetched when it is chosen (perf4)
 LANG_FILES = [f"i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
 AI_LANG_FILES = [f"ai-i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
@@ -54,6 +54,7 @@ WS_COMMANDS = {
     "unihome/smartcore_status", "unihome/smartcore_hap_action", "unihome/smartcore_matter_action", "unihome/smartcore_gemini_action",
     "unihome/migrate_switch_as_x", "unihome/router_wan_status", "unihome/router_wan_adopt",
     "unihome/system_optimizer_scan", "unihome/system_optimizer_apply", "unihome/system_optimizer_config",
+    "unihome/proactive_diagnostics",
 }
 
 
@@ -286,3 +287,111 @@ console.log("freshness ok");
     )
     assert r.returncode == 0, r.stderr + r.stdout
     assert "freshness ok" in r.stdout
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_device_dialog_dual_layout_and_tab_bar():
+    """Device dialog defaults to 600px centered frosted modal and toggles cleanly to 560px clear side drawer."""
+    drawer_js = (FE / "device-drawer.js").read_text(encoding="utf-8")
+    dev_js = (FE / "device-view.js").read_text(encoding="utf-8")
+    assert "width:min(94vw,600px)" in drawer_js
+    assert "width:min(560px,calc(100vw - 24px))" in drawer_js
+    assert "backdrop-filter:none !important" in drawer_js
+    assert '.dev-tabs [role="tab"]{position:relative;flex:1 1 auto;justify-content:center;' in dev_js
+
+    script = """
+import assert from "node:assert/strict";
+import "./tests/panel/dom_shim.mjs";
+const { UniHomePanel } = await import("./custom_components/unihome/frontend/unihome-panel.js");
+const devMod = await import("./custom_components/unihome/frontend/device-view.js");
+
+const p = new UniHomePanel();
+assert.equal(p._dp.dl, "center");
+
+const dev = {
+  did: "xm.strip.1",
+  name: "餐厅灯带",
+  room: "餐厅",
+  model: "yeelink.light.strip8",
+  online: true,
+  local: true,
+  kind: "xiaomihub",
+  path: "xiaomihub",
+  p50_ms: 1.2,
+  entities: [
+    { key: "light", platform: "light", domain: "light", entity_id: "light.dining_strip", name: "照明", primary: true },
+    { key: "mode", platform: "select", domain: "select", entity_id: "select.dining_mode", name: "模式", entity_category: "config" },
+    { key: "rssi", platform: "sensor", domain: "sensor", entity_id: "sensor.dining_rssi", name: "信号", entity_category: "diagnostic" },
+  ],
+};
+p._hass = {
+  locale: { language: "zh-Hans" },
+  states: {
+    "light.dining_strip": { state: "off", attributes: { supported_color_modes: ["rgb", "color_temp"] } },
+    "select.dining_mode": { state: "normal", attributes: { options: ["normal", "music"] } },
+    "sensor.dining_rssi": { state: "-52", attributes: { unit_of_measurement: "dBm" } },
+  },
+};
+p._s.devices = [dev];
+p._s.devDid = dev.did;
+
+const htmlCenter = devMod.renderDeviceDialog({
+  dev,
+  panel: p,
+  icon: () => "<svg></svg>",
+  sparkline: () => "",
+  localityOf: () => "local",
+  deviceType: () => "light",
+  deviceIcon: () => "led-strip-variant",
+  KIND_ICONS: {},
+  lang: "zh-Hans",
+  tab: "control",
+  draft: {},
+  busy: new Set(),
+});
+assert.ok(htmlCenter.includes('data-fn="prefs_dlg_layout"'));
+assert.ok(htmlCenter.includes("切换为侧边弹出（主界面无毛玻璃）"));
+assert.ok(htmlCenter.includes("设备控制"));
+assert.ok(htmlCenter.includes("功能设置"));
+assert.ok(htmlCenter.includes("状态与日志"));
+assert.ok(htmlCenter.includes("设备设置"));
+
+const classes = new Set(["centered-modal"]);
+p._dlg = {
+  classList: {
+    toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+  },
+};
+const scrimClasses = new Set();
+p._scrim = {
+  classList: {
+    toggle(c, on) { if (on) scrimClasses.add(c); else scrimClasses.delete(c); },
+  },
+};
+
+await devMod.handleAction({ fn: "prefs_dlg_layout", el: {}, ds: {}, panel: p, WS: {} });
+assert.equal(p._dp.dl, "side");
+assert.equal(classes.has("side-drawer"), true);
+assert.equal(classes.has("centered-modal"), false);
+assert.equal(scrimClasses.has("side-mode"), true);
+
+const prefsHtml = devMod.renderDevicePrefsDialog({ panel: p, icon: () => "<svg></svg>", lang: "zh-Hans" });
+assert.ok(prefsHtml.includes("居中毛玻璃"));
+assert.ok(prefsHtml.includes("侧边无毛玻璃"));
+
+await devMod.handleAction({ fn: "prefs_dlg_layout", el: {}, ds: { val: "center" }, panel: p, WS: {} });
+assert.equal(p._dp.dl, "center");
+assert.equal(classes.has("centered-modal"), true);
+assert.equal(classes.has("side-drawer"), false);
+assert.equal(scrimClasses.has("side-mode"), false);
+console.log("dual layout ok");
+"""
+    r = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "dual layout ok" in r.stdout

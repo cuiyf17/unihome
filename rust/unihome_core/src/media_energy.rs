@@ -39,7 +39,7 @@ impl AnnexBFramer {
     }
 
     pub fn push<'py>(&self, py: Python<'py>, chunk: BytesLike) -> PyResult<Bound<'py, PyList>> {
-        let items = maybe_allow_threads!(py, chunk.len(), self.inner.lock().unwrap().push(&chunk));
+        let items = maybe_allow_threads!(py, chunk.len(), self.inner.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk));
         let out = PyList::empty_bound(py);
         for n in items {
             out.append(PyBytes::new_bound(py, &n))?;
@@ -48,7 +48,7 @@ impl AnnexBFramer {
     }
 
     pub fn flush<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let items = self.inner.lock().unwrap().flush();
+        let items = self.inner.lock().unwrap_or_else(|e| e.into_inner()).flush();
         let out = PyList::empty_bound(py);
         for n in items {
             out.append(PyBytes::new_bound(py, &n))?;
@@ -57,7 +57,7 @@ impl AnnexBFramer {
     }
 
     pub fn clear(&self) {
-        self.inner.lock().unwrap().clear();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -395,6 +395,55 @@ pub fn compute_month_bill_py(
     String::from_utf8(raw).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+
+#[pyfunction]
+#[pyo3(signature = (config_json, current_tier = 0, current_hour = 0, duration_hours = 2, schedule_json = None))]
+pub fn recommend_valley_window_py<'py>(
+    py: Python<'py>,
+    config_json: &str,
+    current_tier: usize,
+    current_hour: u8,
+    duration_hours: u8,
+    schedule_json: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cfg: energy_core::TariffConfig = serde_json::from_str(config_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid tariff config: {e}")))?;
+    let sched: energy_core::TouHourSchedule = match schedule_json {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(s)
+            .map_err(|e| PyValueError::new_err(format!("invalid TOU schedule: {e}")))?,
+        _ => energy_core::TouHourSchedule::default(),
+    };
+    let adv = energy_core::recommend_valley_window(&cfg, &sched, current_tier, current_hour, duration_hours);
+    let d = PyDict::new_bound(py);
+    dict_set!(py, d, "recommended_start_hour", adv.recommended_start_hour);
+    dict_set!(py, d, "delay_hours", adv.delay_hours);
+    dict_set!(py, d, "avg_unit_price", adv.avg_unit_price);
+    dict_set!(py, d, "immediate_avg_price", adv.immediate_avg_price);
+    dict_set!(py, d, "estimated_saving_ratio", adv.estimated_saving_ratio);
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (used_hours, max_hours, remaining_pct_override = None))]
+pub fn evaluate_consumable_life_py<'py>(
+    py: Python<'py>,
+    used_hours: f64,
+    max_hours: f64,
+    remaining_pct_override: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rep = energy_core::evaluate_consumable_life(used_hours, max_hours, remaining_pct_override);
+    let lvl = match rep.level {
+        energy_core::ConsumableAlertLevel::Normal => "normal",
+        energy_core::ConsumableAlertLevel::ReplaceSoon => "replace_soon",
+        energy_core::ConsumableAlertLevel::Expired => "expired",
+    };
+    let d = PyDict::new_bound(py);
+    dict_set!(py, d, "remaining_pct", rep.remaining_pct);
+    dict_set!(py, d, "remaining_hours", rep.remaining_hours);
+    dict_set!(py, d, "level", lvl);
+    Ok(d)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnnexBFramer>()?;
     m.add_function(wrap_pyfunction!(split_annexb_nalus, m)?)?;
@@ -426,5 +475,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sm4_ecb_encrypt_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(sm4_ecb_decrypt_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(compute_month_bill_py, m)?)?;
+    m.add_function(wrap_pyfunction!(recommend_valley_window_py, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_consumable_life_py, m)?)?;
     Ok(())
 }

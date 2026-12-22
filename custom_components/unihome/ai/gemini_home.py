@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 import logging
+import secrets
+import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -134,6 +137,7 @@ class SmartCoreGeminiManager:
         "_resolved_exposed",
         "_running",
         "_store",
+        "_undo_history",
         "hass",
         "omni",
     )
@@ -150,6 +154,7 @@ class SmartCoreGeminiManager:
         self._resolved_exposed: list[str] | None = None
         self._lifecycle_lock: asyncio.Lock | None = None
         self._last_saved_json: str | None = None
+        self._undo_history: deque[dict[str, Any]] = deque(maxlen=16)
 
     def _get_lock(self) -> asyncio.Lock:
         if self._lifecycle_lock is None:
@@ -423,6 +428,8 @@ class SmartCoreGeminiManager:
                 self.omni.sync_all_to_switchboard("ha")
                 await self._async_sync_graph_locked(sync_snapshots=False, recompute_tracked=False)
 
+            pre_states = self._snapshot_controllable_ha_states() if not dry_run else {}
+
             def _exec() -> dict[str, Any]:
                 if dry_run:
                     raw = eng.match_fast_intent_json(text, lang)
@@ -432,7 +439,140 @@ class SmartCoreGeminiManager:
                 raw = eng.process_command_json(text, lang, bool(skip_llm))
                 return dict(_json_loads(raw))
 
-            return await run_blocking(self.hass, _exec)
+            res = await run_blocking(self.hass, _exec)
+            if not dry_run:
+                undo_rec = self._build_undo_record(text, res, pre_states)
+                if undo_rec is not None:
+                    self._undo_history.append(undo_rec)
+                    res["undo_token"] = undo_rec["token"]
+                    res["undo_expires_at"] = undo_rec["expires_at"]
+                    res["undo_window_secs"] = 15
+            return res
+
+    def _snapshot_controllable_ha_states(self) -> dict[str, dict[str, Any]]:
+        states_obj = getattr(self.hass, "states", None)
+        async_all = getattr(states_obj, "async_all", None) if states_obj is not None else None
+        if not callable(async_all):
+            return {}
+        snap: dict[str, dict[str, Any]] = {}
+        for st in async_all() or ():
+            eid = str(getattr(st, "entity_id", "") or "")
+            dom = eid.partition(".")[0]
+            if dom not in ("light", "switch", "fan", "cover", "climate", "humidifier", "media_player", "valve", "siren"):
+                continue
+            attrs = dict(getattr(st, "attributes", None) or {})
+            snap[eid] = {"state": str(getattr(st, "state", "")), "attributes": attrs}
+        return snap
+
+    def _build_undo_record(
+        self,
+        command_text: str,
+        res: Mapping[str, Any],
+        pre_states: Mapping[str, dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        executed = res.get("executed_actions") or ()
+        if not isinstance(executed, Iterable):
+            return None
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for act in executed:
+            if not isinstance(act, Mapping):
+                continue
+            eid = str(act.get("entity_id") or act.get("did") or "").strip()
+            dom = eid.partition(".")[0]
+            if not eid or eid in seen or dom in ("lock", "alarm_control_panel"):
+                continue
+            before = pre_states.get(eid)
+            if before is None:
+                continue
+            seen.add(eid)
+            items.append({
+                "entity_id": eid,
+                "domain": dom,
+                "before_state": before["state"],
+                "before_attrs": before["attributes"],
+            })
+        if not items:
+            return None
+        now = time.time()
+        return {
+            "token": secrets.token_hex(8),
+            "created_at": now,
+            "expires_at": round(now + 15.0, 3),
+            "command": command_text[:120],
+            "undone": False,
+            "items": items,
+        }
+
+    async def async_undo_last(self, undo_token: str = "") -> dict[str, Any]:
+        """Revert entity states captured before the most recent Gemini Home action within the 15s Undo window."""
+        now = time.time()
+        tok = str(undo_token or "").strip()
+        target: dict[str, Any] | None = None
+        for rec in reversed(self._undo_history):
+            if rec.get("undone"):
+                continue
+            if tok and rec.get("token") != tok:
+                continue
+            target = rec
+            break
+        if target is None:
+            return {"ok": False, "error": "nothing_to_undo", "restored": [], "skipped": []}
+        if now > float(target.get("expires_at") or 0.0):
+            return {"ok": False, "error": "undo_window_expired", "token": target["token"], "restored": [], "skipped": []}
+
+        services = getattr(self.hass, "services", None)
+        async_call = getattr(services, "async_call", None) if services is not None else None
+        if not callable(async_call):
+            return {"ok": False, "error": "ha_services_unavailable", "restored": [], "skipped": []}
+
+        restored: list[str] = []
+        skipped: list[dict[str, str]] = []
+        for item in target.get("items") or ():
+            eid = item["entity_id"]
+            dom = item["domain"]
+            bst = item["before_state"]
+            battrs = item["before_attrs"]
+            try:
+                if bst in ("unavailable", "unknown", ""):
+                    skipped.append({"entity_id": eid, "why": "previous_state_unknown"})
+                    continue
+                if dom in ("light", "switch", "fan", "humidifier", "siren"):
+                    svc = "turn_off" if bst == "off" else "turn_on"
+                    data: dict[str, Any] = {"entity_id": eid}
+                    if dom == "light" and svc == "turn_on":
+                        if battrs.get("brightness") is not None:
+                            data["brightness"] = battrs["brightness"]
+                        if battrs.get("color_temp_kelvin") is not None:
+                            data["color_temp_kelvin"] = battrs["color_temp_kelvin"]
+                    await async_call(dom, svc, data, blocking=False)
+                    restored.append(eid)
+                elif dom in ("cover", "valve"):
+                    pos_key = "current_position" if "current_position" in battrs else "position"
+                    if battrs.get(pos_key) is not None:
+                        svc = "set_cover_position" if dom == "cover" else "set_valve_position"
+                        await async_call(dom, svc, {"entity_id": eid, "position": int(battrs[pos_key])}, blocking=False)
+                    else:
+                        svc_map = {
+                            ("cover", "closed"): "close_cover",
+                            ("cover", "open"): "open_cover",
+                            ("valve", "closed"): "close_valve",
+                            ("valve", "open"): "open_valve",
+                        }
+                        svc = svc_map.get((dom, bst), "open_cover" if dom == "cover" else "open_valve")
+                        await async_call(dom, svc, {"entity_id": eid}, blocking=False)
+                    restored.append(eid)
+                elif dom == "climate":
+                    await async_call("climate", "set_hvac_mode", {"entity_id": eid, "hvac_mode": bst}, blocking=False)
+                    if battrs.get("temperature") is not None:
+                        await async_call("climate", "set_temperature", {"entity_id": eid, "temperature": battrs["temperature"]}, blocking=False)
+                    restored.append(eid)
+                else:
+                    skipped.append({"entity_id": eid, "why": "unsupported_undo_domain"})
+            except Exception as err:
+                skipped.append({"entity_id": eid, "why": type(err).__name__})
+        target["undone"] = True
+        return {"ok": True, "token": target["token"], "restored": restored, "skipped": skipped}
 
     async def _async_stop_locked(self) -> None:
         if self._engine is not None:

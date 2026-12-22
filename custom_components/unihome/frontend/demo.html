@@ -624,6 +624,16 @@ const HANDLERS = {
     trim_memory: { freed_mb: 12.0, allocator_info: { allocator: "malloc", purged: true } },
     purge_deleted_registry: { purged_entities: 0, purged_devices: 0 },
   }),
+  "unihome/proactive_diagnostics": () => ({
+    ok: true,
+    ambient_temp_c: 19.5,
+    counts: { battery_alerts: 0, blindspots: 0, consumable_alerts: 0, tou_recommendations: 1 },
+    battery_alerts: [],
+    blindspots: [],
+    consumable_alerts: [],
+    tou_recommendations: [{ did: "demo_wh", name: "热水器", recommended_window: "00:30–05:30", estimated_saving_cny: 1.42 }],
+    hap_capacity: { accessory_count: 42, bridged_limit: 149, max_per_bridge: 150, needs_sharding: false, recommended_shards: 1 },
+  }),
   "unihome/system_optimizer_config": (m) => ({
     ok: true,
     system_optimizer: {

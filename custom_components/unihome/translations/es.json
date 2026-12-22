@@ -43,6 +43,7 @@
         "title": "Elegir hogares y dispositivos",
         "description": "Se sincronizaron {count} dispositivos en los hogares ({homes}). Selecciona qué hogares debe cargar UniHome ahora (puedes cambiar los filtros en cualquier momento en el panel de UniHome).",
         "data": {
+          "all_homes": "Cargar todos los hogares de esta cuenta Mi Home",
           "homes": "Hogares a cargar",
           "defer_entities": "Diferir creación de entidades (elegir dispositivos manualmente en el panel de UniHome)"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "Activar puente HomeKit SmartCore",
           "bridge_name": "Nombre del puente",
-          "port": "Puerto TCP HAP"
+          "port": "Puerto TCP HAP",
+          "back_to_menu": "Volver al menú de secciones SmartCore sin guardar"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "Activar puente Matter SmartCore",
           "node_label": "Etiqueta del puente",
           "listen_port": "Puerto UDP Matter",
-          "strip_global_ipv6": "Omitir IPv6 globales (preferir link-local en macOS)"
+          "strip_global_ipv6": "Omitir IPv6 globales (preferir link-local en macOS)",
+          "back_to_menu": "Volver al menú de secciones SmartCore sin guardar"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "Protocolo (auto / gemini / openai)",
           "base_url": "URL base de API",
           "model": "Nombre del modelo",
-          "local_fast_intent": "Activar bypass local Fast-Intent <0,5 ms"
+          "local_fast_intent": "Activar bypass local Fast-Intent <0,5 ms",
+          "back_to_menu": "Volver al menú de secciones SmartCore sin guardar"
         }
       }
     },
     "error": {
       "invalid_port": "Introduce un número de puerto válido entre 1 y 65535.",
-      "invalid_protocol": "Elige auto, gemini u openai."
+      "invalid_protocol": "Elige auto, gemini u openai.",
+      "invalid_name": "Introduce un nombre válido de entre 1 y 64 caracteres.",
+      "invalid_url": "Introduce una dirección URL base válida con HTTP o HTTPS.",
+      "invalid_model": "Introduce un identificador de modelo que no esté vacío."
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "smartcore_hap": "Puente HomeKit Nativo SmartCore",
         "smartcore_matter": "Puente Matter Nativo SmartCore (Google Home)",
         "smartcore_gemini": "Motor de conversación SmartCore Gemini Home"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "Detectar protocolo del servidor automáticamente",
+        "gemini": "API nativa de Google Gemini",
+        "openai": "API compatible con OpenAI Chat"
       }
     }
   },

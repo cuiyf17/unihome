@@ -43,6 +43,7 @@
         "title": "选择要同步的家庭与设备",
         "description": "共同步到 {count} 台设备（{homes}）。请勾选本次优先接入的家庭，避免一次性创建大量实体拖慢启动；其余家庭或设备可随时在 UniHome 面板里按需启用。",
         "data": {
+          "all_homes": "加载当前米家账号下的全部家庭",
           "homes": "要接入的家庭",
           "defer_entities": "暂不自动创建实体（进入 UniHome 面板后再手动勾选导入）"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "启用 SmartCore HomeKit 网桥",
           "bridge_name": "网桥名称",
-          "port": "HAP TCP 端口"
+          "port": "HAP TCP 端口",
+          "back_to_menu": "不保存并返回 SmartCore 分项菜单"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "启用 SmartCore Matter 网桥",
           "node_label": "网桥名称",
           "listen_port": "Matter UDP 端口",
-          "strip_global_ipv6": "剥离公网 IPv6 地址（macOS 优先链路本地地址）"
+          "strip_global_ipv6": "剥离公网 IPv6 地址（macOS 优先链路本地地址）",
+          "back_to_menu": "不保存并返回 SmartCore 分项菜单"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "协议 (auto / gemini / openai)",
           "base_url": "API 基础地址",
           "model": "模型名称",
-          "local_fast_intent": "启用本地 <0.5ms 快筛直通"
+          "local_fast_intent": "启用本地 <0.5ms 快筛直通",
+          "back_to_menu": "不保存并返回 SmartCore 分项菜单"
         }
       }
     },
     "error": {
       "invalid_port": "请输入 1 到 65535 之间的有效端口号。",
-      "invalid_protocol": "请选择 auto、gemini 或 openai。"
+      "invalid_protocol": "请选择 auto、gemini 或 openai。",
+      "invalid_name": "请输入 1 到 64 个字符的有效名称。",
+      "invalid_url": "请输入以 http:// 或 https:// 开头的有效地址。",
+      "invalid_model": "模型名称不能为空，请填写有效的模型标识。"
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "us": "美国",
         "ru": "俄罗斯",
         "i2": "印度"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "自动识别接口协议",
+        "gemini": "Google Gemini 原生协议",
+        "openai": "OpenAI 兼容接口协议"
       }
     }
   },

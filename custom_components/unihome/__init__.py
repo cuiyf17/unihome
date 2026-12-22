@@ -200,8 +200,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
     try:
         factory = data.get(INJECT_STACK_FACTORY) or sa.default_stack_factory()
         bus = sa.new_bus()
-    except (sa.StackUnavailable, ImportError) as e:
+    except sa.StackUnavailable as e:
         raise ConfigEntryNotReady(f"UniHome core not installed: {e}") from e
+    except ImportError as e:
+        mod_name = getattr(e, "name", None) or ""
+        if mod_name and not str(mod_name).startswith("unihome"):
+            raise ConfigEntryNotReady(f"Missing runtime dependency ({mod_name}): {e}") from e
+        raise ConfigEntryNotReady(f"UniHome core import failed: {e}") from e
 
     ensure_client_id(hass, entry)
     if any(
@@ -910,9 +915,9 @@ async def _async_unload_entry_locked(hass: HomeAssistant, entry: UniHomeConfigEn
         if dr_mod is not None and callable(getattr(dr_mod, "unload_driver", None)):
             for key in tuple(dr_mod.loaded_driver_keys()):
                 dr_mod.unload_driver(key)
-    from .panel import async_unregister_panel
+        from .panel import async_unregister_panel
 
-    async_unregister_panel(hass)
+        async_unregister_panel(hass)
     return True
 
 

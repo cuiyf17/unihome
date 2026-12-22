@@ -76,4 +76,5 @@ export default {
  ssh_probe_ok: "Raggiungibile", ch_ssh_tunnel: "Tunnel SSH", ch_lan_direct: "LAN diretto", ch_mtls: "mTLS",
  cloud_oauth_paste: "Incolla URL reindirizzato o code", cloud_oauth_submit: "Completa OAuth", central_add_ip: "IP manuale hub (senza SSH)",
  type_alarm_control_panel: "Pannello allarme", type_number: "Numero", type_select: "Selezione",
+ type_siren: "Sirena", type_valve: "Valvola", type_update: "Aggiornamento",
 };

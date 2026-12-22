@@ -162,13 +162,18 @@ class UniHomeOptionsFlow(OptionsFlow):
         hap = dict(sc.get("hap") or {})
         errors: dict[str, str] = {}
         if user_input is not None:
+            if user_input.get("back_to_menu"):
+                return await self.async_step_init()
             port = _parse_port(user_input.get("port"), 21064)
+            bname = str(user_input.get("bridge_name") if "bridge_name" in user_input else "UniHome SmartCore Bridge").strip()
             if port is None:
                 errors["port"] = "invalid_port"
+            elif not bname or len(bname) > 64:
+                errors["bridge_name"] = "invalid_name"
             else:
                 hap["enabled"] = bool(user_input.get("enabled", False))
                 hap["port"] = port
-                hap["bridge_name"] = str(user_input.get("bridge_name") or "UniHome SmartCore Bridge").strip()
+                hap["bridge_name"] = bname
                 sc["hap"] = hap
                 opts["smartcore"] = sc
                 return self.async_create_entry(title="", data=opts)
@@ -177,6 +182,7 @@ class UniHomeOptionsFlow(OptionsFlow):
             vol.Optional("enabled", default=bool(hap.get("enabled", False))): bool,
             vol.Optional("bridge_name", default=str(hap.get("bridge_name") or "UniHome SmartCore Bridge")): str,
             vol.Optional("port", default=default_port): _port_validator(),
+            vol.Optional("back_to_menu", default=False): bool,
         })
         return self.async_show_form(step_id="smartcore_hap", data_schema=schema, errors=errors)
 
@@ -187,13 +193,18 @@ class UniHomeOptionsFlow(OptionsFlow):
         mat = dict(sc.get("matter") or {})
         errors: dict[str, str] = {}
         if user_input is not None:
+            if user_input.get("back_to_menu"):
+                return await self.async_step_init()
             listen_port = _parse_port(user_input.get("listen_port"), 5540)
+            nlabel = str(user_input.get("node_label") if "node_label" in user_input else "UniHome SmartCore Bridge").strip()
             if listen_port is None:
                 errors["listen_port"] = "invalid_port"
+            elif not nlabel or len(nlabel) > 64:
+                errors["node_label"] = "invalid_name"
             else:
                 mat["enabled"] = bool(user_input.get("enabled", False))
                 mat["listen_port"] = listen_port
-                mat["node_label"] = str(user_input.get("node_label") or "UniHome SmartCore Bridge").strip()
+                mat["node_label"] = nlabel
                 mat["strip_global_ipv6"] = bool(user_input.get("strip_global_ipv6", True))
                 sc["matter"] = mat
                 opts["smartcore"] = sc
@@ -204,6 +215,7 @@ class UniHomeOptionsFlow(OptionsFlow):
             vol.Optional("node_label", default=str(mat.get("node_label") or "UniHome SmartCore Bridge")): str,
             vol.Optional("listen_port", default=default_port): _port_validator(),
             vol.Optional("strip_global_ipv6", default=bool(mat.get("strip_global_ipv6", True))): bool,
+            vol.Optional("back_to_menu", default=False): bool,
         })
         return self.async_show_form(step_id="smartcore_matter", data_schema=schema, errors=errors)
 
@@ -220,15 +232,23 @@ class UniHomeOptionsFlow(OptionsFlow):
         gem = dict(sc.get("gemini") or {})
         errors: dict[str, str] = {}
         if user_input is not None:
+            if user_input.get("back_to_menu"):
+                return await self.async_step_init()
             proto_raw = user_input.get("protocol")
             protocol = "auto" if proto_raw is None else str(proto_raw).strip().lower()
+            burl = str(user_input.get("base_url") if "base_url" in user_input else "https://generativelanguage.googleapis.com").strip()
+            mdl = str(user_input.get("model") if "model" in user_input else "gemini-2.5-flash").strip()
             if protocol not in _SMARTCORE_GEMINI_PROTOCOLS:
                 errors["protocol"] = "invalid_protocol"
+            elif not burl or not (burl.startswith("http://") or burl.startswith("https://")):
+                errors["base_url"] = "invalid_url"
+            elif not mdl:
+                errors["model"] = "invalid_model"
             else:
                 gem["enabled"] = bool(user_input.get("enabled", False))
                 gem["protocol"] = protocol
-                gem["base_url"] = str(user_input.get("base_url") or "https://generativelanguage.googleapis.com").strip()
-                gem["model"] = str(user_input.get("model") or "gemini-2.5-flash").strip()
+                gem["base_url"] = burl
+                gem["model"] = mdl
                 gem["local_fast_intent"] = bool(user_input.get("local_fast_intent", True))
                 sc["gemini"] = gem
                 opts["smartcore"] = sc
@@ -242,11 +262,13 @@ class UniHomeOptionsFlow(OptionsFlow):
                 SelectSelectorConfig(
                     options=list(_SMARTCORE_GEMINI_PROTOCOLS),
                     mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="protocol",
                 )
             ),
             vol.Optional("base_url", default=str(gem.get("base_url") or "https://generativelanguage.googleapis.com")): str,
             vol.Optional("model", default=str(gem.get("model") or "gemini-2.5-flash")): str,
             vol.Optional("local_fast_intent", default=bool(gem.get("local_fast_intent", True))): bool,
+            vol.Optional("back_to_menu", default=False): bool,
         })
         return self.async_show_form(step_id="smartcore_gemini", data_schema=schema, errors=errors)
 

@@ -43,6 +43,7 @@
         "title": "Выберите дома и устройства",
         "description": "Синхронизировано устройств: {count} по домам ({homes}). Выберите дома для загрузки в UniHome сейчас (фильтры можно изменить в любое время на панели UniHome).",
         "data": {
+          "all_homes": "Загрузить все дома из этого аккаунта Mi Home",
           "homes": "Дома для загрузки",
           "defer_entities": "Отложить создание сущностей (выбрать устройства вручную в панели UniHome)"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "Включить мост HomeKit SmartCore",
           "bridge_name": "Имя моста",
-          "port": "TCP-порт HAP"
+          "port": "TCP-порт HAP",
+          "back_to_menu": "Вернуться в меню разделов SmartCore без сохранения"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "Включить мост Matter SmartCore",
           "node_label": "Метка моста",
           "listen_port": "UDP-порт Matter",
-          "strip_global_ipv6": "Скрывать глобальные IPv6-адреса (приоритет link-local на macOS)"
+          "strip_global_ipv6": "Скрывать глобальные IPv6-адреса (приоритет link-local на macOS)",
+          "back_to_menu": "Вернуться в меню разделов SmartCore без сохранения"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "Протокол (auto / gemini / openai)",
           "base_url": "Базовый URL API",
           "model": "Имя модели",
-          "local_fast_intent": "Включить локальный fast-intent <0,5 мс"
+          "local_fast_intent": "Включить локальный fast-intent <0,5 мс",
+          "back_to_menu": "Вернуться в меню разделов SmartCore без сохранения"
         }
       }
     },
     "error": {
       "invalid_port": "Введите корректный номер порта от 1 до 65535.",
-      "invalid_protocol": "Выберите auto, gemini или openai."
+      "invalid_protocol": "Выберите auto, gemini или openai.",
+      "invalid_name": "Введите корректное название длиной от 1 до 64 символов.",
+      "invalid_url": "Введите корректный базовый адрес HTTP или HTTPS.",
+      "invalid_model": "Укажите непустой идентификатор модели."
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "smartcore_hap": "Нативный мост HomeKit SmartCore",
         "smartcore_matter": "Нативный мост Matter SmartCore (Google Home)",
         "smartcore_gemini": "Голосовой движок SmartCore Gemini Home"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "Автоматическое определение протокола",
+        "gemini": "Нативный протокол Google Gemini API",
+        "openai": "OpenAI-совместимый протокол чата"
       }
     }
   },

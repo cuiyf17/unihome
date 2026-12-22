@@ -43,6 +43,7 @@
         "title": "Evleri ve cihazları seç",
         "description": "Evler ({homes}) genelinde {count} cihaz eşitlendi. UniHome'un şimdi yükleyeceği evleri seçin (filtreleri istediğiniz zaman UniHome panelinden değiştirebilirsiniz).",
         "data": {
+          "all_homes": "Bu Mi Home hesabındaki tüm evleri şimdi yükle",
           "homes": "Yüklenecek evler",
           "defer_entities": "Varlık oluşturmayı ertele (cihazları UniHome panelinden elle seç)"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "SmartCore HomeKit Köprüsünü Etkinleştir",
           "bridge_name": "Köprü adı",
-          "port": "HAP TCP bağlantı noktası"
+          "port": "HAP TCP bağlantı noktası",
+          "back_to_menu": "Kaydetmeden SmartCore bölüm menüsüne geri dön"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "SmartCore Matter Köprüsünü Etkinleştir",
           "node_label": "Köprü etiketi",
           "listen_port": "Matter UDP bağlantı noktası",
-          "strip_global_ipv6": "Genel IPv6 adreslerini çıkar (macOS üzerinde link-local tercih et)"
+          "strip_global_ipv6": "Genel IPv6 adreslerini çıkar (macOS üzerinde link-local tercih et)",
+          "back_to_menu": "Kaydetmeden SmartCore bölüm menüsüne geri dön"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "Protokol (auto / gemini / openai)",
           "base_url": "API temel URL",
           "model": "Model adı",
-          "local_fast_intent": "Yerel <0,5 ms hızlı niyet atlamayı etkinleştir"
+          "local_fast_intent": "Yerel <0,5 ms hızlı niyet atlamayı etkinleştir",
+          "back_to_menu": "Kaydetmeden SmartCore bölüm menüsüne geri dön"
         }
       }
     },
     "error": {
       "invalid_port": "1 ile 65535 arasında geçerli bir bağlantı noktası numarası girin.",
-      "invalid_protocol": "auto, gemini veya openai seçin."
+      "invalid_protocol": "auto, gemini veya openai seçin.",
+      "invalid_name": "1 ile 64 karakter arasında geçerli bir ad girin.",
+      "invalid_url": "Geçerli bir HTTP veya HTTPS temel URL adresi girin.",
+      "invalid_model": "Boş olmayan geçerli bir model adı girin."
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "smartcore_hap": "SmartCore Yerel HomeKit Köprüsü",
         "smartcore_matter": "SmartCore Yerel Matter Köprüsü (Google Home)",
         "smartcore_gemini": "SmartCore Gemini Home Konuşma Motoru"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "Sunucu protokolünü otomatik algıla",
+        "gemini": "Yerel Google Gemini API protokolü",
+        "openai": "OpenAI uyumlu sohbet API protokolü"
       }
     }
   },

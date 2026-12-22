@@ -1,5 +1,6 @@
 // Lazy-loaded multi-protocol hub, ESPHome, appliances, Haier, cameras, and Matter/Google/SmartCore bridge view.
 import { renderSmartCoreCard } from "./smartcore-view.js";
+import { renderBrandSetupDrawer, renderProactiveDiagnosticsCard } from "./ecosystem-wizard.js";
 import {
   arcDraftKey,
   areClipUrlsFresh,
@@ -2126,6 +2127,7 @@ function renderLanBrandsCard(data, hd, busy, s, esc, icon, isZh) {
       ${eb("lan_scan", esc(s.lan_scan), { cls: "pri", ic: lbBusy ? icon("refresh", 14, "spin") : icon("magnify", 15), dis: lbBusy })}
       ${eb("lan_connect_ready", esc(s.lan_connect_ready), { ic: icon("flash", 15), dis: lbBusy })}
       ${eb("lan_import_ha", esc(s.lan_import_ha), { ic: icon("home-import-outline", 15), dis: lbBusy })}
+      ${eb("lan_wiz_open", esc(isZh ? "品牌接入向导" : "Setup Wizard"), { ic: icon("lan-connect", 15), dis: lbBusy })}
     </div>
     ${discList}
     ${fsBlock(icon, "devices", `${esc(s.lan_cfg_title)} (${lb.total_configured || 0})`, configuredRows || `<p class="muted" style="margin:0;font-size:12.5px">${esc(s.lan_none)}</p>`, { mt: 12, pt: 12, fs: 13.5, icSize: 15 })}
@@ -3747,12 +3749,13 @@ export function renderEcosystems({ data, busy, esc = _esc, icon, lang, espDraft,
 
   return `${cssHtml}<div class="eco-page">${bannerHtml(icon, "", esc(s.zero_banner), { size: undefined })}
 <div class="chips rooms">${tabBtn("", s.tab_all, null)}${tabBtn("lan_brands", s.tab_lan_brands, counts.lan_brands || 0)}${hasProtos ? tabBtn("protocols", s.tab_protocols, protoTotal) : ""}${tabBtn("esphome", s.tab_esphome, counts.esphome || 0)}${tabBtn("appliances", s.tab_appliances, counts.appliances || 0)}${tabBtn("cameras", s.tab_cameras, Math.max(counts.cameras || 0, unifiedCams.length))}${tabBtn("bridge", s.tab_bridge, null)}</div>
+${(!tab || tab === "esphome" || tab === "bridge") ? renderProactiveDiagnosticsCard({ diag: hd.proactive_diag || data.proactive_diag || null, busy, esc, icon, lang, panel }) : ""}
 ${lanBrandsCard}
 ${protoCards}
 ${espCard}
 ${appCard}
 ${camCard}
-${bridgeCard}</div>`;
+${bridgeCard}${renderBrandSetupDrawer({ hd, brandOrder: LAN_BRAND_ORDER, brandMeta: LAN_BRAND_META, busy, esc, icon, lang, panel })}</div>`;
 }
 
 function collectProtoConfig(pid, panel) {
@@ -3791,6 +3794,40 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
   const locStr = loc(panel._effLang && panel._effLang());
   const ecoWs = (protocol, action, extra) => panel._ws(WS.ECOSYSTEM_ACTION, { protocol, action, ...extra });
   const espWs = (action, extra) => panel._ws(WS.ESPHOME_ACTION, { action, ...extra });
+
+  if (fn === "proactive_diag_run") {
+    return busyCall(panel, "proactive_diag", async () => {
+      const cmd = (WS && WS.PROACTIVE_DIAGNOSTICS) || "unihome/proactive_diagnostics";
+      const r = await panel._ws(cmd, {});
+      if (r) {
+        d.proactive_diag = r;
+        eco.proactive_diag = r;
+      }
+    });
+  }
+  if (fn === "lan_wiz_open") {
+    d.wiz_open = true;
+    d.wiz_step = 1;
+    d.lb_brand = LAN_BRAND_ORDER.includes(d.lb_brand) ? d.lb_brand : "gree";
+    d.lb_port = d.lb_port || ((LAN_BRAND_META[d.lb_brand] && LAN_BRAND_META[d.lb_brand].port) || 7000);
+    delete d.lan_probe;
+    return panel._render();
+  }
+  if (fn === "lan_wiz_close") {
+    d.wiz_open = false;
+    return panel._render();
+  }
+  if (fn === "lan_wiz_pick") {
+    const b = (ds && ds.brand) || "gree";
+    d.lb_brand = b;
+    d.lb_port = (LAN_BRAND_META[b] && LAN_BRAND_META[b].port) || 7000;
+    delete d.lan_probe;
+    return panel._render();
+  }
+  if (fn === "lan_wiz_step") {
+    d.wiz_step = Math.max(1, Math.min(3, parseInt((ds && ds.step) || 1, 10) || 1));
+    return panel._render();
+  }
 
   if (fn === "rw_refresh") {
     return busyCall(panel, "router_wan", async () => {
@@ -5397,7 +5434,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       panel._toast(panel.t.saved);
     });
   }
-  if (fn === "lan_probe" || fn === "lan_save") {
+  if (fn === "lan_probe" || fn === "lan_save" || fn === "lan_wiz_finish") {
     const b = (ds && ds.brand) || d.lb_brand || "gree";
     const host = String((ds && ds.host) || d.lb_host || "").trim();
     if (!host) return;
@@ -5423,6 +5460,7 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
         eco.lan_brands = r.lan_brands;
         syncLanScan(r, b, host);
         delete d.lb_key; delete d.lb_token; delete d.lb_pass;
+        if (fn === "lan_wiz_finish") d.wiz_open = false;
         panel._toast(panel.t.saved);
       }
     });

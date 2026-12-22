@@ -144,14 +144,20 @@ assert.equal(dupPanel._dp.ro[0], "HomeB · 客厅");
 const dupHtml = dupPanel._dt().h;
 assert.ok(dupHtml.indexOf("<h2>HomeB · 客厅") > 0 && dupHtml.indexOf("<h2>HomeA · 客厅") > dupHtml.indexOf("<h2>HomeB · 客厅"));
 
+await D.handleAction({ fn: "prefs_dlg_layout", ds: { val: "side" }, panel });
+assert.equal(panel._dp.dl, "side");
+await D.handleAction({ fn: "prefs_dlg_layout", ds: {}, panel });
+assert.equal(panel._dp.dl, "center");
+await D.handleAction({ fn: "prefs_dlg_layout", ds: {}, panel });
+assert.equal(panel._dp.dl, "side");
 await D.handleAction({ fn: "prefs_room_reset", ds: {}, panel });
 assert.deepEqual(panel._dp.ro, []);
 await D.handleAction({ fn: "prefs_reset_all", ds: {}, panel });
-assert.deepEqual(panel._dp, { dh: "", lg: 0, hs: 0, ro: [] });
+assert.deepEqual(panel._dp, { dh: "", lg: 0, hs: 0, dl: "center", ro: [] });
 assert.equal(panel._s.home, "");
-assert.ok(rendered >= 7 && toasted);
+assert.ok(rendered >= 8 && toasted);
 const persisted = JSON.parse(globalThis.localStorage.getItem("uh_dev_cfg_v1"));
-assert.deepEqual(persisted, { dh: "", lg: 0, hs: 0, ro: [] });
+assert.deepEqual(persisted, { dh: "", lg: 0, hs: 0, dl: "center", ro: [] });
 
 // initDialog close clears devCfg
 const evs = {};

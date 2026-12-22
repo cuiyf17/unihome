@@ -2086,7 +2086,7 @@ impl PyMeshHealthEngine {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     #[pyo3(signature = (did, power_source, now, grace_until = 0.0, jitter_s = 0.0, initial_online = true))]
@@ -2102,18 +2102,18 @@ impl PyMeshHealthEngine {
         let ps = mesh_core::health::MeshPowerSource::from_str_code(power_source);
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .register(did, ps, now, grace_until, jitter_s, initial_online);
     }
 
     pub fn unregister(&self, did: &str) -> bool {
-        self.inner.lock().unwrap().unregister(did)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).unregister(did)
     }
 
     pub fn state_of(&self, did: &str) -> Option<&'static str> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(did)
             .map(|r| r.state.as_str())
     }
@@ -2122,20 +2122,20 @@ impl PyMeshHealthEngine {
     pub fn register_probe_candidate(&self, did: &str, siid: u32, piid: u32, verified: bool) {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .register_probe_candidate(did, siid, piid, verified);
     }
 
     pub fn select_probe_command(&self, did: &str) -> Option<(u32, u32, bool, u32, u32)> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .select_probe_command(did)
             .map(|c| (c.siid, c.piid, c.verified, c.success_count, c.fail_count))
     }
 
     pub fn record_beacon(&self, did: &str, now: f64) -> bool {
-        self.inner.lock().unwrap().record_beacon(did, now)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).record_beacon(did, now)
     }
 
     #[pyo3(signature = (did, now, rtt_ms = None, cmd = None))]
@@ -2148,7 +2148,7 @@ impl PyMeshHealthEngine {
     ) -> bool {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .record_trusted(did, now, rtt_ms, cmd)
     }
 
@@ -2161,12 +2161,12 @@ impl PyMeshHealthEngine {
     ) -> Option<bool> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .record_probe_no_response(did, now, cmd)
     }
 
     pub fn evaluate_due(&self, now: f64) -> (Vec<String>, Vec<String>) {
-        self.inner.lock().unwrap().evaluate_due(now)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).evaluate_due(now)
     }
 }
 
@@ -2207,7 +2207,7 @@ impl PyRdtReassembler {
     }
 
     pub fn reset(&self) {
-        self.inner.lock().unwrap().reset();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).reset();
     }
 
     pub fn feed<'py>(
@@ -2217,7 +2217,7 @@ impl PyRdtReassembler {
     ) -> Option<(u8, Bound<'py, PyBytes>)> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .feed(&pkt)
             .map(|(dt, buf)| (dt, PyBytes::new_bound(py, &buf)))
     }
@@ -2385,6 +2385,105 @@ pub fn proximity_infer_proxy_room(
     )
 }
 
+
+#[pyclass(name = "ProxyLinkScorer")]
+pub struct PyProxyLinkScorer {
+    inner: Mutex<mesh_core::health::ProxyLinkScorer>,
+}
+
+#[pymethods]
+impl PyProxyLinkScorer {
+    #[new]
+    #[pyo3(signature = (ewma_alpha = 0.30, stale_after_s = 300.0))]
+    pub fn new(ewma_alpha: f64, stale_after_s: f64) -> Self {
+        Self {
+            inner: Mutex::new(mesh_core::health::ProxyLinkScorer::new(ewma_alpha, stale_after_s)),
+        }
+    }
+
+    #[pyo3(signature = (device_id, proxy_id, rssi_dbm, room_hint = "", now_s = 0.0))]
+    pub fn record_rx(&self, device_id: &str, proxy_id: &str, rssi_dbm: i16, room_hint: &str, now_s: f64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_rx(device_id, proxy_id, rssi_dbm, room_hint, now_s);
+    }
+
+    pub fn record_tx_ack(&self, device_id: &str, proxy_id: &str, ack_ok: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_tx_ack(device_id, proxy_id, ack_ok);
+    }
+
+    #[pyo3(signature = (device_id, now_s, usable_proxies = None))]
+    pub fn select_best_proxies(
+        &self,
+        device_id: &str,
+        now_s: f64,
+        usable_proxies: Option<Vec<String>>,
+    ) -> (Option<String>, Option<String>) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match usable_proxies {
+            Some(ref allow) => guard.select_best_proxies(device_id, now_s, |p| allow.iter().any(|x| x == p)),
+            None => guard.select_best_proxies(device_id, now_s, |_| true),
+        }
+    }
+
+    #[pyo3(signature = (now_s, weak_rssi_dbm = -85.0))]
+    pub fn detect_blindspots<'py>(
+        &self,
+        py: Python<'py>,
+        now_s: f64,
+        weak_rssi_dbm: f64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let spots = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detect_blindspots(now_s, weak_rssi_dbm);
+        let mut items = Vec::with_capacity(spots.len());
+        for s in spots {
+            let d = PyDict::new_bound(py);
+            crate::py_util::dict_set!(py, d, "device_id", s.device_id);
+            crate::py_util::dict_set!(py, d, "room_hint", s.room_hint);
+            crate::py_util::dict_set!(py, d, "sole_proxy_id", s.sole_proxy_id);
+            crate::py_util::dict_set!(py, d, "best_rssi_dbm", s.best_rssi_dbm);
+            crate::py_util::dict_set!(py, d, "proxy_count", s.proxy_count);
+            items.push(d.into_py(py));
+        }
+        Ok(PyList::new_bound(py, items))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (reported_pct, voltage_mv = None, ambient_temp_c = None, drain_pct_per_day = None))]
+pub fn evaluate_coin_cell_health_py<'py>(
+    py: Python<'py>,
+    reported_pct: u8,
+    voltage_mv: Option<u16>,
+    ambient_temp_c: Option<f32>,
+    drain_pct_per_day: Option<f32>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rep = mesh_core::health::evaluate_coin_cell_health(
+        reported_pct,
+        voltage_mv,
+        ambient_temp_c,
+        drain_pct_per_day,
+    );
+    let status_str = match rep.status {
+        mesh_core::health::BatteryHealthStatus::Healthy => "healthy",
+        mesh_core::health::BatteryHealthStatus::ColdSag => "cold_sag",
+        mesh_core::health::BatteryHealthStatus::LowSoon => "low_soon",
+        mesh_core::health::BatteryHealthStatus::ReplaceNow => "replace_now",
+    };
+    let d = PyDict::new_bound(py);
+    crate::py_util::dict_set!(py, d, "status", status_str);
+    crate::py_util::dict_set!(py, d, "compensated_pct", rep.compensated_pct);
+    crate::py_util::dict_set!(py, d, "estimated_days_left", rep.estimated_days_left);
+    Ok(d)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BleMeshEngine>()?;
     m.add_class::<PyHciTapDecoder>()?;
@@ -2419,6 +2518,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_placeholder_beaconkey, m)?)?;
     m.add_class::<PyMeshHealthEngine>()?;
     m.add_class::<PyRdtReassembler>()?;
+    m.add_class::<PyProxyLinkScorer>()?;
+    m.add_function(wrap_pyfunction!(evaluate_coin_cell_health_py, m)?)?;
     m.add_function(wrap_pyfunction!(bthome_parse_service_data, m)?)?;
     m.add_function(wrap_pyfunction!(bthome_resolve_mac_be, m)?)?;
     m.add_function(wrap_pyfunction!(mesh_health_percentile, m)?)?;

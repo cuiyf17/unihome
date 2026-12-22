@@ -9,6 +9,7 @@
 (``unihome.router.TransportRouter`` in production, fakes in tests).
 """
 from __future__ import annotations
+from collections import OrderedDict
 
 import asyncio
 import contextlib
@@ -413,7 +414,7 @@ class Hub:
         self._recovery_dirty: dict[str, float] = {}
         self._spec_tasks: dict[str, asyncio.Future] = {}
         self._dev_specs: dict[str, DeviceSpec] = {}
-        self._virtual_index: dict[int, tuple[DeviceSpec, dict[int, tuple[int, int, Any]]]] = {}
+        self._virtual_index: OrderedDict[int, tuple[DeviceSpec, dict[int, tuple[int, int, Any]]]] = OrderedDict()
         self._bridging: set[PropKey] = set()
         self._bridging_events: set[tuple[str, int, int]] = set()
         self.spec_errors: dict[str, str] = {}      # did -> why its spec could not be resolved
@@ -427,7 +428,7 @@ class Hub:
         self._known_origin_tokens: set[int] = set()
         self._next_origin_token: int = 0
         self._lan_verify_tasks: dict[str, asyncio.Task[None]] = {}
-        self._lan_verify_last_ts: dict[str, float] = {}
+        self._lan_verify_last_ts: OrderedDict[str, float] = OrderedDict()
 
     @property
     def _state(self) -> MutableMapping[PropKey, PropValue]:
@@ -798,8 +799,10 @@ class Hub:
         cur = self._lan_verify_tasks.get(did)
         if cur is not None and not cur.done():
             return True
-        if len(self._lan_verify_last_ts) >= 4096 and did not in self._lan_verify_last_ts:
-            self._lan_verify_last_ts.clear()
+        if did in self._lan_verify_last_ts:
+            self._lan_verify_last_ts.move_to_end(did)
+        elif len(self._lan_verify_last_ts) >= 4096:
+            self._lan_verify_last_ts.popitem(last=False)
         self._lan_verify_last_ts[did] = time.monotonic()
         try:
             loop = asyncio.get_running_loop()
@@ -1168,9 +1171,12 @@ class Hub:
     def _virtual_target(self, spec: DeviceSpec, vpiid: int) -> tuple[int, int, Any] | None:
         sid = id(spec)
         entry = self._virtual_index.get(sid)
+        if entry is not None and entry[0] is spec:
+            self._virtual_index.move_to_end(sid)
         if entry is None or entry[0] is not spec:
-            if len(self._virtual_index) >= 512:
-                self._virtual_index.clear()
+            self._virtual_index.pop(sid, None)
+            while len(self._virtual_index) >= 512:
+                self._virtual_index.popitem(last=False)
             by_name: dict[str, Any] = {}
             for p in spec.iter_props():
                 if (p.readable or p.notifiable) and p.name not in by_name:

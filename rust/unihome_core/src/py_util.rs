@@ -33,6 +33,21 @@ impl BytesLike {
             Self::Owned(v) => v.as_slice(),
         }
     }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(_, ptr, len) => {
+                if len == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: strong ref `Py<PyBytes>` keeps immutable buffer alive until end of match arm.
+                    unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+                }
+            }
+            Self::Owned(v) => v,
+        }
+    }
 }
 
 impl Deref for BytesLike {
@@ -119,11 +134,11 @@ pub fn serde_val_to_py(py: Python<'_>, val: &Value) -> PyResult<PyObject> {
         }
         Value::String(s) => s.into_py(py),
         Value::Array(arr) => {
-            let lst = PyList::empty_bound(py);
+            let mut items = Vec::with_capacity(arr.len());
             for item in arr {
-                lst.append(serde_val_to_py(py, item)?)?;
+                items.push(serde_val_to_py(py, item)?);
             }
-            lst.into_py(py)
+            PyList::new_bound(py, items).into_py(py)
         }
         Value::Object(map) => serde_map_to_py_dict(py, map)?.into_py(py),
     })

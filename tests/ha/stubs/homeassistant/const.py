@@ -69,3 +69,8 @@ class EntityCategory(StrEnum):
 
 
 MATCH_ALL = "*"
+
+STATE_OPEN = "open"
+STATE_CLOSED = "closed"
+STATE_OPENING = "opening"
+STATE_CLOSING = "closing"

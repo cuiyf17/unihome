@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import hashlib
 import inspect
 import json
+import re
 import logging
 import secrets
 import time
@@ -48,13 +49,26 @@ OAUTH_REFRESH_COOLDOWN_S = 300.0
 _MAX_BODY_BYTES = 256_000
 
 
+_HAIER_SENSITIVE_QS_RE = re.compile(
+    r"((?:[?&]|\b)(?:access_token|refresh_token|client_secret|code|signature|sign|token|key|password)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+
+
+def scrub_haier_url(text: str) -> str:
+    """Redact sensitive query parameters from Haier cloud URLs or error strings."""
+    if not text:
+        return ""
+    return _HAIER_SENSITIVE_QS_RE.sub(r"\1***", str(text))
+
+
 class HaierCloudError(Exception):
     """Error raised during Haier cloud authentication or inventory calls."""
 
     __slots__ = ("code",)
 
     def __init__(self, code: str, message: str = "") -> None:
-        super().__init__(message or code)
+        super().__init__(scrub_haier_url(message) or code)
         self.code = code
 
 

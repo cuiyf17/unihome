@@ -43,6 +43,7 @@
         "title": "選擇要同步的家庭與裝置",
         "description": "共同步到 {count} 台裝置（{homes}）。請勾選本次優先接入的家庭，其餘家庭或裝置可隨時在 UniHome 面板中調整。",
         "data": {
+          "all_homes": "載入目前米家帳號下的全部家庭",
           "homes": "要接入的家庭",
           "defer_entities": "暫不自動建立實體（進入 UniHome 面板後再手動勾選）"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "啟用 SmartCore HomeKit 橋接器",
           "bridge_name": "橋接器名稱",
-          "port": "HAP TCP 連接埠"
+          "port": "HAP TCP 連接埠",
+          "back_to_menu": "不儲存並返回 SmartCore 分項選單"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "啟用 SmartCore Matter 橋接器",
           "node_label": "橋接器名稱",
           "listen_port": "Matter UDP 連接埠",
-          "strip_global_ipv6": "移除全域 IPv6 位址（macOS 優先採用鏈路本地位址）"
+          "strip_global_ipv6": "移除全域 IPv6 位址（macOS 優先採用鏈路本地位址）",
+          "back_to_menu": "不儲存並返回 SmartCore 分項選單"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "通訊協定 (auto / gemini / openai)",
           "base_url": "API 基礎網址",
           "model": "模型名稱",
-          "local_fast_intent": "啟用本地 <0.5ms 快篩直通"
+          "local_fast_intent": "啟用本地 <0.5ms 快篩直通",
+          "back_to_menu": "不儲存並返回 SmartCore 分項選單"
         }
       }
     },
     "error": {
       "invalid_port": "請輸入 1 到 65535 之間的有效連接埠號。",
-      "invalid_protocol": "請選擇 auto、gemini 或 openai。"
+      "invalid_protocol": "請選擇 auto、gemini 或 openai。",
+      "invalid_name": "請輸入 1 到 64 個字元的有效名稱。",
+      "invalid_url": "請輸入以 http:// 或 https:// 開頭的有效網址。",
+      "invalid_model": "模型名稱不可空白，請填寫有效的模型識別碼。"
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "smartcore_hap": "SmartCore 原生 HomeKit 橋接器",
         "smartcore_matter": "SmartCore 原生 Matter 橋接器 (Google Home)",
         "smartcore_gemini": "SmartCore Gemini Home 對話引擎"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "自動辨識介面協定",
+        "gemini": "Google Gemini 原生協定",
+        "openai": "OpenAI 相容介面協定"
       }
     }
   },

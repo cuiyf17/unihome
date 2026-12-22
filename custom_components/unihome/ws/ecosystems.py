@@ -2450,11 +2450,13 @@ async def ws_haier_probe(hass: HomeAssistant, connection: Any, msg: dict, rt: An
     if not _is_valid_port(port):
         connection.send_error(msg["id"], "invalid_args", "port must be 1..65535")
         return
+    from ..ecosystems.haier_cloud import resolve_haier_local_key
+
     stored_key = next(
         (
-            d.get("key")
+            resolve_haier_local_key(hass, mac=d.get("mac"), host=d.get("host"), fallback=d.get("key"))
             for d in (rt.option("haier") or {}).get("devices") or []
-            if isinstance(d, dict) and d.get("host") == host and d.get("key")
+            if isinstance(d, dict) and d.get("host") == host
         ),
         "",
     )
@@ -2509,26 +2511,47 @@ def ws_haier_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> N
     if not _is_valid_port(port):
         connection.send_error(msg["id"], "invalid_args", "port must be 1..65535")
         return
+    from ..ecosystems.haier_cloud import cache_haier_local_key, haier_manager, resolve_haier_local_key
+
     existing = next((d for d in devs if d.get("host") == host), None)
+    existing_secret = (
+        resolve_haier_local_key(
+            hass, mac=existing.get("mac"), host=existing.get("host"), fallback=existing.get("key")
+        )
+        if existing is not None
+        else ""
+    )
     final_key = (
-        _resolve_masked_secret(msg.get("key"), existing.get("key"), keep=bool(msg.get("keep_key")))
+        _resolve_masked_secret(msg.get("key"), existing_secret, keep=bool(msg.get("keep_key")))
         if existing is not None
         else str(msg.get("key") or "")
     )
+    mac_val = str(msg.get("mac") or "").strip() or (str(existing.get("mac") or "").strip() if existing else "")
     rec = {
         "host": host,
         "port": port,
-        "mac": str(msg.get("mac") or "").strip(),
-        "key": final_key,
+        "mac": mac_val,
+        "key": "",
+        "has_key": bool(final_key),
         "model": str(msg.get("model") or "LHPA200-1.0HU1").strip(),
         "name": str(msg.get("name") or "").strip() or (existing.get("name") if existing else ""),
         "enabled": bool(msg.get("enabled", True)),
     }
     vers = msg.get("localkey_version")
+    vers_int: int | None = None
     if isinstance(vers, int) and not isinstance(vers, bool):
         rec["localkey_version"] = vers
+        vers_int = vers
     elif existing is not None and "localkey_version" in existing:
         rec["localkey_version"] = existing["localkey_version"]
+        ev = existing["localkey_version"]
+        if isinstance(ev, int) and not isinstance(ev, bool):
+            vers_int = ev
+    if final_key:
+        cache_haier_local_key(hass, mac=mac_val, host=host, key=final_key, vers=vers_int)
+        if hasattr(hass, "async_create_task") and getattr(rt, "entry", None) is not None:
+            ident_k = mac_val or host
+            hass.async_create_task(haier_manager(hass, rt.entry).async_save_local_keys({ident_k: (final_key, vers_int)}))
     if existing is not None:
         existing.update(rec)
     else:

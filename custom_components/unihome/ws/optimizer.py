@@ -118,15 +118,44 @@ async def ws_system_optimizer_config(
     await _answer(connection, msg, _work, ((ValueError, "invalid_args"),))
 
 
+
+
+@make_ws_cmd(
+    "unihome/proactive_diagnostics",
+    {
+        vol.Optional("ambient_temp_c"): vol.Any(int, float, None),
+    },
+    pass_rt=True,
+)
+async def ws_proactive_diagnostics(
+    hass: HomeAssistant,
+    connection: Any,
+    msg: dict,
+    rt: Any,
+) -> None:
+    """Compute proactive battery cold-sag, coverage blindspots, consumables, TOU valley, and HAP shard diagnostics."""
+
+    async def _work() -> dict[str, Any]:
+        from ..ecosystems.proactive_diagnostics import async_collect_proactive_diagnostics
+
+        raw_t = msg.get("ambient_temp_c")
+        amb = float(raw_t) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) else None
+        return await async_collect_proactive_diagnostics(hass, rt, ambient_temp_c=amb)
+
+    await _answer(connection, msg, _work, ((ValueError, "invalid_args"),))
+
+
 OPTIMIZER_COMMANDS = (
     ws_system_optimizer_scan,
     ws_system_optimizer_apply,
     ws_system_optimizer_config,
+    ws_proactive_diagnostics,
 )
 
 __all__ = [
     "OPTIMIZER_COMMANDS",
     "ws_system_optimizer_apply",
     "ws_system_optimizer_config",
+    "ws_proactive_diagnostics",
     "ws_system_optimizer_scan",
 ]

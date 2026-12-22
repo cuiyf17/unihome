@@ -27,6 +27,7 @@ STEP_HOMES = "cloud_homes"
 FIELD_REGION = "region"
 FIELD_SKIP = "skip_login"
 FIELD_XH_ACCOUNT = "xh_account"
+FIELD_ALL_HOMES = "all_homes"
 FIELD_HOMES = "homes"
 FIELD_DEFER = "defer_entities"
 XH_OPT_QR = "__qr__"
@@ -118,7 +119,9 @@ def _homes_schema(home_counts: dict[str, int], *, total_devices: int, is_zh: boo
         for name, count in home_counts.items()
     ]
     default_selected = names[:1] if (len(names) > 1 and total_devices > 200) else names
+    default_all = len(default_selected) == len(names)
     return vol.Schema({
+        vol.Optional(FIELD_ALL_HOMES, default=default_all): bool,
         vol.Optional(FIELD_HOMES, default=default_selected): SelectSelector(
             SelectSelectorConfig(options=options, mode=SelectSelectorMode.LIST, multiple=True)
         ),
@@ -163,6 +166,9 @@ class CloudLoginSteps:
         central = getattr(self, "_central", None)
         if central:
             options["central_hosts"] = central
+        aqara = getattr(self, "_aqara", None)
+        if aqara:
+            options["aqara_hubs"] = aqara
         if not getattr(self, "_enable_esphome", True):
             options["esphome"] = {"enabled": False}
         if not logged_in:
@@ -261,13 +267,16 @@ class CloudLoginSteps:
                 data_schema=_homes_schema(home_counts, total_devices=total_devices, is_zh=_is_zh(self.hass)),
                 description_placeholders={"count": str(total_devices), "homes": summary},
             )
+        all_homes_flag = user_input.get(FIELD_ALL_HOMES)
         raw_homes = user_input.get(FIELD_HOMES)
         selected_homes = [str(h) for h in raw_homes if str(h) in home_counts] if isinstance(raw_homes, list) else []
+        if all_homes_flag is True and (FIELD_HOMES not in user_input or len(selected_homes) == len(home_counts)):
+            selected_homes = list(home_counts)
         defer = bool(user_input.get(FIELD_DEFER))
         filters: dict[str, Any] = {}
         if selected_homes and len(selected_homes) < len(home_counts):
             filters["homes"] = selected_homes
-        if defer or (home_counts and not selected_homes):
+        if defer or (home_counts and not selected_homes and all_homes_flag is not True):
             filters["devices"] = {"mode": "include", "items": []}
         extra_opts = {"filters": filters} if filters else None
         await self._login_finish()

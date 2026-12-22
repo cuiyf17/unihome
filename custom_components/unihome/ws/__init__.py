@@ -98,6 +98,7 @@ __all__ = [
     "ws_migration_restore",
     "ws_migration_scan",
     "ws_path_set",
+    "ws_proactive_diagnostics",
     "ws_room_mapping_get",
     "ws_room_mapping_set",
     "ws_root_attach",
@@ -626,6 +627,7 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
             "remove_bridge",
             "set_room_bridges",
             "sync_room_bridges",
+            "plan_shards",
             "qr",
         )),
         vol.Optional("entry_id", default=""): str,
@@ -675,10 +677,13 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
             "sync_graph",
             "test_fast_intent",
             "command",
+            "undo",
         )),
         vol.Optional("config", default=dict): dict,
         vol.Optional("text", default=""): str,
         vol.Optional("lang", default="zh"): str,
+        vol.Optional("dry_run", default=False): bool,
+        vol.Optional("undo_token", default=""): str,
     }),
     ("optimizer", "ws_system_optimizer_scan", "unihome/system_optimizer_scan", None),
     ("optimizer", "ws_system_optimizer_apply", "unihome/system_optimizer_apply", {
@@ -696,6 +701,9 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
     ("optimizer", "ws_system_optimizer_config", "unihome/system_optimizer_config", {
         vol.Optional("auto_trim_enabled"): bool,
         vol.Optional("trim_interval_hours"): int,
+    }),
+    ("optimizer", "ws_proactive_diagnostics", "unihome/proactive_diagnostics", {
+        vol.Optional("ambient_temp_c"): vol.Any(int, float, None),
     }),
 )
 

@@ -43,6 +43,7 @@
         "title": "ホームとデバイスを選択",
         "description": "ホーム（{homes}）全体で {count} 台のデバイスを同期しました。今すぐ UniHome に読み込むホームを選択してください（フィルターは UniHome パネルでいつでも変更できます）。",
         "data": {
+          "all_homes": "この Mi Home アカウントのすべてのホームを読み込む",
           "homes": "読み込むホーム",
           "defer_entities": "エンティティ作成を保留（UniHome パネルで手動選択）"
         }
@@ -80,7 +81,8 @@
         "data": {
           "enabled": "SmartCore HomeKit ブリッジを有効にする",
           "bridge_name": "ブリッジ名",
-          "port": "HAP TCP ポート"
+          "port": "HAP TCP ポート",
+          "back_to_menu": "保存せずに SmartCore セクション選択メニューへ戻る"
         }
       },
       "smartcore_matter": {
@@ -90,7 +92,8 @@
           "enabled": "SmartCore Matter ブリッジを有効にする",
           "node_label": "ブリッジラベル",
           "listen_port": "Matter UDP ポート",
-          "strip_global_ipv6": "グローバル IPv6 を除外（macOS ではリンクローカル優先）"
+          "strip_global_ipv6": "グローバル IPv6 を除外（macOS ではリンクローカル優先）",
+          "back_to_menu": "保存せずに SmartCore セクション選択メニューへ戻る"
         }
       },
       "smartcore_gemini": {
@@ -101,13 +104,17 @@
           "protocol": "プロトコル (auto / gemini / openai)",
           "base_url": "API ベース URL",
           "model": "モデル名",
-          "local_fast_intent": "ローカル <0.5ms 高速インテントを有効にする"
+          "local_fast_intent": "ローカル <0.5ms 高速インテントを有効にする",
+          "back_to_menu": "保存せずに SmartCore セクション選択メニューへ戻る"
         }
       }
     },
     "error": {
       "invalid_port": "1 から 65535 の有効なポート番号を入力してください。",
-      "invalid_protocol": "auto、gemini、または openai を選択してください。"
+      "invalid_protocol": "auto、gemini、または openai を選択してください。",
+      "invalid_name": "1〜64 文字の有効な名前を入力してください。",
+      "invalid_url": "http:// または https:// で始まる有効な URL を入力してください。",
+      "invalid_model": "空でない有効なモデル識別子を入力してください。"
     }
   },
   "selector": {
@@ -133,6 +140,13 @@
         "smartcore_hap": "SmartCore ネイティブ HomeKit ブリッジ",
         "smartcore_matter": "SmartCore ネイティブ Matter ブリッジ (Google Home)",
         "smartcore_gemini": "SmartCore Gemini Home 会話エンジン"
+      }
+    },
+    "protocol": {
+      "options": {
+        "auto": "エンドポイントのプロトコルを自動判別",
+        "gemini": "Google Gemini ネイティブ API",
+        "openai": "OpenAI 互換チャット API"
       }
     }
   },

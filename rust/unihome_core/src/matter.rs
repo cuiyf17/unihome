@@ -2,7 +2,8 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use smartcore_matter::{
-    check_udp_port, compute_manual_pairing_code, encode_qr_payload, render_qr_svg,
+    check_udp_port, compute_manual_pairing_code, encode_qr_payload,
+    generate_random_commissioning_credentials, is_weak_or_test_passcode, render_qr_svg,
     MatterBridgeConfig, MatterBridgeServer as InnerMatterServer, PairingBundle, PortStatus,
     MATTER_DEFAULT_PORT,
 };
@@ -201,9 +202,22 @@ pub fn matter_check_udp_port_py<'py>(py: Python<'py>, port: u16) -> PyResult<Bou
     Ok(d)
 }
 
+
+#[pyfunction]
+pub fn matter_generate_random_credentials_py() -> (u16, u32) {
+    generate_random_commissioning_credentials()
+}
+
+#[pyfunction]
+pub fn matter_is_weak_passcode_py(passcode: u32) -> bool {
+    is_weak_or_test_passcode(passcode)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MatterBridgeServer>()?;
     m.add_function(wrap_pyfunction!(matter_generate_pairing_py, m)?)?;
     m.add_function(wrap_pyfunction!(matter_check_udp_port_py, m)?)?;
+    m.add_function(wrap_pyfunction!(matter_generate_random_credentials_py, m)?)?;
+    m.add_function(wrap_pyfunction!(matter_is_weak_passcode_py, m)?)?;
     Ok(())
 }

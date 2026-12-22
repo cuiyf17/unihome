@@ -60,6 +60,7 @@ async def ws_smartcore_status(hass: HomeAssistant, connection: Any, msg: dict, r
             "remove_bridge",
             "set_room_bridges",
             "sync_room_bridges",
+            "plan_shards",
             "qr",
         )),
         vol.Optional("entry_id", default=""): str,
@@ -125,6 +126,8 @@ async def ws_smartcore_hap_action(hass: HomeAssistant, connection: Any, msg: dic
         if action == "stop":
             await sc.hap.async_user_stop()
             return {"ok": True, **sc.hap.status()}
+        if action == "plan_shards":
+            return await sc.hap.async_plan_auto_shards()
         if action == "qr":
             await sc.hap._async_load_store()
             st = sc.hap.status()
@@ -244,10 +247,13 @@ async def ws_smartcore_matter_action(hass: HomeAssistant, connection: Any, msg: 
             "sync_graph",
             "test_fast_intent",
             "command",
+            "undo",
         )),
         vol.Optional("config", default=dict): dict,
         vol.Optional("text", default=""): str,
         vol.Optional("lang", default="zh"): str,
+        vol.Optional("dry_run", default=False): bool,
+        vol.Optional("undo_token", default=""): str,
     },
     pass_rt=True,
 )
@@ -285,9 +291,14 @@ async def ws_smartcore_gemini_action(hass: HomeAssistant, connection: Any, msg: 
             if len(txt) > 2000:
                 raise ValueError("text exceeds maximum length (2000)")
             res = await sc.gemini.async_process_command(
-                txt, lang=str(msg.get("lang") or "zh"), skip_llm=False
+                txt,
+                lang=str(msg.get("lang") or "zh"),
+                skip_llm=False,
+                dry_run=bool(msg.get("dry_run", False)),
             )
             return {"ok": True, **res}
+        if action == "undo":
+            return await sc.gemini.async_undo_last(str(msg.get("undo_token") or ""))
         raise ValueError(f"unsupported gemini action {action}")
 
     await _answer(connection, msg, _work, ((ValueError, "invalid_args"),))

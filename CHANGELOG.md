@@ -7,6 +7,21 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-22
+
+### Added
+- **New Entity Platforms & Proactive Diagnostics (`siren`, `valve`, `update`, `proactive_diagnostics`)**:
+  - Added Home Assistant `siren` (duration/tone/volume gateway & alarm sirens), `valve` (motorized water/gas valves with position/opening state), and `update` (MIoT & gateway firmware OTA entities with progress tracking) platforms across all 13 UI locales.
+  - Added `unihome/proactive_diagnostics` WebSocket endpoint powered by native Rust `smarthome-core` (`5dc5c0c`): `< 8 °C` CR2032 coin-cell cold-sag compensation (`evaluate_coin_cell_health_py`), BLE proxy blindspot detection (`detect_ble_blindspots_py`), filter/brush/RO consumable life forecasting (`evaluate_consumable_life_py`), and TOU valley-tariff window scheduling (`recommend_valley_window_py`).
+  - Added zero-config local `xiaomihub` `LINK-01` auto-discovery (`~/Services/xiaomihub/data/local/unihome-link.json`) and Gemini Home AI `dry_run` preview with 15-second `undo` state rollback.
+- **Modular `/unihome` Panel Upgrade (`device-topology.js`, `device-drawer.js`, `ecosystem-wizard.js`)**:
+  - Split and upgraded the ESM panel with a 4-tier live SVG transport topology map & per-device 4-hop mini-topology, dual-mode widened device inspector (600px centered frosted-glass card default + 1-click 560px right side drawer with unblurred main view) & extracted Light-Group manager, multi-step LAN ecosystem wizard & proactive health dashboard, 149/150 HomeKit shard capacity bar, 120-row progressive viewport windowing, and Safari `< 17.4` wall-panel compatibility (`groupBy` / non-mutating `.sort()`).
+
+### Fixed & Changed
+- **Native Rust `unihome_core` & Security Hardening (`smarthome-core@5dc5c0c`)**:
+  - Eliminated all production `.lock().unwrap()` calls across `unihome_core` (`unwrap_or_else(|e| e.into_inner())`), switched `BytesLike` to zero-copy `Vec<u8>` ownership, and accelerated batch BLE/catalog marshaling with `PyList::new_bound` + `pyo3::intern!`.
+  - Enforced Matter Passcode weak/test value rejection (`is_weak_or_test_passcode`) & CSPRNG commissioning credential generation, HomeKit HAP 149-accessory automatic sub-bridge sharding & dynamic ephemeral port readback (`bound_port()`), Haier U+ OAuth query-string log scrubbing (`scrub_haier_url`), fsync-durable curator store persistence, bounded `OrderedDict` LRU dedup in `UniHomeHub`, monotonic TTL login-session cleanup, and async lifecycle locks in `UniHomeSupervisor` & `driver_registry`.
+
 ## [1.0.2] - 2026-12-22
 
 ### Fixed

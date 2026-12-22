@@ -1,7 +1,7 @@
 // AI control view: command preview, execution, confirmations, audit undo, rules, steward, and device permissions.
 // Talks to ws/ai.py commands via the panel WS map.
 import { AI_STR, aiLangLoaded, ensureAiLang, resolveAiLangCode } from "./ai-i18n.js";
-import { bannerHtml, busyCall, copyText, detailsBox, detailsCss, draftOr, esc as _esc, fieldHtml, fmtTs, isZhLang, lazyDraft, loadingMarkup, opt, pickLocale, swRow, useCss } from "./view-utils.js";
+import { bannerHtml, busyCall, copyText, detailsBox, detailsCss, draftOr, esc as _esc, fieldHtml, fmtTs, isZhLang, lazyDraft, loadingMarkup, opt, pickLocale, swRow, useCss , groupBy } from "./view-utils.js";
 
 export const RISKS = ["lock", "opener", "valve", "heater", "cooking", "alarm", "camera"];
 const OPS = { eq: "=", ne: "≠", gt: ">", ge: "≥", lt: "<", le: "≤" };
@@ -400,7 +400,7 @@ ${audit.length ? `<div class="ai-audit-list">${auditRows}</div>` : `<p class="mu
   const permsInner = cachedTab("perms", [
     resolvedLang, langReady, esc, icon, devs, rooms, b.has("ai:allow"),
   ], () => {
-    const groups = Object.groupBy(devs, (x) => (rooms && rooms[x.did]) || s.no_room);
+    const groups = groupBy(devs, (x) => (rooms && rooms[x.did]) || s.no_room);
     const roomNames = Object.keys(groups).sort((a, z) => (a === s.no_room) - (z === s.no_room) || a.localeCompare(z));
     let eligibleN = 0, eligibleAllowedN = 0;
     for (const x of devs) {
@@ -410,7 +410,7 @@ ${audit.length ? `<div class="ai-audit-list">${auditRows}</div>` : `<p class="mu
     const bulkBtns = devs.length ? `${ab("allow_all", esc(s.allow_all), { ic: icon("check", 15), dis: !eligibleN || allAllowed || b.has("ai:allow"), attrs: 'data-on="1"' })}${ab("allow_all", esc(s.allow_none), { ic: icon("close", 15), dis: !allowedN || b.has("ai:allow"), attrs: 'data-on="0"' })}` : "";
     const devCard = `<div class="card"><h2>${icon("devices")}<span>${esc(s.dev_title)}</span><span class="sp"></span>${bulkBtns}<span class="muted num">${allowedN} / ${devs.length}</span></h2>
 <p class="muted">${esc(s.dev_hint)}</p>
-${devs.length ? roomNames.map((room) => `<section class="ai-room"><h3>${esc(room)}</h3>${(groups[room] ?? []).toSorted((a, z) => String(a.name).localeCompare(String(z.name))).map((x) => `<div class="row ai-dev${x.risk ? " risky" : ""}">
+${devs.length ? roomNames.map((room) => `<section class="ai-room"><h3>${esc(room)}</h3>${[...(groups[room] ?? [])].sort((a, z) => String(a.name).localeCompare(String(z.name))).map((x) => `<div class="row ai-dev${x.risk ? " risky" : ""}">
 <span><b>${esc(x.name)}</b></span>${riskPill(x.risk, s, esc)}${x.has_spec === false ? `<span class="pill">${esc(s.no_spec)}</span>` : ""}<span class="sp"></span>
 ${swRow(`data-ch="lazy" data-mod="ai" data-fn="allow" data-did="${esc(x.did)}"${x.has_spec === false && !x.allowed ? " disabled" : ""} aria-label="${esc(s.allow)}: ${esc(x.name)}"`, !!x.allowed, s.allow, esc)}</div>`).join("")}</section>`).join("") : `<p class="muted">${esc(s.dev_none)}</p>`}</div>`;
     return `<div class="grid">${devCard}</div>`;
