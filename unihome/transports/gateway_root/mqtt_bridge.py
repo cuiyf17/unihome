@@ -1415,7 +1415,7 @@ class GatewayRootTransport(Transport):
         self.bridge.on_state = self._on_bridge_state
         self.bridge.on_pre_connected = self._warm_ping_before_ready
         self.bridge.on_error = self._on_bridge_error
-        if self.bridge.mqtt_recover is None:
+        if hasattr(self.bridge, "mqtt_recover") and self.bridge.mqtt_recover is None:
             self.bridge.mqtt_recover = self._default_mqtt_recover
         self._peers: tuple[GatewayRootTransport, ...] = ()
         self._excluded: set[str] = set()
@@ -1599,7 +1599,8 @@ class GatewayRootTransport(Transport):
         self.health.state = "idle"
 
     def _recovery_device(self) -> DeviceInfo:
-        gw_did = self.config.gateway_did or self.bridge._gateway_did() or ""
+        gw_did_fn = getattr(self.bridge, "_gateway_did", None)
+        gw_did = self.config.gateway_did or (gw_did_fn() if callable(gw_did_fn) else None) or ""
         gw_dev = self.bridge.devices.get(gw_did) if gw_did else None
         if gw_dev is None and self.config.host:
             ip_matches = [d for d in self.bridge.devices.values() if d.ip == self.config.host]
@@ -1630,10 +1631,16 @@ class GatewayRootTransport(Transport):
         )
 
     def recovery_snapshot(self) -> dict[str, Any]:
-        return self.bridge.recovery_snapshot()
+        fn = getattr(self.bridge, "recovery_snapshot", None)
+        if callable(fn):
+            return fn()
+        return {"enabled": bool(self.config.auto_recover_mqtt), "state": "idle"}
 
     def set_auto_recover_mqtt(self, enabled: bool) -> None:
-        self.bridge.set_auto_recover_mqtt(enabled)
+        self.config.auto_recover_mqtt = bool(enabled)
+        fn = getattr(self.bridge, "set_auto_recover_mqtt", None)
+        if callable(fn):
+            fn(bool(enabled))
 
     async def recover_mqtt(
         self,
@@ -1642,12 +1649,15 @@ class GatewayRootTransport(Transport):
         runner: Any = None,
         host_runner: Any = None,
     ) -> Any:
+        trigger = getattr(self.bridge, "trigger_mqtt_recovery", None)
+        if not callable(trigger):
+            raise TransportError("bridge does not support MQTT recovery")
         fn = (
             (lambda: self._default_mqtt_recover(runner=runner, host_runner=host_runner))
             if (runner is not None or host_runner is not None)
             else None
         )
-        return await self.bridge.trigger_mqtt_recovery(force=force, recover_fn=fn)
+        return await trigger(force=force, recover_fn=fn)
 
     # -- gateway control ---------------------------------------------------
     async def control(self, action: str, *, did: str | None = None, seconds: int = 60,
