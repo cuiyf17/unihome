@@ -805,7 +805,7 @@ class MeshResetSelfHealer:
 
     def note_live_device_activity(self, *, did: str = "", mac: str = "", source: str = "") -> bool:
         """Immediately clear unconfirmed reset suspicion when direct/local/authenticated device traffic arrives."""
-        if not self._pending_reset_macs:
+        if not getattr(self, "_pending_reset_macs", None):
             return False
         src = str(source or "").strip().lower()
         if src and src not in _LIVE_CLEAR_SOURCES:

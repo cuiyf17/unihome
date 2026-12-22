@@ -441,6 +441,7 @@ class LegacyApi(CloudApi):
     path_devices = "/home/device_list"
     path_home_devices = "/v2/home/home_device_list"
     path_device_list_page = "/v2/home/device_list_page"
+    _known_homes: tuple[tuple[int, int], ...] | list[tuple[int, int]] = ()
 
     def __init__(self, auth: LegacyAuth, *, clock: Callable[[], float] | None = None) -> None:
         self.auth = auth
@@ -613,7 +614,7 @@ class LegacyApi(CloudApi):
     async def home_devices(self, homes: Any) -> list[DeviceInfo]:
         pairs: list[tuple[int, int]] = []
         seen: set[tuple[int, int]] = set()
-        default_uid = str(self.account_uid() or "").strip()
+        default_uid = str(self.account_uid() or "").strip() if hasattr(self, "auth") else ""
         for h in homes or ():
             raw_hid = h.get("id") if isinstance(h, Mapping) else getattr(h, "id", "")
             raw_uid = (h.get("uid") if isinstance(h, Mapping) else getattr(h, "uid", "")) or default_uid
@@ -676,9 +677,10 @@ class LegacyApi(CloudApi):
         }
         res = _result(await self._call(self.path_devices, payload), "device_list")
         raw_devs = [d for d in (parse_device(x) for x in device_rows(res, "device_list")) if d]
-        if self._known_homes:
+        known_homes = getattr(self, "_known_homes", ())
+        if known_homes:
             by_did = {d.did: d for d in raw_devs}
-            for hd in await self._fetch_home_tuples(self._known_homes):
+            for hd in await self._fetch_home_tuples(list(known_homes)):
                 if hd.did not in by_did:
                     by_did[hd.did] = hd
                     raw_devs.append(hd)

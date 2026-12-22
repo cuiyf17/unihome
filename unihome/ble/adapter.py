@@ -840,7 +840,7 @@ class BleAdapter:
             rec.unprovisioned = False
             rec.reason = "registered_seen"
             rec.last_seen = now
-        cb = self.on_provisioned_device
+        cb = getattr(self, "on_provisioned_device", None)
         if cb is not None:
             with contextlib.suppress(Exception):
                 cb(nmac)

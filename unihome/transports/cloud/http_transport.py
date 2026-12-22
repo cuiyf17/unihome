@@ -280,9 +280,10 @@ class CloudHttpTransport(Transport):
 
         devs = await self._timed(_fetch_devices, "device list")
         present_dids = {d.did for d in devs}
-        if self._seeded_dids:
+        seeded_dids = getattr(self, "_seeded_dids", None)
+        if seeded_dids:
             missing_seeded = [
-                d for d in self._seeded_dids
+                d for d in seeded_dids
                 if d not in present_dids and d not in self._excluded
             ]
             by_dids = getattr(self.api, "devices_by_dids", None)
@@ -295,7 +296,7 @@ class CloudHttpTransport(Transport):
                     found_extra = {d.did for d in (extra_devs or ())}
                     for gone_did in missing_seeded:
                         if gone_did not in found_extra:
-                            self._seeded_dids.discard(gone_did)
+                            seeded_dids.discard(gone_did)
                 if extra_devs:
                     devs = [*devs, *(d for d in extra_devs if d.did not in present_dids)]
         for d in devs:
