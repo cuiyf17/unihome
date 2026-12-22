@@ -32,7 +32,21 @@ _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 _WORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("error", "fault", "abnormal"), "error"),
-    (("go charging", "gocharging", "returning", "go home", "go back", "findcharger"), "returning"),
+    (
+        (
+            "go charging",
+            "gocharging",
+            "gochargebreak",
+            "go charge break",
+            "gowash",
+            "go wash",
+            "returning",
+            "go home",
+            "go back",
+            "findcharger",
+        ),
+        "returning",
+    ),
     (("exit charging", "clean completed", "clean complete"), "idle"),
     (("charging", "charged", "dock", "full"), "docked"),
     (("pause",), "paused"),
@@ -50,6 +64,10 @@ _WORDS: tuple[tuple[tuple[str, ...], str], ...] = (
             "washing",
             "mopping",
             "selfcleaning",
+            "buildingmap",
+            "building map",
+            "relocation",
+            "remote",
         ),
         "cleaning",
     ),

@@ -44,20 +44,33 @@ def _finite_rssi(raw: Any) -> float | None:
     return None
 
 
+_NON_BLE_MESH_PROTOCOLS = frozenset({
+    "mesh_group", "wifi", "lan", "zigbee", "matter", "thread", "homekit", "esphome", "haier", "sgcc", "csg",
+})
+
+
 def is_ble_or_mesh_device(info: Any) -> bool:
-    """True when ``info`` represents a BLE or BLE Mesh leaf device (not a virtual group)."""
+    """True when ``info`` represents a BLE or BLE Mesh leaf device (not a Wi-Fi/IP or virtual group device)."""
     if info is None:
         return False
-    did = str(getattr(info, "did", "") or "")
-    if not did or did.startswith("group."):
+    if isinstance(info, Mapping):
+        did = str(info.get("did") or "")
+        proto = str(info.get("protocol") or "").strip().lower()
+        ip = str(info.get("localip") or info.get("ip") or "").strip()
+        model = str(info.get("model") or "").lower()
+        urn = str(info.get("urn") or "").lower()
+    else:
+        did = str(getattr(info, "did", "") or "")
+        proto = str(getattr(info, "protocol", "") or "").strip().lower()
+        ip = str(getattr(info, "ip", "") or "").strip()
+        model = str(getattr(info, "model", "") or "").lower()
+        urn = str(getattr(info, "urn", "") or "").lower()
+    if not did or did.startswith("group.") or proto in _NON_BLE_MESH_PROTOCOLS:
         return False
-    proto = str(getattr(info, "protocol", "") or "").strip().lower()
-    if proto == "mesh_group":
+    if ip and ip != "0.0.0.0":
         return False
     if did.startswith("blt.") or proto in ("ble", "bt", "mesh", "ble_mesh"):
         return True
-    model = str(getattr(info, "model", "") or "").lower()
-    urn = str(getattr(info, "urn", "") or "").lower()
     return ".ble." in model or ".mesh." in model or ":ble" in urn or ":mesh" in urn
 
 

@@ -339,6 +339,7 @@ class BleMeshOpsMixin:
                 if not isinstance(raw_ble, Mapping) or "accept_unknown_plain" not in raw_ble:
                     ble_settings.accept_unknown_plain = auto_discover
             ble.on_unknown_device = self._on_unknown_ble_device
+            ble.on_provisioned_device = getattr(self, "_on_provisioned_ble_device", None)
             if ble_settings is not None:
                 allow_discovery = bool(auto_discover or getattr(ble_settings, "accept_unknown_plain", False))
         with contextlib.suppress(Exception):
@@ -551,6 +552,13 @@ class BleMeshOpsMixin:
                     return True
         return False
 
+    def _on_provisioned_ble_device(self, mac: str) -> None:
+        if getattr(self, "_stopped", False):
+            return
+        healer = getattr(self, "_mesh_self_healer", None)
+        if healer is not None and getattr(healer, "_pending_reset_macs", None):
+            healer.note_live_device_activity(mac=mac, source="ble")
+
     def _on_unknown_ble_device(self, rec: Mapping[str, Any]) -> None:
         if getattr(self, "_stopped", False) or getattr(self, "entry", None) is None:
             return
@@ -558,9 +566,11 @@ class BleMeshOpsMixin:
         if rec.get("unprovisioned"):
             if self.option("ble_mesh_reset_self_heal", True) and acct is not None and getattr(acct, "api", None) is not None:
                 norm_mac = _util.norm_mac_colon(rec.get("mac") or "")
-                if self._is_known_mac(norm_mac):
-                    self.mesh_self_healer.note_reset_detected(norm_mac)
-                    self.schedule_ble_mesh_self_heal(target_mac=norm_mac, delay_s=1.5)
+                if norm_mac:
+                    healer = self.mesh_self_healer
+                    if healer.is_known_mac(norm_mac) and not healer._has_fresh_registered_evidence(norm_mac):
+                        if healer.note_reset_detected(norm_mac) is not None:
+                            self.schedule_ble_mesh_self_heal(target_mac=norm_mac, delay_s=1.5)
             return
         if not self.option("ble_auto_discover_join", True):
             return

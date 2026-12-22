@@ -87,6 +87,7 @@ class CloudHttpTransport(Transport):
         self._devices: dict[str, DeviceInfo] = {
             d.did: d for d in initial_devices if getattr(d, "did", None)
         }
+        self._seeded_dids: set[str] = set(self._devices)
         self._confirmed_online_dids: dict[str, float] = {}
         reg = getattr(api, "register_device_models", None)
         self._models_registered = False
@@ -278,6 +279,25 @@ class CloudHttpTransport(Transport):
             return res
 
         devs = await self._timed(_fetch_devices, "device list")
+        present_dids = {d.did for d in devs}
+        if self._seeded_dids:
+            missing_seeded = [
+                d for d in self._seeded_dids
+                if d not in present_dids and d not in self._excluded
+            ]
+            by_dids = getattr(self.api, "devices_by_dids", None)
+            if missing_seeded and callable(by_dids):
+                try:
+                    extra_devs = await self._timed(lambda: by_dids(missing_seeded), "home device list")
+                except TransportError:
+                    extra_devs = [self._devices[d] for d in missing_seeded if d in self._devices]
+                else:
+                    found_extra = {d.did for d in (extra_devs or ())}
+                    for gone_did in missing_seeded:
+                        if gone_did not in found_extra:
+                            self._seeded_dids.discard(gone_did)
+                if extra_devs:
+                    devs = [*devs, *(d for d in extra_devs if d.did not in present_dids)]
         for d in devs:
             if d.online is False and _is_stateless_event_or_presence_blt(d):
                 d.online = True

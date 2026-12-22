@@ -561,6 +561,9 @@ class DeviceRegistryMixin:
         if ok_keys:
             self._notify_props_batch(did, ok_keys)
         if not bad and res:
+            healer = getattr(self, "_mesh_self_healer", None)
+            if healer is not None and getattr(healer, "_pending_reset_macs", None):
+                healer.note_live_device_activity(did=did, source="user_write")
             reads = getattr(getattr(self, "supervisor", None), "reads", None)
             note = getattr(reads, "note_push", None)
             if callable(note):

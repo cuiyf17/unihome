@@ -41,7 +41,7 @@ from .ad import (
     uuid_to_u16,
 )
 from .bthome import BTHOME_UUID128_TO_16
-from .mibeacon import FE95_UUID128, mac_str_from_be, mac_str_from_le, normalize_mac, try_normalize_mac
+from .mibeacon import FE95_UUID128, is_fe95_provisioned_raw, mac_str_from_be, mac_str_from_le, normalize_mac, try_normalize_mac
 
 if TYPE_CHECKING:
     from .adapter import BleAdapter
@@ -354,17 +354,32 @@ class NativeMacosBleSource:
                     if parsed_u16 is not None:
                         sdata[parsed_u16] = raw if type(raw) is bytes else bytes(raw)
 
-            for su in service_uuids or ():
-                parsed_su = su if (isinstance(su, int) and not isinstance(su, bool)) else _service_uuid16(su)
-                if parsed_su in (0x1828, 0x1827) and parsed_su not in sdata:
-                    sdata[parsed_su] = b""
+            parsed_suuids = [
+                su if (isinstance(su, int) and not isinstance(su, bool)) else _service_uuid16(su)
+                for su in (service_uuids or ())
+            ]
+            has_1828 = (0x1828 in sdata) or (0x1828 in parsed_suuids)
+            fe95_prov = is_fe95_provisioned_raw(sdata.get(0xFE95), mac or "00:00:00:00:00:00") is True
+            fresh_reg = bool(mac and self.adapter.has_fresh_registered(mac))
+            suppress_bare_1827 = has_1828 or fe95_prov or fresh_reg
+            for parsed_su in parsed_suuids:
+                if parsed_su == 0x1828 and 0x1828 not in sdata:
+                    sdata[0x1828] = b""
+                elif parsed_su == 0x1827 and 0x1827 not in sdata and not suppress_bare_1827:
+                    sdata[0x1827] = b""
 
             mdata: dict[int, bytes] = {}
             for cid, raw in mfr_data or ():
                 if isinstance(cid, int) and not isinstance(cid, bool):
                     mdata[cid] = raw if type(raw) is bytes else bytes(raw)
 
-            beacons = [raw if type(raw) is bytes else bytes(raw) for raw in (synth_beacons or ()) if raw]
+            beacons = [
+                b_raw
+                for raw in (synth_beacons or ())
+                if raw
+                for b_raw in (raw if type(raw) is bytes else bytes(raw),)
+                if not (suppress_bare_1827 and b_raw[0] == 0x00)
+            ]
             if not sdata and not mdata and not beacons:
                 continue
 
@@ -515,7 +530,7 @@ class BleakSource:
         self._scanner: Any = None
         self._start_lock = asyncio.Lock()
         self._uuid_mac: dict[str, str] = {}
-        self._uuid_meta: dict[str, tuple[str, int, float]] = {}
+        self._uuid_meta: dict[str, tuple[Any, ...]] = {}
         self.running = False
         self._last_err_ts = -60.0
         self._detect_count = 0
@@ -549,15 +564,24 @@ class BleakSource:
                 passive_sdata[u16] = bytes(v)
             else:
                 bthome_items.append((u16, bytes(v)))
-        for su in suuids:
-            u16 = _service_uuid16(su)
-            if u16 in (0x1828, 0x1827) and u16 not in mesh_sdata:
-                mesh_sdata[u16] = b""
-        if raw_fe95 is None and not bthome_items and not mesh_sdata and not passive_sdata and not passive_mdata:
+        parsed_suuids = [_service_uuid16(su) for su in suuids]
+        for u16 in parsed_suuids:
+            if u16 == 0x1828 and 0x1828 not in mesh_sdata:
+                mesh_sdata[0x1828] = b""
+        has_bare_1827 = (0x1827 in parsed_suuids) and (0x1827 not in mesh_sdata)
+        if (
+            raw_fe95 is None
+            and not bthome_items
+            and not mesh_sdata
+            and not has_bare_1827
+            and not passive_sdata
+            and not passive_mdata
+        ):
             return
         now = time.monotonic()
         fe95_pdid = int.from_bytes(raw_fe95[2:4], "little") if raw_fe95 is not None and len(raw_fe95) >= 4 else 0
         cached_pdid = 0
+        prev_prov = False
         if not mac and addr:
             if (
                 raw_fe95 is not None
@@ -570,27 +594,40 @@ class BleakSource:
                 self._uuid_mac[addr] = mac
             else:
                 meta = self._uuid_meta.get(addr)
-                if meta is not None and (now - meta[2]) <= _UUID_META_TTL_S:
-                    mac, cached_pdid, _ = meta
+                if meta is not None and (now - float(meta[2])) <= _UUID_META_TTL_S:
+                    mac, cached_pdid = str(meta[0]), int(meta[1])
+                    prev_prov = bool(meta[3]) if len(meta) >= 4 else False
                 else:
                     mac = self._uuid_mac.get(addr, "")
-        if addr and mac and (raw_fe95 is not None or fe95_pdid):
-            if len(self._uuid_meta) >= 512:
+        prev_meta = self._uuid_meta.get(addr) if addr else None
+        if prev_meta is not None and (now - float(prev_meta[2])) <= _UUID_META_TTL_S:
+            if not cached_pdid:
+                cached_pdid = int(prev_meta[1])
+            if len(prev_meta) >= 4:
+                prev_prov = bool(prev_meta[3])
+        fe95_hint = is_fe95_provisioned_raw(raw_fe95, mac or "00:00:00:00:00:00") if raw_fe95 is not None else None
+        has_nonempty_1827 = bool(0x1827 in mesh_sdata and mesh_sdata[0x1827])
+        has_1828 = 0x1828 in mesh_sdata
+        if has_1828 or fe95_hint is True:
+            eff_prov = True
+        elif fe95_hint is False or has_nonempty_1827:
+            eff_prov = False
+        else:
+            eff_prov = prev_prov or bool(mac and self.adapter.has_fresh_registered(mac))
+        if has_bare_1827 and not eff_prov:
+            mesh_sdata[0x1827] = b""
+        if addr and mac and (raw_fe95 is not None or fe95_pdid or has_1828 or fe95_hint is not None):
+            if len(self._uuid_meta) >= 512 and addr not in self._uuid_meta:
                 self._uuid_meta.pop(next(iter(self._uuid_meta)))
-            prev_meta = self._uuid_meta.get(addr)
-            eff_pdid = fe95_pdid or (prev_meta[1] if prev_meta else 0)
-            self._uuid_meta[addr] = (mac, eff_pdid, now)
-        elif addr and mac and not cached_pdid:
-            prev_meta = self._uuid_meta.get(addr)
-            if prev_meta is not None and (now - prev_meta[2]) <= _UUID_META_TTL_S:
-                cached_pdid = prev_meta[1]
+            eff_pdid = fe95_pdid or cached_pdid
+            self._uuid_meta[addr] = (mac, eff_pdid, now, eff_prov)
         if raw_fe95 is not None:
             self.adapter.ingest_mibeacon(bytes(raw_fe95), rssi_val, fallback_mac=mac, source_node="local")
         for u16, bth_raw in bthome_items:
             self.adapter.ingest_bthome(u16, bth_raw, rssi_val, mac=mac, name=name, source_node="local")
         if mesh_sdata or passive_sdata or passive_mdata:
             beacons: tuple[bytes, ...] = ()
-            if 0x1827 in mesh_sdata and not mesh_sdata[0x1827] and cached_pdid > 0:
+            if not eff_prov and 0x1827 in mesh_sdata and not mesh_sdata[0x1827] and cached_pdid > 0:
                 beacons = (b"\x00\x03\x8f" + cached_pdid.to_bytes(2, "big") + b"\x00" * 12,)
             combined_sdata = {**mesh_sdata, **passive_sdata}
             self.adapter.ingest_advertisement(

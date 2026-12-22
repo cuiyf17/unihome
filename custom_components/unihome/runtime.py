@@ -76,8 +76,8 @@ _MISSING = object()
 
 
 def _is_xiaomi_cloud_did(did: str) -> bool:
-    """Return True strictly for Xiaomi Cloud MIoT device IDs (numeric, ``blt.``, ``ir.``)."""
-    return bool(did) and ":" not in did and (did.isdigit() or did.startswith(("blt.", "ir.")))
+    """Return True strictly for Xiaomi Cloud MIoT device IDs (numeric, ``blt.``, ``ir.``, C2C ``x.``)."""
+    return bool(did) and ":" not in did and (did.isdigit() or did.startswith(("blt.", "ir.", "x.")))
 _AI_UNSET = object()
 _SGCC_UNSET = object()
 _VIDEO_UNSET = object()
@@ -564,7 +564,7 @@ def _sleepy_wifi_cloud_pollable(info: Any, srcs: Iterable[Any], spec: Any = None
             for p in iter_props()
         )
     proto = str(getattr(info, "protocol", "") or "").strip().lower()
-    if proto != "wifi":
+    if proto not in ("wifi", "cloud"):
         return False
     return "cloud_http" in src_kinds
 
@@ -1711,6 +1711,8 @@ class UniHomeRuntime(
                     except Exception:
                         pass
         await self.mesh_self_healer.async_load()
+        if getattr(self.mesh_self_healer, "_pending_reset_macs", None):
+            self.schedule_ble_mesh_self_heal(delay_s=3.0)
 
     async def _async_start_esphome(self) -> None:
         if getattr(self, "_stopped", False) or not self.is_esphome_enabled():
@@ -2482,6 +2484,9 @@ def manufacturer(model: str | None) -> str:
         "chuangmi": "Chuangmi",
         "roborock": "Roborock",
         "dreame": "Dreame",
+        "narwa": "Narwal",
+        "narwal": "Narwal",
+        "yunwhale": "Narwal",
         "dmaker": "Dmaker",
         "gree": "Gree",
         "midea": "Midea",

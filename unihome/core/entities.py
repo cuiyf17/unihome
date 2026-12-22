@@ -1154,7 +1154,19 @@ class _Builder:
         if "dock" not in ent.actions:
             for b in self.spec.services_named("battery"):
                 self.take_action(b, ent, "dock", "start-charge")
-        fl = self.take(svc, ent, "fan_level", "fan-level", "suction-level") or self.take_sibling(
+        p_fan = self._peek_prop(svc, "fan-level")
+        p_suc = self._peek_prop(svc, "suction-level")
+        fan_order = (
+            ("suction-level", "fan-level")
+            if (
+                p_fan is not None
+                and p_suc is not None
+                and len(p_fan.value_list or ()) <= 2
+                and len(p_suc.value_list or ()) > len(p_fan.value_list or ())
+            )
+            else ("fan-level", "suction-level")
+        )
+        fl = self.take(svc, ent, "fan_level", *fan_order) or self.take_sibling(
             ent, "fan_level", ("sweep",), "suction-level", "suction-state", "fan-level"
         )
         if not fl:

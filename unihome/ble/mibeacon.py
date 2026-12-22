@@ -80,6 +80,7 @@ class MiBeaconFrame:
     payload: bytes            # ciphertext (or plaintext objects) incl. tail
     raw: bytes
     mesh_info: int = 0        # v5 mesh trailer (2 bytes), 0 if absent
+    has_mesh_info: bool = True
     _mac_le: bytes = field(default=b"", repr=False, compare=False)
 
     @property
@@ -97,15 +98,26 @@ class MiBeaconFrame:
     @property
     def mesh_state(self) -> int:
         """Mesh provisioning state bits (0=unprovisioned, 1=provisioning, 2=provisioned)."""
-        return (self.mesh_info >> 2) & 0x03 if self.is_mesh and self.version == 5 else 0
+        return (self.mesh_info >> 2) & 0x03 if (self.is_mesh and self.version == 5 and self.has_mesh_info) else 0
 
     @property
     def mesh_unprovisioned(self) -> bool:
-        if not (self.is_mesh and self.version == 5) or self.registered:
+        if not (self.is_mesh and self.version == 5 and self.has_mesh_info) or self.registered:
             return False
         if (self.mesh_info & 0xFFFC) == 0:
             return True
-        return not self.encrypted and ((self.mesh_info >> 2) & 0x03) == 0
+        return not self.encrypted and self.mesh_state == 0
+
+    @property
+    def provisioned_hint(self) -> bool | None:
+        """Return True when header flags prove provisioning, False when v5-mesh unprovisioned, else None."""
+        if self.registered:
+            return True
+        if self.is_mesh and self.version == 5:
+            return not self.mesh_unprovisioned
+        if self.encrypted:
+            return True
+        return None
 
     @property
     def mesh_version(self) -> int:
@@ -249,16 +261,37 @@ def parse_frame(raw: bytes, fallback_mac: str = "") -> MiBeaconFrame:
             pos += io_len
     end = len(raw)
     mesh_info = 0
-    if version == 5 and is_mesh and end - pos >= 2:
-        mesh_info = _U16_LE.unpack_from(raw, end - 2)[0]
-        end -= 2
+    has_mesh_info = False
+    if version == 5 and is_mesh:
+        if end - pos >= 2:
+            mesh_info = _U16_LE.unpack_from(raw, end - 2)[0]
+            end -= 2
+            has_mesh_info = True
+        elif not has_obj and not encrypted and end - pos == 1:
+            mesh_info = raw[pos]
+            end -= 1
+            has_mesh_info = True
     return MiBeaconFrame(
         version=version, frame_ctrl=fctrl, product_id=pid, frame_cnt=cnt, mac=mac,
         encrypted=encrypted, has_object=has_obj, is_mesh=is_mesh,
         registered=bool(fctrl & 0x0100), auth_mode=(fctrl >> 10) & 0x03,
         capability=capability, payload=raw[pos:end], raw=raw, mesh_info=mesh_info,
+        has_mesh_info=has_mesh_info,
         _mac_le=mac_le,
     )
+
+
+def is_fe95_provisioned_raw(
+    raw: bytes | bytearray | memoryview | None,
+    fallback_mac: str = "00:00:00:00:00:00",
+) -> bool | None:
+    """Inspect raw 0xFE95 service data and return True if provisioned, False if v5-unprov, else None."""
+    if not raw:
+        return None
+    try:
+        return parse_frame(raw if type(raw) is bytes else bytes(raw), fallback_mac).provisioned_hint
+    except MiBeaconError:
+        return None
 
 
 def expand_legacy_key(key: bytes) -> bytes:

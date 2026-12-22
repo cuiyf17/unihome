@@ -1035,6 +1035,9 @@ class CatalogFiltersBusMixin:
             )
         if self._poll_backoff:
             self._poll_backoff.pop(did, None)
+        healer = getattr(self, "_mesh_self_healer", None)
+        if healer is not None and getattr(healer, "_pending_reset_macs", None):
+            healer.note_live_device_activity(did=did, source=sa.kind_str(getattr(pv, "source", "")))
         if did.startswith("proxy."):
             hub_ref = getattr(self, "hub", None)
             dev_fn = getattr(hub_ref, "device", None) if hub_ref is not None else None
@@ -1142,6 +1145,10 @@ class CatalogFiltersBusMixin:
             poll_backoff = getattr(self, "_poll_backoff", None)
             if poll_backoff is not None:
                 poll_backoff.pop(did, None)
+            healer = getattr(self, "_mesh_self_healer", None)
+            if healer is not None and getattr(healer, "_pending_reset_macs", None):
+                avail_src = payload[2] if len(payload) > 2 else getattr(payload, "source", "")
+                healer.note_live_device_activity(did=did, source=sa.kind_str(avail_src))
             if did in self.pending_pins:
                 self.hass.loop.call_soon(self._retry_pin, did)
             if (

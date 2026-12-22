@@ -320,6 +320,21 @@ class CloudAccount:
         except TransportError as e:
             snap.warnings.append(f"rooms: {e}")
 
+        home_devices_fn = getattr(self.api, "home_devices", None)
+        if snap.homes and callable(home_devices_fn):
+            try:
+                h_devs = await home_devices_fn(snap.homes)
+            except TransportError:
+                h_devs = []
+            if h_devs:
+                by_did_h = {d.did: d for d in snap.devices}
+                merged_h = list(snap.devices)
+                for d in h_devs:
+                    if d.did not in by_did_h:
+                        by_did_h[d.did] = d
+                        merged_h.append(d)
+                snap.devices = fold_split_devices(merged_h)
+
         devices_by_dids = getattr(self.api, "devices_by_dids", None)
         if snap.homes and callable(devices_by_dids):
             by_did = {d.did: d for d in snap.devices}
@@ -340,7 +355,8 @@ class CloudAccount:
                 try:
                     extra_devs = await devices_by_dids(missing_dids)
                 except TransportError as e:
-                    snap.warnings.append(f"shared_devices: {e}")
+                    if self.api.style != "legacy":
+                        snap.warnings.append(f"shared_devices: {e}")
                 else:
                     merged_devs = list(snap.devices)
                     for d in extra_devs:

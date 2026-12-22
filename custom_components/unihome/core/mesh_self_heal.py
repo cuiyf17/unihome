@@ -69,6 +69,12 @@ _PERMANENT_ROOM_SKIP_REASONS = frozenset({
     "target_room_ambiguous_or_missing",
     "nothing_to_restore",
 })
+_NON_BLOCKING_RESET_STAGES = frozenset({"live_verified", "metadata_pending", "rebound"})
+_SUSPECTED_RESET_STAGES = frozenset({"detected", "mesh_v1_prov_failed"})
+_LIVE_CLEAR_SOURCES = frozenset({
+    "ble", "esphome_mesh", "central_mips", "gateway_root", "xiaomihub", "miio_lan", "cloud_mqtt", "user_write",
+})
+_QUIET_CLOUD_ONLINE_CLEAR_AGE_S = 180.0
 _SNAP_STR_FIELDS = (
     "old_did", "mac", "model", "name", "room", "home", "home_id", "room_id", "old_token", "old_bindkey", "old_mesh_key_fp",
 )
@@ -657,10 +663,22 @@ class MeshResetSelfHealer:
             for h in raw["history"]:
                 if isinstance(h, Mapping):
                     self._history.append(dict(h))
-        if not migrated_legacy:
+        hub_devs = getattr(getattr(self.runtime, "hub", None), "devices", None)
+        dropped_non_ble = False
+        if isinstance(hub_devs, Mapping):
+            for mac in list(self._pending_reset_macs):
+                snap = self._snapshots.get(mac)
+                cur_info = hub_devs.get(snap.old_did) if (snap is not None and snap.old_did) else None
+                if cur_info is not None and not is_ble_or_mesh_device(cur_info):
+                    self._pending_reset_macs.pop(mac, None)
+                    self._snapshots.pop(mac, None)
+                    dropped_non_ble = True
+        if not migrated_legacy and not dropped_non_ble:
             self._persisted_sig = _self_heal_payload_sig(self._build_persist_payload())
+        elif dropped_non_ble:
+            self._schedule_save()
         for mac, rec in list(self._pending_reset_macs.items()):
-            if rec.get("stage") == "metadata_pending":
+            if rec.get("stage") in _NON_BLOCKING_RESET_STAGES:
                 continue
             if (snap := self._snapshots.get(mac)) is not None and snap.old_did:
                 self._sync_mesh_reset_state(snap.old_did, True)
@@ -739,7 +757,7 @@ class MeshResetSelfHealer:
         if not did:
             return False
         for mac, st in self._pending_reset_macs.items():
-            if isinstance(st, Mapping) and st.get("stage") == "live_verified":
+            if isinstance(st, Mapping) and st.get("stage") in _NON_BLOCKING_RESET_STAGES:
                 continue
             snap = self._snapshots.get(mac)
             if snap is not None and snap.old_did == did:
@@ -772,6 +790,61 @@ class MeshResetSelfHealer:
         if changed:
             self._schedule_save()
 
+    def _has_active_unprov_ble_candidate(self, norm_mac: str) -> bool:
+        if not norm_mac or self._has_fresh_registered_evidence(norm_mac):
+            return False
+        ble = getattr(getattr(self.runtime, "stack", None), "ble", None)
+        unknown_seen = getattr(ble, "_unknown_seen", None)
+        if isinstance(unknown_seen, Mapping):
+            rec = unknown_seen.get(norm_mac.upper()) or unknown_seen.get(norm_mac)
+            if rec is not None and bool(getattr(rec, "unprovisioned", False)):
+                last_seen = float(getattr(rec, "last_seen", 0.0) or 0.0)
+                if (time.monotonic() - last_seen) <= 120.0:
+                    return True
+        return False
+
+    def note_live_device_activity(self, *, did: str = "", mac: str = "", source: str = "") -> bool:
+        """Immediately clear unconfirmed reset suspicion when direct/local/authenticated device traffic arrives."""
+        if not self._pending_reset_macs:
+            return False
+        src = str(source or "").strip().lower()
+        if src and src not in _LIVE_CLEAR_SOURCES:
+            return False
+        norm_mac = _util.norm_mac_colon(mac) if mac else ""
+        did_str = str(did or "").strip()
+        if not norm_mac and not did_str:
+            return False
+        now_mono = time.monotonic()
+        cleared_any = False
+        for pmac, rec in list(self._pending_reset_macs.items()):
+            stage = str(rec.get("stage") or "detected") if isinstance(rec, Mapping) else "detected"
+            if stage not in _SUSPECTED_RESET_STAGES:
+                continue
+            snap = self._snapshots.get(pmac)
+            snap_did = snap.old_did if snap is not None else ""
+            target_did = str(rec.get("target_did") or "") if isinstance(rec, Mapping) else ""
+            if norm_mac and pmac != norm_mac:
+                continue
+            if not norm_mac and did_str not in (snap_did, target_did):
+                continue
+            if src not in ("ble", "user_write"):
+                mono_ts = float(rec.get("mono_ts") or 0.0) if isinstance(rec, Mapping) else 0.0
+                if mono_ts > 0.0 and now_mono < (mono_ts + 0.5):
+                    continue
+                if self._has_active_unprov_ble_candidate(pmac):
+                    continue
+            self._pending_reset_macs.pop(pmac, None)
+            self._clear_mac_runtime_state(pmac)
+            if snap_did:
+                self._sync_mesh_reset_state(snap_did, False, notify=True)
+            if target_did and target_did != snap_did:
+                self._sync_mesh_reset_state(target_did, False, notify=True)
+            cleared_any = True
+        if cleared_any:
+            self._schedule_save()
+            self._push_devices()
+        return cleared_any
+
     def note_reset_detected(self, mac: str, *, reset_backoff: bool = False) -> KnownDeviceSnapshot | None:
         """Freeze pre-reset config for a known BLE/Mesh MAC as soon as a reset beacon arrives."""
         norm = _util.norm_mac_colon(mac)
@@ -790,7 +863,13 @@ class MeshResetSelfHealer:
             snap.detected_ts = now
         added_pending = norm not in self._pending_reset_macs
         if added_pending:
-            self._pending_reset_macs[norm] = {"ts": now, "stage": "detected", "target_did": "", "last_error": ""}
+            self._pending_reset_macs[norm] = {
+                "ts": now,
+                "mono_ts": time.monotonic(),
+                "stage": "detected",
+                "target_did": "",
+                "last_error": "",
+            }
             self._spawn_save()
         if snap is not None and snap.old_did:
             self._sync_mesh_reset_state(snap.old_did, True)
@@ -812,8 +891,10 @@ class MeshResetSelfHealer:
         for mac, state in list(self._pending_reset_macs.items()):
             if mac in exclude_macs:
                 continue
-            snap = self._snapshots.get(mac)
             stage = state.get("stage", "detected") if isinstance(state, Mapping) else "detected"
+            if stage in _NON_BLOCKING_RESET_STAGES:
+                continue
+            snap = self._snapshots.get(mac)
             ts_val = state.get("ts", 0.0) if isinstance(state, Mapping) else float(state or 0.0)
             out.append({
                 "mac": mac,
@@ -1064,18 +1145,9 @@ class MeshResetSelfHealer:
             _add_objs(hub_devs.values())
         if use_raw:
             for row in raw_devs:
-                if not isinstance(row, Mapping):
-                    continue
-                did = str(row.get("did") or "")
-                proto = str(row.get("protocol") or "").strip().lower()
-                if not did or did.startswith("group.") or proto == "mesh_group":
-                    continue
-                m = str(row.get("model") or "").lower()
-                u = str(row.get("urn") or "").lower()
-                if not (did.startswith("blt.") or proto in ("ble", "bt", "mesh", "ble_mesh") or ".ble." in m or ".mesh." in m or ":ble" in u or ":mesh" in u):
-                    continue
-                if mac := _util.norm_mac_colon(str(row.get("mac") or "")):
-                    macs.add(mac)
+                if isinstance(row, Mapping) and is_ble_or_mesh_device(row):
+                    if mac := _util.norm_mac_colon(str(row.get("mac") or "")):
+                        macs.add(mac)
         elif acct is not None and callable(getattr(acct, "devices", None)):
             _add_objs(acct.devices() or ())
 
@@ -1735,6 +1807,98 @@ class MeshResetSelfHealer:
             pvs = await tr_get([PropKey(did, siid, piid)])
             return bool(pvs and any(getattr(pv, "code", -1) == 0 for pv in pvs))
         return False
+
+    async def _probe_direct_live_transports(self, did: str, siid: int, piid: int) -> bool:
+        """Probe only non-shadow local transports (Mesh, Central Hub, LAN, Gateway Root, XiaomiHub Link RPC)."""
+        if await self._probe_live_mesh_prop(did, siid, piid):
+            return True
+        from unihome.core.types import PropKey
+
+        stack = getattr(self.runtime, "stack", None)
+        transports = (
+            getattr(stack, "transports", None)
+            or getattr(getattr(stack, "router", None), "transports", None)
+            or ()
+        )
+        direct_kinds = {"central_mips", "miio_lan", "gateway_root", "xiaomihub"}
+        for tr in transports:
+            raw_kind = getattr(tr, "kind", "")
+            kind = str(getattr(raw_kind, "value", raw_kind) or "").strip().lower()
+            if kind not in direct_kinds:
+                continue
+            if kind == "xiaomihub":
+                link_fn = getattr(tr, "_link", None)
+                if not callable(link_fn) or link_fn() is None:
+                    continue
+            can_reach = getattr(tr, "can_reach", None)
+            if callable(can_reach):
+                with contextlib.suppress(Exception):
+                    if not can_reach(did):
+                        continue
+            tr_get = getattr(tr, "get_props", None)
+            if not callable(tr_get):
+                continue
+            with contextlib.suppress(Exception):
+                params = inspect.signature(tr_get).parameters
+                if kind == "gateway_root" and "allow_active_mesh" in params:
+                    pvs = await tr_get([PropKey(did, siid, piid)], allow_active_mesh=True)
+                elif kind == "gateway_root":
+                    bridge = getattr(tr, "bridge", None)
+                    fresh_fn = getattr(bridge, "fresh", None)
+                    if callable(fresh_fn) and fresh_fn((did, siid, piid)):
+                        continue
+                    pvs = await tr_get([PropKey(did, siid, piid)])
+                else:
+                    pvs = await tr_get([PropKey(did, siid, piid)])
+                if pvs and any(getattr(pv, "code", -1) == 0 for pv in pvs):
+                    return True
+        return False
+
+    async def _verify_quiet_pending_alive(self, mac: str, snap: KnownDeviceSnapshot) -> bool:
+        """Clear a suspected pending reset when zero unprovisioned ads exist and the device answers live."""
+        rec = self._pending_reset_macs.get(mac)
+        if not isinstance(rec, Mapping):
+            return False
+        stage = str(rec.get("stage") or "detected")
+        if stage not in _SUSPECTED_RESET_STAGES:
+            return False
+        hit = self._find_known_by_mac(mac)
+        probe_did = str(rec.get("target_did") or "").strip() or (hit[0] if hit is not None else "") or snap.old_did
+        probe_info = hit[1] if hit is not None else None
+        if not probe_did:
+            return False
+        hub_devs = getattr(getattr(self.runtime, "hub", None), "devices", None)
+        hub_info = hub_devs.get(probe_did) if isinstance(hub_devs, Mapping) else None
+        if hub_info is not None and not is_ble_or_mesh_device(hub_info):
+            self._pending_reset_macs.pop(mac, None)
+            self._snapshots.pop(mac, None)
+            self._clear_mac_runtime_state(mac)
+            self._sync_mesh_reset_state(probe_did, False, notify=True)
+            self._schedule_save()
+            return True
+        spec = await self._ensure_spec(probe_did)
+        siid, piid = self._pick_live_read_prop(spec)
+        self._sync_mesh_reset_state(probe_did, False, notify=False)
+        alive = await self._probe_direct_live_transports(probe_did, siid, piid)
+        if not alive:
+            rec_ts = float(rec.get("ts") or 0.0)
+            mono_ts = float(rec.get("mono_ts") or 0.0)
+            info_obj = probe_info if probe_info is not None else hub_info
+            if (
+                (mono_ts <= 0.0 or (rec_ts > 0.0 and (time.time() - rec_ts) >= _QUIET_CLOUD_ONLINE_CLEAR_AGE_S))
+                and getattr(info_obj, "online", None) is True
+            ):
+                alive = await self._verify_live_read(probe_did, spec)
+        if not alive:
+            self._sync_mesh_reset_state(probe_did, True, notify=False)
+            return False
+        self._sync_mesh_reset_state(probe_did, False, notify=True)
+        if snap.old_did and snap.old_did != probe_did:
+            self._sync_mesh_reset_state(snap.old_did, False, notify=True)
+        self._pending_reset_macs.pop(mac, None)
+        self._clear_mac_runtime_state(mac)
+        self._schedule_save()
+        return True
 
     async def _verify_live_read(self, did: str, spec: Any) -> bool:
         """Read one live property preferring direct Mesh RPC, else bypassing hub cache."""
@@ -2498,19 +2662,36 @@ class MeshResetSelfHealer:
                     if entry.get("mac") not in healed_macs:
                         healed.append(entry)
                         healed_macs.add(str(entry["mac"]))
+            cleared_false_positive = False
             for mac in sorted(registered_verify_macs):
                 if mac in healed_macs or mac not in self._pending_reset_macs:
                     continue
                 snap = snaps.get(mac)
                 if snap is None:
                     continue
+                was_in_pending = mac in self._pending_reset_macs
                 entry = await self._verify_registered_pending(
                     mac, snap, discovered_reset=mac in discovered_reset_macs
                 )
                 if entry is not None and entry.get("mac") not in healed_macs:
                     healed.append(entry)
                     healed_macs.add(str(entry["mac"]))
-            if healed:
+                elif was_in_pending and mac not in self._pending_reset_macs:
+                    cleared_false_positive = True
+            for mac in list(self._pending_reset_macs):
+                if (
+                    mac in healed_macs
+                    or mac in registered_verify_macs
+                    or mac in hits_by_mac
+                    or mac in discovered_reset_macs
+                ):
+                    continue
+                snap = snaps.get(mac) or self._snapshots.get(mac)
+                if snap is None:
+                    continue
+                if await self._verify_quiet_pending_alive(mac, snap):
+                    cleared_false_positive = True
+            if healed or cleared_false_positive:
                 self._push_devices()
             return {
                 "ok": True,

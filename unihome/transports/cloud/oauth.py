@@ -357,6 +357,7 @@ class OAuthApi(CloudApi):
                 "limit": self.page_size,
                 "get_split_device": True,
                 "get_third_device": True,
+                "dids": [],
             }
             if extra_payload:
                 payload.update(extra_payload)

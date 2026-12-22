@@ -439,12 +439,15 @@ class LegacyApi(CloudApi):
     path_prop_set = "/miotspec/prop/set"
     path_action = "/miotspec/action"
     path_devices = "/home/device_list"
+    path_home_devices = "/v2/home/home_device_list"
+    path_device_list_page = "/v2/home/device_list_page"
 
     def __init__(self, auth: LegacyAuth, *, clock: Callable[[], float] | None = None) -> None:
         self.auth = auth
         self._clock = clock
         self._headers_cache: dict[str, str] | None = None
         self._cookies_cache: tuple[str, str, str, dict[str, str]] | None = None
+        self._known_homes: list[tuple[int, int]] = []
 
     def _headers(self, *, plain: bool = False) -> dict[str, str]:
         if plain:
@@ -571,10 +574,114 @@ class LegacyApi(CloudApi):
             rejected_msg="session rejected after re-login",
         )
 
+    async def _fetch_home_tuples(self, home_pairs: list[tuple[int, int]]) -> list[DeviceInfo]:
+        out: list[DeviceInfo] = []
+        for uid_int, hid_int in home_pairs[:16]:
+            start_did = ""
+            for _ in range(20):
+                payload: dict[str, Any] = {
+                    "home_owner": uid_int,
+                    "home_id": hid_int,
+                    "limit": 300,
+                    "start_did": start_did,
+                    "get_split_device": True,
+                    "support_smart_home": True,
+                    "get_cariot_device": True,
+                    "get_third_device": True,
+                }
+                try:
+                    res = _result(await self._call(self.path_home_devices, payload), "home_device_list")
+                except CloudError:
+                    break
+                if not isinstance(res, dict):
+                    break
+                raw_list = res.get("device_info")
+                if not isinstance(raw_list, list):
+                    raw_list = res.get("list")
+                if isinstance(raw_list, list):
+                    for row in raw_list:
+                        if isinstance(row, dict):
+                            dev = parse_device(row)
+                            if dev is not None:
+                                out.append(dev)
+                nxt = str(res.get("max_did") or res.get("next_start_did") or "").strip()
+                if not res.get("has_more") or not nxt or nxt == start_did:
+                    break
+                start_did = nxt
+        return out
+
+    async def home_devices(self, homes: Any) -> list[DeviceInfo]:
+        pairs: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        default_uid = str(self.account_uid() or "").strip()
+        for h in homes or ():
+            raw_hid = h.get("id") if isinstance(h, Mapping) else getattr(h, "id", "")
+            raw_uid = (h.get("uid") if isinstance(h, Mapping) else getattr(h, "uid", "")) or default_uid
+            hid_s = str(raw_hid or "").strip()
+            uid_s = str(raw_uid or "").strip()
+            if not hid_s.isdigit() or not uid_s.isdigit():
+                continue
+            pair = (int(uid_s), int(hid_s))
+            if pair[0] > 0 and pair[1] > 0 and pair not in seen:
+                seen.add(pair)
+                pairs.append(pair)
+        if pairs:
+            self._known_homes = pairs
+        devs = fold_split_devices(await self._fetch_home_tuples(pairs)) if pairs else []
+        if devs:
+            self.register_device_models(devs)
+        return devs
+
+    async def devices_by_dids(self, dids: list[str]) -> list[DeviceInfo]:
+        wanted = [str(d) for d in dict.fromkeys(dids) if d]
+        if not wanted:
+            return []
+        out: list[DeviceInfo] = []
+        for i in range(0, len(wanted), 150):
+            chunk = wanted[i : i + 150]
+            start: str | None = None
+            for _ in range(50):
+                payload: dict[str, Any] = {
+                    "limit": 200,
+                    "get_split_device": True,
+                    "get_third_device": True,
+                    "dids": chunk,
+                }
+                if start:
+                    payload["start_did"] = start
+                res = _result(await self._call(self.path_device_list_page, payload), "device_list")
+                for row in device_rows(res, "device_list"):
+                    dev = parse_device(row)
+                    if dev is not None:
+                        out.append(dev)
+                if not isinstance(res, dict):
+                    break
+                nxt = res.get("next_start_did")
+                if not res.get("has_more") or not nxt or nxt == start:
+                    break
+                start = str(nxt)
+        devs = fold_split_devices(out)
+        if devs:
+            self.register_device_models(devs)
+        return devs
+
     async def device_list(self) -> list[DeviceInfo]:
-        payload = {"getVirtualModel": True, "getHuamiDevices": 1, "get_split_device": True,
-                   "support_smart_home": True, "get_third_device": True}
+        payload = {
+            "getVirtualModel": True,
+            "getHuamiDevices": 1,
+            "get_split_device": True,
+            "support_smart_home": True,
+            "get_third_device": True,
+            "get_cariot_device": True,
+        }
         res = _result(await self._call(self.path_devices, payload), "device_list")
-        devs = fold_split_devices([d for d in (parse_device(x) for x in device_rows(res, "device_list")) if d])
+        raw_devs = [d for d in (parse_device(x) for x in device_rows(res, "device_list")) if d]
+        if self._known_homes:
+            by_did = {d.did: d for d in raw_devs}
+            for hd in await self._fetch_home_tuples(self._known_homes):
+                if hd.did not in by_did:
+                    by_did[hd.did] = hd
+                    raw_devs.append(hd)
+        devs = fold_split_devices(raw_devs)
         self.register_device_models(devs)
         return devs

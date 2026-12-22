@@ -60,6 +60,7 @@ from .mibeacon import (
     MiBeaconObject,
     decrypt_payload,
     frame_counter,
+    is_fe95_provisioned_raw,
     normalize_mac,
     parse_frame,
     parse_objects,
@@ -309,6 +310,7 @@ class BleAdapter:
         "_unreg_key_fn",
         "bus",
         "keys",
+        "on_provisioned_device",
         "on_unknown_device",
         "settings",
         "stats",
@@ -361,6 +363,7 @@ class BleAdapter:
         self._last_heard_did: OrderedDict[str, float] = OrderedDict()
         self._last_mesh_err_ts = -60.0
         self.on_unknown_device: Callable[[dict[str, Any]], None] | None = None
+        self.on_provisioned_device: Callable[[str], None] | None = None
         self.stats: dict[str, int] = {
             "frames": 0, "published": 0, "duplicate": 0, "unknown_device": 0,
             "no_key": 0, "decrypt_failed": 0, "bad_frame": 0, "mesh_messages": 0,
@@ -827,6 +830,7 @@ class BleAdapter:
         nmac = try_normalize_mac(mac) if mac else ""
         if not nmac:
             return
+        self._unprov_seen_ts.pop(nmac, None)
         self._registered_seen.pop(nmac, None)
         if len(self._registered_seen) >= _MAX_DEVS:
             self._registered_seen.popitem(last=False)
@@ -836,9 +840,13 @@ class BleAdapter:
             rec.unprovisioned = False
             rec.reason = "registered_seen"
             rec.last_seen = now
+        cb = self.on_provisioned_device
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb(nmac)
 
     def has_fresh_registered(self, mac: str, *, max_age_s: float = 120.0) -> bool:
-        """Return True when *mac* showed ``registered=1`` or ``0x1828`` newer than unprov beacons."""
+        """Return True when *mac* showed ``registered=1``, ``0x1828``, or decrypted auth newer than unprov beacons."""
         nmac = try_normalize_mac(mac) if mac else ""
         if not nmac:
             return False
@@ -848,7 +856,7 @@ class BleAdapter:
         if (time.monotonic() - reg_ts) > max(0.0, float(max_age_s)):
             return False
         unprov_ts = self._unprov_seen_ts.get(nmac, -1.0)
-        return reg_ts > unprov_ts
+        return reg_ts >= unprov_ts
 
     async def list_devices(self) -> list[DeviceInfo]:
         return [
@@ -996,7 +1004,10 @@ class BleAdapter:
         except MiBeaconError:
             self.stats["bad_frame"] += 1
             return 0
-        if frame.registered and frame.mac:
+        if (
+            frame.registered
+            or (frame.is_mesh and frame.version == 5 and frame.has_mesh_info and frame.mesh_state == 2)
+        ) and frame.mac:
             self._note_registered_seen(frame.mac, time.monotonic())
         if frame.is_mesh and frame.mesh_unprovisioned:
             self._record_unknown_frame(frame, rssi, source_node, time.monotonic(), reason="mesh_unprovisioned")
@@ -1049,6 +1060,7 @@ class BleAdapter:
             if source_node:
                 self._record_proxy_obs(dev.mac, source_node, rssi, now=now, won_dedup=True, table=dev.proxy_obs)
             self._unknown_seen.pop(dev.mac, None)
+            self._note_registered_seen(dev.mac, now)
             if dev.auth_payloads is None:
                 dev.auth_payloads = deque(maxlen=max(2, self.settings.dedup_window))
             dev.auth_payloads.append(frame.payload)
@@ -1062,6 +1074,8 @@ class BleAdapter:
         if source_node:
             self._record_proxy_obs(dev.mac, source_node, rssi, now=now, won_dedup=True, table=dev.proxy_obs)
         self._unknown_seen.pop(dev.mac, None)
+        if frame.encrypted:
+            self._note_registered_seen(dev.mac, now)
         n = self._publish_objects(dev, parse_objects(plain), rssi, source, pdid=frame.product_id)
         if n > 0:
             dev.recent.append(cnt)
@@ -1344,10 +1358,22 @@ class BleAdapter:
         sdata = adv.service_data
         now = time.monotonic()
         has_prov_svc = bool(sdata and 0x1827 in sdata)
+        has_nonempty_prov_svc = bool(has_prov_svc and sdata.get(0x1827))
         has_proxy_svc = bool(sdata and 0x1828 in sdata)
         if has_proxy_svc and adv.mac:
             self._note_registered_seen(adv.mac, now)
-        check_unprov = bool(adv.mac and self.settings.enabled and (has_prov_svc or adv.mesh_beacons))
+        fe95_prov_hint = (
+            is_fe95_provisioned_raw(raw, adv.mac or "00:00:00:00:00:00")
+            if raw is not None
+            else None
+        )
+        check_unprov = bool(
+            adv.mac
+            and self.settings.enabled
+            and not has_proxy_svc
+            and fe95_prov_hint is not True
+            and (has_prov_svc or adv.mesh_beacons)
+        )
         unprov_recorded = False
         if raw is not None:
             before_ts: float | None = None
@@ -1372,7 +1398,11 @@ class BleAdapter:
                     if len(b) >= 17 and b[0] == 0x00:
                         unprov_beacon = b
                         break
-            if has_prov_svc or unprov_beacon is not None:
+            if (has_prov_svc or unprov_beacon is not None) and not (
+                not has_nonempty_prov_svc
+                and unprov_beacon is None
+                and self.has_fresh_registered(adv.mac)
+            ):
                 pdid = 0
                 if unprov_beacon is not None and len(unprov_beacon) >= 5 and unprov_beacon[1:3] == b"\x03\x8f":
                     pdid = int.from_bytes(unprov_beacon[3:5], "big")
@@ -1526,8 +1556,12 @@ class BleAdapter:
         rx_mac = try_normalize_mac(adv_mac) if adv_mac else ""
         if rx_mac:
             self._unknown_seen.pop(rx_mac, None)
+            if won_dedup:
+                self._note_registered_seen(rx_mac, time.monotonic())
         if node_mac:
             self._unknown_seen.pop(node_mac, None)
+            if won_dedup and node_mac != rx_mac:
+                self._note_registered_seen(node_mac, time.monotonic())
         if node_mac:
             obs_key = node_mac if rx_mac == node_mac else node.did
         elif rx_mac and ttl >= 5:

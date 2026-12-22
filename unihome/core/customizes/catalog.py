@@ -148,6 +148,23 @@ def _market_search_rows() -> tuple[tuple[str, str, str, str, str, str], ...]:
     return tuple(rows)
 
 
+_NARWA_VACUUM_SLUGS: frozenset[str] = frozenset({
+    "001", "ax6", "ax7mi", "ax8", "ax11", "ax12", "ax17", "ax17p", "ax18", "ax19",
+    "ax24", "ax25", "bx4", "cx1", "cx2", "cx3", "cx3mi", "cx3p", "cx4", "cx7",
+    "j3", "j4", "j4lite", "j4lmi", "j4mi", "j4new", "j4pmi", "j5", "j5c", "j5x",
+    "j64", "j64p", "j65", "j72", "j78", "r37", "x30", "x31", "x38",
+})
+
+
+def _fallback_c2c_model_urn(model: str) -> str | None:
+    low = model.strip().lower()
+    if low.startswith("narwa.vacuum."):
+        slug = low.removeprefix("narwa.vacuum.").strip()
+        if slug in _NARWA_VACUUM_SLUGS:
+            return f"urn:miot-spec-v2:device:vacuum:0000A006:narwa-{slug}:1"
+    return None
+
+
 def bundled_model_urn(model: str) -> str | None:
     """Return the bundled MIoT spec URN for *model*, or ``None`` if absent."""
     if not model:
@@ -155,9 +172,13 @@ def bundled_model_urn(model: str) -> str | None:
     if MARKET_INDEX_FILE == _DEFAULT_MARKET_INDEX_FILE and _load_market_index_cached.cache_info().currsize == 0:
         from unihome.core.spec_store import get_spec_store
 
-        return get_spec_store().model_urn(model)
+        hit = get_spec_store().model_urn(model)
+        return hit if hit is not None else _fallback_c2c_model_urn(model)
     models, _ = load_market_index()
-    return models.get(model)
+    hit = models.get(model)
+    if hit is None and MARKET_INDEX_FILE == _DEFAULT_MARKET_INDEX_FILE:
+        return _fallback_c2c_model_urn(model)
+    return hit
 
 
 def market_catalog_summary() -> dict[str, Any]:

@@ -37,7 +37,7 @@ _PROP_GET_CHUNK_CONCURRENCY = 4
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _WIFI_OVERRIDE_MODELS = WIFI_OVERRIDE_MODELS
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s([0-9]{1,6})$")
-_PID_PROTOCOLS = {"6": "ble", "16": "mesh", "21": "mesh", "3": "zigbee", "0": "wifi"}
+_PID_PROTOCOLS = {"6": "ble", "16": "mesh", "21": "mesh", "3": "zigbee", "0": "wifi", "14": "cloud"}
 _KEEP_CLOUD_EXTRA_KEYS = frozenset({
     "pid", "pdid", "uid", "owner", "fw_version", "split_names", "extra",
     "subclass_id", "members", "group_members", "child_dids", "member_dids",
@@ -173,6 +173,8 @@ def infer_device_protocol(
     did_s = str(did or "")
     if did_s.startswith("blt."):
         return "ble"
+    if did_s.startswith("x."):
+        return "cloud"
     pid_s = str(pid).strip() if pid is not None else ""
     if pid_s in ("0", "8") and ip:
         return "wifi"
