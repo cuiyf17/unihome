@@ -326,7 +326,7 @@ class PanelStatusMixin:
                         proxy_rtt = best_fn()
                         if isinstance(proxy_rtt, (int, float)) and proxy_rtt > 0.0:
                             row_rtt = float(proxy_rtt)
-            rows.append({
+            row_data: dict[str, Any] = {
                 "name": name, "label": label, "kind": kind,
                 "state": raw_state or ("connected" if connected else "idle"),
                 "connected": connected,
@@ -340,7 +340,12 @@ class PanelStatusMixin:
                 "channel": getattr(t, "channel", None),
                 "enabled": d.get("enabled", True), "source": d.get("source", "auto"),
                 "reason": d.get("reason", ""), "built": True,
-            })
+            }
+            rec_fn = getattr(t, "recovery_snapshot", None)
+            if callable(rec_fn):
+                with contextlib.suppress(Exception):
+                    row_data["mqtt_recovery"] = rec_fn()
+            rows.append(row_data)
         for kind, d in decisions.items():
             if kind in seen:
                 continue
@@ -602,9 +607,28 @@ class PanelStatusMixin:
             g_host = g.get("host")
             r = gw_by_host.get(str(g_host), {}) if g_host else {}
             model = ip_to_model.get(g_host, "") if g_host else ""
-            gateways.append({"host": g_host, "name": g.get("model_class") or g_host,
-                             "model": model, "rooted": True, "state": r.get("state") or "idle",
-                             "devices": r.get("devices")})
+            auto_rec = bool(g.get("auto_recover_mqtt", False))
+            rec_snap = r.get("mqtt_recovery")
+            if not isinstance(rec_snap, Mapping):
+                rec_snap = {
+                    "enabled": auto_rec,
+                    "status": "idle",
+                    "reason": "",
+                    "hint": "",
+                    "attempts": 0,
+                    "max_attempts": 3,
+                }
+            gateways.append({
+                "host": g_host,
+                "name": g.get("model_class") or g_host,
+                "model": model,
+                "rooted": True,
+                "state": r.get("state") or "idle",
+                "devices": r.get("devices"),
+                "last_error": str(r.get("last_error") or "")[:200],
+                "auto_recover_mqtt": auto_rec,
+                "mqtt_recovery": dict(rec_snap),
+            })
         from ..ecosystems import aqara as aqara_mod
 
         platforms = list(getattr(self.stack, "platforms", None) or [])

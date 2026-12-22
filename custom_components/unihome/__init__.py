@@ -518,6 +518,12 @@ def _canonical_stack_options(options: Mapping[str, Any]) -> dict[str, Any]:
     from .ecosystems.aqara import platform_options
 
     opts = _stack_options(options)
+    if isinstance(opts.get("gateways"), list):
+        opts["gateways"] = [
+            {k: v for k, v in g.items() if k != "auto_recover_mqtt"}
+            if isinstance(g, Mapping) else g
+            for g in opts["gateways"]
+        ]
     opts["aqara_hubs"] = platform_options({
         "aqara": options.get("aqara"),
         "aqara_hubs": options.get("aqara_hubs"),
@@ -804,6 +810,17 @@ async def _apply_live_options(hass: HomeAssistant, entry: UniHomeConfigEntry) ->
                     await req()
                     if not _live_runtime_active(entry, rt):
                         return
+    if cur_opts.get("gateways") != prev_opts.get("gateways"):
+        gw_map = {
+            str(g.get("host") or "").strip(): bool(g.get("auto_recover_mqtt", False))
+            for g in (cur_opts.get("gateways") or ())
+            if isinstance(g, Mapping) and g.get("host")
+        }
+        for t in getattr(getattr(rt, "stack", None), "transports", None) or ():
+            setter = getattr(t, "set_auto_recover_mqtt", None)
+            host = str(getattr(getattr(t, "config", None), "host", "") or "").strip()
+            if callable(setter) and host in gw_map:
+                setter(gw_map[host])
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: UniHomeConfigEntry) -> None:

@@ -258,6 +258,41 @@ sentMsgs.length = 0;
 await el._act("cssh_save", { dataset: {} });
 const saveMsg = sentMsgs.find((m) => m.type === "unihome/central_ssh_save");
 assert.ok(saveMsg, "cssh_save sends unihome/central_ssh_save");
+// rooted gateway MQTT auto-recovery toggle, manual recover button, and diagnostic banner
+(el._s.status.hubs ||= {}).gateways = [
+  {
+    host: "10.0.0.20",
+    name: "multimode_gw1",
+    model: "lumi.gateway.mgl03",
+    rooted: true,
+    state: "connecting",
+    devices: 0,
+    auto_recover_mqtt: true,
+    mqtt_recovery: {
+      enabled: true,
+      status: "service_running_port_unreachable",
+      reason: "mosquitto is running on loopback only (127.0.0.1:1883)",
+      hint: "Check mosquitto config or expose port 1883",
+      attempts: 1,
+      max_attempts: 3,
+    },
+  },
+];
+el._s.langPref = "zh";
+const gwHubsZh = el._p_hubs();
+assert.match(gwHubsZh, /data-a="gw_auto_recover"/);
+assert.match(gwHubsZh, /aria-pressed="true"/);
+assert.match(gwHubsZh, /data-a="gw_recover_mqtt"/);
+assert.match(gwHubsZh, /自动恢复 MQTT/);
+assert.match(gwHubsZh, /MQTT 服务已在运行但端口不可达/);
+assert.match(gwHubsZh, /127\.0\.0\.1:1883/);
+el._s.langPref = "en";
+const gwHubsEn = el._p_hubs();
+assert.match(gwHubsEn, /Auto-recover MQTT/);
+assert.match(gwHubsEn, /Recover MQTT/);
+assert.match(gwHubsEn, /MQTT service running but port unreachable/);
+assert.doesNotMatch(gwHubsEn, /undefined|NaN|\[object /);
+(el._s.status.hubs ||= {}).gateways = [];
 assert.equal(saveMsg.lan_port, 19001);
 // cssh_probe: sends lan_port and must NOT mutate selected mode
 el._s.cssh.mode = "lan_direct";

@@ -235,7 +235,8 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
     }),
     ("gateway", "ws_gateway_control", "unihome/gateway_control", {
         vol.Required("action"): vol.In((
-            "pair", "pair_stop", "force_pair", "parent_scan", "remove", "reboot"
+            "pair", "pair_stop", "force_pair", "parent_scan", "remove", "reboot",
+            "set_auto_recover_mqtt", "recover_mqtt",
         )),
         vol.Optional("gateway"): str,
         vol.Optional("device"): str,
@@ -243,6 +244,7 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
         vol.Optional("dry_run", default=True): bool,
         vol.Optional("confirm"): str,
         vol.Optional("root_word"): str,
+        vol.Optional("enabled"): bool,
     }),
     ("gateway", "ws_central_ssh_probe", "unihome/central_ssh_probe", {
         vol.Required("host"): str,

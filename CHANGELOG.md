@@ -7,6 +7,15 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-22
+
+### Added
+
+- **Optional Rooted-Gateway Local MQTT Auto-Recovery (Issue #130, `unihome/transports/gateway_root/{root.py,mqtt_bridge.py,__init__.py}`, `custom_components/unihome/`)**:
+  - Added per-gateway opt-in `auto_recover_mqtt` toggle (default `false`, live-applied without stack reload) and one-click `recover_mqtt` action on the Hubs & Gateways page via `unihome/gateway_control` (`set_auto_recover_mqtt` / `recover_mqtt`).
+  - After boot/runtime `ConnectionRefusedError` persists past the startup grace window (`recover_boot_grace_s=20s`, `recover_min_failures=3`), `RootManager.recover_mqtt_service()` reuses the guarded `mosquitto` startup command (`pidof`/`pgrep` check) to inspect listening sockets and running processes first—starting `mosquitto` only when confirmed stopped, reopening Telnet/SSH via local miIO UDP when a valid token is available, and never duplicating or killing an already-running process.
+  - Enforces bounded retry attempts (`recover_max_attempts=3`) and cooldown (`recover_cooldown_s=300s`), immediately reconnects and restores device subscriptions/availability without reloading UniHome once port `1883` recovers, and surfaces secret-free status, failure reasons, and manual recovery hints (e.g. `permission_denied`, `shell_unreachable`, `service_running_port_unreachable`, `exhausted`) in the Hubs UI.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added

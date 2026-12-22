@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .mqtt_bridge import GatewayRootConfig, GatewayRootTransport, MqttBridge
-    from .root import RootManager, RootPlan, RootResult, RootStep
+    from .root import MqttRecoveryResult, RootManager, RootPlan, RootResult, RootStep
     from .shell import ShellResult, ShellRunner, SshShell, TelnetShell
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GatewayRootConfig": (".mqtt_bridge", "GatewayRootConfig"),
     "GatewayRootTransport": (".mqtt_bridge", "GatewayRootTransport"),
     "MqttBridge": (".mqtt_bridge", "MqttBridge"),
+    "MqttRecoveryResult": (".root", "MqttRecoveryResult"),
     "RootManager": (".root", "RootManager"),
     "RootPlan": (".root", "RootPlan"),
     "RootResult": (".root", "RootResult"),
@@ -204,6 +205,18 @@ def create_transport(kind, bus, options=None, providers=None):
         kw["gateway_did"] = gw_did
     if seeded:
         kw["devices"] = seeded
+        gw_dev = next((d for d in seeded if gw_did and d.did == gw_did), None)
+        if gw_dev is None and o.get("host"):
+            gw_dev = next((d for d in seeded if d.ip == o["host"]), None)
+        if gw_dev is not None:
+            if gw_dev.token and not kw.get("gateway_token"):
+                kw["gateway_token"] = gw_dev.token
+            if gw_dev.model and not kw.get("model_class"):
+                from .root import RootManager
+
+                klass = RootManager().classify(gw_dev)
+                if klass != "unknown":
+                    kw["model_class"] = klass
     return GatewayRootTransport(bus, GatewayRootConfig(**kw))
 
 
@@ -211,6 +224,7 @@ __all__ = [
     "GatewayRootConfig",
     "GatewayRootTransport",
     "MqttBridge",
+    "MqttRecoveryResult",
     "RootManager",
     "RootPlan",
     "RootResult",

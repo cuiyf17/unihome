@@ -152,12 +152,16 @@ def _rt_option(rt: Any, key: str, default: Any = None) -> Any:
 
 
 def _save_gateway_entry(hass: HomeAssistant, rt: Any, saved_host: str, row: dict[str, Any]) -> None:
-    gws = [
+    prev_rows = [
         g
         for g in _rt_option(rt, "gateways") or []
-        if isinstance(g, Mapping) and g.get("host") != saved_host
+        if isinstance(g, Mapping)
     ]
+    prev_match = next((g for g in prev_rows if g.get("host") == saved_host), None)
+    gws = [g for g in prev_rows if g.get("host") != saved_host]
     entry_row = dict(row)
+    if prev_match is not None and "auto_recover_mqtt" not in entry_row and "auto_recover_mqtt" in prev_match:
+        entry_row["auto_recover_mqtt"] = bool(prev_match.get("auto_recover_mqtt"))
     if not entry_row.get("did") or not entry_row.get("mac"):
         devs = getattr(getattr(rt, "hub", None), "devices", None) or {}
         known = next((d for d in devs.values() if getattr(d, "ip", None) == saved_host), None)

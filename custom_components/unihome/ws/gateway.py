@@ -92,7 +92,8 @@ async def ws_root_execute(hass: HomeAssistant, connection: Any, msg: dict, rt: A
 
 @make_ws_cmd("unihome/gateway_control", {
     vol.Required("action"): vol.In((
-        "pair", "pair_stop", "force_pair", "parent_scan", "remove", "reboot"
+        "pair", "pair_stop", "force_pair", "parent_scan", "remove", "reboot",
+        "set_auto_recover_mqtt", "recover_mqtt",
     )),
     vol.Optional("gateway"): str,
     vol.Optional("device"): str,
@@ -100,14 +101,82 @@ async def ws_root_execute(hass: HomeAssistant, connection: Any, msg: dict, rt: A
     vol.Optional("dry_run", default=True): bool,
     vol.Optional("confirm"): str,
     vol.Optional("root_word"): str,
+    vol.Optional("enabled"): bool,
 }, pass_rt=True)
 async def ws_gateway_control(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> None:
-    """Preview (dry_run=True default) or run a rooted-gateway Zigbee command from the Hubs page."""
+    """Preview (dry_run=True default) or run a rooted-gateway Zigbee/MQTT command from the Hubs page."""
     from unihome.transports.gateway_root.control import ControlError
 
     from ..services import _gateway_transport, _shell_factory
 
     action = msg["action"]
+    if action == "set_auto_recover_mqtt":
+        host = str(msg.get("gateway") or "").strip()
+        if not host:
+            connection.send_error(msg["id"], "invalid_format", "gateway host is required")
+            return
+        enabled_val = msg.get("enabled")
+        if not isinstance(enabled_val, bool):
+            connection.send_error(msg["id"], "invalid_format", "enabled boolean is required")
+            return
+        raw_gws = [dict(g) for g in (rt.option("gateways") or []) if isinstance(g, Mapping)]
+        found = False
+        for g in raw_gws:
+            if str(g.get("host") or "").strip() == host:
+                g["auto_recover_mqtt"] = enabled_val
+                found = True
+        if not found:
+            connection.send_error(msg["id"], "not_found", f"rooted gateway not found: {host}")
+            return
+        try:
+            update_entry_options(hass, rt.entry, gateways=raw_gws)
+        except Exception as e:
+            _fail(connection, msg, e)
+            return
+        recovery: dict[str, Any] = {
+            "enabled": enabled_val,
+            "status": "idle",
+            "reason": "",
+            "hint": "",
+            "attempts": 0,
+            "max_attempts": 3,
+        }
+        try:
+            t = _gateway_transport(rt, host)
+        except Exception:
+            t = None
+        if t is not None:
+            setter = getattr(t, "set_auto_recover_mqtt", None)
+            if callable(setter):
+                setter(enabled_val)
+            snap_fn = getattr(t, "recovery_snapshot", None)
+            if callable(snap_fn):
+                recovery = snap_fn()
+        connection.send_result(msg["id"], {
+            "ok": True,
+            "host": host,
+            "auto_recover_mqtt": enabled_val,
+            "recovery": recovery,
+        })
+        return
+    if action == "recover_mqtt":
+        try:
+            t = _gateway_transport(rt, msg.get("gateway"))
+            inj_shell = (hass.data.get(DOMAIN) or {}).get("gateway_shell")
+            shell = inj_shell(t.config.host) if callable(inj_shell) else None
+            res = await t.recover_mqtt(force=True, runner=shell)
+        except Exception as e:
+            _fail(connection, msg, e)
+            return
+        snap_fn = getattr(t, "recovery_snapshot", None)
+        recovery = snap_fn() if callable(snap_fn) else {"status": getattr(res, "status", "idle")}
+        connection.send_result(msg["id"], {
+            "ok": bool(getattr(res, "ok", False)),
+            "host": t.config.host,
+            "connected": bool(getattr(getattr(t, "bridge", None), "connected", False)),
+            "recovery": recovery,
+        })
+        return
     raw_seconds = msg.get("seconds")
     if raw_seconds is None:
         seconds = 60

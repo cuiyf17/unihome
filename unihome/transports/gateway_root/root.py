@@ -25,7 +25,7 @@ import shlex
 import socket
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -228,6 +228,90 @@ class RootResult:
     message: str = ""
 
 
+@dataclass(slots=True)
+class MqttRecoveryResult:
+    """Outcome of checking/restoring a rooted gateway's local MQTT broker."""
+
+    status: Literal[
+        "recovered",
+        "already_listening",
+        "service_running_port_unreachable",
+        "permission_denied",
+        "shell_unreachable",
+        "unsupported_model",
+        "start_failed",
+    ]
+    ok: bool
+    reason: str = ""
+    hint: str = ""
+    method: str = ""
+    reopened_shell: bool = False
+    started_daemon: bool = False
+    listeners: tuple[str, ...] = ()
+
+
+def _is_loopback_listener_addr(addr: str) -> bool:
+    host = addr.rsplit(":", 1)[0].strip().strip("[]").lower()
+    if host in ("localhost", "::1"):
+        return True
+    if host.startswith("127."):
+        return True
+    return False
+
+
+def _classify_mqtt_probe(stdout: str, port: int = 1883) -> tuple[bool, bool, bool, tuple[str, ...]]:
+    """Parse ``__LISTEN__`` / ``__PROC__`` probe output.
+
+    Returns ``(has_public_listener, has_loopback_only_listener, mosquitto_running, listeners)``.
+    """
+    section = ""
+    listeners: list[str] = []
+    public = False
+    loopback = False
+    mosquitto_running = False
+    suffix = f":{int(port)}"
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line in ("__LISTEN__", "__PROC__"):
+            section = line
+            continue
+        if section == "__LISTEN__":
+            parts = line.split()
+            addr = next((p for p in parts if p.endswith(suffix)), "")
+            if not addr:
+                continue
+            if addr not in listeners:
+                listeners.append(addr)
+            if _is_loopback_listener_addr(addr):
+                loopback = True
+            else:
+                public = True
+        elif section == "__PROC__":
+            if any(tok.isascii() and tok.isdigit() for tok in line.split()):
+                mosquitto_running = True
+    has_loopback_only = (not public) and loopback
+    return public, has_loopback_only, mosquitto_running, tuple(listeners)
+
+
+def _mqtt_probe_command(port: int) -> str:
+    p = int(port)
+    return (
+        "echo __LISTEN__; "
+        f"(netstat -ltn 2>/dev/null || ss -ltn 2>/dev/null) | grep ':{p}' || true; "
+        "echo __PROC__; "
+        "(pidof mosquitto || pgrep -x mosquitto || pgrep -f '[m]osquitto' || true)"
+    )
+
+
+def _redact_secret_text(text: str, secret: str | None = None, *, limit: int = 200) -> str:
+    out = (text or "").strip()
+    if secret and secret in out:
+        out = out.replace(secret, TOKEN_PLACEHOLDER)
+    return _TOKEN_RE.sub(TOKEN_PLACEHOLDER, out)[:limit]
+
+
 def _miio_raw(ip: str, token: str, method: str, params: str) -> tuple[tuple[str, ...], str]:
     argv = ("miiocli", "miotdevice", "--ip", ip, "--token", token, "raw_command", method, params)
     shown = ("miiocli", "miotdevice", "--ip", ip, "--token",
@@ -374,14 +458,17 @@ class RootManager:
         return plan
 
     @staticmethod
-    def daemon_startup_steps(model_class: str) -> list[RootStep]:
+    def mqtt_startup_step() -> RootStep:
+        """Guarded startup step for the gateway's internal mosquitto broker."""
+        return RootStep(
+            "Ensure internal mosquitto broker is running without duplicating it",
+            command=guard_daemon_launch("mosquitto", MOSQUITTO_LAUNCH_CMD),
+        )
+
+    @classmethod
+    def daemon_startup_steps(cls, model_class: str) -> list[RootStep]:
         """Guarded startup steps for mosquitto and Z3GatewayHost (prevents duplicate EZSP reset loops)."""
-        steps = [
-            RootStep(
-                "Ensure internal mosquitto broker is running without duplicating it",
-                command=guard_daemon_launch("mosquitto", MOSQUITTO_LAUNCH_CMD),
-            ),
-        ]
+        steps = [cls.mqtt_startup_step()]
         if model_class in ("multimode_gw1", "multimode_gw2", "aqara_hub"):
             steps.append(
                 RootStep(
@@ -394,6 +481,242 @@ class RootManager:
                 )
             )
         return steps
+
+    async def recover_mqtt_service(
+        self,
+        device: DeviceInfo,
+        *,
+        port: int = 1883,
+        model_class: str | None = None,
+        runner: ShellRunner | None = None,
+        runner_factory: Callable[[str, str], ShellRunner] | None = None,
+        host_runner: HostRunner | None = None,
+        tcp_probe: Callable[[str, int, float], Awaitable[bool]] | None = None,
+        settle_s: float = 0.6,
+    ) -> MqttRecoveryResult:
+        """Safely check a rooted gateway's MQTT broker and start ``mosquitto`` only if stopped."""
+        from unihome.net.engine import tcp_probe as _engine_tcp_probe
+        from unihome.transports._common import is_valid_port
+
+        from .shell import SshShell, TelnetShell
+
+        ip = validate_ip(device.ip or "")
+        if not is_valid_port(port):
+            raise ValueError(f"bad port: {port!r}")
+        klass = self.classify(device)
+        if klass == "unknown" and self.known_class(model_class):
+            klass = model_class  # type: ignore[assignment]
+        if klass == "unknown":
+            return MqttRecoveryResult(
+                status="unsupported_model",
+                ok=False,
+                reason=f"unsupported gateway model: {device.model or 'unknown'}",
+                hint="请确认网关型号或先通过 Root 网关向导完成识别。",
+            )
+        method = "ssh" if klass in ("multimode_gw2", "router_rd08") else "telnet"
+        if runner is not None:
+            sh = runner
+        elif runner_factory is not None:
+            sh = runner_factory(method, ip)
+        elif method == "ssh":
+            sh = SshShell(ip)
+        else:
+            sh = TelnetShell(ip)
+
+        async def _probe_tcp(host: str, p: int, timeout: float = 1.5) -> bool:
+            if tcp_probe is not None:
+                return bool(await tcp_probe(host, p, timeout))
+            return (await _engine_tcp_probe(host, p, timeout=timeout)) is not None
+
+        has_valid_token = isinstance(device.token, str) and bool(_TOKEN_RE.fullmatch(device.token))
+        reopened_shell = False
+        connected = False
+        try:
+            try:
+                await sh.connect()
+                connected = True
+            except PermissionError as exc:
+                return MqttRecoveryResult(
+                    status="permission_denied",
+                    ok=False,
+                    method=method,
+                    reason=_redact_secret_text(str(exc) or f"{method} authentication failed", device.token),
+                    hint=(
+                        f"网关 {ip} 的 {method.upper()} 认证失败，请检查管理权限/凭据，"
+                        "或重新通过 Root 网关向导配置后再试。"
+                    ),
+                )
+            except (OSError, TimeoutError, ConnectionError) as exc:
+                if klass == "router_rd08":
+                    return MqttRecoveryResult(
+                        status="shell_unreachable",
+                        ok=False,
+                        method=method,
+                        reason=f"{method} connect failed: {type(exc).__name__}",
+                        hint=f"无法通过 SSH 连接 {ip}，请确认路由器 SSH 已开启且网络可达。",
+                    )
+                if not has_valid_token:
+                    return MqttRecoveryResult(
+                        status="permission_denied",
+                        ok=False,
+                        method=method,
+                        reason=f"{method} closed and gateway token unavailable",
+                        hint=(
+                            f"网关 {ip} 的 {method.upper()} 端口未开启且缺少 32 位 token。"
+                            "请先登录米家账号同步 token，或手动开启网关管理端口后重试。"
+                        ),
+                    )
+                hr = host_runner or LocalExecRunner()
+                tok = str(device.token)
+                reopen_argvs: list[tuple[str, ...]] = []
+                if klass == "multimode_gw1":
+                    argv_en, _ = _miio_raw(ip, tok, "enable_telnet_service", "")
+                    argv_put, _ = _miio_raw(ip, tok, "set_ip_info", f'["PUT={_MULTIMODE_PLANS[klass][1]}"]')
+                    reopen_argvs.extend((argv_en, argv_put))
+                elif klass == "multimode_gw2":
+                    argv_put, _ = _miio_raw(ip, tok, "set_ip_info", f'["PUT={_MULTIMODE_PLANS[klass][1]}"]')
+                    reopen_argvs.append(argv_put)
+                else:
+                    argv_en, _ = _miio_raw(ip, tok, "enable_telnet_service", "")
+                    reopen_argvs.append(argv_en)
+                last_err = type(exc).__name__
+                for argv in reopen_argvs:
+                    unlock_res = await hr.run_argv(argv)
+                    if not unlock_res.ok:
+                        last_err = _redact_secret_text(unlock_res.stderr or last_err, tok)
+                        continue
+                    if settle_s > 0:
+                        await asyncio.sleep(settle_s)
+                    try:
+                        await sh.connect()
+                        connected = True
+                        reopened_shell = True
+                        break
+                    except PermissionError as auth_exc:
+                        return MqttRecoveryResult(
+                            status="permission_denied",
+                            ok=False,
+                            method=method,
+                            reason=_redact_secret_text(
+                                str(auth_exc) or f"{method} authentication failed", tok
+                            ),
+                            hint=(
+                                f"已尝试重新开启 {ip} 的 {method.upper()} 但认证被拒绝，"
+                                "请检查凭据或重新运行 Root 向导。"
+                            ),
+                        )
+                    except (OSError, TimeoutError, ConnectionError) as retry_exc:
+                        last_err = type(retry_exc).__name__
+                if not connected:
+                    hint = (
+                        f"无法开启或连接 {ip} 的 {method.upper()} 管理通道。"
+                        "较新固件（如 mgl03 >= 1.5.4）可能拦截了本地 miIO 解锁，请手动开启管理通道或检查网关状态。"
+                    )
+                    return MqttRecoveryResult(
+                        status="shell_unreachable",
+                        ok=False,
+                        method=method,
+                        reason=f"{method} unreachable after unlock attempt: {last_err}",
+                        hint=hint,
+                    )
+
+            probe_cmd = _mqtt_probe_command(port)
+            probe_res = await sh.run(probe_cmd)
+            pub, lo_only, running, listeners = _classify_mqtt_probe(probe_res.stdout, port=port)
+            if pub:
+                if await _probe_tcp(ip, port, 1.5):
+                    return MqttRecoveryResult(
+                        status="already_listening",
+                        ok=True,
+                        method=method,
+                        reopened_shell=reopened_shell,
+                        started_daemon=False,
+                        listeners=listeners,
+                        reason=f"mosquitto already listening on :{port}",
+                    )
+                return MqttRecoveryResult(
+                    status="service_running_port_unreachable",
+                    ok=False,
+                    method=method,
+                    reopened_shell=reopened_shell,
+                    started_daemon=False,
+                    listeners=listeners,
+                    reason=f"mosquitto is listening on {','.join(listeners)} but {ip}:{port} is unreachable",
+                    hint="网关端 MQTT 服务已在监听，但本机无法访问该端口；请检查防火墙、VLAN 或网关 IP。",
+                )
+            if running:
+                detail = (
+                    f"mosquitto is running on loopback only ({','.join(listeners)})"
+                    if lo_only
+                    else f"mosquitto process is running without listening on :{port}"
+                )
+                return MqttRecoveryResult(
+                    status="service_running_port_unreachable",
+                    ok=False,
+                    method=method,
+                    reopened_shell=reopened_shell,
+                    started_daemon=False,
+                    listeners=listeners,
+                    reason=detail,
+                    hint=(
+                        "网关 mosquitto 进程已在运行但未对局域网开放 1883（为避免重复启动未强杀）。"
+                        "请在网关上检查 mosquitto 配置或手动恢复公开监听。"
+                    ),
+                )
+
+            start_res = await sh.run(self.mqtt_startup_step().command)
+            if not start_res.ok:
+                err_txt = _redact_secret_text(start_res.stderr or start_res.stdout, device.token)
+                return MqttRecoveryResult(
+                    status="start_failed",
+                    ok=False,
+                    method=method,
+                    reopened_shell=reopened_shell,
+                    started_daemon=False,
+                    listeners=listeners,
+                    reason=f"mosquitto start failed (exit {start_res.exit_code}): {err_txt}",
+                    hint="请登录网关确认 mosquitto 可执行文件正常，或手动执行 `mosquitto -d` 后检查端口 1883。",
+                )
+            if settle_s > 0:
+                await asyncio.sleep(settle_s)
+            after_res = await sh.run(probe_cmd)
+            pub2, lo_only2, running2, listeners2 = _classify_mqtt_probe(after_res.stdout, port=port)
+            if pub2 or await _probe_tcp(ip, port, 1.5):
+                return MqttRecoveryResult(
+                    status="recovered",
+                    ok=True,
+                    method=method,
+                    reopened_shell=reopened_shell,
+                    started_daemon=True,
+                    listeners=listeners2,
+                    reason=f"started mosquitto and verified :{port} reachable",
+                )
+            if lo_only2:
+                return MqttRecoveryResult(
+                    status="service_running_port_unreachable",
+                    ok=False,
+                    method=method,
+                    reopened_shell=reopened_shell,
+                    started_daemon=True,
+                    listeners=listeners2,
+                    reason=f"mosquitto started on loopback only ({','.join(listeners2)})",
+                    hint="mosquitto 已启动但仅监听回环地址，请检查网关 mosquitto 配置或手动开启局域网监听。",
+                )
+            return MqttRecoveryResult(
+                status="start_failed",
+                ok=False,
+                method=method,
+                reopened_shell=reopened_shell,
+                started_daemon=True,
+                listeners=listeners2,
+                reason=(
+                    f"mosquitto started (running={running2}) but port :{port} is still unreachable"
+                ),
+                hint="已尝试启动 mosquitto，但端口 1883 仍不可达；请登录网关查看 mosquitto 日志与监听配置。",
+            )
+        finally:
+            if connected:
+                await sh.close()
 
     def attach_plan(self, device: DeviceInfo, *, model_class: str | None = None) -> RootPlan:
         """Build a guarded startup/attach plan for an already-rooted gateway."""

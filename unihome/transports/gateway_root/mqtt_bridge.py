@@ -163,6 +163,19 @@ def _zigbee_model_traits(
     )
 
 
+def _is_connection_refused(exc: BaseException) -> bool:
+    """Return True if *exc* or its short cause/context chain is a ConnectionRefusedError."""
+    cur: BaseException | None = exc
+    for _ in range(5):
+        if cur is None:
+            return False
+        if isinstance(cur, ConnectionRefusedError):
+            return True
+        nxt = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        cur = nxt if nxt is not cur else None
+    return False
+
+
 @dataclass(slots=True)
 class GatewayRootConfig:
     host: str = "127.0.0.1"
@@ -171,6 +184,8 @@ class GatewayRootConfig:
     password: str | None = None
     client_id: str = "unihome-gwroot"
     gateway_did: str | None = None
+    model_class: str = ""
+    gateway_token: str | None = field(default=None, repr=False)
     subscribe_topics: tuple[str, ...] = DEFAULT_SUB_TOPICS
     zigbee_send_topic: str = DEFAULT_ZIGBEE_SEND
     zigbee_recv_topic: str = "zigbee/send"
@@ -185,6 +200,11 @@ class GatewayRootConfig:
     reconnect_min: float = 1.0       # backoff bounds after a lost broker connection
     reconnect_max: float = 60.0
     disconnect_grace: float = 0.0    # optional offline grace window (s) before marking offline
+    auto_recover_mqtt: bool = False
+    recover_min_failures: int = 3
+    recover_boot_grace_s: float = 20.0
+    recover_cooldown_s: float = 300.0
+    recover_max_attempts: int = 3
 
 
 class MqttBridge:
@@ -204,6 +224,17 @@ class MqttBridge:
         self.on_state: Callable[[bool], None] | None = None  # transport health hook
         self.on_pre_connected: Callable[[], Awaitable[None]] | None = None
         self.on_error: Callable[[BaseException], None] | None = None
+        self.mqtt_recover: Callable[[], Awaitable[Any]] | None = None
+        self.recovery_status: str = "idle"
+        self.recovery_reason: str = ""
+        self.recovery_hint: str = ""
+        self.recovery_attempts: int = 0
+        self.recovery_last_attempt_ts: float = 0.0
+        self.recovery_last_ok_ts: float = 0.0
+        self._recovery_last_mono: float = 0.0
+        self._refused_streak: int = 0
+        self._last_start_refused: bool = False
+        self._recovery_lock = asyncio.Lock()
         self._stopping = False
         self._reconnect_task: asyncio.Task | None = None
         self._disconnect_grace: asyncio.TimerHandle | None = None
@@ -250,6 +281,129 @@ class MqttBridge:
 
         return _unsub
 
+    def recovery_snapshot(self) -> dict[str, Any]:
+        """Return secret-free status of optional local MQTT broker recovery."""
+        return {
+            "enabled": bool(self.config.auto_recover_mqtt),
+            "status": self.recovery_status,
+            "reason": self.recovery_reason,
+            "hint": self.recovery_hint,
+            "attempts": int(self.recovery_attempts),
+            "max_attempts": int(self.config.recover_max_attempts),
+            "cooldown_s": float(self.config.recover_cooldown_s),
+            "last_attempt_ts": float(self.recovery_last_attempt_ts),
+            "last_ok_ts": float(self.recovery_last_ok_ts),
+        }
+
+    def set_auto_recover_mqtt(self, enabled: bool) -> None:
+        """Toggle automatic local MQTT recovery live; re-enabling clears backoff/terminal state."""
+        on = bool(enabled)
+        self.config.auto_recover_mqtt = on
+        if on:
+            self.recovery_attempts = 0
+            self._recovery_last_mono = 0.0
+            if self.recovery_status not in ("idle", "recovering", "recovered", "already_listening"):
+                self.recovery_status = "idle"
+                self.recovery_reason = ""
+                self.recovery_hint = ""
+
+    def _clear_recovery_error(self) -> None:
+        self._refused_streak = 0
+        self.recovery_attempts = 0
+        self._recovery_last_mono = 0.0
+        if self.recovery_status not in ("idle", "recovered", "already_listening"):
+            self.recovery_status = "idle"
+            self.recovery_reason = ""
+            self.recovery_hint = ""
+
+    def _restore_devices_online(self, restore: Iterable[str] | None = None) -> None:
+        gw_did = self._gateway_did()
+        target_dids = list(restore) if restore is not None else [
+            did for did, dev in self.devices.items() if dev.online is False
+        ]
+        for did in target_dids:
+            dev = self.devices.get(did)
+            if dev is None or dev.online is True:
+                continue
+            if not (
+                not gw_did
+                or did == gw_did
+                or did.startswith("lumi.")
+                or (
+                    dev.parent_did == gw_did
+                    if self._is_mesh_dev(dev)
+                    else dev.parent_did in (None, "", "0", gw_did)
+                )
+            ):
+                continue
+            dev.online = True
+            self._emit_avail(did, True)
+
+    async def trigger_mqtt_recovery(
+        self,
+        *,
+        force: bool = False,
+        recover_fn: Callable[[], Awaitable[Any]] | None = None,
+    ) -> Any:
+        """Run one serialized local MQTT recovery attempt and optionally reconnect immediately."""
+        from .root import MqttRecoveryResult
+
+        fn = recover_fn or self.mqtt_recover
+        if fn is None:
+            return MqttRecoveryResult(
+                status="unsupported_model",
+                ok=False,
+                reason="no MQTT recovery handler configured",
+                hint="请确认网关已接入并具备管理权限。",
+            )
+        async with self._recovery_lock:
+            self.recovery_status = "recovering"
+            self.recovery_attempts += 1
+            self._recovery_last_mono = self.clock()
+            self.recovery_last_attempt_ts = time.time()
+            try:
+                res = await fn()
+            except Exception as exc:
+                res = MqttRecoveryResult(
+                    status="start_failed",
+                    ok=False,
+                    reason=f"recovery raised {type(exc).__name__}",
+                    hint="请检查网关网络与管理权限后手动重试。",
+                )
+            self.recovery_status = str(getattr(res, "status", "start_failed"))
+            self.recovery_reason = str(getattr(res, "reason", "") or "")[:200]
+            self.recovery_hint = str(getattr(res, "hint", "") or "")[:240]
+            if getattr(res, "ok", False):
+                self.recovery_last_ok_ts = time.time()
+                if force and not self.connected and not self._stopping:
+                    with contextlib.suppress(Exception):
+                        await self.client.disconnect()
+                    try:
+                        await self._open()
+                    except Exception as exc:
+                        if self.on_error is not None:
+                            self.on_error(exc)
+                        _LOG.debug("gateway_root immediate reconnect after recovery failed: %s", type(exc).__name__)
+                    else:
+                        self.reconnects += 1
+                        cur_task = asyncio.current_task()
+                        rtask = self._reconnect_task
+                        if rtask is not None and rtask is not cur_task and not rtask.done():
+                            self._reconnect_task = None
+                            rtask.cancel()
+                        self._refused_streak = 0
+                        self.recovery_attempts = 0
+                        self._recovery_last_mono = 0.0
+                        if self.devices:
+                            self._emit_devices()
+                        self._restore_devices_online()
+            elif self.recovery_status in ("permission_denied", "unsupported_model"):
+                self.recovery_attempts = max(
+                    self.recovery_attempts,
+                    max(1, int(self.config.recover_max_attempts)),
+                )
+            return res
+
     def add_devices(self, devices: Iterable[DeviceInfo], *, gateway_did: str | None = None) -> int:
         """Seed or refresh gateway subdevices after cloud sync without clobbering live state."""
         if gateway_did and not self.config.gateway_did:
@@ -259,6 +413,18 @@ class MqttBridge:
         batch: list[DeviceInfo] = []
         for d in devices:
             batch.append(d)
+            if (
+                (self.config.gateway_did and d.did == self.config.gateway_did)
+                or (self.config.host and d.ip == self.config.host and ".gateway." in (d.model or "").lower())
+            ):
+                if d.token and not self.config.gateway_token:
+                    self.config.gateway_token = d.token
+                if d.model and not self.config.model_class:
+                    from .root import RootManager
+
+                    klass = RootManager().classify(d)
+                    if klass != "unknown":
+                        self.config.model_class = klass
             if not d.did or d.did in self._excluded:
                 continue
             cur = self.devices.get(d.did)
@@ -416,6 +582,7 @@ class MqttBridge:
             )
             # the gateway is down at boot: keep trying in the background (the caller still
             # sees this first failure), else it stays down until the entry is reloaded
+            self._last_start_refused = _is_connection_refused(exc)
             if not self._stopping and (self._reconnect_task is None or self._reconnect_task.done()):
                 self._reconnect_task = asyncio.get_running_loop().create_task(
                     self._reconnect([], boot=True))
@@ -554,16 +721,23 @@ class MqttBridge:
         stable_s = stable_after(self.config.reconnect_max)
         settle_s = min(1.0, self.config.reconnect_min)
         fails = 1 if boot else 0
+        started_mono = self.clock()
+        refused_streak = 1 if (boot and self._last_start_refused) else 0
+        self._refused_streak = refused_streak
+        immediate_retry = False
         first_wait = True
         if boot:
             backoff.failed()
         while not self._stopping:
-            if first_wait and not boot and session_s > 0.0:
-                wait = after_session(backoff, session_s, stable_s=stable_s, settle_s=settle_s)
+            if immediate_retry:
+                immediate_retry = False
             else:
-                wait = extended_delay(backoff, fails)
-            first_wait = False
-            await asyncio.sleep(wait)
+                if first_wait and not boot and session_s > 0.0:
+                    wait = after_session(backoff, session_s, stable_s=stable_s, settle_s=settle_s)
+                else:
+                    wait = extended_delay(backoff, fails)
+                first_wait = False
+                await asyncio.sleep(wait)
             if self._stopping:
                 return
             with contextlib.suppress(Exception):  # best-effort cleanup
@@ -572,38 +746,64 @@ class MqttBridge:
                 await self._open()
             except Exception as exc:
                 fails += 1
+                refused = _is_connection_refused(exc)
+                refused_streak = (refused_streak + 1) if refused else 0
+                self._refused_streak = refused_streak
                 if self.on_error is not None:
                     self.on_error(exc)
                 if not boot and (fails <= 3 or fails % 10 == 0):
                     _LOG.info("gateway_root reconnect failed (%d): %s", fails, type(exc).__name__)
                 else:
                     _LOG.debug("gateway_root reconnect failed (%d): %s", fails, type(exc).__name__)
+                if (
+                    refused
+                    and self.config.auto_recover_mqtt
+                    and self.mqtt_recover is not None
+                    and refused_streak >= max(1, int(self.config.recover_min_failures))
+                    and (self.clock() - started_mono) >= max(0.0, float(self.config.recover_boot_grace_s))
+                ):
+                    max_att = max(1, int(self.config.recover_max_attempts))
+                    if self.recovery_attempts >= max_att:
+                        if self.recovery_status in ("idle", "recovered", "already_listening"):
+                            self.recovery_status = "exhausted"
+                            self.recovery_reason = f"reached max MQTT recovery attempts ({max_att})"
+                            self.recovery_hint = "请检查网关端 MQTT 服务或管理权限，排除故障后点击立即恢复。"
+                    else:
+                        cooldown = max(0.0, float(self.config.recover_cooldown_s))
+                        since_last = self.clock() - self._recovery_last_mono
+                        if self._recovery_last_mono == 0.0 or since_last >= cooldown:
+                            res = await self.trigger_mqtt_recovery(force=False)
+                            if getattr(res, "ok", False):
+                                _LOG.info(
+                                    "gateway_root %s:%d MQTT service recovered (%s); reconnecting immediately",
+                                    self.config.host,
+                                    self.config.port,
+                                    getattr(res, "status", "recovered"),
+                                )
+                                backoff.reset()
+                                fails = 0
+                                refused_streak = 0
+                                self._refused_streak = 0
+                                immediate_retry = True
+                                continue
+                            _LOG.warning(
+                                "gateway_root %s:%d MQTT auto-recovery failed (%s): %s",
+                                self.config.host,
+                                self.config.port,
+                                getattr(res, "status", "failed"),
+                                getattr(res, "reason", ""),
+                            )
                 backoff.failed()
                 continue
             self.reconnects += 1
+            self._clear_recovery_error()
             if boot:
                 _LOG.debug("gateway_root broker connected after %d failed attempts", fails)
                 if self.devices:
                     self._emit_devices()
+                self._restore_devices_online()
                 return
-            gw_did = self._gateway_did()
-            for did in restore:
-                dev = self.devices.get(did)
-                if dev is None or dev.online is True:
-                    continue
-                if not (
-                    not gw_did
-                    or did == gw_did
-                    or did.startswith("lumi.")
-                    or (
-                        dev.parent_did == gw_did
-                        if self._is_mesh_dev(dev)
-                        else dev.parent_did in (None, "", "0", gw_did)
-                    )
-                ):
-                    continue
-                dev.online = True
-                self._emit_avail(did, True)
+            self._restore_devices_online(restore)
             if fails >= 3:
                 _LOG.info("gateway_root broker reconnected after %d failed attempts", fails)
             else:
@@ -1215,6 +1415,8 @@ class GatewayRootTransport(Transport):
         self.bridge.on_state = self._on_bridge_state
         self.bridge.on_pre_connected = self._warm_ping_before_ready
         self.bridge.on_error = self._on_bridge_error
+        if self.bridge.mqtt_recover is None:
+            self.bridge.mqtt_recover = self._default_mqtt_recover
         self._peers: tuple[GatewayRootTransport, ...] = ()
         self._excluded: set[str] = set()
         self._miio_req_id = 1000
@@ -1395,6 +1597,57 @@ class GatewayRootTransport(Transport):
         self._rtt_spike_pending = False
         self.health.connected = False
         self.health.state = "idle"
+
+    def _recovery_device(self) -> DeviceInfo:
+        gw_did = self.config.gateway_did or self.bridge._gateway_did() or ""
+        gw_dev = self.bridge.devices.get(gw_did) if gw_did else None
+        if gw_dev is None and self.config.host:
+            ip_matches = [d for d in self.bridge.devices.values() if d.ip == self.config.host]
+            gw_dev = next(
+                (d for d in ip_matches if ".gateway." in (d.model or "").lower()),
+                ip_matches[0] if ip_matches else None,
+            )
+        token = (gw_dev.token if gw_dev is not None and gw_dev.token else None) or self.config.gateway_token
+        model = gw_dev.model if gw_dev is not None and gw_dev.model else ""
+        did = gw_dev.did if gw_dev is not None and gw_dev.did else (gw_did or f"gwroot:{self.config.host}")
+        return DeviceInfo(did=did, model=model, ip=self.config.host, token=token)
+
+    async def _default_mqtt_recover(
+        self,
+        *,
+        runner: Any = None,
+        host_runner: Any = None,
+    ) -> Any:
+        from .root import RootManager
+
+        dev = self._recovery_device()
+        return await RootManager().recover_mqtt_service(
+            dev,
+            port=self.config.port,
+            model_class=self.config.model_class or None,
+            runner=runner,
+            host_runner=host_runner,
+        )
+
+    def recovery_snapshot(self) -> dict[str, Any]:
+        return self.bridge.recovery_snapshot()
+
+    def set_auto_recover_mqtt(self, enabled: bool) -> None:
+        self.bridge.set_auto_recover_mqtt(enabled)
+
+    async def recover_mqtt(
+        self,
+        *,
+        force: bool = True,
+        runner: Any = None,
+        host_runner: Any = None,
+    ) -> Any:
+        fn = (
+            (lambda: self._default_mqtt_recover(runner=runner, host_runner=host_runner))
+            if (runner is not None or host_runner is not None)
+            else None
+        )
+        return await self.bridge.trigger_mqtt_recovery(force=force, recover_fn=fn)
 
     # -- gateway control ---------------------------------------------------
     async def control(self, action: str, *, did: str | None = None, seconds: int = 60,

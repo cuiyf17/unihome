@@ -643,6 +643,51 @@ export async function handleRootAction({ a, el, ds, panel, WS, eq, clone, csshAr
     case "gw_ctl_close":
       s.gwCtl = null;
       return true;
+    case "gw_auto_recover": {
+      const next = ds.next === "1";
+      const r = await bws("gw_rec", WS.GATEWAY_CONTROL, {
+        gateway: ds.host,
+        action: "set_auto_recover_mqtt",
+        enabled: next,
+      });
+      const isZh = isZhLang(panel?._effLang?.() || "");
+      const gws = s.status?.hubs?.gateways;
+      if (Array.isArray(gws)) {
+        const hit = gws.find((x) => x.host === ds.host);
+        if (hit) {
+          hit.auto_recover_mqtt = next;
+          if (r?.recovery) hit.mqtt_recovery = r.recovery;
+        }
+      }
+      panel._toast(
+        isZh
+          ? (next ? "已开启网关 MQTT 自动恢复" : "已关闭网关 MQTT 自动恢复")
+          : (next ? "Gateway MQTT auto-recovery enabled" : "Gateway MQTT auto-recovery disabled"),
+      );
+      await panel._lp("hubs");
+      return false;
+    }
+    case "gw_recover_mqtt": {
+      const r = await bws("gw_rec", WS.GATEWAY_CONTROL, {
+        gateway: ds.host,
+        action: "recover_mqtt",
+        dry_run: false,
+      });
+      const isZh = isZhLang(panel?._effLang?.() || "");
+      const rec = r?.recovery || {};
+      const gws = s.status?.hubs?.gateways;
+      if (Array.isArray(gws)) {
+        const hit = gws.find((x) => x.host === ds.host);
+        if (hit && r?.recovery) hit.mqtt_recovery = r.recovery;
+      }
+      panel._toast(
+        r?.ok
+          ? (isZh ? (r?.connected ? "MQTT 已恢复并重连" : "MQTT 已恢复，正在重连…") : (r?.connected ? "MQTT recovered and reconnected" : "MQTT recovered; reconnecting…"))
+          : (rec.hint || rec.reason || panel.t.error),
+      );
+      await panel._lp("hubs");
+      return false;
+    }
     case "cssh_pwd_vis":
       s.csshShowPwd = !s.csshShowPwd;
       return true;
