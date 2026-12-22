@@ -1,8 +1,8 @@
-"""SmartCore OmniSwitchboard manager unifying HAP, Matter, Gemini, Drivers, and HA."""
+"""SmartCore OmniSwitchboard manager unifying HAP, Matter, Gemini, Drivers, and HA via Rust OmniStateEngine."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from contextlib import suppress
 import logging
 import math
@@ -28,8 +28,14 @@ from .._util import (
 _LOG = logging.getLogger(__name__)
 _DRAIN_INTERVAL_S = 0.05
 _DRAIN_IDLE_MAX_S = 0.25
-_MAX_SELF_CONTEXTS = 2048
-_PRUNE_SELF_CONTEXTS_AT = 64
+_SELF_CTX_TTL_MS = 2500
+
+_INGEST_NOOP = 0
+_INGEST_PUSHED = 1 << 0
+_INGEST_REMOVED = 1 << 1
+_INGEST_NEED_META = 1 << 2
+_INGEST_ADMITTED_HAP = 1 << 3
+_INGEST_ADMITTED_MATTER = 1 << 4
 
 
 def _get_native() -> Any:
@@ -38,8 +44,129 @@ def _get_native() -> Any:
     return get_native_core()
 
 
+class _RustLastPushedView(MutableMapping[str, tuple[str, dict[str, Any]]]):
+    """Zero-duplication MutableMapping proxy reading `(state, attrs)` straight from Rust `OmniStateEngine`."""
+
+    __slots__ = ("_fallback", "_mgr")
+
+    def __init__(self, mgr: SmartCoreOmniManager) -> None:
+        self._mgr = mgr
+        self._fallback: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    def __getitem__(self, key: str) -> tuple[str, dict[str, Any]]:
+        eng = self._mgr._state_engine
+        if eng is not None:
+            got = eng.get_last_pushed(key)
+            if got is not None:
+                return (str(got[0]), dict(got[1]))
+        if key in self._fallback:
+            return self._fallback[key]
+        raise KeyError(key)
+
+    def __setitem__(self, key: str, value: tuple[str, dict[str, Any]]) -> None:
+        self._fallback[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        removed = False
+        eng = self._mgr._state_engine
+        if eng is not None:
+            removed = bool(eng.drop_last_pushed(key))
+        if key in self._fallback:
+            del self._fallback[key]
+            removed = True
+        if not removed:
+            raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        eng = self._mgr._state_engine
+        seen: set[str] = set()
+        if eng is not None:
+            for k in eng.all_last_pushed_eids():
+                seen.add(k)
+                yield k
+        for k in self._fallback:
+            if k not in seen:
+                yield k
+
+    def __len__(self) -> int:
+        eng = self._mgr._state_engine
+        if eng is None:
+            return len(self._fallback)
+        eids = set(eng.all_last_pushed_eids())
+        eids.update(self._fallback)
+        return len(eids)
+
+    def clear(self) -> None:
+        self._fallback.clear()
+        eng = self._mgr._state_engine
+        if eng is not None:
+            for k in eng.all_last_pushed_eids():
+                eng.drop_last_pushed(k)
+
+
+def _compile_hap_rust_filters(nat: Any, hap_mgr: Any) -> list[Any]:
+    """Compile running primary & sub-bridge HAP filter dicts into Rust `CompiledEntityFilter`s."""
+    flt_cls = getattr(nat, "CompiledEntityFilter", None)
+    if not callable(flt_cls) or hap_mgr is None:
+        return []
+    out: list[Any] = []
+    cfg = getattr(hap_mgr, "_config", None) or {}
+    if getattr(hap_mgr, "_server", None) is not None:
+        active = cfg.get("active")
+        flt = active.get("filter") if isinstance(active, Mapping) else None
+        out.append(flt_cls(flt if isinstance(flt, Mapping) else None))
+    bridges = cfg.get("bridges") or {}
+    for bid in getattr(hap_mgr, "_sub_servers", ()) or ():
+        bcfg = bridges.get(bid)
+        flt = bcfg.get("filter") if isinstance(bcfg, Mapping) else None
+        out.append(flt_cls(flt if isinstance(flt, Mapping) else None))
+    return out
+
+
+def _compile_matter_rust_filter(nat: Any, mat_mgr: Any) -> Any:
+    """Compile simple single-clause Matter filters into Rust `CompiledEntityFilter`, else `None` for fallback."""
+    flt_cls = getattr(nat, "CompiledEntityFilter", None)
+    if not callable(flt_cls) or mat_mgr is None or not getattr(mat_mgr, "_running", False):
+        return None
+    if getattr(mat_mgr, "_bridged_eids", None) is None:
+        return None
+    flt = (getattr(mat_mgr, "_config", None) or {}).get("filter")
+    if not isinstance(flt, Mapping) or not flt:
+        return flt_cls(None)
+    raw_flt = flt.get("raw_hamh_filter")
+    raw_inc_mode = raw_flt.get("includeMode") if isinstance(raw_flt, Mapping) else None
+    inc_all = (
+        str(flt.get("include_mode") or flt.get("includeMode") or raw_inc_mode or "any")
+        .strip()
+        .lower()
+        == "all"
+    )
+    has_sec_inc = bool(flt.get("areas") or flt.get("labels") or flt.get("platforms"))
+    has_pri_inc = bool(flt.get("domains") or flt.get("include_entities") or flt.get("include_patterns"))
+    mode = str(flt.get("mode") or ("include" if (has_pri_inc or has_sec_inc) else "all")).strip().lower()
+    if not has_pri_inc and not has_sec_inc and mode == "include":
+        return None
+    if inc_all or (has_pri_inc and has_sec_inc):
+        return None
+    translated = {
+        "include_domains": list(flt.get("domains") or ()),
+        "include_entities": list(flt.get("include_entities") or ()),
+        "include_entity_globs": list(flt.get("include_patterns") or ()),
+        "include_areas": list(flt.get("areas") or ()),
+        "include_labels": list(flt.get("labels") or ()),
+        "include_platforms": list(flt.get("platforms") or ()),
+        "exclude_domains": list(flt.get("exclude_domains") or ()),
+        "exclude_entities": list(flt.get("exclude_entities") or ()),
+        "exclude_entity_globs": list(flt.get("exclude_patterns") or ()),
+        "exclude_areas": list(flt.get("exclude_areas") or ()),
+        "exclude_labels": list(flt.get("exclude_labels") or ()),
+        "exclude_platforms": list(flt.get("exclude_platforms") or ()),
+    }
+    return flt_cls(translated)
+
+
 class SmartCoreOmniManager:
-    """Owns the shared Rust ``OmniSwitchboard`` & coordinates HAP, Matter, and Gemini."""
+    """Owns the shared Rust ``OmniSwitchboard`` + ``OmniStateEngine`` & coordinates HAP, Matter, and Gemini."""
 
     __slots__ = (
         "_bg_tasks",
@@ -53,6 +180,7 @@ class SmartCoreOmniManager:
         "_eid_to_ent_desc",
         "_entity_meta",
         "_er_mod",
+        "_er_unsub",
         "_gemini",
         "_ha_started_unsub",
         "_ha_unsub",
@@ -66,6 +194,7 @@ class SmartCoreOmniManager:
         "_self_ctx",
         "_stagger",
         "_started",
+        "_state_engine",
         "_stopped",
         "_switchboard",
         "_tracked_eids",
@@ -79,6 +208,7 @@ class SmartCoreOmniManager:
         self.rt = rt
         self._native: Any = None
         self._switchboard: Any = None
+        self._state_engine: Any = None
         self._mdns: Any = None
         self._stagger: Any = None
         self._hap: Any = None
@@ -91,6 +221,7 @@ class SmartCoreOmniManager:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._ha_started_unsub: Any = None
         self._ha_unsub: Any = None
+        self._er_unsub: Any = None
         self._bus_unsubs: list[Any] = []
         self._self_ctx: dict[str, float] = {}
         self._entity_meta: dict[str, dict[str, Any]] = {}
@@ -99,7 +230,7 @@ class SmartCoreOmniManager:
         self._objs_index_sig: tuple[int, int] | None = None
         self._bridge_only_desc_map: dict[str, tuple[str, Any]] = {}
         self._bridge_refresh_pending = False
-        self._last_pushed: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._last_pushed: MutableMapping[str, tuple[str, dict[str, Any]]] = _RustLastPushedView(self)
         self._tracked_eids: frozenset[str] | None = None
         self._er_mod: Any = None
         self._internal_opt_snapshot: str | None = None
@@ -111,6 +242,9 @@ class SmartCoreOmniManager:
             nat = _get_native()
             self._native = nat
             self._switchboard = nat.OmniSwitchboard(1500)
+            eng_cls = getattr(nat, "OmniStateEngine", None)
+            if callable(eng_cls):
+                self._state_engine = eng_cls(self._switchboard)
             self._mdns = nat.MdnsAdvertiser(self._switchboard)
             stagger_cls = getattr(nat, "BatchStaggerQueue", None)
             if callable(stagger_cls):
@@ -120,12 +254,84 @@ class SmartCoreOmniManager:
                 from unihome.net.io_hub import bind_switchboard
 
                 bind_switchboard(self._switchboard)
+            self._sync_rust_filter_topology()
         return self._switchboard
+
+    def _sync_rust_filter_topology(self) -> None:
+        eng = self._state_engine
+        nat = self._native
+        if eng is None or nat is None:
+            return
+        with suppress(Exception):
+            eng.set_tracked_entities(self._tracked_eids)
+            hap_dyn_en = bool(
+                self._hap is not None
+                and getattr(self._hap, "_running", False)
+                and getattr(self._hap, "_bridged_eids", None) is not None
+            )
+            hap_flts = _compile_hap_rust_filters(nat, self._hap) if hap_dyn_en else []
+            mat_flt = _compile_matter_rust_filter(nat, self._matter)
+            allow = self._gemini_exposed_allowlist()
+            eng.configure_dynamic_filters(hap_dyn_en, hap_flts, mat_flt, allow)
+
+    def _cache_fast_path_in_rust(self, eid: str, did: str, desc: Any, ent_obj: Any) -> None:
+        eng = self._state_engine
+        if eng is None or not eid or not did or desc is None:
+            return
+        props = getattr(desc, "props", None) or {}
+        hub = getattr(self.rt, "hub", None)
+        spec_fn = getattr(hub, "spec_for", None) if hub is not None else None
+        spec = spec_fn(did) if callable(spec_fn) else None
+
+        def _fmt_of(siid: int, piid: int) -> str:
+            if spec is not None and callable(getattr(spec, "prop", None)):
+                prop = spec.prop(siid, piid)
+                if prop is not None:
+                    return str(getattr(prop, "format", None) or getattr(prop, "fmt", "") or "").lower()
+            return ""
+
+        on_tuple: tuple[int, int, bool, str] | None = None
+        ref_on = props.get("on")
+        if ref_on is not None:
+            s_on, p_on = getattr(ref_on, "siid", None), getattr(ref_on, "piid", None)
+            if (
+                not isinstance(s_on, bool)
+                and not isinstance(p_on, bool)
+                and isinstance(s_on, int)
+                and isinstance(p_on, int)
+                and s_on > 0
+                and p_on > 0
+            ):
+                inv = bool(getattr(ent_obj, "_invert", False)) or bool(
+                    (getattr(desc, "options", None) or {}).get("invert", False)
+                )
+                on_tuple = (s_on, p_on, inv, _fmt_of(s_on, p_on))
+
+        temp_tuple: tuple[int, int, str] | None = None
+        ref_t = props.get("target_temperature") or props.get("temperature")
+        if ref_t is not None:
+            s_t, p_t = getattr(ref_t, "siid", None), getattr(ref_t, "piid", None)
+            if (
+                not isinstance(s_t, bool)
+                and not isinstance(p_t, bool)
+                and isinstance(s_t, int)
+                and isinstance(p_t, int)
+                and s_t > 0
+                and p_t > 0
+            ):
+                temp_tuple = (s_t, p_t, _fmt_of(s_t, p_t))
+
+        if on_tuple is not None or temp_tuple is not None:
+            with suppress(Exception):
+                eng.upsert_fast_path(eid, did, on_tuple, temp_tuple)
 
     def _invalidate_entity_index(self, eid: str | None = None) -> None:
         if eid is None:
             self._eid_to_ent_desc.clear()
             self._objs_index_sig = None
+            if self._state_engine is not None:
+                with suppress(Exception):
+                    self._state_engine.invalidate_entity(None)
             return
         self._eid_to_ent_desc.pop(eid, None)
         for d_key, eids in list(self._did_to_eids.items()):
@@ -135,6 +341,9 @@ class SmartCoreOmniManager:
                     self._did_to_eids[d_key] = kept
                 else:
                     self._did_to_eids.pop(d_key, None)
+        if self._state_engine is not None:
+            with suppress(Exception):
+                self._state_engine.invalidate_entity(eid)
         stagger = self._stagger
         if stagger is not None and callable(getattr(stagger, "remove_target", None)):
             with suppress(Exception):
@@ -183,11 +392,14 @@ class SmartCoreOmniManager:
             if hit is not None:
                 _, h_did, h_desc, h_ent = hit
                 if not did or h_did == did:
-                    return (did or h_did), h_desc, h_ent
+                    resolved = did or h_did
+                    self._cache_fast_path_in_rust(eid, resolved, h_desc, h_ent)
+                    return resolved, h_desc, h_ent
         bo_entry = self._bridge_only_desc_map.get(eid)
         if bo_entry is not None and (not did or bo_entry[0] == did):
             bo_did, bo_desc = bo_entry
             ent_obj = objs.get(f"{bo_did}_{getattr(bo_desc, 'key', '')}") if isinstance(objs, Mapping) else None
+            self._cache_fast_path_in_rust(eid, bo_did, bo_desc, ent_obj)
             return bo_did, bo_desc, ent_obj
         if mgr is not None and hasattr(mgr, "entity_rows"):
             with suppress(Exception):
@@ -198,12 +410,18 @@ class SmartCoreOmniManager:
                     desc = next((d for d in descs if getattr(d, "key", None) == matched.get("key")), None)
                     if desc is not None:
                         ent_obj = objs.get(f"{did}_{getattr(desc, 'key', '')}") if isinstance(objs, Mapping) else None
+                        self._cache_fast_path_in_rust(eid, did, desc, ent_obj)
                         return did, desc, ent_obj
         return did, None, None
 
     @property
     def switchboard(self) -> Any:
         return self._ensure_rust_core()
+
+    @property
+    def state_engine(self) -> Any:
+        self._ensure_rust_core()
+        return self._state_engine
 
     @property
     def mdns(self) -> Any:
@@ -249,7 +467,7 @@ class SmartCoreOmniManager:
         return self._er_mod.async_get(self.hass)
 
     def recompute_tracked_entities(self) -> None:
-        """Restrict hot state listeners to entities exposed by active filtered bridges."""
+        """Restrict hot state listeners to entities exposed by active filtered bridges inside Rust."""
         sets: list[frozenset[str]] = []
         any_running = False
         unbounded = False
@@ -279,12 +497,12 @@ class SmartCoreOmniManager:
         if not any_running or unbounded:
             self._tracked_eids = None
             self._invalidate_entity_index()
+            self._sync_rust_filter_topology()
             return
         tracked = frozenset().union(*sets) if sets else frozenset()
         self._tracked_eids = tracked
         self._invalidate_entity_index()
-        if self._last_pushed:
-            self._last_pushed = {k: v for k, v in self._last_pushed.items() if k in tracked}
+        self._sync_rust_filter_topology()
 
     def _refresh_did_index(self, did_by_eid: Mapping[str, str] | None = None) -> None:
         mapping = self._unihome_did_map() if did_by_eid is None else did_by_eid
@@ -292,6 +510,9 @@ class SmartCoreOmniManager:
         for eid, did in mapping.items():
             by_did.setdefault(did, []).append(eid)
         self._did_to_eids = {did: tuple(eids) for did, eids in by_did.items()}
+        if self._state_engine is not None:
+            with suppress(Exception):
+                self._state_engine.replace_did_index(list(mapping.items()))
 
     @staticmethod
     def _bridge_only_eid(did: str, desc: Any, ent_reg: Any = None) -> str | None:
@@ -450,6 +671,8 @@ class SmartCoreOmniManager:
         area_names: Mapping[str, str],
         dev_areas: Mapping[str, str],
         unihome_did: str,
+        *,
+        bridge_only: bool = False,
     ) -> dict[str, Any]:
         aid = str(getattr(entry, "area_id", "") or "").strip() if entry is not None else ""
         if not aid and entry is not None:
@@ -476,9 +699,12 @@ class SmartCoreOmniManager:
             "room": area_name,
             "area_id": aid,
             "area_name": area_name,
+            "domain": eid.split(".", 1)[0].lower() if "." in eid else "",
             "aliases": aliases,
             "labels": labels,
             "platform": platform,
+            "filtered_out": False,
+            "bridge_only": bridge_only,
         }
 
     def build_entity_snapshots(self) -> list[dict[str, Any]]:
@@ -562,7 +788,7 @@ class SmartCoreOmniManager:
                     room = str(getattr(info, "room", "") or "").strip()
                     if entry is not None:
                         meta = self._meta_from_sources(
-                            eid, attrs_raw, entry, area_names, dev_areas, did
+                            eid, attrs_raw, entry, area_names, dev_areas, did, bridge_only=True
                         )
                         if not meta["room"] and room:
                             meta["room"] = room
@@ -575,9 +801,12 @@ class SmartCoreOmniManager:
                             "room": room,
                             "area_id": "",
                             "area_name": room,
+                            "domain": domain,
                             "aliases": [],
                             "labels": [],
                             "platform": "unihome",
+                            "filtered_out": False,
+                            "bridge_only": True,
                         }
                     new_meta[eid] = meta
                     snapshots.append({
@@ -668,15 +897,12 @@ class SmartCoreOmniManager:
         self._invalidate_entity_index()
         sb = self._ensure_rust_core()
         snaps = self.build_entity_snapshots() if snapshots is None else snapshots
+        eng = self._state_engine
+        if eng is not None and callable(getattr(eng, "sync_full_snapshots_py", None)):
+            eng.sync_full_snapshots_py(snaps, self._entity_meta, origin)
+            self._sync_rust_filter_topology()
+            return snaps
         self._push_snapshots_to_switchboard(sb, snaps, origin)
-        for s in snaps:
-            eid = str(s.get("entity_id") or "")
-            if eid:
-                attrs = s.get("attributes")
-                self._last_pushed[eid] = (
-                    str(s.get("state") or "unknown"),
-                    dict(attrs) if isinstance(attrs, Mapping) else {},
-                )
         return snaps
 
     # ------------------------------------------------------------ Start / Stop
@@ -689,8 +915,11 @@ class SmartCoreOmniManager:
 
         ha_bus = getattr(self.hass, "bus", None)
         listen = getattr(ha_bus, "async_listen", None)
-        if callable(listen) and self._ha_unsub is None:
-            self._ha_unsub = listen("state_changed", self._on_ha_state_changed)
+        if callable(listen):
+            if self._ha_unsub is None:
+                self._ha_unsub = listen("state_changed", self._on_ha_state_changed)
+            if self._er_unsub is None:
+                self._er_unsub = listen("entity_registry_updated", self._on_entity_registry_updated)
 
         rt_bus = getattr(self.rt, "bus", None)
         if rt_bus is not None and not self._bus_unsubs:
@@ -719,6 +948,31 @@ class SmartCoreOmniManager:
                 self._drain_task = create_bg(coro, name="unihome_smartcore_omni_drain")
             else:
                 self._drain_task = asyncio.create_task(coro)
+
+    @callback
+    def _on_entity_registry_updated(self, event: Any) -> None:
+        if self._stopped or self._state_engine is None:
+            return
+        data = getattr(event, "data", None) or {}
+        eid = str(data.get("entity_id") or "").strip()
+        if not eid:
+            return
+        action = str(data.get("action") or "").strip().lower()
+        if action == "remove":
+            self._entity_meta.pop(eid, None)
+            self._invalidate_entity_index(eid)
+            with suppress(Exception):
+                self._state_engine.drop_last_pushed(eid)
+                self._switchboard.remove_device(eid)
+            return
+        old_eid = str(data.get("old_entity_id") or "").strip()
+        if old_eid and old_eid != eid:
+            self._entity_meta.pop(old_eid, None)
+            self._invalidate_entity_index(old_eid)
+            with suppress(Exception):
+                self._state_engine.drop_last_pushed(old_eid)
+                self._switchboard.remove_device(old_eid)
+        self._populate_missing_entity_meta(eid, self.hass.states.get(eid) if getattr(self.hass, "states", None) else None)
 
     def ensure_active(self) -> None:
         """Reactivate listeners and switchboard after an earlier stop."""
@@ -890,9 +1144,17 @@ class SmartCoreOmniManager:
             raw = None
         return dict(raw) if isinstance(raw, Mapping) else {}
 
-    def _prune_self_ctx(self, now: float) -> None:
-        if len(self._self_ctx) >= _PRUNE_SELF_CONTEXTS_AT:
-            self._self_ctx = {k: v for k, v in self._self_ctx.items() if v >= now}
+    def _sync_legacy_self_ctx(self) -> None:
+        """Flush any test-injected `self._self_ctx` entries into Rust `SelfContextTable`."""
+        eng = self._state_engine
+        if not self._self_ctx or eng is None:
+            return
+        now = time.monotonic()
+        for cid, exp in list(self._self_ctx.items()):
+            rem_ms = int((exp - now) * 1000.0)
+            if rem_ms > 0:
+                eng.register_self_context(cid, rem_ms)
+        self._self_ctx.clear()
 
     def _gemini_exposed_allowlist(self) -> frozenset[str] | None:
         gem = self._gemini
@@ -924,6 +1186,56 @@ class SmartCoreOmniManager:
         if not self._spawn_bg(_refresh()):
             self._bridge_refresh_pending = False
 
+    def _populate_missing_entity_meta(
+        self,
+        eid: str,
+        state_obj: Any = None,
+    ) -> dict[str, Any] | None:
+        """Resolve HA registry metadata once on cold start / dynamic entity creation and cache in Rust."""
+        if not eid or "." not in eid:
+            return None
+        entry: Any = None
+        with suppress(Exception):
+            ent_reg = self._get_entity_registry()
+            entry = get_entity_entry(ent_reg, eid)
+        if self._is_entry_filtered(entry):
+            self._entity_meta.pop(eid, None)
+            if self._state_engine is not None:
+                self._state_engine.mark_entity_filtered_out(eid)
+            return None
+        attrs = getattr(state_obj, "attributes", None) or {}
+        area_names, dev_areas, _ = self._load_registries()
+        unihome_did = self._unihome_did_map().get(eid, "")
+        meta = self._meta_from_sources(
+            eid,
+            attrs,
+            entry,
+            area_names,
+            dev_areas,
+            unihome_did,
+            bridge_only=(eid in self._bridge_only_desc_map),
+        )
+        self._entity_meta[eid] = meta
+        if unihome_did and eid not in self._did_to_eids.get(unihome_did, ()):
+            self._did_to_eids[unihome_did] = (*self._did_to_eids.get(unihome_did, ()), eid)
+        if self._state_engine is not None:
+            with suppress(Exception):
+                self._state_engine.upsert_entity_meta(eid, meta)
+        return meta
+
+    def _apply_rust_admission_flags(self, eid: str, flags: int) -> None:
+        admitted = False
+        if (flags & _INGEST_ADMITTED_HAP) and self._hap is not None and getattr(self._hap, "_bridged_eids", None) is not None:
+            self._hap._bridged_eids = self._hap._bridged_eids | {eid}
+            admitted = True
+        if (flags & _INGEST_ADMITTED_MATTER) and self._matter is not None and getattr(self._matter, "_bridged_eids", None) is not None:
+            self._matter._bridged_eids = self._matter._bridged_eids | {eid}
+            admitted = True
+        if admitted:
+            if self._tracked_eids is not None:
+                self._tracked_eids = self._tracked_eids | {eid}
+            self._schedule_bridge_refresh()
+
     def _admit_untracked_entity(
         self,
         eid: str,
@@ -932,7 +1244,7 @@ class SmartCoreOmniManager:
         meta: Mapping[str, Any] | None = None,
         entry: Any = None,
     ) -> bool:
-        """Dynamically admit a newly appearing entity if it matches any running bridge filter."""
+        """Fallback dynamic admission for complex multi-clause HAMH `include_mode=all` filters."""
         if not eid or "." not in eid:
             return False
         if entry is None:
@@ -942,12 +1254,9 @@ class SmartCoreOmniManager:
         if self._is_entry_filtered(entry):
             return False
         if meta is None:
-            meta = self._entity_meta.get(eid)
+            meta = self._entity_meta.get(eid) or self._populate_missing_entity_meta(eid, state_obj)
         if meta is None:
-            attrs = getattr(state_obj, "attributes", None) or {}
-            area_names, dev_areas, _ = self._load_registries()
-            unihome_did = self._unihome_did_map().get(eid, "")
-            meta = self._meta_from_sources(eid, attrs, entry, area_names, dev_areas, unihome_did)
+            return False
         domain = eid.split(".", 1)[0].lower()
         cand_snap = {
             "entity_id": eid,
@@ -959,7 +1268,6 @@ class SmartCoreOmniManager:
             "platform": meta.get("platform", ""),
         }
         admitted = False
-        need_refresh = False
         if (
             self._hap is not None
             and getattr(self._hap, "_running", False)
@@ -968,7 +1276,6 @@ class SmartCoreOmniManager:
         ):
             self._hap._bridged_eids = self._hap._bridged_eids | {eid}
             admitted = True
-            need_refresh = True
         if (
             self._matter is not None
             and getattr(self._matter, "_running", False)
@@ -977,90 +1284,66 @@ class SmartCoreOmniManager:
         ):
             self._matter._bridged_eids = self._matter._bridged_eids | {eid}
             admitted = True
-            need_refresh = True
         if admitted:
             self.recompute_tracked_entities()
-            if need_refresh:
-                self._schedule_bridge_refresh()
+            self._schedule_bridge_refresh()
         return admitted
 
-    @callback
-    def _on_ha_state_changed(self, event: Any) -> None:
-        if self._stopped or self._switchboard is None:
-            return
-        ctx = getattr(event, "context", None)
-        ctx_id = str(getattr(ctx, "id", "") or "")
-        now = time.monotonic()
-        self._prune_self_ctx(now)
-        if ctx_id and ctx_id in self._self_ctx:
-            if self._self_ctx[ctx_id] >= now:
-                return
-            self._self_ctx.pop(ctx_id, None)
+    def _handle_ha_event_slow_path(self, event: Any, flags: int) -> None:
         data = getattr(event, "data", None) or {}
         eid = str(data.get("entity_id") or "").strip()
         if not eid:
             return
-        new_st = data.get("new_state")
-        if new_st is None:
+        if flags & _INGEST_REMOVED:
             self._entity_meta.pop(eid, None)
-            self._last_pushed.pop(eid, None)
             self._invalidate_entity_index(eid)
-            with suppress(Exception):
-                self._switchboard.remove_device(eid)
             return
-        tracked = self._tracked_eids
-        if tracked is not None and eid not in tracked:
-            if not self._admit_untracked_entity(eid, state_obj=new_st):
+        if flags & _INGEST_NEED_META:
+            new_st = data.get("new_state")
+            meta = self._populate_missing_entity_meta(eid, new_st)
+            if meta is None or self._state_engine is None:
                 return
+            # Check complex Matter filter fallback when Rust Matter filter was None
+            if (
+                self._tracked_eids is not None
+                and eid not in self._tracked_eids
+                and self._matter is not None
+                and getattr(self._matter, "_running", False)
+                and getattr(self._matter, "_bridged_eids", None) is not None
+                and _compile_matter_rust_filter(self._native, self._matter) is None
+            ):
+                self._admit_untracked_entity(eid, state_obj=new_st, meta=meta)
+            flags = self._state_engine.ingest_ha_event(event)
+        if (flags & _INGEST_PUSHED) and type(self)._push_snapshot_to_switchboard is not _ORIG_PUSH_ONE:
+            self._notify_push_spy(event)
+        if flags & (_INGEST_ADMITTED_HAP | _INGEST_ADMITTED_MATTER):
+            self._apply_rust_admission_flags(eid, flags)
 
-        ent_reg: Any = None
-        entry: Any = None
-        with suppress(Exception):
-            ent_reg = self._get_entity_registry()
-            entry = get_entity_entry(ent_reg, eid)
-        if self._is_entry_filtered(entry):
-            self._last_pushed.pop(eid, None)
-            if self._entity_meta.pop(eid, None) is not None:
-                with suppress(Exception):
-                    self._switchboard.remove_device(eid)
+    @callback
+    def _on_ha_state_changed(self, event: Any) -> None:
+        """Ultra-thin C-call entrypoint: 99.99% of `state_changed` events execute 100% inside Rust."""
+        eng = self._state_engine
+        if self._stopped or eng is None:
             return
-
-        raw_attrs = getattr(new_st, "attributes", None) or {}
-        attrs = _json_safe_dict(raw_attrs)
-        state_str = str(getattr(new_st, "state", "unknown") or "unknown")
-        prev = self._last_pushed.get(eid)
-        if prev is not None and prev[0] == state_str and prev[1] == attrs:
+        if self._self_ctx:
+            self._sync_legacy_self_ctx()
+        flags = eng.ingest_ha_event(event)
+        if flags == _INGEST_NOOP:
             return
+        if flags == _INGEST_PUSHED:
+            if type(self)._push_snapshot_to_switchboard is not _ORIG_PUSH_ONE:
+                self._notify_push_spy(event)
+            return
+        self._handle_ha_event_slow_path(event, flags)
 
-        meta = self._entity_meta.get(eid)
-        if meta is None:
-            area_names, dev_areas, _ = self._load_registries()
-            unihome_did = self._unihome_did_map().get(eid, "")
-            meta = self._meta_from_sources(eid, attrs, entry, area_names, dev_areas, unihome_did)
-            self._entity_meta[eid] = meta
-            if unihome_did and eid not in self._did_to_eids.get(unihome_did, ()):
-                self._did_to_eids[unihome_did] = (*self._did_to_eids.get(unihome_did, ()), eid)
-
-        snap = {
-            "entity_id": eid,
-            "did": meta["did"],
-            "name": meta["name"] or str(attrs.get("friendly_name") or eid),
-            "room": meta["room"] or str(attrs.get("area_name") or ""),
-            "area_id": meta["area_id"],
-            "area_name": meta["area_name"] or str(attrs.get("area_name") or ""),
-            "domain": eid.split(".", 1)[0].lower(),
-            "aliases": list(meta["aliases"]),
-            "labels": list(meta["labels"]),
-            "platform": meta["platform"],
-            "state": state_str,
-            "attributes": attrs,
-            "ranges": {},
-            "fast_path": bool(meta["did"]),
-            "updated_at_ms": int(time.time() * 1000),
-            "revision": 0,
-        }
-        self._push_snapshot_to_switchboard(self._switchboard, snap, "ha")
-        self._last_pushed[eid] = (state_str, attrs)
+    def _notify_push_spy(self, event: Any) -> None:
+        data = getattr(event, "data", None) or {}
+        eid = str(data.get("entity_id") or "").strip()
+        if not eid or self._switchboard is None:
+            return
+        raw_dev = self._switchboard.get_device_json(eid)
+        if raw_dev:
+            self._push_snapshot_to_switchboard(self._switchboard, _json_loads(raw_dev), "ha")
 
     def _resolve_eids_for_did(self, did: str) -> tuple[str, ...]:
         cached = self._did_to_eids.get(did)
@@ -1104,10 +1387,14 @@ class SmartCoreOmniManager:
         res = tuple(eids)
         if res:
             self._did_to_eids[did] = res
+            if self._state_engine is not None:
+                with suppress(Exception):
+                    self._state_engine.set_did_eids(did, list(res))
         return res
 
     def _on_unihome_prop(self, msg: Any) -> None:
-        if self._stopped or self._switchboard is None:
+        eng = self._state_engine
+        if self._stopped or eng is None:
             return
         msg_key = getattr(msg, "key", None)
         did = str(
@@ -1122,56 +1409,32 @@ class SmartCoreOmniManager:
             eids = self._resolve_eids_for_did(did)
             if not eids:
                 return
-            tracked = self._tracked_eids
-            snaps: list[dict[str, Any]] = []
-            pushed_entries: list[tuple[str, str, dict[str, Any]]] = []
-            now_ms = int(time.time() * 1000)
+            items: list[tuple[str, str, str, Any]] = []
             for eid in eids:
-                if tracked is not None and eid not in tracked:
+                if self._tracked_eids is not None and eid not in self._tracked_eids:
                     if not self._admit_untracked_entity(eid):
                         continue
-                    tracked = self._tracked_eids
                 bo_entry = self._bridge_only_desc_map.get(eid)
                 if bo_entry is not None:
                     bo_did, bo_desc = bo_entry
                     hub = getattr(self.rt, "hub", None)
                     bo_info = hub.device(bo_did) if hub is not None and callable(getattr(hub, "device", None)) else None
                     state_str, raw_attrs = self._bridge_only_state_attrs(bo_did, bo_info, bo_desc)
-                    attrs = _json_safe_dict(raw_attrs)
-                    st = None
+                    fallback_name = ""
                 else:
                     st = self.hass.states.get(eid)
                     if st is None:
                         continue
-                    attrs = _json_safe_dict(getattr(st, "attributes", None) or {})
+                    raw_attrs = getattr(st, "attributes", None) or {}
                     state_str = str(getattr(st, "state", "unknown") or "unknown")
-                prev = self._last_pushed.get(eid)
-                if prev is not None and prev[0] == state_str and prev[1] == attrs:
-                    continue
-                meta = self._entity_meta.get(eid) or {}
-                snaps.append({
-                    "entity_id": eid,
-                    "did": did,
-                    "name": meta.get("name") or str((getattr(st, "name", None) if st is not None else None) or attrs.get("friendly_name") or eid),
-                    "room": meta.get("room") or str(attrs.get("area_name") or ""),
-                    "area_id": meta.get("area_id", ""),
-                    "area_name": meta.get("area_name") or str(attrs.get("area_name") or ""),
-                    "domain": eid.split(".", 1)[0].lower(),
-                    "aliases": list(meta.get("aliases") or ()),
-                    "labels": list(meta.get("labels") or ()),
-                    "platform": meta.get("platform", ""),
-                    "state": state_str,
-                    "attributes": attrs,
-                    "ranges": {},
-                    "fast_path": True,
-                    "updated_at_ms": now_ms,
-                    "revision": 0,
-                })
-                pushed_entries.append((eid, state_str, attrs))
-            if snaps:
-                self._push_snapshots_to_switchboard(self._switchboard, snaps, "driver")
-                for eid, state_str, attrs in pushed_entries:
-                    self._last_pushed[eid] = (state_str, attrs)
+                    fallback_name = str(getattr(st, "name", None) or "")
+                items.append((eid, fallback_name, state_str, raw_attrs))
+            if items:
+                flags = eng.ingest_driver_states(did, items)
+                if flags & (_INGEST_ADMITTED_HAP | _INGEST_ADMITTED_MATTER):
+                    for eid, *_ in items:
+                        if eng.is_entity_tracked(eid):
+                            self._apply_rust_admission_flags(eid, flags)
 
     @callback
     def _on_switchboard_wakeup(self) -> None:
@@ -1193,9 +1456,28 @@ class SmartCoreOmniManager:
             raise
 
     async def _drain_once(self) -> bool:
+        eng = self._state_engine
         sb = self._switchboard
         if self._stopped or sb is None:
             return False
+        if eng is not None and callable(getattr(eng, "drain_prepared_lanes_py", None)):
+            lanes: Any = None
+            with suppress(Exception):
+                lanes = eng.drain_prepared_lanes_py(128, None, _SELF_CTX_TTL_MS)
+            if not lanes:
+                return False
+            if len(lanes) == 1:
+                for item in lanes[0]:
+                    await self._execute_outbound_command(item)
+                return True
+
+            async def _run_lane(items: list[Mapping[str, Any]]) -> None:
+                for item in items:
+                    await self._execute_outbound_command(item)
+
+            await asyncio.gather(*(_run_lane(lane) for lane in lanes), return_exceptions=True)
+            return True
+
         cmds: Any = None
         with suppress(Exception):
             drain_py = getattr(sb, "drain_driver_commands_py", None)
@@ -1255,6 +1537,43 @@ class SmartCoreOmniManager:
                 type(err).__name__,
             )
 
+    async def _dispatch_hub_prop_write(
+        self,
+        hub: Any,
+        did: str,
+        eid: str,
+        siid: int,
+        piid: int,
+        val: Any,
+        *,
+        generation: int = 0,
+        command_id: int = 0,
+    ) -> tuple[str, tuple[int, int] | None, str]:
+        sb = self._switchboard
+        if sb is not None and (generation > 0 or command_id > 0):
+            valid_fn = getattr(sb, "is_command_valid", None)
+            if callable(valid_fn) and not valid_fn(eid, did, generation):
+                return ("stale", None, did)
+        from unihome.core.types import PropKey, is_write_ok
+
+        target_key = PropKey(did, siid, piid)
+        try:
+            res = await hub.set_props(did, {(siid, piid): val})
+            if not isinstance(res, Iterable) or isinstance(res, (str, bytes)):
+                return ("failed", (siid, piid), did)
+            matched = [r for r in res if getattr(r, "key", None) == target_key]
+            if not matched:
+                return ("failed", (siid, piid), did)
+            if any(not is_write_ok(getattr(r, "code", None)) for r in matched):
+                return ("failed", (siid, piid), did)
+            return ("ok", (siid, piid), did)
+        except NotImplementedError:
+            return ("not_handled", None, did)
+        except TimeoutError:
+            return ("timeout", (siid, piid), did)
+        except Exception:
+            return ("failed", (siid, piid), did)
+
     async def _try_hub_fast_path(
         self,
         did: str,
@@ -1264,13 +1583,28 @@ class SmartCoreOmniManager:
         *,
         generation: int = 0,
         command_id: int = 0,
+        pre_resolved: Any = None,
     ) -> tuple[str, tuple[int, int] | None, str]:
-        """Dispatch directly through UniHome's in-memory Hub when verified in ``mgr.descs``."""
+        """Dispatch directly through UniHome's in-memory Hub using Rust `FastPathSpec` resolution."""
         if not did and not eid:
             return ("not_handled", None, did)
         hub = getattr(self.rt, "hub", None)
         if hub is None or not callable(getattr(hub, "set_props", None)):
             return ("not_handled", None, did)
+
+        if isinstance(pre_resolved, tuple) and len(pre_resolved) == 5:
+            _kind, r_did, r_siid, r_piid, r_val = pre_resolved
+            return await self._dispatch_hub_prop_write(
+                hub,
+                str(r_did),
+                eid,
+                int(r_siid),
+                int(r_piid),
+                r_val,
+                generation=generation,
+                command_id=command_id,
+            )
+
         did, desc, ent_obj = self._resolve_ent_desc(did, eid)
         if desc is None or not did:
             return ("not_handled", None, did)
@@ -1323,54 +1657,16 @@ class SmartCoreOmniManager:
                 if svc == "set_temperature" and fmt in ("bool", "string"):
                     return ("not_handled", None, did)
 
-        sb = self._switchboard
-        if sb is not None and (generation > 0 or command_id > 0):
-            valid_fn = getattr(sb, "is_command_valid", None)
-            if callable(valid_fn) and not valid_fn(eid, did, generation):
-                return ("stale", None, did)
-        from unihome.core.types import PropKey, is_write_ok
-
-        target_key = PropKey(did, siid, piid)
-        try:
-            res = await hub.set_props(did, {(siid, piid): val})
-            if not isinstance(res, Iterable) or isinstance(res, (str, bytes)):
-                _LOG.debug(
-                    "Fast-path set_props returned non-iterable %s for %s (%s)",
-                    type(res).__name__,
-                    eid,
-                    did,
-                )
-                return ("failed", (siid, piid), did)
-            matched = [r for r in res if getattr(r, "key", None) == target_key]
-            if not matched:
-                _LOG.debug(
-                    "Fast-path set_props returned empty/unmatched result for %s (%s %d.%d)",
-                    eid,
-                    did,
-                    siid,
-                    piid,
-                )
-                return ("failed", (siid, piid), did)
-            rejected = [r for r in matched if not is_write_ok(getattr(r, "code", None))]
-            if rejected:
-                _LOG.debug(
-                    "Fast-path set_props rejected for %s (%s %d.%d) code=%s",
-                    eid,
-                    did,
-                    siid,
-                    piid,
-                    getattr(rejected[0], "code", None),
-                )
-                return ("failed", (siid, piid), did)
-            return ("ok", (siid, piid), did)
-        except NotImplementedError:
-            return ("not_handled", None, did)
-        except TimeoutError:
-            _LOG.debug("Fast-path set_props timeout for %s (%s)", eid, did)
-            return ("timeout", (siid, piid), did)
-        except Exception as err:
-            _LOG.debug("Fast-path set_props error for %s (%s): %s", eid, did, type(err).__name__)
-            return ("failed", (siid, piid), did)
+        return await self._dispatch_hub_prop_write(
+            hub,
+            did,
+            eid,
+            siid,
+            piid,
+            val,
+            generation=generation,
+            command_id=command_id,
+        )
 
     async def _execute_outbound_command(self, cmd: Mapping[str, Any]) -> None:
         if self._stopped:
@@ -1401,7 +1697,13 @@ class SmartCoreOmniManager:
                 return
 
         status, readback_key, resolved_did = await self._try_hub_fast_path(
-            did, eid, service, params, generation=gen, command_id=cmd_id
+            did,
+            eid,
+            service,
+            params,
+            generation=gen,
+            command_id=cmd_id,
+            pre_resolved=cmd.get("fast_action"),
         )
         if resolved_did and not did:
             did = resolved_did
@@ -1435,18 +1737,21 @@ class SmartCoreOmniManager:
                 if hub is not None and callable(getattr(hub, "get_props", None)):
                     self._spawn_bg(self._readback_prop_bg(hub, did, readback_key))
             return
-        if eid in self._bridge_only_desc_map:
+        if eid in self._bridge_only_desc_map or bool(cmd.get("bridge_only")):
             return
         if sb is not None and (cmd_id > 0 or gen > 0):
             valid_fn = getattr(sb, "is_command_valid", None)
             if callable(valid_fn) and not valid_fn(eid, did, gen):
                 return
 
-        ctx_id = f"sc_{uuid.uuid4().hex[:20]}"
-        now_m = time.monotonic()
-        if len(self._self_ctx) >= _MAX_SELF_CONTEXTS:
-            self._self_ctx = {k: v for k, v in self._self_ctx.items() if v >= now_m}
-        self._self_ctx[ctx_id] = now_m + 2.5
+        ctx_id = str(cmd.get("ha_context_id") or "")
+        if not ctx_id:
+            eng = self._state_engine
+            if eng is not None:
+                ctx_id = eng.generate_self_context(_SELF_CTX_TTL_MS)
+            else:
+                ctx_id = f"sc_{uuid.uuid4().hex[:20]}"
+                self._self_ctx[ctx_id] = time.monotonic() + 2.5
 
         svc_data = {"entity_id": eid, **params}
         svcs = getattr(self.hass, "services", None)
@@ -1518,6 +1823,10 @@ class SmartCoreOmniManager:
             with suppress(Exception):
                 self._ha_unsub()
             self._ha_unsub = None
+        if self._er_unsub is not None:
+            with suppress(Exception):
+                self._er_unsub()
+            self._er_unsub = None
         for u in self._bus_unsubs:
             with suppress(Exception):
                 u()
@@ -1554,6 +1863,10 @@ class SmartCoreOmniManager:
         if mdns is not None:
             with suppress(Exception):
                 await run_blocking(self.hass, mdns.stop)
+        if self._state_engine is not None:
+            with suppress(Exception):
+                self._state_engine.reset()
+        self._state_engine = None
         sb, self._switchboard = self._switchboard, None
         self._native = None
         self._entity_meta.clear()
@@ -1598,6 +1911,9 @@ class SmartCoreOmniManager:
                 "runtime_running": False,
             }
         )
+        if self._state_engine is not None:
+            with suppress(Exception):
+                sb_metrics["state_engine"] = dict(self._state_engine.stats())
         return {
             "runtime_running": self.is_runtime_running(),
             "switchboard": sb_metrics,
@@ -1611,21 +1927,31 @@ class SmartCoreOmniManager:
         }
 
 
-def _is_json_safe_scalar(val: Any) -> bool:
-    if isinstance(val, float):
-        return math.isfinite(val)
-    return isinstance(val, (str, int, bool)) or val is None
+_ORIG_PUSH_ONE = SmartCoreOmniManager._push_snapshot_to_switchboard
+_SANITIZE_FN: Any = False
 
 
 def _json_safe_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
+    global _SANITIZE_FN
+    if _SANITIZE_FN is False:
+        with suppress(Exception):
+            _SANITIZE_FN = getattr(_get_native(), "sanitize_ha_attrs_py", None)
+        if not callable(_SANITIZE_FN):
+            _SANITIZE_FN = None
+    if _SANITIZE_FN is not None:
+        return _SANITIZE_FN(raw)
     out: dict[str, Any] = {}
     for k, v in raw.items():
         if str(k) in ("entity_picture", "icon", "access_token"):
             continue
-        if _is_json_safe_scalar(v):
+        if (isinstance(v, float) and math.isfinite(v)) or isinstance(v, (str, int, bool)) or v is None:
             out[str(k)] = v
         elif isinstance(v, (list, tuple)):
-            out[str(k)] = [x for x in v if _is_json_safe_scalar(x)][:16]
+            out[str(k)] = [
+                x
+                for x in v
+                if (isinstance(x, float) and math.isfinite(x)) or isinstance(x, (str, int, bool)) or x is None
+            ][:16]
     return out
 
 

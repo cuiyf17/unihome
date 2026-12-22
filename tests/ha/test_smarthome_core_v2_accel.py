@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_native_core_v2_rev_exports_and_no_tokio() -> None:
     native = get_native_core()
-    assert str(native.SMARTHOME_CORE_REV).startswith("5dc5c0cfeffb")
+    assert str(native.SMARTHOME_CORE_REV).startswith("db4573704c0f")
     for sym in (
         "EsphomeStreamCodec",
         "TelemetryGate",
@@ -79,6 +79,27 @@ def test_native_core_v2_rev_exports_and_no_tokio() -> None:
         "mips_pack",
         "mips_unpack",
         "OmniSwitchboard",
+        "OmniStateEngine",
+        "CompiledEntityFilter",
+        "NativePathStats",
+        "NativeEventGate",
+        "curator_assign_clusters_py",
+        "sanitize_ha_attrs_py",
+        "parse_miot_urn_py",
+        "has_cloud_wifi_evidence",
+        "sanitize_cloud_local_ip",
+        "midea_crc8",
+        "midea_uart_checksum",
+        "midea_build_uart_frame",
+        "midea_validate_uart_frame",
+        "tariff_tier_slice_cost",
+        "tariff_day_cost_parts",
+        "tariff_solve_peak_valley_lsq",
+        "rule_eval_cmp_py",
+        "rule_in_window_py",
+        "rule_find_cycle_py",
+        "fast_clean_fillers_py",
+        "fast_parse_intent_py",
         "SmartCoreIoHub",
         "BatchStaggerQueue",
         "LanDiscoveryEngine",

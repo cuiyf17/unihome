@@ -113,6 +113,8 @@ class FastPlan:
 _NATIVE_CORE = __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core()
 _NATIVE_ZH_INT = getattr(_NATIVE_CORE, "parse_zh_int", None)
 _NATIVE_ZH_NUMERALS = getattr(_NATIVE_CORE, "replace_zh_numerals", None)
+_NATIVE_CLEAN_FILLERS = getattr(_NATIVE_CORE, "fast_clean_fillers_py", None)
+_NATIVE_PARSE_INTENT = getattr(_NATIVE_CORE, "fast_parse_intent_py", None)
 
 
 def zh_int(s: str) -> int | None:
@@ -287,6 +289,8 @@ def _number_kind(d: AiDevice, key: str, unit: str) -> str | None:
 
 
 def _clean(s: str) -> str:
+    if _NATIVE_CLEAN_FILLERS is not None:
+        return _NATIVE_CLEAN_FILLERS(s)
     _compile_text_res()
     assert _FILLER_EN is not None and _FILLER_ZH is not None
     s = _FILLER_EN.sub(" ", _FILLER_ZH.sub(" ", s))
@@ -295,6 +299,8 @@ def _clean(s: str) -> str:
 
 def _intent(rest: str) -> tuple[str, float | None, str, str] | None:
     """(kind, number, key, unit) of a command whose device is already replaced by the marker."""
+    if _NATIVE_PARSE_INTENT is not None:
+        return _NATIVE_PARSE_INTENT(rest)
     _compile_intent_res()
     assert _PAT_ON is not None and _PAT_OFF is not None and _PAT_SET is not None
     if any(p.match(rest) for p in _PAT_ON):

@@ -51,8 +51,17 @@ def _next_msg_id() -> int:
     return next(_MSG_ID_SEQ) & 0xFF
 
 
+_NATIVE_MIDEA = __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core()
+_NATIVE_CRC8 = getattr(_NATIVE_MIDEA, "midea_crc8", None)
+_NATIVE_UART_CS = getattr(_NATIVE_MIDEA, "midea_uart_checksum", None)
+_NATIVE_BUILD_UART = getattr(_NATIVE_MIDEA, "midea_build_uart_frame", None)
+_NATIVE_VALIDATE_UART = getattr(_NATIVE_MIDEA, "midea_validate_uart_frame", None)
+
+
 def crc8_calculate(data: bytes | bytearray | memoryview) -> int:
-    """Compute Midea CRC8-854 checksum over *data*."""
+    """Compute Midea CRC8-854 checksum over *data* via Rust native core."""
+    if _NATIVE_CRC8 is not None:
+        return _NATIVE_CRC8(data)
     crc = 0
     for b in data:
         crc = CRC8_854_TABLE[crc ^ b]
@@ -60,7 +69,9 @@ def crc8_calculate(data: bytes | bytearray | memoryview) -> int:
 
 
 def frame_checksum(frame: bytes | bytearray | memoryview) -> int:
-    """Compute 8-bit two's-complement checksum: ``(~sum(frame) + 1) & 0xFF``."""
+    """Compute 8-bit two's-complement checksum: ``(~sum(frame) + 1) & 0xFF`` via Rust native core."""
+    if _NATIVE_UART_CS is not None:
+        return _NATIVE_UART_CS(frame)
     return (~sum(frame) + 1) & 0xFF
 
 
@@ -92,6 +103,14 @@ def build_uart_frame(
     append_crc8: bool = True,
 ) -> bytes:
     """Build a Midea 0xAA UART frame with header, optional payload CRC8, and frame checksum."""
+    if _NATIVE_BUILD_UART is not None:
+        return _NATIVE_BUILD_UART(
+            int(device_type),
+            int(frame_type),
+            body,
+            int(protocol_version),
+            bool(append_crc8),
+        )
     body_len = len(body)
     payload_len = body_len + (1 if append_crc8 else 0)
     total_len = 11 + payload_len
@@ -116,6 +135,12 @@ def validate_uart_frame(
     expected_device_type: int | None = None,
 ) -> tuple[int, int, bytes]:
     """Validate an 0xAA UART frame and return ``(device_type, frame_type, body)``."""
+    if _NATIVE_VALIDATE_UART is not None:
+        try:
+            exp = None if expected_device_type is None else int(expected_device_type)
+            return _NATIVE_VALIDATE_UART(frame, exp)
+        except ValueError as exc:
+            raise MideaProtocolError(str(exc)) from exc
     mv = memoryview(frame)
     if len(mv) < 12:
         raise MideaProtocolError(f"UART frame too short: {len(mv)} bytes")

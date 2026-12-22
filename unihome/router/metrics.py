@@ -1,11 +1,28 @@
-"""Per-path counters and latency percentiles."""
+"""Per-path counters and latency percentiles (backed by Rust `NativePathStats` in TransportRouter)."""
 from __future__ import annotations
 
 import math
 import time
 from bisect import bisect_left, insort
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
+
+_NATIVE_PS_CLS: Any = False
+
+
+def _get_native_ps_cls() -> Any:
+    global _NATIVE_PS_CLS
+    if _NATIVE_PS_CLS is False:
+        try:
+            from unihome.core.native import get_native_core
+
+            _NATIVE_PS_CLS = getattr(get_native_core(), "NativePathStats", None)
+        except Exception:
+            _NATIVE_PS_CLS = None
+        if not callable(_NATIVE_PS_CLS):
+            _NATIVE_PS_CLS = None
+    return _NATIVE_PS_CLS
 
 
 def percentile(samples: list[float], q: float) -> float | None:
@@ -21,11 +38,7 @@ def _ranked(s: list[float], q: float) -> float:
 
 
 class Window(list):
-    """The newest ``maxlen`` items, oldest first: ``deque(maxlen=n)`` semantics on a plain list.
-
-    A router keeps four of these pairs per device (per path, per op); an empty ``deque`` holds a
-    600 byte block, a list with a few samples about a sixth of that. Windows are at most a few
-    hundred long, so dropping the oldest sample is a short memmove."""
+    """The newest ``maxlen`` items, oldest first: ``deque(maxlen=n)`` semantics on a plain list."""
 
     __slots__ = ("maxlen",)
 
@@ -56,6 +69,47 @@ class Window(list):
 _EMPTY_WINDOW = Window(0)
 
 
+class _NativeOutcomesView:
+    """Zero-allocation view over Rust `NativePathStats` outcomes supporting `len()`, `iter()`, and `clear()`."""
+
+    __slots__ = ("_ps",)
+
+    def __init__(self, ps: PathStats) -> None:
+        self._ps = ps
+
+    def __len__(self) -> int:
+        nps = self._ps._native_ps
+        return len(nps.outcome_samples()) if nps is not None else 0
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def __iter__(self) -> Iterator[tuple[float, bool]]:
+        nps = self._ps._native_ps
+        return iter(nps.outcome_samples() if nps is not None else ())
+
+    def clear(self) -> None:
+        nps = self._ps._native_ps
+        if nps is None:
+            return
+        lats = nps.lat_samples()
+        fasts = nps.fast_samples()
+        ewma = nps.ewma_ms
+        ewma_ts = self._ps._ewma_ts
+        lok = nps.last_ok
+        g = nps.gen
+        nps.clear()
+        if lats:
+            for v in lats:
+                nps.add_latency(v, ewma_ts)
+        elif fasts:
+            for v in fasts:
+                nps.add_latency(v, ewma_ts)
+        nps.ewma_ms = ewma
+        nps.last_ok = lok
+        nps.gen = g
+
+
 @dataclass(slots=True)
 class PathStats:
     window: int = 512
@@ -73,18 +127,18 @@ class PathStats:
     explored: int = 0          # read sent here first to measure this path
     lat_ms: Window = field(init=False)
     _fast_ms: Window | None = field(default=None, init=False, repr=False, compare=False)
-    # (monotonic ts, ok) of recent attempts; feeds fail_rate() for path demotion
-    _outcomes: Window | None = field(default=None, init=False, repr=False, compare=False)
-    last_fail: float | None = None   # ts of the newest failed outcome (fast "no recent failure")
-    last_ok: float | None = None     # ts of the newest successful outcome
-    ewma_ms: float | None = None     # time-decayed EWMA latency (ms)
+    _outcomes: Any = field(default=None, init=False, repr=False, compare=False)
+    last_fail: float | None = None
+    last_ok: float | None = None
+    ewma_ms: float | None = None
     _ewma_ts: float = 0.0
-    gen: int = 0                     # monotonic generation bumped on demote/clear changes
+    gen: int = 0
     outcomes_window: int = 32
-    # Sorted copy of lat_ms, rebuilt on the first read after a new sample.
     _sorted: list | None = field(default=None, repr=False, compare=False)
     _native_table: Any = field(default=None, repr=False, compare=False)
     _native_key: tuple[str, str, int] | None = field(default=None, repr=False, compare=False)
+    _native_ps: Any = field(default=None, init=False, repr=False, compare=False)
+    use_native_ps: bool = field(default=False, repr=False, compare=False)
 
     def _is_native(self) -> bool:
         return self._native_table is not None and self._native_key is not None and self.window >= 64
@@ -99,14 +153,33 @@ class PathStats:
         self.fast_window = max(0, int(self.fast_window))
         self.half_life_s = max(0.1, float(self.half_life_s))
         self.outcomes_window = max(0, int(self.outcomes_window))
-        self.lat_ms = _EMPTY_WINDOW if self._is_native() else Window(self.window)
+        if self.use_native_ps or (self._native_table is not None and self._native_key is not None):
+            cls = _get_native_ps_cls()
+            if cls is not None:
+                self._native_ps = cls(
+                    self.window,
+                    self.fast_window,
+                    self.half_life_s,
+                    self.track_ewma,
+                    self.outcomes_window,
+                )
+        self.lat_ms = _EMPTY_WINDOW if (self._native_ps is not None or self._is_native()) else Window(self.window)
 
     @property
     def fast_ms(self) -> Window:
+        if self._native_ps is not None:
+            w = Window(self.fast_window)
+            for v in self._native_ps.fast_samples():
+                w.append(v)
+            return w
         return self._fast_ms if self._fast_ms is not None else _EMPTY_WINDOW
 
     @property
-    def outcomes(self) -> Window:
+    def outcomes(self) -> Any:
+        if self._native_ps is not None:
+            if self._outcomes is None:
+                self._outcomes = _NativeOutcomesView(self)
+            return self._outcomes
         return self._outcomes if self._outcomes is not None else _EMPTY_WINDOW
 
     def add_latency(
@@ -115,16 +188,20 @@ class PathStats:
         if not math.isfinite(ms):
             return
         v = 0.0 if ms < 0.0 else ms
-        if self._is_native():
-            if _record_native:
-                rtt_us = min(0xFFFFFFFF, int(v * 1000.0))
-                self._native_table.record(*self._native_key, rtt_us, True)
-        elif self.window > 0:
+        ts = time.monotonic() if now is None else (now if type(now) is float else float(now))
+        if self._is_native() and _record_native:
+            rtt_us = min(0xFFFFFFFF, int(v * 1000.0))
+            self._native_table.record(*self._native_key, rtt_us, True)
+        if self._native_ps is not None:
+            self._native_ps.add_latency(v, ts)
+            if self.track_ewma:
+                self.ewma_ms = self._native_ps.ewma_ms
+                self._ewma_ts = ts
+            return
+        if not self._is_native() and self.window > 0:
             lat = self.lat_ms
             srt = self._sorted
             if srt is not None:
-                # keep the sorted copy in step (one removal, one insertion) instead of sorting again
-                # on the next read; any mismatch falls back to the lazy rebuild
                 if len(lat) == lat.maxlen:
                     if lat:
                         i = bisect_left(srt, lat[0])
@@ -144,7 +221,6 @@ class PathStats:
                 fast = self._fast_ms = Window(self.fast_window)
             fast.append(v)
         if self.track_ewma:
-            ts = time.monotonic() if now is None else (now if type(now) is float else float(now))
             if self.ewma_ms is None:
                 self.ewma_ms = v
             else:
@@ -169,19 +245,26 @@ class PathStats:
         self.explored = 0
         self.lat_ms.clear()
         self._fast_ms = None
-        self._outcomes = None
+        if self._native_ps is not None:
+            self._native_ps.clear()
+        else:
+            self._outcomes = None
         self.last_fail = None
         self.last_ok = None
         self.ewma_ms = None
         self._ewma_ts = 0.0
         self._sorted = None
         self.gen += 1
+        if self._native_ps is not None:
+            self._native_ps.gen = self.gen
         if self._native_key is not None:
             path, scope, op = self._native_key
             base_scope = scope.partition("\x00")[0]
             self._native_key = (path, f"{base_scope}\x00{self.gen}", op)
 
     def _percentile(self, q: float) -> float | None:
+        if self._native_ps is not None:
+            return self._native_ps.percentile(q)
         lat = self.lat_ms
         n = len(lat)
         if n == 0:
@@ -204,12 +287,16 @@ class PathStats:
 
     @property
     def samples(self) -> int:
+        if self._native_ps is not None:
+            return int(self._native_ps.samples())
         if self._is_native():
             q = self._native_table.quantiles(*self._native_key)
             return int(q[3]) if q is not None else 0
         return len(self.lat_ms)
 
     def p50(self) -> float | None:
+        if self._native_ps is not None:
+            return self._native_ps.p50()
         if self._is_native():
             q = self._native_table.quantiles(*self._native_key)
             return None if q is None or q[3] == 0 else q[0] / 1000.0
@@ -231,12 +318,16 @@ class PathStats:
         return s[(len(s) - 1) >> 1]
 
     def p95(self) -> float | None:
+        if self._native_ps is not None:
+            return self._native_ps.p95()
         if self._is_native():
             q = self._native_table.quantiles(*self._native_key)
             return None if q is None or q[3] == 0 else q[1] / 1000.0
         return self._percentile(0.95)
 
     def p99(self) -> float | None:
+        if self._native_ps is not None:
+            return self._native_ps.p99()
         if self._is_native():
             q = self._native_table.quantiles(*self._native_key)
             return None if q is None or q[3] == 0 else q[2] / 1000.0
@@ -244,6 +335,8 @@ class PathStats:
 
     def fast_p50(self) -> float | None:
         """Median of the short recent sliding window."""
+        if self._native_ps is not None:
+            return self._native_ps.fast_p50()
         fast = self._fast_ms
         if not fast:
             return None
@@ -257,9 +350,19 @@ class PathStats:
 
     def decayed_ewma(self) -> float | None:
         """Current time-decayed EWMA latency (ms)."""
+        if self._native_ps is not None:
+            return self._native_ps.ewma_ms
         return self.ewma_ms
 
     def add_outcome(self, ok: bool, now: float) -> None:
+        if self._native_ps is not None:
+            self._native_ps.add_outcome(bool(ok), float(now))
+            if ok:
+                self.last_ok = now
+            else:
+                self.last_fail = now
+            self.gen = int(self._native_ps.gen)
+            return
         had_fail = self.last_fail is not None
         evicting_fail = False
         if self.outcomes_window > 0:
@@ -278,6 +381,8 @@ class PathStats:
 
     def fail_rate(self, now: float, memory: float, min_n: int) -> float | None:
         """Share of failed attempts in the last ``memory`` seconds, or None below ``min_n``."""
+        if self._native_ps is not None:
+            return self._native_ps.fail_rate(float(now), float(memory), max(0, int(min_n)))
         outcomes = self._outcomes
         if not outcomes:
             return None

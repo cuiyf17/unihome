@@ -706,31 +706,89 @@ def _args_sig(ev: Any) -> Any:
         return tuple(_freeze_val(a) for a in args)
 
 
-class EventGate:
-    """Decides whether a bus event is new, dropping reconnect replays and cross-path duplicates.
+_NATIVE_EVENT_GATE_CLS: Any = False
 
-    Drops an event whose ``(did, siid, eiid, timestamp)`` has already been admitted (using the
-    source timestamp when present, otherwise the transport timestamp), an event stamped before
-    its path kind's replay bound, or a duplicate args signature from another path within
-    ``CROSS_PATH_WINDOW_S``."""
+
+def _get_native_event_gate_cls() -> Any:
+    global _NATIVE_EVENT_GATE_CLS
+    if _NATIVE_EVENT_GATE_CLS is False:
+        try:
+            from ..native import get_native_core
+
+            _NATIVE_EVENT_GATE_CLS = getattr(get_native_core(), "NativeEventGate", None)
+        except Exception:
+            _NATIVE_EVENT_GATE_CLS = None
+        if not callable(_NATIVE_EVENT_GATE_CLS):
+            _NATIVE_EVENT_GATE_CLS = None
+    return _NATIVE_EVENT_GATE_CLS
+
+
+class _NativeGateCapView:
+    """Zero-RAM bounded size proxy exposing Rust `NativeEventGate` ring occupancy to soak diagnostics."""
+
+    __slots__ = ("_len_fn", "_clear_fn")
+
+    def __init__(self, len_fn: Callable[[], int], clear_fn: Callable[[], None]) -> None:
+        self._len_fn = len_fn
+        self._clear_fn = clear_fn
+
+    def __len__(self) -> int:
+        return int(self._len_fn())
+
+    def __bool__(self) -> bool:
+        return int(self._len_fn()) > 0
+
+    def clear(self) -> None:
+        self._clear_fn()
+
+
+class EventGate:
+    """Decides whether a bus event is new via Rust `NativeEventGate`, dropping replays and cross-path duplicates."""
 
     def __init__(self, watch: PathWatch, clock: Callable[[], float] = _default_clock) -> None:
         self.watch = watch
         self.clock = clock
-        self._seen: collections.OrderedDict[tuple, float] = collections.OrderedDict()
-        self._recent: collections.OrderedDict[tuple, tuple[str, float]] = collections.OrderedDict()
         self.dropped = collections.Counter()
+        gate_cls = _get_native_event_gate_cls()
+        self._native_gate = (
+            gate_cls(EVENT_KEEP, EVENT_TTL_S, CROSS_PATH_WINDOW_S)
+            if gate_cls is not None
+            else None
+        )
+        if self._native_gate is not None:
+            self._seen: Any = _NativeGateCapView(self._native_gate.seen_len, self._native_gate.clear)
+            self._recent: Any = _NativeGateCapView(self._native_gate.recent_len, self._native_gate.clear)
+        else:
+            self._seen = collections.OrderedDict()
+            self._recent = collections.OrderedDict()
 
     def admit(self, ev: Any) -> bool:
-        now = self.clock()
+        now = float(self.clock())
         src = kind_str(ev.source) if getattr(ev, "source", None) is not None else ""
-        ts = getattr(ev, "ts", None)
+        raw_ts = getattr(ev, "ts", None)
+        ts_num = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
         bound = self.watch.replay_bound(src) if src else None
-        if bound is not None and isinstance(ts, (int, float)) and ts < bound:
+        sts = source_timestamp(ev)
+        ng = self._native_gate
+        if ng is not None:
+            ident_tail = repr(sts) if sts is not None else f"{src}:{raw_ts!r}"
+            ident_key = f"{ev.did}|{ev.siid}|{ev.eiid}|{ident_tail}"
+            sig_key = f"{ev.did}|{ev.siid}|{ev.eiid}|{_args_sig(ev)!r}"
+            verdict = ng.admit(now, src, ident_key, sig_key, ts_num, float(bound) if bound is not None else None)
+            if verdict == 0:
+                return True
+            if verdict == 1:
+                self.dropped["replay"] += 1
+            elif verdict == 2:
+                self.dropped["duplicate"] += 1
+            else:
+                self.dropped["other_path"] += 1
+            return False
+
+        if bound is not None and ts_num is not None and ts_num < bound:
             self.dropped["replay"] += 1
             return False
-        sts = source_timestamp(ev)
-        ident = (ev.did, ev.siid, ev.eiid, sts if sts is not None else (src, ts))
+        ident = (ev.did, ev.siid, ev.eiid, sts if sts is not None else (src, raw_ts))
         if ident in self._seen:
             self.dropped["duplicate"] += 1
             return False
@@ -746,6 +804,8 @@ class EventGate:
         return True
 
     def _trim(self, now: float) -> None:
+        if self._native_gate is not None:
+            return
         while self._seen and (len(self._seen) > EVENT_KEEP
                               or now - next(iter(self._seen.values())) > EVENT_TTL_S):
             self._seen.popitem(last=False)

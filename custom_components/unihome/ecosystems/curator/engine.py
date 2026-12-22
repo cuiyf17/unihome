@@ -663,11 +663,50 @@ def _collect_entity_records(hass: Any) -> dict[str, EntityRecord]:
     return records
 
 
+_NATIVE_CURATOR_CLUSTERS: Any = False
+
+
 def _assign_clusters(
     records: Mapping[str, EntityRecord],
     light_to_switch: Mapping[str, str],
 ) -> dict[str, list[EntityRecord]]:
-    """Dual-level clustering: device_id + switch_as_x + MAC / strong_id / area+model."""
+    """Dual-level clustering: device_id + switch_as_x + MAC / strong_id / area+model via Rust DSU."""
+    global _NATIVE_CURATOR_CLUSTERS
+    if not records:
+        return {}
+    if _NATIVE_CURATOR_CLUSTERS is False:
+        try:
+            from ...native import get_native_core
+
+            _NATIVE_CURATOR_CLUSTERS = getattr(get_native_core(), "curator_assign_clusters_py", None)
+        except Exception:
+            _NATIVE_CURATOR_CLUSTERS = None
+        if not callable(_NATIVE_CURATOR_CLUSTERS):
+            _NATIVE_CURATOR_CLUSTERS = None
+    if _NATIVE_CURATOR_CLUSTERS is not None:
+        inputs = [
+            (
+                eid,
+                rec.platform,
+                rec.device_id,
+                rec.via_device_id,
+                rec.mac,
+                list(rec.strong_ids),
+                rec.area_id,
+                rec.model,
+                rec.manufacturer,
+                rec.device_name,
+                bool(rec.disabled_by or rec.hidden_by),
+            )
+            for eid, rec in records.items()
+        ]
+        pairs = _NATIVE_CURATOR_CLUSTERS(inputs, list(light_to_switch.items()))
+        clusters_out: dict[str, list[EntityRecord]] = {}
+        for eid, root in pairs:
+            rec = records[eid]
+            rec.cluster_id = root
+            clusters_out.setdefault(root, []).append(rec)
+        return clusters_out
     # Disjoint-set union by entity_id
     parent: dict[str, str] = {eid: eid for eid in records}
 

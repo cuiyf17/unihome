@@ -114,10 +114,32 @@ def _sanitize_entity_config(raw: Any) -> dict[str, dict[str, str]]:
     return out
 
 
+_NATIVE_HAP_FILTER_CLS: Any = False
+
+
+def _get_compiled_filter_cls() -> Any:
+    global _NATIVE_HAP_FILTER_CLS
+    if _NATIVE_HAP_FILTER_CLS is False:
+        try:
+            _NATIVE_HAP_FILTER_CLS = getattr(get_native_core(), "CompiledEntityFilter", None)
+        except Exception:
+            _NATIVE_HAP_FILTER_CLS = None
+        if not callable(_NATIVE_HAP_FILTER_CLS):
+            _NATIVE_HAP_FILTER_CLS = None
+    return _NATIVE_HAP_FILTER_CLS
+
+
 def _filter_hap_snapshots(snaps: list[dict[str, Any]], flt: Any) -> list[dict[str, Any]]:
-    """Apply an imported HA HomeKit filter (include/exclude domains, entities, globs)."""
+    """Apply an imported HA HomeKit filter (include/exclude domains, entities, globs) via Rust."""
     if not isinstance(flt, Mapping) or not flt:
         return snaps
+    flt_cls = _get_compiled_filter_cls()
+    if flt_cls is not None:
+        with suppress(Exception):
+            compiled = flt_cls(flt)
+            if compiled.is_passthrough():
+                return snaps
+            return list(compiled.filter_snapshots(snaps))
     inc_entities = _lower_set(flt.get("include_entities"))
     inc_domains = _lower_set(flt.get("include_domains"))
     inc_globs = _lower_globs(flt.get("include_entity_globs"))

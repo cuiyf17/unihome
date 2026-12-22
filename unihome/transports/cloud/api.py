@@ -135,18 +135,51 @@ def _str_list(v: Any) -> list[str]:
 
 
 def device_rows(res: Any, what: str) -> list[dict[str, Any]]:
-    """Device entries of a device-list result (``{"list": [...]}``)."""
+    """Device entries of a device-list result (``{"list": [...]}`` or ``{"device_info": [...]}``)."""
     if res is None:
         raise CloudError(f"{what}: empty result (null)")
     if not isinstance(res, dict):
         raise CloudError(f"{what}: unexpected result type {type(res).__name__}")
-    return _rows(res.get("list"))
+    raw = res.get("list") if "list" in res else res.get("device_info")
+    return _rows(raw)
 
 
 def _opt_str(v: Any) -> str | None:
     if v in (None, "", 0, "0"):
         return None
     return str(v)
+
+
+_NATIVE_SANITIZE_CLOUD_IP: Any = False
+
+
+def _clean_cloud_local_ip(did: str, raw: Mapping[str, Any]) -> str | None:
+    """Strip duplicated cloud WAN `internet_ip` copied into `localip` on BLE/Mesh/Zigbee rows (PR #12 parity)."""
+    global _NATIVE_SANITIZE_CLOUD_IP
+    raw_ip = _opt_str(raw.get("localip") or raw.get("local_ip"))
+    if not raw_ip:
+        return None
+    wan_ip = str(raw.get("internet_ip") or raw.get("internetIp") or "").strip()
+    if not wan_ip:
+        return raw_ip
+    pid_s = str(raw.get("pid")).strip() if raw.get("pid") is not None else ""
+    if _NATIVE_SANITIZE_CLOUD_IP is False:
+        try:
+            from unihome.core.native import get_native_core
+
+            _NATIVE_SANITIZE_CLOUD_IP = getattr(get_native_core(), "sanitize_cloud_local_ip", None)
+        except Exception:
+            _NATIVE_SANITIZE_CLOUD_IP = None
+        if not callable(_NATIVE_SANITIZE_CLOUD_IP):
+            _NATIVE_SANITIZE_CLOUD_IP = None
+    if _NATIVE_SANITIZE_CLOUD_IP is not None:
+        cleaned = _NATIVE_SANITIZE_CLOUD_IP(raw_ip, wan_ip, pid_s, did)
+        return cleaned or None
+    if raw_ip.strip() == wan_ip and (
+        pid_s in ("3", "6", "16", "21") or did.startswith(("blt.", "lumi."))
+    ):
+        return None
+    return raw_ip
 
 
 def _catalog_model_kind(model: str) -> str:
@@ -209,7 +242,7 @@ def _infer_protocol(did: str, urn: str, raw: dict[str, Any]) -> str:
         urn,
         str(raw.get("model") or ""),
         str(raw.get("protocol") or ""),
-        ip=_opt_str(raw.get("localip") or raw.get("local_ip")),
+        ip=_clean_cloud_local_ip(did, raw),
         pid=raw.get("pid"),
     )
 
@@ -242,7 +275,7 @@ def parse_device(d: dict[str, Any]) -> DeviceInfo | None:
         name=str(d.get("name") or ""),
         urn=urn_s,
         token=_opt_str(d.get("token")),
-        ip=_opt_str(d.get("localip") or d.get("local_ip")),
+        ip=_clean_cloud_local_ip(did_s, d),
         mac=_opt_str(d.get("mac")),
         parent_did=_opt_str(d.get("parent_id")),
         protocol=_infer_protocol(did_s, urn_s, d),

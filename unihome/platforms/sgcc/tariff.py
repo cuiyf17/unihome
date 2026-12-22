@@ -391,10 +391,18 @@ def select_tariff(
     return flat_tariff(0.0, "未匹配电价模型")
 
 
+_NATIVE_TARIFF_CORE = __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core()
+_NATIVE_TIER_SLICE = getattr(_NATIVE_TARIFF_CORE, "tariff_tier_slice_cost", None)
+_NATIVE_DAY_PARTS = getattr(_NATIVE_TARIFF_CORE, "tariff_day_cost_parts", None)
+_NATIVE_SOLVE_LSQ = getattr(_NATIVE_TARIFF_CORE, "tariff_solve_peak_valley_lsq", None)
+
+
 def tier_cost(tariff: Tariff, start_kwh: float, end_kwh: float) -> float:
     """Base tiered energy cost for the cumulative slice [start_kwh, end_kwh]."""
     if end_kwh <= start_kwh:
         return 0.0
+    if _NATIVE_TIER_SLICE is not None:
+        return float(_NATIVE_TIER_SLICE(list(tariff.tier_limits), list(tariff.tier_prices), float(start_kwh), float(end_kwh)))
     cost = 0.0
     lower = 0.0
     bounds = [*tariff.tier_limits, float("inf")]
@@ -429,10 +437,32 @@ def _day_cost_parts(
     row: dict[str, Any],
     month_kwh_before: float,
 ) -> tuple[float, dict[str, float]]:
-    costs = dict.fromkeys(PERIODS, 0.0)
     total = float(row.get("total_usage") or 0.0)
     if total <= 0:
-        return 0.0, costs
+        return 0.0, dict.fromkeys(PERIODS, 0.0)
+    if _NATIVE_DAY_PARTS is not None:
+        adjs = (tariff.adj("valley"), tariff.adj("flat"), tariff.adj("peak"), tariff.adj("tip"))
+        pkwh = (
+            float(row.get("valley_usage") or 0.0),
+            float(row.get("flat_usage") or 0.0),
+            float(row.get("peak_usage") or 0.0),
+            float(row.get("tip_usage") or 0.0),
+        )
+        dc, parts = _NATIVE_DAY_PARTS(
+            list(tariff.tier_limits),
+            list(tariff.tier_prices),
+            adjs,
+            total,
+            pkwh,
+            float(month_kwh_before),
+        )
+        return float(dc), {
+            "valley": parts[0],
+            "flat": parts[1],
+            "peak": parts[2],
+            "tip": parts[3],
+        }
+    costs = dict.fromkeys(PERIODS, 0.0)
     base_cost = tier_cost(tariff, month_kwh_before, month_kwh_before + total)
     avg = base_cost / total
     dc = base_cost
@@ -574,7 +604,7 @@ def fit_peak_valley(
     if len(months) < 3:
         return None
     base = tariff.with_adjust({"peak": 0.0, "valley": 0.0, "tip": 0.0, "flat": 0.0}, "")
-    sxx = sxy = syy = bx = by = 0.0
+    lsq_samples: list[tuple[float, float, float]] = []
     for month in months:
         rows = daily_by_month[month]
         kwh = float(bills[month]["total_usage"])
@@ -583,16 +613,23 @@ def fit_peak_valley(
         valley = sum(float(r.get("valley_usage") or 0.0) for r in rows) * scale
         base_kwh = _year_base_kwh(base, month, daily_by_month, bills)
         rest = float(bills[month]["total_charge"]) - sum(d["cost"] for d in estimate_month(base, scaled, base_kwh=base_kwh))
-        sxx += peak * peak
-        sxy += peak * valley
-        syy += valley * valley
-        bx += peak * rest
-        by += valley * rest
-    det = sxx * syy - sxy * sxy
-    if abs(det) < 1e-9:
-        return None
-    dp = (bx * syy - by * sxy) / det
-    dv = (sxx * by - sxy * bx) / det
+        lsq_samples.append((peak, valley, rest))
+    if _NATIVE_SOLVE_LSQ is not None:
+        solved = _NATIVE_SOLVE_LSQ(lsq_samples)
+        if solved is None:
+            return None
+        dp, dv = solved
+    else:
+        sxx = sum(p * p for p, _, _ in lsq_samples)
+        sxy = sum(p * v for p, v, _ in lsq_samples)
+        syy = sum(v * v for _, v, _ in lsq_samples)
+        bx = sum(p * r for p, _, r in lsq_samples)
+        by = sum(v * r for _, v, r in lsq_samples)
+        det = sxx * syy - sxy * sxy
+        if abs(det) < 1e-9:
+            return None
+        dp = (bx * syy - by * sxy) / det
+        dv = (sxx * by - sxy * bx) / det
     return tariff.with_adjust(
         {"peak": round(dp, 4), "tip": round(dp, 4), "valley": round(dv, 4)},
         f"按 {months[0]}~{months[-1]} 账单拟合",

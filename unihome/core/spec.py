@@ -122,7 +122,22 @@ class Urn:
 
     @classmethod
     def _from_str(cls, raw: str, *, intern_raw: bool = False) -> Urn:
-        parts = raw.split(":")
+        parsed = _native_parse_urn(raw)
+        if parsed is not None:
+            ns, kind, name, val, vendor, ver = parsed
+            return cls(
+                raw=sys.intern(raw) if intern_raw else raw,
+                namespace=sys.intern(ns),
+                kind=sys.intern(kind),
+                name=sys.intern(name),
+                value=sys.intern(val) if val else "",
+                vendor=sys.intern(vendor) if vendor else "",
+                version=ver,
+            )
+        if raw.startswith("urn:") and raw.count(":") >= 3:
+            parts = raw.split(":")
+        else:
+            return cls(raw=raw, name=raw)
         if len(parts) < 4 or parts[0] != "urn":
             return cls(raw=raw, name=raw)
         ver: int | None = None
@@ -156,6 +171,23 @@ class Urn:
 
 
 _EMPTY_URN = Urn(raw="", name="")
+_NATIVE_URN_FN: Any = False
+
+
+def _native_parse_urn(raw: str) -> Any:
+    global _NATIVE_URN_FN
+    if _NATIVE_URN_FN is False:
+        try:
+            from unihome.core.native import get_native_core
+
+            _NATIVE_URN_FN = getattr(get_native_core(), "parse_miot_urn_py", None)
+        except Exception:
+            _NATIVE_URN_FN = None
+        if not callable(_NATIVE_URN_FN):
+            _NATIVE_URN_FN = None
+    if _NATIVE_URN_FN is not None:
+        return _NATIVE_URN_FN(raw)
+    return None
 
 
 @lru_cache(maxsize=4096)

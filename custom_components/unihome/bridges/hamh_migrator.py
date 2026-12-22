@@ -193,8 +193,25 @@ def _lower_tuple(items: Any) -> tuple[str, ...]:
     return tuple(str(x).strip().lower() for x in items if str(x).strip())
 
 
+_NATIVE_HAMH_FILTER_CLS: Any = False
+
+
+def _get_hamh_rust_filter_cls() -> Any:
+    global _NATIVE_HAMH_FILTER_CLS
+    if _NATIVE_HAMH_FILTER_CLS is False:
+        try:
+            from ..native import get_native_core
+
+            _NATIVE_HAMH_FILTER_CLS = getattr(get_native_core(), "CompiledEntityFilter", None)
+        except Exception:
+            _NATIVE_HAMH_FILTER_CLS = None
+        if not callable(_NATIVE_HAMH_FILTER_CLS):
+            _NATIVE_HAMH_FILTER_CLS = None
+    return _NATIVE_HAMH_FILTER_CLS
+
+
 def compile_hamh_filter(flt: Mapping[str, Any]) -> Callable[[Mapping[str, Any]], bool]:
-    """Compile a converted HAMH filter into a fast ``frozenset``-backed predicate."""
+    """Compile a converted HAMH filter into a native Rust `CompiledEntityFilter` (or frozenset fallback)."""
     exc_doms = _lower_set(flt.get("exclude_domains"))
     exc_areas = _lower_set(flt.get("exclude_areas"))
     exc_lbls = _lower_set(flt.get("exclude_labels"))
@@ -209,7 +226,9 @@ def compile_hamh_filter(flt: Mapping[str, Any]) -> Callable[[Mapping[str, Any]],
     inc_eids = _lower_set(flt.get("include_entities"))
     inc_pats = _lower_tuple(flt.get("include_patterns"))
 
-    has_inc = bool(inc_doms or inc_areas or inc_lbls or inc_plats or inc_eids or inc_pats)
+    has_pri_inc = bool(inc_doms or inc_eids or inc_pats)
+    has_sec_inc = bool(inc_areas or inc_lbls or inc_plats)
+    has_inc = has_pri_inc or has_sec_inc
     mode = str(flt.get("mode") or ("include" if has_inc else "all")).strip().lower()
     raw_flt = flt.get("raw_hamh_filter")
     raw_inc_mode = raw_flt.get("includeMode") if isinstance(raw_flt, Mapping) else None
@@ -219,6 +238,30 @@ def compile_hamh_filter(flt: Mapping[str, Any]) -> Callable[[Mapping[str, Any]],
         .lower()
         == "all"
     )
+
+    if (
+        not include_all
+        and not (has_pri_inc and has_sec_inc)
+        and not (not has_inc and mode == "include")
+        and not inc_areas
+        and not exc_areas
+    ):
+        flt_cls = _get_hamh_rust_filter_cls()
+        if flt_cls is not None:
+            with suppress(Exception):
+                compiled = flt_cls({
+                    "include_domains": list(inc_doms),
+                    "include_entities": list(inc_eids),
+                    "include_entity_globs": list(inc_pats),
+                    "include_labels": list(inc_lbls),
+                    "include_platforms": list(inc_plats),
+                    "exclude_domains": list(exc_doms),
+                    "exclude_entities": list(exc_eids),
+                    "exclude_entity_globs": list(exc_pats),
+                    "exclude_labels": list(exc_lbls),
+                    "exclude_platforms": list(exc_plats),
+                })
+                return compiled.matches_snap
 
     def _match(snapshot: Mapping[str, Any]) -> bool:
         eid = str(snapshot.get("entity_id") or "").strip().lower()

@@ -196,6 +196,13 @@ def resync_buffer(buf: bytearray) -> bool:
     return False
 
 
+_NATIVE_TUYA_CODEC = getattr(
+    __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core(),
+    "TuyaStreamCodec",
+    None,
+)
+
+
 def pack_frame(
     seqno: int,
     cmd: int,
@@ -207,7 +214,7 @@ def pack_frame(
     retcode: int | None = None,
     iv: bytes | None = None,
 ) -> bytes:
-    """Pack a raw Tuya 0x55AA or 0x6699 wire frame."""
+    """Pack a raw Tuya 0x55AA or 0x6699 wire frame via Rust `TuyaStreamCodec`."""
     raw = RETCODE_STRUCT.pack(retcode) + payload if retcode is not None else payload
     if prefix == PREFIX_6699:
         key = gcm_key if gcm_key is not None else hmac_key
@@ -216,6 +223,11 @@ def pack_frame(
         iv_bytes = iv if iv is not None else os.urandom(GCM_IV_LEN)
         if len(iv_bytes) != GCM_IV_LEN:
             raise TuyaProtocolError(f"invalid 0x6699 IV length: {len(iv_bytes)}")
+        if _NATIVE_TUYA_CODEC is not None and len(key) == 16:
+            try:
+                return _NATIVE_TUYA_CODEC.build_6699_gcm(seqno & 0xFFFFFFFF, cmd & 0xFFFFFFFF, iv_bytes, raw, key)
+            except ValueError as exc:
+                raise TuyaProtocolError(str(exc)) from exc
         msg_len = GCM_IV_LEN + len(raw) + GCM_TAG_LEN
         header = HEADER_6699_STRUCT.pack(PREFIX_6699, 0, seqno, cmd, msg_len)
         ciphertext, tag = aes_gcm_encrypt(key, raw, iv_bytes, aad=header[4:18])
@@ -223,6 +235,13 @@ def pack_frame(
 
     if prefix != PREFIX_55AA:
         raise TuyaProtocolError(f"unsupported frame prefix: 0x{prefix:08X}")
+    if _NATIVE_TUYA_CODEC is not None:
+        try:
+            if hmac_key:
+                return _NATIVE_TUYA_CODEC.build_55aa_hmac(seqno & 0xFFFFFFFF, cmd & 0xFFFFFFFF, raw, hmac_key)
+            return _NATIVE_TUYA_CODEC.build_55aa_crc(seqno & 0xFFFFFFFF, cmd & 0xFFFFFFFF, raw)
+        except ValueError as exc:
+            raise TuyaProtocolError(str(exc)) from exc
     end_len = END_55AA_HMAC_STRUCT.size if hmac_key else END_55AA_CRC_STRUCT.size
     header = HEADER_55AA_STRUCT.pack(PREFIX_55AA, seqno, cmd, len(raw) + end_len)
     body = header + raw

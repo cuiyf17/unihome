@@ -26,9 +26,11 @@ class SupportsResponse(enum.StrEnum):
 @dataclass
 class Context:
     user_id: str | None = None
+    parent_id: str | None = None
+    id: str = field(default_factory=lambda: os.urandom(16).hex())
 
     def as_dict(self) -> dict[str, Any]:
-        return {"user_id": self.user_id}
+        return {"id": self.id, "parent_id": self.parent_id, "user_id": self.user_id}
 
 
 class State:

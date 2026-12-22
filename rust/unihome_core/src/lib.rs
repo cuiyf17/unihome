@@ -18,11 +18,14 @@ mod io_hub;
 #[cfg(feature = "smartcore-omni")]
 mod omni;
 #[cfg(feature = "smartcore-omni")]
+mod omni_engine;
+#[cfg(feature = "smartcore-omni")]
 use tracing as _;
 mod protocols;
 mod py_util;
 mod stream_codecs;
 mod wave2_accel;
+mod wave3_accel;
 
 #[pymodule]
 fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -43,6 +46,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     {
         sc_mods.push("omni");
         omni::register(m)?;
+        omni_engine::register(m)?;
         io_hub::register(m)?;
     }
     #[cfg(feature = "smartcore-hap")]
@@ -70,5 +74,6 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     esphome_api::register(m)?;
     classify_persist::register(m)?;
     wave2_accel::register(m)?;
+    wave3_accel::register(m)?;
     Ok(())
 }

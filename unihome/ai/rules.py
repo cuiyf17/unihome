@@ -275,9 +275,17 @@ async def compile_rule(service: Any, text: str, lang: str | None) -> dict[str, A
 
 # ------------------------------------------------------------------ engine
 
+_NATIVE_RULES_CORE = __import__("unihome.core.native", fromlist=["get_native_core"]).get_native_core()
+_NATIVE_RULE_CMP = getattr(_NATIVE_RULES_CORE, "rule_eval_cmp_py", None)
+_NATIVE_RULE_WINDOW = getattr(_NATIVE_RULES_CORE, "rule_in_window_py", None)
+_NATIVE_RULE_CYCLE = getattr(_NATIVE_RULES_CORE, "rule_find_cycle_py", None)
+
+
 def _cmp(op: str, cur: Any, want: Any) -> bool:
     if cur is None:
         return False
+    if _NATIVE_RULE_CMP is not None and isinstance(cur, (bool, int, float, str)) and isinstance(want, (bool, int, float, str, type(None))):
+        return bool(_NATIVE_RULE_CMP(op, cur, want))
     try:
         if op == "eq":
             return cur == want
@@ -299,6 +307,10 @@ def _cmp(op: str, cur: Any, want: Any) -> bool:
 
 
 def in_window(now_min: int, after: str, before: str) -> bool:
+    if _NATIVE_RULE_WINDOW is not None:
+        res = _NATIVE_RULE_WINDOW(int(now_min), after, before)
+        if res is not None:
+            return bool(res)
     a, b = _minutes(after), _minutes(before)
     if a <= b:
         return a <= now_min < b
@@ -311,6 +323,20 @@ def _write_key(a: dict[str, Any]) -> tuple[str, str]:
 
 def find_cycle(rules: list[dict[str, Any]]) -> list[str] | None:
     """Rule ids that trigger each other through their own writes, or ``None``."""
+    if _NATIVE_RULE_CYCLE is not None and rules:
+        nodes = [
+            (
+                str(r["id"]),
+                [_write_key(a) for a in (r.get("actions") or ())],
+                [
+                    (str(t["device"]), str(t["prop"]))
+                    for t in (r.get("triggers") or ())
+                    if t.get("type") == "state" and "device" in t and "prop" in t
+                ],
+            )
+            for r in rules
+        ]
+        return _NATIVE_RULE_CYCLE(nodes)
     by_id = {r["id"]: r for r in rules}
     edges: dict[str, set[str]] = {}
     for r in rules:
