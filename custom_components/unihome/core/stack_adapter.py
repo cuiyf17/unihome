@@ -298,9 +298,18 @@ class DiscoveredCentralHubs:
     Reads ``options["central_hosts"]`` and HA's shared Zeroconf cache for ``_miot-central._tcp``
     (zero extra sockets; never advertises)."""
 
-    def __init__(self, hosts: list[Mapping[str, Any]], *, hass: Any = None) -> None:
+    def __init__(
+        self,
+        hosts: list[Mapping[str, Any]],
+        *,
+        hass: Any = None,
+        account: Any = None,
+        probe: Callable[[str, int], Awaitable[bool]] | None = None,
+    ) -> None:
         self._hosts = [dict(h) for h in hosts if h.get("host")]
         self._hass = hass
+        self._account = account
+        self._probe = probe
         self._standby_hosts: set[str] = set()
 
     async def browse(self, service_type: str, timeout: float = 3.0) -> list[Any]:
@@ -325,7 +334,53 @@ class DiscoveredCentralHubs:
                 continue
             seen_hp.add((host, port))
             out.append(ServiceRecord(name=str(h.get("name") or host), host=host, port=port))
+        if not out and self._hass is not None and self._account is not None and callable(self._probe):
+            out.extend(await self._from_account_central_candidates(seen_hp))
         return out
+
+    async def _from_account_central_candidates(self, seen_hp: set[tuple[str, int]]) -> list[Any]:
+        """Fallback TCP probe for cloud-known Xiaomi Central Hubs / built-in router hubs when mDNS is isolated."""
+        from unihome.stack import ServiceRecord
+
+        devs_fn = getattr(self._account, "devices", None)
+        if not callable(devs_fn) or not callable(self._probe):
+            return []
+        candidates: list[tuple[str, int, str]] = []
+        for dev in devs_fn() or ():
+            ip = str(getattr(dev, "ip", "") or "").strip()
+            if not ip or ip.startswith("127."):
+                continue
+            model = str(getattr(dev, "model", "") or "").strip().lower()
+            name = str(getattr(dev, "name", "") or ip).strip()
+            if model.startswith("xiaomi.gateway.hub"):
+                ports = (8883, 18883)
+            elif ".router." in model or model.startswith(("xiaomi.wifispeaker.", "xiaomi.screen.")):
+                ports = (18883,)
+            else:
+                continue
+            for pt in ports:
+                if (ip, pt) not in seen_hp:
+                    candidates.append((ip, pt, name))
+            if len(candidates) >= 8:
+                break
+        if not candidates:
+            return []
+
+        async def _check(ip_s: str, pt_i: int, nm_s: str) -> Any | None:
+            try:
+                if await asyncio.wait_for(self._probe(ip_s, pt_i), timeout=0.6):
+                    return ServiceRecord(name=nm_s, host=ip_s, port=pt_i)
+            except Exception:
+                return None
+            return None
+
+        found = await asyncio.gather(*(_check(ip_s, pt_i, nm_s) for ip_s, pt_i, nm_s in candidates))
+        recs: list[Any] = []
+        for rec in found:
+            if rec is not None and (rec.host, rec.port) not in seen_hp:
+                seen_hp.add((rec.host, rec.port))
+                recs.append(rec)
+        return recs
 
     async def _from_ha_zeroconf(self, service_type: str, timeout: float) -> list[Any]:
         self._standby_hosts = set()
@@ -804,7 +859,7 @@ def make_providers(*, account: Any, options: Mapping[str, Any], spec_loader: Any
         tokens=account,
         cert=account,
         bindkeys=bindkeys,
-        zeroconf=DiscoveredCentralHubs(list(options.get("central_hosts") or []), hass=hass),
+        zeroconf=DiscoveredCentralHubs(list(options.get("central_hosts") or []), hass=hass, account=account, probe=probe),
         probe=probe,
         spec_loader=spec_loader,
         overrides=overrides,

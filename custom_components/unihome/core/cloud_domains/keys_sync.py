@@ -695,42 +695,57 @@ class CloudKeysSyncMixin:
         }
 
     async def _open_sibling_legacy_api(self) -> Any | None:
-        """Return a temporary LegacyApi from ``unihome.video_xiaomi_token`` if matching user_id."""
+        """Return a temporary LegacyApi from ``unihome.cloud_legacy_token`` or ``unihome.video_xiaomi_token``."""
         import pathlib
 
-        tok_path: pathlib.Path | None = None
-        if self.hass is not None:
-            with contextlib.suppress(Exception):
-                tok_path = pathlib.Path(self.hass.config.path(".storage", "unihome.video_xiaomi_token"))
-        if tok_path is None:
-            snap_path = getattr(getattr(self, "_snap_store", None), "path", None)
-            if snap_path:
-                tok_path = pathlib.Path(str(snap_path)).parent / "unihome.video_xiaomi_token"
-        if tok_path is None:
-            return None
-
-        def _read_tok(p: pathlib.Path) -> str | None:
-            return p.read_text(encoding="utf-8") if p.is_file() else None
-
-        try:
-            raw_txt = await asyncio.to_thread(_read_tok, tok_path)
-            if not raw_txt:
-                return None
-            raw_obj = _json_loads(raw_txt)
-        except Exception:
-            return None
-        tok = raw_obj.get("data") if isinstance(raw_obj, Mapping) else None
-        if not isinstance(tok, Mapping) or tok.get("kind") != "legacy":
-            return None
         cur_uid = str(self.data.get("user_id") or "").strip()
-        tok_uid = str(tok.get("user_id") or tok.get("c_user_id") or "").strip()
-        if cur_uid and tok_uid and tok_uid != cur_uid:
+        region = str(self.data.get("region") or "cn")
+
+        def _accept_tok(tok: Any) -> dict[str, Any] | None:
+            if not isinstance(tok, Mapping) or tok.get("kind") != "legacy":
+                return None
+            tok_uid = str(tok.get("user_id") or tok.get("c_user_id") or "").strip()
+            if cur_uid and tok_uid and tok_uid != cur_uid:
+                return None
+            return dict(tok)
+
+        chosen_tok: dict[str, Any] | None = None
+        leg_store = getattr(self, "_legacy_token_store", None)
+        if leg_store is not None:
+            with contextlib.suppress(Exception):
+                chosen_tok = _accept_tok(await leg_store.load())
+
+        if chosen_tok is None:
+            cand_paths: list[pathlib.Path] = []
+            for fname in ("unihome.cloud_legacy_token", "unihome.video_xiaomi_token"):
+                if self.hass is not None:
+                    with contextlib.suppress(Exception):
+                        cand_paths.append(pathlib.Path(self.hass.config.path(".storage", fname)))
+                snap_path = getattr(getattr(self, "_snap_store", None), "path", None)
+                if snap_path:
+                    cand_paths.append(pathlib.Path(str(snap_path)).parent / fname)
+
+            def _read_tok(p: pathlib.Path) -> str | None:
+                return p.read_text(encoding="utf-8") if p.is_file() else None
+
+            for p in cand_paths:
+                try:
+                    raw_txt = await asyncio.to_thread(_read_tok, p)
+                    if not raw_txt:
+                        continue
+                    raw_obj = _json_loads(raw_txt)
+                except Exception:
+                    continue
+                chosen_tok = _accept_tok(raw_obj.get("data") if isinstance(raw_obj, Mapping) else None)
+                if chosen_tok is not None:
+                    break
+
+        if chosen_tok is None:
             return None
         try:
             from unihome.transports.cloud import CloudEndpoints, LegacyApi, LegacyAuth, MemoryTokenStore
 
-            region = str(self.data.get("region") or "cn")
-            return LegacyApi(LegacyAuth(CloudEndpoints.for_region(region), MemoryTokenStore(dict(tok))))
+            return LegacyApi(LegacyAuth(CloudEndpoints.for_region(region), MemoryTokenStore(chosen_tok)))
         except Exception:
             return None
 
@@ -975,8 +990,23 @@ class CloudKeysSyncMixin:
                 })
         return out
 
-    async def async_run_scene(self, scene_id: str, *, home_id: str = "") -> dict[str, Any]:
-        """Trigger a manual Mi Home scene through the logged-in cloud API."""
+    async def async_run_scene(
+        self, scene_id: str, *, home_id: str = "", rt: Any = None
+    ) -> dict[str, Any]:
+        """Trigger a manual Mi Home scene via local Central Hub first, then cloud / sibling RC4 API."""
+        if rt is not None:
+            for tr in getattr(getattr(rt, "stack", None), "transports", None) or ():
+                if str(getattr(getattr(tr, "kind", None), "value", getattr(tr, "kind", ""))) != "central_mips":
+                    continue
+                if not bool(getattr(getattr(tr, "health", None), "connected", False)):
+                    continue
+                tr_run = getattr(tr, "run_scene", None)
+                if callable(tr_run):
+                    with contextlib.suppress(Exception):
+                        loc_res = await tr_run(scene_id)
+                        if isinstance(loc_res, Mapping) and loc_res.get("code") == 0:
+                            return dict(loc_res)
+
         if self.api is None:
             raise LoginError("not logged in to the Xiaomi cloud")
         fn = getattr(self.api, "run_scene", None)
@@ -984,8 +1014,25 @@ class CloudKeysSyncMixin:
             raise LoginError("this cloud login does not support Mi Home scenes")
         try:
             res = await fn(scene_id, home_id=home_id)
+            return res if isinstance(res, dict) else {"result": res}
         except Exception as exc:
             if is_auth_error(exc):
                 self.report_auth_error(exc)
-            raise LoginError(f"scene run failed: {type(exc).__name__}") from exc
-        return res if isinstance(res, dict) else {"result": res}
+                raise LoginError(f"scene run failed: {type(exc).__name__}") from exc
+            leg_api = await self._open_sibling_legacy_api()
+            if leg_api is not None:
+                try:
+                    leg_res = await leg_api.run_scene(scene_id, home_id=home_id)
+                    return leg_res if isinstance(leg_res, dict) else {"result": leg_res}
+                except Exception:
+                    pass
+                finally:
+                    await _close_obj(leg_api)
+            status = getattr(exc, "status", None)
+            code = getattr(exc, "code", None)
+            if getattr(self.api, "style", "") == "oauth" and status in (403, 404):
+                raise LoginError(
+                    "scene run failed: CloudError (OAuth 通道不支持云端场景触发，请在 UniHome 云账号页补充一次「米家扫码登录」或连接本地中枢网关)"
+                ) from exc
+            detail = f" (code={code})" if code is not None else (f" (HTTP {status})" if status is not None else "")
+            raise LoginError(f"scene run failed: {type(exc).__name__}{detail}") from exc

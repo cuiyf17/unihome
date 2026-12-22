@@ -1296,6 +1296,13 @@ function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
     case "button": case "input_button": return wrap(sb(entDomain(e), "press", eid, `${icon("gesture-tap-button", 15)}${esc(s.press)}`, { dis: disHa }, esc));
     case "text":
       return wrap(`<span class="dev-val">${esc(fmtState(st.state, isZh))}</span>`, `<div class="dev-srow"><input type="text" data-bind="lazy.device.txt_${esc(e.key)}" value="${esc(st.state === "unknown" || st.state === "unavailable" ? "" : st.state)}" style="flex:1">${db("text_set", esc(s.apply), { dis: disHa, attrs: `${eidAttr} data-key="${esc(e.key)}"` })}</div>`);
+    case "notify": {
+      const isVirt = /virtual|虚拟事件/i.test(`${e.key || ""} ${e.entity_id || ""} ${e.name || ""}`);
+      const ph = isVirt ? (isZh ? "输入虚拟事件名称（联动米家自动化）…" : "Virtual event name…") : (isZh ? "输入指令或播报文本…" : "Message…");
+      const btnLbl = isVirt ? (isZh ? "触发事件" : "Emit") : (isZh ? "发送" : "Send");
+      const extraA = `${eidAttr} data-key="${esc(e.key)}" data-did="${esc(did)}"${e.siid != null ? ` data-siid="${e.siid}"` : ""}${e.aiid != null ? ` data-aiid="${e.aiid}"` : ""}`;
+      return wrap("", `<div class="dev-srow"><input type="text" data-bind="lazy.device.ntf_${esc(e.key)}" value="${esc(draft[`ntf_${e.key}`] ?? "")}" placeholder="${esc(ph)}" style="flex:1">${db("notify_send", `${icon("play", 14)}${esc(btnLbl)}`, { dis: activeInHa ? disHa : "", attrs: extraA })}</div>`);
+    }
     default: {
       const fp = isFaultEnt(e) ? renderFaultPill(st.state, isZh, esc) : "";
       return wrap(fp || `<span class="dev-val">${esc(fmtState(st.state, isZh, eLbls, panel, eid))}</span>`);
@@ -3355,7 +3362,7 @@ export function classifyDeviceEntities(dev, ents, panel) {
       if (e.settings_group === "noise") { noiseEnts.push(e); continue; }
       const vr = Array.isArray(e.vrange) ? e.vrange : null;
       const hugeRange = vr && !e.unit && (Number(vr[1]) >= 2147483647 || Number(vr[0]) <= -2147483647);
-      if (hugeRange || _NOISE_ENT_RE.test(txt) || (e.platform === "notify" && !isSpkDev)) {
+      if (hugeRange || _NOISE_ENT_RE.test(txt) || (e.platform === "notify" && !isSpkDev && !/virtual|虚拟事件/i.test(txt))) {
         noiseEnts.push(e);
         continue;
       }
@@ -4392,6 +4399,20 @@ export async function handleAction({ fn, el, ds, panel, WS }) {
       return eids.length ? panel._hass.callService("switch", ds.svc, { entity_id: eids }) : undefined;
     }
     case "text_set": return panel._hass.callService("text", "set_value", { entity_id: ds.eid, value: String(draft[`txt_${ds.key}`] ?? "") });
+    case "notify_send": {
+      const msg = String(draft[`ntf_${ds.key}`] ?? "").trim();
+      if (!msg) return;
+      if (ds.eid) {
+        await panel._hass.callService("notify", "send_message", { entity_id: ds.eid, message: msg });
+      } else if (ds.did && ds.siid != null && ds.aiid != null) {
+        await panel._hass.callService("unihome", "call_action", { did: ds.did, siid: Number(ds.siid), aiid: Number(ds.aiid), params: [msg] });
+      } else {
+        return;
+      }
+      draft[`ntf_${ds.key}`] = "";
+      panel._toast(isZh ? `已触发：${msg}` : `Sent: ${msg}`);
+      return renderDlg();
+    }
     case "enable_ent":
       if (!ds.eid) return;
       await panel._ws("config/entity_registry/update", { entity_id: ds.eid, disabled_by: null });

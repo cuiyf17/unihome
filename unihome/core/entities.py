@@ -853,7 +853,9 @@ class _Builder:
 
     def _is_skipped_service(self, svc: SpecService) -> bool:
         if svc.name == "virtual-service" and (
-            getattr(self.spec.urn, "name", "") == "gateway" or self.model.startswith("xiaomi.gateway.")
+            getattr(self.spec.urn, "name", "") == "gateway"
+            or self.model.startswith("xiaomi.gateway.")
+            or _is_central_virtual_service(svc)
         ):
             return False
         return svc.name in _SKIP_SERVICES
@@ -1818,17 +1820,28 @@ def ir_remote_desc(name: str = "IR Remote") -> EntityDesc:
     )
 
 
+def _is_central_virtual_service(svc: SpecService) -> bool:
+    """True for standard MIoT Central Hub virtual-service (000078E0 / emit-virtual-event)."""
+    if svc.name != "virtual-service":
+        return False
+    if str(getattr(svc.urn, "value", "") or "").upper() == "000078E0":
+        return True
+    return any(a.name == "emit-virtual-event" for a in svc.actions.values())
+
+
 def _is_router_device(spec: DeviceSpec, model: str) -> bool:
     ml = (model or "").lower()
     return getattr(spec.urn, "name", "") == "router" or ".router." in ml or "minet" in ml
 
 
 def _apply_router_defaults(spec: DeviceSpec, model: str, ents: list[EntityDesc]) -> list[EntityDesc]:
-    """Demote router indicator lights, noisy events, and diagnostic stats consistently after customizes."""
+    """Demote router indicator lights, noisy events, and diagnostic stats while keeping central virtual events active."""
     if not _is_router_device(spec, model):
         return ents
     for ent in ents:
         svc = spec.services.get(ent.siid)
+        if svc is not None and _is_central_virtual_service(svc):
+            continue
         is_indicator = bool(svc and svc.name == "indicator-light") or ent.options.get("entity_category") == "config"
         if ent.platform is Platform.LIGHT and is_indicator:
             ent.primary = False

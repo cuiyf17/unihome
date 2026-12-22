@@ -758,16 +758,37 @@ class CloudApi(abc.ABC):
                     return _rows(res[key])
         return []
 
+    path_scene_start_legacy = "/scene/start"
+
     async def run_scene(self, scene_id: str, *, home_id: str = "") -> dict[str, Any]:
-        """Trigger one manual Mi Home scene in the cloud."""
+        """Trigger one manual Mi Home scene in the cloud (Scene 2.0 + Scene 1.0 fallback)."""
         sid = str(scene_id or "").strip()
         if not sid:
             raise CloudError("run_scene: scene_id is required")
         payload: dict[str, Any] = {"scene_id": sid, "trigger_key": "user.click"}
         if home_id:
             payload["home_id"] = str(home_id)
-        res = _result(await self._call(self.path_scene_run, payload), "run_scene")
-        return res if isinstance(res, dict) else {"result": res}
+        try:
+            res = _result(await self._call(self.path_scene_run, payload), "run_scene")
+            return res if isinstance(res, dict) else {"result": res}
+        except CloudError as first_err:
+            if isinstance(first_err, AuthError) or first_err.status in (401, 403, 404):
+                raise
+            fallbacks: list[tuple[str, dict[str, Any]]] = []
+            if sid.isdigit():
+                fallbacks.append((self.path_scene_run, {"scene_id": int(sid), "trigger_key": "user.click"}))
+            elif home_id:
+                fallbacks.append((self.path_scene_run, {"scene_id": sid, "trigger_key": "user.click"}))
+            us_val: int | str = int(sid) if sid.isdigit() else sid
+            fallbacks.append((self.path_scene_start_legacy, {"us_id": us_val, "key": "user.click"}))
+            for fb_path, fb_body in fallbacks:
+                try:
+                    res = _result(await self._call(fb_path, fb_body), "run_scene")
+                    return res if isinstance(res, dict) else {"result": res}
+                except CloudError as fb_err:
+                    if isinstance(fb_err, AuthError):
+                        raise
+            raise first_err
 
     async def ble_bindkey(self, did: str, *, pdid: int = 1) -> str | None:
         from unihome.ble.mibeacon import is_placeholder_bindkey

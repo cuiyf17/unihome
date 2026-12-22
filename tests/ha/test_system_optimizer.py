@@ -273,12 +273,34 @@ def test_issue_115_gateway_virtual_service_exposed_while_router_skipped() -> Non
     assert "notify_4_1" in gw_keys and gw_keys["notify_4_1"].disabled is False
     assert "sensor_4_1" not in gw_keys and "text_4_1" not in gw_keys
 
-    router_spec = DeviceSpec(
+    # Built-in Central Hub routers (e.g. BE6500 Pro xiaomi.router.rd08 with 000078E0) expose virtual-service too
+    router_hub_spec = DeviceSpec(
         urn=Urn.parse("urn:miot-spec-v2:device:router:0000A036:xiaomi-rd08:1"),
         description="Router",
-        services={4: gw_spec.services[4]},
+        services={7: SpecService(
+            siid=7,
+            urn=Urn.parse("urn:miot-spec-v2:service:virtual-service:000078E0:xiaomi-rd08:1"),
+            description="Virtual Service",
+            properties={1: SpecProperty(siid=7, piid=1, urn=Urn.parse("urn:miot-spec-v2:property:virtual-param:00000259:xiaomi-rd08:1"), description="Param", format="string", access=())},
+            actions={1: SpecAction(siid=7, aiid=1, urn=Urn.parse("urn:miot-spec-v2:action:emit-virtual-event:000028A1:xiaomi-rd08:1"), description="Emit Virtual Event", in_=(1,))},
+            events={1: SpecEvent(siid=7, eiid=1, urn=Urn.parse("urn:miot-spec-v2:event:virtual-event:00005069:xiaomi-rd08:1"), description="Virtual Event", arguments=(1,))},
+        )},
     )
-    assert build_entities(router_spec, "xiaomi.router.rd08") == []
+    r_keys = {e.key: e for e in build_entities(router_hub_spec, "xiaomi.router.rd08")}
+    assert "notify_7_1" in r_keys and r_keys["notify_7_1"].disabled is False
+    assert "event_7_1" in r_keys and r_keys["event_7_1"].disabled is False
+
+    non_hub_router_spec = DeviceSpec(
+        urn=Urn.parse("urn:miot-spec-v2:device:router:0000A036:xiaomi-rn06:1"),
+        description="Router",
+        services={7: SpecService(
+            siid=7,
+            urn=Urn.parse("urn:miot-spec-v2:service:virtual-service:00007899:xiaomi-rn06:1"),
+            description="Non-Central Virtual",
+            actions={1: SpecAction(siid=7, aiid=1, urn=Urn.parse("urn:miot-spec-v2:action:post-event:00002801:xiaomi-rn06:1"), description="Post", in_=(1,))},
+        )},
+    )
+    assert build_entities(non_hub_router_spec, "xiaomi.router.rn06") == []
 
 
 def test_issue_111_last_day_cost_sensor_and_hub(tmp_path: Path) -> None:

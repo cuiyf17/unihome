@@ -107,7 +107,7 @@ def resolve_event_type(
 
 
 _NAME_ARG_KEYS = ("source_name", "scene_name", "name")
-_NAME_PROP_HINTS = ("name", "scene", "source")
+_NAME_PROP_HINTS = ("name", "scene", "source", "virtual-param")
 
 
 def source_name(ev: Any, spec: Any = None) -> str | None:
@@ -188,14 +188,18 @@ def event_attributes(ev: Any, spec: Any = None) -> dict[str, Any]:
                         )
                         else None
                     )
+                    raw_name = str(getattr(prop, "name", "") or "").strip().lower()
                     if isinstance(label, str) and label.strip():
                         lbl = label.strip()
                         _set_preserving(attrs, f"arg_{piid}_label", lbl, piid=piid)
-                        raw_name = str(getattr(prop, "name", "") or "").strip().lower()
                         if raw_name:
                             _set_preserving(attrs, raw_name.replace("-", "_"), lbl, piid=piid)
                         if raw_name == "operation-method" and "method" not in attrs:
                             _set_preserving(attrs, "method", lbl, piid=piid)
+                    elif raw_name == "virtual-param" and isinstance(val, str) and val.strip():
+                        v_clean = val.strip()
+                        _set_preserving(attrs, "virtual_param", v_clean, piid=piid)
+                        _set_preserving(attrs, "event_name", v_clean, piid=piid)
             for k, v in a.items():
                 if k not in ("action", "piid", "value") and isinstance(k, str):
                     _set_preserving(attrs, k, v, piid=piid)
@@ -214,6 +218,8 @@ class UniHomeEvent(UniHomeEntity, EventEntity):
         "arguments",
         "source",
         "source_name",
+        "virtual_param",
+        "event_name",
         "angle",
         "side",
         "from_side",

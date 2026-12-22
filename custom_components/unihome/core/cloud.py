@@ -102,6 +102,7 @@ def _active_xiaomi_home_client_ids(hass: Any) -> set[str]:
 
 SNAPSHOT_KEY = "unihome.cloud_account"
 TOKEN_KEY = "unihome.cloud_token"
+LEGACY_BACKUP_TOKEN_KEY = "unihome.cloud_legacy_token"
 STORE_VERSION = 1
 QR_MAX_BYTES = 256 * 1024
 _STALE_SNAPSHOT = object()
@@ -1107,6 +1108,7 @@ class CloudAccountManager(
 
         self._snap_store = store_factory(SNAPSHOT_KEY)
         self.token_store = StoreTokenStore(store_factory(TOKEN_KEY))
+        self._legacy_token_store = StoreTokenStore(store_factory(LEGACY_BACKUP_TOKEN_KEY))
         self._login_factory = login_factory
         self._sync = sync
         self._init_sync = sync
@@ -1394,6 +1396,8 @@ class CloudAccountManager(
                         await self.token_store.save(prev_tok)
                     else:
                         await self.token_store.clear()
+            with contextlib.suppress(Exception):
+                await self._legacy_token_store.clear()
             _LOG.warning("imported xiaomi_home session could not be restored: %s", type(exc).__name__)
             return False
         if wants_3:

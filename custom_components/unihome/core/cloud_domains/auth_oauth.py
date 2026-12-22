@@ -187,6 +187,11 @@ class CloudAuthOAuthMixin:
         if method not in self.methods(region):
             raise LoginError(f"{method} login is not available")
         await self._gc_logins()
+        if method == "oauth" and getattr(self, "_legacy_token_store", None) is not None:
+            with contextlib.suppress(Exception):
+                cur_tok = await self.token_store.load()
+                if isinstance(cur_tok, Mapping) and cur_tok.get("kind") == "legacy":
+                    await self._legacy_token_store.save(dict(cur_tok))
         mgr = self._login_factory(region, self.token_store)
         try:
             start = await mgr.start(method)
@@ -281,6 +286,29 @@ class CloudAuthOAuthMixin:
                     )
                 except Exception as err:
                     _LOG.debug("post-login ble_mesh_keys sync skipped: %s", err)
+            if getattr(api, "style", "") == "legacy" and getattr(self, "_legacy_token_store", None) is not None:
+                with contextlib.suppress(Exception):
+                    cur_tok = await self.token_store.load()
+                    if isinstance(cur_tok, Mapping) and cur_tok.get("kind") == "legacy":
+                        await self._legacy_token_store.save(dict(cur_tok))
+            elif getattr(api, "style", "") == "oauth" and not merged.get("scenes"):
+                leg_scene_api = await self._open_sibling_legacy_api()
+                if leg_scene_api is not None:
+                    try:
+                        from unihome.transports.cloud.account import _parse_scenes
+
+                        seen_sc: dict[str, dict[str, str]] = {}
+                        hids = [str(h.get("id") or "") for h in (merged.get("homes") or ()) if isinstance(h, Mapping) and h.get("id")] or [None]
+                        for hid in hids:
+                            raw_sc = await leg_scene_api.list_scenes(hid)
+                            for sc in _parse_scenes(raw_sc, default_home_id=hid or ""):
+                                seen_sc.setdefault(sc.id, {"id": sc.id, "name": sc.name, "home_id": sc.home_id, "icon": sc.icon})
+                        if seen_sc:
+                            merged["scenes"] = list(seen_sc.values())
+                    except Exception as sc_err:
+                        _LOG.debug("post-oauth sibling legacy scene sync skipped: %s", type(sc_err).__name__)
+                    finally:
+                        await _close_obj(leg_scene_api)
             await self._commit_snapshot(merged, new_api=api, allow_session=True)
             if removed_dids:
                 self._pending_removed_dids = removed_dids

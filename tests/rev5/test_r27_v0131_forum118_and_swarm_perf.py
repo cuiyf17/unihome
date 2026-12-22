@@ -658,10 +658,10 @@ async def test_router_entity_registry_cleanup_on_add_device(hass) -> None:
             ),
             7: SpecService(
                 siid=7,
-                urn=Urn.parse("urn:miot-spec-v2:service:virtual-service:000078E0:xiaomi-rd08:1"),
-                description="Virtual Service",
-                actions={1: SpecAction(siid=7, aiid=1, urn=Urn.parse("urn:miot-spec-v2:action:emit-virtual-event:000028A1:xiaomi-rd08:1"), description="Emit Virtual Event")},
-                events={1: SpecEvent(siid=7, eiid=1, urn=Urn.parse("urn:miot-spec-v2:event:virtual-event:00005069:xiaomi-rd08:1"), description="Virtual Event", arguments=())},
+                urn=Urn.parse("urn:miot-spec-v2:service:virtual-service:00007899:xiaomi-rd08:1"),
+                description="Legacy Non-Central Virtual Service",
+                actions={1: SpecAction(siid=7, aiid=1, urn=Urn.parse("urn:miot-spec-v2:action:post-event:00002801:xiaomi-rd08:1"), description="Post Event")},
+                events={1: SpecEvent(siid=7, eiid=1, urn=Urn.parse("urn:miot-spec-v2:event:virtual-event:00005099:xiaomi-rd08:1"), description="Virtual Event", arguments=())},
             ),
         },
     )

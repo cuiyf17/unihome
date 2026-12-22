@@ -56,7 +56,12 @@ class UniHomeScene(Scene):
         if acc is None or not hasattr(acc, "async_run_scene"):
             raise HomeAssistantError("not logged in to the Xiaomi cloud")
         try:
-            await acc.async_run_scene(self.scene_id, home_id=self.home_id)
+            from ._util import accepts_kw
+
+            if accepts_kw(acc.async_run_scene, "rt"):
+                await acc.async_run_scene(self.scene_id, home_id=self.home_id, rt=self.rt)
+            else:
+                await acc.async_run_scene(self.scene_id, home_id=self.home_id)
         except Exception as exc:
             raise HomeAssistantError(f"UniHome: scene {self.name} failed: {exc}") from exc
 
