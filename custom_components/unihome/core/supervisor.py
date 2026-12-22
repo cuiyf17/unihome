@@ -26,9 +26,6 @@ import contextlib
 import logging
 import statistics
 import threading
-import itertools
-import weakref
-
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -41,32 +38,6 @@ from unihome.core.device_classify import (
 )
 
 from .stack_adapter import kind_str
-
-_TRANSPORT_UID_SEQ = itertools.count(1)
-_TRANSPORT_UID_WEAK: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
-
-
-def _transport_uid(t: Any) -> int:
-    """Monotonic non-reusable instance token avoiding GC ``id(t)`` memory-address reuse collisions."""
-    uid = getattr(t, "_uh_watch_uid", None)
-    if isinstance(uid, int):
-        return uid
-    try:
-        uid = next(_TRANSPORT_UID_SEQ)
-        object.__setattr__(t, "_uh_watch_uid", uid)
-        return uid
-    except Exception:
-        pass
-    try:
-        existing = _TRANSPORT_UID_WEAK.get(t)
-        if existing is not None:
-            return existing
-        uid = next(_TRANSPORT_UID_SEQ)
-        _TRANSPORT_UID_WEAK[t] = uid
-        return uid
-    except TypeError:
-        return id(t)
-
 
 _LOG = logging.getLogger(__name__)
 _LOCAL_DIRECT_KINDS = frozenset({"miio_lan", "central_mips", "gateway_root", "xiaomihub"})
@@ -187,6 +158,7 @@ class PathWatch:
         self._down_since: dict[int, float] = {}      # first tick of the current outage
         self._kind_of: dict[int, str] = {}
         self._ever_up: set[int] = set()
+        self._refs: dict[int, Any] = {}              # pin instance lifetime until forget()
         self.reconnects: dict[str, int] = collections.Counter()
         # kind -> last tick at which every instance of that kind is down
         self.kind_down_seen: dict[str, float] = {}
@@ -200,7 +172,8 @@ class PathWatch:
         back: list[tuple[Any, bool]] = []
         kinds_up: dict[str, bool] = {}
         for _name, t in transports:
-            key = _transport_uid(t)
+            key = id(t)
+            self._refs[key] = t
             kind = kind_str(getattr(t, "kind", "?"))
             self._kind_of[key] = kind
             up = bool(getattr(getattr(t, "health", None), "connected", False))
@@ -229,7 +202,8 @@ class PathWatch:
         A drop is recorded at once, so short outages between looks still count and the next
         :meth:`observe` reports the path as back. When the last instance of a kind comes back,
         the replay bound advances to that moment."""
-        key = _transport_uid(t)
+        key = id(t)
+        self._refs[key] = t
         now = self.clock()
         kind = kind_str(getattr(t, "kind", "?"))
         self._kind_of[key] = kind
@@ -251,16 +225,17 @@ class PathWatch:
 
     def forget(self, t: Any) -> None:
         """Drop the records of a path that left the router (rescan, rebuild)."""
-        key = _transport_uid(t)
+        key = id(t)
         self._up.pop(key, None)
         self._down_seen.pop(key, None)
         self._down_since.pop(key, None)
         self._kind_of.pop(key, None)
+        self._refs.pop(key, None)
         self._ever_up.discard(key)
 
     def down_since(self, t: Any) -> float | None:
         """Clock value the current outage of ``t`` started at, or ``None`` when it is up."""
-        return self._down_since.get(_transport_uid(t))
+        return self._down_since.get(id(t))
 
     def all_up(self) -> bool:
         """True when the last look found every path up (also with no path at all)."""
@@ -268,7 +243,7 @@ class PathWatch:
 
     def down_for(self, t: Any) -> float:
         """Seconds the instance has been seen down without a break (0 when up)."""
-        since = self._down_since.get(_transport_uid(t))
+        since = self._down_since.get(id(t))
         return 0.0 if since is None else max(0.0, self.clock() - since)
 
     def replay_bound(self, kind: str) -> float | None:
@@ -931,11 +906,11 @@ class Supervisor:
 
     def _sync_paths(self, paths: list[tuple[str, Any]]) -> None:
         """Subscribe to paths that joined the router, drop the ones that left."""
-        path_ids = tuple(_transport_uid(t) for _, t in paths)
+        path_ids = tuple(id(t) for _, t in paths)
         if path_ids == self._path_ids:
             return
         self._path_ids = path_ids
-        current: dict[int, Any] = {_transport_uid(t): t for _, t in paths}
+        current: dict[int, Any] = {id(t): t for _, t in paths}
         for key in [k for k in self._subs if k not in current]:
             t, unsub = self._subs.pop(key)
             self.watch.forget(t)
@@ -1048,7 +1023,7 @@ class Supervisor:
         if h is None or self._stopped:
             return
         if not self._polled:
-            cur_path_ids = tuple(_transport_uid(t) for _, t in self.rt._router_transports())
+            cur_path_ids = tuple(id(t) for _, t in self.rt._router_transports())
             if cur_path_ids == self._path_ids:
                 return
         self._quiet = 0

@@ -29,9 +29,6 @@ STORE_KEY = f"{DOMAIN}.haier_account"
 INJECT_HAIER_CLOUD = "haier_cloud_client"
 
 
-_GLOBAL_HAIER_LOCAL_KEYS: dict[str, dict[str, Any]] = {}
-
-
 def cache_haier_local_key(
     hass: Any,
     *,
@@ -40,20 +37,17 @@ def cache_haier_local_key(
     key: str = "",
     vers: int | None = None,
 ) -> None:
-    """Record a Haier localKey in the private runtime vault (never in public options)."""
+    """Mirror a Haier localKey into the per-hass runtime vault."""
     clean_key = str(key or "").strip()
-    if not clean_key:
+    if not clean_key or hass is None or not isinstance(getattr(hass, "data", None), dict):
         return
     rec: dict[str, Any] = {"key": clean_key}
     if vers is not None:
         rec["localkey_version"] = int(vers)
-    buckets = [_GLOBAL_HAIER_LOCAL_KEYS]
-    if hass is not None and isinstance(getattr(hass, "data", None), dict):
-        buckets.append(hass.data.setdefault(DOMAIN, {}).setdefault("_haier_local_keys", {}))
+    bucket = hass.data.setdefault(DOMAIN, {}).setdefault("_haier_local_keys", {})
     for ident in (_norm_did(mac), _norm_did(host)):
         if ident:
-            for b in buckets:
-                b[ident] = dict(rec)
+            bucket[ident] = dict(rec)
 
 
 def resolve_haier_local_key(
@@ -63,23 +57,22 @@ def resolve_haier_local_key(
     host: Any = "",
     fallback: Any = "",
 ) -> str:
-    """Resolve a Haier localKey from private Store cache first, falling back to *fallback*."""
+    """Resolve a Haier localKey from *fallback* or per-hass private Store cache."""
     fb = str(fallback or "").strip()
     if fb:
         return fb
-    buckets: list[Mapping[str, Any]] = []
-    if hass is not None and isinstance(getattr(hass, "data", None), Mapping):
-        dom = hass.data.get(DOMAIN)
-        if isinstance(dom, Mapping) and isinstance(dom.get("_haier_local_keys"), Mapping):
-            buckets.append(dom["_haier_local_keys"])
-    buckets.append(_GLOBAL_HAIER_LOCAL_KEYS)
+    if hass is None or not isinstance(getattr(hass, "data", None), Mapping):
+        return ""
+    dom = hass.data.get(DOMAIN)
+    bucket = dom.get("_haier_local_keys") if isinstance(dom, Mapping) else None
+    if not isinstance(bucket, Mapping):
+        return ""
     for ident in (_norm_did(mac), _norm_did(host)):
         if not ident:
             continue
-        for b in buckets:
-            hit = b.get(ident)
-            if isinstance(hit, Mapping) and hit.get("key"):
-                return str(hit["key"])
+        hit = bucket.get(ident)
+        if isinstance(hit, Mapping) and hit.get("key"):
+            return str(hit["key"])
     return ""
 
 
@@ -477,34 +470,21 @@ class HaierAccountManager:
                         loaded += 1
                     break
             migrated_keys: dict[str, tuple[str, int | None]] = {}
-            scrubbed_devs: list[dict[str, Any]] = []
-            saw_plaintext = False
             for d in devs:
                 if not isinstance(d, Mapping):
                     continue
-                d_copy = dict(d)
-                raw_k = str(d_copy.get("key") or "").strip()
+                raw_k = str(d.get("key") or "").strip()
                 if raw_k:
-                    saw_plaintext = True
-                    ident = _norm_did(d_copy.get("mac")) or _norm_did(d_copy.get("host"))
-                    raw_v = d_copy.get("localkey_version")
+                    ident = _norm_did(d.get("mac")) or _norm_did(d.get("host"))
+                    raw_v = d.get("localkey_version")
                     vers = int(raw_v) if isinstance(raw_v, int) and not isinstance(raw_v, bool) else None
                     if ident:
                         migrated_keys[ident] = (raw_k, vers)
                     cache_haier_local_key(
-                        self.hass, mac=d_copy.get("mac"), host=d_copy.get("host"), key=raw_k, vers=vers
+                        self.hass, mac=d.get("mac"), host=d.get("host"), key=raw_k, vers=vers
                     )
-                    d_copy["key"] = ""
-                    d_copy["has_key"] = True
-                scrubbed_devs.append(d_copy)
             if migrated_keys:
                 await self.async_save_local_keys(migrated_keys)
-            if saw_plaintext and isinstance(haier_opts, Mapping):
-                new_haier = {**dict(haier_opts), "devices": scrubbed_devs}
-                rt = getattr(self.entry, "runtime_data", None)
-                if rt is not None and isinstance(getattr(rt, "applied_options", None), dict):
-                    rt.applied_options["haier"] = new_haier
-                update_entry_options(self.hass, self.entry, haier=new_haier)
         return loaded
 
     async def async_status(self) -> dict[str, Any]:
@@ -614,9 +594,9 @@ class HaierAccountManager:
                 cache_haier_local_key(
                     self.hass, mac=d.get("mac"), host=d.get("host"), key=new_key, vers=new_vers
                 )
-                if d.get("key"):
-                    d["key"] = ""
-                d["has_key"] = bool(new_key)
+                if d.get("key") != new_key:
+                    d["key"] = new_key
+                    key_changed = True
                 if new_vers is not None and d.get("localkey_version") != int(new_vers):
                     d["localkey_version"] = int(new_vers)
                     key_changed = True
@@ -819,17 +799,20 @@ class HaierAccountManager:
         vault_updates: dict[str, tuple[str, int | None]] = {}
         live_keys_by_ident: dict[str, str] = {}
         for d in devs:
-            raw_k = resolve_haier_local_key(self.hass, mac=d.get("mac"), host=d.get("host"), fallback=d.get("key"))
+            raw_k = resolve_haier_local_key(
+                self.hass, mac=d.get("mac"), host=d.get("host"), fallback=d.get("key")
+            )
             raw_v = d.get("localkey_version")
             vers_int = int(raw_v) if isinstance(raw_v, int) and not isinstance(raw_v, bool) else None
             if raw_k:
+                d["key"] = raw_k
                 ident_k = _norm_did(d.get("mac")) or _norm_did(d.get("host"))
                 if ident_k:
                     vault_updates[ident_k] = (raw_k, vers_int)
                     live_keys_by_ident[ident_k] = raw_k
-                cache_haier_local_key(self.hass, mac=d.get("mac"), host=d.get("host"), key=raw_k, vers=vers_int)
-                d["has_key"] = True
-            d["key"] = ""
+                cache_haier_local_key(
+                    self.hass, mac=d.get("mac"), host=d.get("host"), key=raw_k, vers=vers_int
+                )
         if vault_updates:
             await self.async_save_local_keys(vault_updates)
 

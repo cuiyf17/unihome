@@ -2526,13 +2526,14 @@ def ws_haier_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> N
         if existing is not None
         else str(msg.get("key") or "")
     )
-    mac_val = str(msg.get("mac") or "").strip() or (str(existing.get("mac") or "").strip() if existing else "")
+    mac_val = str(msg.get("mac") or "").strip() or (
+        str(existing.get("mac") or "").strip() if existing else ""
+    )
     rec = {
         "host": host,
         "port": port,
         "mac": mac_val,
-        "key": "",
-        "has_key": bool(final_key),
+        "key": final_key,
         "model": str(msg.get("model") or "LHPA200-1.0HU1").strip(),
         "name": str(msg.get("name") or "").strip() or (existing.get("name") if existing else ""),
         "enabled": bool(msg.get("enabled", True)),
@@ -2551,7 +2552,8 @@ def ws_haier_save(hass: HomeAssistant, connection: Any, msg: dict, rt: Any) -> N
         cache_haier_local_key(hass, mac=mac_val, host=host, key=final_key, vers=vers_int)
         if hasattr(hass, "async_create_task") and getattr(rt, "entry", None) is not None:
             ident_k = mac_val or host
-            hass.async_create_task(haier_manager(hass, rt.entry).async_save_local_keys({ident_k: (final_key, vers_int)}))
+            mgr = haier_manager(hass, rt.entry)
+            hass.async_create_task(mgr.async_save_local_keys({ident_k: (final_key, vers_int)}))
     if existing is not None:
         existing.update(rec)
     else:
