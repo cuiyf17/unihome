@@ -7,6 +7,14 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-22
+
+### Fixed
+- **Rooted Gateway MQTT Auto-Recovery (`Issue #130`, Real-Hardware Hardening)**:
+  - Detect and launch `/data/openmiio_agent` when stock `/bin/mosquitto` runs bound to `127.0.0.1:1883` after power loss on `lumi.gateway.mgl03` / `mcn001` / `mgl001` (re-patching `/tmp/mosquitto` to `0.0.0.0:1883` and restoring BLE/Mesh/Z3 MQTT bridging instead of aborting as `service_running_port_unreachable`).
+  - Add default `"admin"` password fallback to `TelnetShell.connect()` on `mgl03`, `SshShell` -> `TelnetShell` fallback on `multimode_gw2` (`mcn001`/`mgl001`), IPv4-mapped IPv6 (`::ffff:127.0.0.1`) loopback detection, stripped-BusyBox TCP reachability fallback, and `"status": "idle"` schema consistency on `GatewayRootTransport.recovery_snapshot()`.
+- **BLE SIG Mesh Lightness Stability**: Suppress spurious non-transition `1..100` `0x824E`/`0x8260` broadcasts on confirmed 16-bit (`> 100`) lights across `BleAdapter`, `EsphomeMeshTransport`, and `smarthome-core` (`b9fbe36`), while preserving `0..100` percentage scaling for `wy0*` OEM lights.
+
 ## [1.0.1] - 2026-12-22
 
 ### Added

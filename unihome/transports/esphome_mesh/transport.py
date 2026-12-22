@@ -307,6 +307,7 @@ class EspHomeMeshTransport(Transport):
         self._heard_prop_key_ts: dict[tuple[str, int, int], float] = {}
         self._unreachable_dids: set[str] = set()
         self._reset_dids: set[str] = set()
+        self._sig_u16_seen: set[str] = set()
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str]] = collections.OrderedDict()
         self._cached_props: collections.OrderedDict[tuple[str, int, int], Any] = collections.OrderedDict()
         self._cached_prop_ts: dict[tuple[str, int, int], float] = {}
@@ -883,25 +884,33 @@ class EspHomeMeshTransport(Transport):
             val = meshmod.decode_miot_value(fmt, bytes(d.get("raw") or b""), miot_type=d.get("miot_type"))
             if val is not None:
                 self._check_verify_prop(dev, siid, piid, val, unsolicited=unsolicited)
-        elif kind == "lightness":
-            bri = meshmod.sig_lightness_to_miot(
-                d["lightness"],
-                dev.formats,
-                getattr(dev, "prop_ranges", None),
-                (2, 2),
-                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(dev, "model", "")),
+        elif kind in ("lightness", "ctl"):
+            pct_scale = meshmod.is_pct_sig_lightness_model(getattr(dev, "model", ""))
+            raw_l = int(d["lightness"])
+            u16_seen = getattr(self, "_sig_u16_seen", None)
+            if u16_seen is None:
+                u16_seen = set()
+                self._sig_u16_seen = u16_seen
+            raw_u16_spec = meshmod.sig_lightness_uses_raw_u16(
+                dev.formats, getattr(dev, "prop_ranges", None), (2, 2)
             )
-            self._check_verify_prop(dev, 2, 2, bri, unsolicited=unsolicited)
-        elif kind == "ctl":
-            bri = meshmod.sig_lightness_to_miot(
-                d["lightness"],
-                dev.formats,
-                getattr(dev, "prop_ranges", None),
-                (2, 2),
-                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(dev, "model", "")),
-            )
-            self._check_verify_prop(dev, 2, 2, bri, unsolicited=unsolicited)
-            self._check_verify_prop(dev, 2, 3, d["temperature"], unsolicited=unsolicited)
+            suppress_bri = False
+            if not pct_scale and not raw_u16_spec:
+                if raw_l > 100:
+                    u16_seen.add(dev.did)
+                elif "target_lightness" not in d and 1 <= raw_l <= 100 and dev.did in u16_seen:
+                    prev_bri = getattr(self, "_cached_props", {}).get((dev.did, 2, 2))
+                    if isinstance(prev_bri, (int, float)) and not isinstance(prev_bri, bool) and prev_bri > 1:
+                        suppress_bri = True
+            elif raw_l > 100:
+                pct_scale = False
+            if not suppress_bri:
+                bri = meshmod.sig_lightness_to_miot(
+                    raw_l, dev.formats, getattr(dev, "prop_ranges", None), (2, 2), pct_scale=pct_scale
+                )
+                self._check_verify_prop(dev, 2, 2, bri, unsolicited=unsolicited)
+            if kind == "ctl":
+                self._check_verify_prop(dev, 2, 3, d["temperature"], unsolicited=unsolicited)
         elif kind == "ctl_temp":
             self._check_verify_prop(dev, 2, 3, d["temperature"], unsolicited=unsolicited)
         elif kind == "light_hsl":

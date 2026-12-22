@@ -224,17 +224,38 @@ class TelnetShell:
                     [("shell", shell_needles), ("fail", fail_needles), ("login", login_needles)],
                     timeout=10,
                 )
-            if kind in ("fail", "login") and self.username == "root":
-                # Realtek M1S (lumi.gateway.acn01) uses "admin" instead of "root".
+            if kind in ("fail", "login") and self.username == "admin" and self._password == "":
+                # Xiaomi Multimode Gateway (mgl03) stock firmware often sets admin password to "admin".
                 if kind == "fail":
                     with contextlib.suppress(ConnectionError, TimeoutError):
                         kind, _ = await self._read_until_any([("login", login_needles)], timeout=2.0)
                 if kind == "login":
-                    admin_shell_needles = (
-                        (self._shell_prompt, b"$ ")
-                        if self._shell_prompt == b"#"
-                        else (self._shell_prompt,)
-                    )
+                    with contextlib.suppress(ConnectionError, TimeoutError):
+                        await self._send_line("admin")
+                        kind, _ = await self._read_until_any(
+                            [("password", pw_needles), ("shell", shell_needles), ("fail", fail_needles)],
+                            timeout=10,
+                        )
+                        if kind == "password":
+                            await self._send_line("admin")
+                            kind, _ = await self._read_until_any(
+                                [("shell", shell_needles), ("fail", fail_needles), ("login", login_needles)],
+                                timeout=10,
+                            )
+            if kind in ("fail", "login") and self.username == "root":
+                # Realtek M1S / mgl03 uses "admin" (with empty password or default "admin") instead of "root".
+                admin_shell_needles = (
+                    (self._shell_prompt, b"$ ")
+                    if self._shell_prompt == b"#"
+                    else (self._shell_prompt,)
+                )
+                admin_pws = ("", "admin") if self._password == "" else (self._password,)
+                for admin_pw in admin_pws:
+                    if kind == "fail":
+                        with contextlib.suppress(ConnectionError, TimeoutError):
+                            kind, _ = await self._read_until_any([("login", login_needles)], timeout=2.0)
+                    if kind != "login":
+                        break
                     with contextlib.suppress(ConnectionError, TimeoutError):
                         await self._send_line("admin")
                         kind, _ = await self._read_until_any(
@@ -242,11 +263,13 @@ class TelnetShell:
                             timeout=10,
                         )
                         if kind == "password":
-                            await self._send_line(self._password)
+                            await self._send_line(admin_pw)
                             kind, _ = await self._read_until_any(
                                 [("shell", admin_shell_needles), ("fail", fail_needles), ("login", login_needles)],
                                 timeout=10,
                             )
+                    if kind == "shell":
+                        break
             if kind != "shell":
                 raise PermissionError("telnet authentication failed")
         except BaseException:

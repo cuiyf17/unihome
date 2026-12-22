@@ -1634,7 +1634,7 @@ class GatewayRootTransport(Transport):
         fn = getattr(self.bridge, "recovery_snapshot", None)
         if callable(fn):
             return fn()
-        return {"enabled": bool(self.config.auto_recover_mqtt), "state": "idle"}
+        return {"enabled": bool(self.config.auto_recover_mqtt), "status": "idle"}
 
     def set_auto_recover_mqtt(self, enabled: bool) -> None:
         self.config.auto_recover_mqtt = bool(enabled)

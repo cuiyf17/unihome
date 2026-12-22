@@ -522,3 +522,146 @@ async def test_ws_gateway_control_auto_recover_and_manual_recover(monkeypatch) -
     assert gw_row["auto_recover_mqtt"] is True
     assert gw_row["mqtt_recovery"]["status"] == "recovered"
     assert FAKE_TOKEN not in str(gw_row)
+
+
+async def test_recover_launches_openmiio_agent_when_stock_mosquitto_on_loopback() -> None:
+    """On real lumi.gateway.mgl03 after power loss, stock /bin/mosquitto runs on 127.0.0.1:1883
+    while /data/openmiio_agent is stopped. Recovery must start openmiio_agent instead of aborting."""
+    mgr = RootManager()
+    dev = DeviceInfo(did="gw1", model="lumi.gateway.mgl03", ip="10.0.0.20", token=FAKE_TOKEN)
+    runner = _ScriptedRunner(
+        run_results=[
+            ShellResult(
+                stdout=(
+                    "__LISTEN__\ntcp 0 0 127.0.0.1:1883 0.0.0.0:* LISTEN\n"
+                    "__PROC__\n88\n"
+                    "__OPENMIIO__\nbin\n"
+                ),
+                exit_code=0,
+            ),
+            ShellResult(stdout="", exit_code=0),
+            ShellResult(
+                stdout=(
+                    "__LISTEN__\ntcp 0 0 0.0.0.0:1883 0.0.0.0:* LISTEN\n"
+                    "__PROC__\n512\n"
+                    "__OPENMIIO__\nbin\n510\n"
+                ),
+                exit_code=0,
+            ),
+        ]
+    )
+    res = await mgr.recover_mqtt_service(dev, runner=runner, settle_s=0.0)
+    assert res.ok is True
+    assert res.status == "recovered"
+    assert res.started_daemon is True
+    assert "openmiio_agent" in res.reason
+    assert runner.ran[1] == mgr.openmiio_startup_step().command
+
+
+def test_ipv4_mapped_loopback_and_transport_idle_snapshot_schema() -> None:
+    pub, lo, run, lst = _classify_mqtt_probe(
+        "__LISTEN__\ntcp6 0 0 ::ffff:127.0.0.1:1883 :::* LISTEN\n__PROC__\n99\n",
+        1883,
+    )
+    assert (pub, lo, run) == (False, True, True)
+    assert lst == ("::ffff:127.0.0.1:1883",)
+
+    bus = EventBus()
+    tr = GatewayRootTransport(bus, GatewayRootConfig(host="10.0.0.20", auto_recover_mqtt=True))
+    tr.bridge = SimpleNamespace()  # without recovery_snapshot method
+    snap = tr.recovery_snapshot()
+    assert snap == {"enabled": True, "status": "idle"}
+
+
+async def test_telnet_shell_admin_default_password_fallback(monkeypatch) -> None:
+    import asyncio as _aio
+    from unihome.transports.gateway_root import shell as sh_mod
+    from unihome.transports.gateway_root.shell import TelnetShell
+
+    sent_lines: list[str] = []
+    reader = _aio.StreamReader()
+
+    class _FakeWriter:
+        def get_extra_info(self, _name: str):
+            return None
+
+        def write(self, data: bytes) -> None:
+            line = data.decode("utf-8", "replace").rstrip("\r\n")
+            sent_lines.append(line)
+            step = len(sent_lines)
+            if step == 1:  # root
+                reader.feed_data(b"Password: ")
+            elif step == 2:  # ""
+                reader.feed_data(b"Login incorrect\r\nmgl03 login: ")
+            elif step == 3:  # admin
+                reader.feed_data(b"Password: ")
+            elif step == 4:  # ""
+                reader.feed_data(b"Login incorrect\r\nmgl03 login: ")
+            elif step == 5:  # admin
+                reader.feed_data(b"Password: ")
+            elif step == 6:  # admin
+                reader.feed_data(b"~ $ ")
+            elif "__uh_" in line:
+                reader.feed_data(b"ok\r\n__uh_done__ 0\r\n~ $ ")
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _fake_open(_host: str, _port: int):
+        reader.feed_data(b"mgl03 login: ")
+        return reader, _FakeWriter()
+
+    monkeypatch.setattr(sh_mod.asyncio, "open_connection", _fake_open)
+    tsh = TelnetShell("127.0.0.1", port=2323)
+    await tsh.connect()
+    r = await tsh.run("echo ok")
+    assert r.ok and "ok" in r.stdout
+    await tsh.close()
+    assert sent_lines[:6] == ["root", "", "admin", "", "admin", "admin"]
+
+
+async def test_recover_multimode_gw2_falls_back_from_ssh_to_telnet(monkeypatch) -> None:
+    from unihome.transports.gateway_root import shell as sh_mod
+
+    mgr = RootManager()
+    dev = DeviceInfo(did="gw2", model="lumi.gateway.mcn001", ip="10.0.0.21", token=FAKE_TOKEN)
+    calls: list[str] = []
+
+    class _DeadSsh:
+        def __init__(self, ip: str, **_kw) -> None:
+            self.ip = ip
+
+        async def connect(self) -> None:
+            calls.append("ssh")
+            raise ConnectionRefusedError("ssh closed")
+
+        async def close(self) -> None:
+            return None
+
+    telnet_runner = _ScriptedRunner(
+        run_results=[
+            ShellResult(stdout="__LISTEN__\ntcp 0 0 0.0.0.0:1883 0.0.0.0:* LISTEN\n__PROC__\n321\n", exit_code=0),
+        ]
+    )
+
+    def _fake_telnet(ip: str, **_kw):
+        calls.append("telnet")
+        return telnet_runner
+
+    monkeypatch.setattr(sh_mod, "SshShell", _DeadSsh)
+    monkeypatch.setattr(sh_mod, "TelnetShell", _fake_telnet)
+    res = await mgr.recover_mqtt_service(dev, tcp_probe=lambda _h, _p, _t: _async_true(), settle_s=0.0)
+    assert res.ok is True
+    assert res.status == "already_listening"
+    assert res.method == "telnet"
+    assert calls == ["ssh", "telnet"]
+
+
+async def _async_true() -> bool:
+    return True

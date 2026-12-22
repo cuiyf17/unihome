@@ -274,6 +274,8 @@ class BleAdapter:
         "_adv_listeners",
         "_avail_published",
         "_last_heard_did",
+        "_last_mesh_bri",
+        "_sig_u16_seen",
         "_by_did",
         "_by_hub_node",
         "_clear_keys_fn",
@@ -361,6 +363,8 @@ class BleAdapter:
         self._adv_listeners: list[tuple[Callable[[Advertisement], None], bool]] = []
         self._avail_published: OrderedDict[tuple[str, TransportKind], float] = OrderedDict()
         self._last_heard_did: OrderedDict[str, float] = OrderedDict()
+        self._last_mesh_bri: dict[str, int] = {}
+        self._sig_u16_seen: set[str] = set()
         self._last_mesh_err_ts = -60.0
         self.on_unknown_device: Callable[[dict[str, Any]], None] | None = None
         self.on_provisioned_device: Callable[[str], None] | None = None
@@ -1642,23 +1646,47 @@ class BleAdapter:
             return 1
         if m.kind == "onoff":
             return self._publish_prop(node.did, 2 + elem_idx, 1, d["on"], src)
-        if m.kind == "lightness":
-            bri = meshmod.sig_lightness_to_miot(
-                d["lightness"],
-                node.formats,
-                getattr(node, "prop_ranges", None),
-                (2, 2),
-                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(node, "model", "")),
+        pct_scale = meshmod.is_pct_sig_lightness_model(getattr(node, "model", ""))
+        if m.kind in ("lightness", "ctl"):
+            raw_l = int(d["lightness"])
+            u16_seen = getattr(self, "_sig_u16_seen", None)
+            if u16_seen is None:
+                u16_seen = set()
+                self._sig_u16_seen = u16_seen
+            last_bri = getattr(self, "_last_mesh_bri", None)
+            if last_bri is None:
+                last_bri = {}
+                self._last_mesh_bri = last_bri
+            raw_u16_spec = meshmod.sig_lightness_uses_raw_u16(
+                node.formats, getattr(node, "prop_ranges", None), (2, 2)
             )
-            return self._publish_prop(node.did, 2, 2, bri, src)
-        if m.kind == "ctl":
+            suppress_bri = False
+            if not pct_scale and not raw_u16_spec:
+                if raw_l > 100:
+                    u16_seen.add(node.did)
+                elif (
+                    "target_lightness" not in d
+                    and 1 <= raw_l <= 100
+                    and last_bri.get(node.did, 0) > 1
+                    and node.did in u16_seen
+                ):
+                    suppress_bri = True
+            elif raw_l > 100:
+                pct_scale = False
+            if m.kind == "lightness":
+                if suppress_bri:
+                    return 0
+                bri = meshmod.sig_lightness_to_miot(
+                    raw_l, node.formats, getattr(node, "prop_ranges", None), (2, 2), pct_scale=pct_scale
+                )
+                last_bri[node.did] = int(bri)
+                return self._publish_prop(node.did, 2, 2, bri, src)
+            if suppress_bri:
+                return self._publish_prop(node.did, 2, 3, d["temperature"], src)
             bri = meshmod.sig_lightness_to_miot(
-                d["lightness"],
-                node.formats,
-                getattr(node, "prop_ranges", None),
-                (2, 2),
-                pct_scale=meshmod.is_pct_sig_lightness_model(getattr(node, "model", "")),
+                raw_l, node.formats, getattr(node, "prop_ranges", None), (2, 2), pct_scale=pct_scale
             )
+            last_bri[node.did] = int(bri)
             return (
                 self._publish_prop(node.did, 2, 2, bri, src)
                 + self._publish_prop(node.did, 2, 3, d["temperature"], src)
