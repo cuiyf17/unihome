@@ -240,6 +240,7 @@ async def test_video_panel_summary_singleflight_and_warm_cache(monkeypatch):
     mgr = VideoManager(hass, entry, rt, token_store=MemoryTokenStore())
     mgr._scan_done = True
     monkeypatch.setattr(mgr.xiaomi, "async_status", lambda: asyncio.sleep(0, result={"ready": False, "source": None}))
+    monkeypatch.setattr(mgr.archive, "async_status", lambda: asyncio.sleep(0, result={"clip_count": 0, "disk_free_bytes": 0}))
 
     probe_calls: list[str] = []
 
