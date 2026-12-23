@@ -382,6 +382,82 @@ def _supplemental_entries() -> list[dict[str, Any]]:
                 {"conv": "BatVoltConv", "attr": "battery", "domain": "sensor", "mi": "8.0.2008"},
             ],
         },
+        {
+            "section": "mesh",
+            "models": [
+                {
+                    "model": "xiaomi.switch.w2b",
+                    "kind": "mesh",
+                    "brand": "Xiaomi",
+                    "name": "Xiaomi Smart Wall Switch 2B (2 Gang)",
+                    "market": "xiaomi.switch.w2b",
+                    "alias": ["28245", "XMS01BXS"],
+                },
+            ],
+            "spec": [
+                {"conv": "BaseConv", "attr": "channel_1", "domain": "switch", "mi": "2.p.1"},
+                {"conv": "BaseConv", "attr": "channel_2", "domain": "switch", "mi": "3.p.1"},
+                {"conv": "BaseConv", "attr": "action", "domain": "sensor", "mi": None, "entity": {"enabled": False}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "4.e.1", "params": {"value": "button_1_single"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "4.e.2", "params": {"value": "button_1_double"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "4.e.3", "params": {"value": "button_1_hold"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "5.e.1", "params": {"value": "button_2_single"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "5.e.2", "params": {"value": "button_2_double"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "5.e.3", "params": {"value": "button_2_hold"}},
+                {"conv": "MapConv", "attr": "switch_mode_1", "domain": "select", "mi": "2.p.2", "params": {"map": {"$map": [[0, "Wired And Wireless"], [1, "Wireless"]]}}},
+                {"conv": "MapConv", "attr": "switch_mode_2", "domain": "select", "mi": "3.p.2", "params": {"map": {"$map": [[0, "Wired And Wireless"], [1, "Wireless"]]}}},
+                {"conv": "BaseConv", "attr": "led", "domain": "switch", "mi": "7.p.1"},
+            ],
+        },
+        {
+            "section": "mesh",
+            "models": [
+                {
+                    "model": "xiaomi.switch.w3",
+                    "kind": "mesh",
+                    "brand": "Xiaomi",
+                    "name": "Xiaomi Smart Wall Switch (3 Gang)",
+                    "market": "xiaomi.switch.w3",
+                    "alias": ["21608", "XMS01CXS"],
+                },
+            ],
+            "spec": [
+                {"conv": "BaseConv", "attr": "channel_1", "domain": "switch", "mi": "2.p.1"},
+                {"conv": "BaseConv", "attr": "channel_2", "domain": "switch", "mi": "3.p.1"},
+                {"conv": "BaseConv", "attr": "channel_3", "domain": "switch", "mi": "4.p.1"},
+                {"conv": "BaseConv", "attr": "action", "domain": "sensor", "mi": None, "entity": {"enabled": False}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "5.e.1", "params": {"value": "button_1_single"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "5.e.2", "params": {"value": "button_1_double"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "5.e.3", "params": {"value": "button_1_hold"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "6.e.1", "params": {"value": "button_2_single"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "6.e.2", "params": {"value": "button_2_double"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "6.e.3", "params": {"value": "button_2_hold"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "7.e.1", "params": {"value": "button_3_single"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "7.e.2", "params": {"value": "button_3_double"}},
+                {"conv": "ConstConv", "attr": "action", "domain": None, "mi": "7.e.3", "params": {"value": "button_3_hold"}},
+                {"conv": "BaseConv", "attr": "led", "domain": "switch", "mi": "9.p.1"},
+            ],
+        },
+        {
+            "section": "mesh",
+            "models": [
+                {
+                    "model": 30198,
+                    "kind": "mesh",
+                    "brand": "Dooya",
+                    "name": "Smart Curtain Controller C3",
+                    "market": "dooya.motor.1545mc",
+                    "alias": ["dooya.motor.1545mc"],
+                },
+            ],
+            "spec": [
+                {"conv": "MapConv", "attr": "curtain", "domain": "cover", "mi": "2.p.1",
+                 "params": {"map": {"$map": [[1, "open"], [2, "close"], [3, "stop"]]}},
+                 "entity": {"class": "shade"}},
+                {"conv": "MapConv", "attr": "run_state", "domain": None, "mi": "2.p.2",
+                 "params": {"map": {"$map": [[0, "closing"], [1, "opening"], [2, "stop"]]}}},
+            ],
+        },
     ]
 
 

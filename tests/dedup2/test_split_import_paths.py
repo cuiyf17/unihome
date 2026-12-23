@@ -84,6 +84,7 @@ def test_websocket_keeps_old_names_and_registers_every_command():
         ecosystems as ws_ecosystems,
         optimizer as ws_optimizer,
         smartcore as ws_smartcore,
+        spatial as ws_spatial,
         xiaoai as ws_xiaoai,
     )
 
@@ -101,6 +102,7 @@ def test_websocket_keeps_old_names_and_registers_every_command():
         + tuple(ws_ecosystems.BRIDGE_COMMANDS)
         + tuple(ws_smartcore.SMARTCORE_COMMANDS)
         + tuple(ws_optimizer.OPTIMIZER_COMMANDS)
+        + tuple(ws_spatial.SPATIAL_COMMANDS)
     )
     assert websocket._LOG.name == "custom_components.unihome.ws"
 

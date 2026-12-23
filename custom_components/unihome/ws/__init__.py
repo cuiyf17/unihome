@@ -131,6 +131,7 @@ __all__ = [
     "ws_spatial_radar_delete",
     "ws_spatial_radar_save",
     "ws_spatial_status",
+    "ws_spatial_stream",
     "ws_spatial_zone_save",
     "ws_spec_refresh",
     "ws_status",
@@ -183,7 +184,7 @@ def _import_submod(submod: str) -> Any:
 
 
 def _lazy_ws_stub(submod: str, attr_name: str, cmd_type: str, fields: dict[Any, Any] | None) -> Any:
-    @make_ws_cmd(cmd_type, fields, is_async=True)
+    @make_ws_cmd(cmd_type, fields, is_async=True, require_admin=(cmd_type != "unihome/spatial_stream"))
     async def _stub(hass: HomeAssistant, connection: Any, msg: dict) -> Any:
         mod = _SUBMOD_CACHE.get(submod)
         if mod is None:

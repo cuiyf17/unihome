@@ -85,4 +85,6 @@ async def test_panel_registered(hass, harness):
     assert {v.url for v in hass.http.views} == {
         "/unihome_static/version.json",
         "/unihome_static/{filename}",
+        "/unihome_static/floorplans/{filename}",
+        "/radar_map_manager/radar-map-card.js",
     }

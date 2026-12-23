@@ -209,6 +209,7 @@ def make_ws_cmd(
     is_async: bool | None = None,
     pass_rt: bool = False,
     attr: str | None = None,
+    require_admin: bool = True,
 ) -> Callable[[Callable[..., Any]], Any]:
     """Declarative admin-only HA WebSocket command decorator (async or ``@callback``)."""
     import voluptuous as vol
@@ -250,7 +251,8 @@ def make_ws_cmd(
         else:
             _wrapped = fn
         inner = websocket_api.async_response(_wrapped) if use_async else callback(_wrapped)
-        return websocket_api.websocket_command(schema)(websocket_api.require_admin(inner))
+        wrapped_inner = websocket_api.require_admin(inner) if require_admin else inner
+        return websocket_api.websocket_command(schema)(wrapped_inner)
 
     return _decorator
 

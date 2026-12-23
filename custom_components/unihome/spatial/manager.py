@@ -84,6 +84,7 @@ class SpatialRadarManager:
         self._occ_entities: dict[tuple[str, str], UniHomeSpatialZoneOccupancySensor] = {}
         self._cnt_entities: dict[tuple[str, str], UniHomeSpatialZoneCountSensor] = {}
         self._fall_entities: dict[str, UniHomeSpatialFallAlertSensor] = {}
+        self._rmm_services_registered = False
         self._started = False
 
     async def async_start(self) -> None:
@@ -93,7 +94,6 @@ class SpatialRadarManager:
         frontend_dir = Path(__file__).resolve().parent.parent / "frontend"
         ensure_spatial_http_views(self.hass, frontend_dir)
         self._register_stream_ws_commands()
-        self._register_services()
 
         saved = await self._store.async_load()
         if isinstance(saved, dict):
@@ -119,11 +119,19 @@ class SpatialRadarManager:
             self._unsubs.append(stack_bus.subscribe(PROP, self._on_unihome_prop))
             self._unsubs.append(stack_bus.subscribe(EVENT, self._on_unihome_event))
 
+        has_active_radars = bool(self._bindings or (self.facade.engine.stream_payload().get("radars") or {}))
+        if has_active_radars:
+            self._ensure_rmm_services()
         if self._udp_enabled:
             await self._async_start_udp()
+        if has_active_radars or self._udp_enabled:
+            self._ensure_tick_task()
 
-        loop = asyncio.get_running_loop()
-        self._tick_task = loop.create_task(self._tick_loop())
+    def _ensure_tick_task(self) -> None:
+        if not self._started:
+            return
+        if self._tick_task is None or self._tick_task.done():
+            self._tick_task = asyncio.get_running_loop().create_task(self._tick_loop())
 
     async def async_stop(self) -> None:
         self._started = False
@@ -143,6 +151,21 @@ class SpatialRadarManager:
             fn = self._unsubs.pop()
             with contextlib.suppress(Exception):
                 fn()
+        if self._rmm_services_registered and hasattr(self.hass, "services"):
+            svcs = self.hass.services
+            for name in (
+                "add_radar",
+                "remove_radar",
+                "set_radar_pause",
+                "update_radar_layout",
+                "update_radar_zone",
+                "update_map_config",
+                "import_config",
+                "reset_tracking_history",
+            ):
+                with contextlib.suppress(Exception):
+                    svcs.async_remove(_RMM_DOMAIN, name)
+            self._rmm_services_registered = False
         self._stream_subs.clear()
 
     async def async_save(self) -> None:
@@ -194,6 +217,7 @@ class SpatialRadarManager:
     def _sync_ha_entities(self) -> None:
         payload = self.facade.engine.stream_payload()
         maps = payload.get("maps") or {}
+        radars = payload.get("radars") or {}
         new_bin: list[Any] = []
         new_sen: list[Any] = []
         for mid, mdata in maps.items():
@@ -201,12 +225,19 @@ class SpatialRadarManager:
                 continue
             meta_d = mdata.get("meta") or {}
             floor_name = str(meta_d.get("title") or meta_d.get("floor_name") or mid)
-            if mid not in self._fall_entities and self._binary_adder is not None:
+            map_radars = [
+                r
+                for r in radars.values()
+                if isinstance(r, dict) and str(r.get("map_group") or "default") == mid
+            ]
+            zones = mdata.get("zones") or {}
+            has_include = bool(zones.get("include_zones"))
+            if map_radars and mid not in self._fall_entities and self._binary_adder is not None:
                 fe = UniHomeSpatialFallAlertSensor(self.entry_id, mid, floor_name)
                 self._fall_entities[mid] = fe
                 new_bin.append(fe)
-            zones = mdata.get("zones") or {}
-            for ztype in ("include_zones", "room_zones"):
+            ztypes = ("include_zones", "room_zones") if (map_radars or has_include) else ("include_zones",)
+            for ztype in ztypes:
                 for z in zones.get(ztype) or []:
                     if not isinstance(z, dict):
                         continue
@@ -306,6 +337,7 @@ class SpatialRadarManager:
         hit = self._entity_to_radar.get(eid)
         if hit is None:
             return
+        self._ensure_tick_task()
         rname, mode, _slot = hit
         b = self._bindings.get(rname, {})
         if mode == "xy":
@@ -413,6 +445,7 @@ class SpatialRadarManager:
             else:
                 self.facade.engine.ingest_udp_datagram(data, now)
             self._wake_ev.set()
+            self._ensure_tick_task()
 
     async def _async_start_udp(self) -> None:
         if self._udp_transport is not None:
@@ -434,6 +467,7 @@ class SpatialRadarManager:
         self._stream_subs[sub_id] = cb
         if was_empty and self._started:
             self._ensure_unfiltered_keepalive(True)
+            self._ensure_tick_task()
             self._wake_ev.set()
 
         def _unsub() -> None:
@@ -511,8 +545,11 @@ class SpatialRadarManager:
                 is_idle = bool(rep.get("is_idle", True))
                 if is_idle and not self._stream_subs:
                     self._wake_ev.clear()
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(self._wake_ev.wait(), timeout=1.0)
+                    if not self._bindings and not (self.facade.engine.stream_payload().get("radars") or {}):
+                        await self._wake_ev.wait()
+                    else:
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(self._wake_ev.wait(), timeout=30.0)
                 else:
                     await asyncio.sleep(0.1)
         except asyncio.CancelledError:
@@ -538,6 +575,8 @@ class SpatialRadarManager:
             self._bindings.setdefault(radar_name, {}).update(binding)
         self._rebuild_entity_watch_index()
         self._sync_ha_entities()
+        self._ensure_rmm_services()
+        self._ensure_tick_task()
         await self.async_save()
         self._wake_ev.set()
 
@@ -607,21 +646,6 @@ class SpatialRadarManager:
         if bucket.get("spatial_stream_ws_registered"):
             return
 
-        @websocket_api.websocket_command({vol.Required("type"): "unihome/spatial_stream"})
-        @callback
-        def _ws_unihome_spatial_stream(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
-            mgr = get_spatial_manager(hass)
-            mid = msg["id"]
-            if mgr is None:
-                connection.send_error(mid, "not_loaded", "Spatial manager not loaded")
-                return
-            connection.send_result(mid, mgr.facade.engine.stream_payload())
-            connection.subscriptions[mid] = mgr.subscribe_stream(
-                lambda payload: connection.send_message(websocket_api.event_message(mid, {"data": payload}))
-            )
-
-        websocket_api.async_register_command(self.hass, _ws_unihome_spatial_stream)
-
         # RMM v1.3.13 + ha-rmm-replay WebSocket drop-in compatibility (when RMM is not installed)
         ws_map = self.hass.data.get("_ws", {})
         if _RMM_DOMAIN not in getattr(self.hass, "data", {}) and "rmm/stream" not in ws_map:
@@ -666,28 +690,10 @@ class SpatialRadarManager:
 
         bucket["spatial_stream_ws_registered"] = True
 
-    def _register_services(self) -> None:
-        if not hasattr(self.hass, "services"):
+    def _ensure_rmm_services(self) -> None:
+        if self._rmm_services_registered or not hasattr(self.hass, "services"):
             return
         svcs = self.hass.services
-
-        if not svcs.has_service(DOMAIN, "spatial_sync_hw_zones"):
-            async def _svc_hw_sync(call: Any) -> None:
-                mgr = get_spatial_manager(self.hass)
-                if mgr is not None and (rname := str(call.data.get("radar_name") or "").strip()):
-                    await mgr.async_sync_hardware_zones(rname)
-
-            svcs.async_register(DOMAIN, "spatial_sync_hw_zones", _svc_hw_sync)
-
-        if not svcs.has_service(DOMAIN, "spatial_reset_history"):
-            async def _svc_reset(_call: Any) -> None:
-                mgr = get_spatial_manager(self.hass)
-                if mgr is not None:
-                    mgr.facade.engine.reset_history()
-                    mgr.facade.history.clear()
-                    mgr._wake_ev.set()
-
-            svcs.async_register(DOMAIN, "spatial_reset_history", _svc_reset)
 
         # Register radar_map_manager.* drop-in services (used by ha-rmm-calibrate & automations) if RMM isn't active
         if _RMM_DOMAIN not in getattr(self.hass, "data", {}) and not svcs.has_service(_RMM_DOMAIN, "update_radar_layout"):
@@ -775,3 +781,4 @@ class SpatialRadarManager:
             svcs.async_register(_RMM_DOMAIN, "update_map_config", _rmm_map_cfg)
             svcs.async_register(_RMM_DOMAIN, "import_config", _rmm_import)
             svcs.async_register(_RMM_DOMAIN, "reset_tracking_history", _rmm_reset)
+            self._rmm_services_registered = True

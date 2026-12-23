@@ -315,6 +315,9 @@ async def ws_spatial_import_rmm(hass: HomeAssistant, connection: Any, msg: dict[
         tmap = str(msg["target_map"]).strip() if msg.get("target_map") else None
         mgr.facade.engine.import_rmm_json(txt, tmap)
         mgr._sync_ha_entities()
+        if mgr.facade.engine.stream_payload().get("radars"):
+            mgr._ensure_rmm_services()
+            mgr._ensure_tick_task()
         await mgr.async_save()
         connection.send_result(msg["id"], mgr.status_dict())
     except Exception as exc:
@@ -383,6 +386,20 @@ async def ws_spatial_import_vacuum(hass: HomeAssistant, connection: Any, msg: di
         connection.send_error(msg["id"], "spatial_import_vacuum_failed", str(exc))
 
 
+@make_ws_cmd("unihome/spatial_stream", require_admin=False)
+def ws_spatial_stream(hass: HomeAssistant, connection: Any, msg: dict[str, Any]) -> None:
+    from homeassistant.components import websocket_api
+
+    mgr = _need_mgr(hass, connection, msg)
+    if mgr is None:
+        return
+    mid = msg["id"]
+    connection.send_result(mid, mgr.facade.engine.stream_payload())
+    connection.subscriptions[mid] = mgr.subscribe_stream(
+        lambda payload: connection.send_message(websocket_api.event_message(mid, {"data": payload}))
+    )
+
+
 SPATIAL_COMMANDS = (
     ws_spatial_status,
     ws_spatial_map_save,
@@ -397,4 +414,5 @@ SPATIAL_COMMANDS = (
     ws_spatial_import_vacuum,
     ws_spatial_export_rmm,
     ws_spatial_history,
+    ws_spatial_stream,
 )

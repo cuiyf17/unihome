@@ -654,5 +654,6 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
         vol.Optional("max_points", default=1200): int,
         vol.Optional("clear", default=False): bool,
     }),
+    ("spatial", "ws_spatial_stream", "unihome/spatial_stream", None),
 )
 _EXPORT_TO_SUBMOD: dict[str, str] = {attr: sub for sub, attr, _, _ in _COMMAND_SPECS}
