@@ -15,8 +15,8 @@ SHIM = Path(__file__).resolve().parent / "dom_shim.mjs"
 
 
 def test_smartcore_static_hygiene_and_panel_contracts():
-    sc_src = (FE / "smartcore-view.js").read_text(encoding="utf-8")
-    eco_src = (FE / "ecosystems-view.js").read_text(encoding="utf-8")
+    sc_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(FE.glob("smartcore-*.js")))
+    eco_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(FE.glob("ecosystems-view*.js")))
     panel_src = (FE / "unihome-panel.js").read_text(encoding="utf-8")
     mdi_src = (FE / "mdi-icons.js").read_text(encoding="utf-8")
     mdi_names = set(re.findall(r'"([a-z0-9-]+)":"M', mdi_src))

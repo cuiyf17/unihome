@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+if not globals().get('__load_split_active__'):
+    import importlib as _il
+    if __package__:
+        _pm = _il.import_module(__package__) if 'io_hub' == '__init__' else _il.import_module('.io_hub', __package__)
+        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
+
+class _AsyncIoHubSplitMixin2:
+    __slots__ = ()
+
+    async def open_ws(
+        self,
+        host: str,
+        port: int,
+        *,
+        path: str = "/",
+        psk_identity: str | None = None,
+        psk_bytes: bytes | None = None,
+        sni_host: str | None = None,
+        connect_timeout: float = 8.0,
+        max_message_bytes: int = 4_194_304,
+        on_msg: Callable[[bool, bytes], Any],
+        on_pong: Callable[[float], Any] | None = None,
+        on_closed: Callable[[str], Any],
+    ) -> int:
+        native_open = self._require_native("open_ws")
+        cid = self._alloc_id()
+        conn_fut: asyncio.Future[int] = self._loop.create_future()
+        self._wss[cid] = _WsEntry(
+            conn_fut=conn_fut,
+            on_msg=on_msg,
+            on_pong=on_pong,
+            on_closed=on_closed,
+        )
+        timeout_ms = int(max(0.2, float(connect_timeout)) * 1000.0)
+        try:
+            native_open(
+                cid,
+                str(host),
+                int(port),
+                str(path or "/"),
+                psk_identity,
+                psk_bytes,
+                sni_host,
+                timeout_ms,
+                int(max_message_bytes),
+            )
+            res_cid = await asyncio.wait_for(conn_fut, timeout=float(connect_timeout) + 1.0)
+            _LOG.info(
+                "SmartCoreIoHub opened native ws conn#%d (%s:%d, tls_psk=%s)",
+                cid,
+                host,
+                port,
+                bool(psk_bytes),
+            )
+            return res_cid
+        except BaseException:
+            self.close_ws(cid)
+            raise
+    def send_ws(self, conn_id: int, kind: str, data: bytes | None = None) -> None:
+        fn = self._require_native("send_ws")
+        fn(int(conn_id), str(kind), data)
+    def close_ws(self, conn_id: int) -> None:
+        cid = int(conn_id)
+        entry = self._wss.pop(cid, None)
+        if entry is not None:
+            fut = entry.conn_fut
+            entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("connection closed"))
+        if self._closed:
+            return
+        fn = getattr(self._native, "close_ws", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(cid)
+    def ws_rtt_ms(self, conn_id: int) -> float | None:
+        fn = self._require_native("ws_rtt_ms")
+        return fn(int(conn_id))
+    def refresh_tracked_macs(self) -> None:
+        if self._closed:
+            return
+        total_sources = len(self._conns) + len(self._taps)
+        has_unfiltered = total_sources > len(self._tracked_providers)
+        merged: set[int] = set()
+        for provider in tuple(self._tracked_providers.values()):
+            try:
+                items = provider()
+            except Exception:
+                continue
+            if items is None:
+                has_unfiltered = True
+                continue
+            if not items:
+                if isinstance(items, tuple) and _is_unfiltered_empty_provider(provider):
+                    has_unfiltered = True
+                continue
+            for item in items:
+                mac_int = _mac_to_int(item)
+                if mac_int is not None:
+                    merged.add(mac_int)
+        if has_unfiltered != self._last_allow_untracked:
+            self._last_allow_untracked = has_unfiltered
+            with contextlib.suppress(Exception):
+                self._native.set_allow_untracked(has_unfiltered)
+        frozen = frozenset(merged)
+        if frozen == self._last_tracked_macs:
+            return
+        self._last_tracked_macs = frozen
+        with contextlib.suppress(Exception):
+            self._native.set_tracked_macs(merged)
+    def set_allow_discovery_ads(self, allow: bool) -> None:
+        """Allow or drop untracked BLE discovery ads (BTHome, MiBeacon, SwitchBot)."""
+        if self._closed:
+            return
+        flag = bool(allow)
+        if flag == getattr(self, "_last_allow_discovery_ads", None):
+            return
+        self._last_allow_discovery_ads = flag
+        with contextlib.suppress(Exception):
+            self._native.set_allow_discovery_ads(flag)
+    def metrics(self) -> dict[str, int]:
+        if self._closed:
+            return {}
+        return dict(self._native.metrics())
+    def close(self, *, shutdown_native: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._wakeup_fd is not None and self._wakeup_fd >= 0 and not self._loop.is_closed():
+            with contextlib.suppress(Exception):
+                self._loop.remove_reader(self._wakeup_fd)
+        self._wakeup_fd = None
+        callbacks: list[Callable[[str], Any]] = []
+        for entry in list(self._conns.values()):
+            fut = entry.conn_fut
+            entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("io_hub closed"))
+            else:
+                callbacks.append(entry.on_disconnected)
+        for pending_entry in (
+            *self._mqtts.values(),
+            *self._tcps.values(),
+            *self._wss.values(),
+        ):
+            fut = pending_entry.conn_fut
+            pending_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("io_hub closed"))
+            else:
+                callbacks.append(pending_entry.on_closed)
+        for passive_entry in (*self._taps.values(), *self._udps.values()):
+            callbacks.append(passive_entry.on_closed)
+        self._conns.clear()
+        self._taps.clear()
+        self._mqtts.clear()
+        self._tcps.clear()
+        self._udps.clear()
+        self._wss.clear()
+        self._tracked_providers.clear()
+        self._last_tracked_macs = None
+        self._last_allow_untracked = None
+        self._last_allow_discovery_ads = None
+        for cb in callbacks:
+            try:
+                cb("io_hub closed")
+            except Exception:
+                _LOG.debug("io_hub close callback failed", exc_info=True)
+        if shutdown_native:
+            with contextlib.suppress(Exception):
+                self._native.shutdown()
+            owned_sb, self._owned_switchboard = self._owned_switchboard, None
+            if owned_sb is not None:
+                with contextlib.suppress(Exception):
+                    owned_sb.shutdown()

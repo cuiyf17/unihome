@@ -191,3 +191,34 @@ def test_runtime_transport_rows_populates_esphome_mesh_and_ble_rtt() -> None:
     rows = {r["kind"]: r for r in UniHomeRuntime.transport_rows(fake_rt)}
     assert rows["esphome_mesh"]["rtt_ms"] == 3.2
     assert rows["ble"]["rtt_ms"] == 2.6
+
+
+def test_esphome_mesh_separates_gateway_link_rtt_from_ble_air_ack() -> None:
+    """BLE Mesh 485ms air-interface ACK must not poison gateway link rtt_ms_ewma or Overview card."""
+    from custom_components.unihome.runtime import UniHomeRuntime
+    from unihome.transports.esphome_mesh.state import MeshStateStore
+    from unihome.transports.esphome_mesh.transport import EspHomeMeshTransport
+
+    tr = EspHomeMeshTransport(EventBus(), MeshStateStore())
+    tr.health.connected = True
+    tr.health.state = "connected"
+    tr.pool.best_proxy_rtt_ms = lambda: 4.2  # type: ignore[method-assign]
+    tr._record_link_rtt(485.0, "mesh_dev_1")
+    tr._record_ack_rtt("mesh_dev_1", 485.0, bearer="adv_0x2a")
+
+    assert tr.health.rtt_ms_ewma == 4.2
+    assert tr.pop_op_rtt_ms("mesh_dev_1") == 4.2
+    assert tr.avg_ack_ms == 485.0
+
+    # Even if rtt_ms_ewma had an old 485ms seed, transport_rows() prefers live best_proxy_rtt_ms()
+    tr.health.rtt_ms_ewma = 485.0
+    fake_rt = SimpleNamespace(
+        stack=SimpleNamespace(transports=[tr], status_rows=lambda: [], ble=None, ble_source=None),
+        hub=SimpleNamespace(devices={}, sources=lambda _did: []),
+        _router_transports=lambda: [("esphome_mesh", tr)],
+        _esphome=None,
+        is_esphome_enabled=lambda: False,
+        excluded=set(),
+    )
+    rows = {r["kind"]: r for r in UniHomeRuntime.transport_rows(fake_rt)}
+    assert rows["esphome_mesh"]["rtt_ms"] == 4.2

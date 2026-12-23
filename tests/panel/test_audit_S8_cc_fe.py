@@ -540,7 +540,7 @@ def test_mobile_polish_and_light_group_settings_regressions() -> None:
     assert "light_group: !!more.light_group" in demo_html
     assert "parent_did: more.parent_did || null" in demo_html
 
-    sc_js = (FE / "smartcore-view.js").read_text(encoding="utf-8")
+    sc_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(FE.glob("smartcore-*.js")))
     assert "@container(max-width:420px){.sc-tablist{flex-wrap:wrap}" in sc_js
 
     panel_js = (FE / "unihome-panel.js").read_text(encoding="utf-8")
@@ -548,7 +548,7 @@ def test_mobile_polish_and_light_group_settings_regressions() -> None:
     assert 'data-a="mob_flt"' in panel_js
     assert ".mob-flt-btn{display:none}" in panel_js
 
-    eco_js = (FE / "ecosystems-view.js").read_text(encoding="utf-8")
+    eco_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(FE.glob("ecosystems-view*.js")))
     assert "const limitSlots = p.connections_limit ?? p.slots_limit;" in eco_js
 
     script = r"""

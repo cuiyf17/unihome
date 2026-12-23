@@ -247,7 +247,10 @@ def _open_store(hass: Any) -> Any:
     return Store(hass, STORE_VERSION, STORE_KEY, private=True)
 
 
-class XiaoAiManager:
+from .base import ManagedBridge
+
+
+class XiaoAiManager(ManagedBridge):
     __slots__ = (
         "hass",
         "rt",
@@ -262,6 +265,14 @@ class XiaoAiManager:
         "_loaded",
         "_closed",
     )
+
+    @property
+    def bridge_id(self) -> str:
+        return "xiaoai"
+
+    @property
+    def is_bridge_running(self) -> bool:
+        return bool(self._loaded and not self._closed)
 
     def __init__(self, hass: Any, rt: Any, *, store: Any = None, session: Any = None,
                  endpoints: Mapping[str, str] | None = None, **bridge_kw: Any) -> None:

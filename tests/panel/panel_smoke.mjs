@@ -2,7 +2,7 @@
 // Run: node --import ./dom_shim.mjs panel_smoke.mjs <frontend dir>
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 
 const dir = process.argv[2];
 const P = await import(pathToFileURL(`${dir}/unihome-panel.js`));
@@ -70,8 +70,8 @@ assert.equal(pickLang("zh", "en"), "zh");
 
 // every icon referenced exists
 const src = readFileSync(`${dir}/unihome-panel.js`, "utf8");
-const devSrc = readFileSync(`${dir}/device-view.js`, "utf8");
-const rootSrc = readFileSync(`${dir}/root-view.js`, "utf8");
+const devSrc = readdirSync(dir).filter((f) => f.startsWith("device-view") && f.endsWith(".js")).sort().map((f) => readFileSync(`${dir}/${f}`, "utf8")).join("\n");
+const rootSrc = readdirSync(dir).filter((f) => f.startsWith("root-") && f.endsWith(".js")).sort().map((f) => readFileSync(`${dir}/${f}`, "utf8")).join("\n");
 const used = new Set([...`${src}\n${devSrc}\n${rootSrc}`.matchAll(/icon\(\s*"([a-z0-9-]+)"/g)].map((m) => m[1]));
 for (const m of src.matchAll(/\["[a-z]+", "([a-z0-9-]+)"\]/g)) used.add(m[1]);
 for (const m of devSrc.matchAll(/^\s*\["(?:control|settings|sensors|link|start|pause|stop|locate|return_to_base)", "([a-z0-9-]+)",/gm)) used.add(m[1]);

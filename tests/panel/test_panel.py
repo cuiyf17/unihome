@@ -17,8 +17,15 @@ BRAND = CC / "brand"
 HERE = Path(__file__).resolve().parent
 
 PANEL_FILES = ["unihome-panel.js", "i18n.js", "mdi-icons.js"]
-LAZY_FILES = ["view-utils.js", "device-view.js", "ecosystems-view.js", "smartcore-view.js", "energy-view.js", "customizes-view.js", "migration-view.js",
-              "root-view.js", "ai-view.js", "ai-i18n.js", "device-topology.js", "device-drawer.js", "ecosystem-wizard.js"]
+LAZY_FILES = [
+    "ai-i18n.js", "ai-view.js", "customizes-view.js", "device-drawer.js", "device-topology.js",
+    "device-view-actions.js", "device-view-charts.js", "device-view-controls.js", "device-view-hero.js", "device-view-i18n.js",
+    "device-view-logs.js", "device-view-prefs-actions.js", "device-view-prefs.js", "device-view.js", "ecosystem-wizard.js",
+    "ecosystems-view-actions-curator.js", "ecosystems-view-actions-devices.js", "ecosystems-view-actions-media.js", "ecosystems-view-bridges.js", "ecosystems-view-cameras.js",
+    "ecosystems-view-curator.js", "ecosystems-view-i18n-zh.js", "ecosystems-view-i18n.js", "ecosystems-view-protocols.js", "ecosystems-view-ui.js",
+    "ecosystems-view.js", "energy-view.js", "migration-i18n.js", "migration-view.js", "root-sub-views.js",
+    "root-view.js", "smartcore-modal.js", "smartcore-view.js", "view-utils.js", "view-webrtc.js",
+]
 # zh and en are inside i18n.js / ai-i18n.js; every other UI language is fetched when it is chosen (perf4)
 LANG_FILES = [f"i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
 AI_LANG_FILES = [f"ai-i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
@@ -56,6 +63,11 @@ WS_COMMANDS = {
     "unihome/system_optimizer_scan", "unihome/system_optimizer_apply", "unihome/system_optimizer_config",
     "unihome/proactive_diagnostics",
 }
+
+
+
+def _read_js_family(prefix: str) -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(FE.glob(f"{prefix}*.js")))
 
 
 def _png_size(p: Path) -> tuple[int, int]:
@@ -183,10 +195,10 @@ def test_central_ssh_card_redesign():
 
 def test_kpi_tiles_and_camera_archive_shortcuts():
     panel_src = (FE / "unihome-panel.js").read_text(encoding="utf-8")
-    mig_src = (FE / "migration-view.js").read_text(encoding="utf-8")
-    root_src = (FE / "root-view.js").read_text(encoding="utf-8")
-    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
-    utils_src = (FE / "view-utils.js").read_text(encoding="utf-8")
+    mig_src = _read_js_family("migration-")
+    root_src = _read_js_family("root-")
+    dev_src = _read_js_family("device-view")
+    utils_src = _read_js_family("view-")
     assert ".tile>:not(.ic){flex:1 1 0;min-inline-size:0}" in panel_src
     assert "white-space:normal;overflow-wrap:break-word" in panel_src
     assert ".mig-page .opt-kpis{grid-template-columns:repeat(4,minmax(0,1fr))" in mig_src
@@ -199,9 +211,9 @@ def test_kpi_tiles_and_camera_archive_shortcuts():
 
 
 def test_per_camera_archive_ui_contracts():
-    utils_src = (FE / "view-utils.js").read_text(encoding="utf-8")
-    eco_src = (FE / "ecosystems-view.js").read_text(encoding="utf-8")
-    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    utils_src = _read_js_family("view-")
+    eco_src = _read_js_family("ecosystems-view")
+    dev_src = _read_js_family("device-view")
     for fn_name in (
         "safeClipUrl",
         "clipAuthSigExpMs",
@@ -234,7 +246,7 @@ def test_per_camera_archive_ui_contracts():
 
 
 def test_thermometer_battery_tile_preserved_and_clickable():
-    dev_src = (FE / "device-view.js").read_text(encoding="utf-8")
+    dev_src = _read_js_family("device-view")
     sec = dev_src.split("function renderTempHumiditySection(", 1)[1].split("const _STATELESS_CTL_PLATFORMS", 1)[0]
     assert "const usedEnts = new Set([tempEnt, humEnt].filter(Boolean));" in sec
     assert "new Set([tempEnt, humEnt, batEnt]" not in sec

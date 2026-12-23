@@ -30,8 +30,19 @@ def _is_legacy_flat_panasonic(raw: Mapping[str, Any]) -> bool:
     return any(k in raw for k in ("ss_id", "username", "password", "device_tokens"))
 
 
-class PanasonicAccountManager:
+from .base import EcosystemAdapter
+
+
+class PanasonicAccountManager(EcosystemAdapter):
     """Single-session HA Store manager for Panasonic Smart China cloud."""
+
+    @property
+    def ecosystem_id(self) -> str:
+        return "panasonic_cloud"
+
+    @property
+    def is_ecosystem_active(self) -> bool:
+        return bool(self._creds is not None)
 
     def __init__(self, hass: HomeAssistant, entry: Any) -> None:
         self.hass = hass

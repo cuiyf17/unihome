@@ -26,6 +26,7 @@ mod py_util;
 mod stream_codecs;
 mod wave2_accel;
 mod wave3_accel;
+mod wave4_state_machines;
 
 #[pymodule]
 fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -75,5 +76,6 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     classify_persist::register(m)?;
     wave2_accel::register(m)?;
     wave3_accel::register(m)?;
+    wave4_state_machines::register(m)?;
     Ok(())
 }

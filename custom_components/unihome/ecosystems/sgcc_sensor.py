@@ -317,8 +317,19 @@ class UniHomeSgccSensor(SensorEntity):
         self.async_write_ha_state()
 
 
-class SgccSensorBridge:
+from .base import EcosystemAdapter
+
+
+class SgccSensorBridge(EcosystemAdapter):
     """Manages native HA sensor entities backed by :class:`SgccHub` snapshots."""
+
+    @property
+    def ecosystem_id(self) -> str:
+        return "sgcc_sensor"
+
+    @property
+    def is_ecosystem_active(self) -> bool:
+        return bool(self._unsub is not None)
 
     def __init__(
         self,
