@@ -444,6 +444,21 @@ pub fn evaluate_consumable_life_py<'py>(
     Ok(d)
 }
 
+
+#[pyfunction]
+pub fn remux_ts_segments_to_mp4_py<'py>(
+    py: Python<'py>,
+    segments: Vec<BytesLike>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let mp4_bytes = py
+        .allow_threads(|| {
+            let slices: Vec<&[u8]> = segments.iter().map(|b| b.as_slice()).collect();
+            media_core::ts_remux::remux_ts_segments_to_mp4(&slices)
+        })
+        .map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new_bound(py, &mp4_bytes))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<AnnexBFramer>()?;
     m.add_function(wrap_pyfunction!(split_annexb_nalus, m)?)?;
@@ -477,5 +492,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_month_bill_py, m)?)?;
     m.add_function(wrap_pyfunction!(recommend_valley_window_py, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_consumable_life_py, m)?)?;
+    m.add_function(wrap_pyfunction!(remux_ts_segments_to_mp4_py, m)?)?;
     Ok(())
 }

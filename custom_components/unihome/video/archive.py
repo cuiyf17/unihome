@@ -2,21 +2,7 @@
 """Optional Xiaomi SmartCamera cloud event clip local archiving, pruning, and HTTP playback."""
 from __future__ import annotations
 
-def _load_split_part(_part: str, _g: dict) -> None:
-    import pathlib as _pl
-    _base = _pl.Path(_g.get("__xiaomi_mesh_dir__") or _g["__file__"]).resolve()
-    if _base.is_file():
-        _base = _base.parent
-    _p = _base / f"{_part}.py"
-    _prev = _g.get("__load_split_active__")
-    _g["__load_split_active__"] = True
-    try:
-        exec(compile(_p.read_bytes(), str(_p), "exec"), _g)
-    finally:
-        if _prev is None:
-            _g.pop("__load_split_active__", None)
-        else:
-            _g["__load_split_active__"] = _prev
+from .._split_loader import load_split_part as _load_split_part
 
 
 import asyncio
@@ -51,9 +37,12 @@ from ..const import DOMAIN
 from .go2rtc import scrub_media_url
 
 try:
-    _NATIVE_AES_CBC_DECRYPT = getattr(get_native_core(), "aes_cbc_decrypt", None)
+    _nc_arc = get_native_core()
+    _NATIVE_AES_CBC_DECRYPT = getattr(_nc_arc, "aes_cbc_decrypt", None)
+    _NATIVE_REMUX_TS_TO_MP4 = getattr(_nc_arc, "remux_ts_segments_to_mp4_py", None)
 except NativeKernelUnavailableError:
     _NATIVE_AES_CBC_DECRYPT = None
+    _NATIVE_REMUX_TS_TO_MP4 = None
 _load_split_part('_archive_part_3', globals())
 _load_split_part('_archive_part_4', globals())
 

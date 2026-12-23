@@ -8,21 +8,7 @@ integration touches is imported here, lazily, so a missing package gives
 """
 from __future__ import annotations
 
-def _load_split_part(_part: str, _g: dict) -> None:
-    import pathlib as _pl
-    _base = _pl.Path(_g.get("__xiaomi_mesh_dir__") or _g["__file__"]).resolve()
-    if _base.is_file():
-        _base = _base.parent
-    _p = _base / f"{_part}.py"
-    _prev = _g.get("__load_split_active__")
-    _g["__load_split_active__"] = True
-    try:
-        exec(compile(_p.read_bytes(), str(_p), "exec"), _g)
-    finally:
-        if _prev is None:
-            _g.pop("__load_split_active__", None)
-        else:
-            _g["__load_split_active__"] = _prev
+from .._split_loader import load_split_part as _load_split_part
 
 
 import asyncio
@@ -46,13 +32,18 @@ def default_spec_loader(
     patch_file: str | None = None,
     *,
     options: Mapping[str, Any] | None = None,
+    miio2miot_file: str | None = None,
 ) -> Any:
     from unihome.core.spec import HttpSpecFetcher, SpecLoader
 
     _preload_sync_resources(options)
     loader = SpecLoader(HttpSpecFetcher(session) if session is not None else None, cache_dir)
-    # Apply shipped MIoT spec patches together with any user-provided patch file.
+    # Apply shipped MIoT spec patches together with any user-provided patch & miio2miot files.
     loader.patch_paths = (patch_file,) if patch_file else ()
+    if miio2miot_file is None and patch_file:
+        cand = Path(patch_file).with_name("unihome_miio2miot.json")
+        miio2miot_file = str(cand)
+    loader.miio2miot_paths = (miio2miot_file,) if miio2miot_file else ()
     reload_spec_patches(loader)
     return loader
 
@@ -88,8 +79,21 @@ def _apply_patches_preserving_unreloadable(loader: Any, patches: Any) -> None:
             loader._specs.setdefault(urn, spec)
 
 
+def _reload_miio2miot_for_loader(loader: Any) -> None:
+    m2m_paths = tuple(getattr(loader, "miio2miot_paths", ()) or ())
+    if not m2m_paths:
+        p_paths = tuple(getattr(loader, "patch_paths", ()) or ())
+        if p_paths:
+            m2m_paths = tuple(str(Path(p).with_name("unihome_miio2miot.json")) for p in p_paths if p)
+    if m2m_paths:
+        from unihome.core.customizes.miio2miot import load_overlay_file
+
+        load_overlay_file(*m2m_paths)
+
+
 def reload_spec_patches(loader: Any) -> int | None:
-    """Read the patch files again (setup and "refresh spec"); number of patched urns."""
+    """Read the patch & miio2miot files again (setup and "refresh spec"); number of patched urns."""
+    _reload_miio2miot_for_loader(loader)
     if not hasattr(loader, "set_patches") or not hasattr(loader, "patch_paths"):
         return None
     from unihome.core.customizes.spec_patch import load_patches
@@ -101,6 +105,7 @@ def reload_spec_patches(loader: Any) -> int | None:
 
 async def async_reload_spec_patches(loader: Any) -> int | None:
     """:func:`reload_spec_patches` with the file reads off the event loop."""
+    await asyncio.to_thread(_reload_miio2miot_for_loader, loader)
     if not hasattr(loader, "set_patches") or not hasattr(loader, "patch_paths"):
         return None
     patch_paths = tuple(loader.patch_paths or ())

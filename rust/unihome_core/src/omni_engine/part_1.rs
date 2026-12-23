@@ -610,6 +610,67 @@ pub fn sanitize_ha_attrs_py<'py>(
     serde_map_to_py_dict(py, &map)
 }
 
+
+#[pyfunction]
+pub fn classify_and_tally_device_py<'py>(
+    py: Python<'py>,
+    model: &str,
+    urn: &str,
+    ent_rows: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyString>, Bound<'py, PyDict>)> {
+    let k_plat = pyo3::intern!(py, "platform");
+    let k_cat = pyo3::intern!(py, "entity_category");
+    let k_dc = pyo3::intern!(py, "device_class");
+    let k_prim = pyo3::intern!(py, "primary");
+    let k_dis = pyo3::intern!(py, "disabled");
+
+    let mut owned_strs: Vec<(String, Option<String>, Option<String>, bool, bool)> = Vec::new();
+    for item in ent_rows.iter()? {
+        let item = item?;
+        let Ok(d) = item.downcast::<PyDict>() else { continue };
+        let plat: String = match d.get_item(k_plat)? {
+            Some(v) if !v.is_none() => v.extract::<String>().unwrap_or_default(),
+            _ => String::new(),
+        };
+        let ec: Option<String> = match d.get_item(k_cat)? {
+            Some(v) if !v.is_none() => v.extract::<String>().ok(),
+            _ => None,
+        };
+        let dc: Option<String> = match d.get_item(k_dc)? {
+            Some(v) if !v.is_none() => v.extract::<String>().ok(),
+            _ => None,
+        };
+        let prim: bool = match d.get_item(k_prim)? {
+            Some(v) => v.is_truthy().unwrap_or(false),
+            None => false,
+        };
+        let dis: bool = match d.get_item(k_dis)? {
+            Some(v) => v.is_truthy().unwrap_or(false),
+            None => false,
+        };
+        owned_strs.push((plat, ec, dc, prim, dis));
+    }
+
+    let briefs: Vec<smartcore_omni::EntityBrief<'_>> = owned_strs
+        .iter()
+        .map(|(plat, ec, dc, prim, dis)| smartcore_omni::EntityBrief {
+            platform: plat.as_str(),
+            entity_category: ec.as_deref(),
+            device_class: dc.as_deref(),
+            primary: *prim,
+            disabled: *dis,
+        })
+        .collect();
+
+    let summary = smartcore_omni::classify_and_tally_device(model, urn, &briefs);
+    let grp = PyDict::new_bound(py);
+    dict_set!(py, grp, "control", summary.control_count);
+    dict_set!(py, grp, "sensor", summary.sensor_count);
+    dict_set!(py, grp, "config", summary.config_count);
+    dict_set!(py, grp, "diagnostic", summary.diagnostic_count);
+    Ok((PyString::new_bound(py, summary.category), grp))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("INGEST_NOOP", INGEST_NOOP)?;
     m.add("INGEST_PUSHED", INGEST_PUSHED)?;
@@ -621,5 +682,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOmniStateEngine>()?;
     m.add_function(wrap_pyfunction!(curator_assign_clusters_py, m)?)?;
     m.add_function(wrap_pyfunction!(sanitize_ha_attrs_py, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_and_tally_device_py, m)?)?;
     Ok(())
 }

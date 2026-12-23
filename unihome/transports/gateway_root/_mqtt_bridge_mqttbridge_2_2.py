@@ -73,13 +73,83 @@ class _MqttBridgeSplitMixin2:
     def _process_zigbee_pairing_meta(self, raw: dict[str, Any]) -> None:
         """Record Zigbee pairing metadata cleanly, tolerating empty ``template_id``."""
         self._scan_zigbee_meta_and_status(raw, None, raw.get("cmd"))
-    def _handle_zigbee_item(self, raw: dict | None, decoded: dict | bytes) -> None:
-        raw_did = raw.get("did") if isinstance(raw, dict) else None
-        cmd = raw.get("cmd") if isinstance(raw, dict) else None
-        if isinstance(raw, dict) and self._scan_zigbee_meta_and_status(raw, raw_did, cmd):
+    def _apply_parsed_zigbee_meta(self, did: str, model_val: Any, tpl: Any) -> None:
+        if not did or did in self._excluded:
             return
-        dev = self.devices.get(raw_did) if isinstance(raw_did, str) else None
-        model = (dev.model or None) if dev is not None else None
+        self._touch(did)
+        dev = self.devices.get(did)
+        if dev is None:
+            return
+        if isinstance(model_val, str) and model_val.strip() and not dev.model:
+            dev.model = model_val.strip()
+        if tpl is None or (isinstance(tpl, str) and not tpl.strip()):
+            return
+        if is_strict_int(tpl):
+            dev.extra["template_id"] = tpl
+        elif isinstance(tpl, str):
+            s = tpl.strip()
+            dev.extra["template_id"] = int(s) if (s.isascii() and s.isdigit() and len(s) <= 20) else s
+    def _handle_zigbee_parsed_env(self, env: Mapping[str, Any]) -> None:
+        cmd = env.get("cmd")
+        is_pair_cmd = cmd in ("pair", "join", "add")
+        top_did = env.get("top_did")
+        top_model = env.get("top_model")
+        top_tpl = env.get("top_template_id")
+        if isinstance(top_did, str) and top_did and (is_pair_cmd or top_model is not None or top_tpl is not None):
+            self._apply_parsed_zigbee_meta(top_did, top_model, top_tpl)
+        for dev_entry in env.get("devices") or ():
+            sub_did = dev_entry.get("did")
+            if not isinstance(sub_did, str) or not sub_did:
+                continue
+            d_model = dev_entry.get("model")
+            d_tpl = dev_entry.get("template_id")
+            if is_pair_cmd or d_model is not None or d_tpl is not None:
+                self._apply_parsed_zigbee_meta(sub_did, d_model, d_tpl)
+            st_online = dev_entry.get("status_online")
+            if st_online is False:
+                self._mark_offline(sub_did)
+                continue
+            if st_online is True and sub_did not in self._excluded:
+                self._touch(sub_did)
+            if cmd not in ("report", "heartbeat", "read_rsp", "write_rsp", "event"):
+                continue
+            dev = self.devices.get(sub_did)
+            model = (dev.model or None) if dev is not None else None
+            props = (
+                zigbee_conv.decode_parsed_device_props(
+                    sub_did, dev_entry, res_map=self.config.res_map, model=model
+                )
+                if cmd in ("report", "heartbeat", "read_rsp", "write_rsp")
+                else ()
+            )
+            events = (
+                zigbee_conv.decode_parsed_device_events(
+                    sub_did, dev_entry, res_map=self.config.res_map, model=model
+                )
+                if cmd in ("report", "event")
+                else ()
+            )
+            self._fanout_zigbee_decoded(sub_did, cmd, dev, model, props, events)
+    def _should_gate_heartbeat_prop(self, pv: PropValue) -> bool:
+        gate = self._zigbee_gate
+        if gate is None or pv.code != 0 or isinstance(pv.value, bool) or not isinstance(pv.value, (int, float)):
+            return False
+        db_cfg = _HEARTBEAT_NUMERIC_DEADBANDS.get((pv.key.siid, pv.key.piid))
+        if db_cfg is None:
+            return False
+        now_ms = max(0, int(self.clock() * 1000.0))
+        return not gate.should_emit_numeric(
+            pv.key.did, pv.key.siid, pv.key.piid, float(pv.value), now_ms, db_cfg[0], db_cfg[1]
+        )
+    def _fanout_zigbee_decoded(
+        self,
+        raw_did: str | None,
+        cmd: Any,
+        dev: DeviceInfo | None,
+        model: str | None,
+        props: Iterable[PropValue],
+        events: Iterable[Event],
+    ) -> None:
         m_low = (model or "").strip().lower()
         has_urn = bool(dev is not None and dev.urn)
         motion_lumi = _LUMI_3_1_85
@@ -90,11 +160,13 @@ class _MqttBridgeSplitMixin2:
             _zigbee_model_traits(m_low, has_urn) if dev is not None else (False, False, False, False, {})
         )
         rev_miot = zigbee_conv.lumi_miot_reverse_map(model) if has_urn else {}
-        for pv in zigbee_conv.decode_report(decoded, res_map=self.config.res_map, model=model):
+        is_hb = cmd == "heartbeat"
+        for pv in props:
             if pv.key.did in self._excluded:
                 continue
             prev_wleak = self.cache.get((pv.key.did, 2, 1)) if is_miot_wleak else None
-            self._emit_prop(pv)
+            skip_bus = is_hb and self._should_gate_heartbeat_prop(pv)
+            self._emit_prop(pv, suppress_bus=skip_bus)
             if is_miot_motion:
                 tup = (pv.key.siid, pv.key.piid)
                 if tup == motion_lumi:
@@ -108,8 +180,6 @@ class _MqttBridgeSplitMixin2:
             elif is_miot_magnet and pv.value is not None:
                 tup = (pv.key.siid, pv.key.piid)
                 if tup == motion_lumi:
-                    # Legacy lumi 3.1.85: 1/True = open, 0/False = closed.
-                    # MIoT magnet-sensor 2.1 (contact-state): True = closed, False = open.
                     self._emit_prop(PropValue(PropKey(pv.key.did, 2, 1), not bool(pv.value), source=pv.source))
                 elif tup == batt_lumi:
                     self._emit_prop(PropValue(PropKey(pv.key.did, 3, 1), pv.value, source=pv.source))
@@ -130,7 +200,37 @@ class _MqttBridgeSplitMixin2:
                     self._emit_event(Event(did=pv.key.did, siid=2, eiid=2, source=pv.source), channel="zigbee")
             elif is_miot_smoke and switch_lumi is not None and (pv.key.siid, pv.key.piid) == switch_lumi and pv.value:
                 self._emit_event(Event(did=pv.key.did, siid=2, eiid=1, source=pv.source), channel="zigbee")
-        if cmd in ("report", "event", None) and (
+        for ev in events:
+            self._emit_event(ev, channel="zigbee")
+            target_siid = switch_siid_map.get((ev.siid, ev.eiid))
+            if target_siid is not None:
+                a0 = ev.args[0] if ev.args and isinstance(ev.args[0], dict) else {}
+                act = a0.get("action")
+                act_short = (
+                    act
+                    if act in _BTN_EIID
+                    else next((s for s in _BTN_EIID if isinstance(act, str) and act.endswith("_" + s)), None)
+                )
+                if act_short is not None:
+                    self._emit_event(
+                        Event(
+                            did=ev.did,
+                            siid=target_siid,
+                            eiid=_BTN_EIID[act_short],
+                            args=[{"value": a0.get("value"), "button_action": act_short}],
+                            source=ev.source,
+                        ),
+                        channel="zigbee",
+                    )
+    def _handle_zigbee_item(self, raw: dict | None, decoded: dict | bytes) -> None:
+        raw_did = raw.get("did") if isinstance(raw, dict) else None
+        cmd = raw.get("cmd") if isinstance(raw, dict) else None
+        if isinstance(raw, dict) and self._scan_zigbee_meta_and_status(raw, raw_did, cmd):
+            return
+        dev = self.devices.get(raw_did) if isinstance(raw_did, str) else None
+        model = (dev.model or None) if dev is not None else None
+        props = zigbee_conv.decode_report(decoded, res_map=self.config.res_map, model=model)
+        want_events = cmd in ("report", "event", None) and (
             not isinstance(raw, dict)
             or "mi_spec_event" in raw
             or "mi_spec" in raw
@@ -139,29 +239,9 @@ class _MqttBridgeSplitMixin2:
                 and model
                 and any(k in raw for k in ("params", "results", "res_list"))
             )
-        ):
-            for ev in zigbee_conv.decode_event(decoded, res_map=self.config.res_map, model=model):
-                self._emit_event(ev, channel="zigbee")
-                target_siid = switch_siid_map.get((ev.siid, ev.eiid))
-                if target_siid is not None:
-                    a0 = ev.args[0] if ev.args and isinstance(ev.args[0], dict) else {}
-                    act = a0.get("action")
-                    act_short = (
-                        act
-                        if act in _BTN_EIID
-                        else next((s for s in _BTN_EIID if isinstance(act, str) and act.endswith("_" + s)), None)
-                    )
-                    if act_short is not None:
-                        self._emit_event(
-                            Event(
-                                did=ev.did,
-                                siid=target_siid,
-                                eiid=_BTN_EIID[act_short],
-                                args=[{"value": a0.get("value"), "button_action": act_short}],
-                                source=ev.source,
-                            ),
-                            channel="zigbee",
-                        )
+        )
+        events = zigbee_conv.decode_event(decoded, res_map=self.config.res_map, model=model) if want_events else ()
+        self._fanout_zigbee_decoded(raw_did, cmd, dev, model, props, events)
     def _emit_event(self, ev: Event, *, channel: str) -> bool:
         if ev.did in self._excluded:
             return False
@@ -412,7 +492,14 @@ class _MqttBridgeSplitMixin2:
         elif dev.online is not False:
             dev.online = False
             self._emit_avail(did, False)
-    def _emit_prop(self, pv: PropValue, *, from_push: bool = True, dedup_scalar: bool = False) -> None:
+    def _emit_prop(
+        self,
+        pv: PropValue,
+        *,
+        from_push: bool = True,
+        dedup_scalar: bool = False,
+        suppress_bus: bool = False,
+    ) -> None:
         if pv.key.did in self._excluded:
             return
         tup = (pv.key.did, pv.key.siid, pv.key.piid)
@@ -464,6 +551,8 @@ class _MqttBridgeSplitMixin2:
                 allow_none=True,
             )
         ):
+            return
+        if suppress_bus:
             return
         self.bus.publish(PROP, pv)
     def _touch(self, did: str) -> None:

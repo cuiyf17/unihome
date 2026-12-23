@@ -148,13 +148,53 @@ export function renderTopologyCard({ status, devices, pathLabel, esc = _esc, ico
       trIdx: Math.max(0, trNodes.findIndex((t) => t.id.includes("gateway_root"))),
     });
   }
-  for (const p of _asList(status?.router_ble_proxies).slice(0, 2)) {
+  const espRaw = _asList(status?.esphome_ble_proxies);
+  const espFallback = espRaw.length
+    ? espRaw
+    : _asList(panel?._s?.ecosystems?.esphome?.nodes).filter(
+        (n) => n && (n.ble_proxy_capable || n.supports_mesh_service || Number(n.bluetooth_proxy_feature_flags || 0) > 0)
+      );
+  const espTrIdx = Math.max(
+    0,
+    (() => {
+      const mi = trNodes.findIndex((t) => t.id.includes("esphome") || t.id.includes("mesh"));
+      return mi >= 0 ? mi : trNodes.findIndex((t) => t.id.includes("ble"));
+    })()
+  );
+  for (const ep of espFallback.slice(0, 6)) {
+    const baseName = String(ep.name || ep.friendly_name || ep.node_id || ep.host || "ESP32 Proxy").trim();
+    const rmSuffix = ep.room && !baseName.includes(ep.room) ? ` ${ep.room}` : "";
+    const roleCode = ep.role || ep.mesh_role || "";
+    const roleTag = roleCode === "primary"
+      ? (isZh ? "主" : "Pri")
+      : (roleCode === "secondary" || roleCode === "follower" ? (isZh ? "备" : "Sec") : "");
+    const hostTxt = ep.host || "ESP32";
+    const tailTxt = ep.rtt_ms != null
+      ? ` · ${fmtMs(ep.rtt_ms)}ms`
+      : (ep.supports_adv_tx || ep.supports_mesh_service ? " · Mesh 0x2A" : "");
+    gwNodes.push({
+      id: `esp:${ep.node_id || ep.proxy_id || ep.host}`,
+      label: _trunc(`${baseName}${rmSuffix}`, 18),
+      sub: `${roleTag ? `${roleTag} · ` : ""}${hostTxt}${tailTxt}`,
+      tone: !ep.connected ? "err" : (ep.rtt_ms != null ? _latTone(ep.rtt_ms, true) : "ok"),
+      trIdx: espTrIdx,
+      nav: "ecosystems",
+    });
+  }
+  const rbleTrIdx = Math.max(
+    0,
+    (() => {
+      const bi = trNodes.findIndex((t) => t.id === "ble");
+      return bi >= 0 ? bi : trNodes.findIndex((t) => t.id.includes("ble") || t.id.includes("mesh"));
+    })()
+  );
+  for (const p of _asList(status?.router_ble_proxies).slice(0, 4)) {
     gwNodes.push({
       id: `rble:${p.proxy_id || p.host}`,
       label: _trunc(p.name || p.host || "BLE SSH Proxy", 18),
       sub: p.last_rssi != null ? `RSSI ${p.last_rssi} dBm` : "BLE Tap",
       tone: p.connected ? "ok" : "muted",
-      trIdx: Math.max(0, trNodes.findIndex((t) => t.id.includes("ble") || t.id.includes("mesh"))),
+      trIdx: rbleTrIdx,
     });
   }
   if (!gwNodes.length) {
@@ -254,11 +294,11 @@ export function renderTopologyCard({ status, devices, pathLabel, esc = _esc, ico
       }).join("")}
       ${gwNodes.map((gw, i) => {
         const cy = yCenter(i, gwNodes.length);
-        const actAttrs = gw.did ? `data-a="dev_open" data-did="${esc(gw.did)}"` : 'data-a="nav" data-p="hubs"';
+        const actAttrs = gw.did ? `data-a="dev_open" data-did="${esc(gw.did)}"` : `data-a="nav" data-p="${esc(gw.nav || "hubs")}"`;
         return `<g class="topo-node ${gw.tone}" ${actAttrs}>
           <rect x="420" y="${(cy - 21).toFixed(1)}" width="162" height="42"/>
           <text x="432" y="${(cy - 3).toFixed(1)}" class="topo-title">${esc(gw.label)}</text>
-          <text x="432" y="${(cy + 13).toFixed(1)}" class="topo-meta">${esc(_trunc(gw.sub, 22))}</text>
+          <text x="432" y="${(cy + 13).toFixed(1)}" class="topo-meta">${esc(_trunc(gw.sub, 25))}</text>
         </g>`;
       }).join("")}
       ${rmNodes.map((rm, i) => {

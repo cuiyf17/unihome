@@ -15,21 +15,7 @@ reachable. Use :mod:`.root` / :mod:`.panel` for the (gated) rooting flow.
 """
 from __future__ import annotations
 
-def _load_split_part(_part: str, _g: dict) -> None:
-    import pathlib as _pl
-    _base = _pl.Path(_g.get("__xiaomi_mesh_dir__") or _g["__file__"]).resolve()
-    if _base.is_file():
-        _base = _base.parent
-    _p = _base / f"{_part}.py"
-    _prev = _g.get("__load_split_active__")
-    _g["__load_split_active__"] = True
-    try:
-        exec(compile(_p.read_bytes(), str(_p), "exec"), _g)
-    finally:
-        if _prev is None:
-            _g.pop("__load_split_active__", None)
-        else:
-            _g["__load_split_active__"] = _prev
+from unihome._split_loader import load_split_part as _load_split_part
 
 
 import asyncio
@@ -86,7 +72,10 @@ from .converters import zigbee as zigbee_conv
 from .mqtt import AsyncMqttClient, MqttClient
 
 _LOG = logging.getLogger(__name__)
-_PROP_DIFF_CACHE_CLS = get_native_core().PropDiffCache
+_NC = get_native_core()
+_PROP_DIFF_CACHE_CLS = _NC.PropDiffCache
+_ZIGBEE_GATE_CLS = getattr(_NC, "NativeZigbeeTelemetryGate", None)
+_NATIVE_PARSE_ZB = getattr(_NC, "parse_zigbee_report_py", None)
 
 ResMap = Mapping[str, tuple[int, int]]
 
@@ -116,6 +105,16 @@ _LUMI_3_1_85 = _cat_conv.lumi_key("3.1.85")
 _LUMI_0_3_85 = _cat_conv.lumi_key("0.3.85")
 _LUMI_8_0_2008 = _cat_conv.lumi_key("8.0.2008")
 _LUMI_13_1_85 = _cat_conv.lumi_key("13.1.85")
+# Heartbeat-only diagnostic numeric deadbands: (deadband, force_interval_ms)
+_HEARTBEAT_NUMERIC_DEADBANDS: dict[tuple[int, int], tuple[float, int]] = {
+    k: v
+    for k, v in (
+        (_cat_conv.lumi_key("8.0.2006"), (1.0, 60_000)),   # chip temperature (°C)
+        (_cat_conv.lumi_key("8.0.2007"), (3.0, 30_000)),   # Zigbee LQI
+        (_cat_conv.lumi_key("8.0.2036"), (3.0, 30_000)),   # parent/RSSI diagnostic
+    )
+    if k is not None
+}
 _WS_SW1_MAP: dict[tuple[int, int], int] = {_LUMI_13_1_85: 2} if _LUMI_13_1_85 is not None else {}
 
 
@@ -274,6 +273,7 @@ class MqttBridge(_MqttBridgeSplitMixin1, _MqttBridgeSplitMixin2):
         self._write_ack_cbs: list[Callable[[str, int, int, int], None]] = []
         self._prop_cbs: list[Callable[[PropValue], None]] = []
         self._prop_diff = _PROP_DIFF_CACHE_CLS(32768)
+        self._zigbee_gate: Any = _ZIGBEE_GATE_CLS(16384) if _ZIGBEE_GATE_CLS is not None else None
         self.reconnects = 0
         self.instance_id = f"{self.config.host}:{self.config.port}"
         self._origin: Any = self

@@ -279,6 +279,7 @@ class _LinkedXiaomiHubTransportSplitMixin1:
                 snap = await client.request(C.SUB, None, lc.request_timeout_s)
                 # A malformed snapshot fails the attempt cleanly without aborting the retry loop.
                 self._apply_snapshot(snap)
+                client.set_prop_diff(True)
             except LinkError as exc:
                 self._buffering_pushes = False
                 self._early_pushes.clear()

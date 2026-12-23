@@ -2,22 +2,7 @@
 """Shared asyncio wrapper around ``unihome_core.SmartCoreIoHub``."""
 from __future__ import annotations
 
-def _load_split_part(_part: str, _g: dict) -> None:
-    import pathlib as _pl
-    _base = _pl.Path(_g.get("__xiaomi_mesh_dir__") or _g["__file__"]).resolve()
-    if _base.is_file():
-        _base = _base.parent
-    _p = _base / f"{_part}.py"
-    _prev = _g.get("__load_split_active__")
-    _g["__load_split_active__"] = True
-    try:
-        exec(compile(_p.read_bytes(), str(_p), "exec"), _g)
-    finally:
-        if _prev is None:
-            _g.pop("__load_split_active__", None)
-        else:
-            _g["__load_split_active__"] = _prev
-
+from unihome._split_loader import load_split_part as _load_split_part
 
 import asyncio
 import contextlib
@@ -140,10 +125,19 @@ class _WsEntry:
     connected: bool = False
 
 
+@dataclass(slots=True)
+class _LinkEntry:
+    conn_fut: asyncio.Future[tuple[int, str, bool, bool]] | None
+    on_frame: Callable[[int, int, bytes], Any]
+    on_ping_rtt: Callable[[float], Any] | None
+    on_closed: Callable[[str], Any]
+    connected: bool = False
+
+
 _load_split_part('_io_hub_asynciohub_1_1', globals())
 _load_split_part('_io_hub_asynciohub_2_2', globals())
 class AsyncIoHub(_AsyncIoHubSplitMixin1, _AsyncIoHubSplitMixin2):
-    """Per-event-loop coordinator for Tokio-hosted ESPHome and router HCI BLE taps."""
+    """Per-event-loop coordinator for Tokio-hosted transports and BLE taps."""
     def __init__(self, loop: asyncio.AbstractEventLoop, switchboard: Any = None) -> None:
         core = get_native_core()
         hub_cls = getattr(core, "SmartCoreIoHub", None)
@@ -162,6 +156,7 @@ class AsyncIoHub(_AsyncIoHubSplitMixin1, _AsyncIoHubSplitMixin2):
         self._tcps: dict[int, _TcpEntry] = {}
         self._udps: dict[int, _UdpEntry] = {}
         self._wss: dict[int, _WsEntry] = {}
+        self._links: dict[int, _LinkEntry] = {}
         self._tracked_providers: dict[tuple[str, int], TrackedProvider] = {}
         self._last_tracked_macs: frozenset[int] | None = None
         self._last_allow_untracked: bool | None = None

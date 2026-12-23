@@ -33,7 +33,10 @@ from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from typing import Any
 
+from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, Event, PropKey, PropValue, TransportKind
+
+_NATIVE_PARSE_REPORT = getattr(get_native_core(), "parse_zigbee_report_py", None)
 from unihome.net.jsonwire import dumps_bytes, loads_object
 from unihome.transports._common import coerce_int
 
@@ -87,6 +90,111 @@ def _decode_single_report(did: str, data: dict, *, res_map: ResMap | None = None
     return out
 
 
+def decode_parsed_device_props(
+    did: str,
+    dev_entry: Mapping[str, Any],
+    *,
+    res_map: ResMap | None = None,
+    model: str | None = None,
+) -> list[PropValue]:
+    """Decode a pre-parsed Rust ``parse_zigbee_report_py`` device entry into PropValues."""
+    out: list[PropValue] = []
+    for siid, piid, val, code in dev_entry.get("mi_spec_props") or ():
+        out.append(
+            PropValue(
+                key=PropKey(did=did, siid=int(siid), piid=int(piid)),
+                value=val,
+                code=int(code),
+                source=TransportKind.GATEWAY_ROOT,
+            )
+        )
+    lumi_items = dev_entry.get("lumi_items") or ()
+    if not lumi_items:
+        return out
+    if res_map:
+        for res_name, _lk, val in lumi_items:
+            mapped = res_map.get(res_name)
+            if mapped is None:
+                continue
+            out.append(
+                PropValue(
+                    key=PropKey(did=did, siid=mapped[0], piid=mapped[1]),
+                    value=val,
+                    source=TransportKind.GATEWAY_ROOT,
+                )
+            )
+    elif model:
+        prof = _catalog.profile(model)
+        if prof is not None:
+            for res_name, lk, raw_val in lumi_items:
+                key = lk if lk is not None else _catalog.lumi_key(res_name)
+                if key is None:
+                    continue
+                for conv in prof.by_mi(res_name):
+                    if _sem.is_action(conv):
+                        continue
+                    attrs = _sem.decode(conv, raw_val)
+                    if conv.attr not in attrs:
+                        continue
+                    cval = attrs[conv.attr]
+                    if isinstance(cval, str):
+                        cval = cval.rstrip("\x00\x08")
+                    out.append(
+                        PropValue(
+                            key=PropKey(did=did, siid=int(key[0]), piid=int(key[1])),
+                            value=cval,
+                            source=TransportKind.GATEWAY_ROOT,
+                        )
+                    )
+    return out
+
+
+def decode_parsed_device_events(
+    did: str,
+    dev_entry: Mapping[str, Any],
+    *,
+    res_map: ResMap | None = None,
+    model: str | None = None,
+) -> list[Event]:
+    """Decode a pre-parsed Rust ``parse_zigbee_report_py`` device entry into Events."""
+    out: list[Event] = []
+    prof = _catalog.profile(model) if model else None
+    for siid, eiid, raw_args in dev_entry.get("mi_spec_events") or ():
+        args: list[dict[str, Any]] = [
+            {"piid": a["piid"], "value": a.get("value")}
+            for a in raw_args
+            if isinstance(a, dict) and "piid" in a
+        ]
+        action = _miot_action(prof, int(siid), int(eiid))
+        if action is not None:
+            args.append({"action": action})
+        out.append(Event(did=did, siid=int(siid), eiid=int(eiid), args=args, source=TransportKind.GATEWAY_ROOT))
+    lumi_items = dev_entry.get("lumi_items") or ()
+    if prof is not None and not res_map and lumi_items:
+        for res_name, lk, raw_val in lumi_items:
+            key = lk if lk is not None else _catalog.lumi_key(res_name)
+            if key is None:
+                continue
+            for conv in prof.by_mi(res_name):
+                if not _sem.is_action(conv):
+                    continue
+                attrs = _sem.decode(conv, raw_val)
+                act_name = attrs.pop("action", None)
+                if act_name is None:
+                    continue
+                attrs.pop(conv.attr, None)
+                out.append(
+                    Event(
+                        did=did,
+                        siid=int(key[0]),
+                        eiid=int(key[1]),
+                        args=[{"action": act_name, "value": raw_val, **attrs}],
+                        source=TransportKind.GATEWAY_ROOT,
+                    )
+                )
+    return out
+
+
 def decode_report(payload: bytes | str | dict, *, res_map: ResMap | None = None,
                   model: str | None = None) -> list[PropValue]:
     """Decode a ``zigbee/send`` report into PropValues.
@@ -94,6 +202,23 @@ def decode_report(payload: bytes | str | dict, *, res_map: ResMap | None = None,
     Returns an empty list for non-report payloads or unmapped legacy resources. An explicit
     ``res_map`` wins over the catalog of ``model``.
     """
+    if _NATIVE_PARSE_REPORT is not None and isinstance(payload, (bytes, bytearray, str)):
+        raw_b = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+        try:
+            env = _NATIVE_PARSE_REPORT(raw_b)
+        except ValueError:
+            env = _BAD_INT  # sentinel: fall through to Python json.loads for Infinity/NaN
+        if env is not _BAD_INT:
+            if env is None or env.get("cmd") not in ("report", "heartbeat", "read_rsp", "write_rsp"):
+                return []
+            out_fast: list[PropValue] = []
+            for dev_entry in env.get("devices") or ():
+                sub_did = dev_entry.get("did")
+                if isinstance(sub_did, str) and sub_did:
+                    out_fast.extend(
+                        decode_parsed_device_props(sub_did, dev_entry, res_map=res_map, model=model)
+                    )
+            return out_fast
     data = _as_dict(payload)
     if not data:
         return []

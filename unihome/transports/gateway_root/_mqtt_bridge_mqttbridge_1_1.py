@@ -293,6 +293,8 @@ class _MqttBridgeSplitMixin1:
     def _on_bus_prop(self, pv: Any) -> None:
         if isinstance(pv, PropValue) and pv.code == 0 and pv.origin != self.instance_id:
             self._prop_diff.invalidate_key(pv.key.did, pv.key.siid, pv.key.piid)
+            if self._zigbee_gate is not None:
+                self._zigbee_gate.invalidate_device(pv.key.did)
     async def start(self) -> None:
         self._stopping = False
         if self._unsub_prop is None:
@@ -436,6 +438,8 @@ class _MqttBridgeSplitMixin1:
         self.cache_ts.clear()
         self.cache_from_push.clear()
         self._prop_diff.clear()
+        if self._zigbee_gate is not None:
+            self._zigbee_gate.clear()
         self.miio_ack_seen = False
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.get_running_loop().create_task(
@@ -602,6 +606,20 @@ class _MqttBridgeSplitMixin1:
             self._bg_tasks.add(t)
             t.add_done_callback(_on_pair_done)
     def _handle_zigbee(self, payload: bytes) -> None:
+        if (
+            _NATIVE_PARSE_ZB is not None
+            and isinstance(payload, (bytes, bytearray))
+            and self._force_pair_until <= self.clock()
+            and b"mi_spec_event" not in payload
+        ):
+            try:
+                env = _NATIVE_PARSE_ZB(payload)
+            except ValueError:
+                env = False
+            if env is not False:
+                if env is not None:
+                    self._handle_zigbee_parsed_env(env)
+                return
         raw = loads_object(payload.rstrip(b"\x00\x08") if isinstance(payload, (bytes, bytearray)) else payload)
         if not isinstance(raw, dict):
             return

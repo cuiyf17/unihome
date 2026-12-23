@@ -230,6 +230,12 @@ class _LinkedXiaomiHubTransportSplitMixin2:
                     out[i] = PropValue(v.key, val, P.ERR_INVALID, source=self.kind)
                     continue
             target = self._wire_did(r)
+            client.invalidate_prop(
+                v.key.siid,
+                v.key.piid,
+                dev_ref=target if isinstance(target, int) else None,
+                did=r,
+            )
             grouped.setdefault(target, []).append((i, [target, v.key.siid, v.key.piid, val]))
         req: list[list[Any]] = []
         idx: list[int] = []

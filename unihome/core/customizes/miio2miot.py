@@ -1,33 +1,29 @@
-"""Legacy miio devices behind a MIoT spec (data from hass-xiaomi-miot, Apache-2.0).
+"""Legacy miio devices behind a MIoT spec (Rust-compiled engine + hot-override overlays).
 
 Older Wi-Fi devices answer ``get_prop`` with named properties instead of MIoT
-``get_properties``. The shipped data (``data/miio2miot.json``, see third_party/miot/NOTICE.md)
-says, per model, which miio name and setter stand behind each spec property. This module
-reads it and turns values both ways. Only simple, fully understood shapes are used:
+``get_properties``. Shipped mappings live in the compiled ``.rodata`` catalog and are
+evaluated in Rust (``CatalogEngine.miio_*``), with two live hot-override layers that take
+effect without rebuilding or restarting Home Assistant:
 
-* read: raw value, ``dict`` (miio -> spec value), ``format`` onoff / bool, ``value_ratio`` and the
-  ``value/<n>`` templates; any other read template leaves the raw value.
-* write: setter method (``true`` means ``set_<prop>``) with ``[value]``, a reversed ``dict``,
-  on/off for onoff, or one of the simple ``set_template`` shapes listed in :data:`_SET_SHAPES`.
-  Anything else is not writable here (the router then tries another path).
-
-Models that need custom read commands (``without_props``) are skipped.
+1. ``<HA config>/unihome_miio2miot.json`` (loaded via :func:`load_overlay_file`);
+2. UI ``customizes`` model-level ``miio_specs`` overrides (loaded via :func:`set_ui_customizes`).
 """
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import math
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from unihome.core.customizes.spec_patch import is_finite_number as _finite_num
-from unihome.core.spec_store import is_rodata_available
+from unihome.core.spec_store import get_catalog_engine, is_rodata_available
 
 DATA = Path(__file__).parent / "data" / "miio2miot.json"
 _DEFAULT_DATA = DATA
@@ -35,8 +31,37 @@ _DATA_LOCK = threading.RLock()
 _PROP_KEY = re.compile(r"^prop\.(\d+)\.(\d+)$")
 _ACTION_KEY = re.compile(r"^action\.(\d+)\.(\d+)$")
 _DIV_TEMPLATE = re.compile(r"^\{\{\s*value(?:\|default\(0(?:,\s*true)?\))?\s*/\s*([0-9.]+)\s*\}\}$")
+_MUL_ROUND_TPL = re.compile(
+    r"^\{\{\s*\[\s*(?:round\(\s*value\s*\*\s*([+-]?[0-9.]+)\s*\)|\(\s*value\s*\*\s*([+-]?[0-9.]+)\s*\)\s*\|\s*round(?:\(0\))?\s*(?:\|\s*int)?)\s*\]\s*\}\}$"
+)
 _BOOL_STRS = frozenset({"0", "1", "true", "false"})
 _TRUE_STRS = frozenset({"1", "true"})
+
+_FILE_OVERLAY: dict[str, Any] = {}
+_UI_OVERLAY: dict[str, dict[str, Any]] = {}
+
+
+def _compile_mul_round_fn(norm_tpl: str) -> Any:
+    m = _MUL_ROUND_TPL.match(norm_tpl)
+    if not m:
+        return None
+    raw = m.group(1) or m.group(2)
+    try:
+        factor = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(factor) or factor == 0:
+        return None
+
+    def _fn(v: Any) -> list[int]:
+        try:
+            num = 0.0 if isinstance(v, bool) and not v else (1.0 if v is True else float(v))
+            scaled = num * factor
+            return [round(scaled)] if math.isfinite(scaled) else [0]
+        except (TypeError, ValueError, OverflowError):
+            return [0]
+
+    return _fn
 
 
 @dataclass(slots=True)
@@ -66,7 +91,7 @@ class MiioRule:
             norm = _norm_tpl(self.set_template)
             self._set_method_fn = _SET_METHOD_SHAPES.get(norm)
             if self._set_method_fn is None:
-                self._set_shape_fn = _SET_SHAPES.get(norm)
+                self._set_shape_fn = _SET_SHAPES.get(norm) or _compile_mul_round_fn(norm)
 
     def decode(self, raw: Any) -> Any:
         v = raw
@@ -112,7 +137,7 @@ class MiioRule:
             return None
         if self.mapping is not None:
             for k, v in self.mapping.items():
-                if v == value:
+                if v == value and type(v) is type(value) if isinstance(v, bool) or isinstance(value, bool) else v == value:
                     return self.setter, [_raw_key(k)]
             return None
         if self.fmt == "onoff":
@@ -147,7 +172,7 @@ class MiioActionRule:
             if self._set_method_fn is None:
                 self._is_segment = "app_segment_clean" in (self.setter or "") or "params[0]" in norm
                 if not self._is_segment:
-                    self._set_shape_fn = _SET_SHAPES.get(norm)
+                    self._set_shape_fn = _SET_SHAPES.get(norm) or _compile_mul_round_fn(norm)
 
     def encode(self, params: Iterable[Any] = ()) -> tuple[str, Any] | None:
         """``(method, params)`` for an action call, or None when unsupported."""
@@ -163,6 +188,43 @@ class MiioActionRule:
                 return self.setter, self._set_shape_fn(plist[0] if plist else None)
             return None
         return self.setter, plist
+
+
+class _RustMiioRule:
+    """Thin zero-copy proxy delegating property decode/encode to Rust ``CatalogEngine``."""
+
+    __slots__ = ("_model", "_piid", "_siid", "prop", "setter")
+
+    def __init__(self, model: str, siid: int, piid: int, prop: str, setter: str | None = None) -> None:
+        self._model = model
+        self._siid = siid
+        self._piid = piid
+        self.prop = prop
+        self.setter = setter
+
+    def decode(self, raw: Any) -> Any:
+        out = get_catalog_engine().miio_decode_prop(self._model, self._siid, self._piid, raw)
+        return raw if out is None and raw is not None else out
+
+    def encode(self, value: Any) -> tuple[str, Any] | None:
+        return get_catalog_engine().miio_encode_prop(self._model, self._siid, self._piid, value)
+
+
+class _RustMiioActionRule:
+    """Thin zero-copy proxy delegating action encode to Rust ``CatalogEngine``."""
+
+    __slots__ = ("_aiid", "_model", "_siid", "setter")
+
+    def __init__(self, model: str, siid: int, aiid: int, setter: str) -> None:
+        self._model = model
+        self._siid = siid
+        self._aiid = aiid
+        self.setter = setter
+
+    def encode(self, params: Iterable[Any] = ()) -> tuple[str, Any] | None:
+        return get_catalog_engine().miio_encode_action(
+            self._model, self._siid, self._aiid, list(params)
+        )
 
 
 def _raw_key(k: str) -> Any:
@@ -260,8 +322,8 @@ _SET_METHOD_SHAPES: dict[str, Any] = {
 @dataclass(slots=True)
 class MiioModelMap:
     model: str
-    rules: dict[tuple[int, int], MiioRule] = field(default_factory=dict)
-    actions: dict[tuple[int, int], MiioActionRule] = field(default_factory=dict)
+    rules: dict[tuple[int, int], Any] = field(default_factory=dict)
+    actions: dict[tuple[int, int], Any] = field(default_factory=dict)
 
     def legacy_map(self) -> dict[str, str]:
         """``{"siid.piid": miio name}``: the shape ``miio_lan`` reads from ``extra``."""
@@ -326,8 +388,106 @@ def _sync_data_cache() -> dict[str, Any]:
     return data
 
 
+def _push_overlays_to_rust() -> None:
+    if not is_rodata_available():
+        return
+    eng = get_catalog_engine()
+    if hasattr(eng, "set_miio_file_overlay"):
+        raw_file = json.dumps(_FILE_OVERLAY, separators=(",", ":")).encode("utf-8") if _FILE_OVERLAY else b"{}"
+        with contextlib.suppress(Exception):
+            eng.set_miio_file_overlay(raw_file)
+    if hasattr(eng, "set_miio_ui_specs"):
+        ui_flat = {
+            m: v["miio_specs"]
+            for m, v in _UI_OVERLAY.items()
+            if isinstance(v, Mapping) and isinstance(v.get("miio_specs"), Mapping) and v["miio_specs"]
+        }
+        raw_ui = json.dumps(ui_flat, separators=(",", ":")).encode("utf-8") if ui_flat else b"{}"
+        with contextlib.suppress(Exception):
+            eng.set_miio_ui_specs(raw_ui)
+
+
+def load_overlay_file(*paths: str | Path | None) -> int:
+    """Load user ``unihome_miio2miot.json`` overlay file(s) live into Rust & Python caches.
+
+    Accepts either ``{"models": {"vendor.dev.v1": {...}}}`` or direct ``{"vendor.dev.v1": {...}}``.
+    Missing or unreadable files are skipped cleanly; passing no existing files clears file overlays.
+    """
+    merged: dict[str, Any] = {}
+    for raw_p in paths:
+        if not raw_p:
+            continue
+        p = Path(raw_p)
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        src = doc.get("models") if isinstance(doc.get("models"), Mapping) else doc
+        for k, v in src.items():
+            if not isinstance(k, str) or k in ("source", "version", "meta") or not k.strip():
+                continue
+            if isinstance(v, str):
+                merged[k.strip()] = v.strip()
+            elif isinstance(v, Mapping):
+                merged[k.strip()] = dict(v)
+    with _DATA_LOCK:
+        _FILE_OVERLAY.clear()
+        _FILE_OVERLAY.update(merged)
+        _push_overlays_to_rust()
+        _compiled_model.cache_clear()
+        _is_unsupported_legacy_cached.cache_clear()
+    return len(merged)
+
+
+def set_ui_customizes(user_rules: Mapping[str, Any] | None) -> int:
+    """Extract model-level ``miio_specs`` from UI ``customizes`` rules and apply live."""
+    extracted: dict[str, dict[str, Any]] = {}
+    if isinstance(user_rules, Mapping):
+        for raw_key, opts in user_rules.items():
+            if not isinstance(opts, Mapping):
+                continue
+            key_s = str(raw_key).strip()
+            if not key_s or ":" in key_s or any(ch in key_s for ch in "*?["):
+                continue
+            ms = opts.get("miio_specs")
+            has_ms = isinstance(ms, Mapping) and bool(ms)
+            has_ext = isinstance(opts.get("extend_model"), str) and bool(opts["extend_model"].strip())
+            has_wp = isinstance(opts.get("without_props"), bool)
+            if not (has_ms or has_ext or has_wp):
+                continue
+            entry: dict[str, Any] = {}
+            if has_ms:
+                entry["miio_specs"] = {str(sk): dict(sv) for sk, sv in ms.items() if isinstance(sv, Mapping)}
+            if has_ext:
+                entry["extend_model"] = str(opts["extend_model"]).strip()
+            if has_wp:
+                entry["without_props"] = bool(opts["without_props"])
+            extracted[key_s] = entry
+    with _DATA_LOCK:
+        _UI_OVERLAY.clear()
+        _UI_OVERLAY.update(extracted)
+        _push_overlays_to_rust()
+        _compiled_model.cache_clear()
+        _is_unsupported_legacy_cached.cache_clear()
+    return len(extracted)
+
+
+def clear_overlays() -> None:
+    """Clear both ``unihome_miio2miot.json`` and UI ``miio_specs`` hot-overrides."""
+    with _DATA_LOCK:
+        _FILE_OVERLAY.clear()
+        _UI_OVERLAY.clear()
+        _push_overlays_to_rust()
+        _compiled_model.cache_clear()
+        _is_unsupported_legacy_cached.cache_clear()
+
+
 def clear_cache() -> None:
-    """Release the cached miio2miot mapping table."""
+    """Release the cached miio2miot mapping table (preserving active user overlays)."""
     global _LOWER_CACHE, _ACTIVE_DATA_REF
     with _DATA_LOCK:
         _LOWER_CACHE = None
@@ -335,10 +495,30 @@ def clear_cache() -> None:
         _data_cached.cache_clear()
         _compiled_model.cache_clear()
         _is_unsupported_legacy_cached.cache_clear()
+        if is_rodata_available():
+            eng = get_catalog_engine()
+            fn = getattr(eng, "clear_miio_overlay_cache", None)
+            if callable(fn):
+                with contextlib.suppress(Exception):
+                    fn()
 
 
-def _lookup_raw(model: str) -> Any:
-    """Look up ``model`` in the mapping table, prioritizing exact match then case-insensitive."""
+def _lookup_overlay_dict(table: Mapping[str, Any], model: str) -> Any:
+    if not table:
+        return None
+    if model in table:
+        return table[model]
+    low = model.lower()
+    if low in table:
+        return table[low]
+    for k, v in table.items():
+        if k.lower() == low:
+            return v
+    return None
+
+
+def _lookup_base_raw(model: str) -> Any:
+    """Look up ``model`` in the base mapping table, prioritizing exact match then case-insensitive."""
     global _LOWER_CACHE
     if _use_rodata():
         from unihome.core.spec_store import get_spec_store
@@ -364,45 +544,75 @@ def _lookup_raw(model: str) -> Any:
     return data.get(actual) if actual is not None else None
 
 
+def _merge_entry_layer(merged: dict[str, Any], layer: Mapping[str, Any], depth: int) -> dict[str, Any]:
+    out = dict(merged)
+    if "miio_specs" in out and isinstance(out["miio_specs"], Mapping):
+        out["miio_specs"] = dict(out["miio_specs"])
+    base = layer.get("extend_model")
+    if isinstance(base, str) and base:
+        parent = _entry(base, depth + 1) or {}
+        for pk, pv in parent.items():
+            if pk == "miio_specs" and isinstance(pv, Mapping):
+                cur_s = dict(pv)
+                if isinstance(out.get("miio_specs"), Mapping):
+                    cur_s.update(out["miio_specs"])
+                out["miio_specs"] = cur_s
+            elif pk not in out:
+                out[pk] = pv
+    for k, v in layer.items():
+        if k == "miio_specs" and isinstance(v, Mapping):
+            existing = out.get("miio_specs")
+            if not isinstance(existing, dict):
+                existing = {}
+                out["miio_specs"] = existing
+            existing.update(v)
+        elif k != "extend_model":
+            out[k] = v
+    return out
+
+
 def _entry(model: str, depth: int = 0) -> dict[str, Any] | None:
     if depth > 6:
         return None
-    raw = _lookup_raw(model)
+    ui_hit = _lookup_overlay_dict(_UI_OVERLAY, model)
+    file_hit = _lookup_overlay_dict(_FILE_OVERLAY, model)
+    if isinstance(file_hit, str):
+        return _entry(file_hit, depth + 1)
+    raw = _lookup_base_raw(model)
     if isinstance(raw, str):
-        return _entry(raw, depth + 1)
-    if not isinstance(raw, dict):
-        return None
-    base = raw.get("extend_model")
-    merged: dict[str, Any] = {}
-    if isinstance(base, str):
-        parent = _entry(base, depth + 1) or {}
-        pspecs = parent.get("miio_specs")
-        merged = {**parent, "miio_specs": dict(pspecs) if isinstance(pspecs, dict) else {}}
-    for k, v in raw.items():
-        if k == "miio_specs" and isinstance(v, dict):
-            existing = merged.get("miio_specs")
-            if not isinstance(existing, dict):
-                existing = {}
-                merged["miio_specs"] = existing
-            existing.update(v)
-        elif k != "extend_model":
-            merged[k] = v
-    return merged
+        merged = _entry(raw, depth + 1) or {}
+    elif isinstance(raw, Mapping):
+        merged = _merge_entry_layer({}, raw, depth)
+    else:
+        merged = {}
+    if isinstance(file_hit, Mapping):
+        merged = _merge_entry_layer(merged, file_hit, depth)
+    if isinstance(ui_hit, Mapping):
+        merged = _merge_entry_layer(merged, ui_hit, depth)
+    return merged or None
 
 
 def models() -> list[str]:
+    extra_keys = set(_FILE_OVERLAY) | set(_UI_OVERLAY)
     if _use_rodata():
         from unihome.core.spec_store import get_spec_store
 
         fn = getattr(get_spec_store(), "miio_models", None)
         if callable(fn):
-            return sorted(str(k) for k in fn())
-        return sorted(k for k in _load_data_raw() if isinstance(k, str))
-    return sorted(k for k in _data() if isinstance(k, str))
+            base = {str(k) for k in fn()}
+        else:
+            base = {k for k in _load_data_raw() if isinstance(k, str)}
+        return sorted(base | extra_keys)
+    return sorted({k for k in _data() if isinstance(k, str)} | extra_keys)
 
 
 @lru_cache(maxsize=256)
 def _is_unsupported_legacy_cached(model: str) -> bool:
+    if _use_rodata():
+        eng = get_catalog_engine()
+        fn = getattr(eng, "miio_is_unsupported_legacy", None)
+        if callable(fn):
+            return bool(fn(model))
     e = _entry(model)
     return bool(e and e.get("without_props"))
 
@@ -421,6 +631,26 @@ is_unsupported_legacy.cache_clear = _is_unsupported_legacy_cached.cache_clear  #
 
 @lru_cache(maxsize=256)
 def _compiled_model(model: str) -> MiioModelMap | None:
+    if _use_rodata():
+        eng = get_catalog_engine()
+        fn = getattr(eng, "miio_model_summary", None)
+        if callable(fn):
+            summary = fn(model)
+            if summary is None:
+                return None
+            rules_raw, actions_raw = summary
+            out = MiioModelMap(model=model)
+            for row in rules_raw:
+                siid, piid, prop = row[0], row[1], row[2]
+                setter = str(row[3]) if len(row) > 3 and row[3] is not None else None
+                out.rules[(int(siid), int(piid))] = _RustMiioRule(
+                    model, int(siid), int(piid), str(prop), setter
+                )
+            for siid, aiid, setter in actions_raw:
+                out.actions[(int(siid), int(aiid))] = _RustMiioActionRule(
+                    model, int(siid), int(aiid), str(setter)
+                )
+            return out if (out.rules or out.actions) else None
     e = _entry(model)
     if not e or e.get("without_props"):
         return None
@@ -461,12 +691,14 @@ def _compiled_model(model: str) -> MiioModelMap | None:
             except OverflowError:
                 ratio = None
         out.rules[(int(m.group(1)), int(m.group(2)))] = MiioRule(
-            prop=spec["prop"], setter=setter,
+            prop=spec["prop"],
+            setter=setter,
             set_template=spec.get("set_template") if isinstance(spec.get("set_template"), str) else None,
             template=spec.get("template") if isinstance(spec.get("template"), str) else None,
             mapping={str(k): v for k, v in mapping.items()} if isinstance(mapping, dict) else None,
             fmt=spec.get("format") if isinstance(spec.get("format"), str) else None,
-            ratio=ratio)
+            ratio=ratio,
+        )
     return out if (out.rules or out.actions) else None
 
 

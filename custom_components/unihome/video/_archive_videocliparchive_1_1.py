@@ -431,6 +431,7 @@ class _VideoClipArchiveSplitMixin1:
 
         key_cache: dict[str, bytes] = {}
         part_paths: list[Path] = []
+        ts_segments_mem: list[bytes] = []
         total_dl = 0
         is_ts = False
         try:
@@ -464,18 +465,37 @@ class _VideoClipArchiveSplitMixin1:
                     raise ValueError(f"segment {idx} is empty")
                 if idx == 0 and plain_seg[:1] == b"\x47":
                     is_ts = True
-                ext = ".ts" if is_ts else ".mp4"
-                seg_path = work_dir / f"s{idx:03d}{ext}"
-                await run_blocking(self.hass, _write_segment_file_sync, seg_path, plain_seg)
-                part_paths.append(seg_path)
+                if is_ts and _NATIVE_REMUX_TS_TO_MP4 is not None:
+                    ts_segments_mem.append(plain_seg)
+                else:
+                    ext = ".ts" if is_ts else ".mp4"
+                    seg_path = work_dir / f"s{idx:03d}{ext}"
+                    await run_blocking(self.hass, _write_segment_file_sync, seg_path, plain_seg)
+                    part_paths.append(seg_path)
 
             out_mp4 = work_dir / "out.mp4"
-            if len(part_paths) == 1 and not is_ts and not ffmpeg_bin:
-                out_mp4 = part_paths[0]
-            else:
-                if not ffmpeg_bin:
-                    raise RuntimeError("ffmpeg binary unavailable")
-                await self._concat_with_ffmpeg(ffmpeg_bin, work_dir, part_paths, out_mp4, is_ts=is_ts)
+            remuxed_in_rust = False
+            if is_ts and ts_segments_mem and _NATIVE_REMUX_TS_TO_MP4 is not None:
+                try:
+                    mp4_bytes = await run_blocking(self.hass, _NATIVE_REMUX_TS_TO_MP4, ts_segments_mem)
+                    await run_blocking(self.hass, _write_segment_file_sync, out_mp4, mp4_bytes)
+                    remuxed_in_rust = True
+                except ValueError as remux_err:
+                    _LOG.debug("native MPEG-TS remux fell back to ffmpeg: %s", remux_err)
+                    for s_idx, s_buf in enumerate(ts_segments_mem):
+                        seg_path = work_dir / f"s{s_idx:03d}.ts"
+                        await run_blocking(self.hass, _write_segment_file_sync, seg_path, s_buf)
+                        part_paths.append(seg_path)
+                finally:
+                    ts_segments_mem.clear()
+
+            if not remuxed_in_rust:
+                if len(part_paths) == 1 and not is_ts and not ffmpeg_bin:
+                    out_mp4 = part_paths[0]
+                else:
+                    if not ffmpeg_bin:
+                        raise RuntimeError("ffmpeg binary unavailable")
+                    await self._concat_with_ffmpeg(ffmpeg_bin, work_dir, part_paths, out_mp4, is_ts=is_ts)
 
             thumb_bytes: bytes | None = None
             img_store_id = str(ev.get("img_store_id") or "").strip()

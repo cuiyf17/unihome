@@ -5,8 +5,14 @@ use std::sync::Mutex;
 
 use protocols_core::miio_session::MiioSessionCore;
 use protocols_core::mqtt_state::{mqtt_topic_matches, MqttSessionStateCore};
+use crate::py_util::{dict_set, serde_val_to_py, BytesLike};
 use protocols_core::route_arbiter::{rank_route_candidates, RouteOrderCore};
+use protocols_core::zigbee_lumi::{
+    format_lumi_res_name, parse_lumi_res_key, parse_zigbee_report_json, ZigbeeTelemetryGate,
+};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
 
 #[pyclass(name = "NativeMiioSession")]
 pub struct PyNativeMiioSession {
@@ -213,11 +219,130 @@ impl PyNativeRouteOrderEngine {
     }
 }
 
+
+#[pyfunction]
+pub fn parse_lumi_res_key_py(res_name: &str) -> Option<(i32, i32)> {
+    parse_lumi_res_key(res_name)
+}
+
+#[pyfunction]
+pub fn format_lumi_res_name_py(siid: i32, piid: i32) -> Option<String> {
+    format_lumi_res_name(siid, piid)
+}
+
+#[pyfunction]
+pub fn parse_zigbee_report_py<'py>(
+    py: Python<'py>,
+    payload: BytesLike,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let parsed = parse_zigbee_report_json(&payload)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let Some(env) = parsed else {
+        return Ok(None);
+    };
+    let out = PyDict::new_bound(py);
+    dict_set!(py, out, "cmd", env.cmd);
+    dict_set!(py, out, "top_did", env.top_did);
+    dict_set!(py, out, "top_model", env.top_model);
+    let top_tpl = match env.top_template_id {
+        Some(ref v) => serde_val_to_py(py, v)?,
+        None => py.None(),
+    };
+    dict_set!(py, out, "top_template_id", top_tpl);
+
+    let dev_list = PyList::empty_bound(py);
+    for dev in env.devices {
+        let dd = PyDict::new_bound(py);
+        dict_set!(py, dd, "did", dev.did);
+        dict_set!(py, dd, "model", dev.model);
+        let tpl = match dev.template_id {
+            Some(ref v) => serde_val_to_py(py, v)?,
+            None => py.None(),
+        };
+        dict_set!(py, dd, "template_id", tpl);
+        dict_set!(py, dd, "status_online", dev.status_online);
+
+        let props_py = PyList::empty_bound(py);
+        for p in dev.mi_spec_props {
+            props_py.append((p.siid, p.piid, serde_val_to_py(py, &p.value)?, p.code))?;
+        }
+        dict_set!(py, dd, "mi_spec_props", props_py);
+
+        let evs_py = PyList::empty_bound(py);
+        for ev in dev.mi_spec_events {
+            let args_py = PyList::empty_bound(py);
+            for a in ev.arguments {
+                args_py.append(serde_val_to_py(py, &a)?)?;
+            }
+            evs_py.append((ev.siid, ev.eiid, args_py))?;
+        }
+        dict_set!(py, dd, "mi_spec_events", evs_py);
+
+        let lumi_py = PyList::empty_bound(py);
+        for li in dev.lumi_items {
+            lumi_py.append((li.res_name, li.lumi_key, serde_val_to_py(py, &li.value)?))?;
+        }
+        dict_set!(py, dd, "lumi_items", lumi_py);
+        dev_list.append(dd)?;
+    }
+    dict_set!(py, out, "devices", dev_list);
+    Ok(Some(out))
+}
+
+#[pyclass(name = "NativeZigbeeTelemetryGate")]
+pub struct PyNativeZigbeeTelemetryGate {
+    inner: Mutex<ZigbeeTelemetryGate>,
+}
+
+#[pymethods]
+impl PyNativeZigbeeTelemetryGate {
+    #[new]
+    #[pyo3(signature = (max_entries=16384))]
+    fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(ZigbeeTelemetryGate::new(max_entries)),
+        }
+    }
+
+    fn should_emit_numeric(
+        &self,
+        did: &str,
+        siid: i32,
+        piid: i32,
+        value: f64,
+        now_ms: u64,
+        deadband: f64,
+        force_interval_ms: u64,
+    ) -> bool {
+        self.inner.lock().unwrap().should_emit_numeric(
+            did,
+            siid,
+            piid,
+            value,
+            now_ms,
+            deadband,
+            force_interval_ms,
+        )
+    }
+
+    fn invalidate_device(&self, did: &str) {
+        self.inner.lock().unwrap().invalidate_device(did);
+    }
+
+    fn clear(&self) {
+        self.inner.lock().unwrap().clear();
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNativeMiioSession>()?;
     m.add_class::<PyNativeMqttSessionState>()?;
     m.add_class::<PyNativeRouteOrderEngine>()?;
     m.add_function(wrap_pyfunction!(mqtt_topic_matches_py, m)?)?;
     m.add_function(wrap_pyfunction!(rank_route_candidates_py, m)?)?;
+    m.add_class::<PyNativeZigbeeTelemetryGate>()?;
+    m.add_function(wrap_pyfunction!(parse_lumi_res_key_py, m)?)?;
+    m.add_function(wrap_pyfunction!(format_lumi_res_name_py, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_zigbee_report_py, m)?)?;
     Ok(())
 }

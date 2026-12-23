@@ -207,7 +207,7 @@ class _PanelStatusMixinSplitMixin1:
         self._health_handle = None
         if getattr(self, "_stopped", False) or not self._panel_subs:
             return
-        self.panel_push("status", {"counts": self.counts(), "transports": self.transport_rows()})
+        self.panel_push("status", {"counts": self.counts(), "transports": self.transport_rows(), "esphome_ble_proxies": self.esphome_ble_proxies_payload()})
     @callback
     def _sample(self) -> None:
         self._sample_handle = None
@@ -216,7 +216,7 @@ class _PanelStatusMixinSplitMixin1:
         rows = self.transport_rows()
         for name, v in self.sample_latency(rows):
             self.panel_push("latency", {"path": name, "p50_ms": v})
-        self.panel_push("status", {"counts": self.counts(), "transports": rows})
+        self.panel_push("status", {"counts": self.counts(), "transports": rows, "esphome_ble_proxies": self.esphome_ble_proxies_payload()})
         self._sample_handle = self.hass.loop.call_later(_base.rt.SAMPLE_S, self._sample)
     # ------------------------------------------------------------ panel data
 

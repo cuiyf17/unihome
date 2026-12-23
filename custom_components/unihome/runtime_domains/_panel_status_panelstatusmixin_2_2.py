@@ -152,6 +152,109 @@ class _PanelStatusMixinSplitMixin2:
             ):
                 return False
         return True
+    def esphome_ble_proxies_payload(self) -> list[dict[str, Any]]:
+        """Return BLE-proxy / Mesh-0x2A ESP32 nodes managed by ESPHome (zero I/O)."""
+        from ..ecosystems.payload import find_mesh_pool_and_transport
+
+        pool, _ = find_mesh_pool_and_transport(self)
+        esp_mgr = getattr(self, "_esphome", None) or getattr(self, "esphome", None)
+        esp_on = bool(esp_mgr is not None and self.is_esphome_enabled())
+
+        mgr_by_id: dict[str, dict[str, Any]] = {}
+        mgr_by_host: dict[str, dict[str, Any]] = {}
+        if esp_on:
+            alive_fn = getattr(esp_mgr, "_client_is_alive", None)
+            for nid, rt_n in list((getattr(esp_mgr, "_nodes", None) or {}).items()):
+                spec = getattr(rt_n, "spec", None)
+                dinfo = getattr(rt_n, "device_info", None) or {}
+                flags = int(dinfo.get("bluetooth_proxy_feature_flags") or 0) if isinstance(dinfo, Mapping) else 0
+                mesh_svc = bool(getattr(rt_n, "supports_mesh_service", False))
+                host = str(getattr(spec, "host", "") or "").strip()
+                fname = str(getattr(spec, "friendly_name", "") or getattr(spec, "name", "") or nid).strip()
+                conn = bool(alive_fn(rt_n)) if callable(alive_fn) else bool(getattr(rt_n, "connected", False))
+                cl_rtt = getattr(getattr(rt_n, "client", None), "rtt_ms", None)
+                rec = {
+                    "node_id": str(nid),
+                    "name": fname or str(nid),
+                    "host": host,
+                    "connected": conn,
+                    "rtt_ms": round(float(cl_rtt), 1) if isinstance(cl_rtt, (int, float)) and cl_rtt > 0 else None,
+                    "ble_capable": flags > 0 or mesh_svc,
+                    "supports_adv_tx": mesh_svc,
+                }
+                mgr_by_id[str(nid)] = rec
+                if host:
+                    mgr_by_host[host.lower()] = rec
+
+        merged: dict[str, dict[str, Any]] = {}
+        seen_hosts: set[str] = set()
+        raw_proxies = getattr(pool, "proxies", None) if pool is not None else None
+        if isinstance(raw_proxies, Mapping):
+            for pkey, prow in raw_proxies.items():
+                if not isinstance(prow, Mapping):
+                    continue
+                pid = str(prow.get("node_id") or prow.get("proxy_id") or pkey).strip()
+                phost = str(prow.get("host") or "").strip()
+                mrec = mgr_by_id.get(pid) or (mgr_by_host.get(phost.lower()) if phost else None)
+                host = phost or (mrec["host"] if mrec else "")
+                raw_name = str(prow.get("name") or "").strip()
+                name = (
+                    mrec["name"]
+                    if (mrec and (not raw_name or raw_name == pid))
+                    else (raw_name or (mrec["name"] if mrec else pid))
+                )
+                prtt = prow.get("rtt_ms")
+                rtt_ms = (
+                    round(float(prtt), 1)
+                    if isinstance(prtt, (int, float)) and prtt > 0
+                    else (mrec["rtt_ms"] if mrec else None)
+                )
+                conn = bool(prow.get("connected")) or bool(mrec and mrec["connected"])
+                key = host.lower() if host else pid.lower()
+                if host:
+                    seen_hosts.add(host.lower())
+                merged[key] = {
+                    "proxy_id": str(prow.get("proxy_id") or pid),
+                    "node_id": mrec["node_id"] if mrec else pid,
+                    "name": name,
+                    "room": str(prow.get("room") or "").strip(),
+                    "host": host,
+                    "connected": conn,
+                    "rtt_ms": rtt_ms,
+                    "role": str(prow.get("role") or "").strip(),
+                    "assigned_devices": int(prow.get("assigned_devices") or 0),
+                    "supports_adv_tx": bool(prow.get("supports_adv_tx") or (mrec and mrec["supports_adv_tx"])),
+                }
+
+        for nid, mrec in mgr_by_id.items():
+            if not mrec["ble_capable"]:
+                continue
+            hlow = mrec["host"].lower() if mrec["host"] else ""
+            if (hlow and hlow in seen_hosts) or nid.lower() in merged:
+                continue
+            key = hlow or nid.lower()
+            merged[key] = {
+                "proxy_id": nid,
+                "node_id": nid,
+                "name": mrec["name"],
+                "room": "",
+                "host": mrec["host"],
+                "connected": mrec["connected"],
+                "rtt_ms": mrec["rtt_ms"],
+                "role": "",
+                "assigned_devices": 0,
+                "supports_adv_tx": mrec["supports_adv_tx"],
+            }
+
+        role_rank = {"primary": 0, "secondary": 1, "follower": 2, "standby": 3}
+        return sorted(
+            merged.values(),
+            key=lambda r: (
+                0 if r["connected"] else 1,
+                role_rank.get(r["role"], 4),
+                r["name"].lower(),
+            ),
+        )
     def status_payload(self) -> dict[str, Any]:
         """``unihome/status`` (docs/ui.md)."""
         rows = self.transport_rows()
@@ -184,6 +287,7 @@ class _PanelStatusMixinSplitMixin2:
                 if getattr(self, "_mesh_self_healer", None) is not None
                 else []
             ),
+            "esphome_ble_proxies": self.esphome_ble_proxies_payload(),
             "router_ble_proxies": (
                 self._router_ble.snapshot()
                 if getattr(self, "_router_ble", None) is not None

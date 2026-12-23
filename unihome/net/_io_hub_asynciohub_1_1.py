@@ -19,6 +19,7 @@ class _AsyncIoHubSplitMixin1:
             or self._tcps
             or self._udps
             or self._wss
+            or self._links
         )
     def _alloc_id(self) -> int:
         ident = self._next_id
@@ -219,6 +220,45 @@ class _AsyncIoHubSplitMixin1:
                 fut.set_exception(_connect_exc(reason))
             else:
                 w_entry.on_closed(reason)
+            return
+
+        if kind == "link_connected":
+            cid = int(ev[1])
+            l_entry = self._links.get(cid)
+            if l_entry is None:
+                return
+            l_entry.connected = True
+            fut = l_entry.conn_fut
+            l_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_result((cid, str(ev[2] or ""), bool(ev[3]), bool(ev[4])))
+            return
+
+        if kind == "link_frame":
+            cid = int(ev[1])
+            l_entry = self._links.get(cid)
+            if l_entry is not None:
+                l_entry.on_frame(int(ev[2]), int(ev[3]), ev[4])
+            return
+
+        if kind == "link_ping_rtt":
+            cid = int(ev[1])
+            l_entry = self._links.get(cid)
+            if l_entry is not None and l_entry.on_ping_rtt is not None:
+                l_entry.on_ping_rtt(float(ev[2]))
+            return
+
+        if kind == "link_closed":
+            cid, reason = int(ev[1]), str(ev[2] or "closed")
+            l_entry = self._links.pop(cid, None)
+            if l_entry is None:
+                return
+            fut = l_entry.conn_fut
+            l_entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(_connect_exc(reason))
+            else:
+                l_entry.on_closed(reason)
     def _on_wakeup(self) -> None:
         if self._closed:
             return

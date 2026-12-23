@@ -3,7 +3,8 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use smartcore_omni::{
-    IoEvent, MqttPropDiffMode, MqttTlsMode, SmartCoreIoHub as InnerIoHub, SmartCoreRuntime,
+    IoEvent, LinkEndpointConfig, MqttPropDiffMode, MqttTlsMode, SmartCoreIoHub as InnerIoHub,
+    SmartCoreRuntime,
     UdpPollConfig, WsOutCmd,
 };
 
@@ -580,6 +581,90 @@ impl PySmartCoreIoHub {
         py.allow_threads(|| self.inner.ws_rtt_ms(conn_id))
     }
 
+
+    #[pyo3(signature = (
+        conn_id,
+        is_unix,
+        address,
+        port = 0,
+        is_local = true,
+        key = None,
+        client_name = "unihome",
+        connect_timeout_ms = 1000,
+        keepalive_ms = 15000,
+        write_timeout_ms = 5000,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_link(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        is_unix: bool,
+        address: String,
+        port: u16,
+        is_local: bool,
+        key: Option<BytesLike>,
+        client_name: &str,
+        connect_timeout_ms: u64,
+        keepalive_ms: u64,
+        write_timeout_ms: u64,
+    ) -> PyResult<()> {
+        let cfg = LinkEndpointConfig {
+            is_unix,
+            address,
+            port,
+            is_local,
+            key: key.map(|b| b.into_vec()).unwrap_or_default(),
+            client_name: client_name.to_string(),
+            connect_timeout_ms,
+            keepalive_ms,
+            write_timeout_ms,
+        };
+        py.allow_threads(|| self.inner.open_link(conn_id, cfg))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    pub fn send_link(&self, py: Python<'_>, conn_id: u64, inner: BytesLike) -> PyResult<()> {
+        let raw = inner.into_vec();
+        py.allow_threads(|| self.inner.send_link(conn_id, raw))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (conn_id, graceful_bye = true))]
+    pub fn close_link(&self, py: Python<'_>, conn_id: u64, graceful_bye: bool) {
+        py.allow_threads(|| self.inner.close_link(conn_id, graceful_bye));
+    }
+
+    pub fn link_set_prop_diff(&self, py: Python<'_>, conn_id: u64, enabled: bool) -> PyResult<()> {
+        py.allow_threads(|| self.inner.link_set_prop_diff(conn_id, enabled))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (conn_id, siid, piid, dev_ref = None, did = None))]
+    pub fn link_invalidate_prop(
+        &self,
+        py: Python<'_>,
+        conn_id: u64,
+        siid: i64,
+        piid: i64,
+        dev_ref: Option<i64>,
+        did: Option<&str>,
+    ) {
+        let did_owned = did.map(str::to_string);
+        py.allow_threads(|| {
+            self.inner
+                .link_invalidate_prop(conn_id, dev_ref, did_owned.as_deref(), siid, piid)
+        });
+    }
+
+    pub fn link_clear_prop_diff(&self, py: Python<'_>, conn_id: u64) {
+        py.allow_threads(|| self.inner.link_clear_prop_diff(conn_id));
+    }
+
+    pub fn link_rtt_ms(&self, py: Python<'_>, conn_id: u64) -> Option<f64> {
+        py.allow_threads(|| self.inner.link_rtt_ms(conn_id))
+    }
+
     pub fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let m = py.allow_threads(|| self.inner.metrics());
         let d = PyDict::new_bound(py);
@@ -589,6 +674,7 @@ impl PySmartCoreIoHub {
         dict_set!(py, d, "tcp_conns", m.tcp_conns);
         dict_set!(py, d, "udp_conns", m.udp_conns);
         dict_set!(py, d, "ws_conns", m.ws_conns);
+        dict_set!(py, d, "link_conns", m.link_conns);
         dict_set!(py, d, "ble_rx_total", m.ble_rx_total);
         dict_set!(py, d, "ble_dropped_filter", m.ble_dropped_filter);
         dict_set!(py, d, "ble_dropped_dedup", m.ble_dropped_dedup);

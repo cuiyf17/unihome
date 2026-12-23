@@ -114,11 +114,20 @@ async def _spec_loader(hass: HomeAssistant, options: Mapping[str, Any] | None = 
     session = async_get_clientsession(hass)
     cache_dir = hass.config.path(".storage", "unihome_spec")
     patch_file = hass.config.path("unihome_spec_patches.json")
-    # Spec patch files are read while the loader is built off the event loop.
+    miio_file = hass.config.path("unihome_miio2miot.json")
+    # Spec patch & miio2miot overlay files are read while the loader is built off the event loop.
     if options is None:
-        return await run_blocking(hass, sa.default_spec_loader, session, cache_dir, patch_file)
+        return await run_blocking(
+            hass, sa.default_spec_loader, session, cache_dir, patch_file, miio2miot_file=miio_file
+        )
     return await run_blocking(
-        hass, sa.default_spec_loader, session, cache_dir, patch_file, options=options
+        hass,
+        sa.default_spec_loader,
+        session,
+        cache_dir,
+        patch_file,
+        options=options,
+        miio2miot_file=miio_file,
     )
 async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> bool:
     data = hass.data.setdefault(DOMAIN, {})

@@ -1,5 +1,5 @@
-use crate::py_util::{dict_set, maybe_allow_threads};
-use catalog_engine::{extract_entity_slot_specs, CachedCatalog, DEFAULT_CACHE_MAX_BYTES};
+use crate::py_util::{dict_set, maybe_allow_threads, py_any_to_serde_val, serde_val_to_py, BytesLike};
+use catalog_engine::{extract_entity_slot_specs, CachedCatalog, CompiledMiioModel, Miio2MiotEngine, DEFAULT_CACHE_MAX_BYTES};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
@@ -31,6 +31,18 @@ fn get_prefixed_arc(py: Python<'_>, prefix: &str, suffix: &str) -> PyResult<Opti
 
 static EMBEDDED_CATALOG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/unihome_catalog.uhcb"));
 static GLOBAL_CATALOG: OnceLock<CachedCatalog> = OnceLock::new();
+static GLOBAL_MIIO2MIOT: OnceLock<Miio2MiotEngine> = OnceLock::new();
+
+fn global_miio2miot() -> &'static Miio2MiotEngine {
+    GLOBAL_MIIO2MIOT.get_or_init(Miio2MiotEngine::new)
+}
+
+fn lookup_compiled_miio(model: &str) -> PyResult<Option<Arc<CompiledMiioModel>>> {
+    let cat = global_catalog()?;
+    Ok(global_miio2miot().get_compiled(model, |m_low| {
+        with_prefixed_key("miio:", m_low, |k| cat.get_json_arc(k).ok().flatten())
+    }))
+}
 
 fn global_catalog() -> PyResult<&'static CachedCatalog> {
     if let Some(c) = GLOBAL_CATALOG.get() {
@@ -229,7 +241,7 @@ impl CatalogEngine {
         self.get_json_bytes(py, "__meta__:manifest")
     }
 
-    pub fn extract_entity_slots<'py>(&self, py: Python<'py>, spec_json: crate::py_util::BytesLike) -> PyResult<Bound<'py, PyList>> {
+    pub fn extract_entity_slots<'py>(&self, py: Python<'py>, spec_json: BytesLike) -> PyResult<Bound<'py, PyList>> {
         let slots = maybe_allow_threads!(py, spec_json.len(), extract_entity_slot_specs(&spec_json))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
@@ -241,7 +253,123 @@ impl CatalogEngine {
 
     pub fn clear_cache(&self) -> PyResult<()> {
         global_catalog()?.clear_cache();
+        global_miio2miot().clear_cache();
         Ok(())
+    }
+
+    pub fn set_miio_file_overlay(&self, py: Python<'_>, json_bytes: BytesLike) -> PyResult<usize> {
+        py.allow_threads(|| global_miio2miot().set_file_overlay_json(&json_bytes))
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn set_miio_ui_specs(&self, py: Python<'_>, json_bytes: BytesLike) -> PyResult<usize> {
+        py.allow_threads(|| global_miio2miot().set_ui_specs_json(&json_bytes))
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn clear_miio_overlay_cache(&self) {
+        global_miio2miot().clear_cache();
+    }
+
+    pub fn miio_is_unsupported_legacy(&self, py: Python<'_>, model: &str) -> PyResult<bool> {
+        let cm = py.allow_threads(|| lookup_compiled_miio(model))?;
+        Ok(cm.is_some_and(|m| m.without_props))
+    }
+
+    pub fn miio_model_summary(
+        &self,
+        py: Python<'_>,
+        model: &str,
+    ) -> PyResult<Option<(Vec<(u32, u32, String, Option<String>)>, Vec<(u32, u32, String)>)>> {
+        let cm = py.allow_threads(|| lookup_compiled_miio(model))?;
+        let Some(m) = cm else { return Ok(None) };
+        if m.without_props || (m.rules.is_empty() && m.actions.is_empty()) {
+            return Ok(None);
+        }
+        let rules = m
+            .rules
+            .iter()
+            .map(|r| (r.siid, r.piid, r.prop.clone(), r.setter.clone()))
+            .collect();
+        let actions = m
+            .actions
+            .iter()
+            .map(|a| (a.siid, a.aiid, a.setter.clone()))
+            .collect();
+        Ok(Some((rules, actions)))
+    }
+
+    pub fn miio_decode_prop<'py>(
+        &self,
+        py: Python<'py>,
+        model: &str,
+        siid: u32,
+        piid: u32,
+        raw_val: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<PyObject>> {
+        let Some(cm) = lookup_compiled_miio(model)? else {
+            return Ok(None);
+        };
+        if cm.without_props {
+            return Ok(None);
+        }
+        let Some(rule) = cm.rules.iter().find(|r| r.siid == siid && r.piid == piid) else {
+            return Ok(None);
+        };
+        let sv = py_any_to_serde_val(raw_val, 0)?;
+        let out = rule.decode(&sv);
+        Ok(Some(serde_val_to_py(py, &out)?))
+    }
+
+    pub fn miio_encode_prop<'py>(
+        &self,
+        py: Python<'py>,
+        model: &str,
+        siid: u32,
+        piid: u32,
+        val: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<(String, PyObject)>> {
+        let Some(cm) = lookup_compiled_miio(model)? else {
+            return Ok(None);
+        };
+        if cm.without_props {
+            return Ok(None);
+        }
+        let Some(rule) = cm.rules.iter().find(|r| r.siid == siid && r.piid == piid) else {
+            return Ok(None);
+        };
+        let sv = py_any_to_serde_val(val, 0)?;
+        let Some((method, params)) = rule.encode(&sv) else {
+            return Ok(None);
+        };
+        Ok(Some((method, serde_val_to_py(py, &params)?)))
+    }
+
+    pub fn miio_encode_action<'py>(
+        &self,
+        py: Python<'py>,
+        model: &str,
+        siid: u32,
+        aiid: u32,
+        params: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<(String, PyObject)>> {
+        let Some(cm) = lookup_compiled_miio(model)? else {
+            return Ok(None);
+        };
+        if cm.without_props {
+            return Ok(None);
+        }
+        let Some(rule) = cm.actions.iter().find(|a| a.siid == siid && a.aiid == aiid) else {
+            return Ok(None);
+        };
+        let mut pvec = Vec::new();
+        for item in params.iter()? {
+            pvec.push(py_any_to_serde_val(&item?, 0)?);
+        }
+        let Some((method, out_p)) = rule.encode(&pvec) else {
+            return Ok(None);
+        };
+        Ok(Some((method, serde_val_to_py(py, &out_p)?)))
     }
 
     pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

@@ -31,8 +31,9 @@ class _PanelStatusMixinSplitMixin3:
             did, info, _route=_route, _transports=_transports, _skip_ha_merge=True
         )
         ent_rows = self.manager.entity_rows(did, _ent_reg=_ent_reg)
-        grp_counts = disp.tally_entity_groups(ent_rows)
-        dev_cat = _base.rt._infer_device_category(info.model or "", str(info.urn or ""), ent_rows)
+        dev_cat, grp_counts = _base.rt.classify_and_tally_device(
+            info.model or "", str(info.urn or ""), ent_rows
+        )
         dev_name, dev_room = self._reg_name_and_room(did, info, _dev_reg=_dev_reg, _area_reg=_area_reg)
         extra = getattr(info, "extra", None) or {}
         base_home = str(extra.get("home") or extra.get("home_name") or "").strip() if isinstance(extra, Mapping) else ""

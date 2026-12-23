@@ -64,10 +64,12 @@ def _push_panel_after_esphome_sync(rt: Any) -> None:
     if callable(rows_fn) and callable(counts_fn) and callable(hubs_fn):
         with contextlib.suppress(Exception):
             rows = rows_fn()
+            esp_px_fn = getattr(rt, "esphome_ble_proxies_payload", None)
             push("status", {
                 "counts": counts_fn(),
                 "transports": rows,
                 "hubs": hubs_fn(rows),
+                "esphome_ble_proxies": esp_px_fn() if callable(esp_px_fn) else [],
                 "excluded": len(getattr(rt, "excluded", ()) or ()),
             })
 def _snapshot_esphome_specs(rt: Any) -> dict[str, Any]:

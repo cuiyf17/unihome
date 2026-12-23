@@ -254,6 +254,64 @@ pub(super) fn events_to_py_list<'py>(py: Python<'py>, events: Vec<IoEvent>) -> P
                     );
                     out_items.push(tup.into_py(py));
                 }
+                IoEvent::LinkConnected {
+                    conn_id,
+                    server_name,
+                    authenticated,
+                    frame_auth,
+                } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            ::pyo3::intern!(py, "link_connected").clone().into_py(py),
+                            conn_id.into_py(py),
+                            server_name.into_py(py),
+                            authenticated.into_py(py),
+                            frame_auth.into_py(py),
+                        ],
+                    );
+                    out_items.push(tup.into_py(py));
+                }
+                IoEvent::LinkFrame {
+                    conn_id,
+                    ftype,
+                    seq,
+                    inner,
+                } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            ::pyo3::intern!(py, "link_frame").clone().into_py(py),
+                            conn_id.into_py(py),
+                            ftype.into_py(py),
+                            seq.into_py(py),
+                            PyBytes::new_bound(py, &inner).into_py(py),
+                        ],
+                    );
+                    out_items.push(tup.into_py(py));
+                }
+                IoEvent::LinkPingRtt { conn_id, rtt_ms } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            ::pyo3::intern!(py, "link_ping_rtt").clone().into_py(py),
+                            conn_id.into_py(py),
+                            rtt_ms.into_py(py),
+                        ],
+                    );
+                    out_items.push(tup.into_py(py));
+                }
+                IoEvent::LinkClosed { conn_id, reason } => {
+                    let tup = PyTuple::new_bound(
+                        py,
+                        &[
+                            ::pyo3::intern!(py, "link_closed").clone().into_py(py),
+                            conn_id.into_py(py),
+                            reason.into_py(py),
+                        ],
+                    );
+                    out_items.push(tup.into_py(py));
+                }
             }
         }
         Ok(PyList::new_bound(py, out_items))

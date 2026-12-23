@@ -408,6 +408,11 @@ class _MiioLanTransportSplitMixin1:
                     mm, opts = self._resolve_model_bundle(dev.info.model)
                 else:
                     mm, opts = await asyncio.to_thread(self._resolve_model_bundle, dev.info.model)
+                explicit_lmap = _legacy_map(dev.info)
+                dev.legacy_map = explicit_lmap or None
+                if not explicit_lmap:
+                    dev.legacy_rules = None
+                dev.action_rules = None
                 self._apply_mm_rules(dev, mm, self._shared_mm_rules)
                 self._apply_read_hints(dev, opts)
             else:

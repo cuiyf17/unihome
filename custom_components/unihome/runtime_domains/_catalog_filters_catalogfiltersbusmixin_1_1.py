@@ -385,9 +385,14 @@ class _CatalogFiltersBusMixinSplitMixin1:
         the spec are removed from the entity registry."""
         loader = getattr(self.hub, "specs", None)
         try:
-            await sa.async_reload_spec_patches(loader)       # reload edited patch files on refresh
+            await sa.async_reload_spec_patches(loader)       # reload edited patch & miio2miot files on refresh
         except Exception as e:
             _base.rt._LOG.warning("spec patches could not be reloaded: %s", type(e).__name__)
+        for tr in getattr(getattr(self, "stack", None), "transports", None) or ():
+            refresh_hints = getattr(tr, "async_refresh_model_hints", None)
+            if callable(refresh_hints):
+                with contextlib.suppress(Exception):
+                    await refresh_hints()
         targets = [d for d in (dids or list(self.hub.devices)) if self.hub.device(d) is not None
                    and d not in self.excluded]
         mgr = getattr(self, "manager", None)

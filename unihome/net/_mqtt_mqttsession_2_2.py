@@ -60,9 +60,16 @@ class _MqttSessionSplitMixin2:
     # -- receiving
     async def _handle_rx_publish(self, msg: Publish) -> None:
         if msg.qos == 2:
-            fresh = msg.packet_id not in self._rx_qos2
+            pid2 = msg.packet_id or 0
+            ns = self._native_state
+            if ns is not None and 1 <= pid2 <= 65535:
+                fresh = ns.accept_inbound_qos2(pid2) and (pid2 not in self._rx_qos2)
+            else:
+                fresh = pid2 not in self._rx_qos2
             if fresh:
-                self._rx_qos2.add(msg.packet_id)
+                if len(self._rx_qos2) >= 4096:
+                    self._rx_qos2.pop()
+                self._rx_qos2.add(pid2)
                 if self.on_message is not None:
                     await call_maybe_async(
                         self.on_message, msg, err_msg="mqtt message handler failed"
@@ -79,6 +86,8 @@ class _MqttSessionSplitMixin2:
         if kind == PUBREL and len(body) >= 2:
             pid = _U16.unpack_from(body, 0)[0]
             self._rx_qos2.discard(pid)
+            if self._native_state is not None and 1 <= pid <= 65535:
+                self._native_state.release_inbound_qos2(pid)
             await self._send_ack(build_ack(PUBCOMP, pid))
         elif kind in (PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK) and len(body) >= 2:
             pid = _U16.unpack_from(body, 0)[0]
@@ -222,11 +231,18 @@ class _MqttSessionSplitMixin2:
                 packet_id,
             )
             if msg.qos == 2:
-                fresh = msg.packet_id not in self._rx_qos2
+                pid2 = msg.packet_id or 0
+                ns = self._native_state
+                if ns is not None and 1 <= pid2 <= 65535:
+                    fresh = ns.accept_inbound_qos2(pid2) and (pid2 not in self._rx_qos2)
+                else:
+                    fresh = pid2 not in self._rx_qos2
                 if not fresh:
-                    self._send_ack_sync_native(build_ack(PUBREC, msg.packet_id or 0))
+                    self._send_ack_sync_native(build_ack(PUBREC, pid2))
                     return None, None
-                self._rx_qos2.add(msg.packet_id)
+                if len(self._rx_qos2) >= 4096:
+                    self._rx_qos2.pop()
+                self._rx_qos2.add(pid2)
             if self.on_message is not None:
                 try:
                     res = self.on_message(msg)
@@ -242,6 +258,8 @@ class _MqttSessionSplitMixin2:
         if kind == PUBREL and len(raw_remaining) >= 2:
             pid = _U16.unpack_from(raw_remaining, 0)[0]
             self._rx_qos2.discard(pid)
+            if self._native_state is not None and 1 <= pid <= 65535:
+                self._native_state.release_inbound_qos2(pid)
             self._send_ack_sync_native(build_ack(PUBCOMP, pid))
         elif kind in (PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK) and len(raw_remaining) >= 2:
             pid = _U16.unpack_from(raw_remaining, 0)[0]
@@ -362,9 +380,14 @@ class _MqttSessionSplitMixin2:
         if msg.qos == 1:
             await self._send_ack(build_ack(PUBACK, msg.packet_id))
             return True
-        fresh = msg.packet_id not in self._rx_qos2   # a resend before PUBREL is a duplicate
-        self._rx_qos2.add(msg.packet_id)
-        await self._send_ack(build_ack(PUBREC, msg.packet_id))
+        pid2 = msg.packet_id or 0
+        fresh = pid2 not in self._rx_qos2   # a resend before PUBREL is a duplicate
+        if len(self._rx_qos2) >= 4096 and pid2 not in self._rx_qos2:
+            self._rx_qos2.pop()
+        self._rx_qos2.add(pid2)
+        if self._native_state is not None and 1 <= pid2 <= 65535:
+            self._native_state.accept_inbound_qos2(pid2)
+        await self._send_ack(build_ack(PUBREC, pid2))
         return fresh
     def _stamp_ping(self) -> None:
         """Start the RTT clock for a PINGREQ as it is written (not while it waits for the

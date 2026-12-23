@@ -16,21 +16,7 @@ Original code; wire format follows the OASIS MQTT 3.1.1 and 5.0 standards.
 """
 from __future__ import annotations
 
-def _load_split_part(_part: str, _g: dict) -> None:
-    import pathlib as _pl
-    _base = _pl.Path(_g.get("__xiaomi_mesh_dir__") or _g["__file__"]).resolve()
-    if _base.is_file():
-        _base = _base.parent
-    _p = _base / f"{_part}.py"
-    _prev = _g.get("__load_split_active__")
-    _g["__load_split_active__"] = True
-    try:
-        exec(compile(_p.read_bytes(), str(_p), "exec"), _g)
-    finally:
-        if _prev is None:
-            _g.pop("__load_split_active__", None)
-        else:
-            _g["__load_split_active__"] = _prev
+from unihome._split_loader import load_split_part as _load_split_part
 
 
 import asyncio
@@ -47,6 +33,8 @@ from typing import Any, Literal, NamedTuple
 from .backoff import Backoff
 from .io_hub import get_io_hub, io_hub_enabled
 from unihome.core.native import get_native_core
+
+_NATIVE_MQTT_STATE_CLS = getattr(get_native_core(), "NativeMqttSessionState", None)
 from .engine import (
     cancel_tasks,
     chunked,
@@ -127,6 +115,9 @@ class MqttSession(_MqttSessionSplitMixin1, _MqttSessionSplitMixin2):
         self._busy_pids: set[int] = set()
         self._ping_wait: asyncio.Future[float] | None = None
         self._rx_qos2: set[int] = set()
+        self._native_state: Any = (
+            _NATIVE_MQTT_STATE_CLS(65535, 4096) if _NATIVE_MQTT_STATE_CLS is not None else None
+        )
         self._next_id = 0
         self._closed = True
         self._wlock = asyncio.Lock()

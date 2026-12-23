@@ -19,3 +19,5 @@ custom_components/unihome/_native/*.so
 custom_components/unihome/_native/*.pyd
 dist/
 
+unihome/_native/*.so
+unihome/_native/*.pyd

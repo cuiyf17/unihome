@@ -27,7 +27,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from unihome.core.native import get_native_core
 from unihome.core.spec_store import is_rodata_available
+
+_NC = get_native_core()
+_NATIVE_PARSE_LUMI = getattr(_NC, "parse_lumi_res_key_py", None)
+_NATIVE_FMT_LUMI = getattr(_NC, "format_lumi_res_name_py", None)
 from unihome.net.jsonwire import loads as _json_loads
 
 DATA = Path(__file__).resolve().parent / "data" / "xg3_devices.json.gz"
@@ -59,7 +64,11 @@ _V_SUFFIX_RE = re.compile(r"\.v\d+$")
 @lru_cache(maxsize=512)
 def lumi_key(res_name: str) -> tuple[int, int] | None:
     """``"4.1.85"`` -> synthetic ``(siid, piid)``; ``None`` if not a lumi resource name."""
-    m = _LUMI_RE.match(res_name) if isinstance(res_name, str) else None
+    if not isinstance(res_name, str):
+        return None
+    if _NATIVE_PARSE_LUMI is not None:
+        return _NATIVE_PARSE_LUMI(res_name)
+    m = _LUMI_RE.match(res_name)
     if m is None:
         return None
     a, b, c = (int(x) for x in m.groups())
@@ -70,7 +79,17 @@ def lumi_key(res_name: str) -> tuple[int, int] | None:
 
 def lumi_res_name(siid: int, piid: int) -> str | None:
     """Inverse of :func:`lumi_key`."""
-    if siid < LUMI_SIID_BASE:
+    if (
+        _NATIVE_FMT_LUMI is not None
+        and isinstance(siid, int)
+        and isinstance(piid, int)
+        and not isinstance(siid, bool)
+        and not isinstance(piid, bool)
+        and -0x8000_0000 <= siid <= 0x7FFF_FFFF
+        and 0 <= piid <= 0x7FFF_FFFF
+    ):
+        return _NATIVE_FMT_LUMI(siid, piid)
+    if siid < LUMI_SIID_BASE or piid < 0:
         return None
     off = siid - LUMI_SIID_BASE
     return f"{off // 256}.{off % 256}.{piid}"
@@ -133,8 +152,8 @@ class Conv:
     attr: str
     domain: str | None = None
     mi: Any = None
-    params: Mapping[str, Any] = field(default=_EMPTY_MAP, hash=False, compare=False)
-    entity: Mapping[str, Any] = field(default=_EMPTY_MAP, hash=False, compare=False)
+    params: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP, hash=False, compare=False)
+    entity: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP, hash=False, compare=False)
 
     @property
     def ref(self) -> MiRef | None:

@@ -10,6 +10,7 @@ that matches the tag as the GitHub release notes.
 ## [1.1.0] - 2026-12-23
 
 ### Added
+- **Wave-5 Native Rust Data-Plane & Structural Consolidation**: Sank `xiaomihub` `LINK-01` full-duplex stream & 60s `FT_PROPS` state deduplication into Tokio `SmartCoreIoHub`; compiled `miio2miot` rule/template engine in Rust `CatalogEngine` with live `<config>/unihome_miio2miot.json` & UI `customizes` `miio_specs` hot-overrides plus built-in `xjx.toilet.relax` `flush-on` (`action.2.101`, #133); wired `NativeMqttSessionState`, single-pass Rust `zigbee_lumi` JSON/resource parser & `NativeZigbeeTelemetryGate`; accelerated `/unihome` panel device classification & group tallying in Rust (`classify_and_tally_device_py`); added pure-Rust zero-transcode MPEG-TS to `+faststart` MP4 event clip remuxing (`ts_remux`); and extracted shared `_split_loader.py` across 117 split modules.
 - **Wave-4 Native Rust Protocol & Routing State Machines (`smarthome-core@2ad2a31`)**:
   - Exposed stateful `NativeMiioSession` (`miio_session.rs`), `NativeMqttSessionState` + OASIS §4.7 `mqtt_topic_matches_py` (`mqtt_state.rs`), and `NativeRouteOrderEngine` + `rank_route_candidates_py` (`route_arbiter.rs`) in `unihome_core` across all 6 native `.abi3.so` targets.
 - **Local `xiaomihub` Central Hub Live Presence (`LINK-01` `hub_did`)**:

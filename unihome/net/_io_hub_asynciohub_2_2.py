@@ -79,6 +79,96 @@ class _AsyncIoHubSplitMixin2:
     def ws_rtt_ms(self, conn_id: int) -> float | None:
         fn = self._require_native("ws_rtt_ms")
         return fn(int(conn_id))
+    async def open_link(
+        self,
+        *,
+        is_unix: bool,
+        address: str,
+        port: int = 0,
+        is_local: bool = True,
+        key: bytes = b"",
+        client_name: str = "unihome",
+        connect_timeout: float = 1.0,
+        keepalive: float = 15.0,
+        write_timeout: float = 5.0,
+        on_frame: Callable[[int, int, bytes], Any],
+        on_ping_rtt: Callable[[float], Any] | None = None,
+        on_closed: Callable[[str], Any],
+    ) -> tuple[int, str, bool, bool]:
+        native_open = self._require_native("open_link")
+        cid = self._alloc_id()
+        conn_fut: asyncio.Future[tuple[int, str, bool, bool]] = self._loop.create_future()
+        self._links[cid] = _LinkEntry(
+            conn_fut=conn_fut,
+            on_frame=on_frame,
+            on_ping_rtt=on_ping_rtt,
+            on_closed=on_closed,
+        )
+        timeout_ms = int(max(0.05, float(connect_timeout)) * 1000.0)
+        keepalive_ms = int(max(0.0, float(keepalive)) * 1000.0)
+        write_timeout_ms = int(max(0.1, float(write_timeout)) * 1000.0)
+        try:
+            native_open(
+                cid,
+                bool(is_unix),
+                str(address),
+                int(port),
+                bool(is_local),
+                bytes(key) if key else None,
+                str(client_name or "unihome"),
+                timeout_ms,
+                keepalive_ms,
+                write_timeout_ms,
+            )
+            res = await asyncio.wait_for(conn_fut, timeout=float(connect_timeout) + 1.0)
+            _LOG.info(
+                "SmartCoreIoHub opened native LINK-01 conn#%d (%s, auth=%s, frame_auth=%s)",
+                cid,
+                f"unix:{address}" if is_unix else f"tcp:{address}:{port}",
+                res[2],
+                res[3],
+            )
+            return res
+        except BaseException:
+            self.close_link(cid, graceful_bye=False)
+            raise
+    def send_link(self, conn_id: int, inner: bytes) -> None:
+        fn = self._require_native("send_link")
+        fn(int(conn_id), inner)
+    def close_link(self, conn_id: int, *, graceful_bye: bool = True) -> None:
+        cid = int(conn_id)
+        entry = self._links.pop(cid, None)
+        if entry is not None:
+            fut = entry.conn_fut
+            entry.conn_fut = None
+            if fut is not None and not fut.done():
+                fut.set_exception(OSError("connection closed"))
+        if self._closed:
+            return
+        fn = getattr(self._native, "close_link", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(cid, bool(graceful_bye))
+    def link_set_prop_diff(self, conn_id: int, enabled: bool = True) -> None:
+        fn = self._require_native("link_set_prop_diff")
+        fn(int(conn_id), bool(enabled))
+    def link_invalidate_prop(
+        self,
+        conn_id: int,
+        siid: int,
+        piid: int,
+        *,
+        dev_ref: int | None = None,
+        did: str | None = None,
+    ) -> None:
+        fn = self._require_native("link_invalidate_prop")
+        fn(int(conn_id), int(siid), int(piid), dev_ref, did)
+    def link_clear_prop_diff(self, conn_id: int) -> None:
+        fn = self._require_native("link_clear_prop_diff")
+        fn(int(conn_id))
+    def link_rtt_ms(self, conn_id: int) -> float | None:
+        fn = self._require_native("link_rtt_ms")
+        return fn(int(conn_id))
     def refresh_tracked_macs(self) -> None:
         if self._closed:
             return
@@ -145,6 +235,7 @@ class _AsyncIoHubSplitMixin2:
             *self._mqtts.values(),
             *self._tcps.values(),
             *self._wss.values(),
+            *self._links.values(),
         ):
             fut = pending_entry.conn_fut
             pending_entry.conn_fut = None
@@ -160,6 +251,7 @@ class _AsyncIoHubSplitMixin2:
         self._tcps.clear()
         self._udps.clear()
         self._wss.clear()
+        self._links.clear()
         self._tracked_providers.clear()
         self._last_tracked_macs = None
         self._last_allow_untracked = None

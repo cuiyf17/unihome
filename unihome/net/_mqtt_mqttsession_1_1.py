@@ -22,6 +22,15 @@ class _MqttSessionSplitMixin1:
         in-flight id unique, whatever the packet type)."""
         if self._pid_alloc is not None:
             return self._pid_alloc(self.pid_busy)
+        ns = self._native_state
+        if ns is not None and "pid_busy" not in self.__dict__:
+            for _ in range(len(self._busy_pids) + 2):
+                cand = ns.alloc_packet_id()
+                if cand is None:
+                    break
+                if cand not in self._busy_pids:
+                    self._next_id = int(cand)
+                    return self._next_id
         self._next_id = _alloc_free_pid(self._next_id, self.pid_busy)
         return self._next_id
     # -- open / close
@@ -419,6 +428,8 @@ class _MqttSessionSplitMixin1:
         self._ack_queue.clear()
         self._fail_pending(None)
         self._rx_qos2.clear()
+        if self._native_state is not None:
+            self._native_state.reset()
         nhub, ncid = self._native_hub, self._native_cid
         self._native_hub = None
         self._native_cid = None
@@ -474,6 +485,8 @@ class _MqttSessionSplitMixin1:
                 fut.set_exception(err)
         self._pending.clear()
         self._busy_pids.clear()
+        if self._native_state is not None:
+            self._native_state.reset()
         pw, self._ping_wait = self._ping_wait, None
         if pw is not None and not pw.done():
             pw.set_exception(err)
@@ -594,6 +607,8 @@ class _MqttSessionSplitMixin1:
         finally:
             self._pending.pop((kind, pid), None)
             self._busy_pids.discard(pid)
+            if self._native_state is not None and 1 <= pid <= 65535:
+                self._native_state.ack_packet_id(pid)
     async def _publish_once(self, topic: str, payload: bytes, qos: int, retain: bool,
                             version: int, check_topic: bool) -> int:
         pid = self.next_pid()

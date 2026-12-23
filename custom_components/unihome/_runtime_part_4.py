@@ -132,7 +132,45 @@ _APPLIANCE_HINTS = (
     "litter-box",
     "timer",
 )
+_NATIVE_CLASSIFY_TALLY_FN: Any = _MISSING
+
+
+def _get_native_classify_tally() -> Any:
+    global _NATIVE_CLASSIFY_TALLY_FN
+    if _NATIVE_CLASSIFY_TALLY_FN is _MISSING:
+        try:
+            from unihome.core.native import get_native_core
+
+            _NATIVE_CLASSIFY_TALLY_FN = getattr(get_native_core(), "classify_and_tally_device_py", None)
+        except Exception:
+            _NATIVE_CLASSIFY_TALLY_FN = None
+    return _NATIVE_CLASSIFY_TALLY_FN
+
+
+def classify_and_tally_device(
+    model: str, urn: str, ent_rows: Sequence[Mapping[str, Any]]
+) -> tuple[str, dict[str, int]]:
+    """Single-pass Rust device category classifier + entity-group tally with Python fallback."""
+    fn = _get_native_classify_tally()
+    if fn is not None and (not ent_rows or type(ent_rows[0]) is dict):
+        try:
+            return fn(model or "", urn or "", ent_rows)
+        except Exception:
+            pass
+    return _infer_device_category_py(model, urn, ent_rows), disp.tally_entity_groups(ent_rows)
+
+
 def _infer_device_category(model: str, urn: str, ent_rows: Sequence[Mapping[str, Any]]) -> str:
+    fn = _get_native_classify_tally()
+    if fn is not None and (not ent_rows or type(ent_rows[0]) is dict):
+        try:
+            return str(fn(model or "", urn or "", ent_rows)[0])
+        except Exception:
+            pass
+    return _infer_device_category_py(model, urn, ent_rows)
+
+
+def _infer_device_category_py(model: str, urn: str, ent_rows: Sequence[Mapping[str, Any]]) -> str:
     """Infer a canonical panel device category without letting config/indicator entities hijack it."""
     active_main = [
         er for er in ent_rows

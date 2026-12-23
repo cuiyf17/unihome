@@ -646,7 +646,11 @@ def set_user_customizes(user: Mapping[str, Mapping[str, Any]] | None) -> dict[st
             for k, v in user.items():
                 if isinstance(v, Mapping):
                     _USER_OVERRIDES[str(k)] = _clone(v)
-        return _clone(_USER_OVERRIDES)
+        snap = _clone(_USER_OVERRIDES)
+    from unihome.core.customizes import miio2miot as _m2m
+
+    _m2m.set_ui_customizes(snap)
+    return snap
 
 
 def get_user_customizes() -> dict[str, dict[str, Any]]:

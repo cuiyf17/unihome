@@ -1,4 +1,4 @@
-"""Asyncio client for the xiaomihub link (one persistent stream, push both ways)."""
+"""Asyncio client for the xiaomihub link (Tokio native data-plane with Python fallback)."""
 from __future__ import annotations
 
 import asyncio
@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from unihome.core.native import get_native_core
 from unihome.net.engine import (
     cancel_tasks,
     configure_tcp_socket,
@@ -21,7 +22,7 @@ from unihome.net.engine import (
     unix_socket_present,
     writer_needs_drain,
 )
-from unihome.core.native import get_native_core
+from unihome.net.io_hub import get_io_hub, io_hub_enabled
 from unihome.transports._common import is_loopback_host, is_strict_int
 
 from . import codec as C
@@ -34,6 +35,10 @@ _RUST_WRAP_AUTH = getattr(_NC, "link_wrap_auth_frame", None)
 _RUST_ENCODE_AUTH = getattr(_NC, "link_encode_auth_frame", None)
 _RUST_UNWRAP_AUTH = getattr(_NC, "link_unwrap_auth_frame", None)
 _RUST_RAW_DECODER = getattr(_NC, "LinkRawFrameDecoder", None)
+
+_ORIG_OPEN_CONNECTION = asyncio.open_connection
+_ORIG_OPEN_UNIX_CONNECTION = getattr(asyncio, "open_unix_connection", None)
+_ORIG_READ_FRAME = C.read_frame
 
 _LOG = logging.getLogger(__name__)
 
@@ -51,6 +56,50 @@ _MAC_OVERHEAD = _MAC_HDR_LEN + _MAC_TAG_LEN
 _U64_BE = struct.Struct(">Q")
 _U32_BE = struct.Struct(">I")
 _EMPTY = object()
+
+
+def _can_use_native_link() -> bool:
+    return (
+        io_hub_enabled("xiaomihub")
+        and asyncio.open_connection is _ORIG_OPEN_CONNECTION
+        and getattr(asyncio, "open_unix_connection", None) is _ORIG_OPEN_UNIX_CONNECTION
+        and C.read_frame is _ORIG_READ_FRAME
+    )
+
+
+def _parse_remote_reason(rest: str) -> LinkRemoteError:
+    code_s, _, msg = rest.partition(":")
+    try:
+        code = int(code_s)
+    except ValueError:
+        code = C.E_PROTOCOL
+    return LinkRemoteError(code, msg[:200])
+
+
+def _map_native_link_reason(reason: str) -> BaseException | None:
+    if reason == "BYE":
+        return None
+    if reason.startswith("AUTH:REMOTE:"):
+        rem = _parse_remote_reason(reason.removeprefix("AUTH:REMOTE:"))
+        return LinkAuthError(str(rem))
+    if reason.startswith("AUTH:"):
+        return LinkAuthError(reason.removeprefix("AUTH:"))
+    if reason.startswith("REMOTE:"):
+        return _parse_remote_reason(reason.removeprefix("REMOTE:"))
+    if reason.startswith("INCOMPLETE:"):
+        try:
+            cnt = max(1, int(reason.removeprefix("INCOMPLETE:")))
+        except ValueError:
+            cnt = 1
+        return asyncio.IncompleteReadError(b"\x00" * min(cnt, 64), None)
+    low = reason.lower()
+    if "connect timeout" in low or "handshake timeout" in low:
+        return LinkError("connect timeout")
+    if "keepalive timeout" in low:
+        return LinkError("keepalive timeout")
+    if "write timeout" in low:
+        return LinkError("write timeout")
+    return LinkError(reason or "closed by peer")
 
 
 def _proof_feature_suffix(features: int) -> bytes:
@@ -219,6 +268,8 @@ class LinkClient:
         self._on_ping = on_ping
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._native_hub: Any = None
+        self._native_cid: int | None = None
         self._write_lock = asyncio.Lock()
         self._seq = 0
         self._pending: dict[int, asyncio.Future] = {}
@@ -238,10 +289,86 @@ class LinkClient:
 
     @property
     def is_open(self) -> bool:
-        return self._writer is not None and not self._closing and not self.closed.is_set()
+        has_conn = self._writer is not None or (
+            self._native_hub is not None and self._native_cid is not None
+        )
+        return has_conn and not self._closing and not self.closed.is_set()
+
+    def set_prop_diff(self, enabled: bool = True) -> None:
+        """Enable or disable in-Rust ``FT_PROPS`` unchanged-state suppression."""
+        if self._native_hub is not None and self._native_cid is not None and not self._closing:
+            with contextlib.suppress(Exception):
+                self._native_hub.link_set_prop_diff(self._native_cid, bool(enabled))
+
+    def invalidate_prop(
+        self,
+        siid: int,
+        piid: int,
+        *,
+        dev_ref: int | None = None,
+        did: str | None = None,
+    ) -> None:
+        """Invalidate ``(dev_ref/did, siid, piid)`` in the native ``FT_PROPS`` dedup cache."""
+        if self._native_hub is not None and self._native_cid is not None and not self._closing:
+            with contextlib.suppress(Exception):
+                self._native_hub.link_invalidate_prop(
+                    self._native_cid, int(siid), int(piid), dev_ref=dev_ref, did=did
+                )
+
+    def clear_prop_diff(self) -> None:
+        if self._native_hub is not None and self._native_cid is not None and not self._closing:
+            with contextlib.suppress(Exception):
+                self._native_hub.link_clear_prop_diff(self._native_cid)
 
     # ---- connect + handshake -------------------------------------------
     async def connect(self) -> None:
+        ep = self.endpoint
+        if not ep.local and not self._key:
+            await finish_cleanup(self._abort(LinkAuthError("shared key required for non-loopback link")))
+            raise LinkAuthError("shared key required for non-loopback link")
+        if ep.kind == "unix" and len(ep.address.encode("utf-8")) > 103:
+            await finish_cleanup(self._abort(LinkError("unix socket path too long")))
+            raise LinkError("unix socket path too long")
+
+        if _can_use_native_link():
+            hub = get_io_hub()
+            if hub is not None and hasattr(hub, "open_link"):
+                try:
+                    cid, sname, authed, f_auth = await hub.open_link(
+                        is_unix=(ep.kind == "unix"),
+                        address=ep.address if ep.kind == "unix" else ep.address.strip("[]"),
+                        port=int(ep.port),
+                        is_local=ep.local,
+                        key=self._key,
+                        client_name=self._name,
+                        connect_timeout=self._connect_timeout,
+                        keepalive=self._keepalive,
+                        write_timeout=self._write_timeout,
+                        on_frame=self._on_native_frame,
+                        on_ping_rtt=self._on_native_ping_rtt,
+                        on_closed=self._on_native_closed,
+                    )
+                    self._native_hub = hub
+                    self._native_cid = cid
+                    self.server_name = sname
+                    self.authenticated = authed
+                    self.frame_auth = f_auth
+                    self._last_rx = time.monotonic()
+                    return
+                except NotImplementedError:
+                    pass
+                except TimeoutError as exc:
+                    await finish_cleanup(self._abort(LinkError("connect timeout")))
+                    raise LinkError("connect timeout") from exc
+                except OSError as exc:
+                    mapped = _map_native_link_reason(str(exc))
+                    target = mapped if mapped is not None else LinkError("closed by peer")
+                    await finish_cleanup(self._abort(target))
+                    raise target from exc
+                except BaseException as exc:
+                    await finish_cleanup(self._abort(exc))
+                    raise
+
         try:
             async with asyncio.timeout(self._connect_timeout):
                 await self._open_and_handshake()
@@ -261,6 +388,75 @@ class LinkClient:
         self._tasks = [asyncio.create_task(self._read_loop(), name=f"link-rx {self.endpoint.label}")]
         if self._keepalive > 0:
             self._tasks.append(asyncio.create_task(self._ping_loop(), name="link-ping"))
+
+    def _on_native_ping_rtt(self, rtt_ms: float) -> None:
+        if self._closing or self.closed.is_set():
+            return
+        self._last_rx = time.monotonic()
+        if self._on_ping is not None:
+            with contextlib.suppress(Exception):
+                self._on_ping(rtt_ms)
+
+    def _on_native_frame(self, ftype: int, seq: int, inner: bytes) -> None:
+        if self._closing or self.closed.is_set():
+            return
+        self._last_rx = time.monotonic()
+        try:
+            _, _, body = C.decode_frame_inner(inner)
+        except C.CodecError as exc:
+            self._abort_sync(exc)
+            return
+        self._dispatch_decoded_frame(ftype, seq, body)
+
+    def _on_native_closed(self, reason: str) -> None:
+        if self._closing or self.closed.is_set():
+            return
+        self._abort_sync(_map_native_link_reason(reason))
+
+    def _dispatch_decoded_frame(self, ftype: int, seq: int, body: Any) -> bool:
+        """Handle one decoded frame; return False if a session-level ERROR requires abort."""
+        if ftype in (C.RESULT, C.PONG):
+            if ftype == C.PONG:
+                t0 = self._ping_t0.pop(seq, None)
+                if t0 is not None and self._on_ping is not None:
+                    self._on_ping((time.perf_counter() - t0) * 1000)
+            fut = self._pending.get(seq)
+            if fut is not None and not fut.done():
+                fut.set_result(body)
+            return True
+        if ftype == C.ERROR:
+            fut = self._pending.get(seq) if seq else None
+            err = _remote(body)
+            if fut is not None and not fut.done():
+                fut.set_exception(err)
+            elif not seq:
+                self._abort_sync(err)
+                return False
+            return True
+        if self._on_push is not None:
+            try:
+                self._on_push(ftype, body)
+            except Exception:
+                _LOG.exception("link push handler failed")
+        return True
+
+    def _abort_sync(self, reason: BaseException | None) -> None:
+        if self._closing or self.closed.is_set():
+            return
+        self._closing = True
+        self.close_reason = reason
+        nhub, ncid = self._native_hub, self._native_cid
+        self._native_hub = None
+        self._native_cid = None
+        if nhub is not None and ncid is not None:
+            with contextlib.suppress(Exception):
+                nhub.close_link(ncid, graceful_bye=False)
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(LinkError("link closed"))
+        self._pending.clear()
+        self._ping_t0.clear()
+        self.closed.set()
 
     async def _open_and_handshake(self) -> None:
         ep = self.endpoint
@@ -339,7 +535,7 @@ class LinkClient:
 
     # ---- requests -------------------------------------------------------
     def _next_seq(self) -> int:
-        self._seq = self._seq % 0x0FFF_FFFF + 1
+        self._seq = self._seq % 0x0FFF_FFE0 + 1
         return self._seq
 
     def _next_tx_mac_seq(self) -> int:
@@ -363,6 +559,15 @@ class LinkClient:
         )
 
     async def _send(self, frame: bytes) -> None:
+        if self._native_hub is not None and self._native_cid is not None:
+            if self._closing or self.closed.is_set():
+                raise LinkError("link not open")
+            try:
+                self._native_hub.send_link(self._native_cid, _strip_frame_length(frame))
+            except (OSError, RuntimeError) as exc:
+                self._abort_sync(LinkError(f"send failed: {type(exc).__name__}"))
+                raise LinkError(f"send failed: {type(exc).__name__}") from exc
+            return
         timed_out = False
         async with self._write_lock:
             w = self._writer
@@ -416,6 +621,14 @@ class LinkClient:
         return (time.perf_counter() - t0) * 1000
 
     async def close(self) -> None:
+        if self._native_hub is not None and self._native_cid is not None and not self._closing and not self.closed.is_set():
+            nhub, ncid = self._native_hub, self._native_cid
+            self._native_hub = None
+            self._native_cid = None
+            with contextlib.suppress(Exception):
+                nhub.close_link(ncid, graceful_bye=True)
+            await finish_cleanup(self._abort(None))
+            return
         if self._writer is not None and not self._closing and not self.closed.is_set() and not self._write_lock.locked():
             with contextlib.suppress(OSError, RuntimeError):
                 self._writer.write(self._pack_wire_frame(C.BYE, 0))
@@ -427,6 +640,12 @@ class LinkClient:
         self._closing = True
         try:
             self.close_reason = reason
+            nhub, ncid = self._native_hub, self._native_cid
+            self._native_hub = None
+            self._native_cid = None
+            if nhub is not None and ncid is not None:
+                with contextlib.suppress(Exception):
+                    nhub.close_link(ncid, graceful_bye=False)
             me = asyncio.current_task()
             tasks, self._tasks = self._tasks, []
             others = [t for t in tasks if t is not me]
@@ -478,32 +697,16 @@ class LinkClient:
                 else:
                     frames = dec.feed(chunk)  # type: ignore[union-attr]
                 for ftype, seq, body in frames:
-                    if ftype in (C.RESULT, C.PONG):
-                        if ftype == C.PONG:
-                            t0 = self._ping_t0.pop(seq, None)
-                            if t0 is not None and self._on_ping is not None:
-                                self._on_ping((time.perf_counter() - t0) * 1000)
-                        fut = self._pending.get(seq)
-                        if fut is not None and not fut.done():
-                            fut.set_result(body)
-                    elif ftype == C.ERROR:
-                        fut = self._pending.get(seq) if seq else None
-                        err = _remote(body)
-                        if fut is not None and not fut.done():
-                            fut.set_exception(err)
-                        elif not seq:
-                            reason = err
-                            return
-                    elif ftype == C.PING:
+                    if ftype == C.PING:
                         await self._send_frame(C.PONG, seq)
                     elif ftype == C.BYE:
                         graceful_bye = True
                         return
-                    elif self._on_push is not None:
-                        try:
-                            self._on_push(ftype, body)
-                        except Exception:  # a bad push must not kill the link
-                            _LOG.exception("link push handler failed")
+                    elif ftype == C.ERROR and not seq:
+                        reason = _remote(body)
+                        return
+                    else:
+                        self._dispatch_decoded_frame(ftype, seq, body)
         except asyncio.CancelledError:
             raise
         except asyncio.IncompleteReadError as exc:
