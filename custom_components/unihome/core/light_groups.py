@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Local Light Group entities and manager for UniHome."""
 from __future__ import annotations
 
@@ -341,7 +342,11 @@ def _safe_rgb_attr(attrs: Mapping[str, Any]) -> tuple[int, int, int] | None:
 
 _load_split_part('_light_groups_unihomelightgroupentity_1_1', globals())
 _load_split_part('_light_groups_unihomelightgroupentity_2_2', globals())
-class UniHomeLightGroupEntity(_UniHomeLightGroupEntitySplitMixin1, _UniHomeLightGroupEntitySplitMixin2, LightEntity):
+class _UniHomeLightGroupBase(_UniHomeLightGroupEntitySplitMixin1, _UniHomeLightGroupEntitySplitMixin2, LightEntity):
+    __slots__ = ()
+
+
+class UniHomeLightGroupEntity(_UniHomeLightGroupBase):
     """Unified Home Assistant ``light`` group entity supporting mixed lights & light switches."""
     __slots__ = (
         "_all_mode",

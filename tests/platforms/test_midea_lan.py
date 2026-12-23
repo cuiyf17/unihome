@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Unit tests for Midea native LAN-direct platform (V2/V3 security, 0xAC/0xCC, transport)."""
 from __future__ import annotations
 

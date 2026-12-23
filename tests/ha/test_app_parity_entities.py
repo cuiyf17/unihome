@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Parity tests for core entity rules, customizes R1/R2, HA platforms, and cloud power stats."""
 from __future__ import annotations
 

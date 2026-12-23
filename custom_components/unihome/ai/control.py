@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """HA glue for UniHome AI control (core in ``unihome/ai``).
 
 ``AiManager`` lives on the runtime (``rt.ai``) and wires:

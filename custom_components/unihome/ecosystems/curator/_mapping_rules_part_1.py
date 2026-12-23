@@ -1,10 +1,10 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
-if not globals().get('__load_split_active__'):
-    import importlib as _il
-    if __package__:
-        _pm = _il.import_module(__package__) if 'mapping_rules' == '__init__' else _il.import_module('.mapping_rules', __package__)
-        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
+if not globals().get("__load_split_active__"):
+    from . import mapping_rules as _pm
+    globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith("__")})
+
 
 # Exact HA Core homekit/type_sensors.py binary_sensor -> (Service, Characteristic) map
 HOMEKIT_BINARY_SENSOR_SERVICES: dict[str, tuple[str, str]] = {

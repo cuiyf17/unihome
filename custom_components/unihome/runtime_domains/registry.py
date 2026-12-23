@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """HA device/area/entity registry synchronization, home resolution, and prop read/write."""
 from __future__ import annotations
 

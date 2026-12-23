@@ -597,7 +597,7 @@ assert.equal(panel._devRev, 20);
 console.log("delta_ok");
 """
     res = subprocess.run(
-        ["node", "--import", str(SHIM), "-e", js, str(FE)],
+        ["node", "--import", str(SHIM), "--input-type=module", "-e", js, str(FE)],
         capture_output=True,
         text=True,
         timeout=30,

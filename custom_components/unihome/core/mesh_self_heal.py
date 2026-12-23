@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """BLE Mesh factory-reset self-healing engine for accidentally reset switches & relays."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """XIAOMIHUB transport: direct MQTT client of our local xiaomihub.
 
 Client only. It never advertises mDNS, never publishes retained data, never

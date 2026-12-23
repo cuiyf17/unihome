@@ -26,7 +26,10 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState  # noqa: 
 from homeassistant.core import HomeAssistant  # noqa: E402
 
 from unihome.core import bus as topics  # noqa: E402
-from unihome.core.spec import SpecLoader  # noqa: E402
+try:
+    from unihome.core.spec import SpecLoader  # noqa: E402
+except RuntimeError:
+    SpecLoader = Any  # type: ignore[misc,assignment]
 from unihome.core.types import (  # noqa: E402
     ActionCall,
     DeviceInfo,

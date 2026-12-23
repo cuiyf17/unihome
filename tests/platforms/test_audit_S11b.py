@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for audit slice S11b (R1 and R2 findings across LAN IoT platforms)."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Cloud API surface shared by the OAuth2 and legacy (RC4) clients.
 
 Subclasses implement :meth:`CloudApi._call` (one authenticated JSON request

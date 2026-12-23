@@ -7,6 +7,23 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+### Added
+- **Wave-4 Native Rust Protocol & Routing State Machines (`smarthome-core@ed8bbdb`)**:
+  - Exposed stateful `NativeMiioSession` (`miio_session.rs`), `NativeMqttSessionState` + OASIS §4.7 `mqtt_topic_matches_py` (`mqtt_state.rs`), and `NativeRouteOrderEngine` + `rank_route_candidates_py` (`route_arbiter.rs`) in `unihome_core` across all 6 native `.abi3.so` targets.
+- **Local `xiaomihub` Central Hub Live Presence (`LINK-01` `hub_did`)**:
+  - `LinkedXiaomiHubTransport` now ingests `hub_did`, `hub_model`, `hub_mac`, `hub_name`, `hub_room`, and `hub_role` from `xiaomihub` `FT_SUB`, registers the local central hub as a push-only `local_hub` device, overrides stale Xiaomi Cloud `isOnline=false` when `xiaomihub` runs in passive local `secondary` mode, and badges the card as `本地中枢 • 本地` (`Local Hub • Local`).
+- **Full `<= 800`-Line Modular Architecture**:
+  - Modularized 100% of first-party Rust (`.rs`), Python (`.py`), and 60 ES module frontend (`frontend/*.js`) source files to `<= 800` lines, unified `ManagedBridge` (`bridges/base.py`) & `EcosystemAdapter` (`ecosystems/base.py`) ABCs, and switched `_bootstrap.py` to a scoped PEP 451 `MetaPathFinder` (`_VendoredUnihomeFinder`) with zero global `sys.path` pollution.
+
+### Fixed
+- **Multimode Gateway (`lumi.gateway.mgl03`) Post-Power-Outage Telnet & MQTT Auto-Recovery (`Issue #132`)**:
+  - Replaced legacy `set_ip_info ["PUT=telnetd"]` unlock fallback with XiaomiGateway3-compatible JSON `{"ssid": "\"\"", "pswd": "1; passwd -d $USER; riu_w 101e 53 3012 || echo enable > /sys/class/tty/tty/enable; telnetd"}` plus `miio_system_command_password(did, mac, miot_key)` `system_command` fallback.
+  - Probed TCP `:23` after settle even when `mgl03` returns miIO `-9999 user ack timeout` after forking `telnetd`, preserved `mac` & `extra` (`miot_key`) on recovery `DeviceInfo`, reset power-outage `TimeoutError` backoff upon first `ConnectionRefusedError`, and capped `MqttBridge._reconnect` retry interval to `<= 15s` when `auto_recover_mqtt` is enabled so UniHome never stalls on `连接中`.
+- **ESPHome BLE Mesh Proxy Link RTT vs. Air-Interface ACK Separation**:
+  - Separated proxy TCP link heartbeat RTT (`best_proxy_rtt_ms()`, ~3–12 ms) from downstream 2.4 GHz BLE Mesh multi-hop air-interface ACK latency (`avg_ack_ms`, ~200–500 ms) so health badges and router path ordering reflect true gateway link latency.
+
 ## [1.0.3] - 2026-12-22
 
 ### Added

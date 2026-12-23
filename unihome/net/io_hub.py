@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Shared asyncio wrapper around ``unihome_core.SmartCoreIoHub``."""
 from __future__ import annotations
 

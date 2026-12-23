@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Home Assistant Store-backed account manager for Panasonic Smart China (``app.psmartcloud.com``).
 
 Zero startup overhead when unconfigured: nothing is read from ``Store`` or network

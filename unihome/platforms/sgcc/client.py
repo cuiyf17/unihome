@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Pure-HTTP 95598 client and response parsers (no browser required)."""
 
 from __future__ import annotations

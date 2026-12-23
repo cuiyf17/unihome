@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Candidate ordering, local-first priority, stall detection, push freshness, and hedging."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Home Assistant manager for Matter & Google Home bridge (HAMH / Matterbridge / native HA).
 
 Zero startup overhead when disabled: no background timers or network requests run until

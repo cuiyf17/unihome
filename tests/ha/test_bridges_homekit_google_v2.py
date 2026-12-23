@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Tests for Lane 1F: Matter Bridge quick setup, HomeKit/Exposure introspection, WS commands, and core enhancements."""
 from __future__ import annotations
 

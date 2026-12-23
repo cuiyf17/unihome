@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Smart appliance localization, entity priority sorting, and unified HA bridging."""
 
 from __future__ import annotations

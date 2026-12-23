@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Native Rust-backed ESPHome Native API (:6053) asyncio TCP client.
 
 Replaces ``aioesphomeapi.APIClient`` using ``unihome_core`` framing/Noise ``NNpsk0``

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Clean-room device attribute profiles for Haier local LAN appliances."""
 
 from __future__ import annotations

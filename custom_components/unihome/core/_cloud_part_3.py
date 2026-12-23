@@ -1,10 +1,10 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
-if not globals().get('__load_split_active__'):
-    import importlib as _il
-    if __package__:
-        _pm = _il.import_module(__package__) if 'cloud' == '__init__' else _il.import_module('.cloud', __package__)
-        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
+if not globals().get("__load_split_active__"):
+    from . import cloud as _pm
+    globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith("__")})
+
 
 def _collect_mesh_key_entries(
     raw: Any,

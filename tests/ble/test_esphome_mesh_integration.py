@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Integration tests for BLE optimizations, Mesh 2.0 TX/RX, and ESPHome Mesh transport."""
 from __future__ import annotations
 

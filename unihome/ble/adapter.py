@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """BLE adapter: advertisements in, ``PropValue`` / ``Event`` out on the bus.
 
 Zero configuration: ``BleAdapter(bus)`` works as is. Bindkeys, device ids,

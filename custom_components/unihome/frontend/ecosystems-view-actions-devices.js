@@ -5,7 +5,8 @@ import { LAN_BRAND_META, LAN_BRAND_ORDER } from "./ecosystems-view-protocols.js"
 import { mbCurrentFilter } from "./ecosystems-view-curator.js";
 import { _updateEntityState } from "./ecosystems-view-actions-curator.js";
 
-export async function handleEcoDevicesAction({ fn, el, ds, panel, WS, s, d, eco, locStr, ecoWs }) {
+export async function handleEcoDevicesAction({ fn, el, ds, panel, WS, s, d, eco, locStr, ecoWs, espWs: _espWsArg }) {
+  const espWs = _espWsArg || ((action, extra) => panel._ws((WS && WS.ESPHOME_ACTION) || "unihome/esphome_action", { action, ...extra }));
   if (fn === "br_overview") {
     return busyCall(panel, "bridge_overview", async () => {
       const cmd = (WS && WS.BRIDGE_OVERVIEW) || "unihome/bridge_overview";

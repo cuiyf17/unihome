@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E402, F401, F811, F821, F822
 """Build a self-contained HACS release zip with ``custom_components/unihome`` at the zip root.
 
 HACS (``zip_release`` in hacs.json) unpacks the zip into ``custom_components/unihome``.

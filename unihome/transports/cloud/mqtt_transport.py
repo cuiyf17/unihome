@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """CLOUD_MQTT transport: Xiaomi cloud push (property changes, events, online state).
 
 Push only. Control requests raise :class:`NotSupported`, so the router moves on

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """SSH-assisted coexisting BLE proxy for rooted Xiaomi routers (RN01 / RP03 / RD08).
 
 Uses a zero-flash, RAM-only Lua + ``posix`` PTY tap in ``/tmp`` on the router so

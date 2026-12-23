@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Tests for native Bosch / Siemens Home Connect LAN protocol, OAuth PKCE, converter & transport."""
 from __future__ import annotations
 

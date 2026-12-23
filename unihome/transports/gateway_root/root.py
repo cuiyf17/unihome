@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Plan and (explicitly gated) enable shell access on a gateway or router.
 
 Rooting a device is a user action with real risk, so this module is built
@@ -35,6 +36,9 @@ def _load_split_part(_part: str, _g: dict) -> None:
 
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import re
@@ -62,6 +66,16 @@ TOKEN_PLACEHOLDER = "<token>"
 _TOKEN_RE = re.compile(r"[0-9a-fA-F]{32}")
 _PROC_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 MOSQUITTO_LAUNCH_CMD = "mosquitto -d"
+MGL03_TELNET_CMD = (
+    "passwd -d $USER; riu_w 101e 53 3012 || echo enable > /sys/class/tty/tty/enable; telnetd"
+)
+
+
+def miio_system_command_password(did: str, mac: str, key: str) -> str:
+    """Compute Xiaomi Gateway 3 `system_command` HMAC-SHA256 password from (did, mac, 16-char key)."""
+    secret = hashlib.sha256(f"{did}{mac}{key}".encode()).hexdigest()
+    dig = hmac.new(secret.encode(), msg=key.encode(), digestmod=hashlib.sha256).digest()
+    return base64.b64encode(dig)[-16:].decode()
 OPENMIIO_LAUNCH_CMD = (
     "/data/openmiio_agent miio mqtt cache central z3 --zigbee.tcp=8888 >/var/log/openmiio.log 2>&1 &"
 )

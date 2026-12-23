@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """SmartCore Matter 1.3 Dynamic Bridge Manager (Native HA Host + HAMH Migration + Google Home)."""
 from __future__ import annotations
 

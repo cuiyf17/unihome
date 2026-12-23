@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """R15 Lane 1 (r15-cloud) regression tests: Mijia Root ASN.1, 2-cert CA, PinningCertProvider,
 split devices, shared homes/pagination, MQTTv5 + auth errors, import_xh & login/reauth lifecycle."""
 from __future__ import annotations

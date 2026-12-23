@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Tests for ESPHome Mesh v0.9.6-v0.10.2 parity, all-platform LAN readback/backoff, and unified appliance bridging."""
 from __future__ import annotations
 

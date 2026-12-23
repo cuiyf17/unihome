@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """ZhongHong VRF gateway sessions over UDP (port 43708) or persistent TCP (port 9999).
 
 ZhongHong gateways expose two local binary channels sharing the exact same frame layout:

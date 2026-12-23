@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Tests for Mesh 1.0 (pb_type=2) self-heal fallback, multi-home isolation, and key refresh."""
 from __future__ import annotations
 

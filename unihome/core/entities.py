@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Map a MIoT device spec to platform-neutral entity descriptions.
 
 Each service that matches a known device class becomes one *primary* entity

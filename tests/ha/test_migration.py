@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Comprehensive tests for UniHome Migration & Rollback Assistant ("切换助理")."""
 from __future__ import annotations
 

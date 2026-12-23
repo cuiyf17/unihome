@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """On-demand Unix-socket go2rtc supervisor and HA CameraWebRTCProvider."""
 from __future__ import annotations
 

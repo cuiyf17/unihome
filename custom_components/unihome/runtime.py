@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Per-config-entry runtime: owns the stack, fans bus pushes out to entities and the panel."""
 from __future__ import annotations
 

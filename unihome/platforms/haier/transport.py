@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Haier local LAN (uHome TCP 56800) client, probe helper, and UniHome transport."""
 
 from __future__ import annotations

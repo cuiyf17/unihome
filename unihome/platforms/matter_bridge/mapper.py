@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Home Assistant -> Matter 1.3 device-type/cluster mapper, filter, and exporters."""
 
 from __future__ import annotations

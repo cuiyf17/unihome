@@ -1,4 +1,4 @@
-import { esc as _esc } from "./unihome-panel.js";
+import { esc as _esc } from "./i18n.js";
 
 export async function _confirmModal(panel, { title, body, okLabel, cancelLabel }) {
   const sr = panel?.shadowRoot;

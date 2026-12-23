@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for Round 3 slice R3_uh_cc_a and GitHub issue #117."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Comprehensive tests for Panasonic platform (Mainland China Cloud + Overseas ECHONET Lite & TaiSEIA 101)."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """UniHome Seamless Migration & Rollback Assistant ("切换助理") for Home Assistant.
 
 Provides live Home Assistant discovery, planning, SHA-256 verified backup,

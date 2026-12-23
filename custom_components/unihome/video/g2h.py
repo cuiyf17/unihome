@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Aqara G2H in-RAM RTSP activator, G2H Pro :8554, and local ONVIF/RTSP discovery."""
 from __future__ import annotations
 

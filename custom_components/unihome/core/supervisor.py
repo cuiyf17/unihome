@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Keeps HA's view of the devices honest while paths come and go.
 
 Every router path notifies the supervisor when its health changes (``Transport.on_health_change``):

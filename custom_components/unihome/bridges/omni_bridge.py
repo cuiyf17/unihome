@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """SmartCore OmniSwitchboard manager unifying HAP, Matter, Gemini, Drivers, and HA via Rust OmniStateEngine."""
 from __future__ import annotations
 

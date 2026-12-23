@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Proximity room resolution for newly added roomless BLE and BLE Mesh devices."""
 from __future__ import annotations
 

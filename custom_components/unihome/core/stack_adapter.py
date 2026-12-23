@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Adapter between the integration and the UniHome stack (``unihome.*``).
 
 The whole stack (bus, transports, router, core Hub, BLE adapter) is built by
@@ -30,7 +31,7 @@ import importlib
 import logging
 import os
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """SmartCore HAP Bridge Manager: zero-re-pairing HA/Homebridge takeover, opt-in multi-bridge, SVG QR & rollback."""
 from __future__ import annotations
 

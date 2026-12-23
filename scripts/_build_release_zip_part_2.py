@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -546,7 +547,8 @@ def _transform_entry(
             _TRANSFORM_CACHE[ckey] = res
         return res
     if name.endswith(".py"):
-        py_src = data.decode("utf-8"); res = (name, strip_python(py_src, prune_imports=("compile(" not in py_src)).encode("utf-8"), zipfile.ZIP_DEFLATED)
+        py_src = data.decode("utf-8")
+        res = (name, strip_python(py_src, prune_imports=("compile(" not in py_src)).encode("utf-8"), zipfile.ZIP_DEFLATED)
         if cacheable:
             _TRANSFORM_CACHE[ckey] = res
         return res

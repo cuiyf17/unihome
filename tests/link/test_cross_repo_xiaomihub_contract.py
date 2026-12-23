@@ -241,3 +241,87 @@ async def test_live_xiaomihub_server_contract_secondary_failover_and_mqtt_switch
             await broker.stop()
     finally:
         srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_local_xiaomihub_hub_did_overrides_cloud_offline_state() -> None:
+    """Passive local xiaomihub (`rd08_minet_bd18`) reports hub_did in FT_SUB so Hub marks it online."""
+    from unihome.core import bus as busmod
+    from unihome.core.bus import EventBus
+    from unihome.core.hub import Hub
+    from unihome.core.spec import SpecLoader
+    from unihome.core.types import DeviceInfo, PropKey, TransportKind
+    from unihome.transports.xiaomihub.link import codec as C
+    from unihome.transports.xiaomihub.link.transport import LinkedXiaomiHubTransport
+
+    bus = EventBus()
+    hub = Hub(bus, SpecLoader(None, None))
+    hub.start()
+    try:
+        # Cloud reports rd08_minet_bd18 (729061043) as offline because passive xiaomihub does not dial Cloud OT
+        cloud_orig = type(
+            "_CloudOrig",
+            (),
+            {"is_device_offline_authoritative": lambda self, _d: True, "_stopped": False},
+        )()
+        cloud_dev = DeviceInfo(
+            did="729061043",
+            model="xiaomi.router.rd08",
+            name="rd08_minet_bd18",
+            mac="a4:a9:30:21:51:74",
+            protocol="wifi",
+            online=False,
+            extra={"room": "走廊"},
+        )
+        bus.publish(busmod.DEVICES, busmod.DevicesEvent(TransportKind.CLOUD_HTTP, [cloud_dev], origin=cloud_orig))
+        bus.publish(busmod.AVAILABILITY, busmod.AvailEvent("729061043", False, TransportKind.CLOUD_HTTP, origin=cloud_orig))
+        assert hub.device("729061043").online is False
+
+        tr = LinkedXiaomiHubTransport(bus)
+        tr._apply_snapshot(
+            {
+                "bridge_online": True,
+                "devices": [],
+                "props": [],
+                "hub_did": "729061043",
+                "hub_model": "xiaomi.router.rd08",
+                "hub_mac": "64:c9:01:ed:bd:18",
+                "hub_name": "rd08_minet_bd18",
+                "hub_room": "走廊",
+                "hub_role": "secondary",
+            }
+        )
+
+        class _OpenClient:
+            is_open = True
+            authenticated = False
+            server_name = "xiaomihub"
+            endpoint = type("_Ep", (), {"kind": "unix", "label": "unix:/tmp/xiaomihub/link.sock"})()
+
+        tr._client = _OpenClient()  # type: ignore[assignment]
+        tr._activate_link()
+
+        assert tr.can_reach("729061043") is True
+        assert tr.is_device_confirmed_online("729061043") is True
+        assert tr.is_push_only_read("729061043") is True
+        assert tr.is_local_mips_push("729061043") is False
+        assert hub.device("729061043").online is True
+
+        # Subsequent FT_DEVICES broadcasts for BLE/Mesh subdevices must preserve 729061043 online
+        tr._dispatch_push(
+            C.DEVICES,
+            [[1, "blt.3.abc", "miaomiaoce.sensor_ht.t2", "温湿度计", "ble", True, {"writable": False}]],
+            1.0,
+        )
+        assert tr.can_reach("729061043") is True
+        assert hub.device("729061043").online is True
+
+        # Local get_props on virtual local_hub never fails or hits remote wire
+        pvs = await tr.get_props([PropKey("729061043", 2, 1)])
+        assert len(pvs) == 1 and pvs[0].code < 0
+
+        # When bridge goes offline, 729061043 transitions back to offline accurately
+        tr._dispatch_push(C.BRIDGE, [False], 2.0)
+        assert hub.device("729061043").online is False
+    finally:
+        hub.stop()

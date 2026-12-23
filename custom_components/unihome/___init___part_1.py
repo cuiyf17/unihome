@@ -1,10 +1,12 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
-if not globals().get('__load_split_active__'):
-    import importlib as _il
-    if __package__:
-        _pm = _il.import_module(__package__) if '__init__' == '__init__' else _il.import_module('.__init__', __package__)
-        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
+if not globals().get("__load_split_active__"):
+    import sys as _s
+    _pm = _s.modules.get(__package__ or "")
+    if _pm is not None:
+        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith("__")})
+
 
 def _yaml_int_validator(lo: int, hi: int) -> Any:
     def _validate(value: Any) -> int:

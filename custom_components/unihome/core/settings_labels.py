@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Settings labels of the panel in the eleven UI languages besides zh and en.
 
 zh and en stay next to the fields in ``settings.py``. Every other language is one row of

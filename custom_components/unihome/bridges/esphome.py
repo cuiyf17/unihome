@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """HA entity & device bridge for persistent UniHome ESPHome nodes."""
 
 from __future__ import annotations

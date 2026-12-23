@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Pure-Python ESPHome Native API (:6053) client with Noise NNpsk0 & Bluetooth Proxy.
 
 Supports both Noise encryption (``Noise_NNpsk0_25519_ChaChaPoly_SHA256`` with

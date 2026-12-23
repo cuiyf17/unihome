@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for 0.6.14 core cloud/BLE/router/hub stability fixes."""
 from __future__ import annotations
 

@@ -307,7 +307,7 @@ console.log("issue104_ok");
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_issue104_device_prefs_and_root_actions():
     res = subprocess.run(
-        ["node", "--import", str(SHIM), "-e", JS_TEST, str(FE)],
+        ["node", "--import", str(SHIM), "--input-type=module", "-e", JS_TEST, str(FE)],
         capture_output=True,
         text=True,
         timeout=30,

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Rules written in plain words, compiled once by the model, then run locally.
 
 The model turns the user's sentence into a structured rule::

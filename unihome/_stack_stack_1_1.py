@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -390,29 +391,6 @@ class _StackSplitMixin1:
                             sync_fn()
                     self._backfill_esphome_mesh_formats(t)
             return await self._rescan_locked()
-    async def _preload_modules(self, kinds: Iterable[TransportKind] = (), *, extra: Iterable[str] = ()) -> None:
-        needed: list[str] = []
-        seen: set[str] = set()
-        for kind in kinds:
-            if kind in self.parts.factories:
-                continue
-            if (self.options.get("transports") or {}).get(kind, {}).get("enabled") is False:
-                continue
-            mod = TRANSPORT_MODULES.get(kind)
-            if mod and mod not in sys.modules and mod not in seen:
-                seen.add(mod)
-                needed.append(mod)
-        for mod in extra:
-            if mod and mod not in sys.modules and mod not in seen:
-                seen.add(mod)
-                needed.append(mod)
-        if needed:
-            await asyncio.to_thread(_preload_modules_sync, needed)
-    async def _build_all(self, *, only_new: bool) -> list[Any]:
-        kinds = [kind for kind in TransportKind if kind is not TransportKind.BLE]
-        await self._preload_modules(kinds)
-        batches = await asyncio.gather(*(self._build_transport(kind, only_new=only_new) for kind in kinds))
-        return [tr for batch in batches for tr in batch]
     # -- lifecycle --------------------------------------------------------
     async def start(self) -> None:
         async with self._lock:

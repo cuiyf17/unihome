@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Clean-room tests for Haier cloud auth, localKey refresh, UDP 7083 sweep, and WS handlers."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """BLE/Mesh room assignment, discovery, router SSH BLE proxies, and reset self-healing."""
 from __future__ import annotations
 

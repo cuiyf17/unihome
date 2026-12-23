@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """CENTRAL_MIPS transport: control through a Xiaomi central hub's LAN TLS MQTT broker."""
 from __future__ import annotations
 

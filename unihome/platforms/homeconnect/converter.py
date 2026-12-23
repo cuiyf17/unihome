@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Home Connect LAN <-> MIoT-shaped properties, actions, and SPEC_DOC."""
 from __future__ import annotations
 

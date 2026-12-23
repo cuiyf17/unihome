@@ -133,6 +133,7 @@ def test_unpacked_zip_resolves_vendored_unihome(build, tmp_path):
     assert proc.returncode == 0, proc.stderr
 
     if shutil.which("node") is not None:
+        (integ.parent / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
         fe = integ / "frontend"
         for js in sorted(fe.glob("*.js")):
             chk = subprocess.run(["node", "--check", str(js)], capture_output=True, text=True, timeout=30)

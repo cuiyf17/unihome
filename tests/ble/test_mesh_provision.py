@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Tests for Xiaomi BLE Mesh 1.0/2.0 Secure GATT 0xFE95 provisioner & 0x1827 discovery."""
 from __future__ import annotations
 

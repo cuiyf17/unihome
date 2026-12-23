@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """One builder for the whole UniHome stack, shared by the HA integration and the daemon.
 
 ``build_stack(options, bus, providers)`` creates the transports whose source is available,
@@ -55,6 +56,13 @@ from unihome.net.engine import (
     tcp_probe as _engine_tcp_probe,
     unix_socket_present as _unix_socket_present,
 )
+
+def _preload_modules_sync(names: Iterable[str]) -> None:
+    """Import modules off the event loop so HA never warns on loop-thread imports."""
+    for name in names:
+        with contextlib.suppress(ImportError):
+            importlib.import_module(name)
+
 _load_split_part('_stack_part_2', globals())
 
 
@@ -80,6 +88,29 @@ class Stack(_StackSplitMixin1):
         self._lock = asyncio.Lock()
         self._spec_unsub: Callable[[], None] | None = None
         self._built_keys: dict[TransportKind, set[str]] = {}
+    async def _preload_modules(self, kinds: Iterable[TransportKind] = (), *, extra: Iterable[str] = ()) -> None:
+        needed: list[str] = []
+        seen: set[str] = set()
+        for kind in kinds:
+            if kind in self.parts.factories:
+                continue
+            if (self.options.get("transports") or {}).get(kind, {}).get("enabled") is False:
+                continue
+            mod = TRANSPORT_MODULES.get(kind)
+            if mod and mod not in sys.modules and mod not in seen:
+                seen.add(mod)
+                needed.append(mod)
+        for mod in extra:
+            if mod and mod not in sys.modules and mod not in seen:
+                seen.add(mod)
+                needed.append(mod)
+        if needed:
+            await asyncio.to_thread(_preload_modules_sync, needed)
+    async def _build_all(self, *, only_new: bool) -> list[Any]:
+        kinds = [kind for kind in TransportKind if kind is not TransportKind.BLE]
+        await self._preload_modules(kinds)
+        batches = await asyncio.gather(*(self._build_transport(kind, only_new=only_new) for kind in kinds))
+        return [tr for batch in batches for tr in batch]
 
 
 # ---- default collaborators (lazy imports) -----------------------------------

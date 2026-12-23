@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Safe in-place migration from HA ``switch_as_x`` light wrappers to native UniHome lights."""
 from __future__ import annotations
 

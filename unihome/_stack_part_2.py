@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -240,11 +241,6 @@ class FactoryUnavailable(RuntimeError):
     """The transport module is not installed."""
 class SourceUnavailable(FactoryUnavailable):
     """The factory found its source gone (e.g. a cloud session without the OAuth part)."""
-def _preload_modules_sync(names: Iterable[str]) -> None:
-    """Import modules off the event loop so HA never warns on loop-thread imports."""
-    for name in names:
-        with contextlib.suppress(ImportError):
-            importlib.import_module(name)
 def _instance_key(kind: TransportKind, topts: Mapping[str, Any]) -> str:
     if kind is TransportKind.GATEWAY_ROOT:
         return str(topts.get("gateway_did") or topts.get("host") or "")

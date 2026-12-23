@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """UniHome: the whole local-first MIoT stack running inside Home Assistant."""
 from __future__ import annotations
 

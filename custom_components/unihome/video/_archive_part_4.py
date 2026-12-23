@@ -1,10 +1,10 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
-if not globals().get('__load_split_active__'):
-    import importlib as _il
-    if __package__:
-        _pm = _il.import_module(__package__) if 'archive' == '__init__' else _il.import_module('.archive', __package__)
-        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
+if not globals().get("__load_split_active__"):
+    from . import archive as _pm
+    globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith("__")})
+
 
 def _unlink_clip_group_sync(root: Path, did: str, stem: str) -> dict[str, Any]:
     d_dir = root / did

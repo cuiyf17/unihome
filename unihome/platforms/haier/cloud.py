@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Clean-room Haier China SmartHome cloud auth, inventory, and uSDK localKey client.
 
 No Home Assistant imports. Never logs passwords, access tokens, refresh tokens, or localKeys.

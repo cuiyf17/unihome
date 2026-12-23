@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """VideoManager: unifies G2H/G2H Pro/ONVIF/RTSP/Xiaomi P2P cameras and lock pairing."""
 from __future__ import annotations
 

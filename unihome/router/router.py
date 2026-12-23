@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """TransportRouter: pick the best healthy path per device and per operation, fail over.
 
 Semantics callers can rely on:

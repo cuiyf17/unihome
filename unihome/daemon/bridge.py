@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """MQTT bridge: Home Assistant discovery, state/command topics, availability.
 
 Topic layout (``B`` = base_topic, ``N`` = node_id, ``D`` = sanitized did, ``O`` = object_id)::

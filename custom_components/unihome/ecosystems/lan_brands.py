@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Multi-brand native LAN direct discovery, HA import, probing, and option management."""
 from __future__ import annotations
 

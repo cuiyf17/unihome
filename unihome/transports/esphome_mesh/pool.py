@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Multi-node ESPHome Bluetooth Proxy pool, 0x1828 GATT roaming & 0x2A ADV-TX cascade."""
 from __future__ import annotations
 

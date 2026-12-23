@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """HA area hygiene audit and cross-ecosystem bilingual room mapping."""
 
 from __future__ import annotations

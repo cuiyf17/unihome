@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """HA WebSocket commands behind the UniHome panel. Shapes follow ``docs/ui.md``.
 
 Every command is admin only (the panel itself is ``require_admin``). Admin submodules are

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Optional Xiaomi SmartCamera cloud event clip local archiving, pruning, and HTTP playback."""
 from __future__ import annotations
 

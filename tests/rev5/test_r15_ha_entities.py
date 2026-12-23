@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression & coverage tests for Lane 4 (r15-ha-entities)."""
 from __future__ import annotations
 

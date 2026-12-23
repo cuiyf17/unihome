@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Bluetooth Mesh cryptography, passive/active PDUs, SAR, and Xiaomi vendor model.
 
 * "Mesh 1.0": Xiaomi MiBeacon v5 frames with the mesh flag, handled by

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Panel WebSocket commands: devices, status, logs, settings, path pins, filters, display."""
 
 from __future__ import annotations

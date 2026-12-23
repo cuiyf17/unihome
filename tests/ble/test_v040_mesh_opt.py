@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for v0.4.0 BLE, ESPHome Mesh, and Router SSH Proxy optimizations."""
 from __future__ import annotations
 

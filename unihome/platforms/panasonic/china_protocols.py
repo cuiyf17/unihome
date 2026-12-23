@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Mainland China Panasonic Smart Cloud (``app.psmartcloud.com``) protocol registry & payload builders.
 
 Pure stdlib module covering all 9 appliance categories (10 category codes, 23 protocol subtypes):

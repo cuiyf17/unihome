@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Power-aware three-state BLE Mesh health monitor, Lifeguard observer, and probe scheduler."""
 from __future__ import annotations
 

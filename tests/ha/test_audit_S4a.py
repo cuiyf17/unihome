@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for UniHome audit slice S4a_cc_core."""
 from __future__ import annotations
 

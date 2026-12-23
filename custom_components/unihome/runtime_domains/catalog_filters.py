@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Localization, cloud stats, display options, spec refresh, filters, and bus dispatch."""
 from __future__ import annotations
 

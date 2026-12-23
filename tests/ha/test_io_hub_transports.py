@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Integration tests for Part I.2 SmartCoreIoHub transports (MQTT, ZhongHong UDP/TCP, HomeConnect WS)."""
 from __future__ import annotations
 

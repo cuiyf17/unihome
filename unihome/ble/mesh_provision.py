@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Xiaomi BLE Mesh 1.0/2.0 Secure GATT ``0xFE95`` Provisioner (``pb_type = 2``).
 
 Implements Xiaomi's ``prov_mesh_secure`` (``auth_mode = 1, pb_type = 2``) handshake

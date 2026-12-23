@@ -487,7 +487,10 @@ async function setVoice(panel, WS, patch) {
 function moveTarget(list, id, by) {
   const i = list.findIndex((t) => t.id === id), j = i + by;
   if (i < 0 || j < 0 || j >= list.length) return list;
-  return list.with(i, list[j]).with(j, list[i]);
+  const next = list.slice();
+  next[i] = list[j];
+  next[j] = list[i];
+  return next;
 }
 
 function speechDraftPayload(cur, d) {

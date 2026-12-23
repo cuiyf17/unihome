@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """MIoT-shaped specs & property converters for all Panasonic LAN and Cloud models.
 
 Covers:

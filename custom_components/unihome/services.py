@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """HA services with responses.
 
 * ``set_property`` / ``get_property`` / ``call_action``: through the running stack

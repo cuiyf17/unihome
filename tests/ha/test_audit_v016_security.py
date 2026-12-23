@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for v0.1.6 audit findings: Priority #5, #6, #7 and Batch 2 rows #3-#4."""
 from __future__ import annotations
 

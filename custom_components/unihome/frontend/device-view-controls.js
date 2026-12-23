@@ -436,6 +436,7 @@ export function renderControlRow(dev, e, st, s, esc, icon, isZh, panel = null) {
       const ph = isVirt ? (isZh ? "输入虚拟事件名称（联动米家自动化）…" : "Virtual event name…") : (isZh ? "输入指令或播报文本…" : "Message…");
       const btnLbl = isVirt ? (isZh ? "触发事件" : "Emit") : (isZh ? "发送" : "Send");
       const extraA = `${eidAttr} data-key="${esc(e.key)}" data-did="${esc(did)}"${e.siid != null ? ` data-siid="${e.siid}"` : ""}${e.aiid != null ? ` data-aiid="${e.aiid}"` : ""}`;
+      const draft = (panel ? lazyDraft(panel, "device") : null) || {};
       return wrap("", `<div class="dev-srow"><input type="text" data-bind="lazy.device.ntf_${esc(e.key)}" value="${esc(draft[`ntf_${e.key}`] ?? "")}" placeholder="${esc(ph)}" style="flex:1">${db("notify_send", `${icon("play", 14)}${esc(btnLbl)}`, { dis: activeInHa ? disHa : "", attrs: extraA })}</div>`);
     }
     default: {

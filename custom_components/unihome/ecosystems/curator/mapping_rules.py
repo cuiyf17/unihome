@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Authoritative ecosystem device mapping rules derived from HA Core 2026.12 & Matter 1.4."""
 
 from __future__ import annotations

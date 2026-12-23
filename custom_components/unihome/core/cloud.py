@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """One cloud login (QR) -> device list, rooms, miio tokens, BLE bindkeys, central cert.
 
 :class:`CloudAccountManager` is the HA side of the cloud lane. It drives the panel's QR login

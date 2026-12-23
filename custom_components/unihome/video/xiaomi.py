@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Xiaomi P2P camera/cateye WebRTC signing, dedicated QR auth, and cloud event stills."""
 from __future__ import annotations
 

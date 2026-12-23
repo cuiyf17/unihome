@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Panel WebSocket push, latency/health sampling, status/device payloads, and route pins."""
 from __future__ import annotations
 

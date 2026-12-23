@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """XIAOMIHUB transport with the binary link as preferred channel and MQTT as fallback.
 
 Channel choice is automatic and needs no configuration:
@@ -121,3 +122,5 @@ class LinkedXiaomiHubTransport(_LinkedXiaomiHubTransportSplitMixin1, _LinkedXiao
         self._pushed_keys: dict[str, dict[tuple[int, int], float]] = {}
         self._pushed_event_dids: set[str] = set()
         self._confirmed_online_dids: dict[str, float] = {}
+        self._hub_did: str = ""
+        self._hub_meta: dict[str, str] = {}

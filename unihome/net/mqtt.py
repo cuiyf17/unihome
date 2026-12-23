@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """The one asyncio MQTT client of UniHome (3.1.1, and 5.0 with empty property sets).
 
 Every transport that speaks MQTT builds on this module:

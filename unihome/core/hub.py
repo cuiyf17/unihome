@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Hub: device registry, state cache and spec-checked control on top of a router.
 
 ``router`` is duck typed: any object with

@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Comprehensive tests & throughput verification for Rust `OmniStateEngine` and Wave-3 Rust accelerators."""
 from __future__ import annotations
 

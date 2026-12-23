@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Unit and simulation tests for Phase-2 power-aware BLE Mesh health monitor."""
 from __future__ import annotations
 

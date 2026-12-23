@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -461,6 +462,8 @@ class _MqttBridgeSplitMixin1:
                     wait = after_session(backoff, session_s, stable_s=stable_s, settle_s=settle_s)
                 else:
                     wait = extended_delay(backoff, fails)
+                    if self.config.auto_recover_mqtt:
+                        wait = min(wait, 15.0)
                 first_wait = False
                 await asyncio.sleep(wait)
             if self._stopping:
@@ -474,6 +477,9 @@ class _MqttBridgeSplitMixin1:
                 refused = _is_connection_refused(exc)
                 refused_streak = (refused_streak + 1) if refused else 0
                 self._refused_streak = refused_streak
+                if refused and refused_streak == 1 and fails > 1:
+                    backoff.reset()
+                    fails = 1
                 if self.on_error is not None:
                     self.on_error(exc)
                 if not boot and (fails <= 3 or fails % 10 == 0):

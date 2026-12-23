@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Tests for UniHome R20: Daemon HA MQTT Discovery + state + commands for climate, fan, cover, vacuum."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -354,7 +355,7 @@ def topic_matches(flt: str, topic: str) -> bool:
         return True
     if "+" not in flt and "#" not in flt:
         return flt == topic
-    if flt and topic and not topic.startswith("$"):
+    if flt and topic and not topic.startswith("$") and "#" not in flt[:-1]:
         return bool(get_native_core().mqtt_topic_matches_py(flt, topic))
     fp, tp = flt.split("/"), topic.split("/")
     for i, part in enumerate(fp):

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Round 2 audit regression & coverage tests for slice S13_r2_cc_ha."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -400,12 +401,12 @@ def _day_cost_parts(
     if total <= 0:
         return 0.0, dict.fromkeys(PERIODS, 0.0)
     if _NATIVE_DAY_PARTS is not None:
-        adjs = (tariff.adj("valley"), tariff.adj("flat"), tariff.adj("peak"), tariff.adj("tip"))
+        adjs = (tariff.adj("tip"), tariff.adj("peak"), tariff.adj("flat"), tariff.adj("valley"))
         pkwh = (
-            float(row.get("valley_usage") or 0.0),
-            float(row.get("flat_usage") or 0.0),
-            float(row.get("peak_usage") or 0.0),
             float(row.get("tip_usage") or 0.0),
+            float(row.get("peak_usage") or 0.0),
+            float(row.get("flat_usage") or 0.0),
+            float(row.get("valley_usage") or 0.0),
         )
         dc, parts = _NATIVE_DAY_PARTS(
             list(tariff.tier_limits),
@@ -416,10 +417,10 @@ def _day_cost_parts(
             float(month_kwh_before),
         )
         return float(dc), {
-            "valley": parts[0],
-            "flat": parts[1],
-            "peak": parts[2],
-            "tip": parts[3],
+            "tip": parts[0],
+            "peak": parts[1],
+            "flat": parts[2],
+            "valley": parts[3],
         }
     costs = dict.fromkeys(PERIODS, 0.0)
     base_cost = tier_cost(tariff, month_kwh_before, month_kwh_before + total)

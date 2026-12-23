@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -11,6 +12,8 @@ class _LinkedXiaomiHubTransportSplitMixin1:
 
     def is_device_confirmed_online(self, did: str) -> bool:
         """Return True once *did* has live push/read/write/avail confirmation within TTL."""
+        if self._hub_did and (did == self._hub_did or self._resolve(did) == self._hub_did):
+            return self._link() is not None and self._bridge_online is not False
         ts = self._confirmed_online_dids.get(did)
         return ts is not None and (time.monotonic() - ts) < _CONFIRMED_ONLINE_TTL_S
     def is_device_offline_authoritative(self, did: str) -> bool:
@@ -59,6 +62,8 @@ class _LinkedXiaomiHubTransportSplitMixin1:
         fb = self._fb_connected()
         return bool(fb and fb.is_local_mips_push(did))
     def _is_link_ble(self, real: str, dev: DeviceInfo | None) -> bool:
+        if dev is not None and dev.extra.get("local_hub") is True:
+            return True
         return real.startswith("blt.") or (
             dev is not None and str(getattr(dev, "protocol", "") or "").strip().lower() in ("ble", "bt")
         )
@@ -80,6 +85,8 @@ class _LinkedXiaomiHubTransportSplitMixin1:
         if self._link() is not None:
             real = self._resolve(did) or did
             dev = self._devs.get(real)
+            if dev is not None and dev.extra.get("local_hub") is True:
+                return self._link_online(dev)
             if self._is_link_ble(real, dev):
                 return bool(
                     (dev is not None and self._link_online(dev))
@@ -96,6 +103,8 @@ class _LinkedXiaomiHubTransportSplitMixin1:
         if self._link() is not None:
             real = self._resolve(did) or did
             dev = self._devs.get(real)
+            if dev is not None and dev.extra.get("local_hub") is True:
+                return self._link_online(dev)
             if self._is_link_ble(real, dev):
                 return bool(
                     dev is not None
@@ -180,6 +189,8 @@ class _LinkedXiaomiHubTransportSplitMixin1:
         self._did_by_nid.clear()
         self._pushed_keys.clear()
         self._pushed_event_dids.clear()
+        self._hub_did = ""
+        self._hub_meta.clear()
         self._active = None
         self._last_op_rtt_ms.clear()
         self.health.connected = False
@@ -475,6 +486,27 @@ class _LinkedXiaomiHubTransportSplitMixin1:
             info.extra["channel"] = "link"
             devs[info.did] = info
             by_ref[ref] = info.did
+        if self._hub_did and self._hub_did not in devs and len(devs) < _MAX_DEVICES:
+            hm = self._hub_meta
+            hnid = P.nid_for_did(self._hub_did)
+            h_extra: dict[str, Any] = {
+                "writable": False,
+                "local_hub": True,
+                "hub_role": hm.get("role") or "secondary",
+                "node_id": hnid,
+                "channel": "link",
+            }
+            if hm.get("room"):
+                h_extra["room"] = hm["room"]
+            devs[self._hub_did] = DeviceInfo(
+                did=self._hub_did,
+                model=hm.get("model") or "xiaomi.router.rd08",
+                name=hm.get("name") or "",
+                mac=hm.get("mac") or None,
+                protocol="local_hub",
+                online=self._bridge_online is not False,
+                extra=h_extra,
+            )
         self._devs = devs
         self._did_by_ref = by_ref
         self._ref_by_did = {d: r for r, d in by_ref.items()}
@@ -512,6 +544,17 @@ class _LinkedXiaomiHubTransportSplitMixin1:
         self._pushed_keys.clear()
         self._pushed_event_dids.clear()
         self._confirmed_online_dids.clear()
+        raw_hdid = snap.get("hub_did")
+        hdid = raw_hdid.strip()[:64] if isinstance(raw_hdid, str) else ""
+        if hdid and hdid not in ("0", "100000001"):
+            self._hub_did = hdid
+            self._hub_meta = {
+                k: (str(snap.get(f"hub_{k}") or "").strip()[:128])
+                for k in ("model", "mac", "name", "room", "role")
+            }
+        else:
+            self._hub_did = ""
+            self._hub_meta = {}
         self._set_devices(snap.get("devices") or [])
         now = time.monotonic()
         for rec in props or ():

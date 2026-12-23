@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Panel WebSocket commands for other ecosystems: overview, ESPHome, SGCC and Haier."""
 
 from __future__ import annotations

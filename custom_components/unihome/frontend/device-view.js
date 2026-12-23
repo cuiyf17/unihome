@@ -712,3 +712,9 @@ export function renderDeviceDialog({ dev, panel, esc = _esc, icon, sparkline, lo
   </div>`;
 }
 
+export function renderLightRgbControl({ hasRgb, ctlBlock, esc, s, showRgb, rgbNums, disHa, eid, rgbToHex, rgbColor }) {
+  return hasRgb ? ctlBlock({ title: esc(s.rgb_color), body: `<div class="swatches">${RGB_SWATCHES.map((c) => { const match = showRgb && Math.max(Math.abs(c[0] - rgbNums[0]), Math.abs(c[1] - rgbNums[1]), Math.abs(c[2] - rgbNums[2])) <= 8; return `<button type="button" class="swatch ${match ? "on" : ""}" style="background:rgb(${c.join(",")})" ${disHa} data-a="lazy" data-mod="device" data-fn="light_rgb_preset" data-eid="${esc(eid)}" data-rgb="${c.join(",")}" aria-label="rgb(${c.join(",")})"></button>`; }).join("")}<input class="dev-color" type="color" value="${esc(rgbToHex(rgbColor))}" ${disHa} data-ch="dev_ctl" data-mode="light_rgb" data-eid="${esc(eid)}"></div>` }) : "";
+}
+export function renderLightEffectsControl({ effects, ctlBlock, esc, s, effect, fmtState, isZh, panel, eid, disHa }) {
+  return effects.length ? ctlBlock({ title: esc(s.effect), out: effect ? `<output>${esc(fmtState(effect, isZh, null, panel, eid))}</output>` : "", body: `<div class="dev-presets mi-seg-grid" role="group">${effects.map((fx) => `<button type="button" class="btn sm mi-seg-btn ${fx === effect ? "pri on" : ""}" ${disHa} aria-pressed="${fx === effect}" data-a="lazy" data-mod="device" data-fn="light_fx" data-mode="light_fx" data-eid="${esc(eid)}" data-val="${esc(fx)}">${esc(fmtState(fx, isZh, null, panel, eid))}</button>`).join("")}</div>` }) : "";
+}

@@ -665,3 +665,92 @@ async def test_recover_multimode_gw2_falls_back_from_ssh_to_telnet(monkeypatch) 
 
 async def _async_true() -> bool:
     return True
+
+
+async def test_issue132_mgl03_set_ip_info_json_dict_and_probe_on_ack_timeout() -> None:
+    """On mgl03 fw 1.4.6_0043..1.5.4, enable_telnet_service fails (-9999) and set_ip_info
+    uses JSON dict {"ssid": "\"\"", "pswd": "1; ...; telnetd"} which may also return -9999
+    after spawning telnetd. Recovery must still probe :23 and launch openmiio_agent."""
+    import json as _json
+    from unihome.transports.gateway_root.root import MGL03_TELNET_CMD, miio_system_command_password
+
+    mgr = RootManager()
+    dev = DeviceInfo(
+        did="321654987",
+        model="lumi.gateway.mgl03",
+        ip="10.0.0.20",
+        mac="54:ef:44:11:22:33",
+        token=FAKE_TOKEN,
+        extra={"miot_key": "0123456789abcdef"},
+    )
+    runner = _ScriptedRunner(
+        connect_errors=[ConnectionRefusedError("initial closed")],
+        run_results=[
+            ShellResult(
+                stdout="__LISTEN__\ntcp 0 0 127.0.0.1:1883 0.0.0.0:* LISTEN\n__PROC__\n88\n__OPENMIIO__\nbin\n",
+                exit_code=0,
+            ),
+            ShellResult(stdout="", exit_code=0),
+            ShellResult(
+                stdout="__LISTEN__\ntcp 0 0 0.0.0.0:1883 0.0.0.0:* LISTEN\n__PROC__\n512\n__OPENMIIO__\nbin\n510\n",
+                exit_code=0,
+            ),
+        ],
+    )
+
+    class _RealisticMiioRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        async def run_argv(self, argv, *, timeout: float = 30.0) -> ShellResult:
+            self.calls.append(tuple(argv))
+            # Both enable_telnet_service and set_ip_info return -9999 ack timeout on mgl03
+            return ShellResult(stdout="", stderr="{'code': -9999, 'message': 'user ack timeout'}", exit_code=1)
+
+    hr = _RealisticMiioRunner()
+    res = await mgr.recover_mqtt_service(dev, runner=runner, host_runner=hr, settle_s=0.0)
+    assert res.ok is True
+    assert res.status == "recovered"
+    assert res.reopened_shell is True
+    assert res.started_daemon is True
+    assert len(hr.calls) == 2
+    assert hr.calls[0][-2] == "enable_telnet_service"
+    assert hr.calls[1][-2] == "set_ip_info"
+    payload = _json.loads(hr.calls[1][-1])
+    assert payload == {"ssid": '""', "pswd": f"1; {MGL03_TELNET_CMD}"}
+    assert len(miio_system_command_password("321654987", "54:EF:44:11:22:33", "0123456789abcdef")) == 16
+
+
+async def test_issue132_power_outage_timeout_to_refused_resets_backoff(monkeypatch) -> None:
+    """After long power outage (many TimeoutErrors), first ConnectionRefusedError resets backoff."""
+    bus = EventBus()
+    sleeps: list[float] = []
+    client = _RefusingMqttClient(
+        [TimeoutError("power off")] * 12
+        + [ConnectionRefusedError("boot1"), ConnectionRefusedError("boot2")]
+    )
+    cfg = GatewayRootConfig(
+        host="10.0.0.20",
+        reconnect_min=1.0,
+        reconnect_max=60.0,
+        auto_recover_mqtt=True,
+        recover_min_failures=2,
+        recover_boot_grace_s=0.0,
+    )
+    bridge = MqttBridge(bus, client, cfg)
+    now = [100.0]
+    bridge.clock = lambda: now[0]
+
+    async def _rec():
+        return MqttRecoveryResult(status="recovered", ok=True, started_daemon=True)
+
+    async def _rec_sleep(d: float) -> None:
+        sleeps.append(d)
+        now[0] += d
+
+    bridge.mqtt_recover = _rec
+    monkeypatch.setattr(mb_mod.asyncio, "sleep", _rec_sleep)
+    await bridge._reconnect([])
+    assert bridge.connected is True
+    # Sleep between boot1 (first ConnectionRefusedError) and boot2 must reset to <= 2s, not >= 60s
+    assert sleeps[-1] <= 2.5

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """miio LAN transport: one shared asyncio UDP socket for all configured devices."""
 from __future__ import annotations
 

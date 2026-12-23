@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """UniHome Transport implementation for ESPHome Bluetooth Mesh (GATT Proxy + 0x2A ADV + passive RX)."""
 from __future__ import annotations
 

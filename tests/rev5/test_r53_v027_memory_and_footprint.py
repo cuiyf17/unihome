@@ -286,6 +286,7 @@ def test_packed_locale_modules_and_svg_minify_work_in_unpacked_zip(tmp_path: Pat
         assert ai_de_js.startswith("export default[")
 
     if shutil.which("node") is not None:
+        (integ.parent / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
         fe = integ / "frontend"
         shutil.copy2(_ROOT / "custom_components" / "unihome" / "frontend" / "demo.html", fe / "demo.html")
         # Run all 13 UI & AI locale checks against unpacked positional-array bundles.

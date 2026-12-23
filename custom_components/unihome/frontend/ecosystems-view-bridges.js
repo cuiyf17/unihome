@@ -1,3 +1,4 @@
+import { renderHomekitAccModeBanner } from "./ecosystems-view.js";
 // Ecosystems HomeKit, Mesh gateway pool, Router BLE/WAN, and SmartCore bridge cards.
 import { renderSmartCoreCard } from "./smartcore-view.js";
 import { arcDraftKey, areClipUrlsFresh, bannerHtml, bumpClipCacheVersion, busyCall, COMMON_STATE_ZH, copyText, detailsBox, detailsCss, dotPill, draftOr, esc as _esc, fieldHtml, fmtClipBytes, fmtClipDuration, fmtClipEventType, fmtClipTime, fmtFloat, fmtIsoFinishTime, fmtOptionLabel, fmtScaledValUnit, fmtUnit, fmtUptime, getClipCacheVersion, handleRouterBleAction, hasValState, isClipUrlFresh, isZhLang, lazyDraft, loadingMarkup, NO_AUTO, openCameraArchive, openMoreInfo, opt, pickLocale, safeClipUrl, safeHrefUrl, safeImgSrc, safeSvgImg, startHaWebRtc, stopAllHaWebRtc, stopHaWebRtc, swRow, syncHaWebRtcVideo, useCss } from "./view-utils.js";
@@ -17,8 +18,7 @@ export function renderHomeKitCard(ov, d, busy, s, esc, icon) {
     const pct = Math.min(100, Math.round((accCount / 150) * 100));
     const meterCls = accCount >= 150 ? "err" : (accCount >= 120 ? "warn" : "");
     const needAcc = Array.isArray(b.needs_accessory_mode) ? b.needs_accessory_mode : [];
-    const isAccMode = String(b.mode || "bridge").toLowerCase() === "accessory";
-    const eids = Array.isArray(b.entity_ids) ? b.entity_ids : [];
+        const eids = Array.isArray(b.entity_ids) ? b.entity_ids : [];
     return `<div class="sub-card" style="margin-top:8px"><div class="sub-card-body">
       <div class="row">
         <div class="name">
@@ -32,9 +32,7 @@ export function renderHomeKitCard(ov, d, busy, s, esc, icon) {
         ${b.pincode ? `<span>PIN: <code>${esc(b.pincode)}</code></span>` : ""}
         ${b.xhm_uri ? `<span>URI: <code>${esc(b.xhm_uri)}</code></span>` : ""}
       </div>` : ""}
-      ${isAccMode
-        ? `<div class="banner ok" style="margin:6px 0">${icon("check", 16)}<div><b>${esc(s.hk_acc_mode_ok)}</b></div></div>`
-        : (needAcc.length ? bannerHtml(icon, "warn", `<b>${esc(s.hk_need_acc_mode)} (${needAcc.length}):</b> <code>${esc(needAcc.slice(0, 6).join(", "))}${needAcc.length > 6 ? "…" : ""}</code>`, { style: "margin:6px 0" }) : "")}
+      ${renderHomekitAccModeBanner(b, needAcc, s, icon, esc, bannerHtml)}
       <div class="acts mt6">
         ${eb("hk_setup_sheet", esc(s.hk_setup_sheet), { ic: icon("text-box-outline", 14), attrs: `data-entry="${esc(b.entry_id || "")}"`, dis: hkBusy })}
         ${eb("hk_reset_accessory", `${esc(s.hk_reset_acc)} (<code>homekit.reset_accessory</code>)`, { ic: icon("refresh", 14, hkBusy ? "spin" : ""), attrs: `data-entry="${esc(b.entry_id || "")}"`, dis: hkBusy || !eids.length })}

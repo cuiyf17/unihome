@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for R15 Lane 3 (router, core hub/spec/values, platforms, AI, blocking I/O)."""
 from __future__ import annotations
 

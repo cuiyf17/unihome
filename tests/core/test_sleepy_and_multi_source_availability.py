@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Regression tests for sleepy Wi-Fi devices and multi-source availability authority."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Bridge the rooted gateway's internal MQTT to the UniHome bus + Transport.
 
 :class:`MqttBridge` subscribes to the in-gateway broker, decodes Zigbee reports

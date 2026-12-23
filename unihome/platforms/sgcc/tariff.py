@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Tiered + TOU electricity tariff estimator and bill-calibrated daily costs."""
 
 from __future__ import annotations

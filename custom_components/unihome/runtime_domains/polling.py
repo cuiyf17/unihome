@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Cloud auth callbacks, scene sync, adaptive polling, and pilot VRF read/confirm."""
 from __future__ import annotations
 

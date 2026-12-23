@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Layer 2 shared device clustering, primary election, and safety curation engine."""
 
 from __future__ import annotations

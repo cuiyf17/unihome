@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Advertisement sources. Every source feeds a :class:`~unihome.ble.adapter.BleAdapter`.
 
 * :class:`BleakSource`: local radio through ``bleak`` (optional dependency,

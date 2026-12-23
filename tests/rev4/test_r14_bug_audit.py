@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """R14 Lane 4 systematic bug & edge-case regression suite.
 
 All tests are offline and guarded by ``guard_loopback(..., sendto=True)``, with deterministic

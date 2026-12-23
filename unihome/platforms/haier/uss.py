@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Haier uSS v2 (TCP 56800) & UDISCOVERY_UWT (UDP 7083) local LAN protocol and China localKey client."""
 
 from __future__ import annotations

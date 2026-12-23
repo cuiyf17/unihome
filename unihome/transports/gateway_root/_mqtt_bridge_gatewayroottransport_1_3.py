@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -175,7 +176,9 @@ class _GatewayRootTransportSplitMixin1:
         token = (gw_dev.token if gw_dev is not None and gw_dev.token else None) or self.config.gateway_token
         model = gw_dev.model if gw_dev is not None and gw_dev.model else ""
         did = gw_dev.did if gw_dev is not None and gw_dev.did else (gw_did or f"gwroot:{self.config.host}")
-        return DeviceInfo(did=did, model=model, ip=self.config.host, token=token)
+        mac = gw_dev.mac if gw_dev is not None and gw_dev.mac else None
+        extra = dict(gw_dev.extra) if gw_dev is not None and isinstance(gw_dev.extra, dict) else {}
+        return DeviceInfo(did=did, model=model, ip=self.config.host, mac=mac, token=token, extra=extra)
     async def _default_mqtt_recover(
         self,
         *,

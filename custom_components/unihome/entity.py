@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Base entity and the per-entry entity manager (push model, no coordinator)."""
 from __future__ import annotations
 

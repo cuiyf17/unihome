@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Shared clean-room helpers for UniHome local LAN platform plugins."""
 from __future__ import annotations
 

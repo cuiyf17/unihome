@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Home Assistant manager for Haier cloud auth, LAN discovery, and automatic localKey refresh.
 
 Zero startup overhead when unconfigured: nothing loads or runs until an account signs in

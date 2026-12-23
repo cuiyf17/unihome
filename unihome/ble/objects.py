@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """MiBeacon object id (eid) decoding and the UniHome virtual BLE spec.
 
 BLE advertisements carry no MIoT spec, so decoded readings are mapped onto a

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Lazy-loaded System Optimizer & HAOS/Container memory/registry diagnostics.
 
 This module is imported on demand only when the user opens the System Optimizer

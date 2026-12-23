@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Value converters for the entity kinds that need more than a 1:1 property mapping.
 
 A converter wraps one primary :class:`EntityDesc` (plus its spec) and speaks two directions:

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -109,7 +110,7 @@ class _RootManagerSplitMixin1:
         runner_factory: Callable[[str, str], ShellRunner] | None = None,
         host_runner: HostRunner | None = None,
         tcp_probe: Callable[[str, int, float], Awaitable[bool]] | None = None,
-        settle_s: float = 0.6,
+        settle_s: float = 1.0,
     ) -> MqttRecoveryResult:
         """Safely check a rooted gateway's MQTT broker and start ``mosquitto`` only if stopped."""
         from unihome.net.engine import tcp_probe as _engine_tcp_probe
@@ -207,45 +208,107 @@ class _RootManagerSplitMixin1:
                         )
                     hr = host_runner or LocalExecRunner()
                     tok = str(device.token)
-                    reopen_argvs: list[tuple[str, ...]] = []
+                    extra = device.extra if isinstance(device.extra, dict) else {}
+                    miot_key = str(
+                        extra.get("miot_key") or extra.get("key") or extra.get("bindkey") or ""
+                    ).strip()
+                    dev_did = str(device.did or extra.get("did") or "").strip()
+                    dev_mac = str(device.mac or extra.get("mac") or "").strip()
+                    ip_info_params = json.dumps({"ssid": '""', "pswd": f"1; {MGL03_TELNET_CMD}"})
+                    # Probe list of (argv, force_telnet_probe_even_on_miio_err)
+                    reopen_steps: list[tuple[tuple[str, ...], bool]] = []
                     if klass == "multimode_gw1":
                         argv_en, _ = _miio_raw(ip, tok, "enable_telnet_service", "")
-                        argv_put, _ = _miio_raw(ip, tok, "set_ip_info", f'["PUT={_MULTIMODE_PLANS[klass][1]}"]')
-                        reopen_argvs.extend((argv_en, argv_put))
+                        argv_ip, _ = _miio_raw(ip, tok, "set_ip_info", ip_info_params)
+                        reopen_steps.extend(((argv_en, False), (argv_ip, True)))
+                        if len(miot_key) == 16 and dev_did.isdigit() and dev_mac:
+                            for mac_cand in dict.fromkeys((dev_mac.upper(), dev_mac.lower())):
+                                pw = miio_system_command_password(dev_did, mac_cand, miot_key)
+                                sys_p = json.dumps({"password": pw, "command": MGL03_TELNET_CMD})
+                                argv_sc, _ = _miio_raw(ip, tok, "system_command", sys_p)
+                                reopen_steps.append((argv_sc, True))
                     elif klass == "multimode_gw2":
+                        argv_ip, _ = _miio_raw(ip, tok, "set_ip_info", ip_info_params)
                         argv_put, _ = _miio_raw(ip, tok, "set_ip_info", f'["PUT={_MULTIMODE_PLANS[klass][1]}"]')
-                        reopen_argvs.append(argv_put)
+                        reopen_steps.extend(((argv_ip, True), (argv_put, False)))
+                        if len(miot_key) == 16 and dev_did.isdigit() and dev_mac:
+                            for mac_cand in dict.fromkeys((dev_mac.upper(), dev_mac.lower())):
+                                pw = miio_system_command_password(dev_did, mac_cand, miot_key)
+                                sys_p = json.dumps({"password": pw, "command": MGL03_TELNET_CMD})
+                                argv_sc, _ = _miio_raw(ip, tok, "system_command", sys_p)
+                                reopen_steps.append((argv_sc, True))
                     else:
                         argv_en, _ = _miio_raw(ip, tok, "enable_telnet_service", "")
-                        reopen_argvs.append(argv_en)
+                        argv_ip, _ = _miio_raw(ip, tok, "set_ip_info", ip_info_params)
+                        reopen_steps.extend(((argv_en, False), (argv_ip, True)))
                     last_err = type(exc).__name__
-                    for argv in reopen_argvs:
-                        unlock_res = await hr.run_argv(argv)
+                    for argv, probe_on_err in reopen_steps:
+                        unlock_res = await hr.run_argv(argv, timeout=6.0)
                         if not unlock_res.ok:
                             last_err = _redact_secret_text(unlock_res.stderr or last_err, tok)
-                            continue
+                            if not probe_on_err:
+                                continue
                         if settle_s > 0:
                             await asyncio.sleep(settle_s)
-                        try:
-                            await sh.connect()
-                            connected = True
-                            reopened_shell = True
+                        cand_shells: list[tuple[str, ShellRunner]] = [(method, sh)]
+                        if (
+                            klass == "multimode_gw2"
+                            and method == "ssh"
+                            and runner is None
+                            and runner_factory is None
+                        ):
+                            cand_shells.insert(0, ("telnet", TelnetShell(ip)))
+                        for cand_m, cand_sh in cand_shells:
+                            try:
+                                await cand_sh.connect()
+                                sh = cand_sh
+                                method = cand_m
+                                connected = True
+                                reopened_shell = True
+                                break
+                            except PermissionError as auth_exc:
+                                return MqttRecoveryResult(
+                                    status="permission_denied",
+                                    ok=False,
+                                    method=cand_m,
+                                    reason=_redact_secret_text(
+                                        str(auth_exc) or f"{cand_m} authentication failed", tok
+                                    ),
+                                    hint=(
+                                        f"已尝试重新开启 {ip} 的 {cand_m.upper()} 但认证被拒绝，"
+                                        "请检查凭据或重新运行 Root 向导。"
+                                    ),
+                                )
+                            except (OSError, TimeoutError, ConnectionError) as retry_exc:
+                                retry_err_name = type(retry_exc).__name__
+                                if probe_on_err and settle_s > 0:
+                                    await asyncio.sleep(settle_s)
+                                    try:
+                                        await cand_sh.connect()
+                                        sh = cand_sh
+                                        method = cand_m
+                                        connected = True
+                                        reopened_shell = True
+                                        break
+                                    except PermissionError as auth_exc2:
+                                        return MqttRecoveryResult(
+                                            status="permission_denied",
+                                            ok=False,
+                                            method=cand_m,
+                                            reason=_redact_secret_text(
+                                                str(auth_exc2) or f"{cand_m} authentication failed", tok
+                                            ),
+                                            hint=(
+                                                f"已尝试重新开启 {ip} 的 {cand_m.upper()} 但认证被拒绝，"
+                                                "请检查凭据或重新运行 Root 向导。"
+                                            ),
+                                        )
+                                    except (OSError, TimeoutError, ConnectionError) as retry_exc2:
+                                        retry_err_name = type(retry_exc2).__name__
+                                if unlock_res.ok:
+                                    last_err = retry_err_name
+                        if connected:
                             break
-                        except PermissionError as auth_exc:
-                            return MqttRecoveryResult(
-                                status="permission_denied",
-                                ok=False,
-                                method=method,
-                                reason=_redact_secret_text(
-                                    str(auth_exc) or f"{method} authentication failed", tok
-                                ),
-                                hint=(
-                                    f"已尝试重新开启 {ip} 的 {method.upper()} 但认证被拒绝，"
-                                    "请检查凭据或重新运行 Root 向导。"
-                                ),
-                            )
-                        except (OSError, TimeoutError, ConnectionError) as retry_exc:
-                            last_err = type(retry_exc).__name__
                     if not connected:
                         hint = (
                             f"无法开启或连接 {ip} 的 {method.upper()} 管理通道。"

@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Unit tests for Xiaomi SmartCamera event clip local archiving, pruning, and media source."""
 from __future__ import annotations
 

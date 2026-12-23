@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 from __future__ import annotations
 
 if not globals().get('__load_split_active__'):
@@ -167,6 +168,12 @@ class _LinkedXiaomiHubTransportSplitMixin2:
             if ck in self._virtual_cache_keys and ck in self._cache:
                 val, ts = self._cache[ck]
                 out[i] = PropValue(k, val, 0, ts, self.kind)
+            elif r is not None and self._devs[r].extra.get("local_hub") is True:
+                if ck in self._cache:
+                    val, ts = self._cache[ck]
+                    out[i] = PropValue(k, val, 0, ts, self.kind)
+                else:
+                    out[i] = PropValue(k, None, P.ERR_NO_VALUE, source=self.kind)
             else:
                 remote_idx.append(i)
                 remote_req.append([self._wire_did(r), k.siid, k.piid])

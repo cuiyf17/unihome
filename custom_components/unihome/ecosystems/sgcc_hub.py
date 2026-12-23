@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """Home Assistant hub coordinating pure-HTTP State Grid sync and HA Energy stats."""
 
 from __future__ import annotations

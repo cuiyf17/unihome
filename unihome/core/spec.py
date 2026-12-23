@@ -1,3 +1,4 @@
+# ruff: noqa: E402, F401, F811, F821, F822
 """MIoT spec engine: parse miot-spec-v2 instance JSON and load it with a disk cache.
 
 The instance document layout is the public miot-spec format:

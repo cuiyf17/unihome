@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """HA glue for the XiaoAI bridge (core in ``unihome/voice``): 小爱 speakers talk to UniHome AI.
 
 * Off by default; settings live in their own private store (``unihome.xiaoai_bridge``), not in

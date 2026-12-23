@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Home Assistant sensor entities for State Grid (SGCC / 95598) accounts."""
 from __future__ import annotations
 
