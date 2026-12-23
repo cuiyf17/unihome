@@ -314,6 +314,7 @@ async def test_legacy_5_elem_and_zero_feature_handshake_with_key(include_zero_fe
 async def test_frame_auth_6_elem_handshake_and_seq_framing():
     pushes = []
     rx_seqs = []
+    bye_seen = asyncio.Event()
 
     async def auth_srv(r, w):
         ft, _, body = await C.read_frame(r)
@@ -352,6 +353,7 @@ async def test_frame_auth_6_elem_handshake_and_seq_framing():
                     w.write(wrap_auth_frame(s2c_key, MAC_DIR_S2C, tx_seq, _strip_frame_length(C.encode_frame(C.PONG, mseq))))
                     await w.drain()
                 elif mft == C.BYE:
+                    bye_seen.set()
                     w.close()
                     return
 
@@ -373,6 +375,8 @@ async def test_frame_auth_6_elem_handshake_and_seq_framing():
                 break
             await asyncio.sleep(0.01)
         assert pushes == [(C.PROPS, [[0, 2, 1, True]])]
+        await c.close()
+        await asyncio.wait_for(bye_seen.wait(), 1.0)
     finally:
         await c.close()
         srv.close()
