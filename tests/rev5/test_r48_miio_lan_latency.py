@@ -662,3 +662,119 @@ async def test_central_mips_subdevice_isolates_rs485_proxy_latency() -> None:
     plain_rtt = tr.pop_op_rtt_ms("standalone_1")
     assert child_rtt == pytest.approx(12.0)
     assert plain_rtt is not None and plain_rtt >= 20.0
+async def test_miio_cold_hello_unfreezes_on_keepalive_warm_probe() -> None:
+    """A >40ms DTIM wake in _hello must not freeze dev.rtt_ms_ewma; first keepalive warm probe replaces it."""
+    bus = EventBus()
+    # Probe 1 (_hello): 55ms cold DTIM wake; Probe 2 (_keepalive wake): 55ms; Probe 3 (_keepalive warm): 0ms (~2ms)
+    dtim_dev = await _DtimFakeDevice.create(probe_delays=[0.055, 0.055, 0.0], did=0x3099)
+    dtim_dev.props = {(2, 1): 1}
+    t = MiioLanTransport(
+        bus,
+        [info(dtim_dev, did="dtim99")],
+        bind_host="127.0.0.1",
+        timeout=0.5,
+        retries=0,
+        subscribe=True,
+    )
+    await t.start()
+    try:
+        dev = t._devs["dtim99"]
+        if dev.ka_task is not None:
+            dev.ka_task.cancel()
+            dev.ka_task = None
+        await t._hello(dev, 0.5)
+        assert dev.rtt_ms_ewma is not None and dev.rtt_ms_ewma >= 40.0
+        assert dev.rtt_warm is False
+
+        # Simulate idle gap >= 2.0s and run one keepalive cycle
+        dev.last_seen = time.monotonic() - 5.0
+        ka = asyncio.create_task(t._keepalive(dev))
+        await _wait_until(lambda: dev.rtt_warm is True, timeout=2.0)
+        ka.cancel()
+        assert dev.rtt_ms_ewma < 35.0
+        assert t.health.rtt_ms_ewma is not None and t.health.rtt_ms_ewma < 35.0
+    finally:
+        await t.stop()
+        dtim_dev.close()
+
+
+async def test_haier_warm_heartbeat_and_uart_write_link_rtt_isolation() -> None:
+    """HaierUssSession warm-probes >=40ms boot spike and HaierLanTransport isolates link RTT from UART writes."""
+    recorded: list[float] = []
+    now = 200.0
+    sess = HaierUssSession(
+        "10.0.0.88",
+        "04E229A94F38",
+        HAIER_TEST_KEY,
+        on_rtt=recorded.append,
+        clock=lambda: now,
+    )
+    deltas = [0.140, 0.008]
+
+    class _SeqWriter:
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            nonlocal now
+            d = deltas.pop(0) if deltas else 0.008
+            now += d
+            if sess._hb_fut is not None and not sess._hb_fut.done():
+                sess._hb_fut.set_result(now)
+
+    sess._writer = _SeqWriter()  # type: ignore[assignment]
+    sess._connected = True
+    warm_ms = await sess._probe_heartbeat_warm(record_rtt=True)
+    assert warm_ms == pytest.approx(8.0)
+    assert sess.last_rtt_ms == pytest.approx(8.0)
+    assert recorded == [pytest.approx(8.0)]
+
+    # Verify HaierLanTransport.set_props isolates link RTT (8ms) from slow 320ms 9600-baud UART write
+    from unihome.core.types import PropValue
+
+    ht_clock = 500.0
+    ht = HaierLanTransport(
+        EventBus(),
+        [HaierLanConfig(host="10.0.0.88", mac="04E229A94F38", key=HAIER_TEST_KEY)],
+        clock=lambda: ht_clock,
+    )
+    ht._started = True
+    ht.health.connected = True
+    ht.health.rtt_ms_ewma = 8.5
+    did = "haier:04E229A94F38"
+    dev = ht._devs[did]
+
+    class _SlowUartSess:
+        connected = True
+        last_rtt_ms = 8.5
+
+        async def send_command(self, attr: str, val: object, *, timeout: float = 3.0) -> dict[str, object]:
+            nonlocal ht_clock
+            ht_clock += 0.320  # 320ms 9600-baud E++ MCU serial turnaround
+            return {attr: val}
+
+    dev.session = _SlowUartSess()  # type: ignore[assignment]
+    dev.attrs["power"] = True
+    await ht.set_props([PropValue(PropKey(did, 2, 3), 50)])
+    assert ht.pop_op_rtt_ms(did) == pytest.approx(8.5)
+    await ht.get_props([PropKey(did, 2, 3)])
+    assert ht.pop_op_rtt_ms(did) == pytest.approx(8.5)
+
+
+def test_esphome_cold_dtim_rtt_snaps_on_warm_sample_and_seed_filter() -> None:
+    """EspHomeProxyClient._record_rtt snaps >=35ms cold DTIM seed down immediately on <35ms warm sample."""
+    from custom_components.unihome.core import latency_store
+    from unihome.transports.esphome_mesh.api import EspHomeProxyClient
+
+    cl = EspHomeProxyClient("192.168.1.50", 6053)
+    cl._record_rtt(181.0)
+    assert cl.rtt_ms == pytest.approx(181.0)
+    cl._record_rtt(4.2)
+    assert cl.rtt_ms == pytest.approx(4.2)
+    cl._record_rtt(6.2)
+    assert cl.rtt_ms is not None and 4.2 < cl.rtt_ms < 6.2
+
+    assert latency_store._reject_stale_path_seed("esphome_mesh", "12345", 181.0) is True
+    assert latency_store._reject_stale_path_seed("esphome_mesh", "12345", 6.5) is False
+    assert latency_store._reject_stale_path_seed("miio_lan#2", "haier:04E229A94F38", 240.0) is True
+    assert latency_store._reject_stale_path_seed("miio_lan#2", "haier:04E229A94F38", 18.0) is False

@@ -34,7 +34,7 @@ from typing import Any
 from unihome.core.bus import AVAILABILITY, DEVICES, PROP, AvailEvent, DevicesEvent, EventBus
 from unihome.core.types import ActionCall, DeviceInfo, PropKey, PropValue, TransportKind
 from unihome.core.values import safe_bool
-from unihome.net.engine import clamp_rtt_spike, spawn_bg_task
+from unihome.net.engine import clamp_rtt_spike, configure_tcp_socket, spawn_bg_task
 from unihome.platforms._lan_common import norm_mac_compact
 from unihome.transports.base import NotSupported, Transport, TransportError
 
@@ -260,6 +260,7 @@ class HaierLanClient:
             asyncio.open_connection(self.cfg.host, self.cfg.port),
             timeout=self.cfg.timeout,
         )
+        configure_tcp_socket(self._writer)
         try:
             hello = await self._exchange(
                 MSG_HELLO, build_hello_payload(self.cfg.mac), expect=MSG_HELLO_ACK

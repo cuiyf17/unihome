@@ -55,12 +55,12 @@ def _valid_ms(ms_val: Any) -> float | None:
     return ms
 
 
-_STALE_80_PREFIXES = ("gateway_root", "xiaomihub", "miio_lan", "central_mips")
+_STALE_80_PREFIXES = ("gateway_root", "xiaomihub", "miio_lan", "central_mips", "esphome_mesh")
 
 
 def _reject_stale_path_seed(sname: str, did: str, ms: float) -> bool:
     if (ms >= 80.0 and sname.startswith(_STALE_80_PREFIXES)) or (
-        ms >= 500.0 and did.startswith("haier:")
+        ms >= 80.0 and did.startswith("haier:")
     ):
         return True
     return (

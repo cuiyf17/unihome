@@ -50,7 +50,9 @@ class _EspHomeNativeClientSplitMixin1:
                     await self._authenticate(timeout=min(timeout, 5.0))
                     authed = True
 
+                t_info = time.monotonic()
                 info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
+                self._record_rtt((time.monotonic() - t_info) * 1000.0)
                 dinfo = _DECODE_DEVICE_INFO(info_raw, api_maj, api_min)
                 if login and not authed and bool(dinfo.get("uses_password")):
                     await self._authenticate(timeout=min(timeout, 5.0))

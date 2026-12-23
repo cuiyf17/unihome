@@ -277,6 +277,7 @@ async def fetch_china_local_key(
         asyncio.open_connection(host, port, ssl=ssl_ctx, server_hostname=sni),
         timeout=timeout,
     )
+    configure_tcp_socket(writer)
     try:
         _verify_gateway_peer_hostname(writer, sni)
     except Exception:

@@ -178,7 +178,17 @@ class _HaierLanTransportSplitMixin2:
                             attrs = await dev.session.send_command(
                                 attr_name, value, timeout=dev.cfg.timeout
                             )
-                            self._last_op_rtt_ms[did] = max(0.0, (self._clock() - t_cmd) * 1000.0)
+                            cmd_ms = max(0.0, (self._clock() - t_cmd) * 1000.0)
+                            link_rtt = (
+                                self.health.rtt_ms_ewma
+                                if self.health.rtt_ms_ewma is not None
+                                else getattr(dev.session, "last_rtt_ms", None)
+                            )
+                            self._last_op_rtt_ms[did] = (
+                                min(cmd_ms, float(link_rtt))
+                                if isinstance(link_rtt, (int, float)) and link_rtt > 0.0
+                                else cmd_ms
+                            )
                             dev.attrs.update(attrs)
                             final_val = dev.attrs.get(attr_name, norm_val)
                             if final_val == norm_val:

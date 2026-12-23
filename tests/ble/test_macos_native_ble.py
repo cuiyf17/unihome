@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import urllib.request  # noqa: F401
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any

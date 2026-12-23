@@ -518,7 +518,12 @@ class _HaierLanTransportSplitMixin1:
         devs = [self._devs[did]] if did is not None else list(self._devs.values())
         for dev in devs:
             if dev.session is not None and dev.session.connected:
-                rtt = await dev.session.probe_heartbeat(timeout_s=min(dev.cfg.timeout, 1.5))
+                probe_fn = getattr(dev.session, "_probe_heartbeat_warm", None)
+                rtt = (
+                    await probe_fn(record_rtt=True)
+                    if callable(probe_fn)
+                    else await dev.session.probe_heartbeat(timeout_s=min(dev.cfg.timeout, 1.5))
+                )
                 if rtt is not None:
                     return float(rtt)
                 if dev.session.last_rtt_ms is not None:
@@ -547,6 +552,13 @@ class _HaierLanTransportSplitMixin1:
                         raise TransportError(str(err) or type(err).__name__) from err
                 if not dev.session.connected and not dev.attrs:
                     raise TransportError("haier uSS session not connected")
+                link_rtt = (
+                    self.health.rtt_ms_ewma
+                    if self.health.rtt_ms_ewma is not None
+                    else getattr(dev.session, "last_rtt_ms", None)
+                )
+                if isinstance(link_rtt, (int, float)) and link_rtt > 0.0:
+                    self._last_op_rtt_ms[did] = float(link_rtt)
                 merged = dict(dev.attrs)
                 for attr, (val, until) in list(dev.pending.items()):
                     if now < until:

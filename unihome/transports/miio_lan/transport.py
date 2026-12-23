@@ -249,6 +249,7 @@ class _Dev:
     did_json: str = ""
     rtt_ms_ewma: float | None = None
     rpc_rtt_ms_ewma: float | None = None
+    rtt_warm: bool = False
     native_session: Any = None
 
     def __post_init__(self) -> None:

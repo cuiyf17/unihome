@@ -189,13 +189,28 @@ class _HaierUssSessionSplitMixin1:
         finally:
             if fut in self._biz_waiters:
                 self._biz_waiters.remove(fut)
+    async def _probe_heartbeat_warm(self, *, record_rtt: bool = True) -> float | None:
+        hb_to = min(self.timeout, 1.5)
+        rtt = await self.probe_heartbeat(timeout_s=hb_to, record_rtt=False)
+        if rtt is None:
+            return None
+        if rtt >= 40.0 and not self._stopped and self._writer is not None:
+            warm = await self.probe_heartbeat(timeout_s=hb_to, record_rtt=False)
+            if warm is not None and warm < rtt:
+                rtt = warm
+        if record_rtt:
+            self._last_rtt_ms = rtt
+            if self._on_rtt is not None:
+                with contextlib.suppress(Exception):
+                    self._on_rtt(rtt)
+        return rtt
     async def _keepalive_loop(self, initial_ev: asyncio.Event) -> None:
         try:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(initial_ev.wait(), timeout=0.5)
             if not initial_ev.is_set() and not self._stopped and self._writer is not None:
                 await self._query_4d01()
-            await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5))
+            await self._probe_heartbeat_warm(record_rtt=True)
 
             next_sleep = self.keepalive_s
             hb_every = max(1, round(60.0 / self.keepalive_s))
@@ -215,8 +230,13 @@ class _HaierUssSessionSplitMixin1:
                 if (self._clock() - self._last_rx_at) > (self.keepalive_s + max(self.timeout, 6.0)):
                     await self._close_writer()
                     break
-                if self._last_rtt_ms is None or not ok or (cycle % hb_every == 0):
-                    await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5), record_rtt=ok)
+                if (
+                    self._last_rtt_ms is None
+                    or self._last_rtt_ms >= 40.0
+                    or not ok
+                    or (cycle % hb_every == 0)
+                ):
+                    await self._probe_heartbeat_warm(record_rtt=ok)
                 elapsed = max(0.0, self._clock() - cycle_t0)
                 next_sleep = max(min(0.1, self.keepalive_s), self.keepalive_s - elapsed)
         except asyncio.CancelledError:

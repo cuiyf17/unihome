@@ -383,14 +383,18 @@ class _MiioLanTransportSplitMixin2:
                 if rtt_s is not None:
                     if rtt_s >= 0.0:
                         if probe_try == 0 and rtt_s > _WAKE_PROBE_THRESHOLD_S:
-                            if dev.rtt_ms_ewma is None:
+                            if dev.rtt_ms_ewma is None or not dev.rtt_warm:
                                 warm_s = await self._wait_probe_wake(dev, min(self.timeout, 0.5))
                                 if warm_s is not None and warm_s >= 0.0:
+                                    if not dev.rtt_warm and warm_s < rtt_s:
+                                        dev.rtt_ms_ewma = None
                                     rtt_s = warm_s
+                                    dev.rtt_warm = True
                                 self._rtt(rtt_s, dev)
                             elif not dtim_idle:
                                 self._rtt(rtt_s, dev)
                         else:
+                            dev.rtt_warm = True
                             self._rtt(rtt_s, dev)
                     answered = True
                     break
@@ -468,6 +472,8 @@ class _MiioLanTransportSplitMixin2:
                 return
             elapsed = await self._probe_dev(dev, timeout, record_rtt=False)
             if not self.subscribe or dev.rtt_ms_ewma is None:
+                if elapsed <= _WAKE_PROBE_THRESHOLD_S:
+                    dev.rtt_warm = True
                 self._rtt(elapsed, dev)
     async def probe_device_now(self, did: str, *, timeout: float = 1.5, attempts: int = 2) -> bool:
         """Send bounded direct UDP wake probes to *did* without mutating failure counters."""
@@ -512,7 +518,11 @@ class _MiioLanTransportSplitMixin2:
                 elapsed = await self._probe_dev(dev, min(self.timeout, 1.0), record_rtt=False)
                 if elapsed > _WAKE_PROBE_THRESHOLD_S:
                     with contextlib.suppress(TimeoutError, OSError):
-                        elapsed = await self._probe_dev(dev, min(self.timeout, 0.5), record_rtt=False)
+                        warm_elapsed = await self._probe_dev(dev, min(self.timeout, 0.5), record_rtt=False)
+                        if not dev.rtt_warm and warm_elapsed < elapsed:
+                            dev.rtt_ms_ewma = None
+                        elapsed = warm_elapsed
+                dev.rtt_warm = True
                 self._rtt(elapsed, dev)
         except (TimeoutError, OSError) as exc:
             raise TransportError(f"miio {dev.info.did}: ping {type(exc).__name__}") from exc
