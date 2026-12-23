@@ -30,10 +30,11 @@ from typing import Any
 from unihome.core.native import get_native_core
 from unihome.core.spec_store import is_rodata_available
 
+from unihome.net.jsonwire import loads as _json_loads
+
 _NC = get_native_core()
 _NATIVE_PARSE_LUMI = getattr(_NC, "parse_lumi_res_key_py", None)
 _NATIVE_FMT_LUMI = getattr(_NC, "format_lumi_res_name_py", None)
-from unihome.net.jsonwire import loads as _json_loads
 
 DATA = Path(__file__).resolve().parent / "data" / "xg3_devices.json.gz"
 _DEFAULT_DATA = DATA

@@ -36,12 +36,13 @@ from typing import Any
 from unihome.core.native import get_native_core
 from unihome.core.types import ActionCall, Event, PropKey, PropValue, TransportKind
 
-_NATIVE_PARSE_REPORT = getattr(get_native_core(), "parse_zigbee_report_py", None)
 from unihome.net.jsonwire import dumps_bytes, loads_object
 from unihome.transports._common import coerce_int
 
 from . import catalog as _catalog
 from . import semantics as _sem
+
+_NATIVE_PARSE_REPORT = getattr(get_native_core(), "parse_zigbee_report_py", None)
 
 _LOG = logging.getLogger(__name__)
 

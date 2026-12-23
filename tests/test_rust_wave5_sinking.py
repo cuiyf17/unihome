@@ -28,10 +28,10 @@ from unihome._split_loader import load_split_part
 from unihome.core.bus import EVENT, PROP, EventBus
 from unihome.core.customizes import miio2miot as m2m, spec_patch, store as cust_store
 from unihome.core.native import get_native_core
-from unihome.core.types import DeviceInfo, PropKey, PropValue, TransportKind
+from unihome.core.types import DeviceInfo, PropValue
 from unihome.net.io_hub import async_close_io_hub, get_io_hub
 from unihome.net.mqtt import MqttSession
-from unihome.transports.gateway_root.converters import catalog as xg3_cat, zigbee as zb_conv
+from unihome.transports.gateway_root.converters import catalog as xg3_cat
 from unihome.transports.gateway_root.mqtt_bridge import GatewayRootConfig, MqttBridge
 from unihome.transports.xiaomihub.link import codec as C
 from unihome.transports.xiaomihub.link.client import (
