@@ -7,6 +7,9 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+### Changed
+- **AI Plan Action Limit**: Raised the default `MAX_ACTIONS` from 10 to 40, allowing larger multi-device AI plans while keeping the per-device action cap and existing confirmation and safety checks intact.
+
 ## [1.1.1] - 2026-12-23
 
 ### Added

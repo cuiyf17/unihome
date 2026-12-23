@@ -162,7 +162,7 @@ def test_risky_needs_confirm(hub):
 
 
 @pytest.mark.parametrize("obj", [[], "x", {"actions": {}}, {"actions": [], "run_shell": "rm"},
-                                 {"actions": [{}] * 11}])
+                                 {"actions": [{}] * 41}])
 def test_whole_plan_errors(hub, obj):
     with pytest.raises(PlanError):
         validate_plan(obj, hub.catalog())
@@ -260,3 +260,26 @@ def test_catalog_sensors_first_devices_and_props():
     rows_sf = json.loads(cat_sf.text)
     assert [r["name"] for r in rows_sf] == ["Temp Sensor", "Mixed Lamp"]
     assert [p["id"] for p in rows_sf[1]["props"]] == ["light.temperature", "light.humidity"]
+
+
+def test_default_plan_limit_allows_40_actions(hub):
+    for i in range(9):
+        hub.add(str(2001 + i), "light", f"Plan Lamp {i}")
+    cat = hub.catalog()
+    lights = [alias for alias, dev in cat.devices.items()
+              if dev.action("light.toggle") is not None]
+    assert len(lights) == 10
+    actions = []
+    for alias in lights:
+        actions.extend([
+            {"device": alias, "action": "light.toggle"},
+            {"device": alias, "prop": "light.on", "value": True},
+            {"device": alias, "prop": "light.brightness", "value": 80},
+            {"device": alias, "prop": "light.mode", "value": "Day"},
+        ])
+    assert len(actions) == 40
+    plan = validate_plan({"actions": actions, "reply": "all set", "reason": "test"}, cat)
+    assert len(plan.steps) == 40 and not plan.rejected
+    with pytest.raises(PlanError, match="at most 40 actions"):
+        validate_plan({"actions": actions + [{"device": lights[0], "action": "light.toggle"}]},
+                      cat)
