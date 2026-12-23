@@ -655,10 +655,10 @@ def _rodata_lookup_cached(key: str | int) -> tuple[Profile, ModelInfo] | None:
 
     store = get_spec_store()
     if isinstance(key, int):
-        hit = store.xg3_lookup(str(key), is_int=True)
+        hit = store.xg3_lookup(str(key), is_int=True) or store.xg3_lookup(str(key), is_int=False)
     else:
         if key.isdigit():
-            hit = store.xg3_lookup(key, is_int=True)
+            hit = store.xg3_lookup(key, is_int=True) or store.xg3_lookup(key, is_int=False)
         else:
             hit = store.xg3_lookup(key, is_int=False)
         if hit is None:

@@ -124,6 +124,12 @@ _NUMERIC_SPECS: dict[int, tuple[str, int, bool, float, str]] = {
     0x5E: ("direction", 2, False, 0.01, "°"),
     0x5F: ("precipitation", 2, False, 0.1, "mm"),
     0x60: ("channel", 1, False, 1.0, ""),
+    0x62: ("speed", 4, True, 0.000001, "m/s"),
+    0x63: ("acceleration", 4, True, 0.000001, "m/s²"),
+    0x64: ("light_level", 1, False, 1.0, ""),
+    0x65: ("settings_revision", 1, False, 1.0, ""),
+    0x66: ("frequency", 2, False, 0.01, "Hz"),
+    0x67: ("progress", 1, False, 1.0, "%"),
 }
 
 _BINARY_SPECS: dict[int, str] = {
@@ -337,6 +343,11 @@ def _decode_v2_objects(buf: bytes) -> tuple[tuple[BTHomeMeasurement, ...], int |
             if pkt_id is None and oid == 0x00 and isinstance(val_num, int):
                 pkt_id = val_num
             append(BTHomeMeasurement(oid, name, "sensor", val_num, unit=unit))
+        elif oid in (0xF0, 0xF1, 0xF2):
+            skip = 2 if oid == 0xF0 else 4 if oid == 0xF1 else 3
+            if pos + skip > n:
+                raise BTHomeError(f"truncated BTHome metadata object 0x{oid:02x}")
+            pos += skip
         else:
             # Unknown fixed-length object prevents framing further fields safely.
             break

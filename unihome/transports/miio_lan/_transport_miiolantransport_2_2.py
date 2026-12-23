@@ -244,6 +244,8 @@ class _MiioLanTransportSplitMixin2:
         dev.seen_ev.set()
         # keep the stamp fresh for the next request (the device clock moves on)
         dev.hdr_did, dev.dev_stamp, dev.stamp_base = reply.did, reply.stamp, now
+        if reply.did and (not dev.info.did or dev.info.did.startswith(('miio-', 'lan-'))):
+            dev.did_json = f'"{reply.did}"'
         dev.last_hello = now
         st = PU.parse_sub_status(data)
         if st is None:

@@ -1,7 +1,7 @@
 export default {
  title: "UniHome",
  subtitle: "Локальное управление умным домом разных экосистем",
- nav_devices: "Устройства", nav_ecosystems: "Экосистемы", nav_energy: "Энергия", nav_hubs: "Хабы", nav_cloud: "Облачный аккаунт",
+ nav_devices: "Устройства", nav_spatial: "План дома", nav_ecosystems: "Экосистемы", nav_energy: "Энергия", nav_hubs: "Хабы", nav_cloud: "Облачный аккаунт",
  nav_keys: "Ключи BLE / Mesh", nav_logs: "Журнал", nav_settings: "Настройки",
  loading: "Загрузка…", retry: "Повторить", refresh: "Обновить", save: "Сохранить", saved: "Сохранено",
  cancel: "Отмена", close: "Закрыть", back: "Назад", next: "Далее", reset_default: "Сбросить",

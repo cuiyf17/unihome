@@ -38,6 +38,7 @@ __all__ = [
     "MAX_DID",
     "OPTIMIZER_COMMANDS",
     "SMARTCORE_COMMANDS",
+    "SPATIAL_COMMANDS",
     "_LOG",
     "_activate_cloud_after_login",
     "_fail",
@@ -118,6 +119,19 @@ __all__ = [
     "ws_sgcc_sms_send",
     "ws_sgcc_status",
     "ws_sgcc_sync",
+    "ws_spatial_calibrate",
+    "ws_spatial_export_rmm",
+    "ws_spatial_floorplan_upload",
+    "ws_spatial_history",
+    "ws_spatial_hw_sync",
+    "ws_spatial_import_rmm",
+    "ws_spatial_import_vacuum",
+    "ws_spatial_map_delete",
+    "ws_spatial_map_save",
+    "ws_spatial_radar_delete",
+    "ws_spatial_radar_save",
+    "ws_spatial_status",
+    "ws_spatial_zone_save",
     "ws_spec_refresh",
     "ws_status",
     "ws_subscribe",
@@ -133,6 +147,7 @@ _EXPORT_TO_SUBMOD.update({
     "CSG_COMMANDS": "ecosystems",
     "OPTIMIZER_COMMANDS": "optimizer",
     "SMARTCORE_COMMANDS": "smartcore",
+    "SPATIAL_COMMANDS": "spatial",
     "XIAOAI_COMMANDS": "xiaoai",
 })
 
@@ -159,6 +174,8 @@ def _import_submod(submod: str) -> Any:
         from . import optimizer as mod
     elif submod == "xiaoai":
         from . import xiaoai as mod
+    elif submod == "spatial":
+        from . import spatial as mod
     else:
         raise ImportError(f"Unknown ws submodule: {submod}")
     _SUBMOD_CACHE[submod] = mod

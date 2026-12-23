@@ -589,5 +589,70 @@ _COMMAND_SPECS: tuple[tuple[str, str, str, dict[Any, Any] | None], ...] = (
     ("optimizer", "ws_proactive_diagnostics", "unihome/proactive_diagnostics", {
         vol.Optional("ambient_temp_c"): vol.Any(int, float, None),
     }),
+    ("spatial", "ws_spatial_status", "unihome/spatial_status", None),
+    ("spatial", "ws_spatial_map_save", "unihome/spatial_map_save", {
+        vol.Required("map_id"): str,
+        vol.Optional("meta"): vol.Any(dict, None),
+        vol.Optional("config"): vol.Any(dict, None),
+        vol.Optional("auto_generate_svg", default=False): bool,
+        vol.Optional("auto_seed_rooms", default=False): bool,
+    }),
+    ("spatial", "ws_spatial_map_delete", "unihome/spatial_map_delete", {
+        vol.Required("map_id"): str,
+    }),
+    ("spatial", "ws_spatial_floorplan_upload", "unihome/spatial_floorplan_upload", {
+        vol.Required("map_id"): str,
+        vol.Required("filename"): str,
+        vol.Required("data_b64"): str,
+    }),
+    ("spatial", "ws_spatial_radar_save", "unihome/spatial_radar_save", {
+        vol.Required("radar_name"): str,
+        vol.Optional("node", default=dict): dict,
+        vol.Optional("binding"): vol.Any(dict, None),
+    }),
+    ("spatial", "ws_spatial_radar_delete", "unihome/spatial_radar_delete", {
+        vol.Required("radar_name"): str,
+    }),
+    ("spatial", "ws_spatial_zone_save", "unihome/spatial_zone_save", {
+        vol.Optional("map_id", default="default"): str,
+        vol.Required("zone_type"): str,
+        vol.Required("zones"): list,
+        vol.Optional("radar_name"): vol.Any(str, None),
+    }),
+    ("spatial", "ws_spatial_calibrate", "unihome/spatial_calibrate", {
+        vol.Required("mode"): vol.In(("ruler", "pose")),
+        vol.Optional("map_id", default="default"): str,
+        vol.Optional("radar_name"): vol.Any(str, None),
+        vol.Optional("x1"): vol.Any(int, float),
+        vol.Optional("y1"): vol.Any(int, float),
+        vol.Optional("x2"): vol.Any(int, float),
+        vol.Optional("y2"): vol.Any(int, float),
+        vol.Optional("real_meters"): vol.Any(int, float),
+        vol.Optional("pairs", default=list): list,
+        vol.Optional("lock_origin", default=False): bool,
+        vol.Optional("apply", default=True): bool,
+    }),
+    ("spatial", "ws_spatial_hw_sync", "unihome/spatial_hw_sync", {
+        vol.Required("radar_name"): str,
+    }),
+    ("spatial", "ws_spatial_import_rmm", "unihome/spatial_import_rmm", {
+        vol.Required("config_json"): vol.Any(str, dict),
+        vol.Optional("target_map"): vol.Any(str, None),
+    }),
+    ("spatial", "ws_spatial_import_vacuum", "unihome/spatial_import_vacuum", {
+        vol.Optional("map_id", default="default"): str,
+        vol.Optional("source_id", default=""): str,
+        vol.Optional("vacuum_entity_id", default=""): str,
+        vol.Optional("map_entity_id", default=""): str,
+        vol.Optional("replace_rooms", default=True): bool,
+    }),
+    ("spatial", "ws_spatial_export_rmm", "unihome/spatial_export_rmm", None),
+    ("spatial", "ws_spatial_history", "unihome/spatial_history", {
+        vol.Optional("map_id", default="default"): str,
+        vol.Optional("start_ts"): vol.Any(int, float, None),
+        vol.Optional("end_ts"): vol.Any(int, float, None),
+        vol.Optional("max_points", default=1200): int,
+        vol.Optional("clear", default=False): bool,
+    }),
 )
 _EXPORT_TO_SUBMOD: dict[str, str] = {attr: sub for sub, attr, _, _ in _COMMAND_SPECS}

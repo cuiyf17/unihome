@@ -7,6 +7,8 @@ if not globals().get('__load_split_active__'):
         _pm = _il.import_module(__package__) if 'stack' == '__init__' else _il.import_module('.stack', __package__)
         globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
 
+from typing import TypeVar
+
 _T = TypeVar("_T")
 _LOG = logging.getLogger(__name__)
 _NON_LAN_PROTOS = frozenset({"ble", "bt", "mesh", "zigbee", "subdevice"})

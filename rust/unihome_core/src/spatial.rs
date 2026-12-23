@@ -1,0 +1,437 @@
+//! PyO3 ABI3 bindings for `spatial-core`: multi-floor floorplan & room polygon manager,
+//! 2D/3D Kalman + Hungarian tracker, door-coupled stationary-hold engine, and
+//! ESPHome LD2450 23-gon / `0x00C2` BLE / MIoT radial hardware zone compiler.
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+use serde_json::{json, Value};
+use std::sync::Mutex;
+
+use spatial_core::{
+    build_ld2450_area_filter_cmd, decode_ld2450_raw_frame, parse_ld2450_xy_outcome,
+    solve_radar_pose_calibration, solve_ruler_scale, FloorplanMeta, MapConfig, ParseXyOutcome,
+    PlacedDevicePin, RadarNode, RadarPose, RawRadarPoint, RoomPolygon, SpatialEngine, ZonePolygon,
+};
+
+use crate::py_util::{dict_set, py_any_to_serde_val, serde_val_to_py, BytesLike};
+
+#[pyclass(name = "SpatialEngine")]
+pub struct SpatialEnginePy {
+    inner: Mutex<SpatialEngine>,
+}
+
+impl SpatialEnginePy {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SpatialEngine> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[pymethods]
+impl SpatialEnginePy {
+    #[new]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(SpatialEngine::new()),
+        }
+    }
+
+    pub fn load_snapshot_json(&self, json_str: &str) -> PyResult<()> {
+        self.lock()
+            .load_snapshot_json(json_str)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn dump_snapshot_json(&self) -> PyResult<String> {
+        self.lock()
+            .dump_snapshot_json()
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (json_str, target_map=None))]
+    pub fn import_rmm_json(&self, json_str: &str, target_map: Option<&str>) -> PyResult<()> {
+        self.lock()
+            .import_rmm_json(json_str, target_map)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn stream_payload(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let val = self.lock().build_stream_payload();
+        serde_val_to_py(py, &val)
+    }
+
+    #[pyo3(signature = (map_id, meta=None, config=None))]
+    pub fn upsert_map(
+        &self,
+        map_id: &str,
+        meta: Option<&Bound<'_, PyAny>>,
+        config: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let parsed_meta = match meta {
+            Some(m) if !m.is_none() => {
+                let v = py_any_to_serde_val(m, 0)?;
+                let eng = self.lock();
+                let mut cur = eng
+                    .store
+                    .maps
+                    .get(map_id)
+                    .map(|x| x.meta.clone())
+                    .unwrap_or_default();
+                if let (Ok(mut cur_v), Some(patch_obj)) = (serde_json::to_value(&cur), v.as_object())
+                {
+                    if let Some(co) = cur_v.as_object_mut() {
+                        for (k, pv) in patch_obj {
+                            co.insert(k.clone(), pv.clone());
+                        }
+                    }
+                    cur = serde_json::from_value::<FloorplanMeta>(cur_v)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                }
+                drop(eng);
+                Some(cur)
+            }
+            _ => None,
+        };
+        let parsed_cfg = match config {
+            Some(c) if !c.is_none() => {
+                let v = py_any_to_serde_val(c, 0)?;
+                let eng = self.lock();
+                let mut cur = eng
+                    .store
+                    .maps
+                    .get(map_id)
+                    .map(|x| x.config.clone())
+                    .unwrap_or_default();
+                if let (Ok(mut cur_v), Some(patch_obj)) = (serde_json::to_value(&cur), v.as_object())
+                {
+                    if let Some(co) = cur_v.as_object_mut() {
+                        for (k, pv) in patch_obj {
+                            co.insert(k.clone(), pv.clone());
+                        }
+                    }
+                    cur = serde_json::from_value::<MapConfig>(cur_v)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                }
+                drop(eng);
+                Some(cur)
+            }
+            _ => None,
+        };
+        self.lock().upsert_map(map_id, parsed_meta, parsed_cfg);
+        Ok(())
+    }
+
+    pub fn delete_map(&self, map_id: &str) -> bool {
+        self.lock().delete_map(map_id)
+    }
+
+    pub fn upsert_radar(&self, radar_name: &str, node_obj: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = py_any_to_serde_val(node_obj, 0)?;
+        let mut eng = self.lock();
+        let merged = if let Some(existing) = eng.store.radars.get(radar_name) {
+            let mut base = serde_json::to_value(existing).unwrap_or_else(|_| json!({}));
+            if let (Some(bo), Some(po)) = (base.as_object_mut(), v.as_object()) {
+                for (k, pv) in po {
+                    if k == "layout" {
+                        if let (Some(blo), Some(plo)) = (
+                            bo.entry("layout")
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut(),
+                            pv.as_object(),
+                        ) {
+                            for (lk, lv) in plo {
+                                blo.insert(lk.clone(), lv.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    bo.insert(k.clone(), pv.clone());
+                }
+            }
+            base
+        } else {
+            v
+        };
+        let node: RadarNode =
+            serde_json::from_value(merged).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        eng.upsert_radar(radar_name, node);
+        Ok(())
+    }
+
+    pub fn remove_radar(&self, radar_name: &str) -> bool {
+        self.lock().remove_radar(radar_name)
+    }
+
+    pub fn set_radar_pause(&self, radar_name: &str, paused: bool) {
+        let mut eng = self.lock();
+        if let Some(r) = eng.store.radars.get_mut(radar_name) {
+            r.paused = paused;
+            if paused {
+                r.live_points.clear();
+            }
+        }
+    }
+
+    pub fn set_radar_online(&self, radar_name: &str, is_online: bool, now_ts: f64) {
+        self.lock().set_radar_online(radar_name, is_online, now_ts);
+    }
+
+    #[pyo3(signature = (map_id, zone_type, zones_obj, radar_name=None))]
+    pub fn update_zones(
+        &self,
+        map_id: &str,
+        zone_type: &str,
+        zones_obj: &Bound<'_, PyAny>,
+        radar_name: Option<&str>,
+    ) -> PyResult<()> {
+        let v = py_any_to_serde_val(zones_obj, 0)?;
+        let mut eng = self.lock();
+        if let Some(rname) = radar_name.filter(|s| !s.is_empty()) {
+            let Some(r) = eng.store.radars.get_mut(rname) else {
+                return Err(PyValueError::new_err(format!("unknown radar: {rname}")));
+            };
+            let parsed: Vec<ZonePolygon> =
+                serde_json::from_value(v).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            match zone_type {
+                "monitor_zones" => r.monitor_zones = parsed,
+                "hw_detect_zones" => r.hw_detect_zones = parsed,
+                "hw_block_zones" => r.hw_block_zones = parsed,
+                "hw_stay_zones" => r.hw_stay_zones = parsed,
+                _ => return Err(PyValueError::new_err(format!("unknown radar zone_type: {zone_type}"))),
+            }
+            r.rebuild_caches();
+            return Ok(());
+        }
+
+        let m = eng.store.maps.entry(map_id.to_string()).or_default();
+        match zone_type {
+            "include_zones" => {
+                m.zones.include_zones =
+                    serde_json::from_value(v).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+            "exclude_zones" => {
+                m.zones.exclude_zones =
+                    serde_json::from_value(v).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+            "entrance_zones" => {
+                m.zones.entrance_zones =
+                    serde_json::from_value(v).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+            "stationary_zones" => {
+                m.zones.stationary_zones =
+                    serde_json::from_value(v).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+            "room_zones" => {
+                m.zones.room_zones =
+                    serde_json::from_value::<Vec<RoomPolygon>>(v)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+            "device_pins" => {
+                m.zones.device_pins =
+                    serde_json::from_value::<Vec<PlacedDevicePin>>(v)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+            _ => return Err(PyValueError::new_err(format!("unknown map zone_type: {zone_type}"))),
+        }
+        m.zones.rebuild_caches();
+        Ok(())
+    }
+
+    pub fn ingest_points(
+        &self,
+        radar_name: &str,
+        points: Vec<(u8, f64, f64, f64, f64, bool)>,
+        now_ts: f64,
+    ) {
+        let pts: Vec<RawRadarPoint> = points
+            .into_iter()
+            .map(|(slot, x_mm, y_mm, z_mm, speed_mps, is_1d)| RawRadarPoint {
+                slot,
+                x_mm,
+                y_mm,
+                z_mm,
+                speed_mps,
+                is_1d,
+            })
+            .collect();
+        self.lock().ingest_points(radar_name, pts, now_ts);
+    }
+
+    pub fn ingest_udp_datagram(&self, payload: BytesLike, now_ts: f64) -> PyResult<String> {
+        self.lock()
+            .ingest_udp_datagram(payload.as_slice(), now_ts)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    pub fn ingest_ld2450_raw(
+        &self,
+        radar_name: &str,
+        buf: BytesLike,
+        now_ts: f64,
+    ) -> PyResult<usize> {
+        self.lock()
+            .ingest_ld2450_raw(radar_name, buf.as_slice(), now_ts)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Atomic ESPHome `ld2450` `xy` text sensor ingestion (`target_1_xy..target_3_xy`).
+    /// Eliminates cross-frame X/Y tearing and detects `esphome#21734` `"unknown"` UART link loss.
+    pub fn ingest_xy_frame(
+        &self,
+        radar_name: &str,
+        xy_texts: Vec<Option<String>>,
+        now_ts: f64,
+    ) -> &'static str {
+        let mut pts = Vec::with_capacity(xy_texts.len());
+        let mut any_present = false;
+        let mut all_link_lost = false;
+        for (idx, item) in xy_texts.iter().enumerate() {
+            let Some(ref txt) = item else { continue };
+            any_present = true;
+            match parse_ld2450_xy_outcome(txt, (idx + 1) as u8) {
+                ParseXyOutcome::Point(p) => {
+                    all_link_lost = false;
+                    pts.push(p);
+                }
+                ParseXyOutcome::Empty => {
+                    all_link_lost = false;
+                }
+                ParseXyOutcome::LinkLost => {
+                    if pts.is_empty() && idx == 0 {
+                        all_link_lost = true;
+                    }
+                }
+            }
+        }
+        let mut eng = self.lock();
+        if any_present && all_link_lost && pts.is_empty() {
+            eng.set_radar_online(radar_name, false, now_ts);
+            return "link_lost";
+        }
+        eng.ingest_points(radar_name, pts, now_ts);
+        "ok"
+    }
+
+    #[pyo3(signature = (radar_name, zones_mask, occupied, now_ts, distance_m=None))]
+    pub fn ingest_1d_sector(
+        &self,
+        radar_name: &str,
+        zones_mask: u8,
+        occupied: bool,
+        now_ts: f64,
+        distance_m: Option<f64>,
+    ) {
+        self.lock()
+            .ingest_1d_sector(radar_name, zones_mask, distance_m, occupied, now_ts);
+    }
+
+    pub fn notify_door_event(&self, door_id: &str, area_id: &str, is_open: bool, now_ts: f64) {
+        self.lock()
+            .notify_door_event(door_id, area_id, is_open, now_ts);
+    }
+
+    pub fn reset_history(&self) {
+        self.lock().reset_history();
+    }
+
+    pub fn compile_hardware_zones(&self, py: Python<'_>, radar_name: &str) -> PyResult<PyObject> {
+        let Some(comp) = self.lock().compile_hardware_zones(radar_name) else {
+            return Ok(py.None());
+        };
+        let mut val = serde_json::to_value(&comp).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let (mode, src_rects) = if !comp.block_rects.is_empty() {
+            (2u16, &comp.block_rects)
+        } else if !comp.detect_rects.is_empty() {
+            (1u16, &comp.detect_rects)
+        } else {
+            (0u16, &comp.detect_rects)
+        };
+        let raw_rects: Vec<[i16; 4]> = src_rects
+            .iter()
+            .take(3)
+            .map(|r| [r.x1_mm as i16, r.y1_mm as i16, r.x2_mm as i16, r.y2_mm as i16])
+            .collect();
+        let cmd_bytes = build_ld2450_area_filter_cmd(mode, &raw_rects);
+        let hex_cmd: String = cmd_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ble_00c2_hex".to_string(), Value::String(hex_cmd));
+            obj.insert("ble_00c2_mode".to_string(), json!(mode));
+        }
+        serde_val_to_py(py, &val)
+    }
+
+    pub fn solve_ruler_scale(
+        &self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        real_meters: f64,
+    ) -> Option<f64> {
+        solve_ruler_scale(x1, y1, x2, y2, real_meters)
+    }
+
+    #[pyo3(signature = (pairs, radar_name=None, lock_origin=false))]
+    pub fn solve_radar_calibration(
+        &self,
+        py: Python<'_>,
+        pairs: Vec<[f64; 4]>,
+        radar_name: Option<&str>,
+        lock_origin: bool,
+    ) -> PyResult<PyObject> {
+        let current = {
+            let eng = self.lock();
+            radar_name
+                .and_then(|n| eng.store.radars.get(n))
+                .map(|r| r.layout.clone())
+                .unwrap_or_else(RadarPose::default)
+        };
+        let Some(res) = solve_radar_pose_calibration(&pairs, &current, lock_origin) else {
+            return Ok(py.None());
+        };
+        let val = serde_json::to_value(&res).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        serde_val_to_py(py, &val)
+    }
+
+    pub fn tick(&self, py: Python<'_>, now_ts: f64) -> PyResult<PyObject> {
+        let rep = self.lock().tick(now_ts);
+        let val = serde_json::to_value(&rep).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        serde_val_to_py(py, &val)
+    }
+}
+
+#[pyfunction]
+fn spatial_decode_ld2450_raw_py<'py>(
+    py: Python<'py>,
+    buf: BytesLike,
+) -> PyResult<Bound<'py, PyList>> {
+    let pts = decode_ld2450_raw_frame(buf.as_slice())
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let out = PyList::empty_bound(py);
+    for p in pts {
+        let d = PyDict::new_bound(py);
+        dict_set!(py, d, "slot", p.slot);
+        dict_set!(py, d, "x_mm", p.x_mm);
+        dict_set!(py, d, "y_mm", p.y_mm);
+        dict_set!(py, d, "speed_mps", p.speed_mps);
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn spatial_build_ld2450_area_cmd_py<'py>(
+    py: Python<'py>,
+    mode: u16,
+    rects: Vec<[i16; 4]>,
+) -> Bound<'py, PyBytes> {
+    let bytes = build_ld2450_area_filter_cmd(mode, &rects);
+    PyBytes::new_bound(py, &bytes)
+}
+
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<SpatialEnginePy>()?;
+    m.add_function(wrap_pyfunction!(spatial_decode_ld2450_raw_py, m)?)?;
+    m.add_function(wrap_pyfunction!(spatial_build_ld2450_area_cmd_py, m)?)?;
+    Ok(())
+}

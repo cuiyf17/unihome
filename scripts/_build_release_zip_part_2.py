@@ -151,6 +151,8 @@ def _apply_cuts(src: str, cuts: list[tuple[int, int, str]]) -> str:
     return "".join(buf)
 def _prune_unused_type_imports(src: str) -> str:
     """Drop top-level ``typing`` / ``collections.abc`` / ``types`` / ``__future__`` imports left unused after stripping annotations."""
+    if "load_split_part" in src:
+        return src
     try:
         tree = ast.parse(src)
     except SyntaxError:

@@ -250,6 +250,9 @@ def _binary_factory(rt, info, desc, use_device_name=False):
 
 
 async def _post_setup_router_wan(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    sp_mgr = getattr(getattr(entry, 'runtime_data', None), 'spatial', None)
+    if sp_mgr is not None:
+        sp_mgr.register_binary_adder(async_add_entities)
     rw_opt = (getattr(entry, "options", None) or {}).get("router_wan")
     if isinstance(rw_opt, Mapping) and rw_opt.get("enabled"):
         rt = getattr(entry, "runtime_data", None)

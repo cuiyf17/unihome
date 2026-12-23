@@ -23,6 +23,7 @@ mod omni_engine;
 use tracing as _;
 mod protocols;
 mod py_util;
+mod spatial;
 mod stream_codecs;
 mod wave2_accel;
 mod wave3_accel;
@@ -65,6 +66,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         sc_mods.push("gemini");
         gemini::register(m)?;
     }
+    py_util::dict_set!(m.py(), build_info, "spatial_core", true);
     py_util::dict_set!(m.py(), build_info, "smartcore_modules", PyList::new_bound(m.py(), sc_mods));
     m.add("CORE_BUILD_INFO", build_info)?;
     catalog::register(m)?;
@@ -74,6 +76,7 @@ fn unihome_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     stream_codecs::register(m)?;
     esphome_api::register(m)?;
     classify_persist::register(m)?;
+    spatial::register(m)?;
     wave2_accel::register(m)?;
     wave3_accel::register(m)?;
     wave4_state_machines::register(m)?;

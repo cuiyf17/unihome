@@ -589,6 +589,9 @@ def _factory(rt, info, desc, use_device_name=False):
 
 
 async def _post_setup_sensors(hass: Any, entry: Any, async_add_entities: Any) -> None:
+    sp_mgr = getattr(getattr(entry, 'runtime_data', None), 'spatial', None)
+    if sp_mgr is not None:
+        sp_mgr.register_sensor_adder(async_add_entities)
     opts = getattr(entry, "options", None) or {}
     sgcc_opt = opts.get("sgcc")
     if isinstance(sgcc_opt, Mapping) and sgcc_opt.get("enabled"):

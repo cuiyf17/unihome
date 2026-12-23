@@ -250,6 +250,13 @@ async def _async_stop_runtime(hass: HomeAssistant, rt: Any) -> None:
     if ai is not None:
         with contextlib.suppress(Exception):
             await ai.async_stop()
+    sp_mgr = getattr(rt, "spatial", None)
+    if sp_mgr is not None:
+        with contextlib.suppress(Exception):
+            await sp_mgr.async_stop()
+        dom = hass.data.get(DOMAIN)
+        if isinstance(dom, dict) and dom.get("spatial_manager") is sp_mgr:
+            dom.pop("spatial_manager", None)
     await rt.async_stop()
 
 
@@ -365,6 +372,11 @@ async def async_remove_config_entry_device(
             gid = s.removeprefix("group.uh_")
             lg_mgr = getattr(rt, "light_groups", None)
             if lg_mgr is not None and gid in lg_mgr.config():
+                return False
+        elif s.startswith("spatial_map_"):
+            mid = s.removeprefix("spatial_map_")
+            sp = getattr(rt, "spatial", None)
+            if sp is not None and mid in (sp.facade.engine.stream_payload().get("maps") or {}):
                 return False
         elif s.startswith("cloud_scenes_") or s in active_dids:
             return False

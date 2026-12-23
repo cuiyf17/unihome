@@ -112,7 +112,7 @@ fn supplemental_xg3_entries() -> Vec<Value> {
                     "brand": "Xiaomi",
                     "name": "Xiaomi Smart Wall Switch 2B (2 Gang)",
                     "market": "xiaomi.switch.w2b",
-                    "alias": [],
+                    "alias": ["28245", "XMS01BXS"],
                 },
             ],
             "spec": [
@@ -139,7 +139,7 @@ fn supplemental_xg3_entries() -> Vec<Value> {
                     "brand": "Xiaomi",
                     "name": "Xiaomi Smart Wall Switch (3 Gang)",
                     "market": "xiaomi.switch.w3",
-                    "alias": [],
+                    "alias": ["21608", "XMS01CXS"],
                 },
             ],
             "spec": [
@@ -176,6 +176,26 @@ fn supplemental_xg3_entries() -> Vec<Value> {
                 {"conv": "MathConv", "attr": "humidity", "domain": "sensor", "mi": "0.2.85", "params": {"round": 1}},
                 {"conv": "MathConv", "attr": "pm25", "domain": "sensor", "mi": "0.3.85", "params": {"min": 0, "max": 1000, "round": 0}},
                 {"conv": "MathConv", "attr": "voc_index", "domain": "sensor", "mi": "0.4.85", "params": {"min": 0, "max": 500, "round": 0}},
+            ],
+        },
+        {
+            "section": "mesh",
+            "models": [
+                {
+                    "model": 30198,
+                    "kind": "mesh",
+                    "brand": "Dooya",
+                    "name": "Smart Curtain Controller C3",
+                    "market": "dooya.motor.1545mc",
+                    "alias": ["dooya.motor.1545mc"],
+                },
+            ],
+            "spec": [
+                {"conv": "MapConv", "attr": "curtain", "domain": "cover", "mi": "2.p.1",
+                 "params": {"map": {"$map": [[1, "open"], [2, "close"], [3, "stop"]]}},
+                 "entity": {"class": "shade"}},
+                {"conv": "MapConv", "attr": "run_state", "domain": null, "mi": "2.p.2",
+                 "params": {"map": {"$map": [[0, "closing"], [1, "opening"], [2, "stop"]]}}},
             ],
         },
         {

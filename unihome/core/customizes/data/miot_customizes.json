@@ -9857,6 +9857,14 @@
         "blow",
         "ventilation"
       ]
+    },
+    "madv.cateye.mi3sg": {
+      "binary_sensor_properties": [
+        "ac_power"
+      ],
+      "sensor_properties": [
+        "battery_level"
+      ]
     }
   },
   "entities": {

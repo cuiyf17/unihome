@@ -24,7 +24,7 @@ LAZY_FILES = [
     "ecosystems-view-actions-curator.js", "ecosystems-view-actions-devices.js", "ecosystems-view-actions-media.js", "ecosystems-view-bridges.js", "ecosystems-view-cameras.js",
     "ecosystems-view-curator.js", "ecosystems-view-i18n-zh.js", "ecosystems-view-i18n.js", "ecosystems-view-protocols.js", "ecosystems-view-ui.js",
     "ecosystems-view.js", "energy-view.js", "migration-i18n.js", "migration-view.js", "root-sub-views.js",
-    "root-view.js", "smartcore-modal.js", "smartcore-view.js", "view-utils.js", "view-webrtc.js",
+    "root-view.js", "smartcore-modal.js", "smartcore-view.js", "spatial-view-canvas.js", "spatial-view.js", "unihome-spatial-card.js", "view-utils.js", "view-webrtc.js",
 ]
 # zh and en are inside i18n.js / ai-i18n.js; every other UI language is fetched when it is chosen (perf4)
 LANG_FILES = [f"i18n-{c}.js" for c in ("de", "es", "fr", "it", "ja", "nl", "pt", "pt-BR", "ru", "tr", "zh-Hant")]
@@ -62,6 +62,11 @@ WS_COMMANDS = {
     "unihome/migrate_switch_as_x", "unihome/router_wan_status", "unihome/router_wan_adopt",
     "unihome/system_optimizer_scan", "unihome/system_optimizer_apply", "unihome/system_optimizer_config",
     "unihome/proactive_diagnostics",
+    "unihome/spatial_status", "unihome/spatial_map_save", "unihome/spatial_map_delete",
+    "unihome/spatial_floorplan_upload", "unihome/spatial_radar_save", "unihome/spatial_radar_delete",
+    "unihome/spatial_zone_save", "unihome/spatial_calibrate", "unihome/spatial_hw_sync",
+    "unihome/spatial_import_rmm", "unihome/spatial_import_vacuum", "unihome/spatial_export_rmm", "unihome/spatial_history",
+    "unihome/spatial_stream",
 }
 
 

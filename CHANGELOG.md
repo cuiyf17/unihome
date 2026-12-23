@@ -7,6 +7,15 @@ that matches the tag as the GitHub release notes.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-23
+
+### Added
+- **Spatial Radar Engine & Unified Floorplan Studio (`spatial-core` in `smarthome-core`)**: Added multi-floor floorplan manager (`/unihome_static/floorplans/*`, drag-and-drop PNG/JPG/WebP/SVG upload, two-point wall ruler scale solver, auto-generated HA Area blueprint SVG, and smart-device pins), 2D/3D Constant-Velocity Kalman + One-Euro + Kuhn-Munkres (Hungarian) multi-target tracker, anisotropic 3+ spot least-squares pose calibration, physical door-coupled `Entrance` (0ms birth) & furniture `Stationary Hold` fast-release state machine, 1D MiBeacon `0x484E` / LD2410 annular sector fusion, 3D Fall Guardian with offline `Unavailable` protection, ESPHome `ld2450` 23-vertex polygon & `0x00C2` BLE hardware zone inverse compiler, 48h zero-Recorder deadband trajectory replay, zero-idle dual-engine `<unihome-spatial-card>`, and full `radar_map_manager` (`rmm/stream`, `rmm/history`, services, `<radar-map-card>`) drop-in compatibility.
+- **Upstream Protocol & Catalog Enhancements**: Added BTHome v2 `0x62`–`0x67` sensor objects and `0xF0`–`0xF2` metadata framing; added `dooya.motor.1545mc` (`30198`), `xiaomi.switch.w2b` (`28245` / `XMS01BXS`), `xiaomi.switch.w3` (`21608` / `XMS01CXS`), and `madv.cateye.mi3sg`; added token-only miIO LAN handshake `hdr_did` write/action fallback.
+
+### Fixed
+- **CI Test & Packaging Hardening**: Mapped native Tokio `LINK-01` frame-auth/codec failures to `CodecError`; guarded `_spec_loader` optional keyword forwarding; preserved split-loader parent typing imports during release zip pruning; guarded `LinkClient.invalidate_prop` calls against non-`LinkClient` mocks; resolved stale split-coordinate ghosting and LD2410 `_moving_distance` / `_detection_distance` discovery.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

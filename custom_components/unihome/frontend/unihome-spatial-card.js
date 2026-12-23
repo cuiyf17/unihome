@@ -1,0 +1,611 @@
+// UniHome Zero-Idle Dual-Engine Spatial Floorplan & Radar Lovelace Card (<= 800 lines, Firefox/WebView safe CSS)
+const CARD_CSS = `
+:host{display:block;contain:content;font-family:var(--paper-font-body1_-_font-family,system-ui,sans-serif)}
+.sc-card{background:var(--ha-card-background,var(--card-background-color,#111827));color:var(--primary-text-color,#f8fafc);border-radius:var(--ha-card-border-radius,16px);border:1px solid var(--divider-color,rgba(148,163,184,.18));overflow:hidden;position:relative}
+.sc-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--divider-color,rgba(148,163,184,.14));font-size:13px}
+.sc-title{font-weight:600;display:flex;align-items:center;gap:8px}
+.sc-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.sc-pill{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(14,165,233,.15);color:#38bdf8}
+.sc-pill.occ{background:rgba(16,185,129,.18);color:#34d399}
+.sc-pill.fall{background:rgba(239,68,68,.24);color:#fca5a5;animation:sc-pulse 1.1s infinite}
+.sc-pill.idle{background:rgba(148,163,184,.14);color:var(--secondary-text-color,#94a3b8)}
+.sc-btn{background:transparent;border:1px solid var(--divider-color,rgba(148,163,184,.25));color:inherit;border-radius:8px;padding:2px 8px;font-size:11px;cursor:pointer}
+.sc-stage{position:relative;width:100%;background:#0b1120;overflow:hidden;user-select:none}
+.sc-bg{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;pointer-events:none;opacity:.92}
+.sc-cv{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+.sc-gpu-layer{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.sc-dot{position:absolute;left:0;top:0;width:18px;height:18px;margin-left:-9px;margin-top:-9px;border-radius:50%;background:#38bdf8;box-shadow:0 0 12px rgba(56,189,248,.85);will-change:transform;transition:transform 95ms linear;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;color:#082f49}
+.sc-dot.hold{background:#f59e0b;box-shadow:0 0 12px rgba(245,158,11,.85);color:#451a03}
+.sc-dot.fall{background:#ef4444;box-shadow:0 0 18px rgba(239,68,68,.95);color:#fff}
+.sc-pins{position:absolute;inset:0;pointer-events:none}
+.sc-pin{position:absolute;transform:translate(-50%,-50%);pointer-events:auto;background:rgba(15,23,42,.86);border:1px solid rgba(148,163,184,.35);color:#e2e8f0;border-radius:999px;padding:2px 7px;font-size:10px;cursor:pointer;white-space:nowrap}
+.sc-pin.on{border-color:#fbbf24;color:#fde68a;background:rgba(120,53,15,.72)}
+@keyframes sc-pulse{0%,100%{opacity:1}50%{opacity:.45}}
+`;
+
+function escHtml(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+export class UniHomeSpatialCard extends HTMLElement {
+  static getConfigElement() {
+    return document.createElement("unihome-spatial-card-editor");
+  }
+
+  static getStubConfig() {
+    return { map_group: "default", renderer: "kinematic", show_zones: true, show_radars: true, show_pins: true };
+  }
+
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = { map_group: "default", renderer: "kinematic", show_zones: true, show_radars: true, show_pins: true };
+    this._hass = null;
+    this._payload = null;
+    this._unsub = null;
+    this._subscribing = false;
+    this._inView = true;
+    this._docVisible = typeof document === "undefined" ? true : !document.hidden;
+    this._io = null;
+    this._rafId = 0;
+    this._trails = new Map();
+    this._lastDrawTs = 0;
+    this._built = false;
+    this._onVis = () => {
+      this._docVisible = typeof document === "undefined" ? true : !document.hidden;
+      this._syncLifecycle();
+    };
+  }
+
+  setConfig(config) {
+    if (!config || typeof config !== "object") throw new Error("Invalid configuration");
+    this._config = {
+      map_group: String(config.map_group || config.map_id || "default"),
+      title: config.title || "",
+      renderer: config.renderer === "gpu" ? "gpu" : "kinematic",
+      lod: config.lod || "normal",
+      show_zones: config.show_zones !== false,
+      show_radars: config.show_radars !== false,
+      show_pins: config.show_pins !== false,
+      stream_source: config.stream_source || "unihome/spatial_stream",
+    };
+    this._ensureDom();
+    this._paintStatic();
+    this._scheduleFrame();
+  }
+
+  set hass(hass) {
+    const first = !this._hass && hass;
+    this._hass = hass;
+    this._ensureDom();
+    if (first) this._syncLifecycle();
+    this._updateDevicePinStates();
+  }
+
+  getCardSize() {
+    return 5;
+  }
+
+  connectedCallback() {
+    this._ensureDom();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this._onVis);
+    }
+    if (typeof IntersectionObserver !== "undefined" && !this._io) {
+      this._io = new IntersectionObserver(
+        (entries) => {
+          for (const e of entries) this._inView = e.isIntersecting;
+          this._syncLifecycle();
+        },
+        { threshold: 0.01 }
+      );
+      this._io.observe(this);
+    }
+    this._syncLifecycle();
+  }
+
+  disconnectedCallback() {
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this._onVis);
+    }
+    if (this._io) {
+      this._io.disconnect();
+      this._io = null;
+    }
+    this._stopStream();
+    this._cancelRaf();
+  }
+
+  _isActive() {
+    return Boolean(this.isConnected && this._inView && this._docVisible && this._hass?.connection);
+  }
+
+  _syncLifecycle() {
+    if (this._isActive()) {
+      this._startStream();
+      this._scheduleFrame();
+    } else {
+      this._stopStream();
+      this._cancelRaf();
+    }
+  }
+
+  async _startStream() {
+    if (this._unsub || this._subscribing || !this._hass?.connection) return;
+    this._subscribing = true;
+    const conn = this._hass.connection;
+    const cmdType = this._config.stream_source || "unihome/spatial_stream";
+    try {
+      if (typeof conn.sendMessagePromise === "function" && cmdType === "unihome/spatial_stream") {
+        try {
+          const st = await conn.sendMessagePromise({ type: "unihome/spatial_status" });
+          if (st?.stream) this._ingestPayload(st.stream);
+        } catch {
+          // Non-admin tablet users fall through directly to unihome/spatial_stream or rmm/stream
+        }
+      }
+      if (typeof conn.subscribeMessage === "function") {
+        this._unsub = await conn.subscribeMessage(
+          (ev) => {
+            const d = ev?.data || ev;
+            if (d && typeof d === "object") this._ingestPayload(d);
+          },
+          { type: cmdType }
+        );
+      }
+    } catch {
+      if (cmdType !== "rmm/stream" && typeof conn.subscribeMessage === "function") {
+        try {
+          this._unsub = await conn.subscribeMessage(
+            (ev) => {
+              const d = ev?.data || ev;
+              if (d && typeof d === "object") this._ingestPayload(d);
+            },
+            { type: "rmm/stream" }
+          );
+        } catch {
+          // leave offline until next visibility wake
+        }
+      }
+    } finally {
+      this._subscribing = false;
+      if (!this._isActive()) this._stopStream();
+    }
+  }
+
+  _stopStream() {
+    if (this._unsub) {
+      try {
+        this._unsub();
+      } catch {
+        // ignore closed ws
+      }
+      this._unsub = null;
+    }
+  }
+
+  _cancelRaf() {
+    if (this._rafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._rafId);
+    }
+    this._rafId = 0;
+  }
+
+  _ensureDom() {
+    if (this._built) return;
+    this._built = true;
+    this.shadowRoot.innerHTML = `
+      <style>${CARD_CSS}</style>
+      <div class="sc-card">
+        <div class="sc-hd">
+          <div class="sc-title"><span id="sc-t">UniHome Spatial</span></div>
+          <div class="sc-badges">
+            <span class="sc-pill idle" id="sc-occ">0</span>
+            <span class="sc-pill fall" id="sc-fall" hidden>3D FALL</span>
+            <button class="sc-btn" id="sc-mode" type="button" title="Toggle GPU / Kinematic">2D</button>
+          </div>
+        </div>
+        <div class="sc-stage" id="sc-stage" style="aspect-ratio: 4 / 3;">
+          <img class="sc-bg" id="sc-bg" alt="" hidden />
+          <canvas class="sc-cv" id="sc-cv"></canvas>
+          <div class="sc-gpu-layer" id="sc-gpu" hidden></div>
+          <div class="sc-pins" id="sc-pins"></div>
+        </div>
+      </div>
+    `;
+    this.shadowRoot.getElementById("sc-mode")?.addEventListener("click", () => {
+      this._config.renderer = this._config.renderer === "gpu" ? "kinematic" : "gpu";
+      this._paintStatic();
+      this._scheduleFrame();
+    });
+    this.shadowRoot.getElementById("sc-pins")?.addEventListener("click", (e) => {
+      const btn = e.target?.closest?.(".sc-pin");
+      const eid = btn?.dataset?.eid;
+      if (!eid || !this._hass) return;
+      const ev = new CustomEvent("hass-more-info", { bubbles: true, composed: true, detail: { entityId: eid } });
+      this.dispatchEvent(ev);
+    });
+  }
+
+  _mapData() {
+    const maps = this._payload?.maps || {};
+    return maps[this._config.map_group] || maps.default || Object.values(maps)[0] || null;
+  }
+
+  _ingestPayload(payload) {
+    this._payload = payload;
+    const m = this._mapData();
+    const now = Date.now();
+    const tracks = m?.tracks || m?.targets || [];
+    const seen = new Set();
+    for (const t of tracks) {
+      const id = String(t.id ?? t.track_id ?? "1").replace(/^target_/, "");
+      const x = Number(t.x ?? t.map_x ?? 0);
+      const y = Number(t.y ?? t.map_y ?? 0);
+      seen.add(id);
+      let arr = this._trails.get(id);
+      if (!arr) {
+        arr = [];
+        this._trails.set(id, arr);
+      }
+      const last = arr[arr.length - 1];
+      if (!last || Math.hypot(x - last.x, y - last.y) > 0.15 || now - last.ts > 400) {
+        arr.push({ x, y, ts: now });
+        if (arr.length > 26) arr.shift();
+      }
+    }
+    for (const [id, arr] of this._trails.entries()) {
+      if (!seen.has(id) && (!arr.length || now - arr[arr.length - 1].ts > 3500)) {
+        this._trails.delete(id);
+      }
+    }
+    this._paintStatic();
+    this._scheduleFrame();
+  }
+
+  _paintStatic() {
+    if (!this._built) return;
+    const m = this._mapData();
+    const meta = m?.meta || {};
+    const titleEl = this.shadowRoot.getElementById("sc-t");
+    const stageEl = this.shadowRoot.getElementById("sc-stage");
+    const bgEl = this.shadowRoot.getElementById("sc-bg");
+    const occEl = this.shadowRoot.getElementById("sc-occ");
+    const fallEl = this.shadowRoot.getElementById("sc-fall");
+    const modeBtn = this.shadowRoot.getElementById("sc-mode");
+    const gpuEl = this.shadowRoot.getElementById("sc-gpu");
+
+    if (titleEl) titleEl.textContent = this._config.title || meta.title || meta.floor_name || this._config.map_group;
+    if (modeBtn) modeBtn.textContent = this._config.renderer === "gpu" ? "GPU" : "KIN";
+    if (gpuEl) gpuEl.hidden = this._config.renderer !== "gpu";
+
+    const wM = Number(meta.physical_width_m || meta.width_m || 12);
+    const hM = Number(meta.physical_height_m || meta.height_m || 9);
+    const ar = Number(meta.aspect_ratio || (wM > 0 && hM > 0 ? wM / hM : 1.3333));
+    if (stageEl && Number.isFinite(ar) && ar > 0.2) {
+      stageEl.style.aspectRatio = `${ar.toFixed(4)} / 1`;
+    }
+    const imgUrl = String(meta.bg_image || meta.image_url || "");
+    if (bgEl) {
+      if (imgUrl) {
+        if (bgEl.getAttribute("src") !== imgUrl) bgEl.setAttribute("src", imgUrl);
+        bgEl.hidden = false;
+      } else {
+        bgEl.hidden = true;
+      }
+    }
+
+    const tracks = m?.tracks || m?.targets || [];
+    const fallen = tracks.some((t) => t.fall_state === "fallen" || t.fall_state === "suspected");
+    if (occEl) {
+      occEl.textContent = tracks.length > 0 ? `${tracks.length} 人在场` : "空闲 · 0% 休眠";
+      occEl.className = `sc-pill ${tracks.length > 0 ? "occ" : "idle"}`;
+    }
+    if (fallEl) fallEl.hidden = !fallen;
+    this._renderPins(m);
+  }
+
+  _renderPins(m) {
+    const pinsEl = this.shadowRoot.getElementById("sc-pins");
+    if (!pinsEl) return;
+    if (!this._config.show_pins) {
+      pinsEl.innerHTML = "";
+      return;
+    }
+    const pins = m?.zones?.device_pins || [];
+    const sig = JSON.stringify(pins);
+    if (this._pinSig === sig) {
+      this._updateDevicePinStates();
+      return;
+    }
+    this._pinSig = sig;
+    pinsEl.innerHTML = pins
+      .map(
+        (p) =>
+          `<button type="button" class="sc-pin" data-eid="${escHtml(p.entity_id || "")}" style="left:${Number(p.x || 50)}%;top:${Number(p.y || 50)}%">${escHtml(p.name || p.label || p.did || "设备")}</button>`
+      )
+      .join("");
+    this._updateDevicePinStates();
+  }
+
+  _updateDevicePinStates() {
+    if (!this._built || !this._hass?.states) return;
+    const btns = this.shadowRoot.querySelectorAll(".sc-pin");
+    for (const b of btns) {
+      const eid = b.dataset?.eid;
+      const st = eid ? this._hass.states[eid]?.state : "";
+      b.classList.toggle("on", st === "on" || st === "open" || st === "playing");
+    }
+  }
+
+  _scheduleFrame() {
+    if (!this._built || !this._isActive() || this._rafId) return;
+    if (typeof requestAnimationFrame !== "function") {
+      this._drawFrame();
+      return;
+    }
+    this._rafId = requestAnimationFrame(() => {
+      this._rafId = 0;
+      const keepAnimating = this._drawFrame();
+      if (keepAnimating && this._isActive()) {
+        this._scheduleFrame();
+      }
+    });
+  }
+
+  _drawFrame() {
+    const stageEl = this.shadowRoot.getElementById("sc-stage");
+    const cv = this.shadowRoot.getElementById("sc-cv");
+    const gpuEl = this.shadowRoot.getElementById("sc-gpu");
+    if (!stageEl || !cv) return false;
+
+    const rect = stageEl.getBoundingClientRect();
+    const w = Math.max(320, Math.round(rect.width || 640));
+    const h = Math.max(240, Math.round(rect.height || 480));
+    const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr);
+      cv.height = Math.round(h * dpr);
+    }
+    const ctx = cv.getContext("2d");
+    if (!ctx) return false;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const m = this._mapData();
+    if (!m) return false;
+    const zones = m.zones || {};
+    const tracks = m.tracks || m.targets || [];
+    const now = Date.now();
+
+    if (this._config.show_zones && this._config.lod !== "clean") {
+      const drawPolys = (list, stroke, fill, dashed = false) => {
+        for (const z of list || []) {
+          const pts = z.points || [];
+          if (pts.length < 3) continue;
+          ctx.save();
+          ctx.beginPath();
+          pts.forEach((p, idx) => {
+            const px = (Number(p[0]) / 100) * w;
+            const py = (Number(p[1]) / 100) * h;
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.closePath();
+          ctx.fillStyle = fill;
+          ctx.fill();
+          if (dashed) ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = z.color || stroke;
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+          if (z.name) {
+            const cx = (pts.reduce((a, p) => a + Number(p[0]), 0) / pts.length / 100) * w;
+            const cy = (pts.reduce((a, p) => a + Number(p[1]), 0) / pts.length / 100) * h;
+            ctx.font = "600 11px system-ui, sans-serif";
+            const tw = ctx.measureText(String(z.name)).width + 12;
+            ctx.fillStyle = "rgba(15,23,42,0.78)";
+            ctx.fillRect(cx - tw / 2, cy - 9, tw, 18);
+            ctx.fillStyle = "#f8fafc";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(String(z.name), cx, cy);
+          }
+          ctx.restore();
+        }
+      };
+      drawPolys(zones.room_zones, "rgba(56,189,248,0.55)", "rgba(56,189,248,0.06)");
+      drawPolys(zones.include_zones, "rgba(16,185,129,0.8)", "rgba(16,185,129,0.12)");
+      drawPolys(zones.stationary_zones, "rgba(245,158,11,0.85)", "rgba(245,158,11,0.12)", true);
+      drawPolys(zones.entrance_zones, "rgba(168,85,247,0.85)", "rgba(168,85,247,0.14)");
+      drawPolys(zones.exclude_zones, "rgba(239,68,68,0.75)", "rgba(239,68,68,0.12)", true);
+    }
+
+    if (this._config.show_radars) {
+      const radars = this._payload?.radars || {};
+      for (const [rname, r] of Object.entries(radars)) {
+        if ((r.map_group || "default") !== (this._config.map_group || "default")) continue;
+        const lay = r.layout || {};
+        const ox = (Number(lay.origin_x ?? 50) / 100) * w;
+        const oy = (Number(lay.origin_y ?? 50) / 100) * h;
+        const rot = ((Number(lay.rotation || 0) + 90) * Math.PI) / 180;
+        const fovR = Math.min(w, h) * 0.22;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.arc(ox, oy, fovR, rot - Math.PI / 3, rot + Math.PI / 3);
+        ctx.closePath();
+        ctx.fillStyle = r.paused ? "rgba(148,163,184,0.06)" : "rgba(56,189,248,0.08)";
+        ctx.fill();
+
+        const mask = Number(r.sector_mask || 0);
+        if (mask > 0) {
+          for (let ring = 0; ring < 8; ring++) {
+            if (!(mask & (1 << ring))) continue;
+            const rIn = ((ring + 0.2) / 8) * fovR * 1.5;
+            const rOut = ((ring + 1) / 8) * fovR * 1.5;
+            ctx.beginPath();
+            ctx.arc(ox, oy, rOut, rot - Math.PI / 3, rot + Math.PI / 3);
+            ctx.arc(ox, oy, rIn, rot + Math.PI / 3, rot - Math.PI / 3, true);
+            ctx.closePath();
+            ctx.fillStyle = "rgba(52,211,153,0.18)";
+            ctx.fill();
+          }
+        }
+
+        ctx.beginPath();
+        ctx.arc(ox, oy, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = r.online === false ? "#ef4444" : r.paused ? "#94a3b8" : "#38bdf8";
+        ctx.fill();
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = "600 10px system-ui, sans-serif";
+        ctx.fillText(rname, ox + 8, oy + 3);
+        ctx.restore();
+      }
+    }
+
+    if (this._config.renderer === "gpu" && gpuEl) {
+      gpuEl.innerHTML = tracks
+        .map((t) => {
+          const id = String(t.id ?? t.track_id ?? "1").replace(/^target_/, "");
+          const px = ((Number(t.x ?? t.map_x ?? 0) / 100) * w).toFixed(1);
+          const py = ((Number(t.y ?? t.map_y ?? 0) / 100) * h).toFixed(1);
+          const cls = t.fall_state && t.fall_state !== "normal" ? "fall" : t.stationary_hold ? "hold" : "";
+          return `<div class="sc-dot ${cls}" style="transform:translate3d(${px}px,${py}px,0)">${id}</div>`;
+        })
+        .join("");
+      return false;
+    }
+
+    let hasShockwave = false;
+    for (const [id, arr] of this._trails.entries()) {
+      if (arr.length < 2) continue;
+      ctx.save();
+      ctx.beginPath();
+      arr.forEach((pt, idx) => {
+        const px = (pt.x / 100) * w;
+        const py = (pt.y / 100) * h;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = "rgba(56,189,248,0.42)";
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = "round";
+      ctx.stroke();
+      ctx.restore();
+      if (now - arr[arr.length - 1].ts < 1200) hasShockwave = true;
+    }
+
+    for (const t of tracks) {
+      const id = String(t.id ?? t.track_id ?? "1").replace(/^target_/, "");
+      const px = (Number(t.x ?? t.map_x ?? 0) / 100) * w;
+      const py = (Number(t.y ?? t.map_y ?? 0) / 100) * h;
+      const spd = Number(t.speed_mps ?? t.speed ?? 0);
+      const hdg = (Number(t.heading_deg || 0) * Math.PI) / 180;
+      const isFall = t.fall_state === "fallen" || t.fall_state === "suspected";
+      const isHold = Boolean(t.stationary_hold);
+
+      ctx.save();
+      if (isFall) {
+        hasShockwave = true;
+        const pulse = 12 + ((now % 1100) / 1100) * 24;
+        ctx.beginPath();
+        ctx.arc(px, py, pulse, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(239,68,68,${1 - (now % 1100) / 1100})`;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
+      if (spd > 0.12) {
+        const vx = Number(t.vx ?? Math.cos(hdg) * spd);
+        const vy = Number(t.vy ?? Math.sin(hdg) * spd);
+        const ang = Math.atan2(vy, vx);
+        const len = Math.min(28, 12 + spd * 12);
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px + Math.cos(ang) * len, py + Math.sin(ang) * len);
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(px, py, 8.5, 0, Math.PI * 2);
+      ctx.fillStyle = isFall ? "#ef4444" : isHold ? "#f59e0b" : "#38bdf8";
+      ctx.shadowColor = ctx.fillStyle;
+      ctx.shadowBlur = 12;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "700 10px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(id), px, py);
+      ctx.restore();
+    }
+
+    // Zero-idle guarantee: only request next animation frame while shockwave/trails actively decay!
+    return Boolean(isFallActive(tracks) || (tracks.length > 0 && hasShockwave && now - this._lastDrawTs > 80));
+  }
+}
+
+function isFallActive(tracks) {
+  return Array.isArray(tracks) && tracks.some((t) => t.fall_state === "fallen" || t.fall_state === "suspected");
+}
+
+export class UniHomeSpatialCardEditor extends HTMLElement {
+  setConfig(config) {
+    this._config = { ...config };
+    this._render();
+  }
+
+  _render() {
+    const c = this._config || {};
+    this.innerHTML = `
+      <div style="display:grid;gap:10px;padding:8px 0">
+        <label style="display:grid;gap:4px;font-size:13px">
+          <span>楼层户型 ID (map_group)</span>
+          <input id="ed-map" value="${escHtml(c.map_group || "default")}" style="padding:6px 8px;border-radius:6px;border:1px solid #475569;background:transparent;color:inherit"/>
+        </label>
+        <label style="display:grid;gap:4px;font-size:13px">
+          <span>渲染引擎 (renderer)</span>
+          <select id="ed-ren" style="padding:6px 8px;border-radius:6px;border:1px solid #475569;background:transparent;color:inherit">
+            <option value="kinematic" ${c.renderer !== "gpu" ? "selected" : ""}>Kinematic 2D Canvas (轨迹+速度矢量+扇区环)</option>
+            <option value="gpu" ${c.renderer === "gpu" ? "selected" : ""}>CSS GPU Compositor (低功耗墙面平板极简模式)</option>
+          </select>
+        </label>
+      </div>
+    `;
+    const emit = () => {
+      const next = {
+        ...this._config,
+        map_group: this.querySelector("#ed-map")?.value || "default",
+        renderer: this.querySelector("#ed-ren")?.value || "kinematic",
+      };
+      this.dispatchEvent(new CustomEvent("config-changed", { bubbles: true, composed: true, detail: { config: next } }));
+    };
+    this.querySelector("#ed-map")?.addEventListener("change", emit);
+    this.querySelector("#ed-ren")?.addEventListener("change", emit);
+  }
+}
+
+if (typeof customElements !== "undefined") {
+  if (!customElements.get("unihome-spatial-card")) {
+    customElements.define("unihome-spatial-card", UniHomeSpatialCard);
+  }
+  if (!customElements.get("unihome-spatial-card-editor")) {
+    customElements.define("unihome-spatial-card-editor", UniHomeSpatialCardEditor);
+  }
+  if (!customElements.get("radar-map-card")) {
+    customElements.define("radar-map-card", class RadarMapCompatCard extends UniHomeSpatialCard {});
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some((c) => c.type === "unihome-spatial-card")) {
+    window.customCards.push({
+      type: "unihome-spatial-card",
+      name: "UniHome Spatial Floorplan & Radar Card",
+      description: "Zero-idle dual-engine multi-floor spatial radar & smart home floorplan card",
+      preview: true,
+    });
+  }
+}

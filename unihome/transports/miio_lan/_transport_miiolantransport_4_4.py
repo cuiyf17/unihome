@@ -87,7 +87,10 @@ class _MiioLanTransportSplitMixin4:
             step = min(max(1, dev.batch_size), _SET_BATCH)
             for i in range(0, len(vals), step):
                 chunk = vals[i:i + step]
-                params = [{"did": dev.info.did, "siid": v.key.siid, "piid": v.key.piid,
+                if not dev.hdr_did and (not dev.info.did or dev.info.did.startswith(("miio-", "lan-"))):
+                    await self._hello(dev, self.timeout)
+                rpc_did = str(dev.hdr_did) if (dev.hdr_did and (not dev.info.did or dev.info.did.startswith(("miio-", "lan-")))) else dev.info.did
+                params = [{"did": rpc_did, "siid": v.key.siid, "piid": v.key.piid,
                            "value": v.value} for v in chunk]
                 try:
                     result = await self._request(dev, "set_properties", params, high_prio=True)
@@ -163,7 +166,10 @@ class _MiioLanTransportSplitMixin4:
             if dev.is_roborock:
                 return await self._call_roborock_action(dev, call)
             return await self._call_legacy_action(dev, call)
-        params = {"did": call.did, "siid": call.siid, "aiid": call.aiid, "in": list(call.params)}
+        if child is None and not dev.hdr_did and (not call.did or call.did.startswith(("miio-", "lan-"))):
+            await self._hello(dev, self.timeout)
+        act_did = str(dev.hdr_did) if (child is None and dev.hdr_did and (not call.did or call.did.startswith(("miio-", "lan-")))) else call.did
+        params = {"did": act_did, "siid": call.siid, "aiid": call.aiid, "in": list(call.params)}
         try:
             result = await self._request(dev, "action", params, retry=False, high_prio=True)
         except MiioError as exc:

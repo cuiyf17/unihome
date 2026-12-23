@@ -1,7 +1,7 @@
 export default {
  title: "UniHome",
  subtitle: "Hogar inteligente local multiecosistema",
- nav_devices: "Dispositivos", nav_ecosystems: "Ecosistemas", nav_energy: "Energía", nav_hubs: "Concentradores", nav_cloud: "Cuenta en la nube",
+ nav_devices: "Dispositivos", nav_spatial: "Plano", nav_ecosystems: "Ecosistemas", nav_energy: "Energía", nav_hubs: "Concentradores", nav_cloud: "Cuenta en la nube",
  nav_keys: "Claves BLE / Mesh", nav_logs: "Registros", nav_settings: "Ajustes",
  loading: "Cargando…", retry: "Reintentar", refresh: "Actualizar", save: "Guardar", saved: "Guardado",
  cancel: "Cancelar", close: "Cerrar", back: "Atrás", next: "Siguiente", reset_default: "Restablecer",

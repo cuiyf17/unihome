@@ -76,6 +76,9 @@ def _parse_remote_reason(rest: str) -> LinkRemoteError:
     return LinkRemoteError(code, msg[:200])
 
 
+_CODEC_ERR_PREFIXES = ("auth tag mismatch", "auth direction mismatch", "auth replay", "truncated ", "bad frame", "frame too large", "frame length overflow", "trailing bytes", "bad auth ", "value nested too deep", "list too long", "map too long", "list count too large", "map count too large", "map key not str", "unknown linkval tag", "varint", "utf-8")
+
+
 def _map_native_link_reason(reason: str) -> BaseException | None:
     if reason == "BYE":
         return None
@@ -93,6 +96,8 @@ def _map_native_link_reason(reason: str) -> BaseException | None:
             cnt = 1
         return asyncio.IncompleteReadError(b"\x00" * min(cnt, 64), None)
     low = reason.lower()
+    if low.startswith(_CODEC_ERR_PREFIXES):
+        return C.CodecError(reason)
     if "connect timeout" in low or "handshake timeout" in low:
         return LinkError("connect timeout")
     if "keepalive timeout" in low:
@@ -364,6 +369,8 @@ class LinkClient:
                     mapped = _map_native_link_reason(str(exc))
                     target = mapped if mapped is not None else LinkError("closed by peer")
                     await finish_cleanup(self._abort(target))
+                    if isinstance(target, (C.CodecError, asyncio.IncompleteReadError)):
+                        raise LinkError(f"connect failed: {type(target).__name__}") from target
                     raise target from exc
                 except BaseException as exc:
                     await finish_cleanup(self._abort(exc))

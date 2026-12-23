@@ -1,7 +1,7 @@
 export default {
  title: "UniHome",
  subtitle: "Contrôle local multi-écosystèmes pour maison connectée",
- nav_devices: "Appareils", nav_ecosystems: "Écosystèmes", nav_energy: "Énergie", nav_hubs: "Hubs", nav_cloud: "Compte cloud",
+ nav_devices: "Appareils", nav_spatial: "Plan 2D", nav_ecosystems: "Écosystèmes", nav_energy: "Énergie", nav_hubs: "Hubs", nav_cloud: "Compte cloud",
  nav_keys: "Clés BLE / Mesh", nav_logs: "Journaux", nav_settings: "Paramètres",
  loading: "Chargement…", retry: "Réessayer", refresh: "Actualiser", save: "Enregistrer", saved: "Enregistré",
  cancel: "Annuler", close: "Fermer", back: "Retour", next: "Suivant", reset_default: "Réinitialiser",

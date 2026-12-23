@@ -116,19 +116,12 @@ async def _spec_loader(hass: HomeAssistant, options: Mapping[str, Any] | None = 
     patch_file = hass.config.path("unihome_spec_patches.json")
     miio_file = hass.config.path("unihome_miio2miot.json")
     # Spec patch & miio2miot overlay files are read while the loader is built off the event loop.
-    if options is None:
-        return await run_blocking(
-            hass, sa.default_spec_loader, session, cache_dir, patch_file, miio2miot_file=miio_file
-        )
-    return await run_blocking(
-        hass,
-        sa.default_spec_loader,
-        session,
-        cache_dir,
-        patch_file,
-        options=options,
-        miio2miot_file=miio_file,
-    )
+    kw: dict[str, Any] = {}
+    if options is not None and _accepts_kw(sa.default_spec_loader, "options"):
+        kw["options"] = options
+    if _accepts_kw(sa.default_spec_loader, "miio2miot_file"):
+        kw["miio2miot_file"] = miio_file
+    return await run_blocking(hass, sa.default_spec_loader, session, cache_dir, patch_file, **kw)
 async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> bool:
     data = hass.data.setdefault(DOMAIN, {})
     try:
@@ -325,6 +318,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
             account.cert_listeners.append(lambda: _poke_central(stack))
             account.start_cert_renewal()
 
+        from .spatial.manager import SpatialRadarManager
+
+        spatial_mgr = SpatialRadarManager(hass, str(getattr(entry, "entry_id", "unihome") or "unihome"), rt)
+        hass.data.setdefault(DOMAIN, {})["spatial_manager"] = spatial_mgr
+        rt.spatial = spatial_mgr
+        await spatial_mgr.async_start()
+
         platforms_attempted = True
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         await rt.async_add_all(background_threshold=64)
@@ -391,6 +391,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: UniHomeConfigEntry) -> b
                 platforms = (*PLATFORMS, *extra_ai) if extra_ai else PLATFORMS
                 with contextlib.suppress(Exception):
                     await hass.config_entries.async_unload_platforms(entry, platforms)
+            sp_mgr = getattr(rt, "spatial", None)
+            if sp_mgr is not None:
+                with contextlib.suppress(Exception):
+                    await sp_mgr.async_stop()
+                dom = hass.data.get(DOMAIN)
+                if isinstance(dom, dict) and dom.get("spatial_manager") is sp_mgr:
+                    dom.pop("spatial_manager", None)
             try:
                 await rt.async_stop()
             except Exception:

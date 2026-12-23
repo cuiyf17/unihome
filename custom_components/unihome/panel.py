@@ -28,7 +28,7 @@ _ASSET_FILES = (
     "ecosystems-view-actions-curator.js", "ecosystems-view-actions-devices.js", "ecosystems-view-actions-media.js", "ecosystems-view-bridges.js", "ecosystems-view-cameras.js",
     "ecosystems-view-curator.js", "ecosystems-view-i18n-zh.js", "ecosystems-view-i18n.js", "ecosystems-view-protocols.js", "ecosystems-view-ui.js",
     "ecosystems-view.js", "energy-view.js", "migration-i18n.js", "migration-view.js", "root-sub-views.js",
-    "root-view.js", "smartcore-modal.js", "smartcore-view.js", "view-utils.js", "view-webrtc.js",
+    "root-view.js", "smartcore-modal.js", "smartcore-view.js", "spatial-view-canvas.js", "spatial-view.js", "unihome-spatial-card.js", "view-utils.js", "view-webrtc.js",
     # one file per UI language other than zh and en (those two are inside i18n.js / ai-i18n.js)
     "i18n-de.js", "i18n-es.js", "i18n-fr.js", "i18n-it.js", "i18n-ja.js", "i18n-nl.js",
     "i18n-pt.js", "i18n-pt-BR.js", "i18n-ru.js", "i18n-tr.js", "i18n-zh-Hant.js",
